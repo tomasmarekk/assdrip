@@ -81,7 +81,7 @@ function tint(
   const sums = [new T.Vector3(), new T.Vector3()],
     n = [0, 0];
   const color = new T.Color();
-  for (let offset = 0; offset < verts.length; offset += 11) {
+  for (let offset = 0; offset < verts.length; offset += 12) {
     const y = (verts[offset + 1] - bottom) / height;
     if (y < 0.779 || y > 0.84) continue;
     const u = verts[offset + 6],
@@ -255,14 +255,14 @@ export async function makeMesh(
   const data = await buffer(id);
   const [version, n, count, total, slots] = new Uint32Array(data, 0, 5);
   if (
-    version !== 1 ||
+    version !== 2 ||
     !n ||
     !count ||
-    data.byteLength !== 4 * (5 + slots + n * 11 + count + total * 2)
+    data.byteLength !== 4 * (5 + slots + n * 12 + count + total * 2)
   )
     throw Error("Invalid geometry transfer.");
   const groups = new Uint32Array(data, 20, slots);
-  const verts = new Float32Array(data, 4 * (5 + slots), n * 11);
+  const verts = new Float32Array(data, 4 * (5 + slots), n * 12);
   const indices = new Uint32Array(
     data,
     verts.byteOffset + verts.byteLength,
@@ -277,7 +277,7 @@ export async function makeMesh(
   table.set(skinData);
   const weights = floats(table, 1024, rows, T.RGFormat);
   const geometry = new T.BufferGeometry();
-  const attr = new T.InterleavedBuffer(verts, 11);
+  const attr = new T.InterleavedBuffer(verts, 12);
   geometry.setAttribute(
     "position",
     new T.InterleavedBufferAttribute(attr, 3, 0),
@@ -286,6 +286,10 @@ export async function makeMesh(
   geometry.setAttribute("uv", new T.InterleavedBufferAttribute(attr, 2, 6));
   geometry.setAttribute("span", new T.InterleavedBufferAttribute(attr, 2, 8));
   geometry.setAttribute("point", new T.InterleavedBufferAttribute(attr, 1, 10));
+  geometry.setAttribute(
+    "frozen",
+    new T.InterleavedBufferAttribute(attr, 1, 11),
+  );
   geometry.setIndex(new T.BufferAttribute(indices, 1));
   geometry.computeBoundingBox();
   const bounds = geometry.boundingBox!;
@@ -350,6 +354,7 @@ export async function makeMesh(
   mesh.customDepthMaterial = depth;
   return {
     mesh,
+    table,
     dispose() {
       mesh.removeFromParent();
       geometry.dispose();

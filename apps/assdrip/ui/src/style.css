@@ -490,3 +490,31 @@ small {
 .asset > button {
   flex-shrink: 0;
 }
+
+.brushCursor {
+  position: absolute;
+  pointer-events: none;
+  transform: translate(-50%, -50%);
+  border: 1.5px solid white;
+  box-shadow: 0 0 0 1px #0008;
+  border-radius: 50%;
+  background: #ffffff0d;
+}
+.brushCursor.active {
+  background: #ffffff33;
+}
+.weightScale {
+  height: 6px;
+  border-radius: var(--radius);
+  background: linear-gradient(
+    to right,
+    #07103d,
+    #1171ce,
+    #24d989,
+    #ecdd32,
+    #e42b24
+  );
+}
+.inspectorTitle h2 {
+  flex: 1;
+}

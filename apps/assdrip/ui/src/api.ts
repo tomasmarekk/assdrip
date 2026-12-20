@@ -23,6 +23,7 @@ export type Piece = {
   revision: number;
   fit: boolean;
   weighted: boolean;
+  frozen: number;
   faces: number;
   placement: Placement;
   warnings: string[];
@@ -40,6 +41,7 @@ export type Profile = {
   hash: string;
   name: string;
   bones: number;
+  boneNames: string[];
   faces: number;
 };
 export type Card = {

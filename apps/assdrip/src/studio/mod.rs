@@ -86,6 +86,10 @@ enum Action {
         id: String,
         redo: bool,
     },
+    Brush {
+        id: String,
+        stroke: crate::brushes::StudioStroke,
+    },
     Solve {
         id: String,
         mode: String,
@@ -368,6 +372,15 @@ impl Workspace {
                     w.dirty = true;
                 }
             }
+            Brush { id, stroke } => {
+                let piece = w.get_mut(&id)?;
+                if !piece.visible {
+                    return Err(invalid("Show this garment before brushing."));
+                }
+                let revision = piece.edit().history.revision;
+                message = crate::brushes::apply_stroke(&mut piece.scene, stroke)?;
+                w.dirty |= revision != piece.edit().history.revision;
+            }
             History { id, redo } => {
                 let scene = &mut w.get_mut(&id)?.scene;
                 let h = &mut scene.edit.as_mut().unwrap().history;
@@ -499,7 +512,7 @@ impl Workspace {
             let materials:Vec<_>=g.draft.materials.iter().map(|m|json!({"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,
-                "materials":materials,"warnings":g.draft.warnings}));
+                "materials":materials,"warnings":g.draft.warnings,"frozen":g.history.current.frozen.len()}));
         }
         let clips = if let Some(p) = &w.profile {
             motion::list(&library::for_profile(p)?, p)?
@@ -513,7 +526,7 @@ impl Workspace {
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
             json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some()})
         }).collect::<Vec<_>>();
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":cards,"clips":clips,
@@ -559,7 +572,7 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
             if let Some(i) = image {
                 creator::texture(p, i)
             } else {
-                stream::surface(&p.body, &p.body.positions)
+                stream::surface(&p.body, &p.body.positions, None)
             }
         } else {
             stream::palette(
@@ -582,7 +595,11 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
         data.extend_from_slice(tex.as_raw());
         return Ok(data);
     }
-    stream::surface(piece.scene.garment().unwrap(), &piece.scene.garment_points)
+    stream::surface(
+        piece.scene.garment().unwrap(),
+        &piece.scene.garment_points,
+        Some(&piece.edit().history.current.frozen),
+    )
 }
 #[tauri::command]
 async fn scene_data(

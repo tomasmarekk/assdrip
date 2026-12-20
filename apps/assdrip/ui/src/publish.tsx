@@ -76,7 +76,9 @@ export function Publish({
     <div className="stack">
       <div className="row between">
         <h3>{session.name}</h3>
-        <Chip size="sm">{layers.length} pieces</Chip>
+        <Chip size="sm">
+          {layers.length} {layers.length === 1 ? "piece" : "pieces"}
+        </Chip>
       </div>
       <p>
         Build a separate Unreal project with the character and every wardrobe

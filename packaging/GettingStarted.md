@@ -11,6 +11,12 @@ This local preview includes the native desktop app and its matching Unreal Edito
 5. Play the clip with Space or the playback button. Use the timeline to inspect individual frames. **Scan motion** reports contacts on the sampled frames. **Home** frames the body and **F** frames the selected layer. To try the same fitted layers on another compatible body, save first and choose the body in the left panel. Keep both wardrobes by saving the resized one to a new folder.
 6. Press Ctrl+S and choose a new folder. Reopen `wardrobe.adwardrobe` inside that folder. Keep the revision directories with the file. The original meshes and motion are part of the wardrobe. Preview textures and the native authoring project stay in the local library. New installations use `%USERPROFILE%\.assdrip`. Studio also reads existing libraries in `%LOCALAPPDATA%\AssDrip` and keeps them in place. Use an absolute `ASSDRIP_HOME` to choose another local library before starting the application. Keep the paired studio in place.
 
+## Brush edits
+
+Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.
+
+After weight transfer, choose a bone to set, add or subtract weights. The color scale runs from blue at zero influence to red at full influence. Blend smooths all influences in the patch. Release to apply one stroke. Esc cancels an active stroke. Ctrl+Z and Ctrl+Shift+Z undo and redo. Replay the motion and scan again after editing.
+
 ## Export and reuse
 
 1. Click **Export**. Choose an outfit to wear on open and optionally choose a second MetaHuman preset. Create a new project folder outside your game. Every garment becomes a separate native Wardrobe Item. One item is selected at a time in the Creator Outfits slot. Hidden layers are included. Building a new character and its wardrobe requires the matching bundled plugin and the original local studio.

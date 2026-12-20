@@ -17,6 +17,7 @@ import {
   Grid2x2,
   Layers3,
   Maximize2,
+  Paintbrush,
   Plus,
   Redo2,
   Save,
@@ -45,6 +46,7 @@ import { Dialog, Inspector, Timeline, Tool, Range } from "./controls";
 import { Character, type Options } from "./character";
 import { Publish, type Collection } from "./publish";
 import { Projects } from "./projects";
+import { BrushPanel } from "./brush-panel";
 import "./style.css";
 
 type Panel =
@@ -92,10 +94,15 @@ function App() {
     [light, expose] = useState(2.2),
     [settings, adjust] = useState(false);
   const [view, setView] = useState<Viewport>();
+  const [brushing, setBrush] = useState("");
   const canvas = useRef<HTMLCanvasElement>(null),
     running = useRef(false),
     pending = useRef<() => void>(() => {});
   const item = data?.pieces.find((p) => p.id === selected);
+  const editing = !!item?.visible && brushing === item.id;
+  useEffect(() => {
+    if (!editing) setBrush("");
+  }, [editing, selected]);
   const refs = useRef({ data, selected, view, panel });
   refs.current = { data, selected, view, panel };
   async function run(action: Action, viewport = view) {
@@ -601,22 +608,44 @@ function App() {
         )}
         {!panel && <div className="overlay">{status}</div>}
         <div className="viewLabel">
-          Drag to orbit · Scroll to zoom · Right drag to pan
+          {editing
+            ? "Drag to brush · Alt + drag to orbit · Esc to cancel"
+            : "Drag to orbit · Scroll to zoom · Right drag to pan"}
         </div>
       </section>
       <aside className="right">
         <div className="row between inspectorTitle">
           <h2>
             <SlidersHorizontal />
-            Inspector
+            {editing ? "Brush" : "Inspector"}
           </h2>
+          {item && (
+            <Tool
+              label="Sculpt and paint weights"
+              active={editing}
+              disabled={!item.visible || !!busy}
+              onPress={() => setBrush(editing ? "" : item.id)}
+            >
+              <Paintbrush />
+            </Tool>
+          )}
           {item && (
             <Tool label="Remove from wardrobe" onPress={() => show("remove")}>
               <Trash2 />
             </Tool>
           )}
         </div>
-        {item ? (
+        {item && editing ? (
+          <BrushPanel
+            key={item.id}
+            item={item}
+            view={view}
+            enabled={!busy && !panel}
+            close={() => setBrush("")}
+            run={run}
+            profile={data?.profile}
+          />
+        ) : item ? (
           <Inspector
             key={item.id}
             item={item}

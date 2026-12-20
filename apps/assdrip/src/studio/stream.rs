@@ -8,7 +8,11 @@ use std::collections::HashMap;
 fn invalid(message: &str) -> Error {
     Error::new("AD_PREVIEW", message)
 }
-pub(super) fn surface(mesh: &Mesh, points: &[DVec3]) -> Result<Vec<u8>> {
+pub(super) fn surface(
+    mesh: &Mesh,
+    points: &[DVec3],
+    frozen: Option<&std::collections::BTreeSet<usize>>,
+) -> Result<Vec<u8>> {
     if points.len() != mesh.positions.len() || mesh.faces.len() * 3 != mesh.corners.len() {
         return Err(invalid("Inconsistent display geometry."));
     }
@@ -31,7 +35,7 @@ pub(super) fn surface(mesh: &Mesh, points: &[DVec3]) -> Result<Vec<u8>> {
             .try_normalize()
             .unwrap_or_else(|| n.normalize_or_zero());
     }
-    let mut vertices: Vec<[f32; 11]> = Vec::new();
+    let mut vertices: Vec<[f32; 12]> = Vec::new();
     let mut indices: Vec<u32> = Vec::with_capacity(mesh.corners.len());
     let mut lookup = HashMap::<(u32, [u32; 2]), u32>::new();
     let mut ranges = vec![Vec::new(); mesh.slots as usize];
@@ -71,6 +75,7 @@ pub(super) fn surface(mesh: &Mesh, points: &[DVec3]) -> Result<Vec<u8>> {
                                 start as f32,
                                 len as f32,
                                 v.0 as f32,
+                                f32::from(frozen.is_some_and(|set| set.contains(&i))),
                             ]);
                             vertices.len() as u32 - 1
                         }),
@@ -83,7 +88,7 @@ pub(super) fn surface(mesh: &Mesh, points: &[DVec3]) -> Result<Vec<u8>> {
     }
     let mut bytes = Vec::new();
     let header = [
-        1u32,
+        2u32,
         vertices.len() as u32,
         indices.len() as u32,
         mesh.skin.influences.len() as u32,
@@ -131,16 +136,18 @@ mod tests {
         let samples = &job.clips[0].samples;
         let data = palette(samples, rig)?;
         for mesh in [&source.profile.body, &source.lods[0]] {
-            let stream = surface(mesh, &mesh.positions)?;
+            let stream = surface(mesh, &mesh.positions, Some(&[0].into()))?;
             let header: &[u32] = bytemuck::cast_slice(&stream[..20]);
             assert_eq!(header[2] as usize, mesh.faces.len() * 3);
             let start = (5 + header[4] as usize) * 4;
-            let end = start + 44 * header[1] as usize;
+            assert_eq!(header[0], 2);
+            let end = start + 48 * header[1] as usize;
             let influence: &[f32] = bytemuck::cast_slice(&stream[end + header[2] as usize * 4..]);
             for frame in [0, samples.frames() / 2, samples.frames() - 1] {
                 let target = mesh.deform(rig, samples.frame(frame).unwrap()).unwrap();
-                for vertex in bytemuck::cast_slice::<u8, f32>(&stream[start..end]).chunks_exact(11)
+                for vertex in bytemuck::cast_slice::<u8, f32>(&stream[start..end]).chunks_exact(12)
                 {
+                    assert_eq!(vertex[11], f32::from(vertex[10] == 0.));
                     let mut p = Vec3::ZERO;
                     for k in 0..vertex[9] as usize {
                         let off = 2 * (vertex[8] as usize + k);

@@ -734,6 +734,127 @@ pub fn interact(s: &mut Scene, ui: &Ui, response: &egui::Response, rect: Rect, m
     s.brushes = b;
 }
 
+/// Studio sends the three original point IDs and barycentric coordinates of
+/// each visible hit. GPU vertex order changes at UV seams and between slots.
+#[derive(serde::Deserialize, Clone)]
+pub(crate) struct Dab {
+    vertices: [u32; 3],
+    bary: [f64; 3],
+}
+#[derive(serde::Deserialize, Clone)]
+pub(crate) struct StudioStroke {
+    revision: u64,
+    tool: String,
+    radius: f64,
+    amount: f64,
+    weight: f64,
+    bone: usize,
+    delta: [f64; 3],
+    hits: Vec<Dab>,
+}
+pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<String> {
+    let g = s.edit.as_ref().ok_or_else(|| error("Choose a garment."))?;
+    let revision = g.history.revision;
+    let delta = DVec3::from_array(request.delta);
+    if revision.0 != request.revision || g.history.preview() || s.clip.is_some() {
+        return Err(error("The garment changed. Start a new stroke."));
+    }
+    if !(1.0..=250.).contains(&request.radius)
+        || !(0.1..=25.).contains(&request.amount)
+        || !(0.0..=1.).contains(&request.weight)
+        || !(1..=1024).contains(&request.hits.len())
+        || !delta.is_finite()
+        || delta.length() > 0.5
+    {
+        return Err(error("Invalid brush size or displacement."));
+    }
+    let (tool, mode, shape) = match request.tool.as_str() {
+        "move" => (Tool::Move, Paint::Target, Some(Shape::Move(delta))),
+        "inflate" => (
+            Tool::Inflate,
+            Paint::Target,
+            Some(Shape::Offset(request.amount * 0.001)),
+        ),
+        "deflate" => (
+            Tool::Deflate,
+            Paint::Target,
+            Some(Shape::Offset(-request.amount * 0.001)),
+        ),
+        "smooth" => (
+            Tool::Smooth,
+            Paint::Target,
+            Some(Shape::Smooth(request.weight)),
+        ),
+        "freeze" => (Tool::Freeze, Paint::Target, None),
+        "thaw" => (Tool::Thaw, Paint::Target, None),
+        "target" => (Tool::Paint, Paint::Target, None),
+        "add" => (Tool::Paint, Paint::Add, None),
+        "subtract" => (Tool::Paint, Paint::Subtract, None),
+        "blend" => (Tool::Paint, Paint::Smooth, None),
+        _ => return Err(error("Choose a brush.")),
+    };
+    let mesh = s.garment().unwrap();
+    if tool == Tool::Paint && (request.bone >= mesh.skin.bones as usize || mesh.skin.bones == 0) {
+        return Err(error("Transfer weights and select a bone first."));
+    }
+    let faces = &mesh.faces;
+    let base = s.garment_points.clone();
+    let patch = Patch::new(faces, &base);
+    let lookup: std::collections::HashMap<_, _> = faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.vertices.map(|v| v.0), i))
+        .collect();
+    let mut samples = BTreeMap::new();
+    let mut first = None;
+    for hit in request.hits {
+        let face = *lookup
+            .get(&hit.vertices)
+            .ok_or_else(|| error("The surface changed. Start a new stroke."))?;
+        let w = hit.bary;
+        if w.iter().any(|v| !(-1e-6..=1.000001).contains(v))
+            || (w.iter().sum::<f64>() - 1.).abs() > 1e-5
+        {
+            return Err(error("Invalid surface point."));
+        }
+        let tri = ad_geometry::triangle(&faces[face], &base);
+        let point = tri[0] * w[0] + tri[1] * w[1] + tri[2] * w[2];
+        first.get_or_insert(Contact {
+            face,
+            point,
+            normal: ad_geometry::area_vector(tri).normalize_or_zero(),
+            depth: 0.,
+        });
+        for (i, strength) in patch.footprint(&faces[face], point, &base, request.radius * 0.001) {
+            let sample = samples.entry(i).or_insert((0.0_f64, false));
+            sample.0 = sample.0.max(strength);
+        }
+    }
+    if let Some(action) = shape {
+        s.garment_points = patch.sculpt(&base, &samples, &g.history.current.frozen, action);
+    }
+    let stroke = Stroke {
+        patch,
+        start: Pos2::ZERO,
+        hit: first.unwrap(),
+        base,
+        revision,
+        samples,
+    };
+    let brush = Brushes {
+        tool,
+        mode,
+        weight: request.weight,
+        bone: request.bone,
+        ..Default::default()
+    };
+    let result = finish(s, &brush, stroke);
+    if result.is_err() {
+        s.seek(0)?;
+    }
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -805,6 +926,122 @@ mod tests {
         assert_eq!(scene.garment_points, points);
         Ok(())
     }
+    #[test]
+    fn studio_dabs_use_original_points_discard_stale_edits_and_replay() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/import/panel.obj");
+        let mut scene = Scene::import(&path, None)?;
+        let points = scene.garment_points.clone();
+        let vertices = scene
+            .garment()
+            .unwrap()
+            .faces
+            .last()
+            .unwrap()
+            .vertices
+            .map(|v| v.0);
+        let request = |rev, tool: &str| StudioStroke {
+            revision: rev,
+            tool: tool.into(),
+            radius: 20.,
+            amount: 1.,
+            weight: 0.5,
+            bone: 0,
+            delta: [0., 0., 0.0002],
+            hits: vec![
+                Dab {
+                    vertices,
+                    bary: [1., 0., 0.],
+                },
+                Dab {
+                    vertices,
+                    bary: [1., 0., 0.],
+                },
+            ],
+        };
+        let rev = |s: &Scene| s.edit.as_ref().unwrap().history.revision.0;
+        let old = rev(&scene);
+        for _ in 0..20 {
+            let r = rev(&scene);
+            apply_stroke(&mut scene, request(r, "move"))?;
+            assert_eq!(rev(&scene), r + 1);
+        }
+        let current = scene.garment_points.clone();
+        assert!(
+            (current[vertices[0] as usize].z - points[vertices[0] as usize].z - 0.004).abs()
+                < 1e-10
+        );
+        assert!(apply_stroke(&mut scene, request(old, "move")).is_err());
+        let mut invalid = request(rev(&scene), "move");
+        invalid.hits[1].vertices = [u32::MAX; 3];
+        assert!(apply_stroke(&mut scene, invalid).is_err());
+        assert_eq!(scene.garment_points, current);
+        for _ in 0..10 {
+            scene.edit.as_mut().unwrap().history.undo();
+        }
+        scene.seek(0)?;
+        assert_ne!(scene.garment_points, current);
+        for _ in 0..10 {
+            scene.edit.as_mut().unwrap().history.redo();
+        }
+        scene.seek(0)?;
+        assert_eq!(scene.garment_points, current);
+        for tool in ["freeze", "move"] {
+            let r = rev(&scene);
+            apply_stroke(&mut scene, request(r, tool))?;
+        }
+        assert_eq!(scene.garment_points, current);
+        Ok(())
+    }
+    #[test]
+    fn studio_paint_normalizes_and_rejects_an_invalid_bone() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut s = Scene::import(&root.join("vest.obj"), Some(p))?;
+        author::batch(
+            &mut s,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        let m = s.garment().unwrap();
+        let i = (0..m.positions.len())
+            .find(|&i| (0.25..0.75).contains(&weight_at(m, i, BoneId(0))))
+            .unwrap();
+        let face = m
+            .faces
+            .iter()
+            .find(|f| f.vertices.contains(&VertexId(i as u32)))
+            .unwrap();
+        let original = m.clone();
+        let dab = Dab {
+            vertices: face.vertices.map(|v| v.0),
+            bary: face.vertices.map(|v| f64::from(v.0 as usize == i)),
+        };
+        let mut stroke = StudioStroke {
+            revision: s.edit.as_ref().unwrap().history.revision.0,
+            tool: "target".into(),
+            radius: 10.,
+            amount: 1.,
+            bone: usize::MAX,
+            weight: 0.8,
+            delta: [0.; 3],
+            hits: vec![dab],
+        };
+        assert!(apply_stroke(&mut s, stroke.clone()).is_err());
+        assert_eq!(s.garment().unwrap().skin, original.skin);
+        stroke.bone = 0;
+        apply_stroke(&mut s, stroke)?;
+        ad_interchange::validate_mesh(s.garment().unwrap())?;
+        assert!((weight_at(s.garment().unwrap(), i, BoneId(0)) - 0.8).abs() < 1e-6);
+        assert_eq!(s.garment_points, original.positions);
+        s.edit.as_mut().unwrap().history.undo();
+        assert_eq!(s.garment().unwrap().skin, original.skin);
+        Ok(())
+    }
+
     #[test]
     fn drag_moves_only_front_badge_and_undo_restores_exact_shape() -> Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))

@@ -1,4 +1,6 @@
 import * as T from "three";
+import { paintSurface, type Options } from "./brush";
+import type { Action, Piece } from "./api";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
@@ -215,7 +217,32 @@ export class Viewport {
     );
     this.draw = true;
   }
+  private exitBrush?: () => void;
+  brush(
+    item: Piece,
+    opts: Options,
+    run: (a: Action) => void,
+    close: () => void,
+  ) {
+    this.seek(null);
+    const cleanup = paintSurface(
+      this.canvas,
+      this.camera,
+      this.layers,
+      item,
+      opts,
+      run,
+      close,
+      () => (this.draw = true),
+    );
+    this.exitBrush = close;
+    return () => {
+      this.exitBrush = undefined;
+      cleanup();
+    };
+  }
   seek(n: number | null) {
+    if (n !== null) this.exitBrush?.();
     this.time.playing = false;
     this.time.frame = Math.max(
       0,
@@ -228,6 +255,7 @@ export class Viewport {
   }
   toggle() {
     if (!this.pose.clip) return;
+    this.exitBrush?.();
     if (this.time.playing) {
       this.seek(Math.round(this.time.frame));
       return;
