@@ -415,6 +415,7 @@ mod tests {
         };
         s.layout.placement.degrees[2] = 15.;
         s.layout.placement.scale = 1.1;
+        s.layout.placement.factors = [1., 0.82, 1.05];
         s.layout.placement.translation_mm[0] = 10.;
         let doc = project.save(&s, false)?;
         let saved = fs::read(&doc)?;

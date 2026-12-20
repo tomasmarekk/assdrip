@@ -93,6 +93,27 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             *t = Default::default();
         }
     });
+    egui::CollapsingHeader::new("Scale by axis")
+        .default_open(t.factors != [1.; 3])
+        .show(ui, |ui| {
+            ui.weak("Local multipliers before rotation. Y controls height.");
+            ui.horizontal_wrapped(|ui| {
+                for (axis, value) in ["X", "Y", "Z"].into_iter().zip(&mut t.factors) {
+                    typing |= ui
+                        .add(
+                            egui::DragValue::new(value)
+                                .prefix(format!("{axis} "))
+                                .speed(0.001)
+                                .range(0.01..=100.)
+                                .max_decimals(6),
+                        )
+                        .has_focus();
+                }
+            });
+            if ui.small_button("Restore proportions").clicked() {
+                t.factors = [1.; 3];
+            }
+        });
     ui.horizontal(|ui| {
         ui.label("Target gap");
         typing |= ui

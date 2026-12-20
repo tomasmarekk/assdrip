@@ -95,6 +95,15 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let factors = if args.next_if(|s| s == "--stretch").is_some() {
+        Some(std::array::from_fn::<_, 3, _>(|_| {
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<f64>().ok())
+                .unwrap_or(f64::NAN)
+        }))
+    } else {
+        None
+    };
     let mut links = vec![];
     while args.next_if(|s| s == "--link").is_some() {
         let mut id = || {
@@ -224,6 +233,7 @@ fn main() -> eframe::Result {
                 app.install(Scene::import(&path, profile)?);
             }
             if placement.is_some()
+                || factors.is_some()
                 || !links.is_empty()
                 || fit
                 || transfer.is_some()
@@ -240,6 +250,17 @@ fn main() -> eframe::Result {
                         return Err("Expected --place scale x_mm y_mm z_mm".into());
                     }
                     edit.history.revision.0 += 1;
+                    scene.seek(0)?;
+                }
+                if let Some(factors) = factors {
+                    let g = scene.edit.as_mut().ok_or("Import a garment")?;
+                    let layout = &mut g.history.current;
+                    layout.placement.factors = factors;
+                    if !layout.valid(g.draft.parts.len()) {
+                        return Err("Expected --stretch x y z factors from 0.01 to 100".into());
+                    }
+                    layout.solved = None;
+                    g.history.revision.0 += 1;
                     scene.seek(0)?;
                 }
                 if !links.is_empty() {

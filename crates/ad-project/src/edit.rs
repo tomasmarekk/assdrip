@@ -16,6 +16,14 @@ pub struct Placement {
     pub translation_mm: [f64; 3],
     pub degrees: [f64; 3],
     pub scale: f64,
+    #[serde(default = "unit_factors", skip_serializing_if = "uniform")]
+    pub factors: [f64; 3],
+}
+fn unit_factors() -> [f64; 3] {
+    [1.; 3]
+}
+fn uniform(f: &[f64; 3]) -> bool {
+    *f == unit_factors()
 }
 impl Default for Placement {
     fn default() -> Self {
@@ -23,6 +31,7 @@ impl Default for Placement {
             translation_mm: [0.; 3],
             degrees: [0.; 3],
             scale: 1.,
+            factors: unit_factors(),
         }
     }
 }
@@ -30,7 +39,7 @@ impl Placement {
     pub fn matrix(&self, center: DVec3) -> DMat4 {
         let [x, y, z] = self.degrees.map(f64::to_radians);
         DMat4::from_scale_rotation_translation(
-            DVec3::splat(self.scale),
+            DVec3::from_array(self.factors) * self.scale,
             DQuat::from_euler(EulerRot::XYZ, x, y, z),
             center + DVec3::from_array(self.translation_mm) * 0.001,
         ) * DMat4::from_translation(-center)
@@ -79,6 +88,7 @@ impl Layout {
                     .chain(&p.degrees)
                     .all(|x| x.is_finite() && x.abs() < 1e9)
                     && (0.00001..=10000.).contains(&p.scale)
+                    && p.factors.iter().all(|v| (0.01..=100.).contains(v))
             })
     }
     pub fn apply(&self, mesh: &Mesh, ranges: &[std::ops::Range<usize>]) -> Vec<DVec3> {
