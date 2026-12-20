@@ -110,6 +110,7 @@ dependencies = [
  "bytemuck",
  "eframe",
  "glam",
+ "image",
  "rfd",
  "wgpu",
 ]

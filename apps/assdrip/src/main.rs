@@ -1,17 +1,614 @@
-use ad_interchange::load_job;
-use std::path::Path;
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let arg = std::env::args_os()
-        .nth(1)
-        .ok_or("Pass a manifest.json path")?;
-    let path = Path::new(&arg);
-    let job = load_job(path)?;
-    println!(
-        "{}  {}  {} sizes  {} clips",
-        job.meta["garment_slug"],
-        job.meta["mode"],
-        job.sources.len(),
-        job.clips.len()
-    );
-    Ok(())
+mod scene;
+mod viewport;
+use ad_interchange::{Error, Result, load_clip};
+use eframe::{
+    egui::{self, Align2, Color32, FontId, Key, PointerButton, RichText, Stroke, Ui, Vec2},
+    egui_wgpu::WgpuSetup,
+};
+use scene::Scene;
+use std::{
+    path::{Path, PathBuf},
+    time::Duration,
+};
+use viewport::{Camera, Renderer, screen};
+
+const AMBER: Color32 = Color32::from_rgb(255, 155, 80);
+const MINT: Color32 = Color32::from_rgb(109, 214, 190);
+const MUTED: Color32 = Color32::from_rgb(160, 168, 178);
+const PANEL: Color32 = Color32::from_rgb(27, 30, 34);
+const CANVAS: Color32 = Color32::from_rgb(21, 23, 26);
+const LINE: Color32 = Color32::from_rgb(51, 55, 60);
+
+fn main() -> eframe::Result {
+    let mut args = std::env::args_os().skip(1);
+    let initial = args.next().map(PathBuf::from).or_else(|| {
+        let sample = PathBuf::from("internal_docs/examples/fixed/manifest.json");
+        sample.is_file().then_some(sample)
+    });
+    let capture = if args.next().is_some_and(|s| s == "--snapshot") {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    let frame_index = args
+        .next()
+        .and_then(|i| i.to_str()?.parse().ok())
+        .unwrap_or_default();
+    let mut options = eframe::NativeOptions {
+        renderer: eframe::Renderer::Wgpu,
+        depth_buffer: 32,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1340., 810.])
+            .with_min_inner_size([820., 580.]),
+        ..Default::default()
+    };
+    if let WgpuSetup::CreateNew(config) = &mut options.wgpu_options.wgpu_setup {
+        config.instance_descriptor.backends = wgpu::Backends::DX12;
+    }
+    eframe::run_native(
+        "AssDrip",
+        options,
+        Box::new(move |cc| {
+            let rs = cc.wgpu_render_state.as_ref().ok_or("wgpu is unavailable")?;
+            let info = rs.adapter.get_info();
+            if info.backend != wgpu::Backend::Dx12 {
+                return Err("DirectX 12 is required".into());
+            }
+            eprintln!("AssDrip  {:?}  {}", info.backend, info.name);
+            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            cc.egui_ctx.global_style_mut(|s| {
+                s.visuals.panel_fill = PANEL;
+                s.visuals.window_fill = PANEL;
+                s.visuals.extreme_bg_color = CANVAS;
+                s.visuals.widgets.noninteractive.bg_stroke = Stroke::new(1., LINE);
+                s.visuals.widgets.noninteractive.fg_stroke.color = Color32::from_gray(228);
+                s.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(43, 47, 54);
+                s.visuals.selection.bg_fill = Color32::from_rgb(113, 64, 31);
+                s.visuals.selection.stroke = Stroke::new(1., AMBER);
+                s.spacing.item_spacing = Vec2::new(8., 8.);
+                s.spacing.button_padding = Vec2::new(10., 6.);
+                s.spacing.interact_size.y = 26.;
+            });
+            let mut app = Editor {
+                scene: None,
+                renderer: Renderer::new(rs),
+                camera: Camera::default(),
+                gpu: info.name,
+                message: String::new(),
+                wire: false,
+                grid: true,
+                marker: true,
+                playing: false,
+                speed: 1.,
+                looping: true,
+                progress: 0.,
+                capture,
+                passes: 0,
+            };
+            if let Some(path) = initial {
+                if app.capture.is_some() {
+                    app.open(&path)?;
+                    app.scene.as_mut().unwrap().seek(frame_index)?;
+                } else {
+                    app.try_open(&path)
+                }
+            }
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+struct Editor {
+    scene: Option<Scene>,
+    renderer: Renderer,
+    camera: Camera,
+    gpu: String,
+    message: String,
+    wire: bool,
+    grid: bool,
+    marker: bool,
+    playing: bool,
+    speed: f64,
+    looping: bool,
+    progress: f64,
+    capture: Option<PathBuf>,
+    passes: u32,
+}
+fn panel() -> egui::Frame {
+    egui::Frame::new().fill(PANEL).inner_margin(16)
+}
+fn caption(ui: &mut Ui, label: &str) {
+    ui.label(RichText::new(label).size(11.).strong().color(MUTED));
+}
+fn section(ui: &mut Ui) {
+    ui.add_space(6.);
+    ui.separator();
+    ui.add_space(6.);
+}
+fn choose_file() -> Option<PathBuf> {
+    rfd::FileDialog::new()
+        .add_filter("AssDrip JSON", &["json"])
+        .pick_file()
+}
+
+impl Editor {
+    fn open(&mut self, path: &Path) -> Result<()> {
+        let scene = Scene::open(path)?;
+        self.camera = scene.camera();
+        self.scene = Some(scene);
+        self.playing = false;
+        self.progress = 0.;
+        self.message.clear();
+        Ok(())
+    }
+    fn try_open(&mut self, path: &Path) {
+        if let Err(e) = self.open(path) {
+            self.message = e.to_string()
+        }
+    }
+    fn add_clip(&mut self, path: &Path) -> Result<()> {
+        let s = self
+            .scene
+            .as_mut()
+            .ok_or_else(|| Error::new("AD_PROFILE_MISMATCH", "Open a body first"))?;
+        if s.garment.as_ref().is_some_and(|m| m.skin.bones == 0) {
+            return Err(Error::new(
+                "AD_SKIN",
+                "Transfer weights before previewing motion",
+            ));
+        }
+        let clip = load_clip(path, &s.profile)?;
+        let old = s.clip.replace(clip);
+        if let Err(e) = s.seek(0) {
+            s.clip = old;
+            return Err(e);
+        }
+        self.playing = false;
+        self.progress = 0.;
+        self.message.clear();
+        Ok(())
+    }
+    fn header(&mut self, ui: &mut Ui) {
+        ui.horizontal_centered(|ui| {
+            ui.label(RichText::new("AssDrip").size(23.).strong().color(AMBER));
+            ui.separator();
+            if ui.button("Open job").clicked()
+                && let Some(p) = choose_file()
+            {
+                self.try_open(&p)
+            }
+            if ui
+                .button("Import My MetaHuman")
+                .on_hover_text("Select a captured Full Body profile.json")
+                .clicked()
+                && let Some(p) = choose_file()
+            {
+                self.try_open(&p)
+            }
+            if let Some(s) = &self.scene {
+                ui.separator();
+                ui.strong(if s.clip.is_some() {
+                    "Motion"
+                } else {
+                    "Reference"
+                });
+                if s.profile.meta["origin"] == "synthetic" {
+                    ui.colored_label(AMBER, "Synthetic  /  Read only");
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.colored_label(MUTED, "Parametric Outfit");
+            });
+        });
+    }
+    fn tree(&mut self, ui: &mut Ui) {
+        caption(ui, "SCENE");
+        if let Some(s) = &mut self.scene {
+            ui.add_space(4.);
+            s.dirty |= ui.checkbox(&mut s.body_visible, "Full Body").changed();
+            ui.weak(format!("{} triangles", s.profile.body.faces.len()));
+            if let Some(g) = &s.garment {
+                s.dirty |= ui
+                    .checkbox(
+                        &mut s.garment_visible,
+                        RichText::new(&s.garment_name).color(AMBER),
+                    )
+                    .changed();
+                ui.weak(format!("{} triangles", g.faces.len()));
+            }
+            section(ui);
+        }
+        caption(ui, "BODY PRESETS");
+        ui.label("MetaHuman Creator");
+        if ui.button("Open local profile").clicked()
+            && let Some(p) = choose_file()
+        {
+            self.try_open(&p)
+        }
+        for count in [2, 4] {
+            ui.label(format!("Epic Set of {count}"));
+            ui.weak("Not connected");
+        }
+        section(ui);
+        caption(ui, "VIEW");
+        ui.checkbox(&mut self.wire, "Wireframe");
+        ui.checkbox(&mut self.grid, "Floor grid");
+        ui.checkbox(&mut self.marker, "Vertex marker");
+        ui.checkbox(&mut self.camera.ortho, "Orthographic");
+        if ui.button("Frame all    Home").clicked()
+            && let Some(s) = &self.scene
+        {
+            self.camera = s.camera();
+        }
+    }
+    fn inspector(&mut self, ui: &mut Ui) {
+        caption(ui, "INSPECTOR");
+        let Some(s) = &mut self.scene else {
+            ui.label("Open a manifest or a body profile.");
+            return;
+        };
+        ui.heading(if s.garment.is_some() {
+            &s.garment_name
+        } else {
+            "Full Body"
+        });
+        let max = s.points().len() - 1;
+        ui.horizontal(|ui| {
+            ui.label("Vertex");
+            ui.add(egui::DragValue::new(&mut s.vertex).range(0..=max));
+            ui.weak(format!("/ {max}"));
+        });
+        let p = s.points()[s.vertex] * 1000.;
+        for (axis, value) in [("X", p.x), ("Y", p.y), ("Z", p.z)] {
+            ui.horizontal(|ui| {
+                ui.colored_label(MUTED, axis);
+                ui.monospace(format!("{value:>11.4}  mm"));
+            });
+        }
+        section(ui);
+        let mesh = s.garment.as_ref().unwrap_or(&s.profile.body);
+        caption(ui, "BONE WEIGHTS");
+        if mesh.skin.bones == 0 {
+            ui.label("Static source. Transfer weights to preview motion.");
+        }
+        if let Some(weights) = mesh.skin.at(ad_domain::VertexId(s.vertex as u32)) {
+            for w in weights {
+                ui.label(&s.profile.rig.0[w.bone.0 as usize].name);
+                ui.add(
+                    egui::ProgressBar::new(w.weight)
+                        .fill(Color32::from_rgb(49, 109, 99))
+                        .text(format!("{:.2} %", 100. * w.weight)),
+                );
+            }
+        }
+        section(ui);
+        caption(ui, "SOURCE");
+        ui.label(s.profile.meta["source_mesh"].as_str().unwrap_or_default());
+        ui.weak(format!("{} bones  /  LOD 0", s.profile.rig.0.len()));
+        if ui.button("Load motion clip").clicked()
+            && let Some(path) = choose_file()
+            && let Err(e) = self.add_clip(&path)
+        {
+            self.message = e.to_string();
+        }
+        section(ui);
+        caption(ui, "UNREAL ENGINE");
+        ui.weak("Detached");
+        if self
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.profile.meta["origin"] == "synthetic")
+        {
+            ui.label("Native export is disabled for synthetic data.");
+        }
+    }
+    fn motion(&mut self, ui: &mut Ui) {
+        let Some(s) = &mut self.scene else { return };
+        let Some(clip) = &s.clip else { return };
+        let last = clip.samples.frames() - 1;
+        let mut i = s.index;
+        let keys = !ui.ctx().egui_wants_keyboard_input();
+        let pressed = |key| keys && ui.ctx().input(|inp| inp.key_pressed(key));
+        let (play, prev, next) = (
+            pressed(Key::Space),
+            pressed(Key::Comma),
+            pressed(Key::Period),
+        );
+        ui.horizontal(|ui| {
+            ui.strong(&clip.id.0);
+            ui.weak(format!(
+                "{:.2} fps",
+                clip.samples.rate_num as f64 / clip.samples.rate_den as f64
+            ));
+            ui.separator();
+            if ui.button("Previous").clicked() || prev {
+                i = i.saturating_sub(1);
+                self.playing = false;
+            }
+            if ui
+                .button(RichText::new(if self.playing { "Pause" } else { "Play" }).color(AMBER))
+                .clicked()
+                || play
+            {
+                self.playing = !self.playing;
+                if self.playing && i == last {
+                    i = 0
+                }
+                self.progress = 0.;
+            }
+            if ui.button("Next").clicked() || next {
+                i = (i + 1).min(last);
+                self.playing = false;
+            }
+            ui.checkbox(&mut self.looping, "Loop");
+            for speed in [0.25, 0.5, 1., 2.] {
+                ui.selectable_value(&mut self.speed, speed, format!("{speed}×"));
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.monospace(format!("{i:03} / {last:03}"));
+            ui.spacing_mut().slider_width = (ui.available_width() - 100.).max(60.);
+            if ui
+                .add(
+                    egui::Slider::new(&mut i, 0..=last)
+                        .show_value(false)
+                        .trailing_fill(true),
+                )
+                .changed()
+            {
+                self.playing = false;
+            }
+            ui.monospace(format!("{:.3} s", clip.samples.seconds(i)));
+        });
+        if self.playing {
+            let dt = ui.input(|inp| inp.stable_dt).min(0.1);
+            self.progress += dt as f64 * self.speed * clip.samples.rate_num as f64
+                / clip.samples.rate_den as f64;
+            i += self.progress.floor() as usize;
+            self.progress = self.progress.fract();
+            if i > last {
+                if self.looping {
+                    i %= last + 1
+                } else {
+                    i = last;
+                    self.playing = false
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+        if i != s.index
+            && let Err(e) = s.seek(i)
+        {
+            self.message = e.to_string();
+            self.playing = false;
+        }
+    }
+    fn viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
+        let Some(s) = &mut self.scene else {
+            ui.centered_and_justified(|ui| ui.heading("Drop a manifest.json or profile.json here"));
+            return;
+        };
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        if !rect.is_positive() {
+            return;
+        }
+        let c = &mut self.camera;
+        if !ui.ctx().egui_wants_keyboard_input() {
+            ui.input(|k| {
+                if k.key_pressed(Key::Home) || k.key_pressed(Key::F) {
+                    *c = s.camera()
+                }
+                if k.key_pressed(Key::Num5) {
+                    c.ortho = !c.ortho
+                }
+                for (key, yaw, pitch) in [
+                    (Key::Num1, 0., 0.),
+                    (Key::Num3, std::f32::consts::FRAC_PI_2, 0.),
+                    (Key::Num7, 0., std::f32::consts::FRAC_PI_2),
+                ] {
+                    if k.key_pressed(key) {
+                        c.yaw = yaw
+                            + if k.modifiers.ctrl {
+                                std::f32::consts::PI
+                            } else {
+                                0.
+                            };
+                        c.pitch = if k.modifiers.ctrl { -pitch } else { pitch };
+                    }
+                }
+            });
+        }
+        let delta = response.drag_delta();
+        if response.dragged_by(PointerButton::Primary) {
+            c.yaw -= delta.x * 0.009;
+            c.pitch = (c.pitch + delta.y * 0.009).clamp(-1.57, 1.57);
+        }
+        if response.dragged_by(PointerButton::Middle) {
+            c.pan += delta;
+        }
+        if response.hovered() || response.dragged() {
+            let scroll = ui.input(|k| k.smooth_scroll_delta.y);
+            let drag = if response.dragged_by(PointerButton::Secondary) {
+                -delta.y
+            } else {
+                0.
+            };
+            c.zoom = (c.zoom * (scroll * 0.003 + drag * 0.01).exp()).clamp(0.1, 25.);
+        }
+        let rs = frame.wgpu_render_state().unwrap();
+        let (proj, view) = c.matrices(rect);
+        let m = proj * view;
+        let painter = ui.painter_at(rect);
+        if self.grid {
+            let floor = s
+                .profile
+                .body
+                .positions
+                .iter()
+                .map(|p| p.y as f32)
+                .fold(f32::INFINITY, f32::min);
+            let unit = c.span / 8.;
+            for i in -12..=12 {
+                for swap in [true, false] {
+                    let a = i as f32 * unit;
+                    let grid = |b| {
+                        if swap {
+                            glam::Vec3::new(a, floor, b)
+                        } else {
+                            glam::Vec3::new(b, floor, a)
+                        }
+                    };
+                    let from = grid(-12. * unit);
+                    let to = grid(12. * unit);
+                    if (m * from.extend(1.)).w > 0. && (m * to.extend(1.)).w > 0. {
+                        painter.line_segment(
+                            [screen(rect, m, from), screen(rect, m, to)],
+                            Stroke::new(
+                                1.,
+                                if i == 0 {
+                                    LINE
+                                } else {
+                                    Color32::from_rgb(34, 37, 41)
+                                },
+                            ),
+                        );
+                    }
+                }
+            }
+        }
+        if s.dirty {
+            self.renderer.upload(rs, s.objects());
+            s.dirty = false;
+        }
+        self.renderer
+            .draw(rs, &painter, rect, (proj, view), self.wire);
+        if self.marker
+            && if s.garment.is_some() {
+                s.garment_visible
+            } else {
+                s.body_visible
+            }
+        {
+            let pos = screen(rect, m, s.points()[s.vertex].as_vec3());
+            painter.circle_filled(pos, 5., MINT);
+            painter.circle_stroke(pos, 8., Stroke::new(1., MINT));
+            painter.text(
+                pos + Vec2::new(12., -8.),
+                Align2::LEFT_BOTTOM,
+                format!("V{}", s.vertex),
+                FontId::monospace(13.),
+                MINT,
+            );
+        }
+        let label = if s.clip.is_some() {
+            "LBS PREVIEW"
+        } else {
+            "REFERENCE"
+        };
+        painter.text(
+            rect.left_top() + Vec2::splat(18.),
+            Align2::LEFT_TOP,
+            label,
+            FontId::monospace(13.),
+            MINT,
+        );
+        painter.text(
+            rect.right_top() + Vec2::new(-18., 18.),
+            Align2::RIGHT_TOP,
+            if c.ortho {
+                "ORTHO   /   mm"
+            } else {
+                "PERSP   /   mm"
+            },
+            FontId::monospace(12.),
+            MUTED,
+        );
+        painter.text(
+            rect.center_bottom() - Vec2::new(0., 18.),
+            Align2::CENTER_BOTTOM,
+            "Drag to orbit     •     Middle drag to pan     •     Scroll to zoom",
+            FontId::proportional(13.),
+            MUTED,
+        );
+    }
+}
+impl eframe::App for Editor {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
+            self.try_open(&path)
+        }
+        let width = ui.available_width();
+        egui::Panel::top("header")
+            .exact_size(62.)
+            .frame(panel())
+            .show(ui, |ui| self.header(ui));
+        egui::Panel::bottom("status")
+            .exact_size(42.)
+            .frame(egui::Frame::new().fill(PANEL).inner_margin(8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(MINT, "DX12");
+                    ui.weak(&self.gpu);
+                    ui.separator();
+                    if self.message.is_empty() {
+                        ui.weak("Local preview    /    UE verification pending");
+                    } else if ui.button("Dismiss").clicked() {
+                        self.message.clear()
+                    } else {
+                        ui.colored_label(AMBER, &self.message);
+                    }
+                });
+            });
+        if self.scene.as_ref().is_some_and(|s| s.clip.is_some()) {
+            egui::Panel::bottom("motion")
+                .exact_size(100.)
+                .frame(panel())
+                .show(ui, |ui| self.motion(ui));
+        }
+        if width > 1050. {
+            egui::Panel::left("scene")
+                .exact_size(218.)
+                .frame(panel())
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| self.tree(ui));
+                });
+        }
+        egui::Panel::right("inspect")
+            .exact_size(266.)
+            .frame(panel())
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| {
+                    if width <= 1050. {
+                        ui.collapsing("Scene", |ui| self.tree(ui));
+                    }
+                    self.inspector(ui);
+                });
+            });
+        egui::CentralPanel::default()
+            .frame(egui::Frame::new().fill(CANVAS))
+            .show(ui, |ui| self.viewport(ui, frame));
+        if self.capture.is_some() {
+            self.passes += 1;
+            ui.ctx().request_repaint_after(Duration::from_millis(32));
+            if self.passes >= 4
+                && let Some(path) = self.capture.take()
+            {
+                let ctx = ui.ctx().clone();
+                ui.ctx().request_screenshot(move |pixels| {
+                    use image::ImageEncoder;
+                    let file = std::fs::File::create_new(&path).expect("New snapshot path");
+                    image::codecs::png::PngEncoder::new(file)
+                        .write_image(
+                            pixels.as_raw(),
+                            pixels.width() as u32,
+                            pixels.height() as u32,
+                            image::ExtendedColorType::Rgba8,
+                        )
+                        .expect("Save snapshot");
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                });
+            }
+        }
+    }
 }

@@ -16,3 +16,4 @@ eframe = { version = "0.38", default-features = false, features = ["wgpu_no_defa
 wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }

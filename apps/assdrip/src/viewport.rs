@@ -1,0 +1,252 @@
+use ad_domain::Mesh;
+use eframe::{
+    egui::{self, Pos2, Rect, Vec2},
+    egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState},
+};
+use glam::{DVec3, Mat4, Quat, Vec3};
+use wgpu::util::DeviceExt;
+
+pub struct Camera {
+    pub yaw: f32,
+    pub pitch: f32,
+    pub zoom: f32,
+    pub pan: Vec2,
+    pub center: Vec3,
+    pub span: f32,
+    pub ortho: bool,
+}
+impl Default for Camera {
+    fn default() -> Self {
+        Self {
+            yaw: 0.45,
+            pitch: 0.26,
+            zoom: 1.,
+            pan: Vec2::ZERO,
+            center: Vec3::ZERO,
+            span: 1.,
+            ortho: false,
+        }
+    }
+}
+impl Camera {
+    pub fn frame<'a>(points: impl Iterator<Item = &'a DVec3>) -> Self {
+        let (lo, hi) = points.fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(lo, hi), &p| (lo.min(p), hi.max(p)),
+        );
+        Self {
+            center: ((lo + hi) * 0.5).as_vec3(),
+            span: (hi - lo).max_element().max(0.001) as f32,
+            ..Self::default()
+        }
+    }
+    pub fn matrices(&self, rect: Rect) -> (Mat4, Mat4) {
+        let aspect = rect.aspect_ratio();
+        let size = self.span * 1.52 / aspect.min(1.);
+        let h = size / self.zoom;
+        let rotation = Quat::from_rotation_y(self.yaw) * Quat::from_rotation_x(-self.pitch);
+        let target =
+            self.center + rotation * Vec3::new(-self.pan.x, self.pan.y, 0.) * (h / rect.height());
+        let distance = if self.ortho { size * 2. } else { h * 1.6 };
+        let view =
+            Mat4::from_rotation_translation(rotation, target + rotation * Vec3::Z * distance)
+                .inverse();
+        let projection = if self.ortho {
+            glam::camera::rh::proj::directx::orthographic(
+                -h * aspect / 2.,
+                h * aspect / 2.,
+                -h / 2.,
+                h / 2.,
+                0.001 * size,
+                50. * size,
+            )
+        } else {
+            glam::camera::rh::proj::directx::perspective(
+                2. * (0.5_f32 / 1.6).atan(),
+                aspect,
+                0.001 * size,
+                50. * size,
+            )
+        };
+        (projection, view)
+    }
+}
+pub fn screen(rect: Rect, m: Mat4, p: Vec3) -> Pos2 {
+    let q = m.project_point3(p);
+    rect.center() + 0.5 * Vec2::new(rect.width() * q.x, -rect.height() * q.y)
+}
+
+pub struct Renderer {
+    pipeline: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+    camera: wgpu::Buffer,
+    vertices: wgpu::Buffer,
+    count: u32,
+    linear: bool,
+}
+impl Renderer {
+    pub fn new(rs: &RenderState) -> Self {
+        let device = &rs.device;
+        let shader = device.create_shader_module(wgpu::include_wgsl!("surface.wgsl"));
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("Garment viewport"),
+            layout: None,
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vertex"),
+                compilation_options: Default::default(),
+                buffers: &[Some(wgpu::VertexBufferLayout {
+                    array_stride: 24,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                })],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fragment"),
+                targets: &[Some(rs.target_format.into())],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: wgpu::TextureFormat::Depth32Float,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::Less),
+                stencil: Default::default(),
+                bias: Default::default(),
+            }),
+        });
+        let camera = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Camera"),
+            size: 144,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: camera.as_entire_binding(),
+            }],
+        });
+        let vertices = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: 24,
+            usage: wgpu::BufferUsages::VERTEX,
+            mapped_at_creation: false,
+        });
+        Self {
+            pipeline,
+            camera,
+            group,
+            vertices,
+            count: 0,
+            linear: rs.target_format.is_srgb(),
+        }
+    }
+    pub fn upload<'a>(
+        &mut self,
+        rs: &RenderState,
+        objects: impl Iterator<Item = (&'a Mesh, &'a [DVec3], [f32; 3])>,
+    ) {
+        let mut data = Vec::<[[f32; 3]; 2]>::new();
+        for (mesh, points, color) in objects {
+            data.reserve(mesh.faces.len() * 3);
+            for f in &mesh.faces {
+                for id in f.vertices {
+                    data.push([points[id.0 as usize].as_vec3().to_array(), color]);
+                }
+            }
+        }
+        self.count = data.len() as u32;
+        if self.count > 0 {
+            self.vertices = rs
+                .device
+                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                    label: Some("Scene vertices"),
+                    usage: wgpu::BufferUsages::VERTEX,
+                    contents: bytemuck::cast_slice(&data),
+                });
+        }
+    }
+    pub fn draw(
+        &self,
+        rs: &RenderState,
+        painter: &egui::Painter,
+        rect: Rect,
+        matrices: (Mat4, Mat4),
+        wire: bool,
+    ) {
+        if self.count == 0 {
+            return;
+        }
+        let mut uniforms = [0_f32; 36];
+        uniforms[..16].copy_from_slice(&matrices.0.to_cols_array());
+        uniforms[16..32].copy_from_slice(&matrices.1.to_cols_array());
+        uniforms[32] = u8::from(wire) as f32;
+        uniforms[33] = u8::from(self.linear) as f32;
+        rs.queue
+            .write_buffer(&self.camera, 0, bytemuck::cast_slice(&uniforms));
+        painter.add(Callback::new_paint_callback(
+            rect,
+            Draw {
+                pipeline: self.pipeline.clone(),
+                group: self.group.clone(),
+                vertices: self.vertices.clone(),
+                count: self.count,
+            },
+        ));
+    }
+}
+
+struct Draw {
+    pipeline: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+    vertices: wgpu::Buffer,
+    count: u32,
+}
+impl CallbackTrait for Draw {
+    fn paint(
+        &self,
+        _: egui::PaintCallbackInfo,
+        pass: &mut wgpu::RenderPass<'static>,
+        _: &CallbackResources,
+    ) {
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.set_vertex_buffer(0, self.vertices.slice(..));
+        pass.draw(0..self.count, 0..1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn orbit_and_zoom_keep_the_target_centered() {
+        let rect = Rect::from_min_size(Pos2::new(220., 62.), Vec2::new(820., 550.));
+        for ortho in [false, true] {
+            let mut c = Camera {
+                ortho,
+                center: Vec3::new(0., 1.2, 0.),
+                ..Default::default()
+            };
+            for yaw in [0., 1.5, std::f32::consts::PI] {
+                c.yaw = yaw;
+                let projected = |cam: &Camera| {
+                    let (p, v) = cam.matrices(rect);
+                    assert!(screen(rect, p * v, c.center).distance(rect.center()) < 0.001);
+                    assert!((0.0..1.0).contains(&(p * v).project_point3(c.center).z));
+                    screen(rect, p * v, c.center + Vec3::Y * 0.1).distance(rect.center())
+                };
+                let base = projected(&c);
+                let zoom = Camera { zoom: 2., ..c };
+                assert!(projected(&zoom) > base * 1.9);
+            }
+        }
+    }
+}
