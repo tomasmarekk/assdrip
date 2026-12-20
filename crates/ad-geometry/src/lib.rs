@@ -1,5 +1,6 @@
 //! Double precision spatial queries and authoring in metres.
 pub mod brush;
+pub mod contact;
 mod solve;
 use ad_domain::{Face, FaceId, Mesh};
 use glam::DVec3;
@@ -15,6 +16,8 @@ pub enum Failure {
     InvalidInput,
     NoConvergence,
     EmptySurface,
+    PairLimit,
+    CollapsedFace(FaceId),
     Unassigned(Vec<usize>),
 }
 pub type Result<T> = std::result::Result<T, Failure>;
@@ -180,6 +183,7 @@ impl Node {
 }
 pub struct Surface<'a> {
     mesh: &'a Mesh,
+    points: std::borrow::Cow<'a, [DVec3]>,
     order: Vec<usize>,
     nodes: Vec<Node>,
     boundary: Vec<[bool; 3]>,
@@ -225,6 +229,7 @@ impl<'a> Surface<'a> {
             .collect();
         let mut s = Self {
             mesh,
+            points: std::borrow::Cow::Borrowed(&mesh.positions),
             order,
             boundary,
             nodes: vec![],
@@ -288,7 +293,7 @@ impl<'a> Surface<'a> {
             return;
         }
         for &i in &self.order[n.range.clone()] {
-            let t = triangle(&self.mesh.faces[i], &self.mesh.positions);
+            let t = triangle(&self.mesh.faces[i], &self.points);
             let bary = project(t, p);
             let point = t[0] * bary.x + t[1] * bary.y + t[2] * bary.z;
             let distance = point.distance(p);
@@ -300,7 +305,10 @@ impl<'a> Surface<'a> {
                 .iter()
                 .map(|c| c.normal.as_dvec3())
                 .sum::<DVec3>();
-            if normal.dot(reference) < 0. {
+            // Corner normals belong to the bind pose. Orient against the same
+            // winding there, including after a rotation through 90 degrees.
+            let bind = triangle(&self.mesh.faces[i], &self.mesh.positions);
+            if area_vector(bind).dot(reference) < 0. {
                 normal = -normal;
             }
             let mut ambiguous = (0..3).any(|k| bary[k] < 1e-8 && self.boundary[i][k]);

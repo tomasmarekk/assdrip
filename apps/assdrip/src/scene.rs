@@ -30,11 +30,12 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub audit: crate::scan::Audit,
     pub brushes: crate::brushes::Brushes,
     pub work: crate::author::Workbench,
     pub profile: Option<Arc<Profile>>,
     pub edit: Option<Garment>,
-    job_mesh: Option<Mesh>,
+    pub job_mesh: Option<Arc<Mesh>>,
     pub garment_name: String,
     pub clip: Option<Arc<Clip>>,
     pub index: usize,
@@ -65,7 +66,7 @@ impl Scene {
                     .as_ref()
                     .map_or(&e.draft.mesh, |m| m.0.as_ref())
             })
-            .or(self.job_mesh.as_ref())
+            .or(self.job_mesh.as_deref())
     }
     pub fn open(path: &Path) -> Result<Self> {
         if path
@@ -172,10 +173,11 @@ impl Scene {
             .map_or(0, |m| 32.min(m.positions.len() - 1));
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
+            audit: Default::default(),
             work: Default::default(),
             brushes: Default::default(),
             profile,
-            job_mesh,
+            job_mesh: job_mesh.map(Arc::new),
             edit,
             garment_name,
             clip,
@@ -226,7 +228,7 @@ impl Scene {
             }
         } else {
             self.job_mesh
-                .as_ref()
+                .as_deref()
                 .map(positions)
                 .transpose()?
                 .unwrap_or_default()

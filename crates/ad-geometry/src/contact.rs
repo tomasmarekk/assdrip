@@ -1,0 +1,466 @@
+//! Full resolution body–garment checks. All internal distances are metres.
+//! A local signed sample is only evidence near a reliably oriented surface.
+//! Neither that sample nor the area of affected faces represents a volume.
+use super::*;
+use ad_domain::{Skeleton, VertexId};
+use glam::DMat4;
+
+const TOUCH: f64 = 1e-8;
+const PAIR_LIMIT: usize = 4_000_000;
+type Tri = [DVec3; 3];
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum Kind {
+    Nearby,
+    Touch,
+    Crossing,
+    Inside,
+}
+#[derive(Debug, Copy, Clone)]
+pub struct Finding {
+    pub garment: FaceId,
+    pub body: FaceId,
+    pub vertex: VertexId,
+    pub kind: Kind,
+}
+#[derive(Debug, Default, Clone)]
+pub struct Report {
+    pub crossings: usize,
+    pub touches: usize,
+    pub nearby: usize,
+    pub faces: usize,
+    pub percent: f64,
+    pub depth_mm: f64,
+    pub minimum_mm: f64,
+    pub unknown: usize,
+    pub stretch: f64,
+    pub focus: Option<Finding>,
+}
+impl Report {
+    pub fn worse_than(&self, other: &Self) -> bool {
+        self.depth_mm
+            .total_cmp(&other.depth_mm)
+            .then(self.crossings.cmp(&other.crossings))
+            .then(self.touches.cmp(&other.touches))
+            .then(self.percent.total_cmp(&other.percent))
+            .then(other.minimum_mm.total_cmp(&self.minimum_mm))
+            .is_gt()
+    }
+}
+
+// Clip a triangle to the plane through the other. When it straddles the
+// plane, project the intersection segment onto their common line.
+fn slice(t: Tri, origin: DVec3, n: DVec3, line: DVec3) -> Option<(f64, f64)> {
+    let d = t.map(|p| (p - origin).dot(n));
+    if !d.iter().any(|&v| v < -TOUCH) || !d.iter().any(|&v| v > TOUCH) {
+        return None;
+    }
+    let mut lo = f64::INFINITY;
+    let mut hi = f64::NEG_INFINITY;
+    for i in 0..3 {
+        let j = (i + 1) % 3;
+        if (d[i] < 0.) != (d[j] < 0.) {
+            let v = t[i].lerp(t[j], d[i] / (d[i] - d[j])).dot(line);
+            lo = lo.min(v);
+            hi = hi.max(v);
+        }
+    }
+    Some((lo, hi))
+}
+fn crosses(a: Tri, b: Tri) -> bool {
+    let na = area_vector(a).normalize();
+    let nb = area_vector(b).normalize();
+    let Some(line) = na.cross(nb).try_normalize() else {
+        return false;
+    };
+    let Some((lo, hi)) = slice(a, b[0], nb, line) else {
+        return false;
+    };
+    let Some((l, h)) = slice(b, a[0], na, line) else {
+        return false;
+    };
+    hi.min(h) - lo.max(l) > TOUCH
+}
+
+fn segment_distance_sq(p: DVec3, q: DVec3, a: DVec3, b: DVec3) -> f64 {
+    let u = q - p;
+    let v = b - a;
+    let w = p - a;
+    let uu = u.dot(u);
+    let uv = u.dot(v);
+    let vv = v.dot(v);
+    let uw = u.dot(w);
+    let vw = v.dot(w);
+    let det = u.cross(v).length_squared();
+    let mut s = if det > 1e-24 * uu * vv {
+        ((uv * vw - vv * uw) / det).clamp(0., 1.)
+    } else {
+        0.
+    };
+    let t = (uv * s + vw) / vv;
+    if t < 0. {
+        s = (-uw / uu).clamp(0., 1.);
+    } else if t > 1. {
+        s = ((uv - uw) / uu).clamp(0., 1.);
+    }
+    (w + u * s - v * t.clamp(0., 1.)).length_squared()
+}
+
+fn closest(t: Tri, p: DVec3) -> DVec3 {
+    let b = project(t, p);
+    t[0] * b.x + t[1] * b.y + t[2] * b.z
+}
+/// Coplanar overlap has a contained vertex or overlapping/intersecting edges.
+fn pair(a: Tri, b: Tri) -> (Kind, f64) {
+    if crosses(a, b) {
+        return (Kind::Crossing, 0.);
+    }
+    let mut best = f64::INFINITY;
+    for i in 0..3 {
+        best = best
+            .min(a[i].distance_squared(closest(b, a[i])))
+            .min(b[i].distance_squared(closest(a, b[i])));
+        for j in 0..3 {
+            best = best.min(segment_distance_sq(
+                a[i],
+                a[(i + 1) % 3],
+                b[j],
+                b[(j + 1) % 3],
+            ));
+        }
+    }
+    if best <= TOUCH * TOUCH {
+        (Kind::Touch, 0.)
+    } else {
+        (Kind::Nearby, best)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Bounds(DVec3, DVec3);
+impl Bounds {
+    fn new([a, b, c]: Tri) -> Self {
+        Self(a.min(b).min(c), a.max(b).max(c))
+    }
+    fn gap_sq(self, other: Self) -> f64 {
+        (self.0 - other.1)
+            .max(other.0 - self.1)
+            .max(DVec3::ZERO)
+            .length_squared()
+    }
+}
+impl Surface<'_> {
+    fn tri(&self, i: usize) -> Tri {
+        triangle(&self.mesh.faces[i], &self.points)
+    }
+    // Preserve the topology, face IDs and partition across the entire clip.
+    fn refit(&mut self, points: Vec<DVec3>, stop: &AtomicBool) -> Result<Vec<Bounds>> {
+        if points.len() != self.mesh.positions.len() || points.iter().any(|p| !p.is_finite()) {
+            return Err(Failure::InvalidInput);
+        }
+        let mut boxes = Vec::with_capacity(self.mesh.faces.len());
+        for (i, f) in self.mesh.faces.iter().enumerate() {
+            if i % 1024 == 0 {
+                check(stop)?;
+            }
+            let tri = triangle(f, &points);
+            if area_vector(tri).length_squared() < 1e-28 {
+                return Err(Failure::CollapsedFace(FaceId(i as u32)));
+            }
+            boxes.push(Bounds::new(tri));
+        }
+        for i in (0..self.nodes.len()).rev() {
+            let node = &self.nodes[i];
+            let bounds = if let Some((l, r)) = node.children {
+                let (l, r) = (&self.nodes[l], &self.nodes[r]);
+                Bounds(l.low.min(r.low), l.high.max(r.high))
+            } else {
+                let mut bbox = boxes[self.order[node.range.start]];
+                for &k in &self.order[node.range.clone()] {
+                    bbox.0 = bbox.0.min(boxes[k].0);
+                    bbox.1 = bbox.1.max(boxes[k].1);
+                }
+                bbox
+            };
+            self.nodes[i].low = bounds.0;
+            self.nodes[i].high = bounds.1;
+        }
+        self.points = std::borrow::Cow::Owned(points);
+        Ok(boxes)
+    }
+}
+
+pub struct Scanner<'a> {
+    body: Surface<'a>,
+    garment: Surface<'a>,
+    gap: f64,
+}
+impl<'a> Scanner<'a> {
+    pub fn new(body: &'a Mesh, garment: &'a Mesh, gap: f64, stop: &AtomicBool) -> Result<Self> {
+        if !(0.0..=1.).contains(&gap) {
+            return Err(Failure::InvalidInput);
+        }
+        let body = Surface::build(body, stop)?;
+        let garment = Surface::build(garment, stop)?;
+        for surface in [&body, &garment] {
+            if surface.order.len() != surface.mesh.faces.len() {
+                let f = surface
+                    .mesh
+                    .faces
+                    .iter()
+                    .position(|f| {
+                        area_vector(triangle(f, &surface.points)).length_squared() < 1e-28
+                    })
+                    .unwrap_or(0);
+                return Err(Failure::CollapsedFace(FaceId(f as u32)));
+            }
+        }
+        Ok(Self { body, garment, gap })
+    }
+    pub fn sample(&mut self, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -> Result<Report> {
+        check(stop)?;
+        let deform = |s: &Surface<'_>| s.mesh.deform(rig, pose).ok_or(Failure::InvalidInput);
+        self.measure(deform(&self.body)?, deform(&self.garment)?, stop)
+    }
+    pub fn measure(
+        &mut self,
+        body: Vec<DVec3>,
+        garment: Vec<DVec3>,
+        stop: &AtomicBool,
+    ) -> Result<Report> {
+        check(stop)?;
+        let body_boxes = self.body.refit(body, stop)?;
+        let garment_boxes = self.garment.refit(garment, stop)?;
+        let mut stats = Report::default();
+        let mut min_sq = f64::INFINITY;
+        let mut under = vec![false; self.garment.points.len()];
+        let mut deepest = None;
+        for (i, &p) in self.garment.points.iter().enumerate() {
+            if i % 256 == 0 {
+                check(stop)?;
+            }
+            let hit = self.body.nearest(p);
+            min_sq = min_sq.min(hit.distance * hit.distance);
+            let Some(d) = hit.gap(p).filter(|v| *v >= -0.025) else {
+                stats.unknown += 1;
+                continue;
+            };
+            if d < -TOUCH {
+                under[i] = true;
+                if -d * 1000. > stats.depth_mm {
+                    stats.depth_mm = -d * 1000.;
+                    deepest = Some((VertexId(i as u32), hit.face));
+                }
+            }
+        }
+        let mut bad = vec![false; self.garment.mesh.faces.len()];
+        let mut stack = vec![(0, 0)];
+        let mut tested = 0;
+        let mut visited = 0;
+        let gap_sq = self.gap.max(TOUCH).powi(2);
+        while let Some((ia, ib)) = stack.pop() {
+            visited += 1;
+            if visited % 512 == 0 {
+                check(stop)?;
+            }
+            if visited > PAIR_LIMIT * 4 {
+                return Err(Failure::PairLimit);
+            }
+            let a = &self.garment.nodes[ia];
+            let b = &self.body.nodes[ib];
+            if Bounds(a.low, a.high).gap_sq(Bounds(b.low, b.high)) > min_sq.max(gap_sq) {
+                continue;
+            }
+            if let Some((l, r)) = a.children
+                && (a.range.len() >= b.range.len() || b.children.is_none())
+            {
+                stack.extend([(l, ib), (r, ib)]);
+                continue;
+            }
+            if let Some((l, r)) = b.children {
+                stack.extend([(ia, l), (ia, r)]);
+                continue;
+            }
+            for &i in &self.garment.order[a.range.clone()] {
+                for &j in &self.body.order[b.range.clone()] {
+                    if garment_boxes[i].gap_sq(body_boxes[j]) > min_sq.max(gap_sq) {
+                        continue;
+                    }
+                    tested += 1;
+                    if tested > PAIR_LIMIT {
+                        return Err(Failure::PairLimit);
+                    }
+                    let (kind, d) = pair(self.garment.tri(i), self.body.tri(j));
+                    let closer = d < min_sq;
+                    min_sq = min_sq.min(d);
+                    if d > gap_sq {
+                        continue;
+                    }
+                    bad[i] = true;
+                    match kind {
+                        Kind::Crossing => stats.crossings += 1,
+                        Kind::Touch => stats.touches += 1,
+                        _ => stats.nearby += 1,
+                    }
+                    if stats.focus.is_none_or(|old| match old.kind {
+                        Kind::Nearby => kind != Kind::Nearby || closer,
+                        Kind::Touch => kind == Kind::Crossing,
+                        _ => false,
+                    }) {
+                        let t = self.body.tri(j);
+                        let distance = |v: VertexId| {
+                            let p = self.garment.points[v.0 as usize];
+                            p.distance_squared(closest(t, p))
+                        };
+                        let vertex = self.garment.mesh.faces[i]
+                            .vertices
+                            .into_iter()
+                            .min_by(|&p, &q| distance(p).total_cmp(&distance(q)))
+                            .unwrap();
+                        stats.focus = Some(Finding {
+                            garment: FaceId(i as u32),
+                            body: FaceId(j as u32),
+                            vertex,
+                            kind,
+                        });
+                    }
+                }
+            }
+        }
+        let (mut affected, mut area) = (0., 0.);
+        for (i, f) in self.garment.mesh.faces.iter().enumerate() {
+            let deformed = self.garment.tri(i);
+            let rest = triangle(f, &self.garment.mesh.positions);
+            let size = area_vector(deformed).length();
+            area += size;
+            if bad[i] || f.vertices.iter().any(|v| under[v.0 as usize]) {
+                affected += size;
+                stats.faces += 1;
+            }
+            if let Some((vertex, body)) = deepest
+                && f.vertices.contains(&vertex)
+            {
+                stats.focus = Some(Finding {
+                    garment: FaceId(i as u32),
+                    body,
+                    vertex,
+                    kind: Kind::Inside,
+                });
+                deepest = None;
+            }
+            for k in 0..3 {
+                let j = (k + 1) % 3;
+                stats.stretch = stats
+                    .stretch
+                    .max(deformed[k].distance(deformed[j]) / rest[k].distance(rest[j]));
+            }
+        }
+        stats.minimum_mm = min_sq.sqrt() * 1000.;
+        stats.percent = 100. * affected / area;
+        check(stop)?;
+        Ok(stats)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad_domain::{Corner, Skin};
+    use glam::{Vec2, Vec3};
+    fn mesh(t: Tri) -> Mesh {
+        Mesh {
+            positions: t.to_vec(),
+            faces: vec![Face {
+                vertices: [VertexId(0), VertexId(1), VertexId(2)],
+                slot: 0,
+            }],
+            corners: vec![
+                Corner {
+                    normal: Vec3::Z,
+                    tangent: Vec3::X,
+                    sign: 1.,
+                    uv: [Vec2::ZERO; 4]
+                };
+                3
+            ],
+            uv_sets: 1,
+            slots: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![],
+                influences: vec![],
+            },
+        }
+    }
+    const ZERO: DVec3 = DVec3::ZERO;
+    const X: DVec3 = DVec3::X;
+    const Y: DVec3 = DVec3::Y;
+    const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn interior_crossing_coplanar_touch_and_edge_clearance() {
+        let a = [ZERO, X, Y];
+        let b = [
+            DVec3::new(0.4, -1., -1.),
+            DVec3::new(0.4, 2., -1.),
+            DVec3::new(0.4, 0., 1.),
+        ];
+        assert_eq!(pair(a, b), (Kind::Crossing, 0.));
+        assert_eq!(pair(b, a), (Kind::Crossing, 0.));
+        assert_eq!(pair(a, [X, X * 2., X + Y]), (Kind::Touch, 0.));
+        assert_eq!(
+            pair(a, [0.2 * X + 0.2 * Y, 0.6 * X + 0.2 * Y, 0.5 * X + 0.4 * Y]),
+            (Kind::Touch, 0.)
+        );
+        let c = [0.5 * X - Y, 0.5 * X + Y, 2. * X].map(|p| p + 0.002 * Z);
+        let (kind, d) = pair(a, c);
+        assert_eq!(kind, Kind::Nearby);
+        assert!((d.sqrt() - 0.002).abs() < 1e-12);
+        assert!(
+            (segment_distance_sq(Z * 0.002 - X, Z * 0.002 + X, -Y, Y).sqrt() - 0.002).abs() < 1e-12
+        );
+    }
+    #[test]
+    fn signed_sample_and_focus_follow_motion_and_cancel() {
+        let body = mesh([ZERO, X, Y]);
+        let cloth = mesh([0.1 * X + 0.1 * Y, 0.2 * X + 0.1 * Y, 0.1 * X + 0.2 * Y]);
+        let stop = AtomicBool::new(false);
+        let mut scanner = Scanner::new(&body, &cloth, 0.003, &stop).unwrap();
+        let pose = |delta: f64, flip: bool| {
+            let rotate = |p: DVec3| if flip { DVec3::new(-p.x, p.y, -p.z) } else { p };
+            let b = body.positions.iter().copied().map(rotate).collect();
+            let c = cloth
+                .positions
+                .iter()
+                .enumerate()
+                .map(|(i, p)| rotate(*p + Z * if i == 1 { delta } else { 0.005 }))
+                .collect();
+            (b, c)
+        };
+        let mut worst: Option<(usize, Report)> = None;
+        for i in 0..31 {
+            let (body, cloth) = pose(if i == 17 { -0.004 } else { 0.005 }, i > 12);
+            let report = scanner.measure(body, cloth, &stop).unwrap();
+            if i != 17 {
+                assert_eq!(report.faces, 0);
+                assert!((report.minimum_mm - 5.).abs() < 1e-10);
+            }
+            if worst.as_ref().is_none_or(|(_, r)| report.worse_than(r)) {
+                worst = Some((i, report));
+            }
+        }
+        let (i, r) = worst.unwrap();
+        assert_eq!((i, r.crossings, r.faces, r.unknown), (17, 1, 1, 0));
+        assert!((r.depth_mm - 4.).abs() < 1e-8);
+        let f = r.focus.unwrap();
+        assert_eq!(
+            (f.kind, f.vertex, f.garment, f.body),
+            (Kind::Inside, VertexId(1), FaceId(0), FaceId(0))
+        );
+        let (b, c) = pose(0., false);
+        stop.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            scanner.measure(b, c, &stop),
+            Err(Failure::Cancelled)
+        ));
+    }
+}

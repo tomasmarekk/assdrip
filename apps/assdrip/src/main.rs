@@ -5,6 +5,7 @@ mod export;
 mod library;
 mod placement;
 mod project;
+mod scan;
 mod scene;
 mod viewport;
 use ad_interchange::{Error, Result};
@@ -31,6 +32,13 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--scan-motion").is_some() {
+        if let Err(e) = scan::cli(args.next().map(PathBuf::from)) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args
         .peek()
         .is_some_and(|s| s == "--check-bundle" || s == "--new-ue-project")
@@ -115,6 +123,7 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let scan = args.next_if(|s| s == "--scan").is_some();
     let capture = if args.next().is_some_and(|s| s == "--snapshot") {
         args.next().map(PathBuf::from)
     } else {
@@ -278,6 +287,10 @@ fn main() -> eframe::Result {
                 let scene = app.scene.as_mut().ok_or("No scene")?;
                 scene.seek(frame_index)?;
                 app.camera = scene.camera();
+            }
+            if scan {
+                let s = app.scene.as_mut().ok_or("Select a scene")?;
+                scan::preload(s)?;
             }
             Ok(Box::new(app))
         }),
@@ -512,6 +525,7 @@ impl Editor {
         } else {
             "Full Body"
         });
+        scan::controls(ui, s, &mut self.camera, &mut self.playing, &mut self.marker);
         if s.edit.is_some() {
             author::controls(ui, s);
             if s.clip.is_none() {
@@ -766,6 +780,7 @@ impl Editor {
         self.renderer
             .draw(rs, &painter, rect, (proj, view), self.wire);
         brushes::interact(s, ui, &response, rect, m);
+        scan::outline(s, &painter, rect, m);
         if s.dirty || s.brushes.active() {
             ui.ctx().request_repaint();
         }
