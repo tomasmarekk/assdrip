@@ -265,7 +265,7 @@ impl Renderer {
                     textured
                         && !scene.matching.enabled
                         && scene.brushes.enabled()
-                        && scene.clip.is_none()
+                        && (scene.clip.is_none() || scene.brushes.posing())
                         && scene.work.ready()
                 })
                 .map(|g| {

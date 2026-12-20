@@ -183,6 +183,18 @@ impl History {
                 .last()
                 .is_some_and(|prev| prev.body_mask != self.current.body_mask)
     }
+    /// A paused clip must never replay against a missing or differently weighted mesh.
+    pub fn can_replay_weighted(&self, redo: bool) -> bool {
+        let stack = if redo { &self.redo } else { &self.undo };
+        self.pending.is_none()
+            && self.current.solved.as_ref().is_some_and(|m| {
+                m.0.skin.bones > 0
+                    && stack
+                        .last()
+                        .and_then(|l| l.solved.as_ref())
+                        .is_some_and(|prev| prev.0.faces == m.0.faces && prev.0.skin == m.0.skin)
+            })
+    }
     pub fn can_redo_mask(&self) -> bool {
         self.pending.is_none()
             && self

@@ -1,0 +1,464 @@
+//! Propose a local correction in bind space. Score the same discrete clip before
+//! and after every pass. Nothing is written to an open document until acceptance.
+use super::*;
+use ad_domain::Mesh;
+use ad_geometry::{Topology, contact::Scanner, resize};
+use ad_interchange::{Clip, Profile};
+use glam::DVec3;
+use std::sync::atomic::AtomicBool;
+
+fn error(msg: impl ToString) -> Error {
+    Error::new("AD_REFINE", msg)
+}
+
+#[derive(Default, Debug, Clone, Copy)]
+struct Score {
+    crossings: usize,
+    unknown: usize,
+    depth: f64,
+    stretch: f64,
+    bind_crossings: usize,
+    bind_depth: f64,
+}
+impl Score {
+    fn improves(&self, old: &Self) -> bool {
+        self.unknown <= old.unknown
+            && self.crossings <= old.crossings
+            && self.depth <= old.depth + 1e-6
+            && self.bind_crossings <= old.bind_crossings
+            && self.bind_depth <= old.bind_depth + 1e-6
+            && self.stretch <= old.stretch.max(1.05) * 1.05
+            && (self.crossings < old.crossings || self.depth + 0.001 < old.depth)
+    }
+}
+struct Review {
+    score: Score,
+    offsets: Vec<DVec3>,
+    bind_crossing_faces: Vec<ad_domain::FaceId>,
+    peak_deficit: Vec<f64>,
+}
+struct Context<'a> {
+    profile: &'a Profile,
+    clip: &'a Clip,
+    gap: f64,
+    fixed: Vec<bool>,
+    stop: &'a AtomicBool,
+}
+impl Context<'_> {
+    fn scan(&self, mesh: &Mesh) -> Result<Review> {
+        let mut scanner =
+            Scanner::new(&self.profile.body, mesh, self.gap, self.stop).map_err(author::failure)?;
+        let n = mesh.positions.len();
+        let mut offsets = vec![DVec3::ZERO; n];
+        let mut requested = vec![DVec3::ZERO; n];
+        let mut deficit = vec![0.; n];
+        let rig = &self.profile.rig;
+        let mut score = Score::default();
+        let mut bind_crossing_faces = vec![];
+        for index in 0..=self.clip.samples.frames() {
+            ad_geometry::check(self.stop).map_err(author::failure)?;
+            let pose = index
+                .checked_sub(1)
+                .map(|i| {
+                    self.clip
+                        .samples
+                        .frame(i)
+                        .ok_or_else(|| error("Missing pose"))
+                })
+                .transpose()?;
+            let deform = |m: &Mesh| {
+                if let Some(globals) = pose {
+                    m.deform(rig, globals)
+                        .ok_or_else(|| error("Invalid pose or weights"))
+                } else {
+                    Ok(m.positions.clone())
+                }
+            };
+            let before = deform(mesh)?;
+            let r = scanner
+                .measure_with_offsets(
+                    deform(&self.profile.body)?,
+                    before.clone(),
+                    self.stop,
+                    Some(&mut requested),
+                )
+                .map_err(author::failure)?;
+            score.unknown += r.unknown;
+            if pose.is_some() {
+                score.crossings += r.crossings;
+                score.depth = score.depth.max(r.depth_mm);
+                score.stretch = score.stretch.max(r.stretch);
+            } else {
+                score.bind_crossings = r.crossings;
+                score.bind_depth = r.depth_mm;
+                bind_crossing_faces = scanner.crossing_faces().to_vec();
+            }
+            // Each vertex follows its own worst sample, with a bounded step.
+            let mut active = vec![];
+            let mut after = before.clone();
+            for (i, &request) in requested.iter().enumerate() {
+                if self.fixed[i] {
+                    continue;
+                }
+                let distance = request.length();
+                if distance > deficit[i] + 1e-7 {
+                    after[i] += request.clamp_length_max(0.005);
+                    deficit[i] = distance;
+                    active.push(i);
+                }
+            }
+            if active.is_empty() {
+                continue;
+            }
+            let rest = if let Some(globals) = pose {
+                ad_motion::pose::correct_pose(mesh, rig, globals, &before, &after, self.stop)
+                    .map_err(|e| error(format!("Frame {} · {e:?}", index - 1)))?
+                    .positions
+            } else {
+                after
+            };
+            for i in active {
+                offsets[i] = (rest[i] - mesh.positions[i]).clamp_length_max(0.005);
+            }
+        }
+        Ok(Review {
+            score,
+            offsets,
+            bind_crossing_faces,
+            peak_deficit: deficit,
+        })
+    }
+}
+// Limit the correction independently at each vertex. Preserve the prior
+// clearance up to the requested gap, even if the nearest body face changes.
+fn backtrack(
+    reference: &ad_geometry::Surface<'_>,
+    base: &Mesh,
+    current: &Mesh,
+    candidate: &mut [DVec3],
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let min: Vec<_> = current
+        .positions
+        .iter()
+        .map(|&p| {
+            reference
+                .nearest(p)
+                .gap(p)
+                .filter(|&g| g >= -0.025)
+                .map(|g| g.min(gap))
+        })
+        .collect();
+    for pass in 0..=10 {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let mut rejected = vec![false; min.len()];
+        for (i, &p) in candidate.iter().enumerate() {
+            if p == current.positions[i] {
+                continue;
+            }
+            rejected[i] = min[i]
+                .is_none_or(|bound| reference.nearest(p).gap(p).is_none_or(|d| d + 1e-8 < bound));
+        }
+        for face in &base.faces {
+            let area =
+                |points: &[DVec3]| ad_geometry::area_vector(ad_geometry::triangle(face, points));
+            let new = area(candidate);
+            if [base, current].iter().any(|m| {
+                let old = area(&m.positions);
+                new.dot(old) < 0.05 * old.length_squared()
+            }) {
+                for v in face.vertices {
+                    rejected[v.0 as usize] = true;
+                }
+            }
+        }
+        if !rejected.contains(&true) {
+            return Ok(());
+        }
+        for (i, p) in candidate.iter_mut().enumerate() {
+            if rejected[i] {
+                *p = if pass < 7 {
+                    current.positions[i].lerp(*p, 0.5)
+                } else {
+                    current.positions[i]
+                };
+            }
+        }
+    }
+    Err(error(
+        "Cannot preserve the reference shape at a folded face.",
+    ))
+}
+
+pub fn propose(
+    profile: &Profile,
+    clip: &Clip,
+    mesh: &mut Mesh,
+    layout: &ad_project::edit::Layout,
+    stop: &AtomicBool,
+) -> Result<String> {
+    if profile.hash != clip.profile_hash || clip.samples.frames() == 0 || mesh.skin.bones == 0 {
+        return Err(error("Use a weighted garment with its own captured clip."));
+    }
+    let topology = Topology::build(mesh);
+    let mut fixed = (0..mesh.positions.len())
+        .map(|i| layout.frozen.contains(&i))
+        .collect::<Vec<_>>();
+    for group in &topology.components {
+        if resize::island_bone(mesh, group).is_some() {
+            for &i in group {
+                fixed[i] = true;
+            }
+        }
+    }
+    let mut ctx = Context {
+        profile,
+        clip,
+        gap: layout.gap_mm / 1000.,
+        fixed,
+        stop,
+    };
+    let first = ctx.scan(mesh)?;
+    // Keep existing intersecting bind triangles for manual repair. A direction
+    // from a moving frame is unsafe in a folded or trapped region.
+    for face in &first.bind_crossing_faces {
+        for id in mesh.faces[face.0 as usize].vertices {
+            ctx.fixed[id.0 as usize] = true;
+        }
+    }
+    let reference = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let mut score = first.score;
+    let mut offsets = first.offsets;
+    let mut trial = mesh.clone();
+    let mut steps = 0;
+    let mut retries = 0;
+    let mut reason = "No eligible sample needs a correction.".to_owned();
+    while steps < 3 {
+        for (i, d) in offsets.iter_mut().enumerate() {
+            if ctx.fixed[i] {
+                *d = DVec3::ZERO;
+            }
+        }
+        if offsets.iter().all(|v| v.length_squared() < 1e-14)
+            || score.crossings == 0 && score.depth == 0.
+        {
+            break;
+        }
+        let mut candidate =
+            resize::relax_offsets(&trial, &topology.adjacent, &offsets, &ctx.fixed, stop)
+                .map_err(author::failure)?;
+        // The closest surface during motion may be a different limb. Prevent
+        // an offset from pushing a panel through its own body in bind space.
+        for (i, p) in candidate.iter_mut().enumerate() {
+            if ctx.fixed[i] {
+                continue;
+            }
+            if i % 256 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let start = trial.positions[i];
+            let bind = reference.nearest(start);
+            let Some(gap) = bind.gap(start).filter(|v| *v >= -0.025) else {
+                *p = start;
+                continue;
+            };
+            if gap < ctx.gap + 0.006 {
+                let delta = *p - start;
+                let needed = ctx.gap - gap;
+                let added = (needed - delta.dot(bind.normal)).max(0.);
+                *p = start + (delta + bind.normal * added).clamp_length_max(0.005);
+            }
+        }
+        backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
+        let previous = std::mem::replace(&mut trial.positions, candidate);
+        let result = ctx.scan(&trial)?;
+        if !result.score.improves(&score) || !result.score.improves(&first.score) {
+            let r = &result.score;
+            reason = format!(
+                "Rejected pass. Crossings {} → {}, depth {:.3} → {:.3} mm, unknown {} → {}, peak stretch {:.2} → {:.2}×. Reference crossings {} → {}, depth {:.3} → {:.3} mm.",
+                score.crossings,
+                r.crossings,
+                score.depth,
+                r.depth,
+                score.unknown,
+                r.unknown,
+                score.stretch,
+                r.stretch,
+                score.bind_crossings,
+                r.bind_crossings,
+                score.bind_depth,
+                r.bind_depth
+            );
+            trial.positions = previous;
+            // Retry once without the local edits which introduced the regression.
+            if retries == 0 {
+                let mut changed = false;
+                let mut preserve = |i: usize| {
+                    changed |= !ctx.fixed[i];
+                    ctx.fixed[i] = true;
+                };
+                for face in &result.bind_crossing_faces {
+                    for v in mesh.faces[face.0 as usize].vertices {
+                        preserve(v.0 as usize);
+                    }
+                }
+                for (i, d) in result.peak_deficit.iter().enumerate() {
+                    if *d > ctx.gap + score.depth * 0.001 + 1e-8 {
+                        preserve(i);
+                        for &j in &topology.adjacent[i] {
+                            preserve(j);
+                        }
+                    }
+                }
+                if changed {
+                    retries += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        score = result.score;
+        offsets = result.offsets;
+        steps += 1;
+    }
+    if steps == 0 {
+        return Err(error(format!(
+            "{reason} Use Edit paused pose or adjust weights."
+        )));
+    }
+    ad_geometry::check(stop).map_err(author::failure)?;
+    let peak = mesh
+        .positions
+        .iter()
+        .zip(&trial.positions)
+        .map(|(a, b)| a.distance(*b))
+        .fold(0., f64::max);
+    mesh.positions = trial.positions;
+    Ok(format!(
+        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} → {}\nPeak depth {:.2} → {:.2} mm\nUnknown samples {} → {}\nPeak edge stretch {:.2}× → {:.2}×\nBind crossings {} → {}\nLargest edit {:.2} mm. Check other clips and UE.",
+        clip.id.0,
+        clip.samples.frames(),
+        first.score.crossings,
+        score.crossings,
+        first.score.depth,
+        score.depth,
+        first.score.unknown,
+        score.unknown,
+        first.score.stretch,
+        score.stretch,
+        first.score.bind_crossings,
+        score.bind_crossings,
+        peak * 1000.
+    ))
+}
+
+pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let usage = || error("Expected --refine-motion <saved project> <new directory>");
+    let file = PathBuf::from(args.next().ok_or_else(usage)?);
+    let out = PathBuf::from(args.next().ok_or_else(usage)?);
+    if args.next().is_some() || out.try_exists()? {
+        return Err(usage());
+    }
+    let mut scene = Scene::open(&file)?;
+    let clip = scene
+        .edit
+        .as_ref()
+        .and_then(|e| e.linked_clip.clone())
+        .ok_or_else(|| error("Attach motion first."))?;
+    author::batch(&mut scene, author::Operation::Refine(clip))?;
+    let mut data = scene.snapshot().ok_or_else(usage)?;
+    data.item_id = ad_project::storage::new_item_id();
+    let result = ad_project::storage::Directory::create(&out)?.save(&data, false)?;
+    println!("{}", result.display());
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    #[test]
+    fn lower_depth_does_not_hide_more_crossings_or_lost_samples() {
+        let before = Score {
+            crossings: 100,
+            depth: 8.,
+            stretch: 1.2,
+            ..Score::default()
+        };
+        let better = Score {
+            crossings: 76,
+            depth: 6.,
+            ..before
+        };
+        assert!(better.improves(&before));
+        for worse in [
+            Score {
+                crossings: 101,
+                ..better
+            },
+            Score {
+                depth: 8.1,
+                ..better
+            },
+            Score {
+                unknown: 1,
+                ..better
+            },
+            Score {
+                bind_crossings: 1,
+                ..better
+            },
+            Score {
+                bind_depth: 0.1,
+                ..better
+            },
+            Score {
+                stretch: 1.35,
+                ..better
+            },
+            before,
+        ] {
+            assert!(!worse.improves(&before));
+        }
+    }
+    #[test]
+    fn hinge_proposal_preserves_weights_and_freeze_and_undo() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let clip = Arc::new(ad_interchange::load_clip(&root.join("hinge.json"), &p)?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
+        author::batch(
+            &mut scene,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        let original = scene.garment().unwrap().clone();
+        let g = scene.edit.as_mut().unwrap();
+        g.history.current.frozen.insert(0);
+        let mut test = original.clone();
+        let stop = AtomicBool::new(true);
+        assert!(propose(&p, &clip, &mut test, &g.history.current, &stop).is_err());
+        assert_eq!(test, original);
+        let ctx = Context {
+            profile: &p,
+            clip: &clip,
+            gap: 0.003,
+            fixed: vec![false; test.positions.len()],
+            stop: &AtomicBool::new(false),
+        };
+        let before = ctx.scan(&original)?.score;
+        author::batch(&mut scene, author::Operation::Refine(clip.clone()))?;
+        let accepted = scene.garment().unwrap();
+        assert_eq!(accepted.positions[0], original.positions[0]);
+        assert_eq!(accepted.skin, original.skin);
+        let after = ctx.scan(accepted)?.score;
+        assert!(after.improves(&before));
+        scene.edit.as_mut().unwrap().history.undo();
+        assert_eq!(*scene.garment().unwrap(), original);
+        Ok(())
+    }
+}

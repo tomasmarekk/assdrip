@@ -194,6 +194,7 @@ pub struct Scanner<'a> {
     body: Surface<'a>,
     garment: Surface<'a>,
     gap: f64,
+    crossing_faces: Vec<FaceId>,
 }
 impl<'a> Scanner<'a> {
     pub fn new(body: &'a Mesh, garment: &'a Mesh, gap: f64, stop: &AtomicBool) -> Result<Self> {
@@ -215,7 +216,15 @@ impl<'a> Scanner<'a> {
                 return Err(Failure::CollapsedFace(FaceId(f as u32)));
             }
         }
-        Ok(Self { body, garment, gap })
+        Ok(Self {
+            body,
+            garment,
+            gap,
+            crossing_faces: vec![],
+        })
+    }
+    pub fn crossing_faces(&self) -> &[FaceId] {
+        &self.crossing_faces
     }
     pub fn sample(&mut self, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -> Result<Report> {
         check(stop)?;
@@ -228,7 +237,26 @@ impl<'a> Scanner<'a> {
         garment: Vec<DVec3>,
         stop: &AtomicBool,
     ) -> Result<Report> {
+        self.measure_with_offsets(body, garment, stop, None)
+    }
+
+    /// Optional per-point suggestions in the same frame as the measured mesh.
+    /// Unknown contacts never generate an offset.
+    pub fn measure_with_offsets(
+        &mut self,
+        body: Vec<DVec3>,
+        garment: Vec<DVec3>,
+        stop: &AtomicBool,
+        mut offsets: Option<&mut [DVec3]>,
+    ) -> Result<Report> {
         check(stop)?;
+        self.crossing_faces.clear();
+        if let Some(buf) = &mut offsets {
+            if buf.len() != garment.len() {
+                return Err(Failure::InvalidInput);
+            }
+            buf.fill(DVec3::ZERO);
+        }
         let body_boxes = self.body.refit(body, stop)?;
         let garment_boxes = self.garment.refit(garment, stop)?;
         let mut stats = Report::default();
@@ -245,6 +273,11 @@ impl<'a> Scanner<'a> {
                 stats.unknown += 1;
                 continue;
             };
+            if let Some(buf) = &mut offsets
+                && d < self.gap
+            {
+                buf[i] = hit.normal * (self.gap - d);
+            }
             if d < -TOUCH {
                 under[i] = true;
                 if -d * 1000. > stats.depth_mm {
@@ -254,6 +287,7 @@ impl<'a> Scanner<'a> {
             }
         }
         let mut bad = vec![false; self.garment.mesh.faces.len()];
+        let mut crossed = vec![false; bad.len()];
         let mut stack = vec![(0, 0)];
         let mut tested = 0;
         let mut visited = 0;
@@ -298,7 +332,13 @@ impl<'a> Scanner<'a> {
                     }
                     bad[i] = true;
                     match kind {
-                        Kind::Crossing => stats.crossings += 1,
+                        Kind::Crossing => {
+                            stats.crossings += 1;
+                            if !crossed[i] {
+                                crossed[i] = true;
+                                self.crossing_faces.push(FaceId(i as u32));
+                            }
+                        }
                         Kind::Touch => stats.touches += 1,
                         _ => stats.nearby += 1,
                     }
@@ -439,7 +479,17 @@ mod tests {
         let mut worst: Option<(usize, Report)> = None;
         for i in 0..31 {
             let (body, cloth) = pose(if i == 17 { -0.004 } else { 0.005 }, i > 12);
-            let report = scanner.measure(body, cloth, &stop).unwrap();
+            let mut offsets = [DVec3::splat(1.); 3];
+            let report = scanner
+                .measure_with_offsets(body, cloth, &stop, Some(&mut offsets))
+                .unwrap();
+            if i == 17 {
+                assert_eq!(scanner.crossing_faces(), &[FaceId(0)]);
+                assert!(offsets[1].distance(-Z * 0.007) < 1e-10);
+            } else {
+                assert!(scanner.crossing_faces().is_empty());
+                assert_eq!(offsets, [DVec3::ZERO; 3]);
+            }
             if i != 17 {
                 assert_eq!(report.faces, 0);
                 assert!((report.minimum_mm - 5.).abs() < 1e-10);

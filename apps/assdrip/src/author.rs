@@ -12,6 +12,7 @@ use std::sync::{
 pub enum Operation {
     Inspect,
     Fit,
+    Refine(Arc<ad_interchange::Clip>),
     Bind {
         distance_mm: f64,
     },
@@ -92,6 +93,10 @@ impl Request {
             .ok_or_else(|| Error::new("AD_PROFILE", "Select a body preset"))?;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
+            Operation::Refine(clip) => (
+                refine::propose(&profile, &clip, &mut mesh, &self.layout, stop)?,
+                None,
+            ),
             Operation::Fit => {
                 let surface = Surface::build(&profile.body, stop).map_err(failure)?;
                 let fit = ad_geometry::fit(
@@ -438,6 +443,12 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
         }
     });
     if let Some(profile) = &s.profile {
+        if !s.matching.enabled && let Some(clip)=&g.linked_clip
+            && g.history.current.solved.as_ref().is_some_and(|m|m.0.skin.bones>0)
+            && ui.button(format!("Refine from {}",clip.id.0)).on_hover_text("Propose reference shape edits using every LBS frame. Keeps fixed weights, frozen points and rigid islands.").clicked()
+        {
+            op=Some(Operation::Refine(clip.clone()));
+        }
         ui.horizontal(|ui| {
             if s.matching.enabled {
                 if g.history

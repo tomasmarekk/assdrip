@@ -116,6 +116,32 @@ pub struct Rest {
 /// Solve A p = x - b for the blend of transforms at EACH vertex. Inverting
 /// the individual bone transforms and then blending would not undo LBS.
 pub fn to_bind(mesh: &Mesh, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -> Result<Rest> {
+    invert(mesh, rig, pose, None, stop)
+}
+
+/// Solve only the moved vertices. A singular joint elsewhere must not invalidate
+/// a local edit. All untouched bind positions stay byte-identical.
+pub fn correct_pose(
+    mesh: &Mesh,
+    rig: &Skeleton,
+    pose: &[DMat4],
+    before: &[DVec3],
+    edited: &[DVec3],
+    stop: &AtomicBool,
+) -> Result<Rest> {
+    if before.len() != mesh.positions.len() || edited.len() != before.len() {
+        return Err(Error::InvalidPose);
+    }
+    invert(mesh, rig, pose, Some((before, edited)), stop)
+}
+
+fn invert(
+    mesh: &Mesh,
+    rig: &Skeleton,
+    pose: &[DMat4],
+    stroke: Option<(&[DVec3], &[DVec3])>,
+    stop: &AtomicBool,
+) -> Result<Rest> {
     if pose.len() != rig.0.len() || mesh.skin.bones as usize != rig.0.len() {
         return Err(Error::InvalidPose);
     }
@@ -135,6 +161,12 @@ pub fn to_bind(mesh: &Mesh, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -
             return Err(Error::Cancelled);
         }
         let id = VertexId(i as u32);
+        if let Some((before, after)) = stroke
+            && before[i] == after[i]
+        {
+            rest.positions.push(x);
+            continue;
+        }
         let weights = mesh.skin.at(id).ok_or(Error::InvalidSkin)?;
         let mut m = DMat4::ZERO;
         for w in weights {
@@ -148,12 +180,16 @@ pub fn to_bind(mesh: &Mesh, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -
             bad.push(id);
             continue;
         }
-        let point = a.inverse() * (x - m.w_axis.truncate());
+        let (point, goal) = if let Some((before, after)) = stroke {
+            (x + a.inverse() * (after[i] - before[i]), after[i])
+        } else {
+            (a.inverse() * (x - m.w_axis.truncate()), x)
+        };
         let replay = weights
             .iter()
             .map(|w| transforms[w.bone.0 as usize].transform_point3(point) * f64::from(w.weight))
             .sum::<DVec3>();
-        let err_mm = x.distance(replay) * 1000.;
+        let err_mm = goal.distance(replay) * 1000.;
         if !err_mm.is_finite() || err_mm > 0.1 {
             return Err(Error::ReplayMismatch(id));
         }
@@ -264,6 +300,20 @@ mod tests {
         assert!(rest.positions[0].abs_diff_eq(original, 1e-12));
         assert!(rest.max_error_mm < 1e-6);
         pose[1] = DMat4::from_rotation_z(std::f64::consts::PI);
+        let p = m.deform(&rig, &pose).unwrap();
+        assert!(
+            matches!(correct_pose(&m,&rig,&pose,&p,&[p[0]+DVec3::Y*0.003],&stop),Err(Error::IllConditioned(ids)) if ids==[VertexId(0)])
+        );
+        assert_eq!(
+            correct_pose(&m, &rig, &pose, &p, &p, &stop)
+                .unwrap()
+                .positions,
+            m.positions
+        );
+        assert!(matches!(
+            correct_pose(&m, &rig, &pose, &p, &[], &stop),
+            Err(Error::InvalidPose)
+        ));
         assert!(
             matches!(to_bind(&m,&rig,&pose,&stop),Err(Error::IllConditioned(ids)) if ids==[VertexId(0)])
         );

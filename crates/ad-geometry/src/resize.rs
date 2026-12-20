@@ -52,7 +52,7 @@ pub struct Resized {
     pub rigid: Vec<(BoneId, Vec<usize>)>,
 }
 
-fn island_bone(mesh: &Mesh, group: &[usize]) -> Option<BoneId> {
+pub fn island_bone(mesh: &Mesh, group: &[usize]) -> Option<BoneId> {
     let single = |i: usize| match mesh.skin.at(VertexId(i as u32))? {
         [one] if (one.weight - 1.).abs() < 1e-6 => Some(one.bone),
         _ => None,
@@ -125,20 +125,7 @@ pub fn resize(
         }
     }
     // Reduce jumps across adjacent anchors while preserving each rigid island.
-    let diagonal = graph
-        .adjacent
-        .iter()
-        .map(|n| n.len() as f64 + 1.)
-        .collect::<Vec<_>>();
-    let mut points = rest.clone();
-    for axis in 0..3 {
-        let rhs = delta.iter().map(|v| v[axis]).collect::<Vec<_>>();
-        let mut x = vec![0.; rest.len()];
-        solve(&graph.adjacent, &diagonal, &rhs, &mut x, 300, stop)?;
-        for (i, p) in points.iter_mut().enumerate() {
-            p[axis] += if fixed[i] { delta[i][axis] } else { x[i] };
-        }
-    }
+    let mut points = relax_offsets(garment, &graph.adjacent, &delta, &fixed, stop)?;
     let before = points.clone();
     protect_faces(garment, &mut points, &fixed, stop)?;
     let corrections = points
@@ -155,6 +142,54 @@ pub fn resize(
     })
 }
 
+/// Smooth neighbours' proposed offsets on each island. Pinned offsets stay exact.
+pub fn relax_offsets(
+    mesh: &Mesh,
+    graph: &[Vec<usize>],
+    delta: &[DVec3],
+    fixed: &[bool],
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let n = mesh.positions.len();
+    if graph.len() != n
+        || fixed.len() != n
+        || delta.len() != n
+        || graph.iter().flatten().any(|&i| i >= n)
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let diagonal = graph
+        .iter()
+        .enumerate()
+        .map(|(i, row)| if fixed[i] { 0. } else { row.len() as f64 + 1. })
+        .collect::<Vec<_>>();
+    let mut points = mesh.positions.clone();
+    for axis in 0..3 {
+        let rhs = graph
+            .iter()
+            .enumerate()
+            .map(|(i, row)| {
+                if fixed[i] {
+                    0.
+                } else {
+                    delta[i][axis]
+                        + row
+                            .iter()
+                            .filter(|&&id| fixed[id])
+                            .map(|&id| delta[id][axis])
+                            .sum::<f64>()
+                }
+            })
+            .collect::<Vec<_>>();
+        let mut x = vec![0.; n];
+        solve(graph, &diagonal, &rhs, &mut x, 300, stop)?;
+        for (i, p) in points.iter_mut().enumerate() {
+            p[axis] += if fixed[i] { delta[i][axis] } else { x[i] };
+        }
+    }
+    Ok(points)
+}
+
 // Project the signed double area along its gradient. Edges shared by skinny
 // triangles can need multiple sweeps, so recheck every face before returning.
 fn protect_faces(
@@ -163,6 +198,9 @@ fn protect_faces(
     fixed: &[bool],
     stop: &AtomicBool,
 ) -> Result<()> {
+    if points.len() != mesh.positions.len() || fixed.len() != points.len() {
+        return Err(Failure::InvalidInput);
+    }
     for _ in 0..80 {
         check(stop)?;
         let mut done = true;
@@ -178,10 +216,15 @@ fn protect_faces(
             if area >= size * 0.1 {
                 continue;
             }
-            if f.vertices.iter().any(|id| fixed[id.0 as usize]) {
+            if f.vertices.iter().all(|id| fixed[id.0 as usize]) {
                 return Err(Failure::FlippedFrame(FaceId(i as u32)));
             }
-            let gradient = [(b - c).cross(n), (c - a).cross(n), (a - b).cross(n)];
+            let mut gradient = [(b - c).cross(n), (c - a).cross(n), (a - b).cross(n)];
+            for (g, id) in gradient.iter_mut().zip(f.vertices) {
+                if fixed[id.0 as usize] {
+                    *g = DVec3::ZERO;
+                }
+            }
             let norm = gradient.iter().map(|v| v.length_squared()).sum::<f64>();
             if norm < 1e-20 {
                 return Err(Failure::CollapsedFace(FaceId(i as u32)));

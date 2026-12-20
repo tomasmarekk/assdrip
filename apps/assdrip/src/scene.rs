@@ -244,6 +244,9 @@ impl Scene {
                 .transpose()?
                 .unwrap_or_default()
         };
+        if self.clip.is_some() || self.brushes.posing() {
+            self.brushes.reset_frame();
+        }
         self.index = i;
         self.body_points = body;
         self.garment_points = garment;

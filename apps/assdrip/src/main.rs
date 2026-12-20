@@ -7,6 +7,7 @@ mod mask;
 mod matching;
 mod placement;
 mod project;
+mod refine;
 mod scan;
 mod scene;
 mod sizes;
@@ -35,6 +36,13 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--refine-motion").is_some() {
+        if let Err(e) = refine::cli(args) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.next_if(|s| s == "--scan-motion").is_some() {
         if let Err(e) = scan::cli(args.next().map(PathBuf::from)) {
             eprintln!("{e}");
@@ -608,8 +616,10 @@ impl Editor {
             mask::controls(ui, s);
             matching::controls(ui, s);
             author::controls(ui, s);
-            if s.clip.is_none() {
+            if !self.playing {
                 brushes::controls(ui, s);
+            }
+            if s.clip.is_none() {
                 if s.edit
                     .as_ref()
                     .is_some_and(|g| g.history.current.solved.is_some())
@@ -750,7 +760,7 @@ impl Editor {
             }
             ui.ctx().request_repaint();
         }
-        if i != s.index
+        if (i != s.index || self.playing && s.brushes.posing())
             && let Err(e) = s.seek(i)
         {
             self.message = e.to_string();
@@ -798,7 +808,7 @@ impl Editor {
         let delta = response.drag_delta();
         let brushing = !s.matching.enabled
             && s.brushes.enabled()
-            && s.clip.is_none()
+            && (s.clip.is_none() || s.brushes.posing() && !self.playing)
             && s.work.ready()
             && s.garment_visible;
         if response.dragged_by(PointerButton::Primary) && !brushing {
