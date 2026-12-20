@@ -208,7 +208,7 @@ impl Editor {
         self.edited()
             .is_some_and(|g| g.save.changed(g.history.revision.0))
     }
-    fn write_project(&mut self, ui: &Ui, recovery: bool, copy: bool) {
+    pub(super) fn write_project(&mut self, ui: &Ui, recovery: bool, copy: bool) {
         let Some(scene) = &mut self.scene else { return };
         let Some(snapshot) = scene.snapshot() else {
             return;

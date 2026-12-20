@@ -1,6 +1,28 @@
 use super::*;
 use std::sync::mpsc::{self, TryRecvError};
 
+impl Scene {
+    fn bring_garment(&mut self, previous: &mut Self, separate: bool) {
+        let Some(mut garment) = previous.edit.take() else {
+            return;
+        };
+        garment.history.cancel();
+        if separate {
+            let mut layout = garment.history.current.clone();
+            layout.solved = None;
+            garment.history = ad_project::edit::History::new(layout, ad_domain::Revision(0));
+            garment.save = project::SaveState::new(ad_project::storage::new_item_id());
+            garment.linked_clip = None;
+        } else {
+            garment.history.revision.0 += 1;
+        }
+        self.garment_visible = previous.garment_visible;
+        self.garment_name = std::mem::take(&mut previous.garment_name);
+        self.garment_points = garment.positions();
+        self.edit = Some(garment);
+    }
+}
+
 impl Editor {
     pub fn open_async(&mut self, ui: &Ui, path: PathBuf) {
         if Scene::is_garment(&path) {
@@ -17,11 +39,36 @@ impl Editor {
     pub fn review(&mut self, ui: &Ui) {
         let Some(scene) = &self.staged else { return };
         let import = scene.edit.as_ref().filter(|e| !e.save.opened);
+        let switching = scene.garment().is_none()
+            && !scene.synthetic()
+            && self
+                .scene
+                .as_ref()
+                .is_some_and(|s| s.edit.is_some() && s.profile.is_some());
+        let mut save = false;
         let mut accept = false;
         let mut cancel = false;
         let modal = egui::Modal::new(egui::Id::unique("import report"));
         let r=modal.show(ui.ctx(),|ui|{
             ui.set_width(410.);
+            if switching {
+                caption(ui,"NEW BODY");
+                ui.heading("Start a separate fit?");
+                if let Some(p) = &scene.profile {
+                    ui.monospace(p.meta["source_mesh"].as_str().unwrap_or_default());
+                }
+                ui.label("The new copy keeps the garment, placement and lining links. Fit, weights and animation stay with your previous body.");
+                if self.saving() {ui.spinner();}
+                else if self.unsaved(){
+                    ui.colored_label(AMBER,"Save your current garment first.");
+                    save=ui.button("Save current garment").clicked();
+                    if !self.message.is_empty() {ui.weak(&self.message);}
+                } else {
+                    accept=ui.button("Create separate fit").clicked();
+                }
+                cancel=ui.button("Cancel").clicked();
+                return;
+            }
             if let Some(edit)=import{
                 let d=&edit.draft;
                 caption(ui,"REVIEW IMPORT");
@@ -46,9 +93,16 @@ impl Editor {
                 cancel=ui.button("Cancel").clicked();
             });
         });
+        if save {
+            self.write_project(ui, false, false);
+        }
         if accept {
-            let s = self.staged.take().unwrap();
+            let mut s = self.staged.take().unwrap();
+            if switching {
+                s.bring_garment(self.scene.as_mut().unwrap(), true);
+            }
             self.install(s);
+            self.refresh();
         } else if cancel || r.should_close() {
             self.staged = None;
         }
@@ -97,20 +151,19 @@ impl Editor {
                     && let Some(previous) = &mut self.scene
                     && previous.edit.is_some()
                 {
-                    scene.edit = previous.edit.take();
-                    if let Some(edit) = &mut scene.edit {
-                        edit.history.cancel();
-                        let mut layout = edit.history.current.clone();
-                        layout.solved = None;
-                        edit.history = ad_project::edit::History::new(
-                            layout,
-                            ad_domain::Revision(edit.history.revision.0 + 1),
-                        );
-                        edit.linked_clip = None;
+                    if let Some(old) = &previous.profile {
+                        if scene
+                            .profile
+                            .as_ref()
+                            .is_some_and(|new| old.hash == new.hash)
+                        {
+                            self.refresh();
+                            return;
+                        }
+                        self.staged = Some(scene);
+                        return;
                     }
-                    scene.garment_visible = previous.garment_visible;
-                    scene.garment_name = std::mem::take(&mut previous.garment_name);
-                    scene.garment_points = scene.edit.as_ref().unwrap().positions();
+                    scene.bring_garment(previous, false);
                 }
                 self.install(scene);
                 self.refresh();
@@ -194,5 +247,52 @@ impl Editor {
                 Scene::from_profile(catalog::reopen(&catalog::library()?, &card)?)
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad_project::storage::Directory;
+    use std::sync::Arc;
+
+    #[test]
+    fn separate_body_never_replaces_saved_fit_or_clip() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut garment = Scene::import(&root.join("vest.obj"), None)?;
+        let mut first =
+            Scene::from_profile(ad_interchange::load_profile(&root.join("profile.json"))?)?;
+        let initial_id = garment.snapshot().unwrap().item_id;
+        first.bring_garment(&mut garment, false);
+        assert_eq!(first.snapshot().unwrap().item_id, initial_id);
+        author::batch(
+            &mut first,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: None,
+            },
+        )?;
+        let g = first.edit.as_mut().unwrap();
+        g.linked_clip = Some(Arc::new(ad_interchange::load_clip(
+            &root.join("hinge.json"),
+            &p,
+        )?));
+        let dir = tempfile::tempdir()?;
+        let path = Directory::create(&dir.path().join("first"))?
+            .save(&first.snapshot().unwrap(), false)?;
+        let mut opening = Scene::open(&path)?;
+        let mut next =
+            Scene::from_profile(ad_interchange::load_profile(&root.join("profile.json"))?)?;
+        next.bring_garment(&mut opening, true);
+        let next = next.snapshot().unwrap();
+        assert_ne!(next.item_id, initial_id);
+        assert!(next.clip.is_none() && next.layout.solved.is_none());
+        assert_eq!(next.topology, first.snapshot().unwrap().topology);
+        let old = Scene::open(&path)?;
+        assert_eq!(old.garment(), first.garment());
+        assert!(old.snapshot().unwrap().clip.is_some());
+        Ok(())
     }
 }
