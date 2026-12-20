@@ -2,6 +2,7 @@
 #include "Engine/SkeletalMesh.h"
 #include "Animation/Skeleton.h"
 #include "MeshDescription.h"
+#include "RHIFeatureLevel.h"
 #include "SkeletalMeshAttributes.h"
 #include "Serialization/MemoryWriter.h"
 #include "Serialization/JsonSerializer.h"
@@ -34,6 +35,11 @@ namespace
         }
         return Values;
     }
+}
+
+bool UAssDripCapture::IsShaderModel6Active()
+{
+    return GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM6;
 }
 
 bool UAssDripCapture::AssignWorkingSkeleton(USkeletalMesh* Mesh, USkeleton* Skeleton)

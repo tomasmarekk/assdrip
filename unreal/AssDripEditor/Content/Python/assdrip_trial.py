@@ -314,6 +314,24 @@ def outfit_graph(trial):
             "The outfit did not retain the selected cloth and Full Body")
     return stored
 
+def _build_outfit(trial):
+    # Loading the installed resize template can dirty its package during UE's
+    # version upgrade. Do not mix this synchronous operation with an existing edit.
+    editor = unreal.EditorLoadingAndSavingUtils
+    name = "/ChaosOutfitAsset/MakeResizableOutfitTemplate"
+    def changes():
+        return [p for p in editor.get_dirty_content_packages() if p.get_name() == name]
+    require(not changes(), "Save or discard your pending outfit template changes before building")
+    try:
+        outfit_graph(trial)
+        evaluate(trial, "outfit", "OA")
+    finally:
+        changed = changes()
+        if changed:
+            ok, reason = editor.reload_packages(changed, unreal.ReloadPackagesInteractionMode.ASSUME_POSITIVE)
+            require(ok and not changes(), "Unable to reset the loaded engine template. " + str(reason))
+
+
 def wardrobe(trial):
     name = "WI_" + trial["job"]["garment_slug"]
     item = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
@@ -343,12 +361,21 @@ def stage_result(trial):
     options = unreal.AssetRegistryDependencyOptions(include_soft_package_references=True,
                                                       include_hard_package_references=True)
     reg = unreal.AssetRegistryHelpers.get_asset_registry()
+    # Package notifications normally reach the registry on the next editor tick.
+    # This command creates and verifies all assets on the same tick.
+    content = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir()))
+    paths = [str(content / (a["object_path"].split(".")[0].removeprefix("/Game/") + ".uasset"))
+             for a in trial["journal"]["assets"]]
+    require(all(Path(file).is_file() for file in paths), "One or more native packages did not save")
+    reg.scan_files_synchronous(paths, force_rescan=True)
     links = {}
     packages = {}
     for a in trial["journal"]["assets"]:
         package = a["object_path"].split(".")[0]
         packages[a["kind"]] = package
-        links[package] = sorted(str(x) for x in reg.get_dependencies(package,options))
+        deps = reg.get_dependencies(package, options)
+        require(deps is not None, "Asset registry did not index " + package)
+        links[package] = sorted(str(x) for x in deps)
     for src, dst in (("WI","OA"),("OA","CA"),("CA","SM")):
         require(packages[dst] in links[packages[src]],"Missing native dependency")
     require(not any(dep.startswith("/Script/AssDrip") or dep.startswith("/AssDripEditor/") for deps in links.values() for dep in deps),
@@ -395,8 +422,7 @@ def load_assdrip_job(job_id):
         trial["static"] = create_static(trial)
         cloth_graph(trial)
         evaluate(trial,"cloth","CA")
-        outfit_graph(trial)
-        evaluate(trial,"outfit","OA")
+        _build_outfit(trial)
         wardrobe(trial)
         return stage_result(trial)
     except Exception as exc:

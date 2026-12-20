@@ -6,12 +6,17 @@
     "Description": "Local garment authoring bridge for Unreal Editor.",
     "Category": "Editor",
     "CanContainContent": true,
+    "EnabledByDefault": true,
     "SupportedTargetPlatforms": ["Win64"],
     "Modules": [
         {"Name": "AssDripEditor", "Type": "Editor", "LoadingPhase": "Default"}
     ],
     "Plugins": [
         {"Name": "PythonScriptPlugin", "Enabled": true},
-        {"Name": "EditorScriptingUtilities", "Enabled": true}
+        {"Name": "EditorScriptingUtilities", "Enabled": true},
+        {"Name": "MetaHumanCharacter", "Enabled": true, "TargetAllowList": ["Editor"]},
+        {"Name": "ChaosClothAsset", "Enabled": true, "TargetAllowList": ["Editor"]},
+        {"Name": "ChaosOutfitAsset", "Enabled": true, "TargetAllowList": ["Editor"]},
+        {"Name": "Dataflow", "Enabled": true, "TargetAllowList": ["Editor"]}
     ]
 }

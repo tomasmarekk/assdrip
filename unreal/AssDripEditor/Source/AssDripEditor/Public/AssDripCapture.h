@@ -15,6 +15,10 @@ class ASSDRIPEDITOR_API UAssDripCapture : public UBlueprintFunctionLibrary
     GENERATED_BODY()
 
 public:
+    /** Read the active editor shader model, including launch overrides. */
+    UFUNCTION(BlueprintPure, Category = "AssDrip")
+    static bool IsShaderModel6Active();
+
     /** Write LOD0 and reference bone data to a new capture in Saved/AssDrip. Returns an error or the empty string. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString CaptureBody(USkeletalMesh* Mesh, const FString& CaptureId);

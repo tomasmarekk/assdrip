@@ -45,6 +45,16 @@ def _ref(path):
     return dict(path=path.name, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
 
 
+def missing_render_settings():
+    """Report runtime values. Project configuration belongs to the project owner."""
+    settings = ("r.GPUSkin.Support16BitBoneIndex",
+                "r.GPUSkin.UnlimitedBoneInfluences", "r.SkinCache.CompileShaders")
+    missing = [k for k in settings if unreal.SystemLibrary.get_console_variable_int_value(k) != 1]
+    if not unreal.AssDripCapture.is_shader_model6_active():
+        missing.append("D3D12 Shader Model 6")
+    return missing
+
+
 def probe():
     build = unreal.SystemLibrary.get_engine_version()
     version = re.match(r"^(5\.9\.\d+)-\d+", build)
@@ -71,6 +81,14 @@ def probe():
         caps[key] = "unknown" if missing else "available"
         details.append(key + (" missing Python symbols " + ", ".join(missing)
                               if missing else " symbols found, no end-to-end verification"))
+    if hasattr(getattr(unreal, "AssDripCapture", None), "is_shader_model6_active"):
+        missing = missing_render_settings()
+        if missing:
+            warning = "Check project settings and restart the editor. Missing " + ", ".join(missing)
+            unreal.log_warning(warning)
+            details.append(warning)
+        else:
+            details.append("Active SM6, skin cache, 16-bit indices and unlimited bone influences")
     report = dict(format="assdrip.probe/1", project_id=_identity(), engine=version.group(1),
                   engine_build=build, adapter_major=1, adapter_version="1.0.0",
                   capabilities=caps, details=details)
