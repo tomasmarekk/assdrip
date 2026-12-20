@@ -160,6 +160,9 @@ impl Request {
                     };
                     detail = format!(" Worst V{i} · {reason}.");
                 }
+                if r.ssor_axes > 0 {
+                    detail.push_str(&format!(" Solver retries with SSOR · {}.", r.ssor_axes));
+                }
                 (
                     format!(
                         "{label}{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.{detail}\nBody crossings {} to {}\nSample depth {:.2} to {:.2} mm\nMinimum gap {:.2} to {:.2} mm\nBind self-intersections {} to {}. {next}",
