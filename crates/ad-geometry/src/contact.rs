@@ -279,6 +279,55 @@ impl Surface<'_> {
     }
 }
 
+/// Check candidate positions against *identities* of existing intersections.
+/// Trading an old contact for a new one elsewhere is still a regression.
+/// The broad phase reuses the initial partition and refits just its bounds.
+pub struct SelfGuard<'a> {
+    surface: Surface<'a>,
+    allowed: Vec<(FaceId, FaceId)>,
+}
+impl<'a> SelfGuard<'a> {
+    pub fn new(mesh: &'a Mesh, stop: &AtomicBool) -> Result<Self> {
+        let surface = Surface::build(mesh, stop)?;
+        if surface.order.len() != mesh.faces.len() {
+            return Err(Failure::InvalidInput);
+        }
+        let mut allowed = vec![];
+        surface.self_intersections(stop, |i, j, _| allowed.push((i, j)))?;
+        allowed.sort_unstable();
+        Ok(Self { surface, allowed })
+    }
+    pub fn initial(&self) -> usize {
+        self.allowed.len()
+    }
+    /// Accumulate the vertices of each new pair into the caller's backtracking map.
+    /// Return the total number of candidate pairs, including previously existing ones.
+    pub fn check_positions(
+        &mut self,
+        points: &[DVec3],
+        rejected: &mut [bool],
+        stop: &AtomicBool,
+    ) -> Result<usize> {
+        if rejected.len() != points.len() {
+            return Err(Failure::InvalidInput);
+        }
+        self.surface.refit(points.to_vec(), stop)?;
+        let mut count = 0;
+        let mesh = self.surface.mesh;
+        self.surface.self_intersections(stop, |a, b, _| {
+            count += 1;
+            if self.allowed.binary_search(&(a, b)).is_err() {
+                for id in [a, b] {
+                    for v in mesh.faces[id.0 as usize].vertices {
+                        rejected[v.0 as usize] = true;
+                    }
+                }
+            }
+        })?;
+        Ok(count)
+    }
+}
+
 pub struct Scanner<'a> {
     body: Surface<'a>,
     garment: Surface<'a>,

@@ -285,6 +285,44 @@ mod tests {
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
     #[test]
+    fn replacing_a_crossing_with_a_different_pair_is_rejected() {
+        let stop = AtomicBool::new(false);
+        let m = mesh(
+            vec![
+                O,
+                X,
+                Y,
+                0.2 * X + 0.2 * Y,
+                0.3 * X + 0.2 * Y,
+                0.2 * X + 0.3 * Y,
+                2. * X,
+                3. * X,
+                2. * X + Y,
+            ],
+            &[[0, 1, 2], [3, 4, 5], [6, 7, 8]],
+        );
+        let mut guard = contact::SelfGuard::new(&m, &stop).unwrap();
+        let mut rejected = [false; 9];
+        assert_eq!(guard.initial(), 1);
+        assert_eq!(
+            guard
+                .check_positions(&m.positions, &mut rejected, &stop)
+                .unwrap(),
+            1
+        );
+        assert_eq!(rejected, [false; 9]);
+        let mut next = m.positions.clone();
+        for p in &mut next[3..6] {
+            *p += 2. * X;
+        }
+        assert_eq!(
+            guard.check_positions(&next, &mut rejected, &stop).unwrap(),
+            1
+        );
+        assert_eq!(&rejected[0..3], &[false; 3]);
+        assert_eq!(&rejected[3..], &[true; 6]);
+    }
+    #[test]
     fn adjoining_faces_can_fold_over_without_being_flagged_at_a_normal_seam() {
         let stop = AtomicBool::new(false);
         let mut m = mesh(vec![O, X, Y, -Y], &[[0, 1, 2], [1, 0, 3]]);

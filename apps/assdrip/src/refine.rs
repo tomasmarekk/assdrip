@@ -138,7 +138,8 @@ fn backtrack(
     candidate: &mut [DVec3],
     gap: f64,
     stop: &AtomicBool,
-) -> Result<()> {
+) -> Result<(usize, usize)> {
+    let mut guard = ad_geometry::contact::SelfGuard::new(current, stop).map_err(author::failure)?;
     let min: Vec<_> = current
         .positions
         .iter()
@@ -150,7 +151,7 @@ fn backtrack(
                 .map(|g| g.min(gap))
         })
         .collect();
-    for pass in 0..=10 {
+    for pass in 0..=16 {
         ad_geometry::check(stop).map_err(author::failure)?;
         let mut rejected = vec![false; min.len()];
         for (i, &p) in candidate.iter().enumerate() {
@@ -174,7 +175,12 @@ fn backtrack(
             }
         }
         if !rejected.contains(&true) {
-            return Ok(());
+            let count = guard
+                .check_positions(candidate, &mut rejected, stop)
+                .map_err(author::failure)?;
+            if !rejected.contains(&true) {
+                return Ok((guard.initial(), count));
+            }
         }
         for (i, p) in candidate.iter_mut().enumerate() {
             if rejected[i] {
@@ -233,6 +239,7 @@ pub fn propose(
     let mut trial = mesh.clone();
     let mut steps = 0;
     let mut retries = 0;
+    let mut self_pairs = (0, 0);
     let mut reason = "No eligible sample needs a correction.".to_owned();
     while steps < 3 {
         for (i, d) in offsets.iter_mut().enumerate() {
@@ -270,7 +277,12 @@ pub fn propose(
                 *p = start + (delta + bind.normal * added).clamp_length_max(0.005);
             }
         }
-        backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
+        let (before, after) = backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
+        if candidate == trial.positions {
+            reason =
+                "All remaining edits would fold or intersect fabric, or reduce clearance.".into();
+            break;
+        }
         let previous = std::mem::replace(&mut trial.positions, candidate);
         let result = ctx.scan(&trial)?;
         if !result.score.improves(&score) || !result.score.improves(&first.score) {
@@ -318,6 +330,10 @@ pub fn propose(
             }
             break;
         }
+        if steps == 0 {
+            self_pairs.0 = before;
+        }
+        self_pairs.1 = after;
         score = result.score;
         offsets = result.offsets;
         steps += 1;
@@ -336,7 +352,7 @@ pub fn propose(
         .fold(0., f64::max);
     mesh.positions = trial.positions;
     Ok(format!(
-        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} → {}\nPeak depth {:.2} → {:.2} mm\nUnknown samples {} → {}\nPeak edge stretch {:.2}× → {:.2}×\nBind crossings {} → {}\nLargest edit {:.2} mm. Check other clips and UE.",
+        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} → {}\nPeak depth {:.2} → {:.2} mm\nUnknown samples {} → {}\nPeak edge stretch {:.2}× → {:.2}×\nBind crossings {} → {}\nBind self-intersections {} → {}\nLargest edit {:.2} mm. Check other clips and UE.",
         clip.id.0,
         clip.samples.frames(),
         first.score.crossings,
@@ -349,6 +365,8 @@ pub fn propose(
         score.stretch,
         first.score.bind_crossings,
         score.bind_crossings,
+        self_pairs.0,
+        self_pairs.1,
         peak * 1000.
     ))
 }

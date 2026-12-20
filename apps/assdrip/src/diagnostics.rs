@@ -297,6 +297,33 @@ pub fn cli(path: Option<PathBuf>) -> Result<()> {
     let mut scene = Scene::open(&path)?;
     author::batch(&mut scene, author::Operation::Inspect)?;
     let report = &scene.work.inspection.as_ref().unwrap().report;
+    let mesh = scene.garment().unwrap();
+    let bounds = |group: &[usize]| {
+        let (lo, hi) = group.iter().fold(
+            (
+                glam::DVec3::splat(f64::INFINITY),
+                glam::DVec3::splat(f64::NEG_INFINITY),
+            ),
+            |(lo, hi), &i| (lo.min(mesh.positions[i]), hi.max(mesh.positions[i])),
+        );
+        let mm = |v: glam::DVec3| (v * 1000.).to_array();
+        format!(
+            "center_mm={:.2?} size_mm={:.2?}",
+            mm((lo + hi) * 0.5),
+            mm(hi - lo)
+        )
+    };
+    println!(
+        "{} vertices · {} faces · {} parts · {}",
+        mesh.positions.len(),
+        mesh.faces.len(),
+        scene.edit.as_ref().unwrap().draft.parts.len(),
+        bounds(&(0..mesh.positions.len()).collect::<Vec<_>>())
+    );
+    let graph = ad_geometry::Topology::build(mesh);
+    for group in graph.components.iter().take(64) {
+        println!("V{} · {} points · {}", group[0], group.len(), bounds(group));
+    }
     println!(
         "Open edges {} · suggested reversals {}",
         report.open_edges,

@@ -102,14 +102,40 @@ impl Request {
                 )
                 .map_err(failure)?;
                 let r = fit.report;
+                let mut scanner = ad_geometry::contact::Scanner::new(
+                    &profile.body,
+                    &mesh,
+                    self.layout.gap_mm / 1000.,
+                    stop,
+                )
+                .map_err(failure)?;
+                let before = scanner
+                    .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
+                    .map_err(failure)?;
+                let after = scanner
+                    .measure(profile.body.positions.clone(), fit.points.clone(), stop)
+                    .map_err(failure)?;
                 mesh.positions = fit.points;
                 mesh.skin = self.source.mesh.skin.clone();
                 (
                     format!(
-                        "{} steps · {} short of target · {} uncertain · maximum deficit {:.2} mm. Vertex check only. Transfer weights after fitting.",
-                        r.steps, r.unresolved, r.unknown, r.worst_mm
+                        "{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.\nBody crossings {} → {}\nSample depth {:.2} → {:.2} mm\nMinimum gap {:.2} → {:.2} mm\nBind self-intersections {} → {}. Transfer weights after fitting.",
+                        r.steps,
+                        r.unresolved,
+                        r.locked,
+                        r.unknown,
+                        r.worst_mm,
+                        before.crossings,
+                        after.crossings,
+                        before.depth_mm,
+                        after.depth_mm,
+                        before.minimum_mm,
+                        after.minimum_mm,
+                        r.initial_self_pairs,
+                        r.final_self_pairs
                     ),
-                    r.worst_vertex,
+                    r.worst_vertex
+                        .or_else(|| after.focus.map(|f| f.vertex.0 as usize)),
                 )
             }
             Operation::Bind { distance_mm } => {

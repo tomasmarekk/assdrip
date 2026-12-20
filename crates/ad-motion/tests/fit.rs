@@ -149,3 +149,32 @@ fn separate_lining_requires_explicit_outer_panel() {
         assert_eq!(out.skin.at(VertexId(i)), out.skin.at(VertexId(i + 3)));
     }
 }
+
+#[test]
+fn gap_correction_stops_before_crossing_another_panel() {
+    let stop = AtomicBool::new(false);
+    let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
+    let surface = Surface::build(&body, &stop).unwrap();
+    let mut garment = patch(-0.002);
+    let mut outer = patch(0.001);
+    outer.positions[2].z = 0.005;
+    garment.positions.extend(outer.positions);
+    garment.faces.push(Face {
+        vertices: [VertexId(3), VertexId(4), VertexId(5)],
+        slot: 0,
+    });
+    garment.corners.extend(outer.corners);
+    let fit = fit(
+        &surface,
+        &garment,
+        0.003,
+        &[false, false, false, true, true, true],
+        &stop,
+    )
+    .unwrap();
+    assert_eq!(&fit.points[3..], &garment.positions[3..]);
+    assert!(fit.points[0].z > -0.002 && fit.points[0].z <= 0.00100001);
+    assert_eq!(fit.report.initial_self_pairs, 0);
+    assert_eq!(fit.report.final_self_pairs, 0);
+    assert!(fit.report.unresolved > fit.report.locked);
+}

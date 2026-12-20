@@ -84,6 +84,8 @@ pub struct Report {
     pub worst_mm: f64,
     pub worst_vertex: Option<usize>,
     pub steps: usize,
+    pub initial_self_pairs: usize,
+    pub final_self_pairs: usize,
 }
 pub struct Fit {
     pub points: Vec<DVec3>,
@@ -158,6 +160,9 @@ pub fn fit(
     let graph = Topology::build(mesh).adjacent;
     let mut points = initial.clone();
     let mut state = contacts(surface, initial, &points, gap, locked, stop)?;
+    let mut guard = contact::SelfGuard::new(mesh, stop)?;
+    state.report.initial_self_pairs = guard.initial();
+    state.report.final_self_pairs = guard.initial();
     let mut stalled = 0;
     for step in 1..=20 {
         if state.report.unresolved == state.report.locked || stalled >= 3 {
@@ -196,12 +201,12 @@ pub fn fit(
         let mut candidate = points.clone();
         let mut fraction = vec![1.; points.len()];
         let mut next = None;
-        for attempt in 0..=7 {
+        for attempt in 0..=12 {
             check(stop)?;
             for (i, p) in points.iter().enumerate() {
                 candidate[i] = p.lerp(initial[i] + delta[i], fraction[i]);
             }
-            let check_points = contacts(surface, initial, &candidate, gap, locked, stop)?;
+            let mut check_points = contacts(surface, initial, &candidate, gap, locked, stop)?;
             let mut reject = vec![false; points.len()];
             for f in &mesh.faces {
                 let a = area_vector(triangle(f, initial));
@@ -211,6 +216,11 @@ pub fn fit(
                         reject[v.0 as usize] = true;
                     }
                 }
+            }
+            if !reject.contains(&true) {
+                check_points.report.initial_self_pairs = guard.initial();
+                check_points.report.final_self_pairs =
+                    guard.check_positions(&candidate, &mut reject, stop)?;
             }
             let mut adjusted = false;
             for i in 0..points.len() {
