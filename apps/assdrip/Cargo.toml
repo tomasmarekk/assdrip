@@ -12,6 +12,7 @@ workspace = true
 ad-domain.workspace = true
 ad-interchange.workspace = true
 ad-project.workspace = true
+ad-import.workspace = true
 glam.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
 wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }

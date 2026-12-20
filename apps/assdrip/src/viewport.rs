@@ -1,4 +1,4 @@
-use ad_domain::Mesh;
+type Batches = Vec<(std::ops::Range<u32>, wgpu::BindGroup)>;
 use eframe::{
     egui::{self, Pos2, Rect, Vec2},
     egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState},
@@ -81,7 +81,8 @@ pub struct Renderer {
     group: wgpu::BindGroup,
     camera: wgpu::Buffer,
     vertices: wgpu::Buffer,
-    count: u32,
+    materials: Vec<wgpu::BindGroup>,
+    batches: Batches,
     linear: bool,
 }
 impl Renderer {
@@ -96,9 +97,9 @@ impl Renderer {
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 24,
+                    array_stride: 40,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -144,33 +145,158 @@ impl Renderer {
             camera,
             group,
             vertices,
-            count: 0,
+            batches: vec![],
+            materials: vec![],
             linear: rs.target_format.is_srgb(),
         }
     }
-    pub fn upload<'a>(
-        &mut self,
+    fn material(
+        &self,
         rs: &RenderState,
-        objects: impl Iterator<Item = (&'a Mesh, &'a [DVec3], [f32; 3])>,
-    ) {
-        let mut data = Vec::<[[f32; 3]; 2]>::new();
-        for (mesh, points, color) in objects {
-            data.reserve(mesh.faces.len() * 3);
-            for f in &mesh.faces {
-                for id in f.vertices {
-                    data.push([points[id.0 as usize].as_vec3().to_array(), color]);
+        base: Option<&image::RgbaImage>,
+        normal: Option<&image::RgbaImage>,
+        orm: Option<&image::RgbaImage>,
+    ) -> wgpu::BindGroup {
+        let device = &rs.device;
+        let view = |source: Option<&image::RgbaImage>, fallback: [u8; 4], srgb: bool| {
+            let temp;
+            let source = if let Some(img) = source {
+                let max = img.width().max(img.height());
+                let limit = device.limits().max_texture_dimension_2d.min(2048);
+                if max > limit {
+                    temp = image::imageops::resize(
+                        img,
+                        (img.width() * limit / max).max(1),
+                        (img.height() * limit / max).max(1),
+                        image::imageops::FilterType::Nearest,
+                    );
+                    &temp
+                } else {
+                    img
+                }
+            } else {
+                temp = image::RgbaImage::from_pixel(1, 1, image::Rgba(fallback));
+                &temp
+            };
+            let format = if srgb {
+                wgpu::TextureFormat::Rgba8UnormSrgb
+            } else {
+                wgpu::TextureFormat::Rgba8Unorm
+            };
+            device
+                .create_texture_with_data(
+                    &rs.queue,
+                    &wgpu::TextureDescriptor {
+                        label: Some("Material texture"),
+                        size: wgpu::Extent3d {
+                            width: source.width(),
+                            height: source.height(),
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format,
+                        usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[],
+                    },
+                    wgpu::util::TextureDataOrder::LayerMajor,
+                    source.as_raw(),
+                )
+                .create_view(&Default::default())
+        };
+        let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        let (base, normal, orm) = (
+            view(base, [255; 4], true),
+            view(normal, [128, 128, 255, 255], false),
+            view(orm, [255; 4], false),
+        );
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &self.pipeline.get_bind_group_layout(1),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: wgpu::BindingResource::Sampler(&sampler),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&base),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&normal),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::TextureView(&orm),
+                },
+            ],
+        })
+    }
+    pub fn upload(&mut self, rs: &RenderState, scene: &crate::Scene) {
+        let draft = scene.edit.as_ref().map(|edit| edit.draft.as_ref());
+        if scene.materials_dirty || self.materials.is_empty() {
+            self.materials = vec![self.material(rs, None, None, None)];
+            if let Some(d) = draft {
+                for mat in &d.materials {
+                    let get = |idx: Option<usize>| idx.and_then(|i| d.textures.get(i));
+                    self.materials.push(self.material(
+                        rs,
+                        get(mat.base),
+                        get(mat.normal),
+                        get(mat.orm),
+                    ));
                 }
             }
         }
-        self.count = data.len() as u32;
-        if self.count > 0 {
-            self.vertices = rs
-                .device
-                .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        let mut buckets = vec![Vec::<[f32; 10]>::new(); self.materials.len()];
+        for (mesh, points, tint, textured) in scene.objects() {
+            for (fi, f) in mesh.faces.iter().enumerate() {
+                let slot = f.slot as usize;
+                let batch = if textured { 1 + slot } else { 0 };
+                let (color, r, m) = draft.filter(|_| textured).map_or_else(
+                    || (tint.map(|c| c.powf(2.2)), 0.65, 0.),
+                    |d| {
+                        let mat = &d.materials[slot];
+                        (mat.color, mat.roughness, mat.metallic)
+                    },
+                );
+                for (corner, id) in f.vertices.iter().enumerate() {
+                    let [x, y, z] = points[id.0 as usize].as_vec3().to_array();
+                    let [u, v] = mesh.corners[3 * fi + corner].uv[0].to_array();
+                    buckets[batch].push([x, y, z, color[0], color[1], color[2], u, v, r, m]);
+                }
+            }
+        }
+        self.batches.clear();
+        let mut data = Vec::with_capacity(buckets.iter().map(Vec::len).sum());
+        for (slot, mut bucket) in buckets.into_iter().enumerate() {
+            if bucket.is_empty() {
+                continue;
+            }
+            let start = data.len() as u32;
+            data.append(&mut bucket);
+            self.batches
+                .push((start..data.len() as u32, self.materials[slot].clone()));
+        }
+        if !data.is_empty() {
+            let bytes = bytemuck::cast_slice(&data);
+            if self.vertices.size() < bytes.len() as u64 {
+                self.vertices = rs.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("Scene vertices"),
-                    usage: wgpu::BufferUsages::VERTEX,
-                    contents: bytemuck::cast_slice(&data),
+                    size: bytes.len() as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
                 });
+            }
+            rs.queue.write_buffer(&self.vertices, 0, bytes);
         }
     }
     pub fn draw(
@@ -181,7 +307,7 @@ impl Renderer {
         matrices: (Mat4, Mat4),
         wire: bool,
     ) {
-        if self.count == 0 {
+        if self.batches.is_empty() {
             return;
         }
         let mut uniforms = [0_f32; 36];
@@ -197,7 +323,7 @@ impl Renderer {
                 pipeline: self.pipeline.clone(),
                 group: self.group.clone(),
                 vertices: self.vertices.clone(),
-                count: self.count,
+                batches: self.batches.clone(),
             },
         ));
     }
@@ -207,7 +333,7 @@ struct Draw {
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
-    count: u32,
+    batches: Batches,
 }
 impl CallbackTrait for Draw {
     fn paint(
@@ -219,7 +345,10 @@ impl CallbackTrait for Draw {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        pass.draw(0..self.count, 0..1);
+        for (range, group) in &self.batches {
+            pass.set_bind_group(1, group, &[]);
+            pass.draw(range.clone(), 0..1);
+        }
     }
 }
 

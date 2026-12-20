@@ -1,0 +1,261 @@
+//! CPU-side import of static garments. No implicit IO through third-party parsers.
+mod fbx;
+mod glb;
+mod obj;
+mod resolver;
+
+use ad_domain::{Corner, Face, Mesh, Skin, VertexId};
+use ad_interchange::{Error, Result, validate_mesh};
+use glam::{DVec3, Vec2, Vec3};
+use resolver::Resolver;
+use std::{collections::BTreeMap, path::Path, sync::Arc};
+
+const MAX_FACES: usize = 250_000;
+const MAX_VERTICES: usize = 1_000_000;
+pub type Inputs = BTreeMap<String, Arc<[u8]>>;
+
+#[derive(Clone, Debug)]
+pub struct Material {
+    pub name: String,
+    pub color: [f32; 3],
+    pub base: Option<usize>,
+    pub normal: Option<usize>,
+    pub orm: Option<usize>,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub two_sided: bool,
+}
+impl Material {
+    fn new(name: &str) -> Self {
+        Self {
+            name: name.into(),
+            color: [1.; 3],
+            base: None,
+            normal: None,
+            orm: None,
+            metallic: 0.,
+            roughness: 0.7,
+            two_sided: false,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Part {
+    pub name: String,
+    pub faces: std::ops::Range<usize>,
+}
+#[derive(Clone, Debug)]
+pub struct Provenance {
+    pub polygon: u32,
+    pub corners: [u32; 3],
+}
+pub struct Draft {
+    pub mesh: Mesh,
+    pub parts: Vec<Part>,
+    pub source: Vec<Provenance>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<image::RgbaImage>,
+    pub warnings: Vec<String>,
+    pub inputs: Inputs,
+}
+fn bad(reason: impl ToString) -> Error {
+    Error::new("AD_IMPORT", reason)
+}
+fn checked(test: bool, reason: &str) -> Result<()> {
+    if !test {
+        return Err(bad(reason));
+    }
+    Ok(())
+}
+
+pub fn read(path: &Path) -> Result<Draft> {
+    let (resolver, main) = Resolver::open(path)?;
+    decode(resolver, &main)
+}
+pub fn from_inputs(main: &str, inputs: Inputs) -> Result<Draft> {
+    decode(Resolver::managed(inputs), main)
+}
+fn decode(mut files: Resolver, main: &str) -> Result<Draft> {
+    let data = files.file(main)?;
+    let mut draft = Draft::empty();
+    match main
+        .rsplit('.')
+        .next()
+        .unwrap_or("")
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "glb" | "gltf" => glb::parse(&mut draft, &mut files, &data)?,
+        "obj" => obj::parse(&mut draft, &mut files, &data)?,
+        "fbx" => fbx::parse(&mut draft, &mut files, &data)?,
+        _ => return Err(bad("Select OBJ, glTF, GLB or FBX")),
+    }
+    draft.inputs = files.inputs;
+    draft.mesh.skin.offsets = vec![0; draft.mesh.positions.len() + 1];
+    draft.mesh.slots = draft.materials.len() as u32;
+    checked(!draft.mesh.faces.is_empty(), "No static triangles")?;
+    bevy_mikktspace::generate_tangents(&mut Basis(&mut draft.mesh))
+        .map_err(|e| bad(format!("Tangent space {e:?}")))?;
+    validate_mesh(&draft.mesh)?;
+    Ok(draft)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Point {
+    id: u32,
+    normal: Vec3,
+    tangent: Option<(Vec3, f32)>,
+    uv: [Vec2; 4],
+    corner: u32,
+}
+
+impl Draft {
+    fn empty() -> Self {
+        Self {
+            mesh: Mesh {
+                positions: vec![],
+                faces: vec![],
+                corners: vec![],
+                uv_sets: 1,
+                slots: 0,
+                skin: Skin {
+                    bones: 0,
+                    offsets: vec![],
+                    influences: vec![],
+                },
+            },
+            parts: vec![],
+            materials: vec![],
+            source: vec![],
+            warnings: vec![],
+            textures: vec![],
+            inputs: Inputs::new(),
+        }
+    }
+    fn check_room(&self, vertices: usize, faces: usize) -> Result<()> {
+        checked(
+            vertices <= MAX_VERTICES - self.mesh.positions.len()
+                && faces <= MAX_FACES - self.mesh.faces.len(),
+            "Working limit is 250,000 triangles and 1,000,000 positions. Select fewer parts or prepare a lighter copy.",
+        )
+    }
+    fn warn(&mut self, reason: &str) {
+        if self.warnings.len() < 64 && !self.warnings.iter().any(|w| w == reason) {
+            self.warnings.push(reason.into())
+        }
+    }
+    fn slot(&mut self, m: Material) -> Result<u32> {
+        checked(self.materials.len() < 32, "More than 32 material slots")?;
+        self.materials.push(m);
+        Ok(self.materials.len() as u32 - 1)
+    }
+    fn texture(&mut self, bytes: &[u8]) -> Result<usize> {
+        let mut reader =
+            image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+        checked(
+            matches!(
+                reader.format(),
+                Some(image::ImageFormat::Png | image::ImageFormat::Jpeg)
+            ),
+            "Expected PNG or JPEG",
+        )?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(8192);
+        limits.max_image_height = Some(8192);
+        let used: usize = self.textures.iter().map(|t| t.as_raw().len()).sum();
+        let budget = 512 * 1024 * 1024usize;
+        checked(
+            used < budget && self.textures.len() < 128,
+            "Texture budget exceeded",
+        )?;
+        limits.max_alloc = Some((budget - used) as u64);
+        reader.limits(limits);
+        let image = reader.decode().map_err(bad)?;
+        checked(
+            image.width() as usize * image.height() as usize * 4 <= budget - used,
+            "Decoded texture budget exceeded",
+        )?;
+        self.textures.push(image.into_rgba8());
+        Ok(self.textures.len() - 1)
+    }
+    fn finish_part(&mut self, name: &str, start: usize) {
+        let end = self.mesh.faces.len();
+        if start < end {
+            self.parts.push(Part {
+                name: name.into(),
+                faces: start..end,
+            })
+        }
+    }
+    fn triangle(&mut self, points: [Point; 3], slot: u32, polygon: u32) -> Result<()> {
+        self.check_room(0, 1)?;
+        let vertices = points.map(|p| VertexId(p.id));
+        let [a, b, c] = vertices.map(|id| self.mesh.positions[id.0 as usize]);
+        let face = (b - a)
+            .cross(c - a)
+            .try_normalize()
+            .ok_or_else(|| bad(format!("Degenerate triangle in polygon {polygon}")))?
+            .as_vec3();
+        self.mesh.faces.push(Face { vertices, slot });
+        self.source.push(Provenance {
+            polygon,
+            corners: points.map(|p| p.corner),
+        });
+        for p in points {
+            let n = p.normal.try_normalize().unwrap_or(face);
+            let (tangent, sign) = p.tangent.unwrap_or((Vec3::ZERO, 1.));
+            self.mesh.corners.push(Corner {
+                normal: n,
+                tangent,
+                sign,
+                uv: p.uv,
+            });
+        }
+        Ok(())
+    }
+    pub fn bounds(&self) -> (DVec3, DVec3) {
+        self.mesh.positions.iter().fold(
+            (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+            |(lo, hi), &p| (lo.min(p), hi.max(p)),
+        )
+    }
+}
+struct Basis<'a>(&'a mut Mesh);
+impl bevy_mikktspace::Geometry for Basis<'_> {
+    fn num_faces(&self) -> usize {
+        self.0.faces.len()
+    }
+    fn num_vertices_of_face(&self, _: usize) -> usize {
+        3
+    }
+    fn position(&self, f: usize, c: usize) -> [f32; 3] {
+        self.0.positions[self.0.faces[f].vertices[c].0 as usize]
+            .as_vec3()
+            .to_array()
+    }
+    fn normal(&self, f: usize, c: usize) -> [f32; 3] {
+        self.0.corners[f * 3 + c].normal.to_array()
+    }
+    fn tex_coord(&self, f: usize, c: usize) -> [f32; 2] {
+        let uv = self.0.corners[f * 3 + c].uv[0];
+        [uv.x, 1. - uv.y]
+    }
+    fn set_tangent(&mut self, t: Option<bevy_mikktspace::TangentSpace>, f: usize, c: usize) {
+        let point = &mut self.0.corners[f * 3 + c];
+        if point.tangent != Vec3::ZERO {
+            return;
+        }
+        let n = point.normal;
+        let t = t.unwrap_or_default();
+        let dir = Vec3::from_array(t.tangent());
+        point.tangent = (dir - n * n.dot(dir))
+            .try_normalize()
+            .unwrap_or_else(|| n.any_orthonormal_vector());
+        point.sign = if t.is_orientation_preserving() {
+            1.
+        } else {
+            -1.
+        };
+    }
+}

@@ -1,12 +1,34 @@
 use crate::viewport::Camera;
-use ad_domain::Mesh;
+use ad_domain::{Mesh, Revision};
+use ad_import::Draft;
 use ad_interchange::{Clip, Error, Profile, Result, load_job, load_profile};
+use ad_project::edit::{History, Layout};
 use glam::DVec3;
-use std::path::Path;
+use std::{path::Path, sync::Arc};
 
+pub struct Garment {
+    pub draft: Arc<Draft>,
+    pub history: History,
+    pub selected: Option<usize>,
+    pub filename: String,
+}
+impl Garment {
+    pub fn positions(&self) -> Vec<DVec3> {
+        self.history.current.apply(
+            &self.draft.mesh,
+            &self
+                .draft
+                .parts
+                .iter()
+                .map(|p| p.faces.clone())
+                .collect::<Vec<_>>(),
+        )
+    }
+}
 pub struct Scene {
-    pub profile: Profile,
-    pub garment: Option<Mesh>,
+    pub profile: Option<Arc<Profile>>,
+    pub edit: Option<Garment>,
+    job_mesh: Option<Mesh>,
     pub garment_name: String,
     pub clip: Option<Clip>,
     pub index: usize,
@@ -16,14 +38,29 @@ pub struct Scene {
     pub body_visible: bool,
     pub garment_visible: bool,
     pub dirty: bool,
+    pub materials_dirty: bool,
 }
 impl Scene {
     pub fn from_profile(profile: Profile) -> Result<Self> {
-        Self::new(profile, None, String::new(), None)
+        Self::new(Some(Arc::new(profile)), None, None, String::new(), None)
+    }
+    pub fn synthetic(&self) -> bool {
+        self.profile
+            .as_ref()
+            .is_some_and(|p| p.meta["origin"] == "synthetic")
+    }
+    pub fn garment(&self) -> Option<&Mesh> {
+        self.edit
+            .as_ref()
+            .map(|e| &e.draft.mesh)
+            .or(self.job_mesh.as_ref())
     }
     pub fn open(path: &Path) -> Result<Self> {
         if path.file_name().is_some_and(|n| n == "profile.json") {
             return Self::from_profile(load_profile(path)?);
+        }
+        if Self::is_garment(path) {
+            return Self::import(path, None);
         }
         let job = load_job(path)?;
         let src = job
@@ -36,25 +73,54 @@ impl Scene {
             .into_iter()
             .find(|c| c.profile_hash == src.profile.hash);
         Self::new(
-            src.profile,
+            Some(Arc::new(src.profile)),
             src.lods.into_iter().next(),
+            None,
             job.meta["garment_slug"].as_str().unwrap_or_default().into(),
             clip,
         )
     }
+    pub fn is_garment(path: &Path) -> bool {
+        path.extension()
+            .and_then(|n| n.to_str())
+            .is_some_and(|ext| {
+                matches!(
+                    ext.to_ascii_lowercase().as_str(),
+                    "obj" | "glb" | "gltf" | "fbx"
+                )
+            })
+    }
+    pub fn import(path: &Path, profile: Option<Arc<Profile>>) -> Result<Self> {
+        let draft = ad_import::read(path)?;
+        let filename = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let history = History::new(Layout::new(draft.parts.len()), Revision(0));
+        let edit = Garment {
+            draft: Arc::new(draft),
+            history,
+            filename: filename.clone(),
+            selected: None,
+        };
+        Self::new(profile, None, Some(edit), filename, None)
+    }
     fn new(
-        profile: Profile,
-        garment: Option<Mesh>,
+        profile: Option<Arc<Profile>>,
+        job_mesh: Option<Mesh>,
+        edit: Option<Garment>,
         garment_name: String,
         clip: Option<Clip>,
     ) -> Result<Self> {
-        let vertex = garment
+        let vertex = job_mesh
             .as_ref()
             .map_or(0, |m| 32.min(m.positions.len() - 1));
-        let clip = clip.filter(|_| garment.as_ref().is_none_or(|m| m.skin.bones > 0));
+        let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
             profile,
-            garment,
+            job_mesh,
+            edit,
             garment_name,
             clip,
             vertex,
@@ -64,18 +130,13 @@ impl Scene {
             body_visible: true,
             garment_visible: true,
             dirty: true,
+            materials_dirty: true,
         };
         scene.seek(0)?;
         Ok(scene)
     }
     pub fn camera(&self) -> Camera {
-        Camera::frame(
-            self.profile
-                .body
-                .positions
-                .iter()
-                .chain(self.garment.iter().flat_map(|m| &m.positions)),
-        )
+        Camera::frame(self.body_points.iter().chain(&self.garment_points))
     }
     pub fn seek(&mut self, i: usize) -> Result<()> {
         let globals = self
@@ -88,48 +149,64 @@ impl Scene {
             })
             .transpose()?;
         let positions = |m: &Mesh| match globals {
-            Some(g) => m
-                .deform(&self.profile.rig, g)
+            Some(g) => self
+                .profile
+                .as_ref()
+                .and_then(|p| m.deform(&p.rig, g))
                 .ok_or_else(|| Error::new("AD_SKIN", "Cannot animate selected mesh")),
             None => Ok(m.positions.clone()),
         };
-        let body = positions(&self.profile.body)?;
-        let garment = self
-            .garment
+        let body = self
+            .profile
             .as_ref()
-            .map(positions)
+            .map(|p| positions(&p.body))
             .transpose()?
             .unwrap_or_default();
+        let garment = if let Some(edit) = &self.edit {
+            edit.positions()
+        } else {
+            self.job_mesh
+                .as_ref()
+                .map(positions)
+                .transpose()?
+                .unwrap_or_default()
+        };
         self.index = i;
         self.body_points = body;
         self.garment_points = garment;
         self.dirty = true;
         Ok(())
     }
-    pub fn objects(&self) -> impl Iterator<Item = (&Mesh, &[DVec3], [f32; 3])> {
-        self.body_visible
-            .then_some((
-                &self.profile.body,
-                self.body_points.as_slice(),
-                [0.52, 0.64, 0.72],
-            ))
+    pub fn objects(&self) -> impl Iterator<Item = (&Mesh, &[DVec3], [f32; 3], bool)> {
+        self.profile
+            .as_ref()
+            .filter(|_| self.body_visible)
+            .map(|p| {
+                (
+                    &p.body,
+                    self.body_points.as_slice(),
+                    [0.52, 0.64, 0.72],
+                    false,
+                )
+            })
             .into_iter()
-            .chain(
-                self.garment
-                    .as_ref()
-                    .filter(|_| self.garment_visible)
-                    .map(|m| (m, self.garment_points.as_slice(), [0.99, 0.54, 0.24])),
-            )
+            .chain(self.garment().filter(|_| self.garment_visible).map(|m| {
+                (
+                    m,
+                    self.garment_points.as_slice(),
+                    [0.99, 0.54, 0.24],
+                    self.edit.is_some(),
+                )
+            }))
     }
     pub fn points(&self) -> &[DVec3] {
-        if self.garment.is_some() {
+        if self.garment().is_some() {
             &self.garment_points
         } else {
             &self.body_points
         }
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;

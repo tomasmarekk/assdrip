@@ -1,4 +1,5 @@
 mod library;
+mod placement;
 mod scene;
 mod viewport;
 use ad_interchange::{Error, Result};
@@ -33,10 +34,12 @@ fn main() -> eframe::Result {
     let initial = if body.is_some() {
         None
     } else {
-        args.next().map(PathBuf::from).or_else(|| {
-            let sample = PathBuf::from("internal_docs/examples/fixed/manifest.json");
-            sample.is_file().then_some(sample)
-        })
+        args.next().map(PathBuf::from)
+    };
+    let garment = if args.next_if(|s| s == "--garment").is_some() {
+        args.next().map(PathBuf::from)
+    } else {
+        None
     };
     let clip = if args.next_if(|s| s == "--clip").is_some() {
         args.next()
@@ -92,6 +95,7 @@ fn main() -> eframe::Result {
                 clips: Vec::new(),
                 loading: None,
                 scene: None,
+                staged: None,
                 renderer: Renderer::new(rs),
                 camera: Camera::default(),
                 gpu: info.name,
@@ -128,6 +132,10 @@ fn main() -> eframe::Result {
                 }
                 app.message = e.to_string();
             }
+            if let Some(path) = garment {
+                let profile = app.scene.as_ref().and_then(|s| s.profile.clone());
+                app.install(Scene::import(&path, profile)?);
+            }
             if let Some(name) = clip {
                 let entry = app
                     .clips
@@ -149,6 +157,7 @@ struct Editor {
     cards: Vec<Card>,
     loading: Option<Receiver<Result<Scene>>>,
     scene: Option<Scene>,
+    staged: Option<Scene>,
     renderer: Renderer,
     camera: Camera,
     gpu: String,
@@ -190,9 +199,11 @@ impl Editor {
         self.loading = None;
         self.message.clear();
         self.clips.clear();
-        match catalog::library().and_then(|root| motion::list(&root, &scene.profile)) {
-            Ok(clips) => self.clips = clips,
-            Err(e) => self.message = e.to_string(),
+        if let Some(profile) = &scene.profile {
+            match catalog::library().and_then(|root| motion::list(&root, profile)) {
+                Ok(clips) => self.clips = clips,
+                Err(e) => self.message = e.to_string(),
+            }
         }
         self.camera = scene.camera();
         self.scene = Some(scene);
@@ -204,15 +215,19 @@ impl Editor {
             .scene
             .as_mut()
             .ok_or_else(|| Error::new("AD_PROFILE_MISMATCH", "Open a body first"))?;
-        if s.garment.as_ref().is_some_and(|m| m.skin.bones == 0) {
+        let profile = s
+            .profile
+            .as_ref()
+            .ok_or_else(|| Error::new("AD_PROFILE_MISMATCH", "Select a Full Body profile"))?;
+        if s.garment().is_some_and(|m| m.skin.bones == 0) {
             return Err(Error::new(
                 "AD_SKIN",
                 "Transfer weights before previewing motion",
             ));
         }
         let root = catalog::library()?;
-        let clip = motion::register(&root, &s.profile, path)?;
-        self.clips = motion::list(&root, &s.profile)?;
+        let clip = motion::register(&root, profile, path)?;
+        self.clips = motion::list(&root, profile)?;
         let old = s.clip.replace(clip);
         if let Err(e) = s.seek(0) {
             s.clip = old;
@@ -227,6 +242,13 @@ impl Editor {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("AssDrip").size(23.).strong().color(AMBER));
             ui.separator();
+            if ui.button("Import garment").clicked()
+                && let Some(p) = rfd::FileDialog::new()
+                    .add_filter("Static garments", &["glb", "gltf", "obj", "fbx"])
+                    .pick_file()
+            {
+                self.open_async(ui, p);
+            }
             if ui.button("Open job").clicked()
                 && let Some(p) = choose_file()
             {
@@ -247,7 +269,7 @@ impl Editor {
                 } else {
                     "Reference"
                 });
-                if s.profile.meta["origin"] == "synthetic" {
+                if s.synthetic() {
                     ui.colored_label(AMBER, "Synthetic  /  Read only");
                 }
             }
@@ -260,16 +282,18 @@ impl Editor {
         caption(ui, "SCENE");
         if let Some(s) = &mut self.scene {
             ui.add_space(4.);
-            s.dirty |= ui.checkbox(&mut s.body_visible, "Full Body").changed();
-            ui.weak(format!("{} triangles", s.profile.body.faces.len()));
-            if let Some(g) = &s.garment {
+            if let Some(profile) = &s.profile {
+                s.dirty |= ui.checkbox(&mut s.body_visible, "Full Body").changed();
+                ui.weak(format!("{} triangles", profile.body.faces.len()));
+            }
+            if let Some(count) = s.garment().map(|g| g.faces.len()) {
                 s.dirty |= ui
                     .checkbox(
                         &mut s.garment_visible,
                         RichText::new(&s.garment_name).color(AMBER),
                     )
                     .changed();
-                ui.weak(format!("{} triangles", g.faces.len()));
+                ui.weak(format!("{} triangles", count));
             }
             section(ui);
         }
@@ -320,14 +344,17 @@ impl Editor {
         }
         caption(ui, "INSPECTOR");
         let Some(s) = &mut self.scene else {
-            ui.label("Open a manifest or a body profile.");
+            ui.label("Choose a body preset or import a garment to begin.");
             return;
         };
-        ui.heading(if s.garment.is_some() {
+        ui.heading(if s.garment().is_some() {
             &s.garment_name
         } else {
             "Full Body"
         });
+        if s.edit.is_some() {
+            placement::controls(ui, s);
+        }
         let max = s.points().len() - 1;
         ui.horizontal(|ui| {
             ui.label("Vertex");
@@ -342,14 +369,18 @@ impl Editor {
             });
         }
         section(ui);
-        let mesh = s.garment.as_ref().unwrap_or(&s.profile.body);
+        let Some(profile) = &s.profile else {
+            ui.weak("Choose a body preset to start fitting.");
+            return;
+        };
+        let mesh = s.garment().unwrap_or(&profile.body);
         caption(ui, "BONE WEIGHTS");
         if mesh.skin.bones == 0 {
             ui.label("Static source. Transfer weights to preview motion.");
         }
         if let Some(weights) = mesh.skin.at(ad_domain::VertexId(s.vertex as u32)) {
             for w in weights {
-                ui.label(&s.profile.rig.0[w.bone.0 as usize].name);
+                ui.label(&profile.rig.0[w.bone.0 as usize].name);
                 ui.add(
                     egui::ProgressBar::new(w.weight)
                         .fill(Color32::from_rgb(49, 109, 99))
@@ -359,8 +390,8 @@ impl Editor {
         }
         section(ui);
         caption(ui, "SOURCE");
-        ui.label(s.profile.meta["source_mesh"].as_str().unwrap_or_default());
-        ui.weak(format!("{} bones  /  LOD 0", s.profile.rig.0.len()));
+        ui.label(profile.meta["source_mesh"].as_str().unwrap_or_default());
+        ui.weak(format!("{} bones  /  LOD 0", profile.rig.0.len()));
         if ui.button("Load motion clip").clicked()
             && let Some(path) = choose_file()
             && let Err(e) = self.add_clip(&path)
@@ -370,11 +401,7 @@ impl Editor {
         section(ui);
         caption(ui, "UNREAL ENGINE");
         ui.weak("Detached");
-        if self
-            .scene
-            .as_ref()
-            .is_some_and(|s| s.profile.meta["origin"] == "synthetic")
-        {
+        if self.scene.as_ref().is_some_and(|s| s.synthetic()) {
             ui.label("Native export is disabled for synthetic data.");
         }
     }
@@ -461,7 +488,9 @@ impl Editor {
     }
     fn viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(s) = &mut self.scene else {
-            ui.centered_and_justified(|ui| ui.heading("Drop a manifest.json or profile.json here"));
+            ui.centered_and_justified(|ui| {
+                ui.heading("Drop a garment here   /   GLB, glTF, OBJ or FBX")
+            });
             return;
         };
         let (rect, response) =
@@ -519,8 +548,8 @@ impl Editor {
         if self.grid {
             let floor = s
                 .profile
-                .body
-                .positions
+                .as_ref()
+                .map_or_else(|| s.points(), |p| p.body.positions.as_slice())
                 .iter()
                 .map(|p| p.y as f32)
                 .fold(f32::INFINITY, f32::min);
@@ -554,13 +583,14 @@ impl Editor {
             }
         }
         if s.dirty {
-            self.renderer.upload(rs, s.objects());
+            self.renderer.upload(rs, s);
+            s.materials_dirty = false;
             s.dirty = false;
         }
         self.renderer
             .draw(rs, &painter, rect, (proj, view), self.wire);
         if self.marker
-            && if s.garment.is_some() {
+            && if s.garment().is_some() {
                 s.garment_visible
             } else {
                 s.body_visible
@@ -613,7 +643,7 @@ impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.poll_load();
         if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
-            self.load_async(ui, move || Scene::open(&path))
+            self.open_async(ui, path)
         }
         let width = ui.available_width();
         egui::Panel::top("header")
@@ -671,6 +701,7 @@ impl eframe::App for Editor {
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS))
             .show(ui, |ui| self.viewport(ui, frame));
+        self.review(ui);
         if self.capture.is_some() {
             self.passes += 1;
             ui.ctx().request_repaint_after(Duration::from_millis(32));

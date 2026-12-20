@@ -5,35 +5,71 @@ struct Camera {
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 
+@group(1) @binding(0) var tex_sampler: sampler;
+@group(1) @binding(1) var base: texture_2d<f32>;
+@group(1) @binding(2) var normal: texture_2d<f32>;
+@group(1) @binding(3) var orm: texture_2d<f32>;
+
 struct Vertex {
+    @location(3) uv: vec2f,
+    @location(4) factors: vec2f,
     @builtin(position) clip_pos: vec4f,
     @location(0) view_pos: vec3f,
     @location(1) tint: vec3f,
     @location(2) bary: vec3f,
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) color: vec3f,
+                  @location(2) uv: vec2f, @location(3) factors: vec2f,
                   @builtin(vertex_index) id: u32) -> Vertex {
     let v = camera.view * vec4f(position, 1.);
     var out: Vertex;
     out.clip_pos = camera.clip * v;
     out.view_pos = v.xyz;
     out.tint = color;
+    out.uv = uv;
+    out.factors = factors;
     let c = id % 3u;
     out.bary = select(vec3f(0.), vec3f(1.), vec3u(c) == vec3u(0, 1, 2));
     return out;
 }
 
 @fragment fn fragment(in: Vertex) -> @location(0) vec4f {
-    let n = normalize(cross(dpdy(in.view_pos), dpdx(in.view_pos)));
-    let sun = normalize(vec3f(-0.54, 0.79, 0.67));
-    let diffuse = max(dot(n,sun),0.);
-    let rim = pow(1.-clamp(n.z,0.,1.),3.);
-    let highlight = pow(max(dot(n,normalize(sun+vec3f(0.,0.,1.))),0.),28.);
-    var rgb = in.tint * (0.53 + 0.53*diffuse) + vec3f(0.13*highlight) + rim*vec3f(0.10,0.12,0.15);
+    let dx=dpdx(in.view_pos);
+    let dy=dpdy(in.view_pos);
+    let du=dpdx(in.uv);
+    let dv=dpdy(in.uv);
+    let face=normalize(cross(dy,dx));
+    let handed=sign(du.x*dv.y-du.y*dv.x);
+    let t=(dx*dv.y-dy*du.y)*handed;
+    let b=(dy*du.x-dx*dv.x)*handed;
+    let tn=textureSample(normal,tex_sampler,in.uv).xyz*2.-1.;
+    let n=normalize(face*max(tn.z,0.001) + tn.x*t/max(length(t),1e-14) + tn.y*b/max(length(b),1e-14));
+    let albedo=textureSample(base,tex_sampler,in.uv).rgb*in.tint;
+    let masks=textureSample(orm,tex_sampler,in.uv).rgb;
+    let rough=clamp(in.factors.x*masks.g,0.08,1.);
+    let metal=clamp(in.factors.y*masks.b,0.,1.);
+    let l=normalize(vec3f(-0.54,0.79,0.67));
+    let v=normalize(-in.view_pos);
+    let h=normalize(l+v);
+    let nl=clamp(dot(n,l),0.,1.);
+    let nv=clamp(dot(n,v),0.001,1.);
+    let nh=clamp(dot(n,h),0.,1.);
+    let vh=clamp(dot(v,h),0.,1.);
+    let a2=rough*rough*rough*rough;
+    let denom=nh*nh*(a2-1.)+1.;
+    let dist=a2/max(3.141593*denom*denom,0.000001);
+    let k=(rough+1.)*(rough+1.)/8.;
+    let vis=0.25/((nv*(1.-k)+k)*(nl*(1.-k)+k));
+    let f0=mix(vec3f(0.04),albedo,metal);
+    let f=f0+(vec3f(1.)-f0)*pow(1.-vh,5.);
+    let diffuse=(vec3f(1.)-f)*albedo*(1.-metal)/3.141593;
+    let ambient=(albedo*(0.29-0.18*metal)+f0*0.13)*masks.r;
+    let rim=pow(1.-nv,3.);
+    var rgb=ambient+2.9*nl*(diffuse+dist*vis*f)+rim*vec3f(0.045,0.055,0.07);
     let edges = smoothstep(vec3f(0.),fwidth(in.bary)*1.15,in.bary);
     if camera.params.x > 0.5 {
         rgb = mix(rgb*0.42,rgb,min(edges.x,min(edges.y,edges.z)));
     }
-    if camera.params.y > 0.5 { rgb = pow(rgb,vec3f(2.2)); }
+    if camera.params.y < 0.5 { rgb = pow(max(rgb,vec3f(0.)),vec3f(1./2.2)); }
     return vec4f(rgb,1.);
 }

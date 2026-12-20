@@ -9,4 +9,5 @@ fn create(path: &Path, data: &[u8]) -> Result<()> {
     f.sync_all()?;
     Ok(())
 }
+pub mod edit;
 pub mod motion;

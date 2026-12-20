@@ -1,0 +1,159 @@
+use ad_domain::{Mesh, Revision};
+use glam::{DMat4, DQuat, DVec3, EulerRot};
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Placement {
+    pub translation_mm: [f64; 3],
+    pub degrees: [f64; 3],
+    pub scale: f64,
+}
+impl Default for Placement {
+    fn default() -> Self {
+        Self {
+            translation_mm: [0.; 3],
+            degrees: [0.; 3],
+            scale: 1.,
+        }
+    }
+}
+impl Placement {
+    pub fn matrix(&self, center: DVec3) -> DMat4 {
+        let [x, y, z] = self.degrees.map(f64::to_radians);
+        DMat4::from_scale_rotation_translation(
+            DVec3::splat(self.scale),
+            DQuat::from_euler(EulerRot::XYZ, x, y, z),
+            center + DVec3::from_array(self.translation_mm) * 0.001,
+        ) * DMat4::from_translation(-center)
+    }
+}
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Layout {
+    pub placement: Placement,
+    pub parts: Vec<Placement>,
+    pub gap_mm: f64,
+}
+impl Layout {
+    pub fn new(count: usize) -> Self {
+        Self {
+            placement: Placement::default(),
+            parts: vec![Placement::default(); count],
+            gap_mm: 3.,
+        }
+    }
+    pub fn valid(&self, count: usize) -> bool {
+        self.parts.len() == count
+            && (0.0..=100.0).contains(&self.gap_mm)
+            && self.parts.iter().chain([&self.placement]).all(|p| {
+                p.translation_mm
+                    .iter()
+                    .chain(&p.degrees)
+                    .all(|x| x.is_finite() && x.abs() < 1e9)
+                    && (0.00001..=10000.).contains(&p.scale)
+            })
+    }
+    pub fn apply(&self, mesh: &Mesh, ranges: &[std::ops::Range<usize>]) -> Vec<DVec3> {
+        let mut positions = mesh.positions.clone();
+        let global = self.placement.matrix(DVec3::ZERO);
+        for (transform, range) in self.parts.iter().zip(ranges) {
+            if *transform == Placement::default() {
+                continue;
+            }
+            let indices = || {
+                mesh.faces[range.clone()]
+                    .iter()
+                    .flat_map(|f| f.vertices.map(|id| id.0 as usize))
+            };
+            let (lo, hi) = indices().map(|i| mesh.positions[i]).fold(
+                (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+                |(lo, hi), p| (lo.min(p), hi.max(p)),
+            );
+            let m = transform.matrix((lo + hi) * 0.5);
+            for i in indices() {
+                positions[i] = m.transform_point3(mesh.positions[i]);
+            }
+        }
+        for point in &mut positions {
+            *point = global.transform_point3(*point)
+        }
+        positions
+    }
+}
+
+pub struct History {
+    pub revision: Revision,
+    pub current: Layout,
+    undo: Vec<Layout>,
+    redo: Vec<Layout>,
+    pending: Option<Layout>,
+}
+impl History {
+    pub fn new(current: Layout, revision: Revision) -> Self {
+        Self {
+            current,
+            revision,
+            undo: vec![],
+            redo: vec![],
+            pending: None,
+        }
+    }
+    pub fn begin(&mut self) {
+        self.pending.get_or_insert_with(|| self.current.clone());
+    }
+    pub fn preview(&self) -> bool {
+        self.pending.is_some()
+    }
+    pub fn commit(&mut self) {
+        if let Some(old) = self.pending.take()
+            && old != self.current
+        {
+            self.undo.push(old);
+            self.redo.clear();
+            self.revision.0 += 1;
+        }
+    }
+    pub fn cancel(&mut self) {
+        if let Some(old) = self.pending.take() {
+            self.current = old;
+        }
+    }
+    pub fn undo(&mut self) {
+        self.cancel();
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.current, prev));
+            self.revision.0 += 1;
+        }
+    }
+    pub fn redo(&mut self) {
+        self.cancel();
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.current, next));
+            self.revision.0 += 1;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn one_undo_per_gesture_and_monotonic_revision() {
+        let mut h = History::new(Layout::new(2), Revision(0));
+        for n in 1..=20 {
+            h.begin();
+            h.current.parts[1].translation_mm[0] = f64::from(n);
+        }
+        h.commit();
+        h.begin();
+        h.current.placement.scale = 5.;
+        h.cancel();
+        assert_eq!(h.current.placement.scale, 1.);
+        h.undo();
+        assert_eq!(h.current, Layout::new(2));
+        h.redo();
+        assert_eq!(h.current.parts[1].translation_mm[0], 20.);
+        assert_eq!(h.revision, Revision(3));
+    }
+}

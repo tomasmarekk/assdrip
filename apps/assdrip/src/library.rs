@@ -2,6 +2,50 @@ use super::*;
 use std::sync::mpsc::{self, TryRecvError};
 
 impl Editor {
+    pub fn open_async(&mut self, ui: &Ui, path: PathBuf) {
+        if Scene::is_garment(&path) {
+            let profile = self
+                .scene
+                .as_ref()
+                .filter(|s| !s.synthetic())
+                .and_then(|s| s.profile.clone());
+            self.load_async(ui, move || Scene::import(&path, profile));
+        } else {
+            self.load_async(ui, move || Scene::open(&path));
+        }
+    }
+    pub fn review(&mut self, ui: &Ui) {
+        let Some(scene) = &self.staged else { return };
+        let edit = scene.edit.as_ref().unwrap();
+        let d = &edit.draft;
+        let mut accept = false;
+        let mut cancel = false;
+        let r=egui::Modal::new(egui::Id::unique("import report")).show(ui.ctx(),|ui|{
+            ui.set_width(410.);
+            caption(ui,"REVIEW IMPORT");
+            ui.heading(&edit.filename);
+            ui.label(format!("{} parts   /   {} triangles   /   {} materials   /   {} textures",d.parts.len(), d.mesh.faces.len(), d.materials.len(),d.textures.len()));
+            ui.monospace(placement::dimensions(&d.mesh.positions));
+            ui.label("Confirm metres, +Y up, +Z front. You can adjust the scale and rotation after import.");
+            egui::ScrollArea::vertical().max_height(190.).show(ui,|ui|{
+                for warning in &d.warnings{ui.colored_label(AMBER,warning);}
+                for part in &d.parts{ui.label(format!("{}  ·  {} triangles",part.name,part.faces.len()));}
+            });
+            if self.scene.as_ref().is_some_and(|s|s.edit.is_some()){
+                ui.colored_label(AMBER,"Importing replaces your current garment and unsaved edits.");
+            }
+            ui.horizontal(|ui|{
+                accept=ui.button("Confirm import").clicked();
+                cancel=ui.button("Cancel").clicked();
+            });
+        });
+        if accept {
+            let s = self.staged.take().unwrap();
+            self.install(s);
+        } else if cancel || r.should_close() {
+            self.staged = None;
+        }
+    }
     pub fn refresh(&mut self) {
         match catalog::library().and_then(|root| catalog::list(&root)) {
             Ok(cards) => self.cards = cards,
@@ -13,7 +57,7 @@ impl Editor {
         ui: &Ui,
         operation: impl FnOnce() -> Result<Scene> + Send + 'static,
     ) {
-        if self.loading.is_some() {
+        if self.loading.is_some() || self.staged.is_some() {
             return;
         }
         let (send, recv) = mpsc::sync_channel(1);
@@ -34,7 +78,20 @@ impl Editor {
         };
         self.loading = None;
         match result {
-            Ok(scene) => {
+            Ok(mut scene) => {
+                if scene.edit.is_some() {
+                    self.staged = Some(scene);
+                    return;
+                }
+                if scene.garment().is_none()
+                    && !scene.synthetic()
+                    && let Some(previous) = &mut self.scene
+                    && previous.edit.is_some()
+                {
+                    scene.edit = previous.edit.take();
+                    scene.garment_name = std::mem::take(&mut previous.garment_name);
+                    scene.garment_points = scene.edit.as_ref().unwrap().positions();
+                }
                 self.install(scene);
                 self.refresh();
             }
@@ -63,7 +120,8 @@ impl Editor {
                 let active = self
                     .scene
                     .as_ref()
-                    .is_some_and(|s| s.profile.hash == card.hash);
+                    .and_then(|s| s.profile.as_ref())
+                    .is_some_and(|p| p.hash == card.hash);
                 count.insert(&card.body_hash);
                 if ui
                     .push_id(&card.hash, |ui| {
