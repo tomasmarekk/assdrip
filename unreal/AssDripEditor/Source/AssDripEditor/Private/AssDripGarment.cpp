@@ -37,12 +37,14 @@ namespace
 }
 
 FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FString& Slug,
-    const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials)
+    const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials, int32 SourceIndex)
 {
-    if (!IsInGameThread() || !IsSlug(Slug) || !IsBuild(BuildId) || Data.Num() < 32)
+    if (!IsInGameThread() || !IsSlug(Slug) || !IsBuild(BuildId) || Data.Num() < 32 ||
+        SourceIndex < 0 || SourceIndex >= 8)
         return TEXT("Invalid build parameters");
     const FString Folder = TEXT("/Game/AssDrip/Builds/") + Slug / BuildId;
-    const FString Name = TEXT("SM_") + Slug;
+    const FString Name = TEXT("SM_") + Slug +
+        (SourceIndex == 0 ? FString() : FString::Printf(TEXT("_%02d"), SourceIndex + 1));
     const FString Path = Folder / Name;
     if (FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path))
         return TEXT("Static mesh already exists");

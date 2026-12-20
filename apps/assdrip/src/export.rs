@@ -95,12 +95,7 @@ fn materials(root: &Path, d: &ad_import::Draft) -> Result<Vec<Value>> {
     Ok(table)
 }
 
-pub fn stage_test(
-    s: Snapshot,
-    d: &ad_import::Draft,
-    project: &Path,
-    slug: &str,
-) -> Result<PathBuf> {
+fn validate_source(s: &Snapshot, d: &ad_import::Draft) -> Result<()> {
     let p = s
         .profile
         .as_ref()
@@ -109,11 +104,6 @@ pub fn stage_test(
         return Err(Error::new(
             "AD_SYNTHETIC",
             "Native output disabled for test data",
-        ));
-    }
-    if !valid_slug(slug) {
-        return Err(error(
-            "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
         ));
     }
     let c = s
@@ -132,6 +122,121 @@ pub fn stage_test(
     {
         return Err(error("Stale profile, weights or topology"));
     }
+    if p.meta["mesh"]["path"] != "body.admesh" {
+        return Err(error("Unsupported body capture layout"));
+    }
+    Ok(())
+}
+
+fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
+    let (Some(a), Some(b)) = (&first.profile, &other.profile) else {
+        return Err(error("Missing Full Body"));
+    };
+    if first.topology != other.topology || first.main != other.main || first.inputs != other.inputs
+    {
+        return Err(error(
+            "All sizes must use the same original garment and material inputs.",
+        ));
+    }
+    if a.hash == b.hash || a.meta["source_mesh"] == b.meta["source_mesh"] {
+        return Err(error("Duplicate Full Body in the size set."));
+    }
+    if a.meta["source_skeleton"] != b.meta["source_skeleton"]
+        || a.meta["engine_build"] != b.meta["engine_build"]
+        || a.rig.0.len() != b.rig.0.len()
+        || a.rig
+            .0
+            .iter()
+            .zip(&b.rig.0)
+            .any(|(x, y)| x.name != y.name || x.parent != y.parent)
+    {
+        return Err(error(
+            "Choose sizes from the same working skeleton and engine build.",
+        ));
+    }
+    if first.layout.body_mask != other.layout.body_mask {
+        return Err(error(
+            "A shared outfit needs the same body mask on each size.",
+        ));
+    }
+    if !first.layout.body_mask.is_empty()
+        && (a.body.corners.len() != b.body.corners.len()
+            || a.body
+                .corners
+                .iter()
+                .zip(&b.body.corners)
+                .any(|(a, b)| a.uv[0] != b.uv[0]))
+    {
+        return Err(error("Body UVs differ. Cannot share a body mask."));
+    }
+    Ok(())
+}
+
+fn collect_sizes(
+    first: Snapshot,
+    d: &ad_import::Draft,
+    additional: &[PathBuf],
+) -> Result<Vec<Snapshot>> {
+    validate_source(&first, d)?;
+    if additional.len() >= 8 {
+        return Err(error("Up to eight source sizes per outfit."));
+    }
+    let mut sizes = vec![first];
+    for (i, path) in additional.iter().enumerate() {
+        let load = || -> Result<Snapshot> {
+            let extra = Scene::open(path)?
+                .snapshot()
+                .ok_or_else(|| error("Choose a saved garment project"))?;
+            validate_source(&extra, d)?;
+            for existing in &sizes {
+                compatible(existing, &extra)?;
+            }
+            Ok(extra)
+        };
+        let size = load().map_err(|e| error(format!("Size {:02} · {e}", i + 2)))?;
+        sizes.push(size);
+    }
+    Ok(sizes)
+}
+
+fn verify_capture(base: &Path, probe: &Value, p: &ad_interchange::Profile) -> Result<()> {
+    let captures = base.join("Captures");
+    check_entry(&captures)?;
+    let cap = captures.join(
+        p.meta["profile_id"]
+            .as_str()
+            .ok_or_else(|| error("Missing capture id"))?,
+    );
+    check_entry(&cap)?;
+    let receipt = read_metadata(&cap.join("capture.json"))?;
+    if probe["project_id"] != receipt["project_id"]
+        || p.meta["engine_build"] != probe["engine_build"]
+        || p.hash != receipt["profile"]["sha256"]
+        || p.hash != sha256(&ad_interchange::checked_file(&cap, &receipt["profile"])?)
+    {
+        return Err(Error::new(
+            "AD_PROFILE_MISMATCH",
+            "Capture does not belong to this editor project and build",
+        ));
+    }
+    Ok(())
+}
+
+pub fn stage_test(
+    s: Snapshot,
+    d: &ad_import::Draft,
+    project: &Path,
+    slug: &str,
+    additional: &[PathBuf],
+) -> Result<PathBuf> {
+    if !valid_slug(slug) {
+        return Err(error(
+            "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
+        ));
+    }
+    let sizes = collect_sizes(s, d, additional)?;
+    let s = &sizes[0];
+    let p = s.profile.as_ref().unwrap();
     check_entry(project)?;
     if !project.is_file() || project.extension().is_none_or(|e| e != "uproject") {
         return Err(error("Select the paired .uproject copy"));
@@ -167,24 +272,14 @@ pub fn stage_test(
         }
         Some(crate::mask::encode(p, &s.layout.body_mask)?)
     };
-    let captures = base.join("Captures");
-    check_entry(&captures)?;
-    let cap = captures.join(
-        p.meta["profile_id"]
-            .as_str()
-            .ok_or_else(|| error("Missing capture id"))?,
-    );
-    check_entry(&cap)?;
-    let receipt = read_metadata(&cap.join("capture.json"))?;
-    if probe["project_id"] != receipt["project_id"]
-        || p.meta["engine_build"] != probe["engine_build"]
-        || p.hash != receipt["profile"]["sha256"]
-        || p.hash != sha256(&ad_interchange::checked_file(&cap, &receipt["profile"])?)
-    {
+    if sizes.len() > 1 && probe["adapter_version"] != "1.1.0" {
         return Err(Error::new(
-            "AD_PROFILE_MISMATCH",
-            "Capture does not belong to this editor project and build",
+            "AD_CAPABILITY",
+            "Use the matching AssDripEditor 1.1.0 plugin and run Check project settings again.",
         ));
+    }
+    for size in &sizes {
+        verify_capture(&base, &probe, size.profile.as_ref().unwrap())?;
     }
     let jobs = base.join("jobs");
     if !jobs.try_exists()? {
@@ -208,36 +303,14 @@ pub fn stage_test(
         return Err(error("Job ID already exists"));
     }
     fs::create_dir(&temp)?;
-    if p.meta["mesh"]["path"] != "body.admesh" {
-        return Err(error("Unsupported body capture layout"));
-    }
-    put(&temp, "body.admesh", &p.original.payload)?;
-    let body = put(&temp, "profile.json", &p.original.json)?;
-    let mut motion = Kind::Clip.parse(&c.original.json)?;
-    motion["poses"] = put(&temp, "motion.adclip", &c.original.payload)?;
-    let clip = put(
-        &temp,
-        "motion.json",
-        &serde_json::to_vec(&motion).map_err(error)?,
-    )?;
-    let mut garment = solved.0.as_ref().clone();
-    let mut original = vec![];
-    write_mesh(&mut original, &garment)?;
-    garment.skin = Skin {
-        bones: 0,
-        offsets: vec![0; garment.positions.len() + 1],
-        influences: vec![],
-    };
-    let mut data = vec![];
-    write_mesh(&mut data, &garment)?;
-    let lod = put(&temp, "garment.admesh", &data)?;
+    let (sources, tests, digest) = write_sizes(&temp, &sizes)?;
     let table = materials(&temp, d)?;
     let mut meta = json!({
         "format":"assdrip.job/1","job_id":job,"build_id":build,"garment_slug":slug,
         "mode":"parametric","origin":"ue","revision":s.revision.0,"adapter_major":1,
         "engine":probe["engine"],"engine_build":probe["engine_build"],"project_id":probe["project_id"],
-        "authoring_sha256":sha256(&original),"sources":[{"profile":body,"lods":[lod]}],
-        "materials":table,"tests":[clip]
+        "authoring_sha256":digest,"sources":sources,
+        "materials":table,"tests":tests
     });
     if let Some(data) = mask_data {
         meta["mask"] = put(&temp, "body-mask.png", &data)?;
@@ -257,6 +330,68 @@ pub fn stage_test(
     Ok(target.join("manifest.json"))
 }
 
+fn write_sizes(temp: &Path, sizes: &[Snapshot]) -> Result<(Vec<Value>, Vec<Value>, String)> {
+    let mut sources = vec![];
+    let mut tests = vec![];
+    let mut hashes = vec![];
+    for (i, s) in sizes.iter().enumerate() {
+        // Keep local profile and clip references relative to their own directory.
+        // Only the top-level manifest crosses a size directory boundary.
+        let prefix = if i == 0 {
+            String::new()
+        } else {
+            format!("size{:02}/", i + 1)
+        };
+        let dir = temp.join(&prefix);
+        if i > 0 {
+            fs::create_dir(&dir)?;
+        }
+        let p = s
+            .profile
+            .as_ref()
+            .ok_or_else(|| error("Expected a Full Body"))?;
+        let c = s
+            .clip
+            .as_ref()
+            .ok_or_else(|| error("Each size needs a clip"))?;
+        let solved = s
+            .layout
+            .solved
+            .as_ref()
+            .ok_or_else(|| error("Missing fit"))?;
+        put(&dir, "body.admesh", &p.original.payload)?;
+        let body = put(temp, &format!("{prefix}profile.json"), &p.original.json)?;
+        let mut motion = Kind::Clip.parse(&c.original.json)?;
+        motion["poses"] = put(&dir, "motion.adclip", &c.original.payload)?;
+        tests.push(put(
+            temp,
+            &format!("{prefix}motion.json"),
+            &serde_json::to_vec(&motion).map_err(error)?,
+        )?);
+        let mut garment = solved.0.as_ref().clone();
+        let mut data = vec![];
+        write_mesh(&mut data, &garment)?;
+        hashes.push(sha256(&data));
+        garment.skin = Skin {
+            bones: 0,
+            offsets: vec![0; garment.positions.len() + 1],
+            influences: vec![],
+        };
+        data.clear();
+        write_mesh(&mut data, &garment)?;
+        let lod = put(temp, &format!("{prefix}garment.admesh"), &data)?;
+        sources.push(json!({"profile":body,"lods":[lod]}));
+    }
+    // The single-source digest stays byte-compatible. Multiple sizes use
+    // the SHA-256 of their ordered, fixed-width lower-case hex digests.
+    let digest = if hashes.len() == 1 {
+        hashes.remove(0)
+    } else {
+        sha256(hashes.concat().as_bytes())
+    };
+    Ok((sources, tests, digest))
+}
+
 pub fn stage_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
     let mut arg = || {
         args.next()
@@ -274,6 +409,7 @@ pub fn stage_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(
         &scene.edit.unwrap().draft,
         &uproject,
         &slug.to_string_lossy(),
+        &args.map(PathBuf::from).collect::<Vec<_>>(),
     )?;
     println!("{}", file.display());
     Ok(())
@@ -317,6 +453,7 @@ pub fn read_report(path: &Path) -> Result<String> {
 
 pub struct Staging {
     pub slug: String,
+    pub sizes: Vec<PathBuf>,
     task: Option<Receiver<Result<String>>>,
     report: Option<String>,
 }
@@ -324,6 +461,7 @@ impl Default for Staging {
     fn default() -> Self {
         Self {
             slug: "Garment".into(),
+            sizes: vec![],
             task: None,
             report: None,
         }
@@ -407,6 +545,38 @@ impl Staging {
         }
         caption(ui, "UNREAL ENGINE   /   TEST COPY");
         ui.text_edit_singleline(&mut self.slug);
+        ui.label(format!(
+            "{} source sizes  ·  1 wardrobe item",
+            1 + self.sizes.len()
+        ));
+        ui.weak("Size 01 uses this project. Additional sizes use their saved fit and clip at staging time.");
+        let mut remove = None;
+        for (i, path) in self.sizes.iter().enumerate() {
+            ui.horizontal_wrapped(|ui| {
+                if ui.small_button("×").clicked() {
+                    remove = Some(i);
+                }
+                let name = path.parent().and_then(Path::file_name).unwrap_or_default();
+                ui.label(format!("Size {:02}   {}", i + 2, name.to_string_lossy()))
+                    .on_hover_text(path.display().to_string());
+            });
+        }
+        if let Some(i) = remove {
+            self.sizes.remove(i);
+        }
+        if self.sizes.len() < 7
+            && ui.small_button("Add saved size…").clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("AssDrip project", &["assdrip"])
+                .pick_file()
+            && !self.sizes.contains(&path)
+        {
+            self.sizes.push(path);
+        }
+        if !scene.work.ready() || scene.matching.enabled || scene.brushes.active() {
+            ui.weak("Finish the current edit and return from Match pose before staging.");
+            return;
+        }
         ui.weak("Prepare a parametric job for a paired project copy. UE will recalculate all weights, including rigid assignments. Check the fit and resizing in the editor.");
         if ui.button("Select test project…").clicked()
             && let Some(s) = scene.snapshot()
@@ -416,8 +586,9 @@ impl Staging {
         {
             let d = Arc::clone(&scene.edit.as_ref().unwrap().draft);
             let slug = self.slug.clone();
+            let sizes = self.sizes.clone();
             self.start(ui, move || {
-                let p=stage_test(s,&d,&path,&slug)?;
+                let p=stage_test(s,&d,&path,&slug,&sizes)?;
                 let job=p.parent().unwrap().file_name().unwrap().to_string_lossy();
                 Ok(format!("Test request prepared\n{}\nChoose Tools → AssDrip → Build pending test job in your paired project. To select this specific job, run this in the UE Python console.\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{job}')",p.display()))
             });
@@ -442,12 +613,74 @@ mod tests {
             &s.edit.unwrap().draft,
             &editor,
             "Vest",
+            &[],
         )
         .unwrap_err();
         assert_eq!(err.code, "AD_SYNTHETIC");
         assert_eq!(fs::read_dir(temp.path())?.count(), 1);
         assert!(valid_slug("Cloth_01"));
         assert!(!valid_slug("../Cloth"));
+        Ok(())
+    }
+    #[test]
+    fn four_size_packet_roundtrips_with_independent_clips_and_static_lods() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed");
+        let data = root.join("data");
+        let fixture = load_job(&root.join("manifest.json"))?;
+        let mut meta = fixture.meta;
+        meta["mode"] = json!("parametric");
+        let mut sizes = vec![];
+        for i in 1..=4 {
+            let mut profile = ad_interchange::load_profile(&data.join("profile.json"))?;
+            let mut clip = ad_interchange::load_clip(&data.join("hinge.json"), &profile)?;
+            profile.meta["source_mesh"] = json!(format!("/Game/Synthetic/Body{i}.Body{i}"));
+            profile.meta["profile_id"] = json!(format!("{i:032x}"));
+            profile.original.json = serde_json::to_vec(&profile.meta).unwrap();
+            profile.hash = sha256(&profile.original.json);
+            clip.profile_hash = profile.hash.clone();
+            let mut motion = Kind::Clip.parse(&clip.original.json)?;
+            motion["profile_sha256"] = json!(profile.hash);
+            clip.original.json = serde_json::to_vec(&motion).unwrap();
+            let mut s = Scene::import(&data.join("vest.obj"), Some(Arc::new(profile)))?;
+            let mut m = fixture.sources[0].lods[0].clone();
+            for v in &mut m.positions {
+                v.x *= 1. + i as f64 / 100.;
+            }
+            let g = s.edit.as_mut().unwrap();
+            g.history.current.solved = Some(ad_project::edit::Solved(Arc::new(m)));
+            g.linked_clip = Some(Arc::new(clip));
+            let next = s.snapshot().unwrap();
+            if let Some(first) = sizes.first() {
+                compatible(first, &next)?;
+            }
+            sizes.push(next);
+        }
+        assert!(compatible(&sizes[0], &sizes[0]).is_err());
+        let dir = tempfile::tempdir()?;
+        let (sources, tests, digest) = write_sizes(dir.path(), &sizes)?;
+        fs::create_dir(dir.path().join("data"))?;
+        fs::copy(data.join("base.png"), dir.path().join("data/base.png"))?;
+        meta["sources"] = json!(sources);
+        meta["tests"] = json!(tests);
+        meta["authoring_sha256"] = json!(digest);
+        let manifest = dir.path().join("manifest.json");
+        fs::write(&manifest, serde_json::to_vec(&meta).unwrap())?;
+        let job = load_job(&manifest)?;
+        assert_eq!((job.sources.len(), job.clips.len()), (4, 4));
+        for (src, clip) in job.sources.iter().zip(&job.clips) {
+            assert_eq!(clip.profile_hash, src.profile.hash);
+            assert_eq!(src.lods[0].skin.bones, 0);
+        }
+        assert_ne!(
+            job.sources[0].lods[0].positions,
+            job.sources[3].lods[0].positions
+        );
+        fs::write(dir.path().join("size03/garment.admesh"), b"truncated")?;
+        assert!(load_job(&manifest).is_err());
+        sizes[1].layout.body_mask.push([4, 1, 16]);
+        assert!(compatible(&sizes[0], &sizes[1]).is_err());
+        sizes[2].topology.clear();
+        assert!(compatible(&sizes[0], &sizes[2]).is_err());
         Ok(())
     }
     #[test]

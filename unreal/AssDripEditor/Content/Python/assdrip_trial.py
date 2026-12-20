@@ -106,6 +106,7 @@ def _check_body_uv(profile, raw):
     stride = 4 * (7 + 2 * u)
     start = 32 + 24*v + 16*f
     index = 0
+    digest = hashlib.sha256()
     for i in range(f):
         offset = start + i * stride * 3 + 28
         tri = tuple(struct.unpack_from("<2f", raw, offset+j*stride) for j in range(3))
@@ -114,9 +115,44 @@ def _check_body_uv(profile, raw):
         a, b, c, ok = body.get_triangle_u_vs(0, index)
         require(ok and tri == ((a.x, a.y), (b.x, b.y), (c.x, c.y)),
                 "Full Body and Body UVs disagree at triangle " + str(index))
+        digest.update(struct.pack("<6f", a.x, a.y, b.x, b.y, c.x, c.y))
         index += 1
     require(index > 0 and index == body.get_triangle_count(), "Incomplete Body UV correspondence")
-    return dict(body=path, channel=0, tile=1002, matched_triangles=index)
+    return dict(body=path, channel=0, tile=1002, matched_triangles=index, uv_sha256=digest.hexdigest())
+
+
+def _size(folder, job, index, slots):
+    source = job["sources"][index]
+    validate_keys(source, ["profile", "lods"])
+    require(len(source["lods"]) == 1, "The trial expects LOD0")
+    root = folder if index == 0 else folder / f"size{index+1:02d}"
+    require(root.resolve() == folder.resolve() / root.relative_to(folder), "Invalid size folder")
+    prefix = "" if index == 0 else root.name + "/"
+
+    def local(ref, name):
+        require(ref["path"] == prefix + name, "Unexpected source size path")
+        return {**ref, "path": name}
+
+    ref = local(source["profile"], "profile.json")
+    profile = decode(_payload(root, ref, "profile.json", 16 << 20))
+    require(profile["origin"] == "ue" and profile["to_d"] == [.01,0,0,0,0,0,.01,0,0,.01,0,0,0,0,0,1],
+            "Unsupported capture basis")
+    body_bytes = _payload(root, profile["mesh"], "body.admesh", 512 << 20)
+    test = local(job["tests"][index], "motion.json")
+    clip = decode(_payload(root, test, "motion.json", 16 << 20))
+    require(clip["profile_sha256"] == ref["sha256"] and clip["source"] == "ue_sequence", "Wrong motion source")
+    poses = _payload(root, clip["poses"], "motion.adclip", 512 << 20)
+    require(poses[:4] == b"ADC1" and clip["bones"] == len(profile["bone_table"]), "Incorrect clip")
+    lod = local(source["lods"][0], "garment.admesh")
+    data = _payload(root, lod, "garment.admesh", 128 << 20)
+    counts = _static(data, slots)
+    _, current, receipt, body = bridge._current_source(profile["profile_id"])
+    require(receipt["profile"] == ref and profile == current, "Profile identity changed")
+    mask = _check_body_uv(profile, body_bytes) if "mask" in job else None
+    topology = hashlib.sha256(data[32+24*counts[0]:32+24*counts[0]+16*counts[1]]).digest()
+    return dict(data=data, counts=counts, body=body, mask=mask, topology=topology,
+                skeleton=profile["source_skeleton"], index=index, profile=ref["sha256"],
+                name="Source" if len(job["sources"]) == 1 else f"Size{index+1:02d}")
 
 
 def validate_trial(job_id):
@@ -138,19 +174,7 @@ def validate_trial(job_id):
             "Job does not match the running project and build")
     require(all(probe["capabilities"][k] in ("available", "proven") for k in
                 ("dataflow", "profile", "parametric_wi", "wardrobe")), "Unavailable editor feature")
-    require(len(job["sources"]) == len(job["tests"]) == 1, "The trial expects one source size and one clip")
-    source = job["sources"][0]
-    validate_keys(source, ["profile", "lods"])
-    require(len(source["lods"]) == 1, "The trial expects LOD0")
-    profile = decode(_payload(folder, source["profile"], "profile.json", 16 << 20))
-    require(profile["origin"] == "ue" and profile["to_d"] == [.01,0,0,0,0,0,.01,0,0,.01,0,0,0,0,0,1],
-            "Unsupported capture basis")
-    body_bytes = _payload(folder, profile["mesh"], "body.admesh", 512 << 20)
-    clip = decode(_payload(folder, job["tests"][0], "motion.json", 16 << 20))
-    require(clip["profile_sha256"] == source["profile"]["sha256"] and clip["source"] == "ue_sequence",
-            "Wrong motion source")
-    poses = _payload(folder, clip["poses"], "motion.adclip", 512 << 20)
-    require(poses[:4] == b"ADC1" and clip["bones"] == len(profile["bone_table"]), "Incorrect clip")
+    require(1 <= len(job["sources"]) == len(job["tests"]) <= 8, "Supply one clip per source size")
     mats = job["materials"]
     require(1 <= len(mats) <= 32 and len({_slug(m["slot"]).lower() for m in mats}) == len(mats), "Bad material slots")
     textures = {}
@@ -165,20 +189,22 @@ def validate_trial(job_id):
                 require(data[:8] == b"\x89PNG\r\n\x1a\n" and all(0 < x <= 2048 for x in struct.unpack_from(">II",data,16)),
                         "Unsupported PNG")
                 textures[i,role] = data
-    data = _payload(folder, source["lods"][0], "garment.admesh", 128 << 20)
-    counts = _static(data, len(mats))
-    _, current, receipt, body = bridge._current_source(profile["profile_id"])
-    require(receipt["profile"] == source["profile"] and profile == current, "Profile identity changed")
+    sizes = [_size(folder, job, i, len(mats)) for i in range(len(job["sources"]))]
+    first = sizes[0]
+    require(len({s["body"].get_path_name().lower() for s in sizes}) == len(sizes), "Duplicate Full Body")
+    require(all(s["skeleton"] == first["skeleton"] and s["counts"] == first["counts"]
+                and s["topology"] == first["topology"] for s in sizes), "Incompatible size or skeleton")
     mask_info = None
     if "mask" in job:
         require(probe["capabilities"]["mask"] in ("available", "proven"), "Body masks unavailable")
         png = _payload(folder, job["mask"], "body-mask.png", 4 << 20)
         require(png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">IIBB",png,16) == (1024,1024,8,0),
                 "Expected a 1024x1024 grayscale body mask")
-        mask_info = _check_body_uv(profile, body_bytes)
+        mask_info = first["mask"]
+        require(all(s["mask"]["uv_sha256"] == mask_info["uv_sha256"] for s in sizes), "Incompatible mask UVs")
         textures["Body","mask"] = png
-    return dict(job=job, folder=folder, manifest_sha256=hashlib.sha256(raw).hexdigest(), body=body,
-                data=data, textures=textures, mask_info=mask_info, counts=counts, dest=f"/Game/AssDrip/Builds/{slug}/{build}")
+    return dict(job=job, folder=folder, manifest_sha256=hashlib.sha256(raw).hexdigest(), sizes=sizes,
+                textures=textures, mask_info=mask_info, counts=first["counts"], dest=f"/Game/AssDrip/Builds/{slug}/{build}")
 
 
 assets = unreal.EditorAssetLibrary
@@ -261,13 +287,14 @@ def _material(trial, i, spec):
     return _save(trial,mat,"MAT")
 
 
-def create_static(trial):
+def create_static(trial, size, materials):
     job = trial["job"]
-    materials = [_material(trial,i,spec) for i,spec in enumerate(job["materials"])]
     slots = [m["slot"] for m in job["materials"]]
-    result = unreal.AssDripCapture.create_static_garment(trial["data"],job["garment_slug"],job["build_id"],slots,materials)
+    index = size["index"]
+    result = unreal.AssDripCapture.create_static_garment(size["data"],job["garment_slug"],job["build_id"],slots,materials,index)
     require(not result, result)
-    mesh = unreal.load_asset(trial["dest"] + "/SM_" + job["garment_slug"])
+    suffix = f"_{index+1:02d}" if index else ""
+    mesh = unreal.load_asset(trial["dest"] + "/SM_" + job["garment_slug"] + suffix)
     return _save(trial,mesh,"SM")
 
 
@@ -309,21 +336,21 @@ def _flow():
     return unreal.get_editor_subsystem(unreal.DataflowScriptingSubsystem)
 
 
-def cloth_graph(trial):
+def cloth_graph(trial, size):
     df = _flow()
     slug = trial["job"]["garment_slug"]
-    asset = df.create_asset_with_dataflow(unreal.ChaosClothAsset, trial["dest"] + "/CA_" + slug + "_Source",
+    asset = df.create_asset_with_dataflow(unreal.ChaosClothAsset, trial["dest"] + "/CA_" + slug + "_" + size["name"],
                                          "/ChaosClothAsset/DF_EmptyClothAssetTemplate.DF_EmptyClothAssetTemplate")
     require(asset is not None, "Failed to create cloth graph")
-    trial["cloth"] = asset
+    size["cloth"] = asset
     graph = df.get_dataflow_from_asset(asset)
     terminal = df.get_graph_info(graph,"").nodes[0].path
     source = df.add_node(graph,"","FChaosClothAssetStaticMeshImportNode_v2","ImportGarment",unreal.Vector2D(-850,0))
     transfer = df.add_node(graph,"","FChaosClothAssetTransferSkinWeightsNode","ProjectWeights",unreal.Vector2D(-430,0))
-    df.set_node_properties(graph,source.path,{"StaticMesh":trial["static"].get_path_name(),
+    df.set_node_properties(graph,source.path,{"StaticMesh":size["static"].get_path_name(),
                                              "bImportSimMesh":"False","bImportRenderMesh":"True"})
     df.set_node_properties(graph,transfer.path,{"TargetMeshType":"Render","RenderMeshSourceType":"SkeletalMesh",
-                                               "SkeletalMesh":trial["body"].get_path_name(),
+                                               "SkeletalMesh":size["body"].get_path_name(),
                                                "TransferMethod":"ClosestPointOnSurface","MaxNumInfluences":"Eight"})
     df.add_link(graph,source.path+".Collection",transfer.path+".Collection")
     df.add_link(graph,transfer.path+".Collection",terminal+".CollectionLods[0]")
@@ -331,8 +358,7 @@ def cloth_graph(trial):
     return graph
 
 
-def evaluate(trial, key, kind):
-    asset = trial[key]
+def evaluate(trial, asset, kind):
     require(unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(asset,False),
             "Dataflow failed to build " + asset.get_name())
     stats = unreal.AssDripCapture.inspect_render_data(asset)
@@ -349,14 +375,16 @@ def outfit_graph(trial):
                                          "/ChaosOutfitAsset/MakeResizableOutfitTemplate.MakeResizableOutfitTemplate")
     require(asset is not None, "Failed to create outfit")
     trial["outfit"] = asset
-    value = ('((SourceAsset=' + trial["cloth"].get_path_name() + ',SizeName="Source",SourceBodyParts=(' +
-             trial["body"].get_path_name() + '),NumResizingInterpolationPoints=1500))')
+    value = "(" + ",".join(
+        '(SourceAsset=' + s["cloth"].get_path_name() + ',SizeName="' + s["name"] + '",SourceBodyParts=(' +
+        s["body"].get_path_name() + '),NumResizingInterpolationPoints=1500)' for s in trial["sizes"]) + ")"
     df.set_variable_override(asset,"SizedOutfitSource",value)
     info = df.get_dataflow_instance_info(asset)
     overrides = {v.name:v.value for v in info.variable_overrides}
     stored = overrides.get("SizedOutfitSource","")
-    require(trial["cloth"].get_path_name() in stored and trial["body"].get_path_name() in stored,
-            "The outfit did not retain the selected cloth and Full Body")
+    for s in trial["sizes"]:
+        require(s["cloth"].get_path_name() in stored and s["body"].get_path_name() in stored,
+                "The outfit did not retain the selected cloth and Full Body")
     return stored
 
 def _build_outfit(trial):
@@ -369,7 +397,7 @@ def _build_outfit(trial):
     require(not changes(), "Save or discard your pending outfit template changes before building")
     try:
         outfit_graph(trial)
-        evaluate(trial, "outfit", "OA")
+        evaluate(trial, trial["outfit"], "OA")
     finally:
         changed = changes()
         if changed:
@@ -432,8 +460,16 @@ def stage_result(trial):
         deps = reg.get_dependencies(package, options)
         require(deps is not None, "Asset registry did not index " + package)
         links[package] = sorted(str(x) for x in deps)
-    for src, dst in (("WI","OA"),("OA","CA"),("CA","SM")):
-        require(packages[dst] in links[packages[src]],"Missing native dependency")
+    require(packages["OA"] in links[packages["WI"]], "Missing native outfit dependency")
+    sources = []
+    for s in trial["sizes"]:
+        ca = s["cloth"].get_path_name().split(".")[0]
+        sm = s["static"].get_path_name().split(".")[0]
+        body = s["body"].get_path_name().split(".")[0]
+        require(ca in links[packages["OA"]] and sm in links[ca] and body in links[ca],
+                "Missing native dependency for " + s["name"])
+        sources.append(dict(name=s["name"], profile_sha256=s["profile"], cloth=ca, source=sm,
+                            body=body, render=s["render"], mask=s["mask"]))
     if trial["mask_info"]:
         mask_package = trial["mask_info"]["texture"].split(".")[0]
         require(mask_package in links[packages["WI"]], "Wardrobe item did not retain the body mask")
@@ -442,7 +478,7 @@ def stage_result(trial):
     summary = dict(source_vertices=trial["counts"][0],source_triangles=trial["counts"][1],
                    cloth=trial["journal"]["CA"],outfit=trial["journal"]["OA"],
                    pipeline=pipeline.get_class().get_name(),editor_pipeline=editor.get_class().get_name(),
-                   links=links, body_mask=trial["mask_info"])
+                   links=links, body_mask=trial["mask_info"], sources=sources)
     return _result(trial,"staged",summary,"AD_REVIEW","Check the transferred weights, garment fit, resize, assembly and independent reuse.")
 
 
@@ -455,7 +491,7 @@ def _result(trial, state, summary, code, message):
     result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
     checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
     checks.update(profile_match="pass",mask="not_run" if "mask" in job else "not_applicable",lod="not_applicable")
-    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.0.0",
+    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.1.0",
                   status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
                   issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])
     bridge._write(output,result)
@@ -478,9 +514,11 @@ def load_assdrip_job(job_id):
         return str(report)
     trial = begin_trial(job_id)
     try:
-        trial["static"] = create_static(trial)
-        cloth_graph(trial)
-        evaluate(trial,"cloth","CA")
+        materials = [_material(trial,i,spec) for i,spec in enumerate(trial["job"]["materials"])]
+        for size in trial["sizes"]:
+            size["static"] = create_static(trial,size,materials)
+            cloth_graph(trial,size)
+            size["render"] = evaluate(trial,size["cloth"],"CA")
         _build_outfit(trial)
         wardrobe(trial)
         return stage_result(trial)

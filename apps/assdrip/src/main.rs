@@ -412,6 +412,7 @@ impl Editor {
         Ok(())
     }
     fn install(&mut self, scene: Scene) {
+        self.staging.sizes.clear();
         self.loading = None;
         self.message.clear();
         self.clips.clear();

@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.0.0"
+                && desc["VersionName"] == "1.1.0"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -222,7 +222,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.0.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.1.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))

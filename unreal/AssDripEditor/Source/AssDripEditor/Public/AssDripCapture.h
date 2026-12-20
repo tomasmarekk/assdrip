@@ -30,7 +30,8 @@ public:
     /** Convert a checked static ADM1 to a new mesh in the reserved build folder. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString CreateStaticGarment(const TArray<uint8>& Data, const FString& Slug,
-        const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials);
+        const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials,
+        int32 SourceIndex = 0);
 
     /** Count the actual built render resources of a cloth or outfit asset. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
