@@ -3,6 +3,7 @@ mod brushes;
 mod bundle;
 mod diagnostics;
 mod export;
+mod gizmo;
 mod inspect;
 mod library;
 mod mask;
@@ -173,12 +174,19 @@ fn main() -> eframe::Result {
     let inspect_mesh = args.next_if(|s| s == "--inspect").is_some();
     let scan = args.next_if(|s| s == "--scan").is_some();
     let mut view = inspect::View::default();
+    let mut gizmo_mode = gizmo::Mode::Select;
     let mut part = None;
     while let Some(flag) = args.next_if(|f| {
         f.to_str().is_some_and(|s| {
             matches!(
                 s,
-                "--section" | "--flip" | "--opacity" | "--normals" | "--light" | "--solo"
+                "--section"
+                    | "--flip"
+                    | "--opacity"
+                    | "--normals"
+                    | "--light"
+                    | "--solo"
+                    | "--gizmo"
             )
         })
     }) {
@@ -192,6 +200,14 @@ fn main() -> eframe::Result {
             std::process::exit(1)
         };
         match flag.to_str().unwrap() {
+            "--gizmo" => {
+                gizmo_mode = match value().as_str() {
+                    "move" => gizmo::Mode::Move,
+                    "rotate" => gizmo::Mode::Rotate,
+                    "scale" => gizmo::Mode::Scale,
+                    _ => invalid(),
+                }
+            }
             "--section" => {
                 let axis = value();
                 view.axis = Some(
@@ -456,9 +472,10 @@ fn main() -> eframe::Result {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
                 scan::preload(s)?;
             }
-            if view != inspect::View::default() {
+            if view != inspect::View::default() || gizmo_mode != gizmo::Mode::Select {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
                 s.view = view;
+                s.gizmo.mode = gizmo_mode;
                 if let Some(i) = part {
                     if !s.choose_part(i) {
                         return Err("Unknown garment part".into());
@@ -886,7 +903,7 @@ impl Editor {
             return;
         }
         let c = &mut self.camera;
-        if !ui.ctx().egui_wants_keyboard_input() {
+        if !s.gizmo.active() && !ui.ctx().egui_wants_keyboard_input() {
             ui.input(|k| {
                 if k.key_pressed(Key::Home) {
                     *c = s.camera()
@@ -920,14 +937,19 @@ impl Editor {
             && (s.clip.is_none() || s.brushes.posing() && !self.playing)
             && s.work.ready()
             && s.garment_visible;
-        if response.dragged_by(PointerButton::Primary) && !brushing {
+        let placing = gizmo::visible(s);
+        if response.dragged_by(PointerButton::Primary)
+            && !brushing
+            && !s.gizmo.active()
+            && (!placing || ui.input(|k| k.modifiers.alt))
+        {
             c.yaw -= delta.x * 0.009;
             c.pitch = (c.pitch + delta.y * 0.009).clamp(-1.57, 1.57);
         }
-        if response.dragged_by(PointerButton::Middle) {
+        if !s.gizmo.active() && response.dragged_by(PointerButton::Middle) {
             c.pan += delta;
         }
-        if response.hovered() || response.dragged() {
+        if !s.gizmo.active() && (response.hovered() || response.dragged()) {
             let scroll = ui.input(|k| k.smooth_scroll_delta.y);
             let drag = if response.dragged_by(PointerButton::Secondary) {
                 -delta.y
@@ -988,7 +1010,9 @@ impl Editor {
         self.renderer
             .draw(rs, &painter, rect, (proj, view), self.wire, &s.view);
         inspect::axes(&painter, rect, view);
-        brushes::interact(s, ui, &response, rect, m);
+        if !gizmo::interact(s, ui, &response, rect, c) {
+            brushes::interact(s, ui, &response, rect, m);
+        }
         scan::outline(s, &painter, rect, m);
         diagnostics::outline(s, &painter, rect, m);
         if s.dirty || s.brushes.active() {
@@ -1041,7 +1065,7 @@ impl Editor {
         painter.text(
             rect.center_bottom() - Vec2::new(0., 18.),
             Align2::CENTER_BOTTOM,
-            if brushing {"Drag to brush     •     Esc to cancel     •     Scroll to zoom"} else {"Click to select     •     Drag to orbit     •     Middle drag to pan     •     Scroll to zoom"},
+            if placing {"Drag a handle     •     Alt-drag to orbit     •     Esc to cancel     •     Q to select"} else if brushing {"Drag to brush     •     Esc to cancel     •     Scroll to zoom"} else {"Click to select     •     Drag to orbit     •     Middle drag to pan     •     Scroll to zoom"},
             FontId::proportional(13.),
             MUTED,
         );

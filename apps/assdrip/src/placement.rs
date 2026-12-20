@@ -10,6 +10,7 @@ pub fn dimensions(points: &[DVec3]) -> String {
 }
 
 pub fn controls(ui: &mut Ui, s: &mut Scene) {
+    gizmo::controls(ui, s);
     let edit = s.edit.as_mut().unwrap();
     let d = &edit.draft;
     let h = &mut edit.history;
@@ -130,6 +131,9 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             )
             .has_focus();
     });
+    if s.gizmo.active() {
+        return;
+    }
     if next != old && next.valid(d.parts.len()) {
         if next.placement != old.placement || next.parts != old.parts {
             next.solved = None;
