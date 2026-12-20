@@ -170,15 +170,94 @@ fn additional(report: &Value, active: &str, selected: &[String]) -> Result<Vec<V
         .collect()
 }
 
+#[derive(Deserialize, Default)]
+pub(super) struct Selection {
+    pub active: Option<String>,
+    pub second: Option<String>,
+    #[serde(default)]
+    pub wearers: Vec<String>,
+    #[serde(default)]
+    pub sizes: Vec<PathBuf>,
+}
+
+fn sizes(
+    w: &Wardrobe,
+    files: &[PathBuf],
+    combined: bool,
+    stop: &AtomicBool,
+) -> Result<Vec<Wardrobe>> {
+    if files.len() > 7 || (!files.is_empty() && w.pieces.is_empty()) {
+        return Err(invalid(
+            "Use one to eight fitted sizes with matching garments.",
+        ));
+    }
+    let mut additional = Vec::new();
+    let mut profiles = std::collections::BTreeSet::new();
+    if let Some(p) = &w.profile {
+        profiles.insert(p.hash.clone());
+    }
+    for (i, file) in files.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Export cancelled."));
+        }
+        if file
+            .extension()
+            .is_none_or(|v| !v.eq_ignore_ascii_case("adwardrobe"))
+        {
+            return Err(invalid(
+                "Choose a saved wardrobe file for each fitted size.",
+            ));
+        }
+        let extra = Wardrobe::open(file)?;
+        let index = i + 2;
+        if extra
+            .profile
+            .as_ref()
+            .is_none_or(|p| !profiles.insert(p.hash.clone()))
+        {
+            return Err(invalid(format!(
+                "Size {index} needs a different character."
+            )));
+        }
+        if w.pieces.len() != extra.pieces.len() {
+            return Err(invalid(format!(
+                "Size {index} has a different number of pieces."
+            )));
+        }
+        for (src, dst) in w.pieces.iter().zip(&extra.pieces) {
+            if src.name != dst.name || (combined && src.visible != dst.visible) {
+                return Err(invalid(format!(
+                    "Size {index} · Match the layer order, names and combined outfit selection at {}.",
+                    src.name
+                )));
+            }
+            let a = src
+                .scene
+                .snapshot()
+                .ok_or_else(|| invalid("Complete the active edit."))?;
+            let b = dst
+                .scene
+                .snapshot()
+                .ok_or_else(|| invalid("Complete the size edit."))?;
+            export::compatible(&a, &b)
+                .and_then(|_| export::validate_source(&b, &src.edit().draft))
+                .map_err(|e| invalid(format!("Size {index} · {} · {}", src.name, e.detail)))?;
+        }
+        additional.push(extra);
+    }
+    Ok(additional)
+}
+
 pub(super) fn build(
     w: &Wardrobe,
     out: &Path,
-    active: Option<&str>,
-    second: Option<&str>,
-    wearers: &[String],
+    selection: &Selection,
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Value> {
+    let active = selection.active.as_deref();
+    let second = selection.second.as_deref();
+    let wearers = &selection.wearers;
     if out.try_exists()? {
         return Err(invalid("Choose a new folder for the exported project."));
     }
@@ -203,6 +282,7 @@ pub(super) fn build(
     } else {
         None
     };
+    let sizes = sizes(w, &selection.sizes, combined.is_some(), stop)?;
     let choice = if combined.is_some() {
         Some(w.pieces.len())
     } else {
@@ -237,11 +317,20 @@ pub(super) fn build(
         }
         slugs.push(name);
     }
-    for (piece, name) in w.pieces.iter().zip(slugs) {
+    for (index, (piece, name)) in w.pieces.iter().zip(slugs).enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Export cancelled."));
         }
-        let manifest = export::stage_test(
+        let additional = sizes
+            .iter()
+            .map(|size| {
+                size.pieces[index]
+                    .scene
+                    .snapshot()
+                    .ok_or_else(|| invalid("Missing fitted size."))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let manifest = export::stage_wardrobe(
             piece
                 .scene
                 .snapshot()
@@ -249,7 +338,7 @@ pub(super) fn build(
             &piece.edit().draft,
             &project,
             &name,
-            &[],
+            additional,
         )
         .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
         let job = read_metadata(&manifest)?;
@@ -265,7 +354,11 @@ pub(super) fn build(
             i += 1;
             name = format!("Outfit_{i}");
         }
-        let manifest = export::stage_test(snapshot, &draft, &project, &name, &[])?;
+        let additional = sizes
+            .iter()
+            .map(|size| look::assemble(size, stop).map(|pair| pair.0))
+            .collect::<Result<Vec<_>>>()?;
+        let manifest = export::stage_wardrobe(snapshot, &draft, &project, &name, additional)?;
         jobs.push(read_metadata(&manifest)?["job_id"].clone());
     }
     let id = new_item_id();
@@ -302,7 +395,8 @@ pub(super) fn build(
             .join(id.as_str().unwrap_or_default());
         let job = load_job(&dir.join("manifest.json"))?;
         let result = load_result(&dir.join("result.json"), &job)?;
-        if result["status"] != "staged"
+        if job.sources.len() != sizes.len() + 1
+            || result["status"] != "staged"
             || !result["assets"].as_array().is_some_and(|list| {
                 list.iter().any(|a| {
                     a["kind"] == "WI"
@@ -320,12 +414,51 @@ pub(super) fn build(
     }
     let target = copy_native(root, out, &report, stop, progress)?;
     Ok(
-        json!({"project":target,"characters":report["characters"],"wardrobe":items,"status":"staged"}),
+        json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged"}),
     )
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn export_options_keep_character_sharing_separate_from_fitted_sizes() -> Result<()> {
+        let action:Action=serde_json::from_value(json!({"type":"publish","folder":"out","active":"combined","second":null,"wearers":["Alice"],"sizes":["Fit/wardrobe.adwardrobe"]})).map_err(invalid)?;
+        let Action::Publish { selection, .. } = action else {
+            panic!()
+        };
+        assert_eq!(selection.wearers, ["Alice"]);
+        assert_eq!(selection.sizes, [PathBuf::from("Fit/wardrobe.adwardrobe")]);
+        assert_eq!(selection.active.as_deref(), Some("combined"));
+        let w = Wardrobe::default();
+        let stop = AtomicBool::new(false);
+        assert!(sizes(&w, &selection.sizes, true, &stop).is_err());
+        assert!(sizes(&w, &[], false, &stop)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Uses a local UE batch, its motion library and a fitted item"]
+    fn prepare_fitted_sizes() -> Result<()> {
+        let get = |key: &str| PathBuf::from(std::env::var_os(key).unwrap());
+        let original = get("ASSDRIP_QA_CHARACTER");
+        let w = Wardrobe::open(&original)?;
+        let targets = peers(&w);
+        assert_eq!(targets.len(), 3);
+        let stop = AtomicBool::new(false);
+        let dir = get("ASSDRIP_QA_OUTPUT");
+        fs::create_dir(&dir)?;
+        let mut files = vec![];
+        for (i, t) in targets.iter().enumerate() {
+            let (lib, card) = library::lookup(&t.hash)?;
+            let mut size = Wardrobe::open(&original)?;
+            size.switch(catalog::reopen(&lib, &card)?, card.name.clone(), 85., &stop)?;
+            files.push(size.save(Some(&dir.join(i.to_string())), &stop)?);
+            println!("{} · {}", card.name, files.last().unwrap().display());
+        }
+        assert_eq!(sizes(&w, &files, false, &stop)?.len(), 3);
+        assert!(sizes(&w, &[original], false, &stop).is_err());
+        Ok(())
+    }
     #[test]
     fn share_only_with_successfully_imported_distinct_characters() -> Result<()> {
         let report = json!({"profiles":[

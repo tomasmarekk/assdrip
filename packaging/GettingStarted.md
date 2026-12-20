@@ -34,6 +34,12 @@ In the Content Browser, import as Skeletal Mesh and select a compatible skeleton
 
 If you imported several MetaHuman Characters together, select any additional wearers in **Export**. All selected characters share the same native Wardrobe Items. Each is an independent copy. The source project stays unchanged. Use **Change body** to preview a fit before exporting.
 
+### Multiple fits for one item
+
+One source fit is enough to make a parametric item. To supply additional fits, save your original wardrobe. Use **Change body** with another compatible character from the same project import, inspect the fit, make corrections and save in a new folder. Keep layer names, order, original mesh files, materials and any body masks consistent. Use the same visible layers if you want to combine them. Each size needs its own compatible motion clip.
+
+Reopen the original wardrobe. In **Export** choose **Add saved size** and select the other `wardrobe.adwardrobe`. You can add up to seven more fits. Every garment still produces a single Wardrobe Item. **Other characters in this import** controls who receives the collection in the new Unreal project. Additional wearers do not require individual source sizes.
+
 ## Advanced single-garment tools
 
 Use `assdrip.exe --home` to access the single-garment editor for the manual workflows below, including sculpting, mask editing and multi-size staging. Its commands and controls differ from the main wardrobe editor.

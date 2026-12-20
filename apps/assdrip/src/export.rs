@@ -200,6 +200,18 @@ fn collect_sizes(
             })
             .collect::<Result<Vec<_>>>()?
     };
+    checked_sizes(first, d, members)
+}
+
+fn checked_sizes(
+    first: Snapshot,
+    d: &ad_import::Draft,
+    members: Vec<Snapshot>,
+) -> Result<Vec<Snapshot>> {
+    validate_source(&first, d)?;
+    if members.len() >= 8 {
+        return Err(error("Up to eight source sizes per outfit."));
+    }
     let mut sizes = vec![first];
     for (i, extra) in members.into_iter().enumerate() {
         let load = || -> Result<Snapshot> {
@@ -245,12 +257,32 @@ pub fn stage_test(
     slug: &str,
     additional: &[PathBuf],
 ) -> Result<PathBuf> {
+    let sizes = collect_sizes(s, d, additional)?;
+    stage_checked(sizes, d, project, slug)
+}
+
+pub(super) fn stage_wardrobe(
+    s: Snapshot,
+    d: &ad_import::Draft,
+    project: &Path,
+    slug: &str,
+    additional: Vec<Snapshot>,
+) -> Result<PathBuf> {
+    let sizes = checked_sizes(s, d, additional)?;
+    stage_checked(sizes, d, project, slug)
+}
+
+fn stage_checked(
+    sizes: Vec<Snapshot>,
+    d: &ad_import::Draft,
+    project: &Path,
+    slug: &str,
+) -> Result<PathBuf> {
     if !valid_slug(slug) {
         return Err(error(
             "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
         ));
     }
-    let sizes = collect_sizes(s, d, additional)?;
     let s = &sizes[0];
     let p = s.profile.as_ref().unwrap();
     check_entry(project)?;

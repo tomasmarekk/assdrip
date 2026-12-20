@@ -15,6 +15,7 @@ export type Collection =
       project: string;
       characters: string[];
       wardrobe: string[];
+      sizes: number;
       status: "staged";
     };
 export function Publish({
@@ -40,6 +41,7 @@ export function Publish({
   );
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
+  const [sizes, setSizes] = useState<string[]>([]);
   const [format, setFormat] = useState(
     session.profile?.project || !layers.length ? "native" : "fbx",
   );
@@ -108,7 +110,7 @@ export function Publish({
         <h3>Ready for review in Unreal Editor</h3>
         <p>
           {result.characters.length} character(s) · {result.wardrobe.length}{" "}
-          Wardrobe Item(s)
+          Wardrobe Item(s) · {result.sizes} fitted size(s)
         </p>
         <small>{result.project}</small>
         <div className="results">
@@ -215,6 +217,47 @@ export function Publish({
           </Select.Popover>
         </Select>
       )}
+      {layers.length > 0 && session.peers.length > 0 && (
+        <div className="stack">
+          <div className="row between">
+            <h3>Fitted sizes · {sizes.length + 1} / 8</h3>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={busy || sizes.length >= 7}
+              onPress={async () => {
+                const file = await pick("size");
+                if (file)
+                  setSizes((old) =>
+                    old.includes(file) ? old : [...old, file],
+                  );
+              }}
+            >
+              Add saved size
+            </Button>
+          </div>
+          <small>
+            One size works across bodies. For a more specific fit, add a
+            wardrobe saved after Change body. Each item keeps all fitted sizes.
+          </small>
+          {sizes.map((path, i) => (
+            <div className="row asset" key={path}>
+              <div>
+                <strong>Size {i + 2}</strong>
+                <small>{path}</small>
+              </div>
+              <Button
+                isDisabled={busy}
+                size="sm"
+                variant="ghost"
+                onPress={() => setSizes((old) => old.filter((f) => f !== path))}
+              >
+                Remove
+              </Button>
+            </div>
+          ))}
+        </div>
+      )}
       {session.peers.length > 0 && (
         <>
           <div className="row between">
@@ -306,6 +349,7 @@ export function Publish({
               type: "publish",
               folder,
               wearers,
+              sizes,
               active: active === "none" ? null : active,
               second: second === "none" ? null : second,
             });

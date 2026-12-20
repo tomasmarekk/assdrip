@@ -118,10 +118,8 @@ enum Action {
     },
     Publish {
         folder: PathBuf,
-        active: Option<String>,
-        second: Option<String>,
-        #[serde(default)]
-        wearers: Vec<String>,
+        #[serde(flatten)]
+        selection: publish::Selection,
     },
     Exchange {
         folder: PathBuf,
@@ -481,21 +479,8 @@ impl Workspace {
             Exchange { folder } => {
                 result = fbx::write(w, &folder, stop, progress)?;
             }
-            Publish {
-                folder,
-                active,
-                second,
-                wearers,
-            } => {
-                result = publish::build(
-                    w,
-                    &folder,
-                    active.as_deref(),
-                    second.as_deref(),
-                    &wearers,
-                    stop,
-                    progress,
-                )?;
+            Publish { folder, selection } => {
+                result = publish::build(w, &folder, &selection, stop, progress)?;
                 message = format!(
                     "Saved an independent Unreal project with {} wardrobe items. Open Wardrobe.uproject to review the fit.",
                     result["wardrobe"].as_array().map_or(0, Vec::len)
@@ -675,6 +660,10 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
                 .set_title("Create a new folder for skeletal meshes")
                 .set_file_name("SkeletalMeshes")
                 .save_file(),
+            "size" => dialog
+                .set_title("Choose another fitted size")
+                .add_filter("Fitted wardrobe", &["adwardrobe"])
+                .pick_file(),
             "export" => dialog
                 .set_title("Create an independent Unreal project")
                 .set_file_name("MyCollection")
@@ -803,7 +792,12 @@ pub(super) fn export_fbx(file: &Path, folder: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn export_wardrobe(file: &Path, folder: &Path, second: Option<&str>) -> Result<()> {
+pub(super) fn export_wardrobe(
+    file: &Path,
+    folder: &Path,
+    second: Option<&str>,
+    sizes: Vec<PathBuf>,
+) -> Result<()> {
     let w = Wardrobe::open(file)?;
     let active = if second == Some("--visible") {
         Some("combined")
@@ -825,9 +819,12 @@ pub(super) fn export_wardrobe(file: &Path, folder: &Path, second: Option<&str>) 
     let result = publish::build(
         &w,
         folder,
-        active,
-        second,
-        &wearers,
+        &publish::Selection {
+            active: active.map(str::to_owned),
+            second: second.map(str::to_owned),
+            wearers,
+            sizes,
+        },
         &AtomicBool::new(false),
         &AtomicUsize::new(0),
     )?;

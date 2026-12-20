@@ -72,12 +72,22 @@ fn main() -> eframe::Result {
     }
     if let [flag, file, folder, rest @ ..] = launch.as_slice()
         && flag == "--export-wardrobe"
-        && rest.len() <= 1
+        && (rest.len() <= 1 || rest.first().is_some_and(|s| s == "--sizes"))
     {
+        let sized = rest.first().is_some_and(|s| s == "--sizes");
+        if sized && rest.len() < 2 {
+            eprintln!("Specify at least one additional .adwardrobe for --sizes");
+            std::process::exit(1)
+        }
         if let Err(e) = studio::export_wardrobe(
             file.as_ref(),
             folder.as_ref(),
-            rest.first().and_then(|v| v.to_str()),
+            if sized {
+                None
+            } else {
+                rest.first().and_then(|v| v.to_str())
+            },
+            rest.iter().skip(1).map(PathBuf::from).collect(),
         ) {
             eprintln!("{e}");
             std::process::exit(1)
