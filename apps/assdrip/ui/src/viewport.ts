@@ -111,14 +111,17 @@ export class Viewport {
   }
   async sync(state: Session) {
     const gen = ++this.generation;
-    const changed = this.profile !== (state.profile?.hash ?? "");
+    const identity = state.profile
+      ? state.profile.hash + (state.previewKey ?? "")
+      : "";
+    const changed = this.profile !== identity;
     const initial = !this.layers.size;
     if (changed) {
       this.layers.forEach((l) => l.dispose());
       this.layers.clear();
       this.pose.dispose();
       this.pose = new Pose(state.profile?.bones ?? 0);
-      this.profile = state.profile?.hash ?? "";
+      this.profile = identity;
       this.motion = "";
       this.seek(null);
     }

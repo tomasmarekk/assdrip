@@ -78,6 +78,7 @@ impl Piece {
 #[derive(Default)]
 pub(super) struct Wardrobe {
     pub pieces: Vec<Piece>,
+    pub preview: Option<preview::Preview>,
     pub outfits: Vec<outfits::Outfit>,
     pub profile: Option<Arc<Profile>>,
     pub clip: Option<Arc<Clip>>,
@@ -232,6 +233,7 @@ impl Wardrobe {
             return Err(invalid("Body change cancelled."));
         }
         self.name = name;
+        self.preview = None;
         self.profile = Some(profile);
         for (i, piece) in self.pieces.iter_mut().enumerate() {
             let h = &mut piece.scene.edit.as_mut().unwrap().history;
@@ -274,8 +276,11 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let has_outfits = doc["format"] == "assdrip.wardrobe/2";
+        let embedded = doc["format"] == "assdrip.wardrobe/3";
+        let has_outfits = embedded || doc["format"] == "assdrip.wardrobe/2";
         if (!has_outfits && (doc["format"] != "assdrip.wardrobe/1" || doc.get("outfits").is_some()))
+            || embedded != doc.get("preview").is_some()
+            || (embedded && doc["portable"] != true)
             || rev.len() != 32
             || !rev.bytes().all(|b| b.is_ascii_hexdigit())
             || rows.len() > 10000
@@ -293,6 +298,20 @@ impl Wardrobe {
                 return Err(invalid("A saved garment changed outside this wardrobe."));
             }
             let s = Scene::open(&project)?;
+            if embedded
+                && (doc["profile"] != json!(s.profile.as_ref().map(|p| &p.hash))
+                    || doc["motion"]
+                        != json!(
+                            s.edit
+                                .as_ref()
+                                .and_then(|g| g.linked_clip.as_ref())
+                                .map(|c| ad_interchange::sha256(&c.original.json))
+                        ))
+            {
+                return Err(invalid(
+                    "A layer belongs to a different character or motion.",
+                ));
+            }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
             last.name = row["name"]
@@ -328,6 +347,13 @@ impl Wardrobe {
         if doc["profile"] != json!(out.profile.as_ref().map(|p| &p.hash)) {
             return Err(invalid("Wardrobe profile mismatch."));
         }
+        if embedded {
+            let profile = out
+                .profile
+                .as_ref()
+                .ok_or_else(|| invalid("Missing character for preview."))?;
+            out.preview = Some(preview::Preview::load(&root, &doc["preview"], profile)?);
+        }
         out.name = doc["name"].as_str().unwrap_or_default().to_owned();
         out.dirty = false;
         out.file = Some(path.to_owned());
@@ -335,6 +361,20 @@ impl Wardrobe {
         Ok(out)
     }
     pub fn save(&mut self, folder: Option<&Path>, stop: &AtomicBool) -> Result<PathBuf> {
+        let (file, hash) = self.write_snapshot(folder, stop)?;
+        self.file = Some(file.clone());
+        self.saved_hash = Some(hash);
+        self.dirty = false;
+        Ok(file)
+    }
+    pub fn write_snapshot(
+        &self,
+        folder: Option<&Path>,
+        stop: &AtomicBool,
+    ) -> Result<(PathBuf, String)> {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Save cancelled."));
+        }
         let file = if let Some(dir) = folder {
             std::fs::create_dir(dir)?;
             dir.join("wardrobe.adwardrobe")
@@ -392,6 +432,21 @@ impl Wardrobe {
             doc["format"] = json!("assdrip.wardrobe/2");
             doc["outfits"] = json!(self.outfits);
         }
+        if let Some(p) = self.profile.as_deref() {
+            let local = if self.preview.is_none() {
+                creator::skin_dir(p)
+                    .map(|dir| preview::Preview::from_local(&dir))
+                    .transpose()?
+            } else {
+                None
+            };
+            if let Some(skin) = self.preview.as_ref().or(local.as_ref()) {
+                doc["format"] = json!("assdrip.wardrobe/3");
+                doc["outfits"] = json!(self.outfits);
+                doc["portable"] = json!(true);
+                doc["preview"] = skin.write(stage.path(), p)?;
+            }
+        }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         let mut manifest = tempfile::NamedTempFile::new_in(root)?;
         manifest.write_all(&data)?;
@@ -404,16 +459,16 @@ impl Wardrobe {
                 ));
             }
         }
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Save cancelled."));
+        }
         std::fs::rename(stage.path(), root.join(&rev))?;
         if folder.is_none() {
             manifest.persist(&file).map_err(invalid)?;
         } else {
             manifest.persist_noclobber(&file).map_err(invalid)?;
         }
-        self.file = Some(file.clone());
-        self.saved_hash = Some(ad_interchange::sha256(&data));
-        self.dirty = false;
-        Ok(file)
+        Ok((file, ad_interchange::sha256(&data)))
     }
 }
 
@@ -591,6 +646,55 @@ mod tests {
                 .all(|p| p["weighted"] == true)
         );
         println!("{} {}", opened["peers"], opened["saved"]);
+        Ok(())
+    }
+
+    #[test]
+    fn embedded_skin_roundtrips_with_and_without_clothes_and_detects_damage() -> Result<()> {
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut w = Wardrobe::from_profile(body, "Base".into());
+        let dir = tempfile::tempdir()?;
+        let stop = AtomicBool::new(false);
+        for (i, name) in ["face.png", "body.png", "mask.png"].iter().enumerate() {
+            image::RgbaImage::from_pixel(2, 3, image::Rgba([i as u8, 4, 8, 255]))
+                .save(dir.path().join(name))
+                .map_err(invalid)?;
+        }
+        w.preview = Some(preview::Preview::from_local(dir.path())?);
+        let body_file = w.save(Some(&dir.path().join("body")), &stop)?;
+        let mut layers = Wardrobe::open(&body_file)?;
+        assert_eq!(payload(&layers, "body", Some(2))?[8], 2);
+        for _ in 0..2 {
+            layers.add(Scene::import(&vest(), layers.profile.clone())?)?;
+            layers.pieces.last_mut().unwrap().visible = true;
+        }
+        layers.save_outfit("Shared")?;
+        let (file, _) = layers.write_snapshot(Some(&dir.path().join("team")), &stop)?;
+        assert_eq!(layers.file.as_ref(), Some(&body_file));
+        assert!(layers.dirty);
+        let doc = read_metadata(&file)?;
+        assert_eq!(doc["format"], "assdrip.wardrobe/3");
+        let out = Wardrobe::open(&file)?;
+        assert_eq!(out.outfits, layers.outfits);
+        assert_eq!(out.pieces.len(), 2);
+        for i in 0..3 {
+            assert_eq!(
+                payload(&out, "body", Some(i))?,
+                payload(&w, "body", Some(i))?
+            );
+        }
+        let root = file
+            .parent()
+            .unwrap()
+            .join(doc["revision"].as_str().unwrap());
+        let mut bad = doc.clone();
+        bad["preview"]["images"][0]["path"] = json!("../face.png");
+        assert!(
+            preview::Preview::load(&root, &bad["preview"], w.profile.as_ref().unwrap()).is_err()
+        );
+        std::fs::write(root.join("face.png"), "broken")?;
+        assert!(Wardrobe::open(&file).is_err());
+        assert_eq!(payload(&out, "body", Some(0))?[8], 0);
         Ok(())
     }
 

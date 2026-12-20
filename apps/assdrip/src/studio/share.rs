@@ -158,7 +158,7 @@ pub(super) fn build(
         ));
     }
     task.begin("Saving an independent Unreal project");
-    let target = publish::copy_native(&root, out, &report, &association, stop, &task.count)?;
+    let target = publish::copy_native(&root, out, &report, &association, &[], stop, &task.count)?;
     Ok(
         json!({"project":target,"characters":report["characters"],"wardrobe":report["wardrobe"],"engine":association,"status":"shared"}),
     )

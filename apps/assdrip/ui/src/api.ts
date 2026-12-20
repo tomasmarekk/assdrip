@@ -54,6 +54,7 @@ export type Card = {
   origin: string;
 };
 export type Session = {
+  previewKey: string | null;
   starter: { installation: string; names: string[] } | null;
   name: string;
   profile: Profile | null;

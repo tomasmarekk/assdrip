@@ -3,7 +3,9 @@ mod fbx;
 mod library;
 mod look;
 mod outfits;
+mod preview;
 mod publish;
+mod reconnect;
 mod reference;
 mod share;
 mod stream;
@@ -163,6 +165,10 @@ enum Action {
         folder: PathBuf,
         #[serde(flatten)]
         selection: publish::Selection,
+    },
+    Reconnect {
+        project: PathBuf,
+        installation: Option<PathBuf>,
     },
     Exchange {
         folder: PathBuf,
@@ -574,6 +580,15 @@ impl Workspace {
                 result = fbx::write(w, &folder, stop, progress)?;
                 self.exported = Some(folder.join("meshes.json"));
             }
+            Reconnect {
+                project,
+                installation,
+            } => {
+                let engine = installation
+                    .or_else(|| creator::find_engine("5.9"))
+                    .ok_or_else(|| invalid("Select a local UE installation."))?;
+                message = reconnect::from_project(w, &project, &engine, stop, task)?;
+            }
             Publish { folder, selection } => {
                 result = publish::build(w, &folder, &selection, stop, progress)?;
                 self.exported = Some(folder.join("Wardrobe.uproject"));
@@ -673,11 +688,11 @@ impl Workspace {
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
             json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
         }).collect::<Vec<_>>();
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"name":w.name,"profile":profile,"pieces":pieces,"outfits":w.outfits,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),
-            "saved":w.file,"dirty":w.dirty,"message":message,"result":result,"starter":starter}),
+            "previewKey":w.preview.as_ref().map(|v|&v.key),"saved":w.file,"dirty":w.dirty,"message":message,"result":result,"starter":starter}),
         )
     }
 }
@@ -718,7 +733,7 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
             .ok_or_else(|| invalid("No body selected."))?;
         return if id == "body" {
             if let Some(i) = image {
-                creator::texture(p, i)
+                preview::texture(w, p, i)
             } else {
                 stream::surface(&p.body, &p.body.positions, None)
             }
@@ -970,11 +985,65 @@ pub(super) fn export_fbx(file: &Path, folder: &Path) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn connect_wardrobe(
+    engine: &Path,
+    file: &Path,
+    project: &Path,
+    folder: &Path,
+) -> Result<()> {
+    let parent = folder
+        .parent()
+        .ok_or_else(|| invalid("Choose a new folder."))?
+        .canonicalize()?;
+    if folder.try_exists()?
+        || parent.starts_with(
+            project
+                .parent()
+                .ok_or_else(|| invalid("Select a project."))?
+                .canonicalize()?,
+        )
+    {
+        return Err(invalid(
+            "Choose an unused directory outside the shared collection.",
+        ));
+    }
+    let mut ws = Workspace::default();
+    let cancel = AtomicBool::new(false);
+    let task = TaskProgress::default();
+    ws.apply(
+        Action::Open {
+            path: file.to_owned(),
+        },
+        &cancel,
+        &task,
+    )?;
+    ws.apply(
+        Action::Reconnect {
+            project: project.to_owned(),
+            installation: Some(engine.to_owned()),
+        },
+        &cancel,
+        &task,
+    )?;
+    let saved = ws.apply(
+        Action::Save {
+            folder: Some(folder.to_owned()),
+        },
+        &cancel,
+        &task,
+    )?;
+    println!(
+        "{}",
+        json!({"saved":saved["saved"],"profile":saved["profile"]["hash"],"motion":saved["clip"]["identity"],"outfits":saved["outfits"],"pieces":saved["pieces"].as_array().map(Vec::len)})
+    );
+    Ok(())
+}
 pub(super) fn export_wardrobe(
     file: &Path,
     folder: &Path,
     second: Option<&str>,
     sizes: Vec<PathBuf>,
+    editable: bool,
 ) -> Result<()> {
     let w = Wardrobe::open(file)?;
     let active = if second == Some("--visible") {
@@ -1002,6 +1071,7 @@ pub(super) fn export_wardrobe(
             second: second.map(str::to_owned),
             wearers,
             sizes,
+            editable,
         },
         &AtomicBool::new(false),
         &AtomicUsize::new(0),

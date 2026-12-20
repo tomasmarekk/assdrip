@@ -1,4 +1,5 @@
 import { AssetCheckbox } from "./asset-checkbox";
+import { countLabel } from "./selection";
 import { Button, Label, Select, ListBox, Chip } from "@heroui/react";
 import { useState } from "react";
 import { FolderOutput } from "lucide-react";
@@ -25,6 +26,7 @@ export type Collection =
       characters: string[];
       wardrobe: string[];
       sizes: number;
+      editable: boolean;
       status: "staged";
     };
 export function Publish({
@@ -56,8 +58,12 @@ export function Publish({
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
+  const [editable, includeSources] = useState(false);
+  const [installation, setInstallation] = useState<string | null>(null);
   const [format, setFormat] = useState(
-    session.profile?.project || !layers.length ? "native" : "fbx",
+    session.profile?.project || session.previewKey || !layers.length
+      ? "native"
+      : "fbx",
   );
   const transfer = !!missing.length && (
     <>
@@ -131,11 +137,11 @@ export function Publish({
       <div className="stack">
         <h3>Ready for review in Unreal Editor</h3>
         <p>
-          {result.characters.length} character(s) · {result.wardrobe.length}{" "}
-          Wardrobe Item(s) ·{" "}
+          {countLabel(result.characters.length, "character")} ·{" "}
+          {countLabel(result.wardrobe.length, "Wardrobe Item")} ·{" "}
           {result.status === "shared"
             ? "UE " + result.engine
-            : result.sizes + " fitted size(s)"}
+            : countLabel(result.sizes, "fitted size")}
         </p>
         <small>{result.project}</small>
         <Button
@@ -146,6 +152,19 @@ export function Publish({
         >
           Show Wardrobe.uproject in Explorer
         </Button>
+        {result.status === "staged" && result.editable && (
+          <div className="projectInfo stack">
+            <h3>Editable copy included</h3>
+            <p>
+              Share the whole project folder. In AssDrip, open
+              Editable/wardrobe.adwardrobe to continue fitting. Choose Export to
+              connect to the included Wardrobe.uproject on another computer.
+            </p>
+            {result.sizes > 1 && (
+              <small>Additional size folders are inside Editable.</small>
+            )}
+          </div>
+        )}
         <div className="results">
           {[...result.characters, ...result.wardrobe].map((path) => (
             <div key={path} className="asset">
@@ -203,12 +222,61 @@ export function Publish({
     return (
       <div className="stack">
         {selector}
-        <p>
-          Choose a character created in this app or import a MetaHuman from an
-          Unreal project. Older captures need their original paired project for
-          native builds.
-        </p>
-        <Button onPress={create}>Choose a character</Button>
+        {session.previewKey && (
+          <>
+            <h3>Connect this wardrobe to Unreal</h3>
+            <p>
+              Select Wardrobe.uproject from the shared collection. AssDrip will
+              capture the first character in a private copy and compare the
+              mesh, skeleton and motion before keeping your edits.
+            </p>
+            <small>
+              Requires the matching UE 5.9 build and the same Walk clip. Save
+              the connected wardrobe to a new folder.
+            </small>
+            <Button
+              isDisabled={busy}
+              onPress={async () => {
+                const project = await pick("project");
+                if (project)
+                  run({
+                    type: "reconnect",
+                    project,
+                    installation: installation ?? options?.installation ?? null,
+                  });
+              }}
+            >
+              Connect from Wardrobe.uproject
+            </Button>
+            <div className="row between">
+              <small>
+                {installation ??
+                  options?.installation ??
+                  "Find the installed editor automatically"}
+              </small>
+              <Button
+                variant="ghost"
+                size="sm"
+                isDisabled={busy}
+                onPress={async () => {
+                  const path = await pick("engine");
+                  if (path) setInstallation(path);
+                }}
+              >
+                Change editor
+              </Button>
+            </div>
+          </>
+        )}
+        {!session.previewKey && (
+          <p>
+            Native export needs a character created from a preset or imported
+            from a compatible Unreal project.
+          </p>
+        )}
+        <Button variant="secondary" isDisabled={busy} onPress={create}>
+          Choose a character
+        </Button>
       </div>
     );
   return (
@@ -380,6 +448,13 @@ export function Publish({
       {layers.length > 0 && !session.clip && (
         <p>Add a compatible motion clip before export.</p>
       )}
+      <AssetCheckbox
+        name="Include editable AssDrip files"
+        detail="For your team. Includes the original garments, edits, body, available skin textures and active clip for each size."
+        disabled={busy}
+        selected={editable}
+        onChange={includeSources}
+      />
       <small>
         Each piece becomes a separate parametric Wardrobe Item. One outfit can
         be active in the Outfits slot. Requires the matching UE 5.9 build.
@@ -394,6 +469,7 @@ export function Publish({
             run({
               type: "publish",
               folder,
+              editable,
               wearers,
               sizes,
               active: active === "none" ? null : active,

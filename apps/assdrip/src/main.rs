@@ -87,8 +87,22 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    if let [flag, engine, file, project, folder] = launch.as_slice()
+        && flag == "--connect-wardrobe"
+    {
+        if let Err(e) = studio::connect_wardrobe(
+            engine.as_ref(),
+            file.as_ref(),
+            project.as_ref(),
+            folder.as_ref(),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if let [flag, file, folder, rest @ ..] = launch.as_slice()
-        && flag == "--export-wardrobe"
+        && (flag == "--export-wardrobe" || flag == "--export-team")
         && (rest.len() <= 1 || rest.first().is_some_and(|s| s == "--sizes"))
     {
         let sized = rest.first().is_some_and(|s| s == "--sizes");
@@ -105,6 +119,7 @@ fn main() -> eframe::Result {
                 rest.first().and_then(|v| v.to_str())
             },
             rest.iter().skip(1).map(PathBuf::from).collect(),
+            flag == "--export-team",
         ) {
             eprintln!("{e}");
             std::process::exit(1)

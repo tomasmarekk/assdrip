@@ -68,6 +68,7 @@ type Panel =
 const jobs: Record<string, string> = {
   exchange: "Writing skeletal meshes and their materials",
   publish: "Building native wardrobe items and collecting dependencies",
+  reconnect: "Connecting the shared wardrobe to a private Unreal project",
   garments: "Reading clothing from a data-only copy",
   transferMissing: "Transferring missing weights",
   importProject: "Importing characters and garments from a private copy",
@@ -210,6 +211,7 @@ function App() {
           "new",
           "open",
           "add",
+          "reconnect",
           "switch",
           "motion",
           "garments",
@@ -447,7 +449,10 @@ function App() {
           <Tool label="Save wardrobe (Ctrl+S)" onPress={() => void save()}>
             <Save />
           </Tool>
-          <Tool label="Save a copy" onPress={() => void save(true)}>
+          <Tool
+            label="Save an editable copy with the body and available preview textures"
+            onPress={() => void save(true)}
+          >
             <Copy />
           </Tool>
         </div>

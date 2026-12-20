@@ -8,7 +8,6 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 const PRESETS: &str = "Plugins/MetaHuman/MetaHumanCharacter/Content/Optional/Presets";
-const IMAGES: [&str; 3] = ["face.png", "body.png", "mask.png"];
 
 pub(super) fn find_engine(version: &str) -> Option<PathBuf> {
     if !version.starts_with("5.") || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
@@ -422,33 +421,10 @@ pub(super) fn skin_dir(profile: &Profile) -> Option<PathBuf> {
     let nested = base.join(&profile.hash);
     let root = if nested.is_dir() { nested } else { base };
     check_entry(&root).ok()?;
-    if !IMAGES.iter().all(|file| root.join(file).is_file()) {
+    if !preview::available(&root) {
         return None;
     }
     Some(root)
-}
-pub(super) fn texture(profile: &Profile, index: usize) -> Result<Vec<u8>> {
-    let file = IMAGES
-        .get(index)
-        .ok_or_else(|| invalid("Unknown preview image."))?;
-    let path = skin_dir(profile)
-        .ok_or_else(|| invalid("Missing skin materials."))?
-        .join(file);
-    check_entry(&path)?;
-    if path.metadata()?.len() > 32 << 20 {
-        return Err(invalid("Preview texture is too large."));
-    }
-    let mut image = image::ImageReader::open(path)?;
-    let mut limits = image::Limits::default();
-    limits.max_image_width = Some(4096);
-    limits.max_image_height = Some(4096);
-    image.limits(limits);
-    let tex = image.decode().map_err(invalid)?.into_rgba8();
-    let mut data = Vec::with_capacity(tex.as_raw().len() + 8);
-    data.extend_from_slice(&tex.width().to_le_bytes());
-    data.extend_from_slice(&tex.height().to_le_bytes());
-    data.extend_from_slice(tex.as_raw());
-    Ok(data)
 }
 
 /// Keep the previous wardrobe unchanged until the requested batch has been read.

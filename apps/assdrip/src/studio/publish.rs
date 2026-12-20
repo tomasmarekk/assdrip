@@ -129,6 +129,7 @@ pub(super) fn copy_native(
     out: &Path,
     report: &Value,
     engine: &str,
+    editable: &[&Wardrobe],
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<PathBuf> {
@@ -175,6 +176,13 @@ pub(super) fn copy_native(
         include_bytes!("../../../../packaging/DefaultEngine.ini"),
     )?;
     creator::write_json(&stage.path().join("wardrobe.json"), report)?;
+    for (index, w) in editable.iter().enumerate() {
+        let mut dir = stage.path().join("Editable");
+        if index > 0 {
+            dir.push(format!("Size{:02}", index + 1));
+        }
+        w.write_snapshot(Some(&dir), stop)?;
+    }
     if stop.load(Ordering::Relaxed) {
         return Err(invalid("Export cancelled."));
     }
@@ -248,6 +256,8 @@ fn additional(report: &Value, active: &str, selected: &[String]) -> Result<Vec<V
 
 #[derive(Deserialize, Default)]
 pub(super) struct Selection {
+    #[serde(default)]
+    pub editable: bool,
     pub active: Option<String>,
     pub second: Option<String>,
     #[serde(default)]
@@ -517,9 +527,14 @@ pub(super) fn build(
             ));
         }
     }
-    let target = copy_native(root, out, &report, "5.9", stop, progress)?;
+    let mut editable = Vec::new();
+    if selection.editable {
+        editable.push(w);
+        editable.extend(&sizes);
+    }
+    let target = copy_native(root, out, &report, "5.9", &editable, stop, progress)?;
     Ok(
-        json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged"}),
+        json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged","editable":selection.editable}),
     )
 }
 #[cfg(test)]
@@ -631,11 +646,11 @@ mod tests {
             assert!(relative_package(bad).is_err());
         }
         let report = json!({"packages":["/Game/Kit/WI_A"]});
-        let file = copy_native(&src, &out, &report, "5.9", &stop, &progress)?;
+        let file = copy_native(&src, &out, &report, "5.9", &[], &stop, &progress)?;
         assert!(!unreal::inspect(&file)?.plugin);
         assert!(out.join("Content/Kit/WI_A.ubulk").exists());
         assert_eq!(fs::read_dir(out.join("Content/Kit"))?.count(), 2);
-        assert!(copy_native(&src, &out, &report, "5.9", &stop, &progress).is_err());
+        assert!(copy_native(&src, &out, &report, "5.9", &[], &stop, &progress).is_err());
         Ok(())
     }
 }
