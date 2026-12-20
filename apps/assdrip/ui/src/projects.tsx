@@ -1,3 +1,4 @@
+import { AssetCheckbox } from "./asset-checkbox";
 import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
 import { useEffect, useState } from "react";
 import { Share } from "./share";
@@ -249,10 +250,10 @@ export function Projects({
                     check(v ? [...checked, i] : checked.filter((n) => n !== i))
                   }
                 >
-                  <Checkbox.Control>
-                    <Checkbox.Indicator />
-                  </Checkbox.Control>
                   <Checkbox.Content>
+                    <Checkbox.Control>
+                      <Checkbox.Indicator />
+                    </Checkbox.Control>
                     <Label>
                       {entry.name} · {entry.clips.length} clips
                     </Label>
@@ -411,10 +412,10 @@ export function Projects({
                       onChange={useFbx}
                       isDisabled={busy}
                     >
-                      <Checkbox.Control>
-                        <Checkbox.Indicator />
-                      </Checkbox.Control>
                       <Checkbox.Content>
+                        <Checkbox.Control>
+                          <Checkbox.Indicator />
+                        </Checkbox.Control>
                         <Label>
                           Use the editor’s FBX exporter for the body
                         </Label>
@@ -472,56 +473,46 @@ export function Projects({
               <div className="results">
                 {results.map((a) => {
                   const Icon = groups[tab].icon;
+                  const person =
+                    a.kind === "MetaHumanCharacter" && inventory.native;
+                  const selectable =
+                    person ||
+                    [
+                      "MetaHumanWardrobeItem",
+                      "ChaosClothAsset",
+                      "ChaosOutfitAsset",
+                      "StaticMesh",
+                      "SkeletalMesh",
+                    ].includes(a.kind);
+                  const selected = person ? people : garments;
+                  const change = person ? selectPeople : toggle;
                   return (
                     <div className="row asset" key={a.path}>
-                      {a.kind === "MetaHumanCharacter" && inventory.native ? (
-                        <Checkbox
-                          aria-label={a.name}
-                          isDisabled={busy}
-                          isSelected={people.includes(a.path)}
-                          onChange={(v) =>
-                            selectPeople(
-                              v
-                                ? [...people, a.path]
-                                : people.filter((p) => p !== a.path),
+                      {selectable ? (
+                        <AssetCheckbox
+                          name={a.name}
+                          detail={a.kind + " · " + a.path}
+                          disabled={busy}
+                          selected={selected.includes(a.path)}
+                          onChange={(on) =>
+                            change(
+                              on
+                                ? [...selected, a.path]
+                                : selected.filter((p) => p !== a.path),
                             )
                           }
-                        >
-                          <Checkbox.Control>
-                            <Checkbox.Indicator />
-                          </Checkbox.Control>
-                        </Checkbox>
-                      ) : [
-                          "MetaHumanWardrobeItem",
-                          "ChaosClothAsset",
-                          "ChaosOutfitAsset",
-                          "StaticMesh",
-                          "SkeletalMesh",
-                        ].includes(a.kind) ? (
-                        <Checkbox
-                          aria-label={a.name}
-                          isSelected={garments.includes(a.path)}
-                          onChange={(v) =>
-                            toggle(
-                              v
-                                ? [...garments, a.path]
-                                : garments.filter((k) => k !== a.path),
-                            )
-                          }
-                        >
-                          <Checkbox.Control>
-                            <Checkbox.Indicator />
-                          </Checkbox.Control>
-                        </Checkbox>
+                        />
                       ) : (
-                        <Icon />
+                        <>
+                          <Icon />
+                          <div>
+                            <strong>{a.name}</strong>
+                            <small>
+                              {a.kind} · {a.path}
+                            </small>
+                          </div>
+                        </>
                       )}
-                      <div>
-                        <strong>{a.name}</strong>
-                        <small>
-                          {a.kind} · {a.path}
-                        </small>
-                      </div>
                       {a.kind === "SkeletalMesh" && !people.length && (
                         <Button
                           size="sm"

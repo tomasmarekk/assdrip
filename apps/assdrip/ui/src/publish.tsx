@@ -1,4 +1,5 @@
-import { Button, Label, Select, ListBox, Chip, Checkbox } from "@heroui/react";
+import { AssetCheckbox } from "./asset-checkbox";
+import { Button, Label, Select, ListBox, Chip } from "@heroui/react";
 import { useState } from "react";
 import { FolderOutput } from "lucide-react";
 import { pick, type Action, type Session } from "./api";
@@ -322,9 +323,12 @@ export function Publish({
           </div>
           <div className="results stack">
             {session.peers.map((p) => (
-              <Checkbox
+              <AssetCheckbox
                 key={p.hash}
-                isSelected={wearers.includes(p.hash)}
+                name={p.asset.split("/").at(-1) || p.asset}
+                detail={p.asset}
+                disabled={busy}
+                selected={wearers.includes(p.hash)}
                 onChange={(v) =>
                   share(
                     v
@@ -332,15 +336,7 @@ export function Publish({
                       : wearers.filter((h) => h !== p.hash),
                   )
                 }
-              >
-                <Checkbox.Control>
-                  <Checkbox.Indicator />
-                </Checkbox.Control>
-                <Checkbox.Content>
-                  <Label>{p.asset.split("/").at(-1)}</Label>
-                  <small>{p.asset}</small>
-                </Checkbox.Content>
-              </Checkbox>
+              />
             ))}
           </div>
         </>

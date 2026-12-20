@@ -434,7 +434,24 @@ small {
   gap: 8px;
 }
 .projectInfo small {
-  word-break: break-all;
+  overflow-wrap: anywhere;
+}
+.assetCheckbox,
+.assetCheckbox [data-slot="checkbox-content"] {
+  width: 100%;
+  min-width: 0;
+}
+.assetDetails {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  text-align: left;
+}
+.assetDetails small {
+  color: var(--muted);
+  font-size: 11px;
+  line-height: 1.4;
 }
 .onboard {
   top: 44%;

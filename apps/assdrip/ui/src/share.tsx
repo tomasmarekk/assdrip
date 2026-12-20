@@ -1,6 +1,6 @@
+import { AssetCheckbox } from "./asset-checkbox";
 import {
   Button,
-  Checkbox,
   Input,
   Label,
   TextField,
@@ -61,9 +61,11 @@ function Picker({
       <div className="results">
         {found.map((a) => (
           <div className="asset" key={a.path}>
-            <Checkbox
-              isDisabled={busy}
-              isSelected={checked.includes(a.path)}
+            <AssetCheckbox
+              name={a.name}
+              detail={a.path}
+              disabled={busy}
+              selected={checked.includes(a.path)}
               onChange={(on) =>
                 choose(
                   on
@@ -71,15 +73,7 @@ function Picker({
                     : checked.filter((id) => id !== a.path),
                 )
               }
-            >
-              <Checkbox.Control>
-                <Checkbox.Indicator />
-              </Checkbox.Control>
-              <Checkbox.Content>
-                <Label>{a.name}</Label>
-                <small>{a.path}</small>
-              </Checkbox.Content>
-            </Checkbox>
+            />
           </div>
         ))}
         {!found.length && <small>No matches</small>}
