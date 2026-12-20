@@ -342,12 +342,12 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
     s.brushes = b;
 }
 
-struct View {
-    rect: Rect,
-    m: Mat4,
+pub(super) struct View {
+    pub rect: Rect,
+    pub m: Mat4,
 }
 impl View {
-    fn world(&self, pos: Pos2, z: f32) -> DVec3 {
+    pub fn world(&self, pos: Pos2, z: f32) -> DVec3 {
         let d = pos - self.rect.center();
         self.m.as_dmat4().inverse().project_point3(DVec3::new(
             (2. * d.x / self.rect.width()) as f64,

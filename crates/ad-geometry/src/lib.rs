@@ -1,4 +1,5 @@
 //! Double precision spatial queries and authoring in metres.
+pub mod align;
 pub mod brush;
 pub mod contact;
 pub mod diagnosis;
@@ -123,7 +124,7 @@ pub fn components(graph: &[Vec<usize>]) -> Vec<Vec<usize>> {
 
 /// Orthogonal projection onto a triangle, clamped to its Voronoi regions.
 /// Degenerate triangles have already been excluded from the index.
-fn project([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
+pub fn project([a, b, c]: [DVec3; 3], p: DVec3) -> DVec3 {
     let (ab, ac, ap) = (b - a, c - a, p - a);
     let (d1, d2) = (ab.dot(ap), ac.dot(ap));
     if d1 <= 0. && d2 <= 0. {

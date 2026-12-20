@@ -1,3 +1,4 @@
+mod anchors;
 mod author;
 mod brushes;
 mod bundle;
@@ -140,6 +141,16 @@ fn main() -> eframe::Result {
         };
         links.push((id(), id()));
     }
+    let mut anchors = vec![];
+    while args.next_if(|s| s == "--anchor").is_some() {
+        let mut id = || {
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .unwrap_or(usize::MAX)
+        };
+        anchors.push((id(), id()));
+    }
+    let align_preview = args.next_if(|s| s == "--align-preview").is_some();
     let matching_file = if args.next_if(|s| s == "--match").is_some() {
         args.next().map(PathBuf::from)
     } else {
@@ -355,6 +366,7 @@ fn main() -> eframe::Result {
             if placement.is_some()
                 || factors.is_some()
                 || !links.is_empty()
+                || !anchors.is_empty()
                 || fit
                 || fit_controls.is_some()
                 || transfer.is_some()
@@ -388,6 +400,9 @@ fn main() -> eframe::Result {
                     let g = scene.edit.as_mut().ok_or("Import a garment")?;
                     g.history.current.lining = links;
                     g.history.revision.0 += 1;
+                }
+                if !anchors.is_empty() && !align_preview {
+                    anchors::batch(scene, &mut app.camera, &anchors, false)?;
                 }
                 if let Some(path) = matching_file {
                     let profile = scene.profile.as_ref().ok_or("Select a body profile")?;
@@ -503,6 +518,11 @@ fn main() -> eframe::Result {
                     s.frame_selection(&mut app.camera);
                 }
             }
+            if align_preview {
+                let scene = app.scene.as_mut().ok_or("Select a scene")?;
+                matching::refresh(scene)?;
+                anchors::batch(scene, &mut app.camera, &anchors, true)?;
+            }
             Ok(Box::new(app))
         }),
     )
@@ -608,6 +628,11 @@ impl Editor {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("AssDrip").size(23.).strong().color(AMBER));
             ui.separator();
+            if self.scene.as_ref().is_some_and(|s| s.anchors.is_some()) {
+                ui.strong("Align by points");
+                ui.weak("Entire garment");
+                return;
+            }
             if ui.button("Import garment").clicked()
                 && let Some(p) = rfd::FileDialog::new()
                     .add_filter("Static garments", &["glb", "gltf", "obj", "fbx"])
@@ -643,6 +668,18 @@ impl Editor {
         });
     }
     fn tree(&mut self, ui: &mut Ui) {
+        if self.scene.as_ref().is_some_and(|s| s.anchors.is_some()) {
+            caption(ui, "ALIGNMENT");
+            ui.colored_label(AMBER, "1    Garment");
+            ui.colored_label(MINT, "2    Full Body");
+            ui.label("Alternate between the two surfaces. Choose matching locations spread across the garment.");
+            section(ui);
+            ui.checkbox(&mut self.camera.ortho, "Orthographic");
+            ui.checkbox(&mut self.wire, "Wireframe");
+            ui.checkbox(&mut self.grid, "Floor grid");
+            ui.weak("1   Front     3   Side     7   Top");
+            return;
+        }
         caption(ui, "SCENE");
         if let Some(s) = &mut self.scene {
             ui.add_space(4.);
@@ -692,6 +729,12 @@ impl Editor {
         self.library(ui);
     }
     fn inspector(&mut self, ui: &mut Ui) {
+        if let Some(s) = &mut self.scene
+            && s.anchors.is_some()
+        {
+            anchors::controls(ui, s, &mut self.camera);
+            return;
+        }
         if let Some(path) = self.repair.saved(ui) {
             self.open_async(ui, path);
         }
@@ -756,6 +799,10 @@ impl Editor {
         if s.edit.is_some() {
             mask::controls(ui, s);
             matching::controls(ui, s);
+            anchors::button(ui, s, &mut self.camera);
+            if s.anchors.is_some() {
+                return;
+            }
             author::controls(ui, s);
             self.repair
                 .controls(ui, s, &mut self.camera, &mut self.marker);
@@ -1030,6 +1077,10 @@ impl Editor {
         self.renderer
             .draw(rs, &painter, rect, (proj, view), self.wire, &s.view);
         inspect::axes(&painter, rect, view);
+        if s.anchors.is_some() {
+            anchors::interact(s, ui, &response, rect, m, c);
+            return;
+        }
         if !gizmo::interact(s, ui, &response, rect, c) {
             brushes::interact(s, ui, &response, rect, m);
         }
@@ -1097,7 +1148,10 @@ impl eframe::App for Editor {
         self.repair.poll(&mut self.message);
         self.staging.poll(&mut self.message);
         self.staging.report(ui);
-        if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
+        if self.scene.as_ref().is_none_or(|s| s.anchors.is_none())
+            && let Some(path) =
+                ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
+        {
             self.open_async(ui, path)
         }
         let width = ui.available_width();

@@ -7,6 +7,7 @@ use eframe::{
 use glam::{DVec3, Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;
 
+#[derive(Clone)]
 pub struct Camera {
     pub yaw: f32,
     pub pitch: f32,
@@ -306,6 +307,7 @@ impl Renderer {
                 });
             for (fi, f) in mesh.faces.iter().enumerate() {
                 if !textured
+                    && scene.anchors.is_none()
                     && scene.edit.is_some()
                     && scene.garment_visible
                     && scene.mask.hidden(fi)

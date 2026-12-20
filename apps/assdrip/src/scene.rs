@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub anchors: Option<crate::anchors::Session>,
     pub gizmo: crate::gizmo::Gizmo,
     pub view: crate::inspect::View,
     pub mask: crate::mask::Panel,
@@ -185,6 +186,7 @@ impl Scene {
             .map_or(0, |m| 32.min(m.positions.len() - 1));
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
+            anchors: None,
             gizmo: Default::default(),
             view: Default::default(),
             audit: Default::default(),
@@ -261,7 +263,11 @@ impl Scene {
     pub fn objects(&self) -> impl Iterator<Item = (&Mesh, &[DVec3], [f32; 3], bool)> {
         self.profile
             .as_ref()
-            .filter(|_| self.body_visible)
+            .filter(|_| {
+                self.anchors
+                    .as_ref()
+                    .map_or(self.body_visible, |a| a.show_body())
+            })
             .map(|p| {
                 (
                     &p.body,
@@ -271,14 +277,25 @@ impl Scene {
                 )
             })
             .into_iter()
-            .chain(self.garment().filter(|_| self.garment_visible).map(|m| {
-                (
-                    m,
-                    self.garment_points.as_slice(),
-                    [0.99, 0.54, 0.24],
-                    self.edit.is_some(),
-                )
-            }))
+            .chain(
+                self.garment()
+                    .filter(|_| {
+                        self.anchors
+                            .as_ref()
+                            .map_or(self.garment_visible, |a| a.show_cloth())
+                    })
+                    .map(|m| {
+                        (
+                            m,
+                            self.anchors
+                                .as_ref()
+                                .and_then(|a| a.preview())
+                                .unwrap_or(self.garment_points.as_slice()),
+                            [0.99, 0.54, 0.24],
+                            self.edit.is_some(),
+                        )
+                    }),
+            )
     }
     pub fn points(&self) -> &[DVec3] {
         if self.garment().is_some() {
