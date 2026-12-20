@@ -248,6 +248,64 @@ fn sizes(
     Ok(additional)
 }
 
+// The Creator Outfits slot wears one registered item. Each saved combination
+// gets its own item after the independent pieces, even when it isn't worn.
+fn combinations(
+    w: &Wardrobe,
+    active: Option<&str>,
+) -> Result<(Vec<outfits::Outfit>, Option<usize>)> {
+    let mut groups = w.outfits.clone();
+    let choice = match active {
+        None => None,
+        Some("combined") => {
+            let layers = w.visible_layers();
+            if layers.len() < 2 {
+                return Err(invalid(
+                    "Show two or more pieces to build a combined outfit.",
+                ));
+            }
+            let index = groups
+                .iter()
+                .position(|o| o.layers == layers)
+                .unwrap_or_else(|| {
+                    groups.push(outfits::Outfit {
+                        name: "Outfit".into(),
+                        layers,
+                    });
+                    groups.len() - 1
+                });
+            Some(w.pieces.len() + index)
+        }
+        Some(key) => {
+            let index = if let Some(name) = key.strip_prefix("outfit:") {
+                groups
+                    .iter()
+                    .position(|o| o.name == name)
+                    .map(|i| w.pieces.len() + i)
+            } else {
+                w.pieces.iter().position(|p| p.id == key)
+            };
+            Some(index.ok_or_else(|| invalid("Select an existing outfit."))?)
+        }
+    };
+    Ok((groups, choice))
+}
+
+fn unique_slug(
+    label: &str,
+    fallback: &str,
+    names: &mut std::collections::BTreeSet<String>,
+) -> String {
+    let base = slug(label.strip_prefix("WI_").unwrap_or(label), fallback);
+    let mut name = base.clone();
+    let mut i = 1;
+    while !names.insert(name.to_ascii_lowercase()) {
+        i += 1;
+        name = format!("{base}_{i}");
+    }
+    name
+}
+
 pub(super) fn build(
     w: &Wardrobe,
     out: &Path,
@@ -277,24 +335,8 @@ pub(super) fn build(
     {
         return Err(invalid("Choose an installed second preset."));
     }
-    let combined = if active == Some("combined") {
-        Some(look::assemble(w, stop)?)
-    } else {
-        None
-    };
-    let sizes = sizes(w, &selection.sizes, combined.is_some(), stop)?;
-    let choice = if combined.is_some() {
-        Some(w.pieces.len())
-    } else {
-        active
-            .map(|selected| {
-                w.pieces
-                    .iter()
-                    .position(|item| item.id == selected)
-                    .ok_or_else(|| invalid("Select an existing outfit."))
-            })
-            .transpose()?
-    };
+    let (groups, choice) = combinations(w, active)?;
+    let sizes = sizes(w, &selection.sizes, active == Some("combined"), stop)?;
     let mut jobs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut slugs = Vec::new();
@@ -305,17 +347,7 @@ pub(super) fn build(
                 piece.name
             )));
         }
-        let base = slug(
-            piece.name.strip_prefix("WI_").unwrap_or(&piece.name),
-            "Item",
-        );
-        let mut name = base.clone();
-        let mut i = 1;
-        while !names.insert(name.to_ascii_lowercase()) {
-            i += 1;
-            name = format!("{base}_{i}");
-        }
-        slugs.push(name);
+        slugs.push(unique_slug(&piece.name, "Item", &mut names));
     }
     for (index, (piece, name)) in w.pieces.iter().zip(slugs).enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -344,19 +376,16 @@ pub(super) fn build(
         let job = read_metadata(&manifest)?;
         jobs.push(job["job_id"].clone());
     }
-    if let Some((snapshot, draft)) = combined {
+    for group in groups {
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Export cancelled."));
         }
-        let mut name = "Outfit".to_owned();
-        let mut i = 1;
-        while names.contains(&name.to_ascii_lowercase()) {
-            i += 1;
-            name = format!("Outfit_{i}");
-        }
+        let name = unique_slug(&group.name, "Outfit", &mut names);
+        let (snapshot, draft) = look::assemble(w, &group.layers, stop)
+            .map_err(|e| invalid(format!("{} · {}", group.name, e.detail)))?;
         let additional = sizes
             .iter()
-            .map(|size| look::assemble(size, stop).map(|pair| pair.0))
+            .map(|size| look::assemble(size, &group.layers, stop).map(|pair| pair.0))
             .collect::<Result<Vec<_>>>()?;
         let manifest = export::stage_wardrobe(snapshot, &draft, &project, &name, additional)?;
         jobs.push(read_metadata(&manifest)?["job_id"].clone());
@@ -420,6 +449,31 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wardrobe_export_reuses_the_worn_outfit_and_reserves_distinct_asset_names() -> Result<()> {
+        let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/fixed/data/vest.obj");
+        let mut w = Wardrobe::default();
+        for _ in 0..3 {
+            w.add(Scene::import(&vest, None)?)?;
+            w.pieces.last_mut().unwrap().visible = true;
+        }
+        w.save_outfit("On stage")?;
+        assert_eq!(combinations(&w, Some("combined"))?.0.len(), 1);
+        w.pieces[0].visible = false;
+        let (groups, choice) = combinations(&w, Some("combined"))?;
+        assert_eq!(groups.len(), 2);
+        assert_eq!(choice, Some(4));
+        assert_eq!(groups[1].layers, [1, 2]);
+        assert_eq!(combinations(&w, Some("outfit:On stage"))?.1, Some(3));
+        assert_eq!(combinations(&w, Some(&w.pieces[1].id))?.1, Some(1));
+        assert!(combinations(&w, Some("outfit:missing")).is_err());
+        assert_eq!(combinations(&w, None)?.1, None);
+        let mut names = std::collections::BTreeSet::new();
+        assert_eq!(unique_slug("WI_OnStage", "Item", &mut names), "OnStage");
+        assert_eq!(unique_slug("On stage", "Outfit", &mut names), "Onstage_2");
+        Ok(())
+    }
     #[test]
     fn export_options_keep_character_sharing_separate_from_fitted_sizes() -> Result<()> {
         let action:Action=serde_json::from_value(json!({"type":"publish","folder":"out","active":"combined","second":null,"wearers":["Alice"],"sizes":["Fit/wardrobe.adwardrobe"]})).map_err(invalid)?;

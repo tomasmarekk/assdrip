@@ -57,6 +57,7 @@ export type Session = {
   name: string;
   profile: Profile | null;
   pieces: Piece[];
+  outfits: { name: string; layers: number[] }[];
   cards: Card[];
   peers: { hash: string; asset: string }[];
   clips: { name: string; path: string }[];

@@ -2,6 +2,7 @@ mod creator;
 mod fbx;
 mod library;
 mod look;
+mod outfits;
 mod publish;
 mod reference;
 mod stream;
@@ -30,6 +31,7 @@ struct Workspace {
     project: Option<PathBuf>,
     index: Option<(PathBuf, unreal::Inventory)>,
     engine: Option<PathBuf>,
+    exported: Option<PathBuf>,
 }
 #[derive(Default, Clone)]
 struct Studio {
@@ -60,6 +62,8 @@ enum Action {
     },
     Capture {
         request: creator::Character,
+        #[serde(default)]
+        refit: bool,
     },
     ImportProject {
         characters: Vec<String>,
@@ -92,6 +96,22 @@ enum Action {
     Show {
         id: String,
         visible: bool,
+    },
+    SaveOutfit {
+        name: String,
+    },
+    Wear {
+        name: String,
+    },
+    ForgetOutfit {
+        name: String,
+    },
+    MoveLayer {
+        id: String,
+        down: bool,
+    },
+    Solo {
+        id: String,
     },
     Remove {
         id: String,
@@ -146,6 +166,9 @@ enum Action {
     CreateProject {
         installation: PathBuf,
         folder: PathBuf,
+    },
+    Reveal {
+        target: String,
     },
     Stage {
         path: PathBuf,
@@ -229,7 +252,7 @@ impl Workspace {
                     self.engine = Some(installation);
                 }
             }
-            Capture { request } => {
+            Capture { request, refit } => {
                 let source = if request.asset.is_some() {
                     self.project
                         .as_deref()
@@ -244,7 +267,19 @@ impl Workspace {
                 }
                 .ok_or_else(|| invalid("Select a matching Unreal Engine installation."))?;
                 let (next, msg) = creator::capture(&[request], installation, source, stop, task)?;
-                *w = next;
+                if refit && !w.pieces.is_empty() {
+                    task.begin("Fitting your wardrobe to the new character");
+                    w.refit_to(
+                        next.profile
+                            .ok_or_else(|| invalid("Missing character profile."))?,
+                        next.clip,
+                        next.name,
+                        85.,
+                        stop,
+                    )?;
+                } else {
+                    *w = next;
+                }
                 message = msg;
             }
             ImportProject {
@@ -361,7 +396,16 @@ impl Workspace {
                 if !(1.0..=300.0).contains(&distance) {
                     return Err(invalid("Choose a transfer range from 1 to 300 mm."));
                 }
-                w.switch(catalog::reopen(&library, &card)?, card.name, distance, stop)?;
+                let label =
+                    ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json"))
+                        .ok()
+                        .and_then(|m| m["label"].as_str().map(str::to_owned));
+                w.switch(
+                    catalog::reopen(&library, &card)?,
+                    label.unwrap_or(card.name),
+                    distance,
+                    stop,
+                )?;
             }
             Motion { path } => {
                 let p = w
@@ -375,11 +419,19 @@ impl Workspace {
                 w.get_mut(&id)?.visible = visible;
                 w.dirty = true;
             }
-            Remove { id } => {
+            SaveOutfit { name } => w.save_outfit(&name)?,
+            Wear { name } => w.wear(&name)?,
+            ForgetOutfit { name } => w.forget_outfit(&name)?,
+            MoveLayer { id, down } => w.move_layer(&id, down)?,
+            Solo { id } => {
                 w.get(&id)?;
-                w.pieces.retain(|p| p.id != id);
-                w.dirty = true;
+                for p in &mut w.pieces {
+                    let on = p.id == id;
+                    w.dirty |= p.visible != on;
+                    p.visible = on;
+                }
             }
+            Remove { id } => w.remove_layer(&id)?,
             Rename { id, name } => {
                 w.get_mut(&id)?.name = validate_name(&name)?;
                 w.dirty = true;
@@ -482,9 +534,11 @@ impl Workspace {
             }
             Exchange { folder } => {
                 result = fbx::write(w, &folder, stop, progress)?;
+                self.exported = Some(folder.join("meshes.json"));
             }
             Publish { folder, selection } => {
                 result = publish::build(w, &folder, &selection, stop, progress)?;
+                self.exported = Some(folder.join("Wardrobe.uproject"));
                 message = format!(
                     "Saved an independent Unreal project with {} wardrobe items. Open Wardrobe.uproject to review the fit.",
                     result["wardrobe"].as_array().map_or(0, Vec::len)
@@ -515,7 +569,31 @@ impl Workspace {
             CreateProject {
                 installation,
                 folder,
-            } => message = bundle::setup(&installation, &folder)?,
+            } => {
+                let path = bundle::create_project(&installation, &folder)?;
+                result = inspect_project(&path, self, stop)?;
+                message="Authoring project ready. Open its .uproject file to use Tools > AssDrip in Unreal Editor.".into();
+            }
+            Reveal { target } => {
+                let file = match target.as_str() {
+                    "studio" => w.profile.as_deref().and_then(creator::linked).map(|p| p.0),
+                    "project" => self.project.clone(),
+                    "export" => self.exported.clone(),
+                    _ => None,
+                }
+                .ok_or_else(|| invalid("This folder is unavailable."))?;
+                ad_interchange::check_entry(&file)?;
+                if !file.is_absolute() || !file.is_file() {
+                    return Err(invalid("The file is no longer available."));
+                }
+                // Only reveal known output paths. Never launch the selected game's executable.
+                let windows = std::env::var_os("SystemRoot")
+                    .ok_or_else(|| invalid("Windows Explorer is unavailable."))?;
+                std::process::Command::new(PathBuf::from(windows).join("explorer.exe"))
+                    .arg("/select,")
+                    .arg(file)
+                    .spawn()?;
+            }
             Stage { path, id, slug } => {
                 let piece = w.get(&id)?;
                 let request = export::stage_test(
@@ -560,7 +638,7 @@ impl Workspace {
         let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
-            json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),
+            json!({"name":w.name,"profile":profile,"pieces":pieces,"outfits":w.outfits,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),
             "saved":w.file,"dirty":w.dirty,"message":message,"result":result}),
         )
     }
@@ -761,7 +839,10 @@ pub(super) fn create_character(
             measurements: Default::default(),
             name: value.rsplit('/').next().unwrap_or(value).to_owned(),
         };
-        dispatch(Action::Capture { request })?
+        dispatch(Action::Capture {
+            request,
+            refit: false,
+        })?
     } else {
         let assets = index["result"]["assets"]
             .as_array()

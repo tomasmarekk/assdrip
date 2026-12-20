@@ -40,13 +40,21 @@ const groups = [
 ];
 type Props = {
   source?: Project;
+  studio?: string | null;
   inventory?: Inventory;
   busy: boolean;
   run: (a: Action) => void;
   item?: Piece;
 };
 
-export function Projects({ source, inventory, run, busy, item }: Props) {
+export function Projects({
+  source,
+  studio,
+  inventory,
+  run,
+  busy,
+  item,
+}: Props) {
   const [query, filter] = useState(""),
     [tab, select] = useState(0);
   const [motion, pickClip] = useState<string | null>(null);
@@ -117,6 +125,26 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
           New project
         </Button>
       </div>
+      {studio && studio !== source?.file && (
+        <div className="stack projectInfo">
+          <div className="row between">
+            <h3>Current character’s authoring project</h3>
+            <Button
+              size="sm"
+              isDisabled={busy}
+              variant="secondary"
+              onPress={() => run({ type: "reveal", target: "studio" })}
+            >
+              <FolderOpen />
+              Show in Explorer
+            </Button>
+          </div>
+          <p>
+            Open the highlighted .uproject file in Unreal Editor for Tools &gt;
+            AssDrip. Close that editor before exporting from Studio.
+          </p>
+        </div>
+      )}
       {!source ? (
         <p>
           Open a game project to browse its assets in a temporary copy. Create
@@ -132,17 +160,29 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
             </div>
             <small>{source.file}</small>
             {meta?.plugin && meta.enabled !== false ? (
-              <p>
-                AssDripEditor is installed. Open this copy in Unreal Editor and
-                choose Tools &gt; AssDrip once loading finishes.
-              </p>
+              <>
+                <p>
+                  This project contains AssDripEditor. Open it in the matching
+                  Unreal Editor and choose Tools &gt; AssDrip once loading
+                  finishes.
+                </p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={busy}
+                  onPress={() => run({ type: "reveal", target: "project" })}
+                >
+                  Show project in Explorer
+                </Button>
+              </>
             ) : (
               <p>
                 Read-only project.{" "}
                 {meta?.enabled === false
                   ? "AssDripEditor is disabled."
                   : "This project has no local AssDripEditor plugin."}{" "}
-                You can browse its assets without installing one.
+                The AssDrip menu is available in an authoring project. You can
+                import here without changing your game.
               </p>
             )}
             {meta?.wardrobe === false && (

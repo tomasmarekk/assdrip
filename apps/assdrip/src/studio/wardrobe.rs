@@ -78,6 +78,7 @@ impl Piece {
 #[derive(Default)]
 pub(super) struct Wardrobe {
     pub pieces: Vec<Piece>,
+    pub outfits: Vec<outfits::Outfit>,
     pub profile: Option<Arc<Profile>>,
     pub clip: Option<Arc<Clip>>,
     pub name: String,
@@ -161,7 +162,6 @@ impl Wardrobe {
         stop: &AtomicBool,
     ) -> Result<()> {
         if self.profile.as_ref().is_some_and(|old| old.hash == p.hash) {
-            self.name = name;
             return Ok(());
         }
         let root = library::for_profile(&p)?;
@@ -173,7 +173,17 @@ impl Wardrobe {
             .or(entries.first())
             .map(|e| load_clip(&e.path, &p).map(Arc::new))
             .transpose()?;
-        let profile = Arc::new(p);
+        self.refit_to(Arc::new(p), clip, name, distance, stop)
+    }
+
+    pub fn refit_to(
+        &mut self,
+        profile: Arc<Profile>,
+        clip: Option<Arc<Clip>>,
+        name: String,
+        distance: f64,
+        stop: &AtomicBool,
+    ) -> Result<()> {
         let mut layouts = Vec::new();
         if let Some(base) = &self.profile {
             let surface = ad_geometry::Surface::build(&base.body, stop).map_err(author::failure)?;
@@ -207,7 +217,8 @@ impl Wardrobe {
                         &mut snap,
                         distance,
                         stop,
-                    )?;
+                    )
+                    .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
                 } else {
                     snap.layout.solved = None;
                     snap.layout.weight_locks.clear();
@@ -263,7 +274,8 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        if doc["format"] != "assdrip.wardrobe/1"
+        let has_outfits = doc["format"] == "assdrip.wardrobe/2";
+        if (!has_outfits && (doc["format"] != "assdrip.wardrobe/1" || doc.get("outfits").is_some()))
             || rev.len() != 32
             || !rev.bytes().all(|b| b.is_ascii_hexdigit())
             || rows.len() > 10000
@@ -287,6 +299,13 @@ impl Wardrobe {
                 .as_str()
                 .ok_or_else(|| invalid("Invalid item name"))?
                 .to_owned();
+        }
+        if has_outfits {
+            let outfits: Vec<outfits::Outfit> =
+                serde_json::from_value(doc["outfits"].clone()).map_err(invalid)?;
+            for outfit in outfits {
+                out.insert_outfit(outfit)?;
+            }
         }
         if rows.is_empty()
             && let Some(hash) = doc["profile"].as_str()
@@ -367,8 +386,12 @@ impl Wardrobe {
                 load_clip(&stage.path().join("motion.json"), &check)?;
             }
         }
-        let doc = json!({"portable":rows.is_empty(),"motion":self.clip.as_ref().map(|c|ad_interchange::sha256(&c.original.json)),"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
+        let mut doc = json!({"portable":rows.is_empty(),"motion":self.clip.as_ref().map(|c|ad_interchange::sha256(&c.original.json)),"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
             "profile":self.profile.as_ref().map(|p|&p.hash),"pieces":rows});
+        if !self.outfits.is_empty() {
+            doc["format"] = json!("assdrip.wardrobe/2");
+            doc["outfits"] = json!(self.outfits);
+        }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         let mut manifest = tempfile::NamedTempFile::new_in(root)?;
         manifest.write_all(&data)?;
@@ -397,6 +420,85 @@ impl Wardrobe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_body_preserves_outfits_visibility_and_original_save_when_refitting() -> Result<()> {
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut w = Wardrobe::from_profile(body, "First".into());
+        for _ in 0..3 {
+            w.add(Scene::import(&vest(), w.profile.clone())?)?;
+            w.pieces.last_mut().unwrap().visible = true;
+        }
+        w.pieces[1].visible = false;
+        w.save_outfit("Two layers")?;
+        let dir = tempfile::tempdir()?;
+        let stop = AtomicBool::new(false);
+        let saved = w.save(Some(&dir.path().join("original")), &stop)?;
+        let target = Arc::new(ad_interchange::load_profile(
+            &vest().with_file_name("profile.json"),
+        )?);
+        assert!(
+            w.refit_to(
+                target.clone(),
+                None,
+                "Cancelled".into(),
+                85.,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
+        assert_eq!(w.file.as_ref(), Some(&saved));
+        assert_eq!(w.name, "First");
+        w.refit_to(target, None, "Second".into(), 85., &stop)?;
+        assert!(w.file.is_none() && w.dirty);
+        assert_eq!(w.name, "Second");
+        assert_eq!(w.visible_layers(), [0, 2]);
+        assert_eq!(w.pieces.len(), 3);
+        let first = Wardrobe::open(&saved)?;
+        assert_eq!(first.name, "First");
+        assert_eq!(first.outfits, w.outfits);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Uses a local UE wardrobe with two or more pieces"]
+    fn prepare_named_outfit() -> Result<()> {
+        let get = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid(key))
+        };
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut run = |a| ws.apply(a, &stop, &task);
+        let before = run(Action::Open {
+            path: get("ASSDRIP_QA_CHARACTER")?,
+        })?;
+        let first = before["pieces"][0]["id"].as_str().unwrap().to_string();
+        assert!(before["profile"]["skin"] == true);
+        let group = run(Action::SaveOutfit {
+            name: "Orbit Set".into(),
+        })?;
+        assert_eq!(group["outfits"][0]["layers"], json!([0, 1]));
+        let solo = run(Action::Solo { id: first })?;
+        assert_eq!(solo["pieces"][1]["visible"], false);
+        let worn = run(Action::Wear {
+            name: "Orbit Set".into(),
+        })?;
+        assert_eq!(worn["pieces"][1]["visible"], true);
+        let saved = run(Action::Save {
+            folder: Some(get("ASSDRIP_QA_OUTPUT")?),
+        })?;
+        let opened = run(Action::Open {
+            path: PathBuf::from(saved["saved"].as_str().unwrap()),
+        })?;
+        assert_eq!(opened["outfits"], worn["outfits"]);
+        assert_eq!(opened["profile"], worn["profile"]);
+        assert_eq!(opened["clip"], worn["clip"]);
+        println!("Saved {} · {}", opened["outfits"], opened["saved"]);
+        Ok(())
+    }
 
     #[test]
     fn missing_weights_apply_together_and_leave_existing_skin_intact() -> Result<()> {

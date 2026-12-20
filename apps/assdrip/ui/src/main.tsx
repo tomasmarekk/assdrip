@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { Button, Chip, Input, Label, Spinner, TextField } from "@heroui/react";
 import {
   Activity,
+  ArrowUp,
+  ArrowDown,
   Box,
   Check,
   ChevronDown,
@@ -46,12 +48,16 @@ import { Dialog, Inspector, Timeline, Tool, Range } from "./controls";
 import { Character, type Options } from "./character";
 import { Publish, type Collection } from "./publish";
 import { Projects } from "./projects";
+import { Outfits, worn } from "./outfits";
 import { BrushPanel } from "./brush-panel";
 import "./style.css";
 
 type Panel =
+  | "outfits"
   | "publish"
   | "creator"
+  | "fitPreset"
+  | "refit"
   | "unreal"
   | "body"
   | "clips"
@@ -120,13 +126,14 @@ function App() {
       setData(current);
       if (
         action.type === "inspect" ||
+        action.type === "createProject" ||
         (action.type === "start" && current.result)
       ) {
         const project = current.result as Project;
         setSource(project);
         setInventory(undefined);
         show("unreal");
-        if (project.installation) {
+        if (project.installation && action.type !== "createProject") {
           setBusy("index");
           current = await send({
             type: "index",
@@ -143,7 +150,19 @@ function App() {
         setInventory(current.result as Inventory);
       else if (action.type === "scan")
         setScan({ id: action.id, value: current.result as Report });
-      else if (!["show", "rename", "save"].includes(action.type))
+      else if (
+        ![
+          "show",
+          "rename",
+          "save",
+          "reveal",
+          "moveLayer",
+          "saveOutfit",
+          "forgetOutfit",
+          "solo",
+          "wear",
+        ].includes(action.type)
+      )
         setScan(undefined);
       const next =
         current.pieces.some((p) => p.id === before.selected) &&
@@ -151,7 +170,7 @@ function App() {
           ? before.selected
           : (current.pieces.at(-1)?.id ?? "");
       select(
-        ["open", "start", "importProject"].includes(action.type)
+        ["open", "start", "importProject", "wear", "solo"].includes(action.type)
           ? (current.pieces.find((p) => p.visible)?.id ??
               current.pieces[0]?.id ??
               "")
@@ -165,6 +184,7 @@ function App() {
           "open",
           "add",
           "remove",
+          "wear",
           "garments",
           "capture",
           "importProject",
@@ -183,6 +203,7 @@ function App() {
           "capture",
           "importProject",
           "importCaptures",
+          "wear",
           "remove",
         ].includes(action.type)
       )
@@ -200,6 +221,7 @@ function App() {
       )
         viewport?.seek(null);
       await viewport?.sync(current);
+      return true;
     } catch (e) {
       warn(String(e));
     } finally {
@@ -207,15 +229,15 @@ function App() {
       running.current = false;
     }
   }
-  function guard(task: () => void) {
+  function guard(task: () => void, refit = false) {
     if (refs.current.data?.dirty) {
       pending.current = task;
-      show("discard");
+      show(refit ? "refit" : "discard");
     } else task();
   }
   function createAction(action: Action) {
     if (action.type === "capture" || action.type === "importProject")
-      guard(() => void run(action));
+      guard(() => void run(action), action.refit === true);
     else void run(action);
   }
   function open(path: string) {
@@ -242,7 +264,7 @@ function App() {
     const folder =
       copy || !refs.current.data?.saved ? await pick("wardrobe") : null;
     if (!folder && (copy || !refs.current.data?.saved)) return;
-    void run({ type: "save", folder }, refs.current.view);
+    return run({ type: "save", folder }, refs.current.view);
   }
   function history(redo: boolean) {
     const { selected: id, view } = refs.current;
@@ -373,6 +395,10 @@ function App() {
   );
   const cards = data?.cards ?? [];
   const items = data?.pieces ?? [];
+  const layerIndex = items.findIndex((p) => p.id === selected);
+  const affected =
+    data?.outfits.filter((o) => o.layers.includes(layerIndex)) ?? [];
+  const currentOutfit = data?.outfits[worn(data)];
   const shown = items.filter((p) =>
     p.name.toLowerCase().includes(query.toLowerCase()),
   );
@@ -494,6 +520,20 @@ function App() {
               <Plus />
             </Tool>
           </div>
+          {items.length > 1 && (
+            <Button
+              size="sm"
+              className="outfitPicker"
+              variant="secondary"
+              isDisabled={!!busy}
+              onPress={() => show("outfits")}
+            >
+              <Layers3 />
+              <span>{currentOutfit?.name ?? "Outfits"}</span>
+              <small>{data?.outfits.length}</small>
+              <ChevronRight />
+            </Button>
+          )}
           {data?.profile &&
             items.length > 1 &&
             items.some((p) => !p.weighted) && (
@@ -673,6 +713,41 @@ function App() {
             </Tool>
           )}
         </div>
+        {item && items.length > 1 && !editing && (
+          <div className="row between layerTools">
+            <Button
+              size="sm"
+              variant="tertiary"
+              isDisabled={
+                !!busy ||
+                (item.visible && items.filter((p) => p.visible).length === 1)
+              }
+              onPress={() => void run({ type: "solo", id: item.id })}
+            >
+              Show only
+            </Button>
+            <div className="row gap">
+              <Tool
+                disabled={!!busy || layerIndex <= 0}
+                label="Move layer up"
+                onPress={() =>
+                  void run({ type: "moveLayer", id: item.id, down: false })
+                }
+              >
+                <ArrowUp />
+              </Tool>
+              <Tool
+                disabled={!!busy || layerIndex === items.length - 1}
+                label="Move layer down"
+                onPress={() =>
+                  void run({ type: "moveLayer", id: item.id, down: true })
+                }
+              >
+                <ArrowDown />
+              </Tool>
+            </div>
+          </div>
+        )}
         {item && editing ? (
           <BrushPanel
             key={item.id}
@@ -727,7 +802,10 @@ function App() {
           title={
             {
               publish: "Export wardrobe",
+              outfits: "Outfits",
               creator: "Create a MetaHuman",
+              fitPreset: "Create a MetaHuman for this wardrobe",
+              refit: "Keep the current fit?",
               new: "New character",
               body: "Change body",
               unreal: "Unreal Engine",
@@ -738,6 +816,9 @@ function App() {
           }
         >
           {status}
+          {panel === "outfits" && data && (
+            <Outfits session={data} busy={!!busy} run={run} />
+          )}
           {panel === "publish" && data && (
             <Publish
               session={data}
@@ -754,25 +835,54 @@ function App() {
               run={createAction}
               busy={!!busy}
               source={source}
+              studio={data?.profile?.project}
               inventory={inventory}
               item={item}
             />
           )}
-          {panel === "discard" && (
+          {(panel === "discard" || panel === "refit") && (
             <>
-              <p>Discard your unsaved changes to this wardrobe?</p>
+              <p>
+                {panel === "refit"
+                  ? "Your pieces and outfits will move to the new body. Save this fit first to keep both versions."
+                  : "Save the changes to your wardrobe before continuing?"}
+              </p>
               <div className="row">
-                <Button variant="secondary" onPress={() => show(null)}>
+                <Button
+                  isDisabled={!!busy}
+                  variant="ghost"
+                  onPress={() => show(null)}
+                >
                   Keep editing
                 </Button>
                 <Button
-                  variant="danger"
+                  isDisabled={!!busy}
+                  variant={panel === "refit" ? "secondary" : "danger"}
                   onPress={() => {
                     show(null);
                     pending.current();
                   }}
                 >
-                  Discard changes
+                  {panel === "refit"
+                    ? "Refit without saving"
+                    : "Discard changes"}
+                </Button>
+                <Button
+                  isDisabled={!!busy}
+                  onPress={async () => {
+                    const next = pending.current;
+                    if (
+                      (await save()) &&
+                      pending.current === next &&
+                      (refs.current.panel === "refit" ||
+                        refs.current.panel === "discard")
+                    ) {
+                      show(null);
+                      next();
+                    }
+                  }}
+                >
+                  Save &amp; continue
                 </Button>
               </div>
             </>
@@ -783,6 +893,15 @@ function App() {
                 Remove {item.name} from this wardrobe? The original file stays
                 in place.
               </p>
+              {affected.length > 0 && (
+                <p>
+                  This also removes the following combinations from this
+                  wardrobe. The other garments stay available.
+                </p>
+              )}
+              {affected.map((o) => (
+                <strong key={o.name}>{o.name}</strong>
+              ))}
               <Button
                 variant="danger"
                 onPress={() => void run({ type: "remove", id: item.id })}
@@ -791,13 +910,14 @@ function App() {
               </Button>
             </>
           )}
-          {panel === "creator" && (
+          {(panel === "creator" || panel === "fitPreset") && (
             <Character
               busy={!!busy}
               options={options}
-              name={name}
+              name={panel === "creator" ? name : ""}
+              refit={panel === "fitPreset"}
               run={createAction}
-              back={() => show("new")}
+              back={() => show(panel === "creator" ? "new" : "body")}
             />
           )}
           {(panel === "new" || panel === "body") && (
@@ -816,7 +936,9 @@ function App() {
               <Button
                 isDisabled={!!busy}
                 onPress={() => {
-                  show("creator");
+                  show(
+                    panel === "body" && items.length ? "fitPreset" : "creator",
+                  );
                   if (!options)
                     void run({ type: "presets", installation: null });
                 }}
@@ -830,7 +952,10 @@ function App() {
                   className="choice"
                   key={card.hash}
                   variant="tertiary"
-                  isDisabled={!!busy}
+                  isDisabled={
+                    !!busy ||
+                    (panel === "body" && data?.profile?.hash === card.hash)
+                  }
                   onPress={() =>
                     guard(
                       () =>
@@ -843,6 +968,7 @@ function App() {
                               }
                             : { type: "switch", hash: card.hash, distance: 85 },
                         ),
+                      panel === "body" && items.length > 0,
                     )
                   }
                 >

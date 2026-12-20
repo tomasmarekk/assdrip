@@ -23,12 +23,14 @@ export function Character({
   busy,
   run,
   name,
+  refit,
   back,
 }: {
   options?: Options;
   busy: boolean;
   run: (a: Action) => void;
   name: string;
+  refit: boolean;
   back: () => void;
 }) {
   const [title, rename] = useState(name);
@@ -119,12 +121,14 @@ export function Character({
             onPress={() =>
               run({
                 type: "capture",
+                refit,
                 request: { preset, measurements, name: title.trim() || preset },
               })
             }
           >
             <UserRoundPlus />
-            Create {title.trim() || preset}
+            {refit ? "Create and fit wardrobe to" : "Create"}{" "}
+            {title.trim() || preset}
           </Button>
         </>
       )}

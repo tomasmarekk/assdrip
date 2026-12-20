@@ -56,13 +56,16 @@ fn mask(mut spans: Vec<[u16; 3]>) -> Vec<[u16; 3]> {
     result
 }
 
-pub(super) fn assemble(w: &Wardrobe, stop: &AtomicBool) -> Result<(Snapshot, Draft)> {
+pub(super) fn assemble(
+    w: &Wardrobe,
+    layers: &[usize],
+    stop: &AtomicBool,
+) -> Result<(Snapshot, Draft)> {
     let profile = w
         .profile
         .as_ref()
         .ok_or_else(|| invalid("Select a body."))?;
-    let visible = w.pieces.iter().filter(|p| p.visible).collect::<Vec<_>>();
-    if visible.len() < 2 {
+    if layers.len() < 2 || !layers.windows(2).all(|pair| pair[0] < pair[1]) {
         return Err(invalid(
             "Show two or more pieces to build a combined outfit.",
         ));
@@ -85,7 +88,11 @@ pub(super) fn assemble(w: &Wardrobe, stop: &AtomicBool) -> Result<(Snapshot, Dra
     let mut materials = Vec::new();
     let mut warnings = Vec::new();
     let mut parts = Vec::new();
-    for piece in visible {
+    for &index in layers {
+        let piece = w
+            .pieces
+            .get(index)
+            .ok_or_else(|| invalid("This outfit references a missing layer."))?;
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Outfit creation cancelled."));
         }
@@ -186,7 +193,7 @@ mod tests {
             w.pieces[i].visible = i != 1;
         }
         let stop = AtomicBool::new(false);
-        let (snap, draft) = assemble(&w, &stop)?;
+        let (snap, draft) = assemble(&w, &w.visible_layers(), &stop)?;
         let a = w.pieces[0].scene.garment().unwrap();
         let m = &snap.layout.solved.unwrap().0;
         assert_eq!(m.positions.len(), a.positions.len() * 2);
@@ -209,7 +216,10 @@ mod tests {
             vec![[0, 2, 5], [1, 1, 10]]
         );
         w.pieces[2].visible = false;
-        assert!(assemble(&w, &stop).is_err());
+        assert!(assemble(&w, &w.visible_layers(), &stop).is_err());
+        assert!(assemble(&w, &[0, 2], &stop).is_ok());
+        assert!(assemble(&w, &[0, 3], &stop).is_err());
+        assert!(assemble(&w, &[2, 2], &stop).is_err());
         Ok(())
     }
 }

@@ -25,6 +25,12 @@ Choose **Export** and **Skeletal meshes (.fbx)** to use your current fit and pai
 
 In the Content Browser, import as Skeletal Mesh and select a compatible skeleton with the same bone names, hierarchy and bind pose. If necessary, create a new skeleton with the first piece and select it for subsequent pieces. Check bone influence limits, normals, textures and material settings in the target engine. Refer to `meshes.json` for colors, texture names and roughness. These are fitted meshes for one reference body. For a character and resizable Wardrobe Items use **MetaHuman wardrobe**.
 
+## Save outfits
+
+Use the eye icons to choose what the character wears. **Show only** isolates one garment. The arrows beside it change layer order. With two or more visible garments, open **Outfits**, enter a name and choose **Save combination**. Click **Wear** to recall the selection. The outfit refers to the current garments, so edits carry through to every combination. Removing a garment also removes combinations that need it. Saving a wardrobe with named outfits requires Studio 0.2.7 or later to reopen.
+
+Use **Change body** to try the wardrobe on another imported body or a new preset. **Save & continue** keeps the original fit. Save the new version in a different folder. **New character** starts with an empty wardrobe.
+
 ## Export and reuse
 
 1. Click **Export**. Choose an outfit to wear on open and optionally choose a second MetaHuman preset. Create a new project folder outside your game. Every garment becomes a separate native Wardrobe Item. One item is selected at a time in the Creator Outfits slot. When two or more pieces are visible, **Visible layers together** creates one additional outfit from the visible pieces and makes it the initial selection. Choose a single item or None instead to skip the combined version. A combined outfit must fit within 32 material slots. Hidden layers are included. Building a new character and its wardrobe requires the matching bundled plugin and the original local studio.
@@ -33,6 +39,10 @@ In the Content Browser, import as Skeletal Mesh and select a compatible skeleton
 4. Project discovery and the registry reader target Unreal Engine 5. Native Creator capture, wardrobe generation and the supplied editor plugin have been tested with UE 5.9.0 CL 61469031 only. When the bundled editor can open an older version, the app reads a private copy with that editor. Earlier engine builds can use the built-in Python exporter for a reference mesh and sequence. Availability depends on the engine’s Python plugin, FBX exporters and the source assets. Both FBX import paths were checked on 5.9.0. Other editor versions have not been tested. Do not copy native packages back to an older engine.
 
 If you imported several MetaHuman Characters together, select any additional wearers in **Export**. All selected characters share the same native Wardrobe Items. Each is an independent copy. The source project stays unchanged. Use **Change body** to preview a fit before exporting.
+
+The **Outfit worn on open** list includes your saved combinations. Each one is exported as its own Wardrobe Item alongside the separate pieces. When a saved outfit is already visible, Studio reuses it. For an unsaved combination, choose **Visible layers together** to include it in this export.
+
+Use **Show Wardrobe.uproject in Explorer** to locate the exported project. For the editor tools, choose **Unreal Engine** and **Show in Explorer** under your character’s authoring project. Open the highlighted project to access **Tools > AssDrip**. This private working copy contains the editor plugin. Close its editor before building another wardrobe.
 
 ### Multiple fits for one item
 

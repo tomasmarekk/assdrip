@@ -124,12 +124,24 @@ aside {
 }
 .shelf {
   flex: 1;
-  min-height: 180px;
+  min-height: 300px;
   overflow: hidden;
 }
 .pieces {
   overflow-y: auto;
   flex: 1;
+}
+.layerTools {
+  padding: 8px 13px;
+  border-bottom: 1px solid var(--border);
+}
+.outfitPicker span {
+  flex: 1;
+  text-align: left;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 h2,
 h3,

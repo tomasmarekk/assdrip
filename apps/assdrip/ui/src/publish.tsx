@@ -3,6 +3,7 @@ import { useState } from "react";
 import { FolderOutput } from "lucide-react";
 import { pick, type Action, type Session } from "./api";
 import type { Options } from "./character";
+import { worn } from "./outfits";
 
 export type Collection =
   | {
@@ -36,8 +37,13 @@ export function Publish({
   const layers = session.pieces;
   const missing = layers.filter((p) => !p.weighted);
   const visible = layers.filter((p) => p.visible);
+  const current = session.outfits[worn(session)];
   const [active, wear] = useState(
-    visible.length > 1 ? "combined" : (visible[0]?.id ?? "none"),
+    current
+      ? "outfit:" + current.name
+      : visible.length > 1
+        ? "combined"
+        : (visible[0]?.id ?? "none"),
   );
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
@@ -84,6 +90,14 @@ export function Publish({
       <div className="stack">
         <h3>Skeletal meshes saved</h3>
         <small>{result.folder}</small>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={busy}
+          onPress={() => run({ type: "reveal", target: "export" })}
+        >
+          Show files in Explorer
+        </Button>
         <div className="results">
           {result.meshes.map((m) => (
             <div className="asset" key={m.file}>
@@ -113,6 +127,14 @@ export function Publish({
           Wardrobe Item(s) · {result.sizes} fitted size(s)
         </p>
         <small>{result.project}</small>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={busy}
+          onPress={() => run({ type: "reveal", target: "export" })}
+        >
+          Show Wardrobe.uproject in Explorer
+        </Button>
         <div className="results">
           {[...result.characters, ...result.wardrobe].map((path) => (
             <div key={path} className="asset">
@@ -201,12 +223,22 @@ export function Publish({
               <ListBox.Item id="none" textValue="None">
                 None
               </ListBox.Item>
-              {visible.length > 1 && (
+              {visible.length > 1 && !current && (
                 <ListBox.Item id="combined" textValue="Combined outfit">
                   Visible layers together ({visible.length})
                   <ListBox.ItemIndicator />
                 </ListBox.Item>
               )}
+              {session.outfits.map((o) => (
+                <ListBox.Item
+                  key={"outfit:" + o.name}
+                  id={"outfit:" + o.name}
+                  textValue={o.name}
+                >
+                  Outfit · {o.name} ({o.layers.length}){" "}
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              ))}
               {layers.map((l, i) => (
                 <ListBox.Item key={l.id} id={l.id} textValue={l.name}>
                   {i + 1} · {l.name}
@@ -324,6 +356,12 @@ export function Publish({
         </Select>
       )}
       {transfer}
+      {session.outfits.length > 0 && (
+        <p>
+          Saved outfits are included as additional Wardrobe Items. Each
+          combination uses the latest version of its pieces.
+        </p>
+      )}
       {active === "combined" && (
         <p>
           Creates an additional Wardrobe Item with{" "}
