@@ -2,6 +2,7 @@
 mod fbx;
 mod glb;
 mod obj;
+pub mod reference;
 mod resolver;
 
 use ad_domain::{Corner, Face, Mesh, Skin, VertexId};

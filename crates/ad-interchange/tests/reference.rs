@@ -28,6 +28,25 @@ fn copy_folder(from: &Path, to: &Path) {
 }
 
 #[test]
+fn skeletal_reference_versions_are_separate_from_creator_profiles() {
+    let mut meta = data("fixed/data/profile.json");
+    assert!(Kind::Reference.validate(&meta).is_err());
+    meta["format"] = "assdrip.reference/1".into();
+    meta["origin"] = "ue_fbx".into();
+    meta["to_d"] = serde_json::json!([0.01, 0, 0, 0, 0, 0, 0.01, 0, 0, 0.01, 0, 0, 0, 0, 0, 1]);
+    for minor in 0..=9 {
+        meta["engine"] = format!("5.{minor}.1").into();
+        Kind::Reference.validate(&meta).unwrap();
+        assert!(Kind::Profile.validate(&meta).is_err());
+    }
+    meta["engine"] = "4.27.2".into();
+    assert!(Kind::Reference.validate(&meta).is_err());
+    meta["engine"] = "5.9.0".into();
+    meta["origin"] = "ue".into();
+    assert!(Kind::Reference.validate(&meta).is_err());
+}
+
+#[test]
 fn contracts_match_specification() {
     for k in [
         "job",

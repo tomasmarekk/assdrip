@@ -202,7 +202,7 @@ pub fn scan(
     stop: &AtomicBool,
     progress: impl Fn(usize),
 ) -> Result<Inventory> {
-    Ok(run_index(path, installation, stop, progress, &[])?.0)
+    Ok(run_index(path, installation, stop, progress, Request::Scan)?.0)
 }
 
 #[derive(Deserialize, Serialize)]
@@ -238,7 +238,7 @@ pub fn extract(
     {
         return Err(error("Choose garments from the project inventory."));
     }
-    let (_, folder) = run_index(path, installation, stop, progress, keys)?;
+    let (_, folder) = run_index(path, installation, stop, progress, Request::Garments(keys))?;
     let result = folder.path().join("garments.json");
     let items: Vec<Garment> = serde_json::from_value(read_metadata(&result)?).map_err(error)?;
     if items.len() != keys.len()
@@ -253,12 +253,57 @@ pub fn extract(
     }
     Ok(Extraction { items, folder })
 }
+enum Request<'a> {
+    Scan,
+    Garments(&'a [String]),
+    Reference(&'a str, Option<&'a str>),
+}
+
+pub struct Reference {
+    pub engine: String,
+    pub mesh: String,
+    pub skeleton: String,
+    pub folder: tempfile::TempDir,
+}
+
+pub fn reference(
+    path: &Path,
+    installation: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(usize),
+    body: &str,
+    motion: Option<&str>,
+) -> Result<Reference> {
+    let (inventory, folder) = run_index(
+        path,
+        installation,
+        stop,
+        progress,
+        Request::Reference(body, motion),
+    )?;
+    let report = read_metadata(&folder.path().join("reference.json"))?;
+    if let Some(reason) = report["error"].as_str() {
+        return Err(error(reason));
+    }
+    let mesh = report["mesh"].as_str().unwrap_or_default();
+    if mesh.split('.').next() != Some(body) || report["motion"].as_str() != motion {
+        return Err(error(
+            "The selected reference changed. Scan the project again.",
+        ));
+    }
+    Ok(Reference {
+        engine: inventory.engine,
+        mesh: mesh.into(),
+        skeleton: report["skeleton"].as_str().unwrap_or_default().into(),
+        folder,
+    })
+}
 fn run_index(
     path: &Path,
     installation: &Path,
     stop: &AtomicBool,
     progress: impl Fn(usize),
-    keys: &[String],
+    request: Request<'_>,
 ) -> Result<(Inventory, tempfile::TempDir)> {
     let meta = inspect(path)?;
     let editor = editor(installation, &meta)?;
@@ -275,11 +320,25 @@ fn run_index(
     {
         plugins.push(json!({"Name":"MetaHumanCharacter","Enabled":true}));
     }
-    if !keys.is_empty() {
-        plugins.push(json!({"Name":"GeometryScripting","Enabled":true}));
+    if let Request::Garments(keys) = request {
+        if ["Runtime", "Experimental"].iter().any(|dir| {
+            engine_dir(installation)
+                .join("Plugins")
+                .join(dir)
+                .join("GeometryScripting/GeometryScripting.uplugin")
+                .is_file()
+        }) {
+            plugins.push(json!({"Name":"GeometryScripting","Enabled":true}));
+        }
         crate::create(
             &root.join("selection.json"),
             &serde_json::to_vec(keys).map_err(error)?,
+        )?;
+    }
+    if let Request::Reference(body, motion) = request {
+        crate::create(
+            &root.join("reference.request"),
+            json!({"body":body,"motion":motion}).to_string().as_bytes(),
         )?;
     }
     let descriptor = json!({"FileVersion":3,"Plugins":plugins});
@@ -289,6 +348,8 @@ fn run_index(
         &script,
         concat!(
             include_str!("index_content.py"),
+            "\n",
+            include_str!("reference.py"),
             "\n",
             include_str!("extract_content.py")
         )

@@ -70,7 +70,12 @@ fn folder(p: &Path) -> Result<&Path> {
 }
 impl Bundle {
     fn profile(&mut self, base: &Path, json: Vec<u8>) -> Result<Profile> {
-        let meta = Kind::Profile.parse(&json)?;
+        let meta = parse_json(&json)?;
+        if meta["format"] == "assdrip.reference/1" {
+            Kind::Reference.validate(&meta)?;
+        } else {
+            Kind::Profile.validate(&meta)?;
+        }
         let hash = sha256(&json);
         object_path(&meta["source_mesh"])?;
         object_path(&meta["source_skeleton"])?;
@@ -176,6 +181,11 @@ pub fn load_job(path: &Path) -> Result<Job> {
     let materials = array(&meta["materials"])?;
     for src in array(&meta["sources"])? {
         let profile = bundle.profile_ref(base, &src["profile"])?;
+        require(
+            profile.meta["format"] == "assdrip.profile/1",
+            "AD_PROFILE_MISMATCH",
+            "Reference-only body in an Unreal build job",
+        )?;
         require(
             ["origin", "engine", "engine_build"]
                 .iter()

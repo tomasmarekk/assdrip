@@ -3,6 +3,7 @@ mod fbx;
 mod library;
 mod look;
 mod publish;
+mod reference;
 mod stream;
 mod wardrobe;
 use crate::{author, bundle, export, scan, scene::Scene};
@@ -51,6 +52,8 @@ enum Action {
         characters: Vec<String>,
         garments: Vec<String>,
         clip: Option<String>,
+        #[serde(default)]
+        reference: bool,
     },
     Open {
         path: PathBuf,
@@ -241,6 +244,7 @@ impl Workspace {
                 characters,
                 garments,
                 clip,
+                reference,
             } => {
                 let project = self
                     .project
@@ -251,13 +255,26 @@ impl Workspace {
                     .as_ref()
                     .ok_or_else(|| invalid("Scan the project first."))?;
                 let requests = creator::selected_characters(&index.1, &characters, clip)?;
-                let (mut next, mut summary) = creator::capture(
-                    &requests,
-                    &index.0,
-                    Some((project, &index.1)),
-                    stop,
-                    progress,
-                )?;
+                let (mut next, mut summary) = if reference {
+                    if requests.len() != 1
+                        || !index
+                            .1
+                            .assets
+                            .iter()
+                            .any(|a| a.kind == "SkeletalMesh" && a.path == characters[0])
+                    {
+                        return Err(invalid("Select one skeletal mesh for a reference body."));
+                    }
+                    reference::import(&index.0, project, &requests[0], stop, progress)?
+                } else {
+                    creator::capture(
+                        &requests,
+                        &index.0,
+                        Some((project, &index.1)),
+                        stop,
+                        progress,
+                    )?
+                };
                 if !garments.is_empty() {
                     let result =
                         creator::garments(&mut next, project, index, &garments, stop, progress);
@@ -458,6 +475,7 @@ impl Workspace {
                     progress.store(n, Ordering::Relaxed)
                 })?;
                 result = serde_json::to_value(&index).map_err(invalid)?;
+                result["native"] = json!(bundle::compatible(&installation));
                 self.index = Some((installation, index));
             }
             Exchange { folder } => {
@@ -548,7 +566,7 @@ impl Workspace {
         };
         let cards=library::cards()?.into_iter().map(|(library,card)|{
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
-            json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some()})
+            json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
         }).collect::<Vec<_>>();
         let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
@@ -765,6 +783,7 @@ pub(super) fn create_character(
             characters: select("MetaHumanCharacter"),
             garments: select("MetaHumanWardrobeItem"),
             clip: None,
+            reference: false,
         })?
     };
     let saved = dispatch(Action::Save {

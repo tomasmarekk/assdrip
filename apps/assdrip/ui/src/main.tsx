@@ -836,7 +836,12 @@ function App() {
                   <strong>{card.name}</strong>
                   <small>
                     {card.height_cm.toFixed(1)} cm ·{" "}
-                    {card.studio ? "Studio" : "Capture"} · UE {card.engine}
+                    {card.studio
+                      ? "Studio"
+                      : card.reference
+                        ? "FBX reference"
+                        : "Capture"}{" "}
+                    · UE {card.engine}
                   </small>
                   {data?.profile?.hash === card.hash && <Check />}
                 </Button>

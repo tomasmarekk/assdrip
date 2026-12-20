@@ -1,5 +1,5 @@
 import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   FolderOpen,
   Layers3,
@@ -50,6 +50,8 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
   const [query, filter] = useState(""),
     [tab, select] = useState(0);
   const [motion, pickClip] = useState<string | null>(null);
+  const [preferFbx, useFbx] = useState(false);
+  const reference = preferFbx || !inventory?.native;
   const [people, selectPeople] = useState<string[]>([]);
   const [garments, toggle] = useState<string[]>([]);
   const [checked, check] = useState<number[]>([]);
@@ -67,6 +69,17 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
     if (folder) run({ type: "createProject", installation, folder });
   };
   const assets = inventory?.assets ?? [];
+  useEffect(() => {
+    if (
+      inventory &&
+      (!inventory.native ||
+        !inventory.assets.some((a) => a.kind === "MetaHumanCharacter")) &&
+      inventory.assets.some((a) => a.kind === "SkeletalMesh")
+    ) {
+      select(2);
+      selectPeople([]);
+    }
+  }, [inventory]);
   const results = assets.filter(
     (a) =>
       groups[tab].types.includes(a.kind) &&
@@ -79,8 +92,14 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
   const items = assets
     .filter((a) => a.kind === "MetaHumanWardrobeItem")
     .map((a) => a.path);
-  const batch = (characters: string[], clothes: string[]) =>
-    run({ type: "importProject", characters, garments: clothes, clip: motion });
+  const batch = (characters: string[], clothes: string[], reference = false) =>
+    run({
+      type: "importProject",
+      characters,
+      garments: clothes,
+      clip: motion,
+      reference,
+    });
   return (
     <div className="stack">
       <div className="row">
@@ -224,13 +243,21 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                   </Button>
                 </div>
               )}
-              {tab === 0 && (
+              {tab === 0 && inventory.native && (
                 <small>
                   The first character opens in Studio. Switch to the others from
                   Character. Choose a clip under Motion or use the default walk.
                 </small>
               )}
-              {foundPeople.length > 0 &&
+              {tab === 0 && !inventory.native && (
+                <small>
+                  This editor can read skeletal references. Open Meshes to
+                  choose a body, or scan a copy with the matching UE 5.9 build
+                  for native MetaHuman Characters.
+                </small>
+              )}
+              {inventory.native &&
+                foundPeople.length > 0 &&
                 tab === 0 &&
                 !people.length &&
                 !garments.length &&
@@ -267,7 +294,7 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                   </Button>
                 </div>
               )}
-              {tab === 0 && !!results.length && (
+              {tab === 0 && inventory.native && !!results.length && (
                 <Button
                   size="sm"
                   variant="tertiary"
@@ -284,11 +311,32 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                 </Button>
               )}
               {tab === 2 && (
-                <small>
-                  Use body opens a reference mesh for fitting and motion. Select
-                  its garment meshes with the checkboxes. A reference body
-                  cannot build native Wardrobe Items.
-                </small>
+                <>
+                  {inventory.native && (
+                    <Checkbox
+                      isSelected={preferFbx}
+                      onChange={useFbx}
+                      isDisabled={busy}
+                    >
+                      <Checkbox.Control>
+                        <Checkbox.Indicator />
+                      </Checkbox.Control>
+                      <Checkbox.Content>
+                        <Label>
+                          Use the editor’s FBX exporter for the body
+                        </Label>
+                      </Checkbox.Content>
+                    </Checkbox>
+                  )}
+                  <small>
+                    Select clothing meshes, then click Use body on the
+                    character.
+                    {reference
+                      ? " FBX references work without AssDripEditor. Choose a clip on the same skeleton under Motion."
+                      : " Choose a clip under Motion or use the default walk."}{" "}
+                    Reference bodies support mesh export only.
+                  </small>
+                </>
               )}
               {(tab === 1 || tab === 2) && (
                 <div className="row between">
@@ -333,7 +381,7 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                   const Icon = groups[tab].icon;
                   return (
                     <div className="row asset" key={a.path}>
-                      {a.kind === "MetaHumanCharacter" ? (
+                      {a.kind === "MetaHumanCharacter" && inventory.native ? (
                         <Checkbox
                           aria-label={a.name}
                           isDisabled={busy}
@@ -386,23 +434,25 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                           size="sm"
                           isDisabled={busy || garments.includes(a.path)}
                           variant="secondary"
-                          onPress={() => batch([a.path], garments)}
+                          onPress={() => batch([a.path], garments, reference)}
                         >
                           Use body
                         </Button>
                       )}
-                      {a.kind === "MetaHumanCharacter" && !people.length && (
-                        <Button
-                          size="sm"
-                          variant="secondary"
-                          isDisabled={busy}
-                          onPress={() => batch([a.path], garments)}
-                        >
-                          {garments.length
-                            ? `Import + ${garments.length}`
-                            : "Import"}
-                        </Button>
-                      )}
+                      {a.kind === "MetaHumanCharacter" &&
+                        inventory.native &&
+                        !people.length && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            isDisabled={busy}
+                            onPress={() => batch([a.path], garments)}
+                          >
+                            {garments.length
+                              ? `Import + ${garments.length}`
+                              : "Import"}
+                          </Button>
+                        )}
                       {a.kind === "AnimSequence" && (
                         <Button
                           size="sm"
@@ -410,7 +460,9 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                           isDisabled={busy}
                           onPress={() => {
                             pickClip(a.path);
-                            select(0);
+                            select(
+                              foundPeople.length && inventory.native ? 0 : 2,
+                            );
                             filter("");
                           }}
                         >

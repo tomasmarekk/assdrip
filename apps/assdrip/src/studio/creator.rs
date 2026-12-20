@@ -281,6 +281,15 @@ pub(super) fn capture(
     if characters.is_empty() {
         return Err(invalid("Choose characters to import."));
     }
+    if let (Some((project, index)), [request]) = (source, requests)
+        && index
+            .assets
+            .iter()
+            .any(|a| a.kind == "SkeletalMesh" && request.asset.as_ref() == Some(&a.path))
+        && !bundle::compatible(installation)
+    {
+        return reference::import(installation, project, request, stop, progress);
+    }
     let project = create_workspace(installation, source.map(|(path, _)| path), stop, progress)?;
     let root = project.parent().unwrap();
     write_json(
@@ -366,6 +375,9 @@ pub(super) fn capture(
 }
 
 pub(super) fn linked(profile: &Profile) -> Option<(PathBuf, PathBuf)> {
+    if profile.meta["origin"] != "ue" {
+        return None;
+    }
     let library = library::for_profile(profile).ok()?;
     let meta = read_metadata(&library.join(&profile.hash).join("studio.json")).ok()?;
     let name = meta["studio"].as_str()?;
@@ -469,14 +481,17 @@ pub(super) fn garments(
         if !ids.insert(id) {
             continue;
         }
-        let mut scene = match Scene::import(&raw.file(id), w.profile.clone()) {
+        let mut scene = match reference::garment(&raw.file(id), w.profile.clone(), stop) {
             Ok(s) => s,
             Err(e) => {
                 notes.push(format!("{name} · {}", e.detail));
                 continue;
             }
         };
-        if Some(scene.garment().unwrap().faces.len()) != entry.triangles {
+        if entry
+            .triangles
+            .is_some_and(|count| scene.garment().unwrap().faces.len() != count)
+        {
             return Err(invalid("The imported topology differs from Unreal LOD0."));
         }
         if !entry.neutral_slots.is_empty() {
@@ -498,11 +513,22 @@ pub(super) fn garments(
         return Err(invalid(notes.join("\n")));
     }
     let count = imported.len();
+    let weighted = imported
+        .iter()
+        .filter(|p| p.scene.garment().is_some_and(|m| m.skin.bones > 0))
+        .count();
     w.pieces.extend(imported);
     w.dirty = true;
-    let mut message = format!(
-        "Added {count} garment(s) from Unreal LOD0. Fit and transfer weights to animate them."
-    );
+    let mut message = format!("Added {count} garment(s) from Unreal LOD0.");
+    if weighted > 0 {
+        message.push_str(&format!(" Kept original weights on {weighted}."));
+    }
+    if count > weighted {
+        message.push_str(&format!(
+            " Fit and transfer weights to animate the remaining {}.",
+            count - weighted
+        ));
+    }
     if !notes.is_empty() {
         message.push('\n');
         message.push_str(&notes.join("\n"));

@@ -46,6 +46,27 @@ fn binary_round_trip_preserves_bind_pose_weights_and_corners() -> Result<()> {
     assert_eq!(count.load(Ordering::Relaxed), 1);
     let file = out.join(result["meshes"][0]["file"].as_str().unwrap());
     let bytes = fs::read(&file)?;
+    let (reference, bones) = ad_import::reference::body(&bytes, &stop)?;
+    let profile = w.profile.as_ref().unwrap();
+    assert_eq!(bones.0.len(), profile.rig.0.len());
+    for (a, b) in bones.0.iter().zip(&profile.rig.0) {
+        assert_eq!((a.name.as_str(), a.parent), (b.name.as_str(), b.parent));
+        assert!(a.bind.abs_diff_eq(b.bind, 1e-7));
+    }
+    let original = w.pieces[0].scene.garment().unwrap();
+    for (a, b) in reference.positions.iter().zip(&original.positions) {
+        assert!(a.abs_diff_eq(*b, 1e-8));
+    }
+    assert_eq!(reference.skin.offsets, original.skin.offsets);
+    for (a, b) in reference
+        .skin
+        .influences
+        .iter()
+        .zip(&original.skin.influences)
+    {
+        assert_eq!(a.bone, b.bone);
+        assert!((a.weight - b.weight).abs() < 1e-6);
+    }
     let scene = ufbx::load_memory(
         &bytes,
         ufbx::LoadOpts {

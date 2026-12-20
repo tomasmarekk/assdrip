@@ -97,6 +97,7 @@ pub fn parse_json(bytes: &[u8]) -> Result<Value> {
 pub enum Kind {
     Job,
     Profile,
+    Reference,
     Probe,
     Project,
     Clip,
@@ -120,6 +121,7 @@ impl Kind {
         match self {
             Self::Job => schema!("job"),
             Self::Profile => schema!("profile"),
+            Self::Reference => schema!("reference"),
             Self::Probe => schema!("probe"),
             Self::Project => schema!("project"),
             Self::Clip => schema!("clip"),

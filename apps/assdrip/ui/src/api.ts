@@ -46,6 +46,7 @@ export type Profile = {
 };
 export type Card = {
   studio: boolean;
+  reference: boolean;
   name: string;
   hash: string;
   height_cm: number;
@@ -82,7 +83,12 @@ export type Project = {
   notes: string[];
 };
 export type Asset = { name: string; path: string; kind: string };
-export type Inventory = { engine: string; count: number; assets: Asset[] };
+export type Inventory = {
+  engine: string;
+  count: number;
+  assets: Asset[];
+  native: boolean;
+};
 export type Report = {
   frames: {
     crossings: number;

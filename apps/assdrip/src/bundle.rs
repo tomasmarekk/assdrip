@@ -204,6 +204,12 @@ pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub fn compatible(installation: &Path) -> bool {
+    location()
+        .and_then(|path| Package::verify(&path))
+        .and_then(|pkg| pkg.check_installation(installation))
+        .is_ok()
+}
 pub fn summary() -> Result<String> {
     let package = Package::verify(&location()?)?;
     let ue = package.manifest["engine"].as_str().unwrap_or_default();

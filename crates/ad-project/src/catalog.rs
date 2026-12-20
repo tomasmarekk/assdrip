@@ -111,6 +111,21 @@ pub fn reopen(root: &Path, card: &Card) -> Result<Profile> {
     let path = root.join(&card.hash);
     check_entry(&path)?;
     let p = load_profile(&path.join("profile.json"))?;
+    if p.meta["origin"] == "ue_fbx" {
+        let expected = reference_card(&p)?;
+        if card.origin != Origin::Custom
+            || card.hash != expected.hash
+            || card.project != expected.project
+            || card.build != expected.build
+            || card.mesh != expected.mesh
+            || card.skeleton != expected.skeleton
+            || card.body_hash != expected.body_hash
+            || card.engine != expected.engine
+        {
+            return Err(invalid("The reference body has changed."));
+        }
+        return Ok(p);
+    }
     let probe = document(&path.join("probe.json"), Kind::Probe)?;
     let observed = capture(&p, &probe)?;
     if card.status(Some(&observed)) != CatalogStatus::Ready
@@ -158,6 +173,62 @@ pub fn bind_error(p: &Profile) -> Result<f64> {
         .zip(&p.body.positions)
         .map(|(a, b)| a.distance(*b))
         .fold(0., f64::max))
+}
+
+// An editor-exported reference has no native index map, pairing or probe.
+// Its separate origin cannot pass register_expected or a native job.
+fn reference_card(p: &Profile) -> Result<Card> {
+    if p.meta["format"] != "assdrip.reference/1" || p.meta["origin"] != "ue_fbx" {
+        return Err(invalid("Expected an FBX reference."));
+    }
+    let field = |key: &str| p.meta[key].as_str().unwrap_or_default().to_owned();
+    let mesh = field("source_mesh");
+    let (a, b) = p
+        .body
+        .positions
+        .iter()
+        .map(|p| p.y)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), y| {
+            (a.min(y), b.max(y))
+        });
+    Ok(Card {
+        origin: Origin::Custom,
+        name: mesh.rsplit('.').next().unwrap_or("Body").to_string(),
+        height_cm: (b - a) * 100.,
+        engine: field("engine"),
+        project: format!("reference-{}", field("profile_id")),
+        build: field("engine_build"),
+        mesh,
+        skeleton: field("source_skeleton"),
+        hash: p.hash.clone(),
+        body_hash: p.meta["mesh"]["sha256"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned(),
+    })
+}
+pub fn register_reference(root: &Path, file: &Path) -> Result<Card> {
+    let p = load_profile(file)?;
+    let card = reference_card(&p)?;
+    if bind_error(&p)? > 1e-6 {
+        return Err(invalid("Reference pose mismatch"));
+    }
+    fs::create_dir_all(root)?;
+    check_entry(root)?;
+    let target = root.join(&card.hash);
+    if target.try_exists()? {
+        reopen(root, &card)?;
+        return Ok(card);
+    }
+    let stage = tempfile::Builder::new().prefix("ref-").tempdir_in(root)?;
+    create(&stage.path().join("profile.json"), &p.original.json)?;
+    create(&stage.path().join("body.admesh"), &p.original.payload)?;
+    create(
+        &stage.path().join("card.json"),
+        &serde_json::to_vec(&card).map_err(|e| Error::new("AD_CAPTURE", e))?,
+    )?;
+    fs::rename(stage.path(), target)?;
+    Ok(card)
 }
 
 /// Copy an immutable capture. Only the exact bytes recorded by the local adapter are accepted.
