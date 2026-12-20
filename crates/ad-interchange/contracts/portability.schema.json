@@ -1,0 +1,816 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:assdrip:portability:1",
+  "title": "AssDrip portability evidence for native UE use v1",
+  "type": "object",
+  "properties": {
+    "format": {
+      "const": "assdrip.portability/1"
+    },
+    "origin": {
+      "const": "ue"
+    },
+    "mode": {
+      "const": "parametric"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "maxLength": 32,
+      "not": {
+        "const": "00000000000000000000000000000000"
+      }
+    },
+    "job_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "maxLength": 32
+    },
+    "engine_build": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "build_id": {
+      "type": "string",
+      "pattern": "^B_[a-f0-9]{16}$",
+      "maxLength": 18
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 64
+    },
+    "wardrobe_item": {
+      "type": "string",
+      "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+      "maxLength": 240
+    },
+    "outfit": {
+      "type": "string",
+      "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+      "maxLength": 240
+    },
+    "sources": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "profile_sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "maxLength": 64
+          },
+          "source_mesh": {
+            "type": "string",
+            "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+            "maxLength": 240
+          },
+          "kind": {
+            "enum": [
+              "mhc_preset",
+              "epic_set_2",
+              "epic_set_4",
+              "custom"
+            ]
+          },
+          "size_label": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128
+          },
+          "cloth_asset": {
+            "type": "string",
+            "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+            "maxLength": 240
+          }
+        },
+        "additionalProperties": false,
+        "required": [
+          "profile_sha256",
+          "source_mesh",
+          "kind",
+          "size_label",
+          "cloth_asset"
+        ]
+      },
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true
+    },
+    "isolation": {
+      "type": "object",
+      "properties": {
+        "desktop_available": {
+          "const": false
+        },
+        "adapter_available": {
+          "const": false
+        },
+        "authoring_data_available": {
+          "const": false
+        },
+        "custom_dependencies": {
+          "const": 0
+        },
+        "dependency_report": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+              "maxLength": 160
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "path",
+            "bytes",
+            "sha256"
+          ]
+        },
+        "startup_log": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "path": {
+              "type": "string",
+              "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+              "maxLength": 160
+            },
+            "bytes": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 2147483647
+            },
+            "sha256": {
+              "type": "string",
+              "pattern": "^[a-f0-9]{64}$",
+              "maxLength": 64
+            }
+          },
+          "required": [
+            "path",
+            "bytes",
+            "sha256"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "desktop_available",
+        "adapter_available",
+        "authoring_data_available",
+        "custom_dependencies",
+        "dependency_report",
+        "startup_log"
+      ]
+    },
+    "targets": {
+      "type": "object",
+      "properties": {
+        "B": {
+          "type": "object",
+          "properties": {
+            "character": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "wardrobe_item": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "body_shape_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "measurements_cm": {
+              "type": "object",
+              "minProperties": 2,
+              "maxProperties": 12,
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,39}$"
+              },
+              "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "selected_source_index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7
+            },
+            "new_after_export": {
+              "type": "boolean"
+            },
+            "garment_section": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "width_before_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width_after_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "checks": {
+              "type": "object",
+              "properties": {
+                "wear": {
+                  "const": "pass"
+                },
+                "auto_resize": {
+                  "const": "pass"
+                },
+                "shape_change": {
+                  "const": "pass"
+                },
+                "remove_rewear": {
+                  "const": "pass"
+                },
+                "assembly": {
+                  "const": "pass"
+                },
+                "motion": {
+                  "const": "pass"
+                },
+                "reload": {
+                  "const": "pass"
+                },
+                "materials": {
+                  "const": "pass"
+                },
+                "fit": {
+                  "const": "pass"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "wear",
+                "auto_resize",
+                "shape_change",
+                "remove_rewear",
+                "assembly",
+                "motion",
+                "reload",
+                "materials",
+                "fit"
+              ]
+            },
+            "before_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "after_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "reload_log": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "character",
+            "wardrobe_item",
+            "body_shape_id",
+            "measurements_cm",
+            "selected_source_index",
+            "new_after_export",
+            "garment_section",
+            "width_before_mm",
+            "width_after_mm",
+            "clips",
+            "checks",
+            "before_image",
+            "after_image",
+            "reload_log"
+          ]
+        },
+        "C": {
+          "type": "object",
+          "properties": {
+            "character": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "wardrobe_item": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "body_shape_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "measurements_cm": {
+              "type": "object",
+              "minProperties": 2,
+              "maxProperties": 12,
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,39}$"
+              },
+              "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "selected_source_index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7
+            },
+            "new_after_export": {
+              "type": "boolean"
+            },
+            "garment_section": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "width_before_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width_after_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "checks": {
+              "type": "object",
+              "properties": {
+                "wear": {
+                  "const": "pass"
+                },
+                "auto_resize": {
+                  "const": "pass"
+                },
+                "shape_change": {
+                  "const": "pass"
+                },
+                "remove_rewear": {
+                  "const": "pass"
+                },
+                "assembly": {
+                  "const": "pass"
+                },
+                "motion": {
+                  "const": "pass"
+                },
+                "reload": {
+                  "const": "pass"
+                },
+                "materials": {
+                  "const": "pass"
+                },
+                "fit": {
+                  "const": "pass"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "wear",
+                "auto_resize",
+                "shape_change",
+                "remove_rewear",
+                "assembly",
+                "motion",
+                "reload",
+                "materials",
+                "fit"
+              ]
+            },
+            "before_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "after_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "reload_log": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "character",
+            "wardrobe_item",
+            "body_shape_id",
+            "measurements_cm",
+            "selected_source_index",
+            "new_after_export",
+            "garment_section",
+            "width_before_mm",
+            "width_after_mm",
+            "clips",
+            "checks",
+            "before_image",
+            "after_image",
+            "reload_log"
+          ]
+        },
+        "D": {
+          "type": "object",
+          "properties": {
+            "character": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "wardrobe_item": {
+              "type": "string",
+              "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+              "maxLength": 240
+            },
+            "body_shape_id": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "measurements_cm": {
+              "type": "object",
+              "minProperties": 2,
+              "maxProperties": 12,
+              "propertyNames": {
+                "pattern": "^[a-z][a-z0-9_]{0,39}$"
+              },
+              "additionalProperties": {
+                "type": "number",
+                "exclusiveMinimum": 0
+              }
+            },
+            "selected_source_index": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 7
+            },
+            "new_after_export": {
+              "const": true
+            },
+            "garment_section": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 128
+            },
+            "width_before_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "width_after_mm": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "clips": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128
+              },
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true
+            },
+            "checks": {
+              "type": "object",
+              "properties": {
+                "wear": {
+                  "const": "pass"
+                },
+                "auto_resize": {
+                  "const": "pass"
+                },
+                "shape_change": {
+                  "const": "pass"
+                },
+                "remove_rewear": {
+                  "const": "pass"
+                },
+                "assembly": {
+                  "const": "pass"
+                },
+                "motion": {
+                  "const": "pass"
+                },
+                "reload": {
+                  "const": "pass"
+                },
+                "materials": {
+                  "const": "pass"
+                },
+                "fit": {
+                  "const": "pass"
+                }
+              },
+              "additionalProperties": false,
+              "required": [
+                "wear",
+                "auto_resize",
+                "shape_change",
+                "remove_rewear",
+                "assembly",
+                "motion",
+                "reload",
+                "materials",
+                "fit"
+              ]
+            },
+            "before_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "after_image": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            },
+            "reload_log": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "path": {
+                  "type": "string",
+                  "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+                  "maxLength": 160
+                },
+                "bytes": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 2147483647
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[a-f0-9]{64}$",
+                  "maxLength": 64
+                }
+              },
+              "required": [
+                "path",
+                "bytes",
+                "sha256"
+              ]
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "character",
+            "wardrobe_item",
+            "body_shape_id",
+            "measurements_cm",
+            "selected_source_index",
+            "new_after_export",
+            "garment_section",
+            "width_before_mm",
+            "width_after_mm",
+            "clips",
+            "checks",
+            "before_image",
+            "after_image",
+            "reload_log"
+          ]
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "B",
+        "C",
+        "D"
+      ]
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "origin",
+    "mode",
+    "project_id",
+    "job_id",
+    "engine_build",
+    "build_id",
+    "manifest_sha256",
+    "wardrobe_item",
+    "outfit",
+    "sources",
+    "isolation",
+    "targets"
+  ]
+}

@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:assdrip:probe:1",
+  "title": "AssDrip probe v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "assdrip.probe/1"
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "maxLength": 32,
+      "not": {
+        "const": "00000000000000000000000000000000"
+      }
+    },
+    "engine": {
+      "type": "string",
+      "pattern": "^5\\.9\\.[0-9]{1,3}$",
+      "maxLength": 150
+    },
+    "engine_build": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "adapter_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "maxLength": 32
+    },
+    "adapter_major": {
+      "const": 1
+    },
+    "capabilities": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "clip": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "fixed_mesh": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "fixed_wi": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "wardrobe": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "mask": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "dataflow": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "parametric_wi": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "assembly": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "verification": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        },
+        "packaging": {
+          "enum": [
+            "unknown",
+            "missing",
+            "available",
+            "proven"
+          ]
+        }
+      },
+      "required": [
+        "profile",
+        "clip",
+        "fixed_mesh",
+        "fixed_wi",
+        "wardrobe",
+        "mask",
+        "dataflow",
+        "parametric_wi",
+        "assembly",
+        "verification",
+        "packaging"
+      ]
+    },
+    "details": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 500
+      },
+      "minItems": 0,
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "format",
+    "project_id",
+    "engine",
+    "engine_build",
+    "adapter_version",
+    "adapter_major",
+    "capabilities",
+    "details"
+  ]
+}

@@ -1,0 +1,93 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:assdrip:clip:1",
+  "title": "AssDrip clip v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "assdrip.clip/1"
+    },
+    "clip_id": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,39}$",
+      "maxLength": 40
+    },
+    "profile_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 64
+    },
+    "poses": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:adclip)$",
+          "maxLength": 160
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2147483647
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$",
+          "maxLength": 64
+        }
+      },
+      "required": [
+        "path",
+        "bytes",
+        "sha256"
+      ]
+    },
+    "source": {
+      "enum": [
+        "synthetic",
+        "ue_sequence",
+        "ue_evaluated"
+      ]
+    },
+    "root": {
+      "enum": [
+        "kept",
+        "in_place"
+      ]
+    },
+    "frames": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 36000
+    },
+    "rate_num": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 240000
+    },
+    "rate_den": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10000
+    },
+    "bones": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 65535
+    }
+  },
+  "required": [
+    "format",
+    "clip_id",
+    "profile_sha256",
+    "poses",
+    "source",
+    "root",
+    "frames",
+    "rate_num",
+    "rate_den",
+    "bones"
+  ]
+}

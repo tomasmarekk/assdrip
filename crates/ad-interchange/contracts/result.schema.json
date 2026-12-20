@@ -1,0 +1,539 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:assdrip:result:1",
+  "title": "AssDrip result v1",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "format": {
+      "const": "assdrip.result/1"
+    },
+    "job_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "maxLength": 32
+    },
+    "build_id": {
+      "type": "string",
+      "pattern": "^B_[a-f0-9]{16}$",
+      "maxLength": 18
+    },
+    "garment_slug": {
+      "type": "string",
+      "pattern": "^[A-Za-z][A-Za-z0-9_]{0,39}$",
+      "maxLength": 40
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 2147483647
+    },
+    "mode": {
+      "enum": [
+        "fixed",
+        "parametric"
+      ]
+    },
+    "project_id": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{32}$",
+      "maxLength": 32,
+      "not": {
+        "const": "00000000000000000000000000000000"
+      }
+    },
+    "engine": {
+      "type": "string",
+      "pattern": "^5\\.9\\.[0-9]{1,3}$",
+      "maxLength": 150
+    },
+    "manifest_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$",
+      "maxLength": 64
+    },
+    "adapter_version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "maxLength": 32
+    },
+    "engine_build": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 100
+    },
+    "origin": {
+      "enum": [
+        "synthetic",
+        "ue"
+      ]
+    },
+    "status": {
+      "enum": [
+        "failed",
+        "cancelled",
+        "staged",
+        "verified"
+      ]
+    },
+    "checks": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "profile_match": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "asset_reload": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "wear_remove": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "assembly": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "motion": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "materials": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "mask": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "lod": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "weights": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        },
+        "resize": {
+          "enum": [
+            "pass",
+            "fail",
+            "not_run",
+            "not_applicable"
+          ]
+        }
+      },
+      "required": [
+        "profile_match",
+        "asset_reload",
+        "wear_remove",
+        "assembly",
+        "motion",
+        "materials",
+        "mask",
+        "lod",
+        "weights",
+        "resize"
+      ]
+    },
+    "assets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "kind": {
+            "enum": [
+              "SK",
+              "SM",
+              "CA",
+              "OA",
+              "WI",
+              "MAT",
+              "T",
+              "DF",
+              "OTHER"
+            ]
+          },
+          "object_path": {
+            "type": "string",
+            "pattern": "^/Game/([a-zA-Z0-9_]+/)*[a-zA-Z0-9_]+[.][a-zA-Z0-9_]+$",
+            "maxLength": 240
+          }
+        },
+        "required": [
+          "kind",
+          "object_path"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 255,
+      "uniqueItems": true
+    },
+    "issues": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "code": {
+            "type": "string",
+            "pattern": "^AD_[A-Z0-9_]+$",
+            "maxLength": 150
+          },
+          "severity": {
+            "enum": [
+              "error",
+              "warning",
+              "info"
+            ]
+          },
+          "message": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "frame": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "vertex": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 2147483647
+          },
+          "action": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 200
+          }
+        },
+        "required": [
+          "code",
+          "severity",
+          "message"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 2000
+    },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^(?:[a-z0-9_][a-z0-9_-]*/)*[a-z0-9_][a-z0-9_-]*\\.(?:json|png|txt)$",
+            "maxLength": 160
+          },
+          "bytes": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 2147483647
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$",
+            "maxLength": 64
+          }
+        },
+        "required": [
+          "path",
+          "bytes",
+          "sha256"
+        ]
+      },
+      "minItems": 0,
+      "maxItems": 100
+    }
+  },
+  "required": [
+    "format",
+    "job_id",
+    "build_id",
+    "garment_slug",
+    "revision",
+    "mode",
+    "project_id",
+    "engine",
+    "manifest_sha256",
+    "adapter_version",
+    "engine_build",
+    "origin",
+    "status",
+    "checks",
+    "assets",
+    "issues",
+    "evidence"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          }
+        },
+        "required": [
+          "status"
+        ]
+      },
+      "then": {
+        "properties": {
+          "origin": {
+            "const": "ue"
+          },
+          "checks": {
+            "properties": {
+              "profile_match": {
+                "const": "pass"
+              },
+              "asset_reload": {
+                "const": "pass"
+              },
+              "wear_remove": {
+                "const": "pass"
+              },
+              "assembly": {
+                "const": "pass"
+              },
+              "motion": {
+                "const": "pass"
+              },
+              "materials": {
+                "const": "pass"
+              },
+              "weights": {
+                "const": "pass"
+              },
+              "mask": {
+                "enum": [
+                  "pass",
+                  "not_applicable"
+                ]
+              },
+              "resize": {
+                "enum": [
+                  "pass",
+                  "not_applicable"
+                ]
+              },
+              "lod": {
+                "enum": [
+                  "pass",
+                  "not_applicable"
+                ]
+              }
+            }
+          },
+          "assets": {
+            "contains": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "WI"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "minContains": 1,
+            "maxContains": 1
+          },
+          "evidence": {
+            "minItems": 1
+          },
+          "issues": {
+            "items": {
+              "properties": {
+                "severity": {
+                  "enum": [
+                    "warning",
+                    "info"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          },
+          "mode": {
+            "const": "parametric"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "checks": {
+            "properties": {
+              "resize": {
+                "const": "pass"
+              }
+            }
+          },
+          "assets": {
+            "allOf": [
+              {
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "CA"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "minContains": 1
+              },
+              {
+                "contains": {
+                  "type": "object",
+                  "properties": {
+                    "kind": {
+                      "const": "OA"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ]
+                },
+                "minContains": 1,
+                "maxContains": 1
+              }
+            ]
+          },
+          "evidence": {
+            "contains": {
+              "type": "object",
+              "properties": {
+                "path": {
+                  "const": "portability.json"
+                }
+              },
+              "required": [
+                "path"
+              ]
+            },
+            "minContains": 1,
+            "maxContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "verified"
+          },
+          "mode": {
+            "const": "fixed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "checks": {
+            "properties": {
+              "resize": {
+                "const": "not_applicable"
+              }
+            }
+          },
+          "assets": {
+            "contains": {
+              "type": "object",
+              "properties": {
+                "kind": {
+                  "const": "SK"
+                }
+              },
+              "required": [
+                "kind"
+              ]
+            },
+            "minContains": 1,
+            "maxContains": 1
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "status": {
+            "const": "failed"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "issues": {
+            "contains": {
+              "type": "object",
+              "properties": {
+                "severity": {
+                  "const": "error"
+                }
+              },
+              "required": [
+                "severity"
+              ]
+            }
+          }
+        }
+      }
+    }
+  ]
+}
