@@ -34,8 +34,60 @@ impl Score {
 struct Review {
     score: Score,
     offsets: Vec<DVec3>,
+    constraints: Vec<MotionContact>,
     bind_crossing_faces: Vec<ad_domain::FaceId>,
     peak_deficit: Vec<f64>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct MotionContact {
+    gradient: DVec3,
+    deficit: f64,
+}
+
+impl MotionContact {
+    // For posed point y = Ax + b, a bind edit d opens a posed gap by
+    // n.dot(A d) = (A^T n).dot(d). Translation has no effect on a gap change.
+    fn from_pose(
+        mesh: &Mesh,
+        rig: &ad_domain::Skeleton,
+        pose: &[glam::DMat4],
+        i: usize,
+        request: DVec3,
+    ) -> Result<Self> {
+        let n = request.normalize_or_zero();
+        let mut gradient = DVec3::ZERO;
+        let weights = mesh
+            .skin
+            .at(ad_domain::VertexId(i as u32))
+            .ok_or_else(|| error("Missing weights"))?;
+        for w in weights {
+            let j = w.bone.0 as usize;
+            let a = glam::DMat3::from_mat4(pose[j] * rig.0[j].inverse_bind);
+            gradient += (a.transpose() * n) * f64::from(w.weight);
+        }
+        Ok(Self {
+            gradient,
+            deficit: request.length(),
+        })
+    }
+
+    fn project(self, delta: DVec3, normal: DVec3, needed: f64) -> DVec3 {
+        let lift = (needed - delta.dot(normal)).max(0.);
+        let mut edit = delta + normal * lift;
+        let alignment = self.gradient.dot(normal);
+        if alignment < 0. {
+            // A limb can push cloth toward the torso. Recover the remaining
+            // gap along the tangent, preserving clearance in the reference.
+            let tangent = self.gradient - normal * alignment;
+            let left = self.deficit - self.gradient.dot(edit);
+            if left > 0. && tangent.length_squared() > 1e-6 {
+                let slide = tangent * (left / tangent.length_squared());
+                edit += slide.clamp_length_max(0.0025);
+            }
+        }
+        edit.clamp_length_max(0.005)
+    }
 }
 struct Context<'a> {
     profile: &'a Profile,
@@ -50,6 +102,7 @@ impl Context<'_> {
             Scanner::new(&self.profile.body, mesh, self.gap, self.stop).map_err(author::failure)?;
         let n = mesh.positions.len();
         let mut offsets = vec![DVec3::ZERO; n];
+        let mut constraints = vec![MotionContact::default(); n];
         let mut requested = vec![DVec3::ZERO; n];
         let mut deficit = vec![0.; n];
         let rig = &self.profile.rig;
@@ -119,11 +172,15 @@ impl Context<'_> {
             };
             for i in active {
                 offsets[i] = (rest[i] - mesh.positions[i]).clamp_length_max(0.005);
+                if let Some(globals) = pose {
+                    constraints[i] = MotionContact::from_pose(mesh, rig, globals, i, requested[i])?;
+                }
             }
         }
         Ok(Review {
             score,
             offsets,
+            constraints,
             bind_crossing_faces,
             peak_deficit: deficit,
         })
@@ -236,14 +293,18 @@ pub fn propose(
     let reference = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
     let mut score = first.score;
     let mut offsets = first.offsets;
+    let mut constraints = first.constraints;
     let mut trial = mesh.clone();
     let mut steps = 0;
     let mut retries = 0;
     let mut self_pairs = (0, 0);
     let mut reason = "No eligible sample needs a correction.".to_owned();
-    while steps < 3 {
+    while steps <= 3 {
+        // Keep the first three smoothed passes unchanged. If a collision
+        // remains, try a single local step at opposing body surfaces.
+        let slide = steps == 3;
         for (i, d) in offsets.iter_mut().enumerate() {
-            if ctx.fixed[i] {
+            if ctx.fixed[i] || (slide && constraints[i].deficit <= ctx.gap) {
                 *d = DVec3::ZERO;
             }
         }
@@ -252,17 +313,20 @@ pub fn propose(
         {
             break;
         }
-        let mut candidate =
+        let mut candidate = if slide {
+            trial.positions.clone()
+        } else {
             resize::relax_offsets(&trial, &topology.adjacent, &offsets, &ctx.fixed, stop)
-                .map_err(author::failure)?;
+                .map_err(author::failure)?
+        };
         // The closest surface during motion may be a different limb. Prevent
         // an offset from pushing a panel through its own body in bind space.
         for (i, p) in candidate.iter_mut().enumerate() {
-            if ctx.fixed[i] {
-                continue;
-            }
             if i % 256 == 0 {
                 ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if ctx.fixed[i] || (slide && offsets[i] == DVec3::ZERO) {
+                continue;
             }
             let start = trial.positions[i];
             let bind = reference.nearest(start);
@@ -271,10 +335,27 @@ pub fn propose(
                 continue;
             };
             if gap < ctx.gap + 0.006 {
-                let delta = *p - start;
                 let needed = ctx.gap - gap;
-                let added = (needed - delta.dot(bind.normal)).max(0.);
-                *p = start + (delta + bind.normal * added).clamp_length_max(0.005);
+                if slide {
+                    if constraints[i].gradient.dot(bind.normal) >= 0. {
+                        continue;
+                    }
+                    *p = start + constraints[i].project(offsets[i], bind.normal, needed);
+                    // Across an edge the closest triangle can change. Restore
+                    // the clearance against that triangle before backtracking.
+                    for _ in 0..3 {
+                        let hit = reference.nearest(*p);
+                        let Some(d) = hit.gap(*p) else { break };
+                        let deficit = ctx.gap.min(gap) - d;
+                        if deficit <= 0. {
+                            break;
+                        }
+                        *p = start
+                            + (*p - start + hit.normal * (deficit + 1e-6)).clamp_length_max(0.005);
+                    }
+                } else {
+                    *p = start + MotionContact::default().project(*p - start, bind.normal, needed);
+                }
             }
         }
         let (before, after) = backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
@@ -336,6 +417,7 @@ pub fn propose(
         self_pairs.1 = after;
         score = result.score;
         offsets = result.offsets;
+        constraints = result.constraints;
         steps += 1;
     }
     if steps == 0 {
@@ -396,6 +478,52 @@ pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn constrained_slide_opens_motion_gap_and_keeps_reference_clearance() {
+        let contact = MotionContact {
+            gradient: DVec3::new(-0.6, 0.8, 0.),
+            deficit: 0.001,
+        };
+        let delta = contact.project(-DVec3::X * 0.002, DVec3::X, 0.0004);
+        assert!((delta.x - 0.0004).abs() < 1e-12);
+        assert!((delta.dot(contact.gradient) - contact.deficit).abs() < 1e-12);
+        let squeezed = MotionContact {
+            gradient: -DVec3::X,
+            deficit: 0.004,
+        };
+        assert_eq!(
+            squeezed.project(-DVec3::X * 0.001, DVec3::X, 0.),
+            DVec3::ZERO
+        );
+        let almost = MotionContact {
+            gradient: DVec3::new(-1., 0.01, 0.),
+            ..squeezed
+        };
+        let slide = almost.project(DVec3::ZERO, DVec3::X, 0.);
+        assert!((slide.y - 0.0025).abs() < 1e-12);
+    }
+
+    #[test]
+    fn blended_gradient_predicts_change_in_a_posed_gap() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let profile = ad_interchange::load_profile(&root.join("profile.json"))?;
+        let clip = ad_interchange::load_clip(&root.join("hinge.json"), &profile)?;
+        let pose = clip.samples.frame(30).unwrap();
+        let mut mesh = profile.body;
+        let index = (0..mesh.positions.len())
+            .find(|&i| mesh.skin.at(ad_domain::VertexId(i as u32)).unwrap().len() > 1)
+            .unwrap();
+        let gap = DVec3::new(0.001, -0.003, 0.002);
+        let contact = MotionContact::from_pose(&mesh, &profile.rig, pose, index, gap)?;
+        let before = mesh.deform(&profile.rig, pose).unwrap()[index];
+        let displacement = DVec3::new(0.003, 0.001, -0.002);
+        mesh.positions[index] += displacement;
+        let after = mesh.deform(&profile.rig, pose).unwrap()[index];
+        let measured = (after - before).dot(gap.normalize());
+        assert!((contact.gradient.dot(displacement) - measured).abs() < 1e-12);
+        Ok(())
+    }
     #[test]
     fn lower_depth_does_not_hide_more_crossings_or_lost_samples() {
         let before = Score {
