@@ -7,6 +7,13 @@ import { worn } from "./outfits";
 
 export type Collection =
   | {
+      project: string;
+      characters: string[];
+      wardrobe: string[];
+      engine: string;
+      status: "shared";
+    }
+  | {
       status: "skeletal";
       folder: string;
       meshes: { name: string; file: string }[];
@@ -124,7 +131,10 @@ export function Publish({
         <h3>Ready for review in Unreal Editor</h3>
         <p>
           {result.characters.length} character(s) · {result.wardrobe.length}{" "}
-          Wardrobe Item(s) · {result.sizes} fitted size(s)
+          Wardrobe Item(s) ·{" "}
+          {result.status === "shared"
+            ? "UE " + result.engine
+            : result.sizes + " fitted size(s)"}
         </p>
         <small>{result.project}</small>
         <Button
@@ -153,8 +163,10 @@ export function Publish({
           engine build.
         </p>
         <small>
-          The exported assets use Unreal’s own weight transfer. Test the final
-          assembly and fit for each intended wearer.
+          {result.status === "shared"
+            ? "The original wardrobe assets were reused. "
+            : "The exported assets use Unreal’s own weight transfer. "}
+          Test the final assembly and fit for each intended wearer.
         </small>
       </div>
     );
@@ -220,8 +232,8 @@ export function Publish({
           </Select.Trigger>
           <Select.Popover>
             <ListBox>
-              <ListBox.Item id="none" textValue="None">
-                None
+              <ListBox.Item id="none" textValue="Keep current selection">
+                Keep current selection
               </ListBox.Item>
               {visible.length > 1 && !current && (
                 <ListBox.Item id="combined" textValue="Combined outfit">

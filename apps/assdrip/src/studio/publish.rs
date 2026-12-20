@@ -31,10 +31,104 @@ fn relative_package(path: &str) -> Result<&str> {
     }
     Ok(rel)
 }
-fn copy_native(
+pub(super) fn write_script(path: &Path, script: &str) -> Result<()> {
+    let mut file = fs::File::create_new(path)?;
+    for part in [unreal::DEPENDENCIES, include_str!("native.py"), script] {
+        writeln!(file, "{part}")?;
+    }
+    Ok(())
+}
+
+fn same_file(a: &Path, b: &Path, stop: &AtomicBool) -> Result<bool> {
+    use std::io::Read;
+    check_entry(a)?;
+    check_entry(b)?;
+    let mut a = fs::File::open(a)?;
+    let mut b = fs::File::open(b)?;
+    if a.metadata()?.len() != b.metadata()?.len() {
+        return Ok(false);
+    }
+    let mut left = vec![0; 65536];
+    let mut right = vec![0; 65536];
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Export cancelled."));
+        }
+        let count = a.read(&mut left)?;
+        if count == 0 {
+            return Ok(true);
+        }
+        b.read_exact(&mut right[..count])?;
+        if left[..count] != right[..count] {
+            return Ok(false);
+        }
+    }
+}
+
+/// Incoming dependencies may already be present in a different project.
+/// A package matches only if its entry file and every sidecar agree.
+pub(super) fn copy_content(
+    source: &Path,
+    staged: &Path,
+    packages: &[String],
+    stop: &AtomicBool,
+    progress: &AtomicUsize,
+) -> Result<()> {
+    let content = source.join("Content");
+    check_entry(&content)?;
+    for (n, item) in packages.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Export cancelled."));
+        }
+        let rel = Path::new(relative_package(item)?);
+        let mut path = content.clone();
+        for part in rel.parent().unwrap() {
+            path.push(part);
+            check_entry(&path)?;
+        }
+        let dest = staged.join(rel);
+        fs::create_dir_all(dest.parent().unwrap())?;
+        let existing = dest.with_extension("uasset").try_exists()?;
+        for ext in ["uasset", "uexp", "ubulk", "uptnl"] {
+            let file = content.join(rel).with_extension(ext);
+            let dst = dest.with_extension(ext);
+            if existing {
+                if file.try_exists()? != dst.try_exists()?
+                    || (file.try_exists()? && !same_file(&file, &dst, stop)?)
+                {
+                    return Err(invalid(format!(
+                        "Different packages share the same path {item}. Rename one in its source project first."
+                    )));
+                }
+                continue;
+            }
+            if ext != "uasset" && !file.try_exists()? {
+                if dst.try_exists()? {
+                    return Err(invalid(format!("Unexpected sidecar for {item}.")));
+                }
+                continue;
+            }
+            check_entry(&file)?;
+            let mut input = fs::File::open(&file)?;
+            let before = input.metadata()?;
+            let mut output = fs::File::create_new(dst)?;
+            if !before.is_file()
+                || std::io::copy(&mut input, &mut output)? != before.len()
+                || before.modified()? != input.metadata()?.modified()?
+            {
+                return Err(invalid("Unreal content changed during export."));
+            }
+        }
+        progress.store(n + 1, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+pub(super) fn copy_native(
     source: &Path,
     out: &Path,
     report: &Value,
+    engine: &str,
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<PathBuf> {
@@ -54,43 +148,25 @@ fn copy_native(
     let stage = tempfile::Builder::new()
         .prefix("Preparing-")
         .tempdir_in(parent)?;
-    let content = source.join("Content");
-    check_entry(&content)?;
-    let staged = stage.path().join("Content");
-    for (n, item) in packages.iter().enumerate() {
-        if stop.load(Ordering::Relaxed) {
-            return Err(invalid("Export cancelled."));
-        }
-        let rel = Path::new(relative_package(item.as_str().unwrap_or_default())?);
-        let mut path = content.clone();
-        for part in rel.parent().unwrap() {
-            path.push(part);
-            check_entry(&path)?;
-        }
-        let dest = staged.join(rel);
-        fs::create_dir_all(dest.parent().unwrap())?;
-        for ext in ["uasset", "uexp", "ubulk", "uptnl"] {
-            let file = content.join(rel).with_extension(ext);
-            if ext != "uasset" && !file.try_exists()? {
-                continue;
-            }
-            check_entry(&file)?;
-            let mut input = fs::File::open(&file)?;
-            let before = input.metadata()?;
-            let mut output = fs::File::create_new(dest.with_extension(ext))?;
-            if !before.is_file()
-                || std::io::copy(&mut input, &mut output)? != before.len()
-                || before.modified()? != input.metadata()?.modified()?
-            {
-                return Err(invalid("Unreal content changed during export."));
-            }
-        }
-        progress.store(n + 1, Ordering::Relaxed);
-    }
+    let packages = packages
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Invalid package name."))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    copy_content(
+        source,
+        &stage.path().join("Content"),
+        &packages,
+        stop,
+        progress,
+    )?;
     let project = "Wardrobe.uproject";
     creator::write_json(
         &stage.path().join(project),
-        &json!({"FileVersion":3,"EngineAssociation":"5.9",
+        &json!({"FileVersion":3,"EngineAssociation":engine,
         "Plugins":[{"Name":"MetaHumanCharacter","Enabled":true}]}),
     )?;
     fs::create_dir(stage.path().join("Config"))?;
@@ -396,7 +472,7 @@ pub(super) fn build(
         "jobs":jobs,"active":choice,"second":second,"working":response["working"],"additional":extras});
     creator::write_json(&root.join(format!("{file}.json")), &request)?;
     let script = format!("{file}.py");
-    fs::File::create_new(root.join(&script))?.write_all(include_bytes!("publish.py"))?;
+    write_script(&root.join(&script), include_str!("publish.py"))?;
     creator::execute(&engine, &project, &script, stop)?;
     let report = read_metadata(&root.join(format!("{file}.result.json"))).map_err(|_| {
         invalid(format!(
@@ -441,7 +517,7 @@ pub(super) fn build(
             ));
         }
     }
-    let target = copy_native(root, out, &report, stop, progress)?;
+    let target = copy_native(root, out, &report, "5.9", stop, progress)?;
     Ok(
         json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged"}),
     )
@@ -555,11 +631,11 @@ mod tests {
             assert!(relative_package(bad).is_err());
         }
         let report = json!({"packages":["/Game/Kit/WI_A"]});
-        let file = copy_native(&src, &out, &report, &stop, &progress)?;
+        let file = copy_native(&src, &out, &report, "5.9", &stop, &progress)?;
         assert!(!unreal::inspect(&file)?.plugin);
         assert!(out.join("Content/Kit/WI_A.ubulk").exists());
         assert_eq!(fs::read_dir(out.join("Content/Kit"))?.count(), 2);
-        assert!(copy_native(&src, &out, &report, &stop, &progress).is_err());
+        assert!(copy_native(&src, &out, &report, "5.9", &stop, &progress).is_err());
         Ok(())
     }
 }

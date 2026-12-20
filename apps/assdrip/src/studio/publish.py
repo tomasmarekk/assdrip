@@ -8,63 +8,6 @@ import assdrip_bridge as bridge
 import assdrip_trial as trial
 
 root = bridge._saved().parent.parent.resolve()
-assets = unreal.EditorAssetLibrary
-registry = unreal.AssetRegistryHelpers.get_asset_registry()
-
-
-def package(obj):
-    return obj.get_path_name().split(".")[0]
-
-
-def dependencies(items):
-    content = Path(unreal.Paths.convert_relative_path_to_full(unreal.Paths.project_content_dir()))
-    paths = [str(content / (key.removeprefix("/Game/") + ".uasset")) for key in items]
-    registry.scan_files_synchronous(paths, force_rescan=True)
-    opts = unreal.AssetRegistryDependencyOptions(include_soft_package_references=True,
-                                                include_hard_package_references=True)
-    pending = list(items)
-    packages = set()
-    while pending:
-        asset = pending.pop()
-        if asset in packages:
-            continue
-        packages.add(asset)
-        deps = registry.get_dependencies(asset, opts)
-        if deps is None:
-            raise RuntimeError("Could not read dependencies for " + asset)
-        for link in deps:
-            target = str(link)
-            if target.lower().startswith(("/assdripeditor/", "/script/assdrip")):
-                raise RuntimeError("A package still depends on AssDripEditor")
-            if target.startswith("/Game/"):
-                pending.append(target)
-    return sorted(packages)
-
-
-def dress(source, target, items, chosen):
-    if assets.does_asset_exist(target):
-        raise RuntimeError("The character destination already exists")
-    character = assets.duplicate_asset(source, target)
-    if not character or package(character) != target:
-        raise RuntimeError("Failed to duplicate the working character")
-    collection = character.internal_collection
-    keys = []
-    for item in items:
-        collection.try_add_item_from_wardrobe_item("Outfits", item)
-        matches = collection.get_item_keys_for_wardrobe_item(item)
-        if len(matches) != 1:
-            raise RuntimeError("Could not register " + item.get_name() + " in Outfits")
-        keys.append(matches[0])
-    if chosen is not None:
-        collection.default_instance.set_single_slot_selection("Outfits", keys[chosen])
-        selected = [d.selection.selected_item.to_asset_name_string()
-                    for d in collection.default_instance.get_slot_selection_data()
-                    if str(d.selection.slot_name) == "Outfits"]
-        if selected != [keys[chosen].to_asset_name_string()]:
-            raise RuntimeError("The selected default outfit was not retained")
-    if not assets.save_loaded_asset(character, only_if_is_dirty=False):
-        raise RuntimeError("Failed to save the dressed character")
-    return package(character)
 
 
 def export(request):

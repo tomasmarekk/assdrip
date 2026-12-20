@@ -448,6 +448,10 @@ small {
   font-weight: 650;
   letter-spacing: -0.05em;
 }
+.onboard > .row {
+  justify-content: center;
+  margin-top: 12px;
+}
 .onboard p {
   margin: 8px 0 22px;
 }

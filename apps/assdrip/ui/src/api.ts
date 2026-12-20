@@ -54,6 +54,7 @@ export type Card = {
   origin: string;
 };
 export type Session = {
+  starter: { installation: string; names: string[] } | null;
   name: string;
   profile: Profile | null;
   pieces: Piece[];
@@ -85,6 +86,8 @@ export type Project = {
 };
 export type Asset = { name: string; path: string; kind: string };
 export type Inventory = {
+  shareVersion: string | null;
+  other?: { file: string; assets: Asset[] };
   engine: string;
   count: number;
   assets: Asset[];

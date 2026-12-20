@@ -74,6 +74,8 @@ const jobs: Record<string, string> = {
   capture: "Preparing the MetaHuman, materials and motion in Unreal",
   presets: "Looking for installed characters",
   index: "Reading Unreal assets in a temporary project",
+  browseWardrobe: "Looking for native Wardrobe Items",
+  share: "Sharing existing outfits with character copies",
   start: "Opening your workspace",
   scan: "Checking motion",
   solve: "Processing the garment",
@@ -123,6 +125,7 @@ function App() {
     const before = refs.current;
     try {
       let current = await send(action);
+      if (current.starter) setOptions(current.starter);
       setData(current);
       if (
         action.type === "inspect" ||
@@ -141,14 +144,24 @@ function App() {
           });
           setInventory(current.result as Inventory);
         }
-      } else if (action.type === "publish" || action.type === "exchange") {
+      } else if (action.type === "browseWardrobe") {
+        const other = current.result as Inventory["other"];
+        setInventory((v) => v && { ...v, other });
+      } else if (["publish", "exchange", "share"].includes(action.type)) {
         setCollection(current.result as Collection);
         show("publish");
       } else if (action.type === "presets")
         setOptions((current.result as Options) || undefined);
-      else if (action.type === "index")
+      else if (action.type === "index") {
+        setSource(
+          (project) =>
+            project && {
+              ...project,
+              installation: String(action.installation),
+            },
+        );
         setInventory(current.result as Inventory);
-      else if (action.type === "scan")
+      } else if (action.type === "scan")
         setScan({ id: action.id, value: current.result as Report });
       else if (
         ![
@@ -394,6 +407,7 @@ function App() {
     </>
   );
   const cards = data?.cards ?? [];
+  const starter = options?.names.includes("Ada") ? "Ada" : options?.names[0];
   const items = data?.pieces ?? [];
   const layerIndex = items.findIndex((p) => p.id === selected);
   const affected =
@@ -672,12 +686,37 @@ function App() {
         {!data?.profile && !items.length && !busy && (
           <div className="onboard">
             <h1>Start a wardrobe</h1>
-            <p>
-              Choose a MetaHuman, open an Unreal project or drop a garment into
-              the viewport.
-            </p>
-            <div className="row">
-              <Button onPress={() => show("new")}>New character</Button>
+            {starter ? (
+              <>
+                <p>
+                  Create {starter} with your installed MetaHuman data and a walk
+                  preview. Unreal may take a few minutes the first time.
+                </p>
+                <Button
+                  fullWidth
+                  onPress={() =>
+                    createAction({
+                      type: "capture",
+                      request: { preset: starter, name: starter },
+                    })
+                  }
+                >
+                  <UserRound /> Start with {starter}
+                </Button>
+              </>
+            ) : (
+              <p>
+                Choose a MetaHuman, open an Unreal project or drop a garment
+                into the viewport.
+              </p>
+            )}
+            <div className="row tabs">
+              <Button
+                variant={starter ? "ghost" : "primary"}
+                onPress={() => show("new")}
+              >
+                {starter ? "All characters" : "New character"}
+              </Button>
               <Button variant="secondary" onPress={() => show("unreal")}>
                 Unreal Engine
               </Button>

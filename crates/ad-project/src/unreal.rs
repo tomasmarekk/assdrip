@@ -255,7 +255,40 @@ pub fn extract(
     }
     Ok(Extraction { items, folder })
 }
+/// Return the registry closure of existing wardrobe items in a private copy.
+/// Keep that exact copy alive until the caller has collected all sidecars.
+pub fn collect_wardrobe(
+    path: &Path,
+    installation: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(usize),
+    items: &[String],
+) -> Result<(tempfile::TempDir, Vec<String>)> {
+    let (inventory, folder) =
+        run_index(path, installation, stop, progress, Request::Collect(items))?;
+    let paths: Vec<String> =
+        serde_json::from_value(read_metadata(&folder.path().join("packages.json"))?)
+            .map_err(error)?;
+    if items.is_empty()
+        || items.iter().any(|key| {
+            !inventory
+                .assets
+                .iter()
+                .any(|a| a.kind == "MetaHumanWardrobeItem" && a.path == *key)
+                || !paths.contains(key)
+        })
+    {
+        return Err(error(
+            "A Wardrobe Item changed. Scan the source project again.",
+        ));
+    }
+    Ok((folder, paths))
+}
+
+pub const DEPENDENCIES: &str = include_str!("dependencies.py");
+
 enum Request<'a> {
+    Collect(&'a [String]),
     Scan,
     Garments(&'a [String]),
     Reference(&'a str, Option<&'a str>),
@@ -322,6 +355,12 @@ fn run_index(
     {
         plugins.push(json!({"Name":"MetaHumanCharacter","Enabled":true}));
     }
+    if let Request::Collect(items) = request {
+        crate::create(
+            &root.join("collect.json"),
+            &serde_json::to_vec(items).map_err(error)?,
+        )?;
+    }
     if let Request::Garments(keys) = request {
         if ["Runtime", "Experimental"].iter().any(|dir| {
             engine_dir(installation)
@@ -349,6 +388,8 @@ fn run_index(
     crate::create(
         &script,
         concat!(
+            include_str!("dependencies.py"),
+            "\n",
             include_str!("index_content.py"),
             "\n",
             include_str!("reference.py"),

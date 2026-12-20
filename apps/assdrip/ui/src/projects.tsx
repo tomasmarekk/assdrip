@@ -1,5 +1,6 @@
 import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
 import { useEffect, useState } from "react";
+import { Share } from "./share";
 import {
   FolderOpen,
   Layers3,
@@ -59,6 +60,7 @@ export function Projects({
     [tab, select] = useState(0);
   const [motion, pickClip] = useState<string | null>(null);
   const [preferFbx, useFbx] = useState(false);
+  const [sharing, share] = useState(false);
   const reference = preferFbx || !inventory?.native;
   const [people, selectPeople] = useState<string[]>([]);
   const [garments, toggle] = useState<string[]>([]);
@@ -77,7 +79,13 @@ export function Projects({
     if (folder) run({ type: "createProject", installation, folder });
   };
   const assets = inventory?.assets ?? [];
+  const editor = inventory?.engine.match(/^5\.\d+/)?.[0];
   useEffect(() => {
+    filter("");
+    toggle([]);
+    pickClip(null);
+    selectPeople([]);
+    useFbx(false);
     if (
       inventory &&
       (!inventory.native ||
@@ -85,9 +93,8 @@ export function Projects({
       inventory.assets.some((a) => a.kind === "SkeletalMesh")
     ) {
       select(2);
-      selectPeople([]);
-    }
-  }, [inventory]);
+    } else select(0);
+  }, [inventory?.assets]);
   const results = assets.filter(
     (a) =>
       groups[tab].types.includes(a.kind) &&
@@ -108,6 +115,16 @@ export function Projects({
       clip: motion,
       reference,
     });
+  if (sharing && inventory?.shareVersion && meta)
+    return (
+      <Share
+        name={meta.name}
+        inventory={inventory}
+        busy={busy}
+        run={run}
+        back={() => share(false)}
+      />
+    );
   return (
     <div className="stack">
       <div className="row">
@@ -159,6 +176,32 @@ export function Projects({
               <Chip size="sm">UE {meta?.association || "custom"}</Chip>
             </div>
             <small>{source.file}</small>
+            {source.installation && (
+              <div className="row between">
+                <small>
+                  {editor ? "Reader · UE " + editor : "Unreal project reader"}
+                  {inventory?.native ? " · Creator enabled" : ""}
+                </small>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={busy}
+                  onPress={async () => {
+                    const installation = await pick("engine");
+                    if (installation) run({ type: "index", installation });
+                  }}
+                >
+                  Change editor
+                </Button>
+              </div>
+            )}
+            {editor && editor !== meta?.association && (
+              <small>
+                Reading a copy in UE {editor}. Native assets created in that
+                editor require UE {editor} or newer. Select your game's editor
+                to keep its version.
+              </small>
+            )}
             {meta?.plugin && meta.enabled !== false ? (
               <>
                 <p>
@@ -251,6 +294,16 @@ export function Projects({
           </div>
           {inventory && (
             <>
+              {inventory.shareVersion && foundPeople.length > 0 && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={busy}
+                  onPress={() => share(true)}
+                >
+                  <Shirt /> Share existing wardrobe with characters
+                </Button>
+              )}
               <div className="row tabs">
                 {groups.map((g, i) => (
                   <Button

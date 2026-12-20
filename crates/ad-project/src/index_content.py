@@ -24,3 +24,11 @@ for item in assets:
 with (project / "index.json").open("x", encoding="utf-8") as file:
     json.dump(dict(engine=unreal.SystemLibrary.get_engine_version(),
                    count=len(assets), assets=sorted(rows, key=lambda a: a["path"])), file)
+
+if (project / "collect.json").is_file():
+    selected = json.loads((project / "collect.json").read_bytes())
+    available = {r["path"] for r in rows if r["kind"] == "MetaHumanWardrobeItem"}
+    if not selected or not set(selected).issubset(available):
+        raise ValueError("The selected wardrobe changed. Scan the project again.")
+    with (project / "packages.json").open("x", encoding="utf-8") as file:
+        json.dump(dependencies(selected), file)

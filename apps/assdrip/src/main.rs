@@ -47,6 +47,23 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
     let launch = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [flag, engine, project, source, output, rest @ ..] = launch.as_slice()
+        && flag == "--share-wardrobe"
+        && rest.len() <= 1
+    {
+        let wear = rest.first().map(|s| s.to_string_lossy());
+        if let Err(e) = studio::share_wardrobe(
+            engine.as_ref(),
+            project.as_ref(),
+            source.as_ref(),
+            output.as_ref(),
+            wear.as_deref(),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if let [flag, file, folder] = launch.as_slice()
         && flag == "--export-fbx"
     {

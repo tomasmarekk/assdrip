@@ -5,6 +5,7 @@ mod look;
 mod outfits;
 mod publish;
 mod reference;
+mod share;
 mod stream;
 mod wardrobe;
 use crate::{author, bundle, export, scan, scene::Scene};
@@ -30,6 +31,7 @@ struct Workspace {
     scan: Option<(PathBuf, captures::List)>,
     project: Option<PathBuf>,
     index: Option<(PathBuf, unreal::Inventory)>,
+    other: Option<(PathBuf, unreal::Inventory)>,
     engine: Option<PathBuf>,
     exported: Option<PathBuf>,
 }
@@ -149,6 +151,14 @@ enum Action {
     Index {
         installation: PathBuf,
     },
+    BrowseWardrobe {
+        path: PathBuf,
+    },
+    Share {
+        folder: PathBuf,
+        #[serde(flatten)]
+        selection: share::Selection,
+    },
     Publish {
         folder: PathBuf,
         #[serde(flatten)]
@@ -211,6 +221,7 @@ fn inspect_project(path: &Path, workspace: &mut Workspace, stop: &AtomicBool) ->
     };
     workspace.project = Some(path.to_owned());
     workspace.index = None;
+    workspace.other = None;
     workspace.scan = captures;
     // Prefer the bundled writer's engine for a compatible private copy. Never
     // load its plugin into the source project or rewrite the source version.
@@ -221,14 +232,6 @@ fn inspect_project(path: &Path, workspace: &mut Workspace, stop: &AtomicBool) ->
         .or_else(|| {
             creator::find_engine(&meta.association).filter(|p| unreal::editor(p, &meta).is_ok())
         });
-    if let Some(dir) = installation.as_deref() {
-        let version =
-            ad_interchange::read_metadata(&unreal::engine_dir(dir).join("Build/Build.version"))?;
-        let engine = format!("5.{}", version["MinorVersion"]);
-        if engine != meta.association {
-            notes.push(format!("Reading a separate copy in UE {engine}. Native packages created in that editor require UE {engine} or newer."));
-        }
-    }
     Ok(
         json!({"project":meta,"file":path,"installation":installation,"captures":list,"notes":notes}),
     )
@@ -242,6 +245,7 @@ impl Workspace {
         let w = &mut self.wardrobe;
         let library = catalog::library()?;
         let mut result = Value::Null;
+        let mut starter = Value::Null;
         let mut message = String::new();
         match action {
             Presets { installation } => {
@@ -356,8 +360,8 @@ impl Workspace {
                     let cards = library::cards()?;
                     if let Some((library, card)) = cards.iter().min_by_key(|(library, c)| {
                         (
-                            c.name != "Ada",
                             !library.join(&c.hash).join("studio.json").is_file(),
+                            c.name != "Ada",
                         )
                     }) {
                         w.switch(
@@ -367,6 +371,13 @@ impl Workspace {
                             stop,
                         )?;
                         w.dirty = false;
+                    } else if let Some(installation) = creator::find_engine("5.9")
+                        && bundle::compatible(&installation)
+                        && let Ok(names) = creator::presets(&installation)
+                        && !names.is_empty()
+                    {
+                        starter = json!({"installation":installation,"names":names});
+                        self.engine = Some(installation);
                     }
                 }
             }
@@ -530,7 +541,34 @@ impl Workspace {
                 })?;
                 result = serde_json::to_value(&index).map_err(invalid)?;
                 result["native"] = json!(bundle::compatible(&installation));
+                result["shareVersion"] = json!(share::version(&installation).ok());
                 self.index = Some((installation, index));
+                self.other = None;
+            }
+            BrowseWardrobe { path } => {
+                let (engine, _) = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| invalid("Scan the character project first."))?;
+                share::version(engine)?;
+                let mut other = unreal::scan(&path, engine, stop, |n| {
+                    progress.store(n, Ordering::Relaxed)
+                })?;
+                other.assets.retain(|a| a.kind == "MetaHumanWardrobeItem");
+                if other.assets.is_empty() {
+                    return Err(invalid("No native Wardrobe Items found in this project."));
+                }
+                result = json!({"file":path,"assets":other.assets});
+                self.other = Some((path, other));
+            }
+            Share { folder, selection } => {
+                result = share::build(self, &folder, &selection, stop, task)?;
+                self.exported = Some(folder.join("Wardrobe.uproject"));
+                message = format!(
+                    "Shared {} existing Wardrobe Items with {} character copies.",
+                    selection.items.len(),
+                    selection.characters.len()
+                );
             }
             Exchange { folder } => {
                 result = fbx::write(w, &folder, stop, progress)?;
@@ -639,7 +677,7 @@ impl Workspace {
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"name":w.name,"profile":profile,"pieces":pieces,"outfits":w.outfits,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),
-            "saved":w.file,"dirty":w.dirty,"message":message,"result":result}),
+            "saved":w.file,"dirty":w.dirty,"message":message,"result":result,"starter":starter}),
         )
     }
 }
@@ -868,6 +906,60 @@ pub(super) fn create_character(
         "{}",
         json!({"profile":result["profile"],"clip":result["clip"],"message":result["message"],"items":result["pieces"].as_array().map(Vec::len),"wardrobe":saved["saved"]})
     );
+    Ok(())
+}
+
+/// Assign all native items from a second project to all the selected project's
+/// MetaHuman Characters, using the same two inventories as the desktop.
+pub(super) fn share_wardrobe(
+    engine: &Path,
+    project: &Path,
+    source: &Path,
+    out: &Path,
+    wear: Option<&str>,
+) -> Result<()> {
+    let mut ws = Workspace::default();
+    let task = TaskProgress::default();
+    let cancel = AtomicBool::new(false);
+    let mut run = |action| ws.apply(action, &cancel, &task);
+    run(Action::Inspect {
+        path: project.to_owned(),
+    })?;
+    let index = run(Action::Index {
+        installation: engine.to_owned(),
+    })?;
+    let other = run(Action::BrowseWardrobe {
+        path: source.to_owned(),
+    })?;
+    let assets = |data: &Value, kind: &str| {
+        data["result"]["assets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|a| a["kind"] == kind)
+            .filter_map(|a| a["path"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    let characters = assets(&index, "MetaHumanCharacter");
+    let items = assets(&other, "MetaHumanWardrobeItem");
+    let active = wear
+        .map(|name| {
+            items
+                .iter()
+                .position(|p| p == name)
+                .ok_or_else(|| invalid("Specify the full /Game/... path of a Wardrobe Item."))
+        })
+        .transpose()?;
+    let result = run(Action::Share {
+        folder: out.to_owned(),
+        selection: share::Selection {
+            characters,
+            items,
+            external: true,
+            active,
+        },
+    })?;
+    println!("{}", result["result"]);
     Ok(())
 }
 
