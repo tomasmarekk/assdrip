@@ -454,10 +454,22 @@ mod tests {
         let before = run(Action::Open {
             path: get("ASSDRIP_QA_CHARACTER")?,
         })?;
-        assert_eq!(before["peers"].as_array().unwrap().len(), 3);
+        let accessory = std::env::var_os("ASSDRIP_QA_ACCESSORY");
+        if accessory.is_none() {
+            assert_eq!(before["peers"].as_array().unwrap().len(), 3);
+        }
         assert_eq!(before["profile"]["skin"], true);
+        if let Some(path) = accessory {
+            run(Action::Add { path: path.into() })?;
+        }
         let done = run(Action::TransferMissing { distance: 85. })?;
-        assert_eq!(done["pieces"][0]["weighted"], true);
+        assert!(
+            done["pieces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["weighted"] == true)
+        );
         let saved = run(Action::Save {
             folder: Some(get("ASSDRIP_QA_OUTPUT")?),
         })?;
@@ -465,7 +477,17 @@ mod tests {
             path: PathBuf::from(saved["saved"].as_str().unwrap()),
         })?;
         assert_eq!(opened["peers"], before["peers"]);
-        assert_eq!(opened["pieces"][0]["weighted"], true);
+        assert_eq!(
+            opened["pieces"].as_array().unwrap().len(),
+            done["pieces"].as_array().unwrap().len()
+        );
+        assert!(
+            opened["pieces"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["weighted"] == true)
+        );
         println!("{} {}", opened["peers"], opened["saved"]);
         Ok(())
     }

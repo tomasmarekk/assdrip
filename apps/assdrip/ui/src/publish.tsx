@@ -27,7 +27,10 @@ export function Publish({
 }) {
   const layers = session.pieces;
   const missing = layers.filter((p) => !p.weighted);
-  const [active, wear] = useState(layers.find((p) => p.visible)?.id ?? "none");
+  const visible = layers.filter((p) => p.visible);
+  const [active, wear] = useState(
+    visible.length > 1 ? "combined" : (visible[0]?.id ?? "none"),
+  );
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
   if (result)
@@ -97,6 +100,12 @@ export function Publish({
               <ListBox.Item id="none" textValue="None">
                 None
               </ListBox.Item>
+              {visible.length > 1 && (
+                <ListBox.Item id="combined" textValue="Combined outfit">
+                  Visible layers together ({visible.length})
+                  <ListBox.ItemIndicator />
+                </ListBox.Item>
+              )}
               {layers.map((l, i) => (
                 <ListBox.Item key={l.id} id={l.id} textValue={l.name}>
                   {i + 1} · {l.name}
@@ -184,6 +193,13 @@ export function Publish({
             Transfer missing weights · 85 mm
           </Button>
         </>
+      )}
+      {active === "combined" && (
+        <p>
+          Creates an additional Wardrobe Item with{" "}
+          {visible.map((p) => p.name).join(", ")} worn together. Individual
+          items stay in the collection.
+        </p>
       )}
       {layers.length > 0 && !session.clip && (
         <p>Add a compatible motion clip before export.</p>

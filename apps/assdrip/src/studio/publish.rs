@@ -198,14 +198,23 @@ pub(super) fn build(
     {
         return Err(invalid("Choose an installed second preset."));
     }
-    let choice = active
-        .map(|selected| {
-            w.pieces
-                .iter()
-                .position(|item| item.id == selected)
-                .ok_or_else(|| invalid("Select an existing outfit."))
-        })
-        .transpose()?;
+    let combined = if active == Some("combined") {
+        Some(look::assemble(w, stop)?)
+    } else {
+        None
+    };
+    let choice = if combined.is_some() {
+        Some(w.pieces.len())
+    } else {
+        active
+            .map(|selected| {
+                w.pieces
+                    .iter()
+                    .position(|item| item.id == selected)
+                    .ok_or_else(|| invalid("Select an existing outfit."))
+            })
+            .transpose()?
+    };
     let mut jobs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut slugs = Vec::new();
@@ -216,7 +225,10 @@ pub(super) fn build(
                 piece.name
             )));
         }
-        let base = slug(&piece.name, "Item");
+        let base = slug(
+            piece.name.strip_prefix("WI_").unwrap_or(&piece.name),
+            "Item",
+        );
         let mut name = base.clone();
         let mut i = 1;
         while !names.insert(name.to_ascii_lowercase()) {
@@ -243,9 +255,22 @@ pub(super) fn build(
         let job = read_metadata(&manifest)?;
         jobs.push(job["job_id"].clone());
     }
+    if let Some((snapshot, draft)) = combined {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Export cancelled."));
+        }
+        let mut name = "Outfit".to_owned();
+        let mut i = 1;
+        while names.contains(&name.to_ascii_lowercase()) {
+            i += 1;
+            name = format!("Outfit_{i}");
+        }
+        let manifest = export::stage_test(snapshot, &draft, &project, &name, &[])?;
+        jobs.push(read_metadata(&manifest)?["job_id"].clone());
+    }
     let id = new_item_id();
     let file = format!("publish_{id}");
-    let request = json!({"id":id,"studio":root.file_name().unwrap().to_string_lossy(),"name":slug(&w.name,"Character"),
+    let request = json!({"id":id,"studio":root.file_name().unwrap().to_string_lossy(),"name":slug(w.name.strip_prefix("MH_").unwrap_or(&w.name),"Character"),
         "jobs":jobs,"active":choice,"second":second,"working":response["working"],"additional":extras});
     creator::write_json(&root.join(format!("{file}.json")), &request)?;
     let script = format!("{file}.py");

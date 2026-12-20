@@ -1,5 +1,6 @@
 mod creator;
 mod library;
+mod look;
 mod publish;
 mod stream;
 mod wardrobe;
@@ -472,7 +473,7 @@ impl Workspace {
                 )?;
                 message = format!(
                     "Saved an independent Unreal project with {} wardrobe items. Open Wardrobe.uproject to review the fit.",
-                    w.pieces.len()
+                    result["wardrobe"].as_array().map_or(0, Vec::len)
                 );
             }
             Garments { paths } => {
@@ -767,9 +768,15 @@ pub(super) fn create_character(
 
 pub(super) fn export_wardrobe(file: &Path, folder: &Path, second: Option<&str>) -> Result<()> {
     let w = Wardrobe::open(file)?;
-    let active = w.pieces.iter().find(|p| p.visible).map(|p| p.id.as_str());
+    let active = if second == Some("--visible") {
+        Some("combined")
+    } else {
+        w.pieces.iter().find(|p| p.visible).map(|p| p.id.as_str())
+    };
     let mut wearers = Vec::new();
-    let second = if second == Some("--all-imported") {
+    let second = if second == Some("--visible") {
+        None
+    } else if second == Some("--all-imported") {
         wearers = publish::peers(&w).into_iter().map(|p| p.hash).collect();
         if wearers.is_empty() {
             return Err(invalid("No other characters from this import."));
