@@ -294,6 +294,14 @@ impl Editor {
             self.write_project(ui, false, copy);
         }
         ui.menu_button("Project", |ui| {
+            self.staging.read_button(ui);
+            if can_write
+                && let Some(scene) = &self.scene
+                && !scene.synthetic()
+            {
+                self.staging.controls(ui, scene);
+                ui.separator();
+            }
             if let Some(g) = self.edited() {
                 ui.label(&g.save.status);
                 if let Some(dir) = g.save.folder.as_ref().or(g.save.backup.as_ref()) {

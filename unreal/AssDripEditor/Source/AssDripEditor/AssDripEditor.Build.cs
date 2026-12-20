@@ -7,7 +7,7 @@ public class AssDripEditor : ModuleRules
         PCHUsage = PCHUsageMode.UseExplicitOrSharedPCHs;
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         PrivateDependencyModuleNames.AddRange(new[] {
-            "AnimationCore", "Json", "MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "UnrealEd"
+            "AnimationCore", "AssetRegistry", "Json", "MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "UnrealEd"
         });
     }
 }

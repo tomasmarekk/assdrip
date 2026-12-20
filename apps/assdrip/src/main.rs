@@ -1,4 +1,5 @@
 mod author;
+mod export;
 mod library;
 mod placement;
 mod project;
@@ -28,6 +29,27 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--read-result").is_some() {
+        let report = args
+            .next()
+            .ok_or_else(|| Error::new("AD_PATH", "Expected --read-result result.json"))
+            .and_then(|path| export::read_report(Path::new(&path)));
+        match report {
+            Ok(report) => println!("{report}"),
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    if args.next_if(|s| s == "--stage-test").is_some() {
+        if let Err(e) = export::stage_cli(args) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let body = if args.next_if(|s| s == "--body").is_some() {
         args.next()
     } else {
@@ -126,6 +148,7 @@ fn main() -> eframe::Result {
                 s.spacing.interact_size.y = 26.;
             });
             let mut app = Editor {
+                staging: Default::default(),
                 cards: Vec::new(),
                 clips: Vec::new(),
                 loading: None,
@@ -250,6 +273,7 @@ fn main() -> eframe::Result {
 }
 
 struct Editor {
+    staging: export::Staging,
     clips: Vec<motion::Entry>,
     cards: Vec<Card>,
     loading: Option<Receiver<Result<Scene>>>,
@@ -775,6 +799,8 @@ impl Editor {
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.poll_load();
+        self.staging.poll(&mut self.message);
+        self.staging.report(ui);
         if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
             self.open_async(ui, path)
         }

@@ -159,9 +159,11 @@ dependencies = [
  "ad-project",
  "bytemuck",
  "eframe",
+ "getrandom",
  "glam",
  "image",
  "rfd",
+ "serde_json",
  "tempfile",
  "wgpu",
 ]

@@ -1,0 +1,408 @@
+"""AssDrip editor integration trials. Jobs are inert data and never supply executable paths."""
+import hashlib
+import json
+import math
+import msvcrt
+import os
+from pathlib import Path
+import re
+import struct
+import uuid
+
+import unreal
+import assdrip_bridge as bridge
+
+
+def require(test, message):
+    if not test:
+        raise ValueError(message)
+
+
+def validate_keys(obj, required, optional=()):
+    require(isinstance(obj, dict) and set(required) <= obj.keys() <= set(required) | set(optional),
+            "Missing or unexpected properties")
+
+
+def _pairs(entries):
+    data = dict(entries)
+    require(len(data) == len(entries), "Duplicate JSON property")
+    return data
+
+
+def decode(raw):
+    require(len(raw) <= 16 << 20, "Oversized JSON")
+    def invalid(value):
+        raise ValueError("Invalid number")
+    return json.loads(raw, object_pairs_hook=_pairs, parse_constant=invalid)
+
+
+def _read(directory, name, limit):
+    file = directory / name
+    require(not file.is_symlink() and not file.stat(follow_symlinks=False).st_file_attributes & 0x400 and file.resolve().parent == directory.resolve(),
+            "Invalid dependency path")
+    with file.open("rb") as stream:
+        require(os.path.samestat(os.fstat(stream.fileno()), file.resolve().stat()), "Dependency changed")
+        raw = stream.read(limit + 1)
+    require(0 < len(raw) <= limit, "File size limit")
+    return raw
+
+
+def _payload(directory, ref, expected, limit):
+    validate_keys(ref, ["path", "bytes", "sha256"])
+    require(ref["path"] == expected and type(ref["bytes"]) is int and 0 < ref["bytes"] <= limit, "Invalid dependency")
+    data = _read(directory, expected, ref["bytes"])
+    require(len(data) == ref["bytes"] and hashlib.sha256(data).hexdigest() == ref["sha256"],
+            "Dependency hash mismatch for " + expected)
+    return data
+
+
+def _static(data, slots):
+    magic, v, f, u, s, bones, k, reserved = struct.unpack_from("<4s7I", data)
+    require(magic == b"ADM1" and 3 <= v <= 1000000 and 1 <= f <= 250000 and 1 <= u <= 4
+            and s == slots and bones == k == reserved == 0, "Invalid static ADM1")
+    require(len(data) == 32 + 28*v + 16*f + 12*f*(7+2*u) + 4, "Incorrect ADM1 size")
+    view = memoryview(data)
+    end = 32 + 24*v
+    for p in struct.iter_unpack("<3d", view[32:end]):
+        require(all(abs(x) <= 1000 for x in p), "Invalid vertex")
+    for a, b, c, slot in struct.iter_unpack("<4I", view[end:end+16*f]):
+        require(max(a,b,c) < v and len({a,b,c}) == 3 and slot < s, "Invalid face")
+    start = end+16*f
+    end = start+12*f*(7+2*u)
+    for t in struct.iter_unpack("<%df" % (7+2*u), view[start:end]):
+        require(all(math.isfinite(x) for x in t) and abs(t[6]) == 1
+                and all(abs(math.hypot(*axis)-1) <= 1e-4 for axis in (t[:3],t[3:6]))
+                and abs(sum(a*b for a,b in zip(t[:3],t[3:6]))) <= 1e-4, "Invalid corner")
+    require(not any(view[end:]), "Unexpected static skin data")
+    return v, f
+
+
+def _slug(name):
+    require(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,39}", name), "Invalid asset identifier")
+    return name
+
+
+def validate_trial(job_id):
+    require(re.fullmatch("[a-f0-9]{32}", job_id), "Invalid job id")
+    root = bridge._saved()
+    folder = root / "jobs" / job_id
+    require(folder.resolve() == root.resolve() / "jobs" / job_id, "Job left its assigned directory")
+    raw = _read(folder, "manifest.json", 16 << 20)
+    job = decode(raw)
+    validate_keys(job, "format job_id build_id garment_slug revision mode origin project_id engine engine_build adapter_major sources tests materials authoring_sha256".split())
+    require(job["format"] == "assdrip.job/1" and job["mode"] == "parametric" and job["origin"] == "ue"
+            and job["job_id"] == job_id and re.fullmatch("B_[0-9a-f]{16}", job["build_id"])
+            and re.fullmatch("[0-9a-f]{64}", job["authoring_sha256"])
+            and type(job["revision"]) is int and 0 <= job["revision"] <= 2147483647, "Invalid job identity")
+    slug = _slug(job["garment_slug"])
+    build = job["build_id"]
+    probe = bridge.probe()
+    require(all(job[k] == probe[k] for k in ("engine", "engine_build", "project_id", "adapter_major")),
+            "Job does not match the running project and build")
+    require(all(probe["capabilities"][k] in ("available", "proven") for k in
+                ("dataflow", "profile", "parametric_wi", "wardrobe")), "Unavailable editor feature")
+    require(len(job["sources"]) == len(job["tests"]) == 1, "The trial expects one source size and one clip")
+    source = job["sources"][0]
+    validate_keys(source, ["profile", "lods"])
+    require(len(source["lods"]) == 1, "The trial expects LOD0")
+    profile = decode(_payload(folder, source["profile"], "profile.json", 16 << 20))
+    require(profile["origin"] == "ue" and profile["to_d"] == [.01,0,0,0,0,0,.01,0,0,.01,0,0,0,0,0,1],
+            "Unsupported capture basis")
+    _payload(folder, profile["mesh"], "body.admesh", 512 << 20)
+    clip = decode(_payload(folder, job["tests"][0], "motion.json", 16 << 20))
+    require(clip["profile_sha256"] == source["profile"]["sha256"] and clip["source"] == "ue_sequence",
+            "Wrong motion source")
+    poses = _payload(folder, clip["poses"], "motion.adclip", 512 << 20)
+    require(poses[:4] == b"ADC1" and clip["bones"] == len(profile["bone_table"]), "Incorrect clip")
+    mats = job["materials"]
+    require(1 <= len(mats) <= 32 and len({_slug(m["slot"]).lower() for m in mats}) == len(mats), "Bad material slots")
+    textures = {}
+    for i, mat in enumerate(mats):
+        validate_keys(mat, ["slot","color_linear","double_sided","roughness","metallic"], ["base_color","normal_y_plus","orm"])
+        require(len(mat["color_linear"]) == 3 and type(mat["double_sided"]) is bool and
+                all(type(x) in (float,int) and 0 <= x <= 1 for x in [*mat["color_linear"],mat["roughness"],mat["metallic"]]),
+                "Invalid material constants")
+        for role in ("base_color","normal_y_plus","orm"):
+            if role in mat:
+                data = _payload(folder, mat[role], f"m{i}_{role}.png", 32 << 20)
+                require(data[:8] == b"\x89PNG\r\n\x1a\n" and all(0 < x <= 2048 for x in struct.unpack_from(">II",data,16)),
+                        "Unsupported PNG")
+                textures[i,role] = data
+    data = _payload(folder, source["lods"][0], "garment.admesh", 128 << 20)
+    counts = _static(data, len(mats))
+    _, current, receipt, body = bridge._current_source(profile["profile_id"])
+    require(receipt["profile"] == source["profile"] and profile == current, "Profile identity changed")
+    return dict(job=job, folder=folder, manifest_sha256=hashlib.sha256(raw).hexdigest(), body=body,
+                data=data, textures=textures, counts=counts, dest=f"/Game/AssDrip/Builds/{slug}/{build}")
+
+
+assets = unreal.EditorAssetLibrary
+edit = unreal.MaterialEditingLibrary
+
+
+def _save(trial, asset, kind):
+    require(asset and asset.get_path_name().startswith(trial["dest"] + "/"), "Unexpected output path")
+    path = asset.get_path_name()
+    require(assets.save_loaded_asset(asset, only_if_is_dirty=False), "Failed to save " + path)
+    trial["journal"]["assets"].append(dict(kind=kind, object_path=path))
+    bridge._write(trial["record"], trial["journal"])
+    return asset
+
+
+def _texture(trial, index, role):
+    name = f"T_{index}_{role}"
+    file = trial["record"].parent / (name + ".png")
+    with file.open("xb") as f:
+        f.write(trial["textures"][index,role])
+    task = unreal.AssetImportTask()
+    for key, value in dict(filename=str(file), destination_path=trial["dest"], automated=True,
+                           replace_existing=False, save=False).items():
+        task.set_editor_property(key, value)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    results = task.get_objects()
+    require(len(results) == 1 and isinstance(results[0], unreal.Texture2D), "Failed to import " + name)
+    texture = results[0]
+    if role == "normal_y_plus":
+        texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
+        texture.set_editor_property("flip_green_channel", True)
+    elif role == "orm":
+        texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
+    else:
+        texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
+    texture.set_editor_property("srgb", role == "base_color")
+    return _save(trial, texture, "T")
+
+
+def _material(trial, i, spec):
+    tools = unreal.AssetToolsHelpers.get_asset_tools()
+    mat = tools.create_asset("M_" + spec["slot"], trial["dest"], unreal.Material, unreal.MaterialFactoryNew())
+    require(mat is not None, "Failed to create material")
+    mat.set_editor_property("two_sided", spec["double_sided"])
+    def node(cls,x,y):
+        return edit.create_material_expression(mat, cls, x, y)
+    def wire(src, channel, prop):
+        require(edit.connect_material_property(src, channel, prop), "Material binding failed")
+    def sample(role,y,kind):
+        texture = _texture(trial, i, role)
+        expr = node(unreal.MaterialExpressionTextureSample, -740, y)
+        expr.set_editor_property("texture", texture)
+        expr.set_editor_property("sampler_type", kind)
+        return expr
+    prop = unreal.MaterialProperty
+    kind = unreal.MaterialSamplerType
+    color = node(unreal.MaterialExpressionConstant3Vector,-740,-380)
+    color.set_editor_property("constant", unreal.LinearColor(*spec["color_linear"],1.0))
+    if "base_color" in spec:
+        base = sample("base_color",-200,kind.SAMPLERTYPE_COLOR)
+        mult = node(unreal.MaterialExpressionMultiply,-310,-210)
+        require(edit.connect_material_expressions(color,"",mult,"A") and
+                edit.connect_material_expressions(base,"RGB",mult,"B"), "Base color binding failed")
+        color = mult
+    wire(color,"",prop.MP_BASE_COLOR)
+    if "normal_y_plus" in spec:
+        normal = sample("normal_y_plus",180,kind.SAMPLERTYPE_NORMAL)
+        wire(normal,"RGB",prop.MP_NORMAL)
+    if "orm" in spec:
+        orm = sample("orm",550,kind.SAMPLERTYPE_MASKS)
+        wire(orm,"R",prop.MP_AMBIENT_OCCLUSION)
+        wire(orm,"G",prop.MP_ROUGHNESS)
+        wire(orm,"B",prop.MP_METALLIC)
+    else:
+        for y,key,p in [(180,"roughness",prop.MP_ROUGHNESS),(330,"metallic",prop.MP_METALLIC)]:
+            expr = node(unreal.MaterialExpressionConstant,-320,y)
+            expr.set_editor_property("r",spec[key])
+            wire(expr,"",p)
+    edit.recompile_material(mat)
+    return _save(trial,mat,"MAT")
+
+
+def create_static(trial):
+    job = trial["job"]
+    materials = [_material(trial,i,spec) for i,spec in enumerate(job["materials"])]
+    slots = [m["slot"] for m in job["materials"]]
+    result = unreal.AssDripCapture.create_static_garment(trial["data"],job["garment_slug"],job["build_id"],slots,materials)
+    require(not result, result)
+    mesh = unreal.load_asset(trial["dest"] + "/SM_" + job["garment_slug"])
+    return _save(trial,mesh,"SM")
+
+
+def begin_trial(job_id):
+    """Lock a new build, re-read its capture and verify every reference before writing Content."""
+    root = bridge._saved()
+    lease = (root / "trial.lock").open("a+b")
+    try:
+        lease.seek(0)
+        msvcrt.locking(lease.fileno(), msvcrt.LK_NBLCK, 1)
+        trial = validate_trial(job_id)
+        job = trial["job"]
+        record = root / "Trials" / job["build_id"] / "journal.json"
+        if record.exists():
+            previous = decode(record.read_bytes())
+            require(previous["manifest_sha256"] == trial["manifest_sha256"], "AD_JOB_CONFLICT")
+            raise RuntimeError("Build already recorded. Inspect the existing journal before recovery.")
+        require(not assets.does_directory_exist(trial["dest"]), "Build folder already exists")
+        record.parent.mkdir(parents=True,exist_ok=False)
+        journal = dict(job_id=job_id,build_id=job["build_id"],project_id=job["project_id"],
+                       manifest_sha256=trial["manifest_sha256"],state="pending",assets=[])
+        bridge._write(record,journal)
+        trial.update(record=record,journal=journal,lease=lease)
+        return trial
+    except Exception:
+        lease.close()
+        raise
+
+
+def close_trial(trial, state, message=""):
+    try:
+        trial["journal"].update(state=state,detail=message)
+        bridge._write(trial["record"],trial["journal"])
+    finally:
+        trial["lease"].close()
+
+
+def _flow():
+    return unreal.get_editor_subsystem(unreal.DataflowScriptingSubsystem)
+
+
+def cloth_graph(trial):
+    df = _flow()
+    slug = trial["job"]["garment_slug"]
+    asset = df.create_asset_with_dataflow(unreal.ChaosClothAsset, trial["dest"] + "/CA_" + slug + "_Source",
+                                         "/ChaosClothAsset/DF_EmptyClothAssetTemplate.DF_EmptyClothAssetTemplate")
+    require(asset is not None, "Failed to create cloth graph")
+    trial["cloth"] = asset
+    graph = df.get_dataflow_from_asset(asset)
+    terminal = df.get_graph_info(graph,"").nodes[0].path
+    source = df.add_node(graph,"","FChaosClothAssetStaticMeshImportNode_v2","ImportGarment",unreal.Vector2D(-850,0))
+    transfer = df.add_node(graph,"","FChaosClothAssetTransferSkinWeightsNode","ProjectWeights",unreal.Vector2D(-430,0))
+    df.set_node_properties(graph,source.path,{"StaticMesh":trial["static"].get_path_name(),
+                                             "bImportSimMesh":"False","bImportRenderMesh":"True"})
+    df.set_node_properties(graph,transfer.path,{"TargetMeshType":"Render","RenderMeshSourceType":"SkeletalMesh",
+                                               "SkeletalMesh":trial["body"].get_path_name(),
+                                               "TransferMethod":"ClosestPointOnSurface","MaxNumInfluences":"Eight"})
+    df.add_link(graph,source.path+".Collection",transfer.path+".Collection")
+    df.add_link(graph,transfer.path+".Collection",terminal+".CollectionLods[0]")
+    df.set_dataflow_terminal(asset,terminal)
+    return graph
+
+
+def evaluate(trial, key, kind):
+    asset = trial[key]
+    require(unreal.DataflowBlueprintLibrary.regenerate_asset_from_dataflow(asset,False),
+            "Dataflow failed to build " + asset.get_name())
+    stats = unreal.AssDripCapture.inspect_render_data(asset)
+    require(re.fullmatch(r"lods=[1-9]\d* vertices=[1-9]\d* triangles=[1-9]\d* sections=[1-9]\d* bones=[1-9]\d*",stats),
+            "Missing built data for " + asset.get_name() + "  " + stats)
+    trial["journal"][kind] = stats
+    _save(trial,asset,kind)
+    return stats
+
+def outfit_graph(trial):
+    df = _flow()
+    slug = trial["job"]["garment_slug"]
+    asset = df.create_asset_with_dataflow(unreal.ChaosOutfitAsset,trial["dest"]+"/OA_"+slug,
+                                         "/ChaosOutfitAsset/MakeResizableOutfitTemplate.MakeResizableOutfitTemplate")
+    require(asset is not None, "Failed to create outfit")
+    trial["outfit"] = asset
+    value = ('((SourceAsset=' + trial["cloth"].get_path_name() + ',SizeName="Source",SourceBodyParts=(' +
+             trial["body"].get_path_name() + '),NumResizingInterpolationPoints=1500))')
+    df.set_variable_override(asset,"SizedOutfitSource",value)
+    info = df.get_dataflow_instance_info(asset)
+    overrides = {v.name:v.value for v in info.variable_overrides}
+    stored = overrides.get("SizedOutfitSource","")
+    require(trial["cloth"].get_path_name() in stored and trial["body"].get_path_name() in stored,
+            "The outfit did not retain the selected cloth and Full Body")
+    return stored
+
+def wardrobe(trial):
+    name = "WI_" + trial["job"]["garment_slug"]
+    item = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        name,trial["dest"],unreal.MetaHumanWardrobeItem,unreal.MetaHumanWardrobeItemFactory())
+    require(item is not None, "Could not create wardrobe item")
+    trial["wardrobe"] = item
+    ref = unreal.EditorOnlyAssetReference()
+    ref.set_editor_property("asset",trial["outfit"])
+    item.set_editor_property("principal_asset",ref)
+    item.set_pipeline_from_class(unreal.MetaHumanOutfitPipeline)
+    require(item.get_editor_property("principal_asset").load_synchronous() == trial["outfit"],
+            "Wardrobe principal asset mismatch")
+    require(isinstance(item.get_pipeline(),unreal.MetaHumanOutfitPipeline), "Missing outfit pipeline")
+    return _save(trial,item,"WI")
+
+
+def stage_result(trial):
+    job = trial["job"]
+    item = trial["wardrobe"]
+    pipeline = item.get_pipeline()
+    editor = pipeline.get_editor_property("editor_pipeline")
+    require(isinstance(editor,unreal.MetaHumanOutfitEditorPipeline),"Missing editor pipeline")
+    for a in trial["journal"]["assets"]:
+        if a["kind"] == "MAT":
+            require(assets.save_loaded_asset(unreal.load_asset(a["object_path"]),only_if_is_dirty=False),
+                    "Failed to commit material usage flags")
+    options = unreal.AssetRegistryDependencyOptions(include_soft_package_references=True,
+                                                      include_hard_package_references=True)
+    reg = unreal.AssetRegistryHelpers.get_asset_registry()
+    links = {}
+    packages = {}
+    for a in trial["journal"]["assets"]:
+        package = a["object_path"].split(".")[0]
+        packages[a["kind"]] = package
+        links[package] = sorted(str(x) for x in reg.get_dependencies(package,options))
+    for src, dst in (("WI","OA"),("OA","CA"),("CA","SM")):
+        require(packages[dst] in links[packages[src]],"Missing native dependency")
+    require(not any(dep.startswith("/Script/AssDrip") or dep.startswith("/AssDripEditor/") for deps in links.values() for dep in deps),
+            "Native asset depends on the bridge")
+    summary = dict(source_vertices=trial["counts"][0],source_triangles=trial["counts"][1],
+                   cloth=trial["journal"]["CA"],outfit=trial["journal"]["OA"],
+                   pipeline=pipeline.get_class().get_name(),editor_pipeline=editor.get_class().get_name(),
+                   links=links)
+    return _result(trial,"staged",summary,"AD_REVIEW","Check the transferred weights, garment fit, resize, assembly and independent reuse.")
+
+
+def _result(trial, state, summary, code, message):
+    job = trial["job"]
+    evidence = trial["folder"] / "build.json"
+    output = trial["folder"] / "result.json"
+    require(not output.exists() and not evidence.exists(), "Build report already present")
+    bridge._write(evidence,summary)
+    result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
+    checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
+    checks.update(profile_match="pass",mask="not_applicable",lod="not_applicable")
+    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.0.0",
+                  status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
+                  issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])
+    bridge._write(output,result)
+    close_trial(trial,state,message)
+    return str(output)
+
+
+def load_assdrip_job(job_id):
+    """Build a single preflighted trial in a paired editor copy. No release certification."""
+    require(re.fullmatch("[a-f0-9]{32}",job_id),"Invalid job id")
+    folder = bridge._saved() / "jobs" / job_id
+    report = folder / "result.json"
+    if report.exists():
+        checked = validate_trial(job_id)
+        result = decode(_read(folder,"result.json",16 << 20))
+        require(result["manifest_sha256"] == checked["manifest_sha256"] and result["job_id"] == job_id,
+                "AD_JOB_CONFLICT")
+        require(all(a["object_path"].startswith(checked["dest"]+"/") and assets.does_asset_exist(a["object_path"])
+                    for a in result["assets"]),"Stale output. One or more assets are missing.")
+        return str(report)
+    trial = begin_trial(job_id)
+    try:
+        trial["static"] = create_static(trial)
+        cloth_graph(trial)
+        evaluate(trial,"cloth","CA")
+        outfit_graph(trial)
+        evaluate(trial,"outfit","OA")
+        wardrobe(trial)
+        return stage_result(trial)
+    except Exception as exc:
+        if not trial["lease"].closed:
+            try:
+                _result(trial,"failed",dict(error=str(exc)), "AD_NATIVE_BUILD",str(exc) or "Build failed")
+            finally:
+                trial["lease"].close()
+        raise

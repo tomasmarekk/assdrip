@@ -1,0 +1,442 @@
+//! Explicit integration-test requests for an editor copy. Release preflight
+//! stays locked until a probe from the paired build reports proven support.
+use super::*;
+use ad_domain::Skin;
+use ad_interchange::{Kind, check_entry, document, load_job, read_metadata, sha256, write_mesh};
+use ad_project::storage::Snapshot;
+use image::ImageEncoder;
+use serde_json::{Value, json};
+use std::{fs, io::Write, sync::Arc};
+
+fn error(reason: impl ToString) -> Error {
+    Error::new("AD_EXPORT", reason)
+}
+fn id<const N: usize>() -> Result<String> {
+    use std::fmt::Write;
+    let mut bytes = [0; N];
+    getrandom::fill(&mut bytes).map_err(error)?;
+    let mut s = String::new();
+    for x in bytes {
+        write!(s, "{x:02x}").unwrap();
+    }
+    Ok(s)
+}
+fn put(root: &Path, name: &str, data: &[u8]) -> Result<Value> {
+    let mut f = fs::File::create_new(root.join(name))?;
+    f.write_all(data)?;
+    f.sync_all()?;
+    Ok(json!({"path":name,"bytes":data.len(),"sha256":sha256(data)}))
+}
+fn valid_slug(slug: &str) -> bool {
+    (1..=40).contains(&slug.len())
+        && slug.as_bytes()[0].is_ascii_alphabetic()
+        && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+}
+fn materials(root: &Path, d: &ad_import::Draft) -> Result<Vec<Value>> {
+    if d.warnings
+        .iter()
+        .any(|w| !w.starts_with("OBJ has no units"))
+    {
+        return Err(error(format!(
+            "Resolve material or geometry warnings before staging. {}",
+            d.warnings.join(" ")
+        )));
+    }
+    let mut table = vec![];
+    let mut slots = std::collections::BTreeSet::new();
+    for (i, m) in d.materials.iter().enumerate() {
+        let mut slot = m.name.clone();
+        if !valid_slug(&slot) || !slots.insert(slot.to_lowercase()) {
+            slot = format!("Fabric{i}");
+            while !slots.insert(slot.to_lowercase()) {
+                slot.push('_');
+            }
+        }
+        let mut record = json!({"slot":slot,"color_linear":m.color,"roughness":m.roughness,"metallic":m.metallic,"double_sided":m.two_sided});
+        for (role, index) in [
+            ("base_color", m.base),
+            ("normal_y_plus", m.normal),
+            ("orm", m.orm),
+        ] {
+            let Some(index) = index else { continue };
+            let img = &d.textures[index];
+            let mut rgb = image::RgbImage::from_fn(img.width(), img.height(), |x, y| {
+                let [r, g, b, _] = img.get_pixel(x, y).0;
+                image::Rgb([r, g, b])
+            });
+            if role == "orm" {
+                for pixel in rgb.pixels_mut() {
+                    pixel[1] = (pixel[1] as f32 * m.roughness).round() as u8;
+                    pixel[2] = (pixel[2] as f32 * m.metallic).round() as u8;
+                }
+            }
+            let larger = rgb.width().max(rgb.height());
+            if larger > 2048 {
+                rgb = image::imageops::resize(
+                    &rgb,
+                    (rgb.width() * 2048 / larger).max(1),
+                    (rgb.height() * 2048 / larger).max(1),
+                    image::imageops::FilterType::Nearest,
+                );
+            }
+            let mut png = vec![];
+            image::codecs::png::PngEncoder::new(&mut png)
+                .write_image(
+                    rgb.as_raw(),
+                    rgb.width(),
+                    rgb.height(),
+                    image::ExtendedColorType::Rgb8,
+                )
+                .map_err(error)?;
+            record[role] = put(root, &format!("m{i}_{role}.png"), &png)?;
+        }
+        table.push(record);
+    }
+    Ok(table)
+}
+
+pub fn stage_test(
+    s: Snapshot,
+    d: &ad_import::Draft,
+    project: &Path,
+    slug: &str,
+) -> Result<PathBuf> {
+    let p = s
+        .profile
+        .as_ref()
+        .ok_or_else(|| error("Choose a captured Full Body"))?;
+    if p.meta["origin"] != "ue" {
+        return Err(Error::new(
+            "AD_SYNTHETIC",
+            "Native output disabled for test data",
+        ));
+    }
+    if !valid_slug(slug) {
+        return Err(error(
+            "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
+        ));
+    }
+    let c = s
+        .clip
+        .as_ref()
+        .ok_or_else(|| error("Preview a compatible captured clip before staging"))?;
+    let solved = s
+        .layout
+        .solved
+        .as_ref()
+        .ok_or_else(|| error("Accept a fit and transfer weights first"))?;
+    if c.profile_hash != p.hash
+        || solved.0.skin.bones == 0
+        || d.topology_hash() != s.topology
+        || d.mesh.faces != solved.0.faces
+    {
+        return Err(error("Stale profile, weights or topology"));
+    }
+    check_entry(project)?;
+    if !project.is_file() || project.extension().is_none_or(|e| e != "uproject") {
+        return Err(error("Select the paired .uproject copy"));
+    }
+    let root = project.canonicalize()?;
+    let base = root
+        .parent()
+        .ok_or_else(|| error("Project directory"))?
+        .join("Saved");
+    check_entry(&base)?;
+    let base = base.join("AssDrip");
+    check_entry(&base)?;
+    let probe = document(&base.join("probe.json"), Kind::Probe)?;
+    for capability in ["parametric_wi", "profile", "dataflow", "wardrobe"] {
+        if !matches!(
+            probe["capabilities"][capability].as_str(),
+            Some("available" | "proven")
+        ) {
+            return Err(Error::new("AD_CAPABILITY", capability));
+        }
+    }
+    let captures = base.join("Captures");
+    check_entry(&captures)?;
+    let cap = captures.join(
+        p.meta["profile_id"]
+            .as_str()
+            .ok_or_else(|| error("Missing capture id"))?,
+    );
+    check_entry(&cap)?;
+    let receipt = read_metadata(&cap.join("capture.json"))?;
+    if probe["project_id"] != receipt["project_id"]
+        || p.meta["engine_build"] != probe["engine_build"]
+        || p.hash != receipt["profile"]["sha256"]
+        || p.hash != sha256(&ad_interchange::checked_file(&cap, &receipt["profile"])?)
+    {
+        return Err(Error::new(
+            "AD_PROFILE_MISMATCH",
+            "Capture does not belong to this editor project and build",
+        ));
+    }
+    let jobs = base.join("jobs");
+    if !jobs.try_exists()? {
+        fs::create_dir(&jobs)?;
+    }
+    check_entry(&jobs)?;
+    let job = id::<16>()?;
+    let build = format!("B_{}", id::<8>()?);
+    for entry in fs::read_dir(&jobs)? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir()
+            && entry.path().join("manifest.json").try_exists()?
+            && read_metadata(&entry.path().join("manifest.json"))?["build_id"] == build
+        {
+            return Err(error("Build ID already exists"));
+        }
+    }
+    let target = jobs.join(&job);
+    let temp = jobs.join(format!("{job}.partial"));
+    if target.try_exists()? {
+        return Err(error("Job ID already exists"));
+    }
+    fs::create_dir(&temp)?;
+    if p.meta["mesh"]["path"] != "body.admesh" {
+        return Err(error("Unsupported body capture layout"));
+    }
+    put(&temp, "body.admesh", &p.original.payload)?;
+    let body = put(&temp, "profile.json", &p.original.json)?;
+    let mut motion = Kind::Clip.parse(&c.original.json)?;
+    motion["poses"] = put(&temp, "motion.adclip", &c.original.payload)?;
+    let clip = put(
+        &temp,
+        "motion.json",
+        &serde_json::to_vec(&motion).map_err(error)?,
+    )?;
+    let mut garment = solved.0.as_ref().clone();
+    let mut original = vec![];
+    write_mesh(&mut original, &garment)?;
+    garment.skin = Skin {
+        bones: 0,
+        offsets: vec![0; garment.positions.len() + 1],
+        influences: vec![],
+    };
+    let mut data = vec![];
+    write_mesh(&mut data, &garment)?;
+    let lod = put(&temp, "garment.admesh", &data)?;
+    let table = materials(&temp, d)?;
+    let meta = json!({
+        "format":"assdrip.job/1","job_id":job,"build_id":build,"garment_slug":slug,
+        "mode":"parametric","origin":"ue","revision":s.revision.0,"adapter_major":1,
+        "engine":probe["engine"],"engine_build":probe["engine_build"],"project_id":probe["project_id"],
+        "authoring_sha256":sha256(&original),"sources":[{"profile":body,"lods":[lod]}],
+        "materials":table,"tests":[clip]
+    });
+    let encoded = serde_json::to_vec(&meta).map_err(error)?;
+    Kind::Job.validate(&meta)?;
+    put(&temp, "manifest.json", &encoded)?;
+    let checked = load_job(&temp.join("manifest.json"))?;
+    match checked.preflight(&probe) {
+        Ok(()) => (),
+        Err(e)
+            if e.code == "AD_CAPABILITY"
+                && probe["capabilities"]["parametric_wi"] == "available" => {}
+        Err(e) => return Err(e),
+    }
+    fs::rename(temp, &target)?;
+    Ok(target.join("manifest.json"))
+}
+
+pub fn stage_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
+    let mut arg = || {
+        args.next()
+            .ok_or_else(|| error("Expected --stage-test project.assdrip copy.uproject GarmentName"))
+    };
+    let path = PathBuf::from(arg()?);
+    let uproject = PathBuf::from(arg()?);
+    let slug = arg()?;
+    let scene = Scene::open(&path)?;
+    let snapshot = scene
+        .snapshot()
+        .ok_or_else(|| error("Open an editable garment"))?;
+    let file = stage_test(
+        snapshot,
+        &scene.edit.unwrap().draft,
+        &uproject,
+        &slug.to_string_lossy(),
+    )?;
+    println!("{}", file.display());
+    Ok(())
+}
+
+pub fn read_report(path: &Path) -> Result<String> {
+    let job = load_job(&path.with_file_name("manifest.json"))?;
+    let result = ad_interchange::load_result(path, &job)?;
+    let mut report = format!(
+        "{} · revision {} · {}",
+        result["garment_slug"].as_str().unwrap_or_default(),
+        result["revision"],
+        result["status"].as_str().unwrap_or_default()
+    );
+    for a in result["assets"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|a| a["kind"] == "WI")
+    {
+        report.push_str(&format!(
+            "\n{}",
+            a["object_path"].as_str().unwrap_or_default()
+        ));
+    }
+    for (key, value) in result["checks"].as_object().into_iter().flatten() {
+        report.push_str(&format!(
+            "\n{}   {}",
+            key.replace('_', " "),
+            value.as_str().unwrap_or_default()
+        ));
+    }
+    for issue in result["issues"].as_array().into_iter().flatten() {
+        report.push_str(&format!(
+            "\n{}",
+            issue["message"].as_str().unwrap_or_default()
+        ));
+    }
+    Ok(report)
+}
+
+pub struct Staging {
+    pub slug: String,
+    task: Option<Receiver<Result<String>>>,
+    report: Option<String>,
+}
+impl Default for Staging {
+    fn default() -> Self {
+        Self {
+            slug: "Garment".into(),
+            task: None,
+            report: None,
+        }
+    }
+}
+impl Staging {
+    pub fn poll(&mut self, message: &mut String) {
+        if let Some(task) = &self.task {
+            let result = match task.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(_) => Err(error("Job writer stopped")),
+            };
+            *message = match result {
+                Ok(report) => {
+                    let title = report.lines().next().unwrap_or_default().to_owned();
+                    self.report = Some(report);
+                    title
+                }
+                Err(e) => e.to_string(),
+            };
+            self.task = None;
+        }
+    }
+    pub fn report(&mut self, ui: &mut Ui) {
+        let Some(report) = &self.report else { return };
+        let mut open = true;
+        egui::Window::new("Unreal Engine · Job report")
+            .open(&mut open)
+            .default_width(510.)
+            .vscroll(true)
+            .show(ui.ctx(), |ui| {
+                ui.label(report);
+                if ui.button("Copy report").clicked() {
+                    ui.ctx().copy_text(report.clone());
+                }
+            });
+        if !open {
+            self.report = None;
+        }
+    }
+    pub fn read_button(&mut self, ui: &mut Ui) {
+        if ui
+            .add_enabled(self.task.is_none(), egui::Button::new("Open UE result…"))
+            .clicked()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("UE job result", &["json"])
+                .pick_file()
+        {
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            let ctx = ui.ctx().clone();
+            self.task = Some(recv);
+            std::thread::spawn(move || {
+                let _ = send.send(read_report(&path));
+                ctx.request_repaint();
+            });
+            ui.close();
+        }
+    }
+    pub fn controls(&mut self, ui: &mut Ui, scene: &Scene) {
+        if self.task.is_some() {
+            ui.spinner();
+            return;
+        }
+        caption(ui, "UNREAL ENGINE   /   TEST COPY");
+        ui.text_edit_singleline(&mut self.slug);
+        ui.weak("Prepare a parametric job for a paired project copy. UE will recalculate all weights, including rigid assignments. Check the fit and resizing in the editor.");
+        if ui.button("Select test project…").clicked()
+            && let Some(s) = scene.snapshot()
+            && let Some(path) = rfd::FileDialog::new()
+                .add_filter("Unreal project copy", &["uproject"])
+                .pick_file()
+        {
+            let (send, recv) = std::sync::mpsc::sync_channel(1);
+            let d = Arc::clone(&scene.edit.as_ref().unwrap().draft);
+            let ctx = ui.ctx().clone();
+            let slug = self.slug.clone();
+            self.task = Some(recv);
+            std::thread::spawn(move || {
+                let _ = send.send(stage_test(s, &d, &path, &slug).map(|p|format!("Test request prepared\n{}\nIn the paired UE Python console run\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{}')",p.display(),p.parent().unwrap().file_name().unwrap().to_string_lossy())));
+                ctx.request_repaint();
+            });
+            ui.close();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn synthetic_trial_never_writes_to_project() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let s = Scene::import(&root.join("vest.obj"), Some(p))?;
+        let temp = tempfile::tempdir()?;
+        let editor = temp.path().join("Lab.uproject");
+        fs::write(&editor, "{}")?;
+        let err = stage_test(
+            s.snapshot().unwrap(),
+            &s.edit.unwrap().draft,
+            &editor,
+            "Vest",
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "AD_SYNTHETIC");
+        assert_eq!(fs::read_dir(temp.path())?.count(), 1);
+        assert!(valid_slug("Cloth_01"));
+        assert!(!valid_slug("../Cloth"));
+        Ok(())
+    }
+    #[test]
+    fn packed_orm_includes_factors_once() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let mut d = ad_import::read(&root.join("panel.glb"))?;
+        let index = d.textures.len();
+        d.textures.push(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([255, 128, 0, 255]),
+        ));
+        d.materials[0].orm = Some(index);
+        d.materials[0].roughness = 0.5;
+        let temp = tempfile::tempdir()?;
+        let table = materials(temp.path(), &d)?;
+        let bytes = ad_interchange::checked_file(temp.path(), &table[0]["orm"])?;
+        let img = image::load_from_memory(&bytes).map_err(error)?.to_rgb8();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 64, 0]);
+        Ok(())
+    }
+}
