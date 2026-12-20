@@ -14,6 +14,11 @@ pub enum Operation {
     Fit,
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
+    Smooth {
+        passes: u8,
+        part: Option<usize>,
+        folds: Option<Arc<ad_interchange::Clip>>,
+    },
     Bind {
         distance_mm: f64,
     },
@@ -96,6 +101,34 @@ impl Request {
         let mut review = None;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
+            Operation::Smooth {
+                passes,
+                part,
+                folds,
+            } => {
+                let faces = part
+                    .map(|i| {
+                        self.source
+                            .parts
+                            .get(i)
+                            .map(|p| p.faces.clone())
+                            .ok_or_else(|| Error::new("AD_SKIN", "Unknown garment part"))
+                    })
+                    .transpose()?;
+                let limit = profile.meta["max_garment_influences"]
+                    .as_u64()
+                    .unwrap_or(8)
+                    .min(8) as usize;
+                smooth::propose(
+                    &mut mesh,
+                    &self.layout,
+                    faces,
+                    passes,
+                    limit,
+                    folds.as_deref().map(|clip| (&*profile, clip)),
+                    stop,
+                )?
+            }
             Operation::Refine(clip) => (
                 refine::propose(&profile, &clip, &mut mesh, &self.layout, stop)?,
                 None,
@@ -372,6 +405,8 @@ pub struct Workbench {
     before: bool,
     pub status: String,
     pub distance_mm: f64,
+    passes: u8,
+    folds_only: bool,
     bone: usize,
     filter: String,
     lining: usize,
@@ -401,6 +436,8 @@ impl Default for Workbench {
             before: false,
             status: String::new(),
             distance_mm: 20.,
+            passes: 4,
+            folds_only: true,
             bone: 0,
             filter: String::new(),
             lining: 0,
@@ -625,6 +662,35 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             )
             .on_hover_text("Maximum distance for initial samples");
         });
+        if !s.matching.enabled
+            && g.history
+                .current
+                .solved
+                .as_ref()
+                .is_some_and(|m| m.0.skin.bones > 0)
+        {
+            ui.collapsing("Smooth skin weights", |ui| {
+                ui.weak("Blends neighboring weights. Keeps locks and frozen points.");
+                ui.add(egui::Slider::new(&mut work.passes, 1..=16).text("Passes"));
+                if let Some(clip) = &g.linked_clip {
+                    ui.checkbox(
+                        &mut work.folds_only,
+                        format!("Only motion issues in {}", clip.id.0),
+                    )
+                    .on_hover_text(format!("Limit to folds and edges over {:.1}× their original length. Check every frame before and after smoothing.",ad_geometry::contact::Scanner::STRETCH_ALERT));
+                }
+                let label = g
+                    .selected
+                    .map_or("Entire garment", |i| g.draft.parts[i].name.as_str());
+                if ui.button(format!("Smooth  ·  {label}")).clicked() {
+                    op = Some(Operation::Smooth {
+                        passes: work.passes,
+                        part: g.selected,
+                        folds: g.linked_clip.clone().filter(|_| work.folds_only),
+                    });
+                }
+            });
+        }
         ui.collapsing("Link lining to outer panel",|ui|{
             ui.weak("Choose one vertex ID on each island. The lining will follow the outer panel on the next transfer.");
             let max=g.draft.mesh.positions.len()-1;

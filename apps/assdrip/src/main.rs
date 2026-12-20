@@ -18,6 +18,7 @@ mod region;
 mod scan;
 mod scene;
 mod sizes;
+mod smooth;
 mod transfer_review;
 mod viewport;
 use ad_interchange::{Error, Result};
@@ -197,6 +198,15 @@ fn main() -> eframe::Result {
         None
     };
     let review_weights = args.next_if(|s| s == "--review-weights").is_some();
+    let smooth_passes = args
+        .next_if(|s| s == "--smooth-weights" || s == "--smooth-folds")
+        .map(|flag| {
+            let passes = args
+                .next()
+                .and_then(|v| v.to_str()?.parse::<u8>().ok())
+                .unwrap_or_default();
+            (passes, flag == "--smooth-folds")
+        });
     let clip = if args.next_if(|s| s == "--clip").is_some() {
         args.next()
     } else {
@@ -410,6 +420,7 @@ fn main() -> eframe::Result {
                 || local_fit
                 || fit_controls.is_some()
                 || transfer.is_some()
+                || smooth_passes.is_some()
                 || matching_file.is_some()
             {
                 let scene = app.scene.as_mut().ok_or("Select a scene")?;
@@ -506,6 +517,27 @@ fn main() -> eframe::Result {
                         author::Operation::Transfer {
                             distance_mm,
                             pin: vec![],
+                        },
+                    )?;
+                }
+                if let Some((passes, limited)) = smooth_passes {
+                    let folds = if limited {
+                        Some(
+                            scene
+                                .edit
+                                .as_ref()
+                                .and_then(|g| g.linked_clip.clone())
+                                .ok_or("Open a saved garment with a linked clip")?,
+                        )
+                    } else {
+                        None
+                    };
+                    author::batch(
+                        scene,
+                        author::Operation::Smooth {
+                            passes,
+                            part: None,
+                            folds,
                         },
                     )?;
                 }

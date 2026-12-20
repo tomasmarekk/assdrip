@@ -336,6 +336,8 @@ pub struct Scanner<'a> {
     garment: Surface<'a>,
     gap: f64,
     crossing_faces: Vec<FaceId>,
+    folded: Vec<bool>,
+    stretched: Vec<bool>,
 }
 impl<'a> Scanner<'a> {
     pub fn new(body: &'a Mesh, garment: &'a Mesh, gap: f64, stop: &AtomicBool) -> Result<Self> {
@@ -357,15 +359,28 @@ impl<'a> Scanner<'a> {
                 return Err(Failure::CollapsedFace(FaceId(f as u32)));
             }
         }
+        let folded = vec![false; garment.points.len()];
+        let stretched = vec![false; garment.points.len()];
         Ok(Self {
             body,
             garment,
             gap,
             crossing_faces: vec![],
+            folded,
+            stretched,
         })
     }
     pub fn crossing_faces(&self) -> &[FaceId] {
         &self.crossing_faces
+    }
+    /// Points on either side of every self-intersection in the last successful sample.
+    pub fn folded_vertices(&self) -> &[bool] {
+        &self.folded
+    }
+    /// Editing aid only. This threshold does not certify deformation quality.
+    pub const STRETCH_ALERT: f64 = 1.5;
+    pub fn stretched_vertices(&self) -> &[bool] {
+        &self.stretched
     }
     pub fn sample(&mut self, rig: &Skeleton, pose: &[DMat4], stop: &AtomicBool) -> Result<Report> {
         check(stop)?;
@@ -510,8 +525,16 @@ impl<'a> Scanner<'a> {
         }
         // Use the refitted garment BVH for this pose. Retain one deterministic
         // pair to locate in the viewport without buffering all cloth contacts.
+        self.folded.fill(false);
+        self.stretched.fill(false);
+        let faces = &self.garment.mesh.faces;
         self.garment.self_intersections(stop, |a, b, _| {
             stats.cloth_pairs += 1;
+            for id in [a, b] {
+                for v in faces[id.0 as usize].vertices {
+                    self.folded[v.0 as usize] = true;
+                }
+            }
             if stats.cloth_example.is_none_or(|old| [a, b] < old) {
                 stats.cloth_example = Some([a, b]);
             }
@@ -540,6 +563,10 @@ impl<'a> Scanner<'a> {
             for k in 0..3 {
                 let j = (k + 1) % 3;
                 let ratio = deformed[k].distance(deformed[j]) / rest[k].distance(rest[j]);
+                if ratio > Self::STRETCH_ALERT {
+                    self.stretched[f.vertices[k].0 as usize] = true;
+                    self.stretched[f.vertices[j].0 as usize] = true;
+                }
                 if ratio > stats.stretch {
                     stats.stretch = ratio;
                     stats.stretch_edge = Some((FaceId(i as u32), [f.vertices[k], f.vertices[j]]));
@@ -612,11 +639,18 @@ mod tests {
             Some((FaceId(1), [VertexId(3), VertexId(4)]))
         );
         assert_eq!(report.stretch, 3.);
+        assert_eq!(scanner.folded_vertices(), &[true; 6]);
+        assert_eq!(
+            &scanner.stretched_vertices()[..5],
+            &[false, false, false, true, true]
+        );
         let report = scanner
             .measure(body.positions.clone(), cloth.positions.clone(), &stop)
             .unwrap();
         assert_eq!((report.cloth_example, report.cloth_pairs), (None, 0));
         assert_eq!(report.stretch, 1.);
+        assert_eq!(scanner.folded_vertices(), &[false; 6]);
+        assert_eq!(scanner.stretched_vertices(), &[false; 6]);
     }
     #[test]
     fn interior_crossing_coplanar_touch_and_edge_clearance() {
