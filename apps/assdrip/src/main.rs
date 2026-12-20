@@ -1,5 +1,6 @@
 mod library;
 mod placement;
+mod project;
 mod scene;
 mod viewport;
 use ad_interchange::{Error, Result};
@@ -43,6 +44,11 @@ fn main() -> eframe::Result {
     };
     let clip = if args.next_if(|s| s == "--clip").is_some() {
         args.next()
+    } else {
+        None
+    };
+    let output = if args.next_if(|s| s == "--save-project").is_some() {
+        args.next().map(PathBuf::from)
     } else {
         None
     };
@@ -109,6 +115,8 @@ fn main() -> eframe::Result {
                 progress: 0.,
                 capture,
                 passes: 0,
+                closing: false,
+                close_allowed: false,
             };
             app.refresh();
             if let Some(name) = body {
@@ -144,7 +152,19 @@ fn main() -> eframe::Result {
                     .ok_or("Unknown clip")?;
                 app.add_clip(&entry.path.clone())?;
             }
+            if let Some(folder) = output {
+                let snapshot = app
+                    .scene
+                    .as_ref()
+                    .and_then(Scene::snapshot)
+                    .ok_or("Import a garment before saving")?;
+                let project = ad_project::storage::Directory::create(&folder)?;
+                let saved = project.save(&snapshot, false)?;
+                drop(project);
+                app.install(Scene::open(&saved)?);
+            }
             if app.capture.is_some() {
+                app.close_allowed = true;
                 app.scene.as_mut().ok_or("No scene")?.seek(frame_index)?;
             }
             Ok(Box::new(app))
@@ -171,6 +191,8 @@ struct Editor {
     progress: f64,
     capture: Option<PathBuf>,
     passes: u32,
+    closing: bool,
+    close_allowed: bool,
 }
 fn panel() -> egui::Frame {
     egui::Frame::new().fill(PANEL).inner_margin(16)
@@ -228,10 +250,14 @@ impl Editor {
         let root = catalog::library()?;
         let clip = motion::register(&root, profile, path)?;
         self.clips = motion::list(&root, profile)?;
-        let old = s.clip.replace(clip);
+        let old = s.clip.replace(std::sync::Arc::new(clip));
         if let Err(e) = s.seek(0) {
             s.clip = old;
             return Err(e);
+        }
+        if let Some(edit) = &mut s.edit {
+            edit.linked_clip = s.clip.clone();
+            edit.history.revision.0 += 1;
         }
         self.playing = false;
         self.progress = 0.;
@@ -249,11 +275,7 @@ impl Editor {
             {
                 self.open_async(ui, p);
             }
-            if ui.button("Open job").clicked()
-                && let Some(p) = choose_file()
-            {
-                self.load_async(ui, move || Scene::open(&p))
-            }
+            self.project_buttons(ui);
             if ui
                 .button("Import My MetaHuman")
                 .on_hover_text("Select a captured Full Body profile.json")
@@ -274,7 +296,9 @@ impl Editor {
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.colored_label(MUTED, "Parametric Outfit");
+                if ui.available_width() > 150. {
+                    ui.colored_label(MUTED, "Parametric Outfit");
+                }
             });
         });
     }
@@ -287,12 +311,18 @@ impl Editor {
                 ui.weak(format!("{} triangles", profile.body.faces.len()));
             }
             if let Some(count) = s.garment().map(|g| g.faces.len()) {
-                s.dirty |= ui
+                if ui
                     .checkbox(
                         &mut s.garment_visible,
                         RichText::new(&s.garment_name).color(AMBER),
                     )
-                    .changed();
+                    .changed()
+                {
+                    s.dirty = true;
+                    if let Some(e) = &mut s.edit {
+                        e.history.revision.0 += 1;
+                    }
+                }
                 ui.weak(format!("{} triangles", count));
             }
             section(ui);
@@ -702,6 +732,8 @@ impl eframe::App for Editor {
             .frame(egui::Frame::new().fill(CANVAS))
             .show(ui, |ui| self.viewport(ui, frame));
         self.review(ui);
+        self.save_updates(ui);
+        self.guard_close(ui);
         if self.capture.is_some() {
             self.passes += 1;
             ui.ctx().request_repaint_after(Duration::from_millis(32));

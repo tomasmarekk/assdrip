@@ -4,7 +4,14 @@ use glam::{DMat4, DVec4};
 use serde_json::Value;
 use std::{collections::HashSet, path::Path};
 
+/// Retain the validated original bytes for portable projects. Reformatting
+/// the JSON would change the identity referenced by every motion sample.
+pub struct Encoded {
+    pub json: Vec<u8>,
+    pub payload: Vec<u8>,
+}
 pub struct Profile {
+    pub original: Encoded,
     pub meta: Value,
     pub hash: String,
     pub rig: Skeleton,
@@ -16,6 +23,7 @@ pub struct Source {
     pub lods: Vec<Mesh>,
 }
 pub struct Clip {
+    pub original: Encoded,
     pub id: ClipId,
     pub profile_hash: String,
     pub samples: Samples,
@@ -61,7 +69,9 @@ fn folder(p: &Path) -> Result<&Path> {
     p.parent().ok_or_else(|| Error::new("AD_PATH", "No parent"))
 }
 impl Bundle {
-    fn profile(&mut self, base: &Path, meta: Value, hash: String) -> Result<Profile> {
+    fn profile(&mut self, base: &Path, json: Vec<u8>) -> Result<Profile> {
+        let meta = Kind::Profile.parse(&json)?;
+        let hash = sha256(&json);
         object_path(&meta["source_mesh"])?;
         object_path(&meta["source_skeleton"])?;
         let to_d = matrix(&meta["to_d"])?;
@@ -86,7 +96,8 @@ impl Bundle {
                 inverse_bind: bind.inverse(),
             });
         }
-        let body = read_mesh(&self.resolve(base, &meta["mesh"])?.1)?;
+        let payload = self.resolve(base, &meta["mesh"])?.1;
+        let body = read_mesh(&payload)?;
         require(
             body.skin.bones as usize == bones.len()
                 && number(&meta["mask_uv"])? < u64::from(body.uv_sets),
@@ -94,6 +105,7 @@ impl Bundle {
             "Body dimensions",
         )?;
         Ok(Profile {
+            original: Encoded { json, payload },
             meta,
             hash,
             rig: Skeleton(bones),
@@ -103,13 +115,10 @@ impl Bundle {
     }
     fn profile_ref(&mut self, base: &Path, r: &Value) -> Result<Profile> {
         let (p, b) = self.resolve(base, r)?;
-        self.profile(
-            folder(&p)?,
-            Kind::Profile.parse(&b)?,
-            string(&r["sha256"])?.into(),
-        )
+        self.profile(folder(&p)?, b)
     }
-    fn clip(&mut self, base: &Path, meta: &Value, profiles: &[&Profile]) -> Result<Clip> {
+    fn clip(&mut self, base: &Path, json: Vec<u8>, profiles: &[&Profile]) -> Result<Clip> {
+        let meta = Kind::Clip.parse(&json)?;
         let hash = string(&meta["profile_sha256"])?;
         let profile = profiles
             .iter()
@@ -120,7 +129,8 @@ impl Bundle {
             "AD_PROFILE_MISMATCH",
             "Clip origin",
         )?;
-        let samples = read_clip(&self.resolve(base, &meta["poses"])?.1)?;
+        let payload = self.resolve(base, &meta["poses"])?.1;
+        let samples = read_clip(&payload)?;
         require(
             samples.bones as usize == profile.rig.0.len()
                 && meta["bones"] == samples.bones
@@ -131,6 +141,7 @@ impl Bundle {
             "ADC1 differs from clip or profile",
         )?;
         Ok(Clip {
+            original: Encoded { json, payload },
             id: ClipId(string(&meta["clip_id"])?.into()),
             profile_hash: hash.into(),
             samples,
@@ -140,21 +151,20 @@ impl Bundle {
         let mut clips = Vec::new();
         for r in array(list)? {
             let (path, bytes) = self.resolve(base, r)?;
-            let meta = Kind::Clip.parse(&bytes)?;
-            clips.push(self.clip(folder(&path)?, &meta, profiles)?);
+            clips.push(self.clip(folder(&path)?, bytes, profiles)?);
         }
         Ok(clips)
     }
 }
 pub fn load_profile(path: &Path) -> Result<Profile> {
     let mut bundle = Bundle::default();
-    let (meta, hash) = bundle.root(path, Kind::Profile)?;
-    bundle.profile(folder(path)?, meta, hash)
+    let json = bundle.json(path)?;
+    bundle.profile(folder(path)?, json)
 }
 pub fn load_clip(path: &Path, profile: &Profile) -> Result<Clip> {
     let mut bundle = Bundle::default();
-    let (meta, _) = bundle.root(path, Kind::Clip)?;
-    bundle.clip(folder(path)?, &meta, &[profile])
+    let json = bundle.json(path)?;
+    bundle.clip(folder(path)?, json, &[profile])
 }
 pub fn load_job(path: &Path) -> Result<Job> {
     let mut bundle = Bundle::default();
@@ -271,6 +281,9 @@ impl Job {
 }
 
 pub fn load_project(path: &Path) -> Result<Value> {
+    Ok(project_contents(path)?.0)
+}
+pub fn project_contents(path: &Path) -> Result<(Value, Vec<Profile>, Vec<Clip>)> {
     let mut bundle = Bundle::default();
     let (meta, _) = bundle.root(path, Kind::Project)?;
     let base = folder(path)?;
@@ -281,11 +294,7 @@ pub fn load_project(path: &Path) -> Result<Value> {
     for r in array(&meta["inputs"])? {
         let (path, bytes) = bundle.resolve(base, r)?;
         if path.file_name().is_some_and(|s| s == "profile.json") {
-            profiles.push(bundle.profile(
-                folder(&path)?,
-                Kind::Profile.parse(&bytes)?,
-                sha256(&bytes),
-            )?);
+            profiles.push(bundle.profile(folder(&path)?, bytes)?);
         }
     }
     let mut ids = HashSet::new();
@@ -297,6 +306,6 @@ pub fn load_project(path: &Path) -> Result<Value> {
             bundle.resolve(base, r)?;
         }
     }
-    bundle.tests(base, &meta["tests"], &profiles.iter().collect::<Vec<_>>())?;
-    Ok(meta)
+    let clips = bundle.tests(base, &meta["tests"], &profiles.iter().collect::<Vec<_>>())?;
+    Ok((meta, profiles, clips))
 }

@@ -111,6 +111,26 @@ struct Point {
 }
 
 impl Draft {
+    /// Stable identity independent of positions, normals and author transforms.
+    pub fn topology_hash(&self) -> String {
+        let mut bytes = Vec::new();
+        bytes.extend((self.mesh.positions.len() as u64).to_le_bytes());
+        for (face, source) in self.mesh.faces.iter().zip(&self.source) {
+            for value in face
+                .vertices
+                .map(|id| id.0)
+                .into_iter()
+                .chain([face.slot, source.polygon])
+                .chain(source.corners)
+            {
+                bytes.extend(value.to_le_bytes());
+            }
+        }
+        for part in &self.parts {
+            bytes.extend((part.faces.len() as u64).to_le_bytes());
+        }
+        ad_interchange::sha256(&bytes)
+    }
     fn empty() -> Self {
         Self {
             mesh: Mesh {

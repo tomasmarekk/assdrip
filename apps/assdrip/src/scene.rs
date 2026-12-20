@@ -1,13 +1,17 @@
-use crate::viewport::Camera;
+use crate::{project::SaveState, viewport::Camera};
 use ad_domain::{Mesh, Revision};
 use ad_import::Draft;
 use ad_interchange::{Clip, Error, Profile, Result, load_job, load_profile};
 use ad_project::edit::{History, Layout};
+use ad_project::storage::{Snapshot, new_item_id};
 use glam::DVec3;
 use std::{path::Path, sync::Arc};
 
 pub struct Garment {
     pub draft: Arc<Draft>,
+    pub save: SaveState,
+    pub topology: String,
+    pub linked_clip: Option<Arc<Clip>>,
     pub history: History,
     pub selected: Option<usize>,
     pub filename: String,
@@ -30,7 +34,7 @@ pub struct Scene {
     pub edit: Option<Garment>,
     job_mesh: Option<Mesh>,
     pub garment_name: String,
-    pub clip: Option<Clip>,
+    pub clip: Option<Arc<Clip>>,
     pub index: usize,
     pub vertex: usize,
     pub body_points: Vec<DVec3>,
@@ -56,6 +60,33 @@ impl Scene {
             .or(self.job_mesh.as_ref())
     }
     pub fn open(path: &Path) -> Result<Self> {
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("assdrip"))
+        {
+            let snapshot = Snapshot::read(path)?;
+            let draft = ad_import::from_inputs(&snapshot.main, snapshot.inputs)?;
+            if draft.topology_hash() != snapshot.topology
+                || !snapshot.layout.valid(draft.parts.len())
+            {
+                return Err(Error::new(
+                    "AD_TOPOLOGY",
+                    "Stored settings do not match the source mesh",
+                ));
+            }
+            let edit = Garment {
+                save: SaveState::reopen(snapshot.item_id, path, snapshot.revision.0)?,
+                topology: snapshot.topology,
+                linked_clip: snapshot.clip,
+                filename: snapshot.main.clone(),
+                selected: None,
+                draft: Arc::new(draft),
+                history: History::new(snapshot.layout, snapshot.revision),
+            };
+            let mut s = Self::new(snapshot.profile, None, Some(edit), snapshot.main, None)?;
+            s.garment_visible = snapshot.visible;
+            return Ok(s);
+        }
         if path.file_name().is_some_and(|n| n == "profile.json") {
             return Self::from_profile(load_profile(path)?);
         }
@@ -77,7 +108,7 @@ impl Scene {
             src.lods.into_iter().next(),
             None,
             job.meta["garment_slug"].as_str().unwrap_or_default().into(),
-            clip,
+            clip.map(Arc::new),
         )
     }
     pub fn is_garment(path: &Path) -> bool {
@@ -99,6 +130,9 @@ impl Scene {
             .to_string();
         let history = History::new(Layout::new(draft.parts.len()), Revision(0));
         let edit = Garment {
+            save: SaveState::new(new_item_id()),
+            topology: draft.topology_hash(),
+            linked_clip: None,
             draft: Arc::new(draft),
             history,
             filename: filename.clone(),
@@ -111,7 +145,7 @@ impl Scene {
         job_mesh: Option<Mesh>,
         edit: Option<Garment>,
         garment_name: String,
-        clip: Option<Clip>,
+        clip: Option<Arc<Clip>>,
     ) -> Result<Self> {
         let vertex = job_mesh
             .as_ref()

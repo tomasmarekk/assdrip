@@ -166,6 +166,9 @@ impl Bundle {
         let data = self.read(path, JSON_LIMIT, None)?;
         Ok((kind.parse(&data)?, sha256(&data)))
     }
+    pub(crate) fn json(&mut self, path: &Path) -> Result<Vec<u8>> {
+        self.read(path, JSON_LIMIT, None)
+    }
     fn read(&mut self, path: &Path, max: u64, expected: Option<u64>) -> Result<Vec<u8>> {
         check_entry(path)?;
         let mut file = File::open(path)?;

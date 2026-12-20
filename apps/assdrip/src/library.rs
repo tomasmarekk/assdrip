@@ -16,26 +16,33 @@ impl Editor {
     }
     pub fn review(&mut self, ui: &Ui) {
         let Some(scene) = &self.staged else { return };
-        let edit = scene.edit.as_ref().unwrap();
-        let d = &edit.draft;
+        let import = scene.edit.as_ref().filter(|e| !e.save.opened);
         let mut accept = false;
         let mut cancel = false;
-        let r=egui::Modal::new(egui::Id::unique("import report")).show(ui.ctx(),|ui|{
+        let modal = egui::Modal::new(egui::Id::unique("import report"));
+        let r=modal.show(ui.ctx(),|ui|{
             ui.set_width(410.);
-            caption(ui,"REVIEW IMPORT");
-            ui.heading(&edit.filename);
-            ui.label(format!("{} parts   /   {} triangles   /   {} materials   /   {} textures",d.parts.len(), d.mesh.faces.len(), d.materials.len(),d.textures.len()));
-            ui.monospace(placement::dimensions(&d.mesh.positions));
-            ui.label("Confirm metres, +Y up, +Z front. You can adjust the scale and rotation after import.");
-            egui::ScrollArea::vertical().max_height(190.).show(ui,|ui|{
-                for warning in &d.warnings{ui.colored_label(AMBER,warning);}
-                for part in &d.parts{ui.label(format!("{}  ·  {} triangles",part.name,part.faces.len()));}
-            });
-            if self.scene.as_ref().is_some_and(|s|s.edit.is_some()){
-                ui.colored_label(AMBER,"Importing replaces your current garment and unsaved edits.");
+            if let Some(edit)=import{
+                let d=&edit.draft;
+                caption(ui,"REVIEW IMPORT");
+                ui.heading(&edit.filename);
+                let counts=format!("{} parts   /   {} triangles   /   {} materials   /   {} textures",
+                    d.parts.len(), d.mesh.faces.len(), d.materials.len(),d.textures.len());
+                ui.label(counts);
+                ui.monospace(placement::dimensions(&d.mesh.positions));
+                ui.label("Confirm metres, +Y up, +Z front. You can adjust the scale and rotation after import.");
+                egui::ScrollArea::vertical().max_height(190.).show(ui,|ui|{
+                    for warning in &d.warnings{ui.colored_label(AMBER,warning);}
+                    for part in &d.parts{ui.label(format!("{}  ·  {} triangles",part.name,part.faces.len()));}
+                });
+            } else{
+                ui.heading("Open another project?");
+            }
+            if self.unsaved(){
+                ui.colored_label(AMBER,"Continuing discards unsaved edits to your current garment.");
             }
             ui.horizontal(|ui|{
-                accept=ui.button("Confirm import").clicked();
+                accept=ui.button(if import.is_some(){"Confirm import"}else{"Open project"}).clicked();
                 cancel=ui.button("Cancel").clicked();
             });
         });
@@ -57,7 +64,7 @@ impl Editor {
         ui: &Ui,
         operation: impl FnOnce() -> Result<Scene> + Send + 'static,
     ) {
-        if self.loading.is_some() || self.staged.is_some() {
+        if self.loading.is_some() || self.staged.is_some() || self.saving() {
             return;
         }
         let (send, recv) = mpsc::sync_channel(1);
@@ -79,7 +86,9 @@ impl Editor {
         self.loading = None;
         match result {
             Ok(mut scene) => {
-                if scene.edit.is_some() {
+                if scene.edit.as_ref().is_some_and(|e| !e.save.opened)
+                    || self.unsaved() && (scene.garment().is_some() || scene.synthetic())
+                {
                     self.staged = Some(scene);
                     return;
                 }
@@ -89,6 +98,11 @@ impl Editor {
                     && previous.edit.is_some()
                 {
                     scene.edit = previous.edit.take();
+                    if let Some(edit) = &mut scene.edit {
+                        edit.history.revision.0 += 1;
+                        edit.linked_clip = None;
+                    }
+                    scene.garment_visible = previous.garment_visible;
                     scene.garment_name = std::mem::take(&mut previous.garment_name);
                     scene.garment_points = scene.edit.as_ref().unwrap().positions();
                 }
