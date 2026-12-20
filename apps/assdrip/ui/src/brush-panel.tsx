@@ -11,6 +11,7 @@ import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import type { Options } from "./brush";
+import { brushTool } from "./footprint";
 
 const tools = [
   ["move", "Move"],
@@ -45,6 +46,7 @@ export function BrushPanel({
   const [opts, set] = useState<Options>({
     tool: "inflate",
     through: false,
+    island: false,
     radius: 28,
     amount: 2,
     weight: 0.5,
@@ -317,35 +319,48 @@ export function BrushPanel({
       {opts.tool !== "inspect" && (
         <>
           <h3>Brush reach</h3>
-          <div className="row gap">
+          <div className="row tabs">
             <Button
               size="sm"
-              variant={!opts.through ? "primary" : "secondary"}
-              onPress={() => set({ ...opts, through: false })}
+              variant={!opts.through && !opts.island ? "primary" : "secondary"}
+              onPress={() => set({ ...opts, through: false, island: false })}
             >
               Surface
             </Button>
             <Button
               size="sm"
               variant={opts.through ? "primary" : "secondary"}
-              onPress={() => set({ ...opts, through: true })}
+              onPress={() => set({ ...opts, through: true, island: false })}
             >
               Through layers
             </Button>
+            <Button
+              size="sm"
+              variant={opts.island ? "primary" : "secondary"}
+              onPress={() => set({ ...opts, through: false, island: true })}
+            >
+              Connected part
+            </Button>
           </div>
           <p>
-            {opts.through
-              ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
-              : "Follows connected fabric and stops at open seams."}
+            {opts.island
+              ? "Affects the whole connected piece, even behind the body. Check the highlighted points before applying."
+              : opts.through
+                ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
+                : "Follows connected fabric and stops at open seams."}
           </p>
-          <small>Radius · {opts.radius} mm</small>
-          <Range
-            label="Brush radius"
-            value={opts.radius}
-            min={2}
-            max={150}
-            change={(radius) => set({ ...opts, radius })}
-          />
+          {!opts.island && (
+            <>
+              <small>Radius · {opts.radius} mm</small>
+              <Range
+                label="Brush radius"
+                value={opts.radius}
+                min={2}
+                max={150}
+                change={(radius) => set({ ...opts, radius })}
+              />
+            </>
+          )}
           {["inflate", "deflate"].includes(opts.tool) && (
             <>
               <small>Offset · {opts.amount} mm</small>
@@ -393,8 +408,12 @@ export function BrushPanel({
             <small>Frozen · {item.frozen} points in cyan</small>
           )}
           <p>
-            Drag on the visible surface in Reference. Release to apply. Esc
-            cancels a stroke. Ctrl+Z undoes it.
+            {opts.island && opts.tool !== "move"
+              ? "Click a piece."
+              : "Drag on the surface and release to apply."}{" "}
+            {brushTool(opts.tool, true) !== opts.tool &&
+              `Hold Shift to ${opts.tool === "freeze" ? "unfreeze" : brushTool(opts.tool, true)}. `}
+            Esc cancels a stroke. Ctrl+Z undoes it.
           </p>
         </>
       )}

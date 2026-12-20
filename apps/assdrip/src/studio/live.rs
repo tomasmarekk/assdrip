@@ -16,6 +16,9 @@ struct Worker {
     engine: PathBuf,
     child: Child,
     last: Instant,
+    // Dropped only after the private editor exits. Existing capture studios
+    // are never preview scratch space, even if they have the same preset.
+    scratch: Option<tempfile::TempDir>,
 }
 impl Drop for Worker {
     fn drop(&mut self) {
@@ -35,8 +38,10 @@ impl Drop for Worker {
 }
 impl Worker {
     fn start(engine: &Path) -> Result<Self> {
-        let project =
-            creator::create_workspace(engine, None, &AtomicBool::new(false), &AtomicUsize::new(0))?;
+        let scratch = preview_root(&creator::studio_root()?)?;
+        let id = ad_project::storage::new_item_id();
+        let root = scratch.path().join(format!("Studio_{}", &id[..12]));
+        let project = bundle::create_project(engine, &root)?;
         fs::write(project.with_file_name("live.py"), include_bytes!("live.py"))?;
         let child = creator::launch(engine, &project, "live.py")?;
         Ok(Self {
@@ -44,6 +49,7 @@ impl Worker {
             engine: engine.to_path_buf(),
             child,
             last: Instant::now(),
+            scratch: Some(scratch),
         })
     }
     fn request(&mut self, data: Value, closed: impl Fn() -> bool) -> Result<Vec<u8>> {
@@ -64,6 +70,10 @@ impl Worker {
                 return Ok(bytes);
             }
             if self.child.try_wait()?.is_some() || start.elapsed() > Duration::from_secs(240) {
+                if let Some(scratch) = self.scratch.take() {
+                    // This exact failure refers the user to the editor logs.
+                    let _ = scratch.keep();
+                }
                 return Err(invalid(format!(
                     "Unreal did not return a preview. See {}",
                     dir.join("Saved/Logs").display()
@@ -72,6 +82,78 @@ impl Worker {
             std::thread::sleep(Duration::from_millis(18));
         }
     }
+}
+
+fn preview_root(studios: &Path) -> Result<tempfile::TempDir> {
+    fs::create_dir_all(studios)?;
+    ad_interchange::check_entry(studios)?;
+    Ok(tempfile::Builder::new()
+        .prefix("Preview_")
+        .tempdir_in(studios)?)
+}
+
+#[test]
+fn closing_a_preview_only_removes_its_own_scratch_directory() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    let studios = root.path().join("Studios");
+    let first = preview_root(&studios)?;
+    let second = preview_root(&studios)?;
+    let existing = studios.join("Studio_ab1234567890");
+    fs::create_dir(&existing)?;
+    fs::write(existing.join("keep"), b"source")?;
+    let path = first.path().to_owned();
+    fs::create_dir(path.join("Studio_aa1234567890"))?;
+    fs::write(path.join("Studio_aa1234567890/preview.bin"), b"temporary")?;
+    drop(first);
+    assert!(!path.try_exists()?);
+    assert!(second.path().is_dir());
+    assert_eq!(fs::read(existing.join("keep"))?, b"source");
+    Ok(())
+}
+
+#[test]
+#[ignore = "Run the test executable next to a verified bundle with an isolated ASSDRIP_HOME and installed UE"]
+fn preview_worker_returns_a_changed_shape_and_releases_the_editor_project() -> Result<()> {
+    let engine = std::env::var_os("ASSDRIP_QA_ENGINE")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("Set ASSDRIP_QA_ENGINE."))?;
+    let home = std::env::var_os("ASSDRIP_HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| invalid("Set an empty ASSDRIP_HOME."))?;
+    assert!(!home.try_exists()?);
+    let preview = Preview::default();
+    let baseline = preview.sample(0, &engine, "Jelena", BTreeMap::new())?;
+    let path = {
+        let worker = preview.worker.lock().unwrap();
+        worker
+            .as_ref()
+            .unwrap()
+            .scratch
+            .as_ref()
+            .unwrap()
+            .path()
+            .to_path_buf()
+    };
+    assert!(path.starts_with(&home) && path.is_dir());
+    let changed = preview.sample(0, &engine, "Jelena", [("Height".into(), 179.)].into())?;
+    let vertices = |data: &[u8]| 4 + u32::from_le_bytes(data[..4].try_into().unwrap()) as usize;
+    assert_ne!(
+        &baseline[vertices(&baseline)..],
+        &changed[vertices(&changed)..]
+    );
+    preview.close();
+    assert!(!path.try_exists()?);
+    assert!(
+        preview
+            .sample(0, &engine, "Jelena", BTreeMap::new())
+            .is_err()
+    );
+    assert_eq!(
+        preview.sample(1, &engine, "Jelena", BTreeMap::new())?,
+        baseline
+    );
+    assert!(preview.worker.lock().unwrap().is_none());
+    Ok(())
 }
 
 fn read_frame(path: &Path) -> Result<Vec<u8>> {

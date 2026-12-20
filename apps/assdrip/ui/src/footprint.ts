@@ -1,0 +1,179 @@
+import * as T from "three";
+
+// Cache by immutable reference mesh. Vertex splits in the renderer must not
+// break a brush at a UV boundary, nor connect two coincident panels.
+const cache = new WeakMap<T.BufferGeometry, Surface>();
+class Surface {
+  points = new Map<number, T.Vector3>();
+  frozen = new Set<number>();
+  edges = new Map<number, Set<number>>();
+
+  constructor(geometry: T.BufferGeometry) {
+    const ids = geometry.getAttribute("point");
+    const pos = geometry.getAttribute("position");
+    const frozen = geometry.getAttribute("frozen");
+    const index = geometry.getIndex()!;
+    for (let i = 0; i < ids.count; i++) {
+      const id = ids.getX(i);
+      if (this.points.has(id)) continue;
+      this.points.set(id, new T.Vector3().fromBufferAttribute(pos, i));
+      this.edges.set(id, new Set());
+      if (frozen.getX(i)) this.frozen.add(id);
+    }
+    for (let i = 0; i < index.count; i += 3) {
+      const a = ids.getX(index.getX(i));
+      const b = ids.getX(index.getX(i + 1));
+      const c = ids.getX(index.getX(i + 2));
+      this.edges.get(a)!.add(b).add(c);
+      this.edges.get(b)!.add(a).add(c);
+      this.edges.get(c)!.add(a).add(b);
+    }
+  }
+
+  // Bounded shortest paths on triangle edges, as in Patch::footprint.
+  // With positive edge lengths only improved distances need another visit.
+  stamp(
+    vertices: number[],
+    center: T.Vector3,
+    reach: { through: boolean; island: boolean; radius: number; tool: string },
+    values: Map<number, number>,
+  ) {
+    const radius = reach.radius * 0.001;
+    const mark = (id: number, t: number) => {
+      if (this.frozen.has(id) !== (reach.tool === "thaw")) return;
+      const w = (1 - t) ** 2 * (1 + 2 * t);
+      if (w > (values.get(id) ?? 0)) values.set(id, w);
+    };
+    if (reach.through) {
+      for (const [id, point] of this.points) {
+        const d2 = point.distanceToSquared(center);
+        if (d2 < radius * radius) mark(id, Math.sqrt(d2) / radius);
+      }
+      return;
+    }
+    const distance = new Map<number, number>();
+    const queue: number[] = [];
+    function visit(id: number, d: number) {
+      if (d >= (distance.get(id) ?? radius)) return;
+      queue.push(id);
+      distance.set(id, d);
+    }
+    for (const id of vertices)
+      visit(id, reach.island ? 0 : this.points.get(id)!.distanceTo(center));
+    for (let i = 0; i < queue.length; i++) {
+      const id = queue[i],
+        p = this.points.get(id)!;
+      const d = distance.get(id)!;
+      for (const next of this.edges.get(id)!)
+        visit(
+          next,
+          reach.island ? 0 : d + p.distanceTo(this.points.get(next)!),
+        );
+    }
+    for (const [id, d] of distance) mark(id, d / radius);
+  }
+}
+
+export function surfaceFor(geometry: T.BufferGeometry) {
+  let surface = cache.get(geometry);
+  if (!surface) {
+    surface = new Surface(geometry);
+    cache.set(geometry, surface);
+  }
+  return surface;
+}
+
+const reverse: Record<string, string> = {
+  inflate: "deflate",
+  deflate: "inflate",
+  freeze: "thaw",
+  thaw: "freeze",
+  add: "subtract",
+  subtract: "add",
+  pin: "loosen",
+  loosen: "pin",
+};
+
+export function brushTool(tool: string, shift: boolean) {
+  return shift ? (reverse[tool] ?? tool) : tool;
+}
+
+// This overlay is disposable preview data. Rust checks the original hit
+// triangles and recomputes the stroke on the accepted revision at release.
+export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
+  const surface = surfaceFor(mesh.geometry);
+  const values = new Map<number, number>();
+  const geometry = new T.BufferGeometry();
+  const attr = (name: string) => {
+    const a = new T.BufferAttribute(
+      new Float32Array(3 * surface.points.size),
+      3,
+    );
+    geometry.setAttribute(name, a.setUsage(T.DynamicDrawUsage));
+    return a;
+  };
+  const pos = attr("position"),
+    color = attr("color");
+  const material = new T.PointsMaterial({
+    vertexColors: true,
+    size: 4,
+    sizeAttenuation: false,
+    depthWrite: false,
+    transparent: true,
+    toneMapped: false,
+  });
+  const dots = new T.Points(geometry, material);
+  dots.frustumCulled = false;
+  dots.visible = false;
+  mesh.add(dots);
+  const tint = new T.Color();
+  function show(delta: number[] = [0, 0, 0]) {
+    let n = 0;
+    for (const [id, weight] of values) {
+      const p = surface.points.get(id)!;
+      pos.setXYZ(
+        n,
+        p.x + weight * delta[0],
+        p.y + weight * delta[1],
+        p.z + weight * delta[2],
+      );
+      tint.setHSL(0.14 + 0.31 * (1 - weight), 1, 0.45 + weight * 0.27);
+      color.setXYZ(n++, tint.r, tint.g, tint.b);
+    }
+    for (const a of [pos, color]) {
+      a.clearUpdateRanges();
+      if (n) {
+        a.addUpdateRange(0, 3 * n);
+        a.needsUpdate = true;
+      }
+    }
+    geometry.setDrawRange(0, n);
+    dots.visible = n > 0;
+    draw();
+    return n;
+  }
+  function hide() {
+    values.clear();
+    if (dots.visible) draw();
+    dots.visible = false;
+  }
+  return {
+    stamp(
+      vertices: number[],
+      point: T.Vector3,
+      reach: Parameters<Surface["stamp"]>[2],
+      accumulate: boolean,
+    ) {
+      if (!accumulate) values.clear();
+      surface.stamp(vertices, point, reach, values);
+      return show();
+    },
+    show,
+    hide,
+    dispose() {
+      dots.removeFromParent();
+      geometry.dispose();
+      material.dispose();
+    },
+  };
+}

@@ -1,10 +1,12 @@
 import * as T from "three";
 import type { Layer } from "./geometry";
 import type { Action, Piece, Triple } from "./api";
+import { brushTool, footprintOverlay } from "./footprint";
 
 export type Options = {
   tool: string;
   through: boolean;
+  island: boolean;
   radius: number;
   amount: number;
   weight: number;
@@ -12,6 +14,7 @@ export type Options = {
 };
 type Hit = { vertices: number[]; bary: Triple };
 type Drag = {
+  tool: string;
   pointer: number;
   hits: Hit[];
   origin: T.Vector3;
@@ -97,6 +100,16 @@ export function paintSurface(
     .filter((l) => l.mesh.visible)
     .map((l) => l.mesh);
   const geo = layer.mesh.geometry;
+  const overlay =
+    opts.tool === "inspect" ? undefined : footprintOverlay(layer.mesh, draw);
+  const hint = document.createElement("div");
+  hint.className = "brushHint";
+  hint.hidden = true;
+  canvas.parentElement!.appendChild(hint);
+  function hide() {
+    hint.hidden = ring.hidden = true;
+    overlay?.hide();
+  }
   const read = (i: number) =>
     new T.Vector3().fromBufferAttribute(geo.getAttribute("position"), i);
   let drag: Drag | undefined;
@@ -113,10 +126,12 @@ export function paintSurface(
       );
       const p = ray.ray.intersectPlane(plane, new T.Vector3());
       if (p) drag.delta = p.sub(drag.origin).toArray();
+      overlay?.show(drag.delta);
       ring.style.left = x + "px";
       ring.style.top = y + "px";
       return;
     }
+    if (drag && opts.island) return;
     const hit = ray
       .intersectObjects(meshes, false)
       .find(
@@ -125,14 +140,17 @@ export function paintSurface(
           (h.object as Layer["mesh"]).material[h.face.materialIndex]?.visible,
       );
     if (!hit?.face || hit.object !== layer!.mesh) {
-      ring.hidden = true;
+      if (!drag) hide();
+      else ring.hidden = true;
       return;
     }
     const point = hit.point;
     const px =
-      (box.height * opts.radius * 0.001) /
-      (Math.tan(T.MathUtils.degToRad(camera.fov * 0.5)) *
-        -point.clone().applyMatrix4(camera.matrixWorldInverse).z);
+      opts.island || opts.tool === "inspect"
+        ? 11
+        : (box.height * opts.radius * 0.001) /
+          (Math.tan(T.MathUtils.degToRad(camera.fov * 0.5)) *
+            -point.clone().applyMatrix4(camera.matrixWorldInverse).z);
     ring.hidden = false;
     Object.assign(ring.style, {
       width: px + "px",
@@ -159,12 +177,30 @@ export function paintSurface(
       vertices: [a, b, c].map((i) => geo.getAttribute("point").getX(i)),
       bary: bary.toArray(),
     };
+    const tool = drag?.tool ?? brushTool(opts.tool, ev.shiftKey);
+    if (overlay) {
+      const count = overlay.stamp(
+        dab.vertices,
+        point,
+        { ...opts, tool },
+        !!drag,
+      );
+      hint.hidden = false;
+      hint.textContent =
+        (tool === "thaw" ? "Unfreeze" : tool[0].toUpperCase() + tool.slice(1)) +
+        " · " +
+        (count
+          ? count.toLocaleString() + (count === 1 ? " point" : " points")
+          : opts.island
+            ? "No editable points"
+            : "No editable points · Check radius and freeze");
+    }
     if (drag) {
       drag.hits.push(dab);
       drag.lastX = x;
       drag.lastY = y;
     }
-    return { point, dab, x, y };
+    return { point, dab, x, y, tool };
   }
   function down(ev: PointerEvent) {
     if (ev.button !== 0 || ev.altKey || drag) return;
@@ -200,6 +236,7 @@ export function paintSurface(
     ev.preventDefault();
     canvas.setPointerCapture(ev.pointerId);
     drag = {
+      tool: hit.tool,
       pointer: ev.pointerId,
       hits: [hit.dab],
       origin: hit.point,
@@ -211,7 +248,7 @@ export function paintSurface(
   }
   function move(ev: PointerEvent) {
     if (!drag && ev.buttons !== 0) {
-      ring.hidden = true;
+      hide();
       return;
     }
     if (drag && drag.pointer !== ev.pointerId) return;
@@ -221,7 +258,7 @@ export function paintSurface(
   function cancel() {
     const id = drag?.pointer;
     drag = undefined;
-    ring.hidden = true;
+    hide();
     ring.classList.remove("active");
     if (id !== undefined && canvas.hasPointerCapture(id))
       canvas.releasePointerCapture(id);
@@ -230,12 +267,12 @@ export function paintSurface(
     if (!drag || drag.pointer !== ev.pointerId) return;
     ev.stopImmediatePropagation();
     sample(ev);
-    const { hits, delta } = drag;
+    const { hits, delta, tool } = drag;
     cancel();
     run({
       type: "brush",
       id: item.id,
-      stroke: { ...opts, revision: item.revision, hits, delta },
+      stroke: { ...opts, tool, revision: item.revision, hits, delta },
     });
   }
   function key(ev: KeyboardEvent) {
@@ -245,7 +282,7 @@ export function paintSurface(
     }
   }
   function leave() {
-    if (!drag) ring.hidden = true;
+    if (!drag) hide();
   }
   const ac = new AbortController();
   const bind = { capture: true, signal: ac.signal };
@@ -253,6 +290,7 @@ export function paintSurface(
   canvas.addEventListener("pointermove", move, bind);
   canvas.addEventListener("pointerup", up, bind);
   canvas.addEventListener("pointerleave", leave, bind);
+  canvas.addEventListener("wheel", leave, bind);
   canvas.addEventListener("pointercancel", cancel, bind);
   canvas.addEventListener("lostpointercapture", cancel, bind);
   window.addEventListener("blur", cancel, bind);
@@ -261,6 +299,8 @@ export function paintSurface(
     ac.abort();
     cancel();
     ring.remove();
+    hint.remove();
+    overlay?.dispose();
     clear?.();
     draw();
   };

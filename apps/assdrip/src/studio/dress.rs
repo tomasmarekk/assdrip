@@ -167,6 +167,19 @@ impl Envelope {
         Ok(DVec3::new(out.x, y, out.y))
     }
 }
+// Keep the hem and the top edge fixed. A narrow collar should settle above
+// the shoulders before radial projection, without folding over itself.
+fn neckline_lift(t: f64, narrow: bool) -> f64 {
+    if !narrow {
+        return 0.;
+    }
+    let smooth = |v: f64| {
+        let v = v.clamp(0., 1.);
+        v * v * (3. - 2. * v)
+    };
+    0.024 * smooth((t - 0.8) / 0.13) * smooth((1. - t) / 0.07)
+}
+
 fn shape(
     env: &Envelope,
     mesh: &Mesh,
@@ -189,6 +202,13 @@ fn shape(
         return Err(invalid("No bodice found. Use manual placement."));
     }
     let centre = flat(min + max) * 0.5;
+    let (a, b) = bounds(
+        mesh.positions
+            .iter()
+            .copied()
+            .filter(|p| p.y >= hi.y - h * 0.035),
+    );
+    let narrow = b.x - a.x < (max.x - min.x) * 0.65;
     let scale = if align { env.height * 0.65 / h } else { 1. };
     let mut preliminary = Vec::with_capacity(mesh.positions.len());
     let mut required = vec![[0.0f64; SIDES]; RINGS + 1];
@@ -200,7 +220,8 @@ fn shape(
             ad_geometry::check(stop).map_err(author::failure)?;
         }
         let y = if align {
-            env.floor + env.height * 0.876 + (p.y - hi.y) * scale
+            let lift = neckline_lift((p.y - lo.y) / h, narrow);
+            env.floor + env.height * (0.876 + lift) + (p.y - hi.y) * scale
         } else {
             p.y
         };
@@ -254,8 +275,11 @@ fn shape(
             // Keep sleeveless openings close to the ribs as the arms swing down.
             let fraction = (y - env.floor) / env.height;
             let armhole = (1. - ((fraction - 0.735) / 0.065).powi(2)).max(0.).powi(2);
-            let side = off.normalize().x.abs().powi(4);
-            out.x -= env.height * 0.003 * armhole * side * off.x.signum();
+            let dir = off.normalize();
+            let side = dir.x.abs().powi(3);
+            // Give the swinging arm room along the back of the opening too.
+            let back = (-dir.y * 1.8).clamp(0., 1.);
+            out.x -= env.height * (0.0035 + 0.0020 * back) * armhole * side * dir.x.signum();
             DVec3::new(out.x, y, out.y)
         })
         .collect())
@@ -403,7 +427,7 @@ pub(super) fn resize(
     let sx = factor(xs);
     let sz = factor(zs);
     let shift = depth.iter().map(|(x, y)| y - x * sz).sum::<f64>() / depth.len() as f64;
-    let next: Vec<_> = mesh
+    let mut next: Vec<_> = mesh
         .positions
         .iter()
         .map(|p| {
@@ -415,14 +439,26 @@ pub(super) fn resize(
         })
         .collect();
     let mut scan = Scanner::new(&to.body, mesh, 0.002, stop).map_err(author::failure)?;
-    let check = scan
-        .measure(to.body.positions.clone(), next.clone(), stop)
-        .map_err(author::failure)?;
-    if check.crossings != 0 {
-        return Err(invalid(format!(
-            "{} body crossings after resizing. Kept the original wardrobe.",
-            check.crossings
-        )));
+    // Narrow armholes can need a few extra millimetres after changing
+    // proportions. Try a bounded allowance on the whole outline. Each
+    // candidate remains affine, preserving overlapping trim and UV seams.
+    for step in 0..=3 {
+        let check = scan
+            .measure(to.body.positions.clone(), next.clone(), stop)
+            .map_err(author::failure)?;
+        if check.crossings == 0 {
+            break;
+        }
+        if step == 3 {
+            return Err(invalid(format!(
+                "{} body crossings after resizing. Kept the original wardrobe.",
+                check.crossings
+            )));
+        }
+        for p in &mut next {
+            p.x += (p.x - b.centre.x) * 0.01;
+            p.z += (p.z - b.centre.y) * 0.01;
+        }
     }
     mesh.positions = next;
     ad_import::refresh_basis(source, mesh)?;
@@ -432,6 +468,21 @@ pub(super) fn resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn narrow_neckline_clears_the_shoulders_without_inverting_vertical_order() {
+        for narrow in [false, true] {
+            let y = |t| 0.65 * t + neckline_lift(t, narrow);
+            assert_eq!(y(0.), 0.);
+            assert_eq!(y(0.8), 0.65 * 0.8);
+            assert_eq!(y(1.), 0.65);
+            assert_eq!(y(0.93) > 0.65 * 0.93, narrow);
+            for i in 1..=1000 {
+                let t = f64::from(i) / 1000.;
+                assert!(y(t) > y(t - 0.001));
+            }
+        }
+    }
+
     #[test]
     fn flared_silhouette_does_not_depend_on_the_filename_or_origin() {
         let mut points = vec![

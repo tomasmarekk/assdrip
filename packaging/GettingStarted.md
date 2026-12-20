@@ -19,7 +19,7 @@ For a large collection, position each piece first. **Transfer missing weights** 
 
 Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.
 
-**Surface** follows connected fabric. Choose **Through layers** to reach separate pieces of trim and folds within the brush on the selected garment. Watch the far side when using a large brush.
+**Surface** follows connected fabric. Choose **Through layers** to reach separate pieces of trim and folds within the brush on the selected garment. **Connected part** selects an entire connected piece at the first click, regardless of radius. Check the highlighted points and count before applying, including any hidden folds. Hold Shift when starting a stroke to switch between Inflate and Deflate, Freeze and Unfreeze, Add and Subtract, or Pin and Loosen. Esc cancels the stroke.
 
 After weight transfer, open **Weights**. Click the garment with **Inspect** to see how much each bone influences that point. Choose a bone to set, add or subtract weights. The color scale runs from blue at zero influence to red at full influence. Blend smooths all influences in the patch. Release to apply one stroke. Esc cancels an active stroke. Ctrl+Z and Ctrl+Shift+Z undo and redo. Replay the motion and scan again after editing.
 

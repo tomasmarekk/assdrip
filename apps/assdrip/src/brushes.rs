@@ -745,6 +745,8 @@ pub(crate) struct Dab {
 pub(crate) struct StudioStroke {
     #[serde(default)]
     through: bool,
+    #[serde(default)]
+    island: bool,
     revision: u64,
     tool: String,
     radius: f64,
@@ -808,6 +810,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         || !(0.1..=25.).contains(&request.amount)
         || !(0.0..=1.).contains(&request.weight)
         || !(1..=1024).contains(&request.hits.len())
+        || (request.island && (request.through || request.hits.len() != 1))
         || !delta.is_finite()
         || delta.length() > 0.5
     {
@@ -872,6 +875,17 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             depth: 0.,
         });
         let radius = request.radius * 0.001;
+        if request.island {
+            // Use the original point IDs. Do not join touching panels or
+            // split connected pieces at render seams or material changes.
+            let mut queue = vec![hit.vertices[0] as usize];
+            while let Some(i) = queue.pop() {
+                if samples.insert(i, (1.0, false)).is_none() {
+                    queue.extend_from_slice(patch.neighbors(i).unwrap_or_default());
+                }
+            }
+            continue;
+        }
         if request.through {
             // Deliberately opt in. This can affect both sides of a fold or
             // coincident trim, but never changes connectivity or UVs.
@@ -891,6 +905,11 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             sample.0 = sample.0.max(strength);
         }
     }
+    if samples.is_empty() {
+        return Ok(
+            "No points in reach. Increase the brush radius or choose Connected part.".into(),
+        );
+    }
     if matches!(request.tool.as_str(), "loosen" | "pin") {
         if mesh.skin.bones == 0 {
             return Err(error("Transfer weights before painting movement."));
@@ -908,6 +927,11 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
                 let old = f64::from(mask[i]);
                 mask[i] = (old + (target - old) * falloff).round() as u8;
             }
+        }
+        if mask == layout.movement.as_ref()
+            || (layout.movement.is_empty() && mask.iter().all(|&v| v == 0))
+        {
+            return Ok("No change to the movement map.".into());
         }
         set_movement(s, mask);
         return Ok(String::new());
@@ -1012,16 +1036,17 @@ mod tests {
     fn brush_reach_can_cross_disconnected_panels_only_on_request() -> Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../internal_docs/examples/import/panel.obj");
-        for through in [false, true] {
+        for (through, island) in [(false, false), (true, false), (false, true)] {
             let mut s = Scene::import(&path, None)?;
             let mesh = s.garment().unwrap();
             let badge = mesh.faces.last().unwrap().vertices;
             let panel = mesh.faces[2].vertices[2].0 as usize;
             let request = StudioStroke {
                 through,
+                island,
                 revision: s.edit.as_ref().unwrap().history.revision.0,
                 tool: "freeze".into(),
-                radius: 250.,
+                radius: if island { 1. } else { 250. },
                 amount: 1.,
                 bone: 0,
                 weight: 0.5,
@@ -1031,8 +1056,19 @@ mod tests {
                     bary: [0., 0.5, 0.5],
                 }],
             };
+            if island {
+                let mut invalid = request.clone();
+                invalid.through = true;
+                assert!(apply_stroke(&mut s, invalid).is_err());
+                let mut multiple = request.clone();
+                multiple.hits.push(multiple.hits[0].clone());
+                assert!(apply_stroke(&mut s, multiple).is_err());
+            }
             apply_stroke(&mut s, request)?;
             let frozen = &s.edit.as_ref().unwrap().history.current.frozen;
+            if island {
+                assert_eq!(frozen.len(), 4, "both triangles of the badge");
+            }
             assert!(frozen.contains(&(badge[1].0 as usize)));
             assert_eq!(frozen.contains(&panel), through);
         }
@@ -1054,6 +1090,7 @@ mod tests {
             .map(|v| v.0);
         let request = |rev, tool: &str| StudioStroke {
             through: false,
+            island: false,
             revision: rev,
             tool: tool.into(),
             radius: 20.,
@@ -1135,6 +1172,7 @@ mod tests {
         };
         let mut stroke = StudioStroke {
             through: true,
+            island: false,
             revision: s.edit.as_ref().unwrap().history.revision.0,
             tool: "target".into(),
             radius: 10.,
