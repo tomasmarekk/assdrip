@@ -68,7 +68,8 @@ def _prepare(source, origin):
         before = measures()
         params = unreal.MetaHumanGeometryExportParams()
         params.full_body_skeletal_mesh = True
-        params.body_skeletal_mesh = False
+        # Keep Body alongside Full Body for an independent UV comparison.
+        params.body_skeletal_mesh = True
         params.head_skeletal_mesh = False
         params.overwrite_existing_assets = False
         params.project_path = root + "/Source"
@@ -79,6 +80,9 @@ def _prepare(source, origin):
         if sub.is_object_added_for_editing(copy):
             sub.remove_object_to_edit(copy)
     mesh_path = root + "/Source/" + copy.get_name() + "_FullBody"
+    standalone = unreal.load_asset(root + "/Source/" + copy.get_name() + "_Body")
+    if isinstance(standalone, unreal.SkeletalMesh):
+        _save(standalone, root)
     mesh = unreal.load_asset(mesh_path)
     if not isinstance(mesh, unreal.SkeletalMesh):
         raise RuntimeError("Full Body export is missing in " + root)

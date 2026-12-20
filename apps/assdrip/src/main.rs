@@ -3,6 +3,7 @@ mod brushes;
 mod bundle;
 mod export;
 mod library;
+mod mask;
 mod matching;
 mod placement;
 mod project;
@@ -133,11 +134,17 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let mask_file = if args.next_if(|s| s == "--body-mask").is_some() {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
     let output = if args.next_if(|s| s == "--save-project").is_some() {
         args.next().map(PathBuf::from)
     } else {
         None
     };
+    let show_mask = args.next_if(|s| s == "--show-mask").is_some();
     let scan = args.next_if(|s| s == "--scan").is_some();
     let capture = if args.next().is_some_and(|s| s == "--snapshot") {
         args.next().map(PathBuf::from)
@@ -317,6 +324,9 @@ fn main() -> eframe::Result {
                     app.add_clip(&entry.path.clone())?;
                 }
             }
+            if let Some(path) = mask_file {
+                mask::import(app.scene.as_mut().ok_or("Select a scene")?, &path)?;
+            }
             if let Some(folder) = output {
                 let snapshot = app
                     .scene
@@ -338,6 +348,13 @@ fn main() -> eframe::Result {
                 let scene = app.scene.as_mut().ok_or("No scene")?;
                 scene.seek(frame_index)?;
                 app.camera = scene.camera();
+            }
+            if show_mask {
+                app.scene
+                    .as_mut()
+                    .ok_or("Select a scene")?
+                    .mask
+                    .open_editor();
             }
             if scan {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
@@ -578,6 +595,7 @@ impl Editor {
         });
         scan::controls(ui, s, &mut self.camera, &mut self.playing, &mut self.marker);
         if s.edit.is_some() {
+            mask::controls(ui, s);
             matching::controls(ui, s);
             author::controls(ui, s);
             if s.clip.is_none() {

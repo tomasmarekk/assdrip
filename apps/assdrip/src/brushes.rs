@@ -312,8 +312,10 @@ impl View {
         let hit = brush::pick(&s.garment()?.faces, points, near, dir)?;
         if s.body_visible
             && let Some(p) = &s.profile
-            && brush::pick(&p.body.faces, &s.body_points, near, dir)
-                .is_some_and(|x| x.depth < hit.depth - 1e-6)
+            && brush::pick_visible(&p.body.faces, &s.body_points, near, dir, |i| {
+                !s.mask.hidden(i)
+            })
+            .is_some_and(|x| x.depth < hit.depth - 1e-6)
         {
             return None;
         }

@@ -82,6 +82,43 @@ def _slug(name):
     return name
 
 
+def _check_body_uv(profile, raw):
+    """Compare every UV corner of the native Body with the Full Body tile."""
+    source = profile["source_mesh"].split(".")[0]
+    require(profile["mask_uv"] == 0 and source.startswith("/Game/AssDripLab/Profiles/")
+            and source.endswith("_FullBody"), "Body masks require a paired Full Body capture")
+    path = source.removesuffix("_FullBody") + "_Body"
+    require(assets.does_asset_exist(path), "No matching Body. Recapture the character to use a mask.")
+    standalone = unreal.load_asset(path)
+    require(isinstance(standalone, unreal.SkeletalMesh) and
+            standalone.get_outermost() not in unreal.EditorLoadingAndSavingUtils.get_dirty_content_packages(),
+            "Save the matching Body before checking UVs")
+    opts = unreal.GeometryScriptCopyMeshFromAssetOptions()
+    opts.apply_build_settings = False
+    opts.request_tangents = False
+    lod = unreal.GeometryScriptMeshReadLOD()
+    lod.lod_index = 0
+    lod.lod_type = unreal.GeometryScriptLODType.SOURCE_MODEL
+    body, result = unreal.GeometryScript_AssetUtils.copy_mesh_from_skeletal_mesh(
+        standalone, unreal.DynamicMesh(), opts, lod)
+    require(result == unreal.GeometryScriptOutcomePins.SUCCESS, "Cannot read Body LOD0")
+    v, f, u = struct.unpack_from("<3I", raw, 4)
+    stride = 4 * (7 + 2 * u)
+    start = 32 + 24*v + 16*f
+    index = 0
+    for i in range(f):
+        offset = start + i * stride * 3 + 28
+        tri = tuple(struct.unpack_from("<2f", raw, offset+j*stride) for j in range(3))
+        if not all(1 <= x < 2 and 0 <= y < 1 for x, y in tri):
+            continue
+        a, b, c, ok = body.get_triangle_u_vs(0, index)
+        require(ok and tri == ((a.x, a.y), (b.x, b.y), (c.x, c.y)),
+                "Full Body and Body UVs disagree at triangle " + str(index))
+        index += 1
+    require(index > 0 and index == body.get_triangle_count(), "Incomplete Body UV correspondence")
+    return dict(body=path, channel=0, tile=1002, matched_triangles=index)
+
+
 def validate_trial(job_id):
     require(re.fullmatch("[a-f0-9]{32}", job_id), "Invalid job id")
     root = bridge._saved()
@@ -89,7 +126,7 @@ def validate_trial(job_id):
     require(folder.resolve() == root.resolve() / "jobs" / job_id, "Job left its assigned directory")
     raw = _read(folder, "manifest.json", 16 << 20)
     job = decode(raw)
-    validate_keys(job, "format job_id build_id garment_slug revision mode origin project_id engine engine_build adapter_major sources tests materials authoring_sha256".split())
+    validate_keys(job, "format job_id build_id garment_slug revision mode origin project_id engine engine_build adapter_major sources tests materials authoring_sha256".split(), ["mask"])
     require(job["format"] == "assdrip.job/1" and job["mode"] == "parametric" and job["origin"] == "ue"
             and job["job_id"] == job_id and re.fullmatch("B_[0-9a-f]{16}", job["build_id"])
             and re.fullmatch("[0-9a-f]{64}", job["authoring_sha256"])
@@ -108,7 +145,7 @@ def validate_trial(job_id):
     profile = decode(_payload(folder, source["profile"], "profile.json", 16 << 20))
     require(profile["origin"] == "ue" and profile["to_d"] == [.01,0,0,0,0,0,.01,0,0,.01,0,0,0,0,0,1],
             "Unsupported capture basis")
-    _payload(folder, profile["mesh"], "body.admesh", 512 << 20)
+    body_bytes = _payload(folder, profile["mesh"], "body.admesh", 512 << 20)
     clip = decode(_payload(folder, job["tests"][0], "motion.json", 16 << 20))
     require(clip["profile_sha256"] == source["profile"]["sha256"] and clip["source"] == "ue_sequence",
             "Wrong motion source")
@@ -132,8 +169,16 @@ def validate_trial(job_id):
     counts = _static(data, len(mats))
     _, current, receipt, body = bridge._current_source(profile["profile_id"])
     require(receipt["profile"] == source["profile"] and profile == current, "Profile identity changed")
+    mask_info = None
+    if "mask" in job:
+        require(probe["capabilities"]["mask"] in ("available", "proven"), "Body masks unavailable")
+        png = _payload(folder, job["mask"], "body-mask.png", 4 << 20)
+        require(png[:8] == b"\x89PNG\r\n\x1a\n" and struct.unpack_from(">IIBB",png,16) == (1024,1024,8,0),
+                "Expected a 1024x1024 grayscale body mask")
+        mask_info = _check_body_uv(profile, body_bytes)
+        textures["Body","mask"] = png
     return dict(job=job, folder=folder, manifest_sha256=hashlib.sha256(raw).hexdigest(), body=body,
-                data=data, textures=textures, counts=counts, dest=f"/Game/AssDrip/Builds/{slug}/{build}")
+                data=data, textures=textures, mask_info=mask_info, counts=counts, dest=f"/Game/AssDrip/Builds/{slug}/{build}")
 
 
 assets = unreal.EditorAssetLibrary
@@ -165,7 +210,7 @@ def _texture(trial, index, role):
     if role == "normal_y_plus":
         texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_NORMALMAP)
         texture.set_editor_property("flip_green_channel", True)
-    elif role == "orm":
+    elif role in ("orm", "mask"):
         texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_MASKS)
     else:
         texture.set_editor_property("compression_settings", unreal.TextureCompressionSettings.TC_DEFAULT)
@@ -345,6 +390,17 @@ def wardrobe(trial):
     require(item.get_editor_property("principal_asset").load_synchronous() == trial["outfit"],
             "Wardrobe principal asset mismatch")
     require(isinstance(item.get_pipeline(),unreal.MetaHumanOutfitPipeline), "Missing outfit pipeline")
+    if trial["mask_info"]:
+        editor = item.get_pipeline().get_editor_property("editor_pipeline")
+        require(isinstance(editor,unreal.MetaHumanOutfitEditorPipeline), "Missing mask pipeline")
+        mask = _texture(trial, "Body", "mask")
+        require(not mask.get_editor_property("srgb"), "Body mask is not linear")
+        face_map = unreal.HiddenFaceMapTexture()
+        face_map.set_editor_property("texture", mask)
+        editor.set_editor_property("body_hidden_face_map_texture", face_map)
+        require(editor.get_editor_property("body_hidden_face_map_texture").get_editor_property("texture") == mask,
+                "Body mask binding failed")
+        trial["mask_info"]["texture"] = mask.get_path_name()
     return _save(trial,item,"WI")
 
 
@@ -378,12 +434,15 @@ def stage_result(trial):
         links[package] = sorted(str(x) for x in deps)
     for src, dst in (("WI","OA"),("OA","CA"),("CA","SM")):
         require(packages[dst] in links[packages[src]],"Missing native dependency")
+    if trial["mask_info"]:
+        mask_package = trial["mask_info"]["texture"].split(".")[0]
+        require(mask_package in links[packages["WI"]], "Wardrobe item did not retain the body mask")
     require(not any(dep.startswith("/Script/AssDrip") or dep.startswith("/AssDripEditor/") for deps in links.values() for dep in deps),
             "Native asset depends on the bridge")
     summary = dict(source_vertices=trial["counts"][0],source_triangles=trial["counts"][1],
                    cloth=trial["journal"]["CA"],outfit=trial["journal"]["OA"],
                    pipeline=pipeline.get_class().get_name(),editor_pipeline=editor.get_class().get_name(),
-                   links=links)
+                   links=links, body_mask=trial["mask_info"])
     return _result(trial,"staged",summary,"AD_REVIEW","Check the transferred weights, garment fit, resize, assembly and independent reuse.")
 
 
@@ -395,7 +454,7 @@ def _result(trial, state, summary, code, message):
     bridge._write(evidence,summary)
     result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
     checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
-    checks.update(profile_match="pass",mask="not_applicable",lod="not_applicable")
+    checks.update(profile_match="pass",mask="not_run" if "mask" in job else "not_applicable",lod="not_applicable")
     result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.0.0",
                   status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
                   issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])

@@ -153,6 +153,20 @@ pub fn stage_test(
             return Err(Error::new("AD_CAPABILITY", capability));
         }
     }
+    let mask_data = if s.layout.body_mask.is_empty() {
+        None
+    } else {
+        if !matches!(
+            probe["capabilities"]["mask"].as_str(),
+            Some("available" | "proven")
+        ) {
+            return Err(Error::new(
+                "AD_CAPABILITY",
+                "The paired editor cannot apply a body mask. Use the matching plugin and refresh the project check.",
+            ));
+        }
+        Some(crate::mask::encode(p, &s.layout.body_mask)?)
+    };
     let captures = base.join("Captures");
     check_entry(&captures)?;
     let cap = captures.join(
@@ -218,13 +232,16 @@ pub fn stage_test(
     write_mesh(&mut data, &garment)?;
     let lod = put(&temp, "garment.admesh", &data)?;
     let table = materials(&temp, d)?;
-    let meta = json!({
+    let mut meta = json!({
         "format":"assdrip.job/1","job_id":job,"build_id":build,"garment_slug":slug,
         "mode":"parametric","origin":"ue","revision":s.revision.0,"adapter_major":1,
         "engine":probe["engine"],"engine_build":probe["engine_build"],"project_id":probe["project_id"],
         "authoring_sha256":sha256(&original),"sources":[{"profile":body,"lods":[lod]}],
         "materials":table,"tests":[clip]
     });
+    if let Some(data) = mask_data {
+        meta["mask"] = put(&temp, "body-mask.png", &data)?;
+    }
     let encoded = serde_json::to_vec(&meta).map_err(error)?;
     Kind::Job.validate(&meta)?;
     put(&temp, "manifest.json", &encoded)?;

@@ -14,10 +14,22 @@ pub struct Contact {
 }
 
 pub fn pick(faces: &[Face], points: &[DVec3], origin: DVec3, dir: DVec3) -> Option<Contact> {
+    pick_visible(faces, points, origin, dir, |_| true)
+}
+pub fn pick_visible(
+    faces: &[Face],
+    points: &[DVec3],
+    origin: DVec3,
+    dir: DVec3,
+    visible: impl Fn(usize) -> bool,
+) -> Option<Contact> {
     let dir = dir.try_normalize()?;
     let mut closest = f64::INFINITY;
     let mut result = None;
     for (face, f) in faces.iter().enumerate() {
+        if !visible(face) {
+            continue;
+        }
         let [a, b, c] = triangle(f, points);
         let normal = (b - a).cross(c - a);
         let signed = normal.dot(dir);

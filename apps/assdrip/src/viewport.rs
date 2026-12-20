@@ -274,6 +274,13 @@ impl Renderer {
                         .collect::<Vec<_>>()
                 });
             for (fi, f) in mesh.faces.iter().enumerate() {
+                if !textured
+                    && scene.edit.is_some()
+                    && scene.garment_visible
+                    && scene.mask.hidden(fi)
+                {
+                    continue;
+                }
                 let slot = f.slot as usize;
                 let batch = if textured { 1 + slot } else { 0 };
                 let (color, r, m) = draft.filter(|_| textured).map_or_else(

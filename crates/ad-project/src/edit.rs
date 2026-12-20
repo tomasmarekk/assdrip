@@ -48,6 +48,9 @@ impl Placement {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    /// Black spans in the 1024 x 1024 body UV tile. [row, start, end), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub body_mask: Vec<[u16; 3]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub pose: std::collections::BTreeMap<u32, [f64; 3]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
@@ -65,6 +68,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(count: usize) -> Self {
         Self {
+            body_mask: vec![],
             pose: Default::default(),
             frozen: Default::default(),
             weight_locks: vec![],
@@ -76,10 +80,20 @@ impl Layout {
         }
     }
     pub fn valid(&self, count: usize) -> bool {
-        self.pose
-            .values()
-            .flatten()
-            .all(|v| v.is_finite() && v.abs() <= 180.)
+        self.body_mask.len() <= 32768
+            && self
+                .body_mask
+                .iter()
+                .all(|&[y, a, b]| y < 1024 && a < b && b <= 1024)
+            && self
+                .body_mask
+                .windows(2)
+                .all(|p| p[0][0] < p[1][0] || (p[0][0] == p[1][0] && p[0][2] < p[1][1]))
+            && self
+                .pose
+                .values()
+                .flatten()
+                .all(|v| v.is_finite() && v.abs() <= 180.)
             && self.parts.len() == count
             && (0.0..=100.0).contains(&self.gap_mm)
             && self.parts.iter().chain([&self.placement]).all(|p| {
@@ -161,6 +175,20 @@ impl History {
         if let Some(old) = self.pending.take() {
             self.current = old;
         }
+    }
+    pub fn can_undo_mask(&self) -> bool {
+        self.pending.is_none()
+            && self
+                .undo
+                .last()
+                .is_some_and(|prev| prev.body_mask != self.current.body_mask)
+    }
+    pub fn can_redo_mask(&self) -> bool {
+        self.pending.is_none()
+            && self
+                .redo
+                .last()
+                .is_some_and(|next| next.body_mask != self.current.body_mask)
     }
     pub fn undo(&mut self) {
         self.cancel();

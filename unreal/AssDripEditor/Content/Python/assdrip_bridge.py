@@ -64,6 +64,8 @@ def probe():
         "profile": ["AssDripCapture.capture_body", "MetaHumanCharacterExportBlueprintLibrary.export_geometry"],
         "clip": ["AnimPoseExtensions.get_anim_pose_at_time", "AnimPoseExtensions.get_bone_pose"],
         "wardrobe": ["MetaHumanWardrobeItem"],
+        "mask": ["HiddenFaceMapTexture", "MetaHumanOutfitEditorPipeline",
+                 "GeometryScript_AssetUtils.copy_mesh_from_skeletal_mesh", "DynamicMesh.get_triangle_u_vs"],
         "dataflow": ["DataflowScriptingSubsystem"],
         "parametric_wi": ["MetaHumanOutfitEditorPipeline", "ChaosOutfitAsset", "ChaosClothAsset"],
         "assembly": ["MetaHumanCharacterEditorSubsystem.can_build_meta_human"],

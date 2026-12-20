@@ -12,6 +12,7 @@ impl Scene {
             layout.solved = None;
             layout.weight_locks.clear();
             layout.pose.clear();
+            layout.body_mask.clear();
             garment.history = ad_project::edit::History::new(layout, ad_domain::Revision(0));
             garment.save = project::SaveState::new(ad_project::storage::new_item_id());
             garment.linked_clip = None;

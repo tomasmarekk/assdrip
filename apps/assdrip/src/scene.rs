@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub mask: crate::mask::Panel,
     pub matching: crate::matching::Panel,
     pub audit: crate::scan::Audit,
     pub brushes: crate::brushes::Brushes,
@@ -183,6 +184,7 @@ impl Scene {
         let mut scene = Self {
             audit: Default::default(),
             matching: Default::default(),
+            mask: Default::default(),
             work: Default::default(),
             brushes: Default::default(),
             profile,
