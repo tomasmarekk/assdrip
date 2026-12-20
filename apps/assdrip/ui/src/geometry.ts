@@ -1,4 +1,5 @@
 import * as T from "three";
+import { samplePose } from "./playback";
 import { buffer, type Piece, type Clip } from "./api";
 
 function floats(
@@ -34,16 +35,7 @@ export class Pose {
   sample(frame: number | null) {
     this.enabled.value = frame !== null && this.keys !== null;
     if (frame === null || !this.keys || !this.clip) return;
-    const i = Math.floor(frame),
-      t = frame - i,
-      n = this.values.length;
-    const a = i * n,
-      b = Math.min(this.clip.frames - 1, i + 1) * n;
-    // Interpolate LBS results directly. At discrete frame indices use the exact sample.
-    if (t === 0) this.values.set(this.keys.subarray(a, a + n));
-    else
-      for (let j = 0; j < n; j++)
-        this.values[j] = this.keys[a + j] * (1 - t) + this.keys[b + j] * t;
+    samplePose(this.values, this.keys, frame);
     this.matrix.needsUpdate = true;
   }
   dispose() {
@@ -352,9 +344,13 @@ export async function makeMesh(
   });
   skin(depth, pose, weights, false);
   mesh.customDepthMaterial = depth;
+  let bytes = data.byteLength + table.byteLength;
+  for (const t of textures.values())
+    bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
     table,
+    bytes,
     dispose() {
       mesh.removeFromParent();
       geometry.dispose();

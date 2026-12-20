@@ -4,6 +4,7 @@ import type { Action, Piece } from "./api";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
+import { trimPreviews } from "./playback";
 
 export type Time = {
   frame: number;
@@ -22,7 +23,10 @@ export class Viewport {
     new T.ShadowMaterial({ opacity: 0.34 }),
   );
   private light = new T.DirectionalLight(0xfff3e7, 2.2);
-  private layers = new Map<string, Layer & { revision: number }>();
+  private layers = new Map<
+    string,
+    Layer & { revision: number; lastShown: number }
+  >();
   private pose = new Pose(0);
   private profile = "";
   private motion = "";
@@ -119,12 +123,7 @@ export class Viewport {
       this.seek(null);
     }
     const items = new Map(state.pieces.map((p) => [p.id, p]));
-    for (const [id, layer] of this.layers) {
-      if (id !== "body" && !items.has(id)) {
-        layer.dispose();
-        this.layers.delete(id);
-      }
-    }
+    trimPreviews(this.layers, items);
     const motion = state.clip ? JSON.stringify(state.clip) : "";
     if (changed || this.motion !== motion) {
       const samples = state.clip
@@ -141,6 +140,7 @@ export class Viewport {
       const before = this.layers.get(id);
       if (before && before.revision === revision) {
         before.mesh.visible = p?.visible ?? this.visibility;
+        if (before.mesh.visible) before.lastShown = gen;
         continue;
       }
       if (p && !p.visible) {
@@ -155,7 +155,7 @@ export class Viewport {
       before?.dispose();
       next.mesh.visible = p?.visible ?? this.visibility;
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
-      this.layers.set(id, { ...next, revision });
+      this.layers.set(id, { ...next, revision, lastShown: gen });
       this.scene.add(next.mesh);
     }
     const body = this.layers.get("body")?.mesh.geometry.boundingBox;
@@ -262,6 +262,7 @@ export class Viewport {
     }
     if (this.time.frame >= this.pose.clip.frames - 1) this.time.frame = 0;
     this.time.playing = true;
+    this.time.rate = 0;
     this.time.reference = false;
     this.last = this.statsStart = performance.now();
     this.ticks = 0;
