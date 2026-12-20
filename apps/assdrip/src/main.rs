@@ -12,6 +12,7 @@ mod matching;
 mod placement;
 mod project;
 mod refine;
+mod region;
 mod scan;
 mod scene;
 mod sizes;
@@ -164,6 +165,17 @@ fn main() -> eframe::Result {
         })
     });
     let fit = args.next_if(|s| s == "--fit").is_some();
+    let island = args.next_if(|s| s == "--fit-island").map(|_| {
+        args.next()
+            .and_then(|v| v.to_str()?.parse::<usize>().ok())
+            .unwrap_or(usize::MAX)
+    });
+    let zone = args.next_if(|s| s == "--fit-zone").map(|_| {
+        args.next()
+            .and_then(|v| v.into_string().ok())
+            .unwrap_or_default()
+    });
+    let local_fit = island.is_some() || zone.is_some();
     let transfer = if args.next_if(|s| s == "--transfer").is_some() {
         Some(
             args.next()
@@ -368,6 +380,7 @@ fn main() -> eframe::Result {
                 || !links.is_empty()
                 || !anchors.is_empty()
                 || fit
+                || local_fit
                 || fit_controls.is_some()
                 || transfer.is_some()
                 || matching_file.is_some()
@@ -411,7 +424,7 @@ fn main() -> eframe::Result {
                     g.history.begin();
                     g.history.current.pose = edits;
                     g.history.commit();
-                    if fit || transfer.is_some() {
+                    if fit || local_fit || transfer.is_some() {
                         author::batch(
                             scene,
                             author::Operation::Bind {
@@ -435,7 +448,29 @@ fn main() -> eframe::Result {
                     h.current.smoothing = smoothing;
                     h.commit();
                 }
-                if fit {
+                if local_fit {
+                    if fit {
+                        return Err("Choose either --fit or a local fit.".into());
+                    }
+                    let branch = if let Some(name) = zone {
+                        let rig = &scene.profile.as_ref().ok_or("Choose a body profile")?.rig.0;
+                        let i = rig
+                            .iter()
+                            .position(|b| b.name == name)
+                            .ok_or("Unknown --fit-zone bone")?;
+                        Some(ad_domain::BoneId(i as u32))
+                    } else {
+                        None
+                    };
+                    author::batch(
+                        scene,
+                        author::Operation::FitRegion(region::Region {
+                            seed: island,
+                            branch,
+                            faces: None,
+                        }),
+                    )?;
+                } else if fit {
                     author::batch(scene, author::Operation::Fit)?;
                 }
                 if let Some(distance_mm) = transfer {

@@ -259,7 +259,7 @@ pub fn convert(
     mesh: &mut ad_domain::Mesh,
     distance_mm: f64,
     stop: &std::sync::atomic::AtomicBool,
-) -> Result<String> {
+) -> Result<(String, Option<usize>)> {
     let globals = pose::globals(&profile.rig, &layout.pose).map_err(pose_error)?;
     let body = pose::posed_body(&profile.body, &profile.rig, &globals).map_err(pose_error)?;
     let limit = profile.meta["max_garment_influences"]
@@ -286,11 +286,15 @@ pub fn convert(
         )),
         other => pose_error(other),
     })?;
+    let (contacts, focus) = author::check_shape(mesh, &rest.positions, stop)?;
     mesh.positions = rest.positions;
-    Ok(format!(
-        "{} provisional weights interpolated · max replay error {:.6} mm. Check in bind before fitting.",
-        tx.interpolated.len(),
-        rest.max_error_mm
+    Ok((
+        format!(
+            "{} provisional weights interpolated · max replay error {:.6} mm. {contacts}",
+            tx.interpolated.len(),
+            rest.max_error_mm
+        ),
+        focus,
     ))
 }
 

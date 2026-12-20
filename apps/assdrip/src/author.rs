@@ -12,6 +12,7 @@ use std::sync::{
 pub enum Operation {
     Inspect,
     Fit,
+    FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
     Bind {
         distance_mm: f64,
@@ -96,15 +97,25 @@ impl Request {
                 refine::propose(&profile, &clip, &mut mesh, &self.layout, stop)?,
                 None,
             ),
-            Operation::Fit => {
+            op @ (Operation::Fit | Operation::FitRegion(_)) => {
                 let surface = Surface::build(&profile.body, stop).map_err(failure)?;
+                let local = matches!(op, Operation::FitRegion(_));
+                let region::Selection { locked, label } = match op {
+                    Operation::FitRegion(region) => {
+                        region.select(&mesh, &profile, &surface, &self.layout.frozen, stop)?
+                    }
+                    _ => region::Selection {
+                        locked: (0..mesh.positions.len())
+                            .map(|i| self.layout.frozen.contains(&i))
+                            .collect(),
+                        label: String::new(),
+                    },
+                };
                 let fit = ad_geometry::fit_with_controls(
                     &surface,
                     &mesh,
                     self.layout.gap_mm / 1000.,
-                    &(0..mesh.positions.len())
-                        .map(|i| self.layout.frozen.contains(&i))
-                        .collect::<Vec<_>>(),
+                    &locked,
                     self.layout.retention,
                     self.layout.smoothing,
                     stop,
@@ -125,10 +136,30 @@ impl Request {
                     .measure(profile.body.positions.clone(), fit.points.clone(), stop)
                     .map_err(failure)?;
                 mesh.positions = fit.points;
-                mesh.skin = self.source.mesh.skin.clone();
+                if !local {
+                    mesh.skin = self.source.mesh.skin.clone();
+                }
+                let next = if mesh.skin.bones > 0 {
+                    "Weights kept. Check motion again."
+                } else {
+                    "Transfer weights after fitting."
+                };
+                let mut detail = String::new();
+                if let Some(i) = r.worst_vertex {
+                    let reason = if self.layout.frozen.contains(&i) {
+                        "frozen"
+                    } else if locked[i] {
+                        "outside region"
+                    } else if r.steps == 20 {
+                        "iteration limit"
+                    } else {
+                        "correction stalled or blocked by shape constraints"
+                    };
+                    detail = format!(" Worst V{i} · {reason}.");
+                }
                 (
                     format!(
-                        "{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.\nBody crossings {} → {}\nSample depth {:.2} → {:.2} mm\nMinimum gap {:.2} → {:.2} mm\nBind self-intersections {} → {}. Transfer weights after fitting.",
+                        "{label}{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.{detail}\nBody crossings {} → {}\nSample depth {:.2} → {:.2} mm\nMinimum gap {:.2} → {:.2} mm\nBind self-intersections {} → {}. {next}",
                         r.steps,
                         r.unresolved,
                         r.locked,
@@ -154,9 +185,7 @@ impl Request {
                         "Start with an unweighted garment and a matching pose.",
                     ));
                 }
-                let info =
-                    crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?;
-                (info, None)
+                crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?
             }
             Operation::Transfer { distance_mm, pin } => {
                 let mut pinned = std::collections::BTreeMap::new();
@@ -225,6 +254,26 @@ impl Request {
         })
     }
 }
+pub(super) fn check_shape(
+    mesh: &Mesh,
+    points: &[glam::DVec3],
+    stop: &AtomicBool,
+) -> Result<(String, Option<usize>)> {
+    let mut guard = ad_geometry::contact::SelfGuard::new(mesh, stop).map_err(failure)?;
+    let mut affected = vec![false; mesh.positions.len()];
+    let total = guard
+        .check_positions(points, &mut affected, stop)
+        .map_err(failure)?;
+    let first = affected.iter().position(|&b| b);
+    let mut status = format!("Self-intersections {} → {total}.", guard.initial());
+    if let Some(i) = first {
+        let count = affected.iter().filter(|&&b| b).count();
+        status.push_str(&format!(
+            " New crossings affect {count} points from V{i}. Review before continuing."
+        ));
+    }
+    Ok((status, first))
+}
 /// Run the same proposal steps as a single size, without mutating the open scene.
 pub(super) fn fit_size(
     source: Arc<ad_import::Draft>,
@@ -256,8 +305,9 @@ pub(super) fn fit_size(
             ),
             _ => failure(e),
         })?;
+    let (contacts, _) = check_shape(&mesh, &mapped.points, stop)?;
     let projection = format!(
-        "{} points adjusted to prevent flipped faces · max {:.2} mm.",
+        "{} points adjusted to prevent flipped faces · max {:.2} mm. {contacts}",
         mapped.adjusted, mapped.largest_adjustment_mm
     );
     mesh.positions = mapped.points;
@@ -307,6 +357,7 @@ impl Drop for Task {
     }
 }
 pub struct Workbench {
+    region: region::Panel,
     pub inspection: Option<crate::diagnostics::Panel>,
     task: Option<Task>,
     preview: Option<(Revision, Arc<Mesh>)>,
@@ -333,6 +384,7 @@ impl Workbench {
 impl Default for Workbench {
     fn default() -> Self {
         Self {
+            region: Default::default(),
             inspection: None,
             task: None,
             preview: None,
@@ -504,6 +556,11 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
         }
     });
     if let Some(profile) = &s.profile {
+        if !s.matching.enabled
+            && let Some(region) = work.region.controls(ui, g, profile, s.vertex)
+        {
+            op = Some(Operation::FitRegion(region));
+        }
         if !s.matching.enabled && let Some(clip)=&g.linked_clip
             && g.history.current.solved.as_ref().is_some_and(|m|m.0.skin.bones>0)
             && ui.button(format!("Refine from {}",clip.id.0)).on_hover_text("Propose reference shape edits using every LBS frame. Keeps fixed weights, frozen points and rigid islands.").clicked()
