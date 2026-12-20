@@ -14,6 +14,7 @@ fn error(msg: impl ToString) -> Error {
 #[derive(Default, Debug, Clone, Copy)]
 struct Score {
     crossings: usize,
+    cloth_pairs: usize,
     unknown: usize,
     depth: f64,
     stretch: f64,
@@ -24,6 +25,7 @@ impl Score {
     fn improves(&self, old: &Self) -> bool {
         self.unknown <= old.unknown
             && self.crossings <= old.crossings
+            && self.cloth_pairs <= old.cloth_pairs
             && self.depth <= old.depth + 1e-6
             && self.bind_crossings <= old.bind_crossings
             && self.bind_depth <= old.bind_depth + 1e-6
@@ -139,6 +141,7 @@ impl Context<'_> {
             score.unknown += r.unknown;
             if pose.is_some() {
                 score.crossings += r.crossings;
+                score.cloth_pairs += r.cloth_pairs;
                 score.depth = score.depth.max(r.depth_mm);
                 score.stretch = score.stretch.max(r.stretch);
             } else {
@@ -369,9 +372,11 @@ pub fn propose(
         if !result.score.improves(&score) || !result.score.improves(&first.score) {
             let r = &result.score;
             reason = format!(
-                "Rejected pass. Crossings {} to {}, depth {:.3} to {:.3} mm, unknown {} to {}, peak stretch {:.2} to {:.2}×. Reference crossings {} to {}, depth {:.3} to {:.3} mm.",
+                "Rejected pass. Crossings {} to {}, self-pairs {} to {}, depth {:.3} to {:.3} mm, unknown {} to {}, peak stretch {:.2} to {:.2}×. Reference crossings {} to {}, depth {:.3} to {:.3} mm.",
                 score.crossings,
                 r.crossings,
+                score.cloth_pairs,
+                r.cloth_pairs,
                 score.depth,
                 r.depth,
                 score.unknown,
@@ -434,11 +439,13 @@ pub fn propose(
         .fold(0., f64::max);
     mesh.positions = trial.positions;
     Ok(format!(
-        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} to {}\nPeak depth {:.2} to {:.2} mm\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nBind crossings {} to {}\nBind self-intersections {} to {}\nLargest edit {:.2} mm. Check other clips and UE.",
+        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} to {}\nClip self-pairs {} to {}\nPeak depth {:.3} to {:.3} mm\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nBind crossings {} to {}\nBind self-intersections {} to {}\nLargest edit {:.2} mm. Check other clips and UE.",
         clip.id.0,
         clip.samples.frames(),
         first.score.crossings,
         score.crossings,
+        first.score.cloth_pairs,
+        score.cloth_pairs,
         first.score.depth,
         score.depth,
         first.score.unknown,
@@ -541,6 +548,10 @@ mod tests {
         for worse in [
             Score {
                 crossings: 101,
+                ..better
+            },
+            Score {
+                cloth_pairs: 1,
                 ..better
             },
             Score {

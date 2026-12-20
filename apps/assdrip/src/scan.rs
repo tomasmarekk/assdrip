@@ -1,5 +1,5 @@
 use super::*;
-use ad_domain::{FaceId, Mesh, Revision};
+use ad_domain::{FaceId, Mesh, Revision, VertexId};
 use ad_geometry::contact::{Report, Scanner};
 use ad_interchange::{Clip, Profile};
 use std::sync::{
@@ -49,6 +49,8 @@ impl Source {
         let mut frames = Vec::with_capacity(samples.frames());
         let mut hits = Crossings::default();
         let mut worst = 0;
+        let mut stretch_frame = 0;
+        let mut fold_frame = 0;
         for i in 0..samples.frames() {
             let report = scanner
                 .sample(
@@ -62,6 +64,12 @@ impl Source {
             if i > 0 && report.worse_than(&frames[worst]) {
                 worst = i;
             }
+            if i > 0 && report.stretch > frames[stretch_frame].stretch {
+                stretch_frame = i;
+            }
+            if i > 0 && report.cloth_pairs > frames[fold_frame].cloth_pairs {
+                fold_frame = i;
+            }
             hits.record(scanner.crossing_faces());
             frames.push(report);
             progress.store(i + 1, Ordering::Relaxed);
@@ -74,6 +82,8 @@ impl Source {
             frames,
             hits,
             worst,
+            stretch_frame,
+            fold_frame,
         })
     }
 }
@@ -106,6 +116,28 @@ struct Summary {
     source: Source,
     frames: Vec<Report>,
     worst: usize,
+    stretch_frame: usize,
+    fold_frame: usize,
+}
+#[derive(Clone, Copy)]
+pub enum Peak {
+    Stretch,
+    Fold,
+}
+impl Summary {
+    fn peak(&self, choice: Peak) -> Option<(usize, Detail)> {
+        match choice {
+            Peak::Stretch => {
+                let i = self.stretch_frame;
+                let (face, edge) = self.frames[i].stretch_edge?;
+                Some((i, Detail::Stretch(face, edge)))
+            }
+            Peak::Fold => {
+                let i = self.fold_frame;
+                Some((i, Detail::Fold(self.frames[i].cloth_example?)))
+            }
+        }
+    }
 }
 pub fn cli(path: Option<PathBuf>) -> Result<()> {
     let path =
@@ -127,15 +159,22 @@ pub fn cli(path: Option<PathBuf>) -> Result<()> {
         input.garment.faces.len()
     );
     println!(
-        "frame seconds crossing_pairs touch_pairs close_pairs affected_faces area_percent depth_mm min_mm unknown max_stretch kind garment_face body_face vertex"
+        "frame seconds crossing_pairs touch_pairs close_pairs affected_faces area_percent depth_mm min_mm unknown max_stretch kind garment_face body_face vertex self_pairs self_face_a self_face_b edge_start edge_end"
     );
     for (i, r) in result.frames.iter().enumerate() {
         let ids = r.focus.map_or_else(
             || "- - - -".into(),
             |f| format!("{:?} {} {} {}", f.kind, f.garment.0, f.body.0, f.vertex.0),
         );
+        let pair = r
+            .cloth_example
+            .map_or_else(|| "- -".to_string(), |[a, b]| format!("{} {}", a.0, b.0));
+        let edge = r.stretch_edge.map_or_else(
+            || "- -".to_string(),
+            |(_, [a, b])| format!("{} {}", a.0, b.0),
+        );
         println!(
-            "{i} {:.6} {} {} {} {} {:.4} {:.4} {:.4} {} {:.4} {ids}",
+            "{i} {:.6} {} {} {} {} {:.4} {:.4} {:.4} {} {:.4} {ids} {} {pair} {edge}",
             samples.seconds(i),
             r.crossings,
             r.touches,
@@ -145,7 +184,8 @@ pub fn cli(path: Option<PathBuf>) -> Result<()> {
             r.depth_mm,
             r.minimum_mm,
             r.unknown,
-            r.stretch
+            r.stretch,
+            r.cloth_pairs
         );
     }
     println!(
@@ -195,6 +235,21 @@ impl Task {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Detail {
+    Crossing(FaceId),
+    Fold([FaceId; 2]),
+    Stretch(FaceId, [VertexId; 2]),
+}
+impl Detail {
+    fn vertex(self, mesh: &Mesh) -> VertexId {
+        match self {
+            Self::Stretch(_, [a, _]) => a,
+            Self::Crossing(id) | Self::Fold([id, _]) => mesh.faces[id.0 as usize].vertices[0],
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Audit {
     task: Option<Task>,
@@ -204,7 +259,7 @@ pub struct Audit {
     marked: Option<usize>,
     hide_hits: bool,
     hide_centers: bool,
-    selected: Option<(usize, FaceId)>,
+    selected: Option<(usize, Detail)>,
 }
 impl Audit {
     pub fn hits(&self, s: &Scene) -> Option<&[FaceId]> {
@@ -260,6 +315,38 @@ impl Audit {
             });
         self.last = Some(summary);
     }
+    fn focus_detail(
+        &mut self,
+        s: &mut Scene,
+        i: usize,
+        detail: Detail,
+        camera: &mut Camera,
+    ) -> Result<()> {
+        let bind = s.clip.is_none() && self.marked == Some(i);
+        self.jump(s, i, bind, camera)?;
+        let mesh = s
+            .garment()
+            .ok_or_else(|| Error::new("AD_SCAN", "Missing garment"))?;
+        let center = match detail {
+            Detail::Stretch(_, [a, b]) => {
+                (s.garment_points[a.0 as usize] + s.garment_points[b.0 as usize]) * 0.5
+            }
+            Detail::Crossing(id) | Detail::Fold([id, _]) => {
+                let [a, b, c] =
+                    ad_geometry::triangle(&mesh.faces[id.0 as usize], &s.garment_points);
+                (a + b + c) / 3.
+            }
+        };
+        s.vertex = detail.vertex(mesh).0 as usize;
+        camera.center = center.as_vec3();
+        camera.pan = Vec2::ZERO;
+        camera.span = 0.18;
+        camera.zoom = 1.;
+        camera.ortho = true;
+        self.selected = Some((i, detail));
+        self.hide_hits = false;
+        Ok(())
+    }
     fn jump(
         &mut self,
         s: &mut Scene,
@@ -285,7 +372,7 @@ impl Audit {
         let selected = self.selected.filter(|(i, _)| *i == index && reference);
         self.selected = selected;
         let vertex = selected
-            .map(|(_, id)| report.source.garment.faces[id.0 as usize].vertices[0])
+            .map(|(_, detail)| detail.vertex(&report.source.garment))
             .or_else(|| report.frames[index].focus.map(|f| f.vertex));
         if let Some(vertex) = vertex {
             s.vertex = vertex.0 as usize;
@@ -335,8 +422,8 @@ fn chart(ui: &mut Ui, result: &Summary, index: usize) -> Option<usize> {
         let i = nearest(pos.x);
         let r = &result.frames[i];
         response.clone().on_hover_text(format!(
-            "#{i}   {:.2} mm   {} crossing pairs",
-            r.depth_mm, r.crossings
+            "#{i}   {:.2} mm   {} body crossings   {} self-intersections   {:.2}× stretch",
+            r.depth_mm, r.crossings, r.cloth_pairs, r.stretch
         ));
     }
     if response.dragged() || response.clicked() {
@@ -403,7 +490,10 @@ pub fn controls(
                         jump = Some((w, false));
                     }
                     if ui
-                        .add_enabled(r.focus.is_some(), egui::Button::new("Locate in bind"))
+                        .add_enabled(
+                            r.focus.is_some() || audit.selected.is_some_and(|(n, _)| n == i),
+                            egui::Button::new("Locate in bind"),
+                        )
                         .clicked()
                     {
                         jump = Some((i, true));
@@ -429,11 +519,14 @@ pub fn controls(
                                 let idx = audit
                                     .selected
                                     .filter(|(n, _)| *n == i)
-                                    .and_then(|(_, id)| {
+                                    .and_then(|(_, detail)| {
+                                        let Detail::Crossing(id) = detail else {
+                                            return None;
+                                        };
                                         ids.binary_search_by_key(&id.0, |f| f.0).ok()
                                     })
                                     .map_or(0, |k| (k + 1) % ids.len());
-                                next = Some((i, ids[idx]));
+                                next = Some((i, Detail::Crossing(ids[idx])));
                             }
                         });
                         if show && (s.clip.is_some() || audit.marked.is_some()) {
@@ -444,7 +537,9 @@ pub fn controls(
                                 audit.hide_centers = !centers;
                             }
                         }
-                        if let Some((_, id)) = audit.selected.filter(|(n, _)| *n == i) {
+                        if let Some((_, Detail::Crossing(id))) =
+                            audit.selected.filter(|(n, _)| *n == i)
+                        {
                             ui.label(format!("Selected cloth face  F{}", id.0));
                         }
                         if s.clip.is_none() && show {
@@ -463,6 +558,41 @@ pub fn controls(
                 ui.colored_label(AMBER, format!("Sample depth   {:.3} mm", r.depth_mm));
                 ui.colored_label(MINT, format!("Crossing pairs   {}", r.crossings));
                 ui.weak(format!("{} touches   ·   {} unknown", r.touches, r.unknown));
+                let peak = last.stretch_frame;
+                let fold = last.fold_frame;
+                if last.frames[peak].stretch_edge.is_some()
+                    && ui
+                        .button(format!(
+                            "Peak stretch  ·  {:.2}×  ·  #{peak}",
+                            last.frames[peak].stretch
+                        ))
+                        .clicked()
+                {
+                    next = last.peak(Peak::Stretch);
+                }
+                if last.frames[fold].cloth_example.is_some() {
+                    if ui
+                        .button(format!("Most self-intersections  ·  #{fold}"))
+                        .clicked()
+                    {
+                        next = last.peak(Peak::Fold);
+                    }
+                    ui.weak(format!(
+                        "{} self-pairs here   ·   {} peak",
+                        r.cloth_pairs, last.frames[fold].cloth_pairs
+                    ));
+                } else {
+                    ui.weak("No cloth self-intersections in this clip");
+                }
+                match audit.selected.filter(|(n, _)| *n == i) {
+                    Some((_, Detail::Stretch(_, [a, b]))) => {
+                        ui.label(format!("Edge V{} to V{}", a.0, b.0));
+                    }
+                    Some((_, Detail::Fold([a, b]))) => {
+                        ui.label(format!("Cloth faces F{} and F{}", a.0, b.0));
+                    }
+                    _ => {}
+                }
                 ui.collapsing("Contact details", |ui|{
                     ui.weak(format!("{} close pairs, {:.2}% affected area\nMinimum {:.3} mm\nLongest stretch {:.2}×",r.nearby,r.percent,r.minimum_mm,r.stretch));
                     if let Some(f)=r.focus {
@@ -482,16 +612,9 @@ pub fn controls(
             }
         }
     }
-    if let Some((i, id)) = next {
-        let bind = s.clip.is_none() && audit.marked == Some(i);
-        match audit.jump(s, i, bind, camera) {
+    if let Some((i, detail)) = next {
+        match audit.focus_detail(s, i, detail, camera) {
             Ok(()) => {
-                let face = &s.garment().unwrap().faces[id.0 as usize];
-                let [a, b, c] = ad_geometry::triangle(face, &s.garment_points);
-                s.vertex = face.vertices[0].0 as usize;
-                camera.center = ((a + b + c) / 3.).as_vec3();
-                audit.selected = Some((i, id));
-                audit.hide_hits = false;
                 *playing = false;
                 *marker = true;
             }
@@ -549,34 +672,55 @@ pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
     {
         return;
     }
-    let draw = |points: [glam::DVec3; 3], color| {
+    let edge = |from: glam::DVec3, to: glam::DVec3, color| {
         let plane = glam::Vec4::from_array(s.view.plane());
-        for i in 0..3 {
-            let mut a = points[i].as_vec3();
-            let mut b = points[(i + 1) % 3].as_vec3();
-            let da = plane.dot(a.extend(1.));
-            let db = plane.dot(b.extend(1.));
-            if da < 0. && db < 0. {
-                continue;
-            }
-            if da < 0. {
-                a = a.lerp(b, da / (da - db));
-            }
-            if db < 0. {
-                b = b.lerp(a, db / (db - da));
-            }
-            if (m * a.extend(1.)).w > 0. && (m * b.extend(1.)).w > 0. {
-                p.line_segment(
-                    [screen(rect, m, a), screen(rect, m, b)],
-                    Stroke::new(2., color),
-                );
-            }
+        let mut a = from.as_vec3();
+        let mut b = to.as_vec3();
+        let da = plane.dot(a.extend(1.));
+        let db = plane.dot(b.extend(1.));
+        if da < 0. && db < 0. {
+            return;
+        }
+        if da < 0. {
+            a = a.lerp(b, da / (da - db));
+        }
+        if db < 0. {
+            b = b.lerp(a, db / (db - da));
+        }
+        if (m * a.extend(1.)).w > 0. && (m * b.extend(1.)).w > 0. {
+            p.line_segment(
+                [screen(rect, m, a), screen(rect, m, b)],
+                Stroke::new(2., color),
+            );
         }
     };
-    if let Some((_, id)) = s.audit.selected.filter(|(n, _)| *n == i) {
-        if s.garment_visible && s.isolated().is_none_or(|r| r.contains(&(id.0 as usize))) {
-            let face = &summary.source.garment.faces[id.0 as usize];
-            draw(ad_geometry::triangle(face, &s.garment_points), AMBER);
+    let draw = |points: [glam::DVec3; 3], color| {
+        for i in 0..3 {
+            edge(points[i], points[(i + 1) % 3], color);
+        }
+    };
+    if let Some((_, detail)) = s.audit.selected.filter(|(n, _)| *n == i) {
+        let visible = |id: FaceId| {
+            s.garment_visible && s.isolated().is_none_or(|r| r.contains(&(id.0 as usize)))
+        };
+        let mark = |id: FaceId, color| {
+            if visible(id) {
+                let face = &summary.source.garment.faces[id.0 as usize];
+                draw(ad_geometry::triangle(face, &s.garment_points), color);
+            }
+        };
+        match detail {
+            Detail::Crossing(id) => mark(id, AMBER),
+            Detail::Fold([a, b]) => {
+                mark(a, AMBER);
+                mark(b, MINT);
+            }
+            Detail::Stretch(face, [a, b]) if visible(face) => {
+                let p = s.garment_points[a.0 as usize];
+                let q = s.garment_points[b.0 as usize];
+                edge(p, q, AMBER);
+            }
+            Detail::Stretch(..) => (),
         }
         return;
     }
@@ -607,11 +751,21 @@ pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
 }
 
 /// Deterministic capture for replay tests. Interactive requests use Task.
-pub fn preload(s: &mut Scene) -> Result<()> {
+pub fn preload(s: &mut Scene, peak: Option<Peak>, camera: &mut Camera) -> Result<()> {
     let source =
         Source::get(s).ok_or_else(|| Error::new("AD_SCAN", "Expected clip and skinned garment"))?;
-    s.audit
-        .accept(source.run(&AtomicBool::new(false), &AtomicUsize::new(0))?);
+    let summary = source.run(&AtomicBool::new(false), &AtomicUsize::new(0))?;
+    let mut audit = Audit::default();
+    audit.accept(summary);
+    if let Some(peak) = peak {
+        let (i, detail) = audit
+            .last
+            .as_ref()
+            .and_then(|r| r.peak(peak))
+            .ok_or_else(|| Error::new("AD_SCAN", "No matching finding"))?;
+        audit.focus_detail(s, i, detail, camera)?;
+    }
+    s.audit = audit;
     Ok(())
 }
 
@@ -656,7 +810,21 @@ mod tests {
             .iter()
             .map(|r| r.crossings as i64)
             .sum::<i64>();
+        let (index, detail) = record.peak(Peak::Stretch).unwrap();
+        let vertex = detail.vertex(&first.garment);
+        assert!(
+            record
+                .frames
+                .iter()
+                .all(|f| f.stretch <= record.frames[index].stretch)
+        );
         audit.accept(record);
+        audit.focus_detail(&mut s, index, detail, &mut camera)?;
+        assert_eq!((s.index, s.vertex), (index, vertex.0 as usize));
+        audit.jump(&mut s, index, true, &mut camera)?;
+        assert!(s.clip.is_none());
+        assert_eq!(s.vertex, vertex.0 as usize);
+        assert!(matches!(audit.selected, Some((_, Detail::Stretch(..)))));
         audit.jump(&mut s, 30, false, &mut camera)?;
         assert_eq!((s.index, s.vertex), (30, hit.vertex.0 as usize));
         assert_ne!(s.garment_points, base);

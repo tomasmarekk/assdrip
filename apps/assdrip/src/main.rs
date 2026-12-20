@@ -215,6 +215,13 @@ fn main() -> eframe::Result {
     let show_mask = args.next_if(|s| s == "--show-mask").is_some();
     let inspect_mesh = args.next_if(|s| s == "--inspect").is_some();
     let scan = args.next_if(|s| s == "--scan").is_some();
+    let peak = if scan && args.next_if(|s| s == "--peak-stretch").is_some() {
+        Some(scan::Peak::Stretch)
+    } else if scan && args.next_if(|s| s == "--peak-fold").is_some() {
+        Some(scan::Peak::Fold)
+    } else {
+        None
+    };
     let mut view = inspect::View::default();
     let mut gizmo_mode = gizmo::Mode::Select;
     let mut part = None;
@@ -571,7 +578,7 @@ fn main() -> eframe::Result {
             }
             if scan {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
-                scan::preload(s)?;
+                scan::preload(s, peak, &mut app.camera)?;
             }
             if view != inspect::View::default() || gizmo_mode != gizmo::Mode::Select {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;

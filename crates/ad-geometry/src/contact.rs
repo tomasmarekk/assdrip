@@ -34,6 +34,9 @@ pub struct Report {
     pub minimum_mm: f64,
     pub unknown: usize,
     pub stretch: f64,
+    pub stretch_edge: Option<(FaceId, [VertexId; 2])>,
+    pub cloth_pairs: usize,
+    pub cloth_example: Option<[FaceId; 2]>,
     pub focus: Option<Finding>,
 }
 impl Report {
@@ -505,6 +508,14 @@ impl<'a> Scanner<'a> {
                 }
             }
         }
+        // Use the refitted garment BVH for this pose. Retain one deterministic
+        // pair to locate in the viewport without buffering all cloth contacts.
+        self.garment.self_intersections(stop, |a, b, _| {
+            stats.cloth_pairs += 1;
+            if stats.cloth_example.is_none_or(|old| [a, b] < old) {
+                stats.cloth_example = Some([a, b]);
+            }
+        })?;
         let (mut affected, mut area) = (0., 0.);
         for (i, f) in self.garment.mesh.faces.iter().enumerate() {
             let deformed = self.garment.tri(i);
@@ -528,9 +539,11 @@ impl<'a> Scanner<'a> {
             }
             for k in 0..3 {
                 let j = (k + 1) % 3;
-                stats.stretch = stats
-                    .stretch
-                    .max(deformed[k].distance(deformed[j]) / rest[k].distance(rest[j]));
+                let ratio = deformed[k].distance(deformed[j]) / rest[k].distance(rest[j]);
+                if ratio > stats.stretch {
+                    stats.stretch = ratio;
+                    stats.stretch_edge = Some((FaceId(i as u32), [f.vertices[k], f.vertices[j]]));
+                }
             }
         }
         stats.minimum_mm = min_sq.sqrt() * 1000.;
@@ -574,6 +587,37 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn cloth_folds_and_stretch_follow_each_pose_independently_of_body_hits() {
+        let body = mesh([ZERO, X, Y].map(|p| p - Z * 2.));
+        let mut cloth = mesh([ZERO, X, Y]);
+        cloth.positions.extend([ZERO, X, Y].map(|p| p + Z));
+        cloth.faces.push(Face {
+            vertices: [VertexId(3), VertexId(4), VertexId(5)],
+            slot: 0,
+        });
+        cloth.corners.extend_from_within(..);
+        let stop = AtomicBool::new(false);
+        let mut scanner = Scanner::new(&body, &cloth, 0.003, &stop).unwrap();
+        let mut fold = cloth.positions.clone();
+        fold[3] = DVec3::new(0.2, 0.2, -1.);
+        fold[4] = DVec3::new(0.2, 0.2, 2.);
+        let report = scanner
+            .measure(body.positions.clone(), fold, &stop)
+            .unwrap();
+        assert_eq!((report.crossings, report.cloth_pairs), (0, 1));
+        assert_eq!(report.cloth_example, Some([FaceId(0), FaceId(1)]));
+        assert_eq!(
+            report.stretch_edge,
+            Some((FaceId(1), [VertexId(3), VertexId(4)]))
+        );
+        assert_eq!(report.stretch, 3.);
+        let report = scanner
+            .measure(body.positions.clone(), cloth.positions.clone(), &stop)
+            .unwrap();
+        assert_eq!((report.cloth_example, report.cloth_pairs), (None, 0));
+        assert_eq!(report.stretch, 1.);
+    }
     #[test]
     fn interior_crossing_coplanar_touch_and_edge_clearance() {
         let a = [ZERO, X, Y];
