@@ -35,6 +35,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
     );
     section(ui);
     caption(ui, "PLACEMENT");
+    let selected = edit.selected;
     egui::ComboBox::from_id_salt("target")
         .width(ui.available_width())
         .selected_text(edit.selected.map_or("Entire garment", |i| &d.parts[i].name))
@@ -48,6 +49,10 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
                 );
             }
         });
+    s.dirty |= selected != edit.selected;
+    if edit.selected.is_none() {
+        s.view.solo = false;
+    }
     let old = h.current.clone();
     let mut next = old.clone();
     let t = match edit.selected {

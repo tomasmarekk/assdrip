@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub view: crate::inspect::View,
     pub mask: crate::mask::Panel,
     pub matching: crate::matching::Panel,
     pub audit: crate::scan::Audit,
@@ -182,6 +183,7 @@ impl Scene {
             .map_or(0, |m| 32.min(m.positions.len() - 1));
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
+            view: Default::default(),
             audit: Default::default(),
             matching: Default::default(),
             mask: Default::default(),

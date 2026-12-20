@@ -2,6 +2,7 @@ mod author;
 mod brushes;
 mod bundle;
 mod export;
+mod inspect;
 mod library;
 mod mask;
 mod matching;
@@ -162,6 +163,69 @@ fn main() -> eframe::Result {
     };
     let show_mask = args.next_if(|s| s == "--show-mask").is_some();
     let scan = args.next_if(|s| s == "--scan").is_some();
+    let mut view = inspect::View::default();
+    let mut part = None;
+    while let Some(flag) = args.next_if(|f| {
+        f.to_str().is_some_and(|s| {
+            matches!(
+                s,
+                "--section" | "--flip" | "--opacity" | "--normals" | "--light" | "--solo"
+            )
+        })
+    }) {
+        let mut value = || {
+            args.next()
+                .and_then(|v| v.into_string().ok())
+                .unwrap_or_default()
+        };
+        let invalid = || -> ! {
+            eprintln!("Invalid inspection option {flag:?}");
+            std::process::exit(1)
+        };
+        match flag.to_str().unwrap() {
+            "--section" => {
+                let axis = value();
+                view.axis = Some(
+                    ["X", "Y", "Z"]
+                        .iter()
+                        .position(|v| axis.eq_ignore_ascii_case(v))
+                        .unwrap_or_else(|| invalid()),
+                );
+                view.offset_mm = value()
+                    .parse()
+                    .ok()
+                    .filter(|v| (-1e7..=1e7).contains(v))
+                    .unwrap_or_else(|| invalid());
+            }
+            "--flip" => view.flip = true,
+            "--opacity" => {
+                view.opacity = value()
+                    .parse()
+                    .ok()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .unwrap_or_else(|| invalid())
+            }
+            "--normals" => view.normals = true,
+            "--light" => {
+                view.light = value()
+                    .parse()
+                    .ok()
+                    .filter(|v| (-180.0..=180.0).contains(v))
+                    .unwrap_or_else(|| invalid())
+            }
+            "--solo" => {
+                view.solo = true;
+                part = Some(
+                    value()
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|i| i.checked_sub(1))
+                        .unwrap_or_else(|| invalid()),
+                );
+            }
+            _ => unreachable!(),
+        }
+    }
     let capture = if args.next().is_some_and(|s| s == "--snapshot") {
         args.next().map(PathBuf::from)
     } else {
@@ -376,6 +440,16 @@ fn main() -> eframe::Result {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
                 scan::preload(s)?;
             }
+            if view != inspect::View::default() {
+                let s = app.scene.as_mut().ok_or("Select a scene")?;
+                s.view = view;
+                if let Some(i) = part {
+                    if !s.choose_part(i) {
+                        return Err("Unknown garment part".into());
+                    }
+                    s.frame_selection(&mut app.camera);
+                }
+            }
             Ok(Box::new(app))
         }),
     )
@@ -539,19 +613,29 @@ impl Editor {
             }
             section(ui);
         }
+        let inspecting = self
+            .scene
+            .as_ref()
+            .is_some_and(|s| s.view != inspect::View::default());
+        egui::CollapsingHeader::new("View & inspection")
+            .default_open(inspecting)
+            .show(ui, |ui| {
+                ui.checkbox(&mut self.wire, "Wireframe");
+                ui.checkbox(&mut self.grid, "Floor grid");
+                ui.checkbox(&mut self.marker, "Vertex marker");
+                ui.checkbox(&mut self.camera.ortho, "Orthographic");
+                if ui.button("Frame all    Home").clicked()
+                    && let Some(s) = &self.scene
+                {
+                    self.camera = s.camera();
+                }
+                if let Some(s) = &mut self.scene {
+                    inspect::controls(ui, s, &mut self.camera);
+                }
+            });
+        section(ui);
         caption(ui, "BODY PRESETS");
         self.library(ui);
-        section(ui);
-        caption(ui, "VIEW");
-        ui.checkbox(&mut self.wire, "Wireframe");
-        ui.checkbox(&mut self.grid, "Floor grid");
-        ui.checkbox(&mut self.marker, "Vertex marker");
-        ui.checkbox(&mut self.camera.ortho, "Orthographic");
-        if ui.button("Frame all    Home").clicked()
-            && let Some(s) = &self.scene
-        {
-            self.camera = s.camera();
-        }
     }
     fn inspector(&mut self, ui: &mut Ui) {
         let linked = self
@@ -782,8 +866,11 @@ impl Editor {
         let c = &mut self.camera;
         if !ui.ctx().egui_wants_keyboard_input() {
             ui.input(|k| {
-                if k.key_pressed(Key::Home) || k.key_pressed(Key::F) {
+                if k.key_pressed(Key::Home) {
                     *c = s.camera()
+                }
+                if k.key_pressed(Key::F) {
+                    s.frame_selection(c);
                 }
                 if k.key_pressed(Key::Num5) {
                     c.ortho = !c.ortho
@@ -874,13 +961,15 @@ impl Editor {
             s.dirty = false;
         }
         self.renderer
-            .draw(rs, &painter, rect, (proj, view), self.wire);
+            .draw(rs, &painter, rect, (proj, view), self.wire, &s.view);
+        inspect::axes(&painter, rect, view);
         brushes::interact(s, ui, &response, rect, m);
         scan::outline(s, &painter, rect, m);
         if s.dirty || s.brushes.active() {
             ui.ctx().request_repaint();
         }
         if self.marker
+            && s.visible_vertex(s.vertex)
             && if s.garment().is_some() {
                 s.garment_visible
             } else {

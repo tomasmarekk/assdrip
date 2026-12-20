@@ -518,9 +518,20 @@ pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
         && let Some(ids) = s.audit.hits(s)
         && let Some(mesh) = s.garment()
     {
+        let range = s.isolated();
         for id in ids.iter().step_by(ids.len().div_ceil(2048)) {
+            if range
+                .as_ref()
+                .is_some_and(|r| !r.contains(&(id.0 as usize)))
+            {
+                continue;
+            }
             let [a, b, c] = ad_geometry::triangle(&mesh.faces[id.0 as usize], &s.garment_points);
-            let center = ((a + b + c) / 3.).as_vec3();
+            let center = (a + b + c) / 3.;
+            if !s.view.contains(center) {
+                continue;
+            }
+            let center = center.as_vec3();
             let q = m * center.extend(1.);
             if q.w > 0. && (0.0..q.w).contains(&q.z) {
                 p.circle_filled(
@@ -538,15 +549,34 @@ pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
     {
         return;
     }
+    let draw = |points: [glam::DVec3; 3], color| {
+        let plane = glam::Vec4::from_array(s.view.plane());
+        for i in 0..3 {
+            let mut a = points[i].as_vec3();
+            let mut b = points[(i + 1) % 3].as_vec3();
+            let da = plane.dot(a.extend(1.));
+            let db = plane.dot(b.extend(1.));
+            if da < 0. && db < 0. {
+                continue;
+            }
+            if da < 0. {
+                a = a.lerp(b, da / (da - db));
+            }
+            if db < 0. {
+                b = b.lerp(a, db / (db - da));
+            }
+            if (m * a.extend(1.)).w > 0. && (m * b.extend(1.)).w > 0. {
+                p.line_segment(
+                    [screen(rect, m, a), screen(rect, m, b)],
+                    Stroke::new(2., color),
+                );
+            }
+        }
+    };
     if let Some((_, id)) = s.audit.selected.filter(|(n, _)| *n == i) {
-        if s.garment_visible {
+        if s.garment_visible && s.isolated().is_none_or(|r| r.contains(&(id.0 as usize))) {
             let face = &summary.source.garment.faces[id.0 as usize];
-            let xy = ad_geometry::triangle(face, &s.garment_points)
-                .map(|v| screen(rect, m, v.as_vec3()));
-            p.add(egui::Shape::closed_line(
-                xy.to_vec(),
-                Stroke::new(2., AMBER),
-            ));
+            draw(ad_geometry::triangle(face, &s.garment_points), AMBER);
         }
         return;
     }
@@ -556,24 +586,22 @@ pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
     let source = &summary.source;
     for (show, face, points, color) in [
         (
-            s.garment_visible,
+            s.garment_visible
+                && s.isolated()
+                    .is_none_or(|r| r.contains(&(f.garment.0 as usize))),
             &source.garment.faces[f.garment.0 as usize],
             &s.garment_points,
             AMBER,
         ),
         (
-            s.body_visible,
+            s.body_visible && s.view.opacity > 0.,
             &source.profile.body.faces[f.body.0 as usize],
             &s.body_points,
             MINT,
         ),
     ] {
         if show {
-            let xy = ad_geometry::triangle(face, points).map(|v| screen(rect, m, v.as_vec3()));
-            p.add(egui::Shape::closed_line(
-                xy.to_vec(),
-                Stroke::new(2., color),
-            ));
+            draw(ad_geometry::triangle(face, points), color);
         }
     }
 }

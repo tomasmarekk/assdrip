@@ -1,4 +1,5 @@
-type Batches = Vec<(std::ops::Range<u32>, wgpu::BindGroup)>;
+type Batches = Vec<(std::ops::Range<u32>, wgpu::BindGroup, bool)>;
+type DepthPass = (wgpu::RenderPipeline, wgpu::BindGroup);
 use eframe::{
     egui::{self, Pos2, Rect, Vec2},
     egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState},
@@ -77,6 +78,7 @@ pub fn screen(rect: Rect, m: Mat4, p: Vec3) -> Pos2 {
 }
 
 pub struct Renderer {
+    depth: DepthPass,
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     camera: wgpu::Buffer,
@@ -90,7 +92,8 @@ impl Renderer {
     pub fn new(rs: &RenderState) -> Self {
         let device = &rs.device;
         let shader = device.create_shader_module(wgpu::include_wgsl!("surface.wgsl"));
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make_pipeline = |depth: bool| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("Garment viewport"),
             layout: None,
             vertex: wgpu::VertexState {
@@ -105,8 +108,12 @@ impl Renderer {
             },
             fragment: Some(wgpu::FragmentState {
                 module: &shader,
-                entry_point: Some("fragment"),
-                targets: &[Some(rs.target_format.into())],
+                entry_point: Some(if depth {"depth"} else {"fragment"}),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format:rs.target_format,
+                    blend:Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask:if depth {wgpu::ColorWrites::empty()} else {wgpu::ColorWrites::ALL}
+                })],
                 compilation_options: Default::default(),
             }),
             primitive: Default::default(),
@@ -116,25 +123,32 @@ impl Renderer {
             depth_stencil: Some(wgpu::DepthStencilState {
                 format: wgpu::TextureFormat::Depth32Float,
                 depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
                 stencil: Default::default(),
                 bias: Default::default(),
             }),
-        });
+        })
+        };
         let camera = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Camera"),
-            size: 144,
+            size: 176,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: None,
-            layout: &pipeline.get_bind_group_layout(0),
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: camera.as_entire_binding(),
-            }],
-        });
+        let make_group = |pipeline: &wgpu::RenderPipeline| {
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: camera.as_entire_binding(),
+                }],
+            })
+        };
+        let pipeline = make_pipeline(false);
+        let group = make_group(&pipeline);
+        let depth = make_pipeline(true);
+        let depth_group = make_group(&depth);
         let vertices = device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
             size: 24,
@@ -142,6 +156,7 @@ impl Renderer {
             mapped_at_creation: false,
         });
         Self {
+            depth: (depth, depth_group),
             pipeline,
             camera,
             group,
@@ -258,12 +273,15 @@ impl Renderer {
                 }
             }
         }
-        let mut buckets = vec![Vec::<[f32; 13]>::new(); self.materials.len()];
+        let body_slot = self.materials.len();
+        let mut buckets = vec![Vec::<[f32; 13]>::new(); body_slot + 1];
+        let isolated = scene.isolated();
         let hits = scene.audit.hits(scene);
         self.showing_hits = hits.is_some();
         for (mesh, points, tint, textured) in scene.objects() {
+            let garment = scene.garment().is_some_and(|g| std::ptr::eq(g, mesh));
             let mut ids = hits
-                .filter(|_| scene.garment().is_some_and(|g| std::ptr::eq(g, mesh)))
+                .filter(|_| garment)
                 .unwrap_or_default()
                 .iter()
                 .peekable();
@@ -291,8 +309,17 @@ impl Renderer {
                     continue;
                 }
                 let crossed = ids.next_if(|id| id.0 as usize == fi).is_some();
+                if garment && isolated.as_ref().is_some_and(|r| !r.contains(&fi)) {
+                    continue;
+                }
                 let slot = f.slot as usize;
-                let batch = if textured { 1 + slot } else { 0 };
+                let batch = if !garment {
+                    body_slot
+                } else if textured {
+                    1 + slot
+                } else {
+                    0
+                };
                 let (color, r, m) = draft.filter(|_| textured).map_or_else(
                     || (tint.map(|c| c.powf(2.2)), 0.65, 0.),
                     |d| {
@@ -321,8 +348,13 @@ impl Renderer {
             }
             let start = data.len() as u32;
             data.append(&mut bucket);
-            self.batches
-                .push((start..data.len() as u32, self.materials[slot].clone()));
+            let body = slot == body_slot;
+            let material = if body { 0 } else { slot };
+            self.batches.push((
+                start..data.len() as u32,
+                self.materials[material].clone(),
+                body,
+            ));
         }
         if !data.is_empty() {
             let bytes = bytemuck::cast_slice(&data);
@@ -344,20 +376,27 @@ impl Renderer {
         rect: Rect,
         matrices: (Mat4, Mat4),
         wire: bool,
+        view: &crate::inspect::View,
     ) {
         if self.batches.is_empty() {
             return;
         }
-        let mut uniforms = [0_f32; 36];
+        let mut uniforms = [0_f32; 44];
         uniforms[..16].copy_from_slice(&matrices.0.to_cols_array());
         uniforms[16..32].copy_from_slice(&matrices.1.to_cols_array());
         uniforms[32] = u8::from(wire) as f32;
         uniforms[33] = u8::from(self.linear) as f32;
+        uniforms[34] = view.opacity;
+        uniforms[35] = u8::from(view.normals) as f32;
+        uniforms[36..40].copy_from_slice(&view.plane());
+        uniforms[40..43].copy_from_slice(&view.light_dir());
         rs.queue
             .write_buffer(&self.camera, 0, bytemuck::cast_slice(&uniforms));
         painter.add(Callback::new_paint_callback(
             rect,
             Draw {
+                opacity: view.opacity,
+                depth: self.depth.clone(),
                 pipeline: self.pipeline.clone(),
                 group: self.group.clone(),
                 vertices: self.vertices.clone(),
@@ -368,6 +407,8 @@ impl Renderer {
 }
 
 struct Draw {
+    opacity: f32,
+    depth: DepthPass,
     pipeline: wgpu::RenderPipeline,
     group: wgpu::BindGroup,
     vertices: wgpu::Buffer,
@@ -383,9 +424,22 @@ impl CallbackTrait for Draw {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.group, &[]);
         pass.set_vertex_buffer(0, self.vertices.slice(..));
-        for (range, group) in &self.batches {
+        for (range, group, body) in &self.batches {
+            if *body && self.opacity == 0. {
+                continue;
+            }
+            let layer = u32::from(*body);
+            // Opaque garment batches first. For translucent bodies, blend only
+            // the nearest surface at each pixel to avoid back-side darkening.
+            if *body && self.opacity < 1. {
+                pass.set_pipeline(&self.depth.0);
+                pass.set_bind_group(0, &self.depth.1, &[]);
+                pass.draw(range.clone(), 1..2);
+                pass.set_pipeline(&self.pipeline);
+                pass.set_bind_group(0, &self.group, &[]);
+            }
             pass.set_bind_group(1, group, &[]);
-            pass.draw(range.clone(), 0..1);
+            pass.draw(range.clone(), layer..layer + 1);
         }
     }
 }

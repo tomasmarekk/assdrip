@@ -23,13 +23,19 @@ pub fn pick_visible(
     dir: DVec3,
     visible: impl Fn(usize) -> bool,
 ) -> Option<Contact> {
+    pick_where(faces, points, origin, dir, |i, _| visible(i))
+}
+pub fn pick_where(
+    faces: &[Face],
+    points: &[DVec3],
+    origin: DVec3,
+    dir: DVec3,
+    visible: impl Fn(usize, DVec3) -> bool,
+) -> Option<Contact> {
     let dir = dir.try_normalize()?;
     let mut closest = f64::INFINITY;
     let mut result = None;
     for (face, f) in faces.iter().enumerate() {
-        if !visible(face) {
-            continue;
-        }
         let [a, b, c] = triangle(f, points);
         let normal = (b - a).cross(c - a);
         let signed = normal.dot(dir);
@@ -44,7 +50,7 @@ pub fn pick_visible(
         let inside = [(a, b), (b, c), (c, a)]
             .into_iter()
             .all(|(p, q)| (q - p).cross(point - p).dot(normal) >= -1e-10 * normal.length_squared());
-        if inside {
+        if inside && visible(face, point) {
             closest = depth;
             result = Some(Contact {
                 face,

@@ -2,6 +2,8 @@ struct Camera {
     clip: mat4x4f,
     view: mat4x4f,
     params: vec4f,
+    section: vec4f,
+    light: vec4f,
 }
 @group(0) @binding(0) var<uniform> camera: Camera;
 
@@ -11,6 +13,8 @@ struct Camera {
 @group(1) @binding(3) var orm: texture_2d<f32>;
 
 struct Vertex {
+    @location(6) cut: f32,
+    @location(7) @interpolate(flat) body: u32,
     @location(5) overlay: vec3f,
     @location(3) uv: vec2f,
     @location(4) factors: vec2f,
@@ -21,11 +25,14 @@ struct Vertex {
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) color: vec3f,
                   @location(2) uv: vec2f, @location(3) factors: vec2f,
-                  @location(4) overlay: vec3f, @builtin(vertex_index) id: u32) -> Vertex {
+                  @location(4) overlay: vec3f, @builtin(vertex_index) id: u32,
+                  @builtin(instance_index) body: u32) -> Vertex {
     let v = camera.view * vec4f(position, 1.);
     var out: Vertex;
     out.clip_pos = camera.clip * v;
     out.view_pos = v.xyz;
+    out.cut = dot(camera.section, vec4f(position, 1.));
+    out.body = body;
     out.tint = color;
     out.overlay = overlay;
     out.uv = uv;
@@ -33,6 +40,11 @@ struct Vertex {
     let c = id % 3u;
     out.bary = select(vec3f(0.), vec3f(1.), vec3u(c) == vec3u(0, 1, 2));
     return out;
+}
+
+@fragment fn depth(in: Vertex) -> @location(0) vec4f {
+    if in.cut < 0. { discard; }
+    return vec4f(0.);
 }
 
 @fragment fn fragment(in: Vertex) -> @location(0) vec4f {
@@ -50,7 +62,7 @@ struct Vertex {
     let masks=textureSample(orm,tex_sampler,in.uv).rgb;
     let rough=clamp(in.factors.x*masks.g,0.08,1.);
     let metal=clamp(in.factors.y*masks.b,0.,1.);
-    let l=normalize(vec3f(-0.54,0.79,0.67));
+    let l=normalize(camera.light.xyz);
     let v=normalize(-in.view_pos);
     let h=normalize(l+v);
     let nl=clamp(dot(n,l),0.,1.);
@@ -68,6 +80,9 @@ struct Vertex {
     let ambient=(albedo*(0.29-0.18*metal)+f0*0.13)*masks.r;
     let rim=pow(1.-nv,3.);
     var rgb=ambient+2.9*nl*(diffuse+dist*vis*f)+rim*vec3f(0.045,0.055,0.07);
+    if camera.params.w > 0.5 {
+        rgb = n * 0.5 + 0.5;
+    }
     if in.overlay.x >= 0. {
         let w = clamp(in.overlay.x, 0., 1.);
         let mid = vec3f(0.06, 0.84, 0.49);
@@ -84,5 +99,6 @@ struct Vertex {
         rgb = mix(rgb*0.42,rgb,min(edges.x,min(edges.y,edges.z)));
     }
     if camera.params.y < 0.5 { rgb = pow(max(rgb,vec3f(0.)),vec3f(1./2.2)); }
-    return vec4f(rgb,1.);
+    if in.cut < 0. { discard; }
+    return vec4f(rgb,select(1.,camera.params.z,in.body==1u));
 }

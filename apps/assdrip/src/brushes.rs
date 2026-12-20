@@ -358,11 +358,15 @@ impl View {
     fn hit(&self, s: &Scene, pos: Pos2, points: &[DVec3]) -> Option<Contact> {
         let near = self.world(pos, 0.);
         let dir = self.world(pos, 0.95) - near;
-        let hit = brush::pick(&s.garment()?.faces, points, near, dir)?;
+        let range = s.isolated();
+        let hit = brush::pick_where(&s.garment()?.faces, points, near, dir, |i, point| {
+            range.as_ref().is_none_or(|r| r.contains(&i)) && s.view.contains(point)
+        })?;
         if s.body_visible
+            && s.view.opacity > 0.
             && let Some(p) = &s.profile
-            && brush::pick_visible(&p.body.faces, &s.body_points, near, dir, |i| {
-                !s.mask.hidden(i)
+            && brush::pick_where(&p.body.faces, &s.body_points, near, dir, |i, point| {
+                !s.mask.hidden(i) && s.view.contains(point)
             })
             .is_some_and(|x| x.depth < hit.depth - 1e-6)
         {
@@ -537,6 +541,16 @@ fn update(s: &mut Scene, b: &mut Brushes, ui: &Ui, response: &egui::Response, v:
             && let Some(hit) = v.hit(s, pos, &s.garment_points)
         {
             s.vertex = nearest_vertex(s, hit);
+            if ui.input(|k| k.modifiers.shift)
+                && let Some(part) = s.edit.as_ref().and_then(|g| {
+                    g.draft
+                        .parts
+                        .iter()
+                        .position(|p| p.faces.contains(&hit.face))
+                })
+            {
+                s.choose_part(part);
+            }
         }
         return;
     }
@@ -602,6 +616,9 @@ fn update(s: &mut Scene, b: &mut Brushes, ui: &Ui, response: &egui::Response, v:
             for (hit, reverse) in [(Some(h), false), (mirrored, true)] {
                 if let Some(h) = hit {
                     for (i, w) in d.patch.footprint(&faces[h.face], h.point, &d.base, radius) {
+                        if !s.view.contains(d.base[i]) {
+                            continue;
+                        }
                         let sample = d.samples.entry(i).or_insert((0., reverse));
                         if w > sample.0 {
                             *sample = (w, reverse);
@@ -673,6 +690,49 @@ mod tests {
             interact(s, ui, &response, rect, m);
         });
         output.textures_delta.clear();
+    }
+    #[test]
+    fn cut_and_isolation_pick_the_visible_layer_without_editing_the_mesh() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/import/panel.obj");
+        let mut scene = Scene::import(&path, None)?;
+        let initial = scene.snapshot().unwrap();
+        let points = scene.garment_points.clone();
+        for scale in [1., 1.5] {
+            scene.view = Default::default();
+            let mut camera = scene.camera();
+            camera.ortho = true;
+            camera.yaw = 0.;
+            camera.pitch = 0.;
+            let rect = Rect::from_min_size(Pos2::new(214., 62.), Vec2::new(905., 640.) / scale);
+            let (p, v) = camera.matrices(rect);
+            let view = View { rect, m: p * v };
+            let cursor = screen(rect, p * v, glam::Vec3::new(0.102, 1.426, 0.02));
+            let pick = |s: &Scene| view.hit(s, cursor, &s.garment_points);
+            assert!((pick(&scene).unwrap().point.z - 0.02).abs() < 1e-6);
+            scene.view.axis = Some(2);
+            scene.view.offset_mm = 10.;
+            scene.view.flip = true;
+            assert!(pick(&scene).unwrap().point.z.abs() < 1e-6);
+            scene.view.solo = true;
+            assert!(scene.choose_part(1));
+            assert!(pick(&scene).is_none());
+            scene.view.flip = false;
+            let front = pick(&scene).unwrap();
+            assert!(scene.isolated().unwrap().contains(&front.face));
+            scene.frame_selection(&mut camera);
+            assert!((camera.span - 0.06).abs() < 1e-5);
+            scene.view.opacity = 0.35;
+            scene.view.light = 65.;
+            scene.view.normals = true;
+        }
+        let current = scene.snapshot().unwrap();
+        assert_eq!(current.topology, initial.topology);
+        assert_eq!(current.revision, initial.revision);
+        assert!(current.layout == initial.layout);
+        assert_eq!(current.visible, initial.visible);
+        assert_eq!(scene.garment_points, points);
+        Ok(())
     }
     #[test]
     fn drag_moves_only_front_badge_and_undo_restores_exact_shape() -> Result<()> {
