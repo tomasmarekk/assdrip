@@ -1,4 +1,4 @@
-import { Button, Label, Select, ListBox, Chip } from "@heroui/react";
+import { Button, Label, Select, ListBox, Chip, Checkbox } from "@heroui/react";
 import { useState } from "react";
 import { FolderOutput } from "lucide-react";
 import { pick, type Action, type Session } from "./api";
@@ -29,6 +29,7 @@ export function Publish({
   const missing = layers.filter((p) => !p.weighted);
   const [active, wear] = useState(layers.find((p) => p.visible)?.id ?? "none");
   const [second, choose] = useState("none");
+  const [wearers, share] = useState<string[]>([]);
   if (result)
     return (
       <div className="stack">
@@ -106,6 +107,49 @@ export function Publish({
           </Select.Popover>
         </Select>
       )}
+      {session.peers.length > 0 && (
+        <>
+          <div className="row between">
+            <h3>Other characters in this import</h3>
+            <Button
+              size="sm"
+              variant="tertiary"
+              onPress={() =>
+                share(
+                  wearers.length === session.peers.length
+                    ? []
+                    : session.peers.map((p) => p.hash),
+                )
+              }
+            >
+              {wearers.length === session.peers.length ? "Clear" : "Select all"}
+            </Button>
+          </div>
+          <div className="results stack">
+            {session.peers.map((p) => (
+              <Checkbox
+                key={p.hash}
+                isSelected={wearers.includes(p.hash)}
+                onChange={(v) =>
+                  share(
+                    v
+                      ? [...wearers, p.hash]
+                      : wearers.filter((h) => h !== p.hash),
+                  )
+                }
+              >
+                <Checkbox.Control>
+                  <Checkbox.Indicator />
+                </Checkbox.Control>
+                <Checkbox.Content>
+                  <Label>{p.asset.split("/").at(-1)}</Label>
+                  <small>{p.asset}</small>
+                </Checkbox.Content>
+              </Checkbox>
+            ))}
+          </div>
+        </>
+      )}
       {options && (
         <Select fullWidth value={second} onChange={(v) => choose(String(v))}>
           <Label>Share this wardrobe with another preset</Label>
@@ -129,10 +173,17 @@ export function Publish({
         </Select>
       )}
       {!!missing.length && (
-        <p>
-          Transfer weights before export for{" "}
-          {missing.map((p) => p.name).join(", ")}.
-        </p>
+        <>
+          <p>{missing.map((p) => p.name).join(", ")} · missing weights</p>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy}
+            onPress={() => run({ type: "transferMissing", distance: 85 })}
+          >
+            Transfer missing weights · 85 mm
+          </Button>
+        </>
       )}
       {layers.length > 0 && !session.clip && (
         <p>Add a compatible motion clip before export.</p>
@@ -151,6 +202,7 @@ export function Publish({
             run({
               type: "publish",
               folder,
+              wearers,
               active: active === "none" ? null : active,
               second: second === "none" ? null : second,
             });

@@ -99,6 +99,9 @@ enum Action {
     Scan {
         id: String,
     },
+    TransferMissing {
+        distance: f64,
+    },
     Save {
         folder: Option<PathBuf>,
     },
@@ -112,6 +115,8 @@ enum Action {
         folder: PathBuf,
         active: Option<String>,
         second: Option<String>,
+        #[serde(default)]
+        wearers: Vec<String>,
     },
     Garments {
         paths: Vec<String>,
@@ -424,6 +429,15 @@ impl Workspace {
                 message = author::apply(&mut w.get_mut(&id)?.scene, op, stop)?;
                 w.dirty = true;
             }
+            TransferMissing { distance } => {
+                message = author::transfer_missing(
+                    w.pieces.iter_mut().map(|p| (p.name.as_str(), &mut p.scene)),
+                    distance,
+                    stop,
+                    progress,
+                )?;
+                w.dirty = true;
+            }
             Scan { id } => result = scan::studio_report(&w.get(&id)?.scene, stop, progress)?,
             Save { folder } => {
                 let file = w.save(folder.as_deref(), stop)?;
@@ -445,12 +459,14 @@ impl Workspace {
                 folder,
                 active,
                 second,
+                wearers,
             } => {
                 result = publish::build(
                     w,
                     &folder,
                     active.as_deref(),
                     second.as_deref(),
+                    &wearers,
                     stop,
                     progress,
                 )?;
@@ -529,7 +545,7 @@ impl Workspace {
         let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
-            json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":cards,"clips":clips,
+            json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),
             "saved":w.file,"dirty":w.dirty,"message":message,"result":result}),
         )
     }
@@ -752,11 +768,22 @@ pub(super) fn create_character(
 pub(super) fn export_wardrobe(file: &Path, folder: &Path, second: Option<&str>) -> Result<()> {
     let w = Wardrobe::open(file)?;
     let active = w.pieces.iter().find(|p| p.visible).map(|p| p.id.as_str());
+    let mut wearers = Vec::new();
+    let second = if second == Some("--all-imported") {
+        wearers = publish::peers(&w).into_iter().map(|p| p.hash).collect();
+        if wearers.is_empty() {
+            return Err(invalid("No other characters from this import."));
+        }
+        None
+    } else {
+        second
+    };
     let result = publish::build(
         &w,
         folder,
         active,
         second,
+        &wearers,
         &AtomicBool::new(false),
         &AtomicUsize::new(0),
     )?;

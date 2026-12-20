@@ -62,6 +62,7 @@ type Panel =
 const jobs: Record<string, string> = {
   publish: "Building native wardrobe items and collecting dependencies",
   garments: "Reading clothing from a data-only copy",
+  transferMissing: "Transferring missing weights",
   importProject: "Importing characters and garments from a private copy",
   capture: "Preparing the MetaHuman, materials and motion in Unreal",
   presets: "Looking for installed characters",
@@ -182,9 +183,15 @@ function App() {
       )
         show(null);
       if (
-        ["place", "solve", "history", "switch", "new", "open"].includes(
-          action.type,
-        )
+        [
+          "place",
+          "solve",
+          "history",
+          "switch",
+          "new",
+          "open",
+          "transferMissing",
+        ].includes(action.type)
       )
         viewport?.seek(null);
       await viewport?.sync(current);
@@ -318,6 +325,7 @@ function App() {
             "index",
             "scan",
             "solve",
+            "transferMissing",
             "switch",
             "publish",
             "garments",
@@ -471,6 +479,21 @@ function App() {
               <Plus />
             </Tool>
           </div>
+          {data?.profile &&
+            items.length > 1 &&
+            items.some((p) => !p.weighted) && (
+              <Button
+                size="sm"
+                variant="tertiary"
+                isDisabled={!!busy}
+                onPress={() =>
+                  void run({ type: "transferMissing", distance: 85 })
+                }
+              >
+                Transfer missing weights (
+                {items.filter((p) => !p.weighted).length})
+              </Button>
+            )}
           {items.length > 4 && (
             <TextField
               value={query}

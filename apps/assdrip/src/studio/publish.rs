@@ -105,11 +105,77 @@ fn copy_native(
     fs::rename(stage.path(), out)?;
     Ok(out.join(project))
 }
+#[derive(serde::Serialize)]
+pub(super) struct Peer {
+    pub hash: String,
+    asset: String,
+}
+fn others(report: &Value, active: &str) -> Vec<Peer> {
+    report["profiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| {
+            let hash = entry["hash"].as_str()?;
+            let asset = entry["asset"].as_str()?;
+            let working = entry["working"].as_str()?;
+            if hash == active
+                || !asset.starts_with("/Game/")
+                || !working.starts_with("/Game/AssDripLab/Profiles/")
+            {
+                return None;
+            }
+            Some(Peer {
+                hash: hash.to_owned(),
+                asset: asset.to_owned(),
+            })
+        })
+        .collect()
+}
+pub(super) fn peers(w: &Wardrobe) -> Vec<Peer> {
+    let Some(p) = &w.profile else {
+        return Vec::new();
+    };
+    let Some((project, _)) = creator::linked(p) else {
+        return Vec::new();
+    };
+    let Ok(report) = read_metadata(&project.with_file_name("response.json")) else {
+        return Vec::new();
+    };
+    if creator::profile_response(&report, &p.hash).is_err() {
+        return Vec::new();
+    }
+    others(&report, &p.hash)
+}
+fn additional(report: &Value, active: &str, selected: &[String]) -> Result<Vec<Value>> {
+    let available = others(report, active);
+    let mut keys = std::collections::BTreeSet::new();
+    selected
+        .iter()
+        .map(|hash| {
+            let peer = available
+                .iter()
+                .find(|peer| &peer.hash == hash)
+                .filter(|_| keys.insert(hash))
+                .ok_or_else(|| invalid("Select distinct characters from the same import."))?;
+            let profile = creator::profile_response(report, hash)?;
+            let name = peer
+                .asset
+                .rsplit('/')
+                .next()
+                .unwrap_or_default()
+                .trim_start_matches("MH_");
+            Ok(json!({"name":slug(name,"Character"),"working":profile["working"]}))
+        })
+        .collect()
+}
+
 pub(super) fn build(
     w: &Wardrobe,
     out: &Path,
     active: Option<&str>,
     second: Option<&str>,
+    wearers: &[String],
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<Value> {
@@ -125,6 +191,7 @@ pub(super) fn build(
     let root = project.parent().unwrap();
     let _lease = ad_project::storage::Directory::open(root)?;
     let response = read_metadata(&root.join("response.json"))?;
+    let extras = additional(&response, &p.hash, wearers)?;
     let response = creator::profile_response(&response, &p.hash)?;
     if let Some(name) = second
         && !creator::presets(&engine)?.iter().any(|s| s == name)
@@ -179,7 +246,7 @@ pub(super) fn build(
     let id = new_item_id();
     let file = format!("publish_{id}");
     let request = json!({"id":id,"studio":root.file_name().unwrap().to_string_lossy(),"name":slug(&w.name,"Character"),
-        "jobs":jobs,"active":choice,"second":second,"working":response["working"]});
+        "jobs":jobs,"active":choice,"second":second,"working":response["working"],"additional":extras});
     creator::write_json(&root.join(format!("{file}.json")), &request)?;
     let script = format!("{file}.py");
     fs::File::create_new(root.join(&script))?.write_all(include_bytes!("publish.py"))?;
@@ -200,7 +267,7 @@ pub(super) fn build(
         || report["active"] != json!(choice)
         || report["characters"]
             .as_array()
-            .is_none_or(|v| v.len() != 1 + usize::from(second.is_some()))
+            .is_none_or(|v| v.len() != 1 + wearers.len() + usize::from(second.is_some()))
     {
         return Err(invalid("Unreal returned an incomplete collection."));
     }
@@ -234,6 +301,26 @@ pub(super) fn build(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn share_only_with_successfully_imported_distinct_characters() -> Result<()> {
+        let report = json!({"profiles":[
+            {"hash":"a","asset":"/Game/A","working":"/Game/AssDripLab/Profiles/A"},
+            {"hash":"b","asset":"/Game/Hero/MH_B","working":"/Game/AssDripLab/Profiles/B"},
+            {"asset":"/Game/Broken","error":"Not captured"},
+            {"hash":"s","asset":"/Game/Reference","working":null}
+        ]});
+        assert_eq!(others(&report, "a").len(), 1);
+        assert_eq!(additional(&report, "a", &["b".into()])?[0]["name"], "B");
+        for bad in [
+            vec!["a".into()],
+            vec!["b".into(), "b".into()],
+            vec!["s".into()],
+            vec!["missing".into()],
+        ] {
+            assert!(additional(&report, "a", &bad).is_err());
+        }
+        Ok(())
+    }
     #[test]
     fn only_native_dependency_packages_leave_the_workspace() -> Result<()> {
         let d = tempfile::tempdir()?;

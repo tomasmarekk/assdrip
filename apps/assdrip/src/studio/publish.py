@@ -88,6 +88,14 @@ def export(request):
         items.append(item)
     base = "/Game/AssDrip/Characters/C_" + build[:16] + "/MH_"
     characters = [dress(working, base + request["name"], items, request["active"])]
+    for i, peer in enumerate(request["additional"], 1):
+        source = peer["working"]
+        if (not source.startswith("/Game/AssDripLab/Profiles/") or
+                not isinstance(unreal.load_asset(source), unreal.MetaHumanCharacter)):
+            raise RuntimeError("The additional character is unavailable")
+        # Source names can repeat in different game folders.
+        target = base + "Shared_%d_" % i + peer["name"]
+        characters.append(dress(source, target, items, request["active"]))
     if request.get("second"):
         preset = request["second"]
         if not re.fullmatch("[A-Za-z0-9_-]+", preset):

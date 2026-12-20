@@ -457,6 +457,68 @@ fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
     scene.garment_points = mesh.positions.clone();
     scene.dirty = true;
 }
+/// Keep every accepted layer intact when a later garment cannot be weighted.
+pub(super) fn transfer_missing<'a>(
+    pieces: impl Iterator<Item = (&'a str, &'a mut Scene)>,
+    distance_mm: f64,
+    stop: &AtomicBool,
+    progress: &std::sync::atomic::AtomicUsize,
+) -> Result<String> {
+    if !(1.0..=300.).contains(&distance_mm) {
+        return Err(Error::new(
+            "AD_FIT",
+            "Choose a transfer range from 1 to 300 mm.",
+        ));
+    }
+    let mut prepared = Vec::new();
+    let mut reports = Vec::new();
+    for (name, scene) in pieces {
+        if scene.garment().is_some_and(|mesh| mesh.skin.bones > 0) {
+            continue;
+        }
+        let edit = scene
+            .edit
+            .as_ref()
+            .ok_or_else(|| Error::new("AD_FIT", "Import a garment."))?;
+        let op = Operation::Transfer {
+            distance_mm,
+            pin: vec![],
+        };
+        let result = Request::new(edit, scene.profile.clone(), op)
+            .run(stop)
+            .map_err(|e| {
+                Error::new(
+                    "AD_FIT",
+                    format!("{name} · {} No layers changed.", e.detail),
+                )
+            })?;
+        let mesh = result
+            .mesh
+            .ok_or_else(|| Error::new("AD_FIT", "No transfer result. No layers changed."))?;
+        reports.push(format!("{name} · {}", result.summary));
+        prepared.push((scene, mesh, result.review));
+        progress.store(prepared.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+    if prepared.is_empty() {
+        return Err(Error::new("AD_FIT", "All garments already have weights."));
+    }
+    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+        return Err(Error::new(
+            "AD_FIT",
+            "Transfer cancelled. No layers changed.",
+        ));
+    }
+    for (scene, mesh, review) in prepared {
+        scene.work.pending_review = review;
+        accept(scene, mesh);
+    }
+    Ok(format!(
+        "Transferred weights to {} garments. Review the motion before export.\n{}",
+        reports.len(),
+        reports.join("\n")
+    ))
+}
+
 pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
     let message = apply(scene, op, &AtomicBool::new(false))?;
     if !message.is_empty() {

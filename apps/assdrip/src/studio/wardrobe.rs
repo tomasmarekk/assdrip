@@ -399,6 +399,78 @@ mod tests {
     use super::*;
 
     #[test]
+    fn missing_weights_apply_together_and_leave_existing_skin_intact() -> Result<()> {
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut w = Wardrobe::from_profile(body, "Base".into());
+        for _ in 0..3 {
+            w.add(Scene::import(&vest(), w.profile.clone())?)?;
+        }
+        let transfer = |w: &mut Wardrobe| {
+            author::transfer_missing(
+                w.pieces.iter_mut().map(|p| (p.name.as_str(), &mut p.scene)),
+                20.,
+                &AtomicBool::new(false),
+                &AtomicUsize::new(0),
+            )
+        };
+        w.pieces[2].scene.profile = None;
+        assert!(transfer(&mut w).is_err());
+        assert!(
+            w.pieces
+                .iter()
+                .all(|p| p.scene.garment().unwrap().skin.bones == 0)
+        );
+        w.pieces[2].scene.profile = w.profile.clone();
+        author::batch(
+            &mut w.pieces[1].scene,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        let revision = w.pieces[1].edit().history.revision;
+        transfer(&mut w)?;
+        assert_eq!(revision, w.pieces[1].edit().history.revision);
+        assert!(
+            w.pieces
+                .iter()
+                .all(|p| p.scene.garment().unwrap().skin.bones > 0)
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Needs local UE character batch and its managed library"]
+    fn prepare_imported_collection_for_export() -> Result<()> {
+        let get = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid(name.to_string()))
+        };
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut run = |a| ws.apply(a, &stop, &progress);
+        let before = run(Action::Open {
+            path: get("ASSDRIP_QA_CHARACTER")?,
+        })?;
+        assert_eq!(before["peers"].as_array().unwrap().len(), 3);
+        assert_eq!(before["profile"]["skin"], true);
+        let done = run(Action::TransferMissing { distance: 85. })?;
+        assert_eq!(done["pieces"][0]["weighted"], true);
+        let saved = run(Action::Save {
+            folder: Some(get("ASSDRIP_QA_OUTPUT")?),
+        })?;
+        let opened = run(Action::Open {
+            path: PathBuf::from(saved["saved"].as_str().unwrap()),
+        })?;
+        assert_eq!(opened["peers"], before["peers"]);
+        assert_eq!(opened["pieces"][0]["weighted"], true);
+        println!("{} {}", opened["peers"], opened["saved"]);
+        Ok(())
+    }
+
+    #[test]
     fn portable_body_and_animation_roundtrip_then_one_hundred_layers() -> Result<()> {
         let mut job = ad_interchange::load_job(
             &vest()

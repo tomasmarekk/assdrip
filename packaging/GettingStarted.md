@@ -11,6 +11,8 @@ This local preview includes the native desktop app and its matching Unreal Edito
 5. Play the clip with Space or the playback button. Use the timeline to inspect individual frames. **Scan motion** reports contacts on the sampled frames. **Home** frames the body and **F** frames the selected layer. To try the same fitted layers on another compatible body, save first and choose the body in the left panel. Keep both wardrobes by saving the resized one to a new folder.
 6. Press Ctrl+S and choose a new folder. Reopen `wardrobe.adwardrobe` inside that folder. Keep the revision directories with the file. The original meshes and motion are part of the wardrobe. Preview textures and the native authoring project stay in the local library. New installations use `%USERPROFILE%\.assdrip`. Studio also reads existing libraries in `%LOCALAPPDATA%\AssDrip` and keeps them in place. Use an absolute `ASSDRIP_HOME` to choose another local library before starting the application. Keep the paired studio in place.
 
+For a large collection, position each piece first. **Transfer missing weights** uses an 85 mm search distance for every unweighted layer. If one transfer fails, none of the new weights are applied. Previously weighted pieces stay unchanged. Adjust individual layers in the Inspector if a piece needs a different range.
+
 ## Brush edits
 
 Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.
@@ -23,6 +25,8 @@ After weight transfer, choose a bone to set, add or subtract weights. The color 
 2. Open the new `Wardrobe.uproject` and review the characters under **AssDrip / Characters**. Open a character in MetaHuman Creator and switch outfits. The asset list is in `wardrobe.json`. The output contains native packages and requires no AssDrip plugin.
 3. In Unreal's Content Browser, select the character or the individual WI_ assets and use **Asset Actions > Migrate**. Review dependencies and destination conflicts before choosing your game's Content directory. Review the appearance and movement on each wearer. Unreal transfers native weights during the build. The desktop preview and the final assembly can differ. The app does not request cloud rigging or high-resolution downloads.
 4. Project discovery and the registry reader target Unreal Engine 5. Native Creator capture, wardrobe generation and the supplied editor plugin have been tested with UE 5.9.0 CL 61469031 only. When the bundled editor can open an older version, the app reads a private copy with that editor. A matching older installation may support asset discovery only. Do not copy native packages back to an older engine.
+
+If you imported several MetaHuman Characters together, select any additional wearers in **Export**. All selected characters share the same native Wardrobe Items. Each is an independent copy. The source project stays unchanged. Use **Change body** to preview a fit before exporting.
 
 ## Advanced single-garment tools
 

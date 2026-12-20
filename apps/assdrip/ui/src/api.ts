@@ -57,6 +57,7 @@ export type Session = {
   profile: Profile | null;
   pieces: Piece[];
   cards: Card[];
+  peers: { hash: string; asset: string }[];
   clips: { name: string; path: string }[];
   saved: string | null;
   dirty: boolean;
