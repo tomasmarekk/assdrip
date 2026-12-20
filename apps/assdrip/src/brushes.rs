@@ -145,7 +145,7 @@ fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> R
 }
 
 pub fn controls(ui: &mut Ui, s: &mut Scene) {
-    if s.edit.is_none() || s.clip.is_some() || !s.work.ready() {
+    if s.edit.is_none() || s.clip.is_some() || s.matching.enabled || !s.work.ready() {
         return;
     }
     let mut b = std::mem::take(&mut s.brushes);
@@ -399,7 +399,8 @@ fn update(s: &mut Scene, b: &mut Brushes, ui: &Ui, response: &egui::Response, v:
             && b.stroke
                 .as_ref()
                 .is_none_or(|d| d.revision == g.history.revision)
-    }) && s.work.ready()
+    }) && !s.matching.enabled
+        && s.work.ready()
         && s.clip.is_none()
         && s.garment_visible;
     if cancel || !valid || !b.enabled() {

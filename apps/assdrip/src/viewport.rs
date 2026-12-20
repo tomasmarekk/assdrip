@@ -263,6 +263,7 @@ impl Renderer {
                 .as_ref()
                 .filter(|_| {
                     textured
+                        && !scene.matching.enabled
                         && scene.brushes.enabled()
                         && scene.clip.is_none()
                         && scene.work.ready()

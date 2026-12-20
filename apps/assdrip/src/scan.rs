@@ -18,7 +18,11 @@ struct Source {
 impl Source {
     fn get(s: &Scene) -> Option<Self> {
         let edit = s.edit.as_ref();
-        if !s.work.ready() || s.brushes.active() || edit.is_some_and(|g| g.history.preview()) {
+        if s.matching.enabled
+            || !s.work.ready()
+            || s.brushes.active()
+            || edit.is_some_and(|g| g.history.preview())
+        {
             return None;
         }
         let garment = s

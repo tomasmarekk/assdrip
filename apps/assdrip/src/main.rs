@@ -3,6 +3,7 @@ mod brushes;
 mod bundle;
 mod export;
 mod library;
+mod matching;
 mod placement;
 mod project;
 mod scan;
@@ -103,6 +104,11 @@ fn main() -> eframe::Result {
         };
         links.push((id(), id()));
     }
+    let matching_file = if args.next_if(|s| s == "--match").is_some() {
+        args.next().map(PathBuf::from)
+    } else {
+        None
+    };
     let fit = args.next_if(|s| s == "--fit").is_some();
     let transfer = if args.next_if(|s| s == "--transfer").is_some() {
         Some(
@@ -217,7 +223,12 @@ fn main() -> eframe::Result {
                 let profile = app.scene.as_ref().and_then(|s| s.profile.clone());
                 app.install(Scene::import(&path, profile)?);
             }
-            if placement.is_some() || !links.is_empty() || fit || transfer.is_some() {
+            if placement.is_some()
+                || !links.is_empty()
+                || fit
+                || transfer.is_some()
+                || matching_file.is_some()
+            {
                 let scene = app.scene.as_mut().ok_or("Select a scene")?;
                 if let Some([scale, x, y, z]) = placement {
                     let edit = scene.edit.as_mut().ok_or("Import a garment")?;
@@ -235,6 +246,25 @@ fn main() -> eframe::Result {
                     let g = scene.edit.as_mut().ok_or("Import a garment")?;
                     g.history.current.lining = links;
                     g.history.revision.0 += 1;
+                }
+                if let Some(path) = matching_file {
+                    let profile = scene.profile.as_ref().ok_or("Select a body profile")?;
+                    let edits = matching::read(&path, profile)?;
+                    let g = scene.edit.as_mut().ok_or("Import a garment")?;
+                    g.history.begin();
+                    g.history.current.pose = edits;
+                    g.history.commit();
+                    if fit || transfer.is_some() {
+                        author::batch(
+                            scene,
+                            author::Operation::Bind {
+                                distance_mm: transfer.unwrap_or(20.),
+                            },
+                        )?;
+                    } else {
+                        scene.matching.enabled = true;
+                        matching::refresh(scene)?;
+                    }
                 }
                 if fit {
                     author::batch(scene, author::Operation::Fit)?;
@@ -527,6 +557,7 @@ impl Editor {
         });
         scan::controls(ui, s, &mut self.camera, &mut self.playing, &mut self.marker);
         if s.edit.is_some() {
+            matching::controls(ui, s);
             author::controls(ui, s);
             if s.clip.is_none() {
                 brushes::controls(ui, s);
@@ -537,6 +568,9 @@ impl Editor {
                     ui.weak("Changing placement resets the fit and weights. Undo restores them.");
                 }
                 placement::controls(ui, s);
+            }
+            if let Err(e) = matching::refresh(s) {
+                self.message = e.to_string();
             }
         }
         let max = s.points().len() - 1;
@@ -713,8 +747,11 @@ impl Editor {
             });
         }
         let delta = response.drag_delta();
-        let brushing =
-            s.brushes.enabled() && s.clip.is_none() && s.work.ready() && s.garment_visible;
+        let brushing = !s.matching.enabled
+            && s.brushes.enabled()
+            && s.clip.is_none()
+            && s.work.ready()
+            && s.garment_visible;
         if response.dragged_by(PointerButton::Primary) && !brushing {
             c.yaw -= delta.x * 0.009;
             c.pitch = (c.pitch + delta.y * 0.009).clamp(-1.57, 1.57);
@@ -804,6 +841,8 @@ impl Editor {
         }
         let label = if s.clip.is_some() {
             "LBS PREVIEW"
+        } else if s.matching.visible() {
+            "MATCH POSE"
         } else {
             "REFERENCE"
         };

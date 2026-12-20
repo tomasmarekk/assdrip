@@ -12,6 +12,9 @@ use std::sync::{
 pub enum Operation {
     Inspect,
     Fit,
+    Bind {
+        distance_mm: f64,
+    },
     Transfer {
         distance_mm: f64,
         pin: Option<(BoneId, Vec<usize>)>,
@@ -28,7 +31,7 @@ struct Outcome {
     summary: String,
     focus: Option<usize>,
 }
-fn failure(f: Failure) -> Error {
+pub(super) fn failure(f: Failure) -> Error {
     match f {
         Failure::Unassigned(ids) => Error::new(
             "AD_SKIN",
@@ -111,6 +114,17 @@ impl Request {
                     ),
                     r.worst_vertex,
                 )
+            }
+            Operation::Bind { distance_mm } => {
+                if mesh.skin.bones > 0 || self.layout.pose.is_empty() {
+                    return Err(Error::new(
+                        "AD_POSE",
+                        "Start with an unweighted garment and a matching pose.",
+                    ));
+                }
+                let info =
+                    crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?;
+                (info, None)
             }
             Operation::Transfer { distance_mm, pin } => {
                 let mut pinned = std::collections::BTreeMap::new();
@@ -328,6 +342,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
         } else if yes {
             let (_, mesh) = work.preview.take().unwrap();
             let summary = work.status.clone();
+            s.matching.enabled = false;
             accept(s, mesh);
             s.work.status = format!("Applied  ·  {summary}");
         }
@@ -338,7 +353,8 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
         if ui.button("Inspect mesh").clicked() {
             op = Some(Operation::Inspect);
         }
-        if s.profile.is_some()
+        if !s.matching.enabled
+            && s.profile.is_some()
             && ui
                 .button("Fit")
                 .on_hover_text("Move nearby points outward toward the target gap")
@@ -349,7 +365,26 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
     });
     if let Some(profile) = &s.profile {
         ui.horizontal(|ui| {
-            if ui.button("Transfer weights").clicked() {
+            if s.matching.enabled {
+                if g.history
+                    .current
+                    .solved
+                    .as_ref()
+                    .is_some_and(|m| m.0.skin.bones > 0)
+                {
+                    ui.weak("Weighted preview. Exit Match pose to edit.");
+                } else if ui
+                    .add_enabled(
+                        !g.history.current.pose.is_empty(),
+                        egui::Button::new("Return cloth to bind"),
+                    )
+                    .clicked()
+                {
+                    op = Some(Operation::Bind {
+                        distance_mm: work.distance_mm,
+                    });
+                }
+            } else if ui.button("Transfer weights").clicked() {
                 op = Some(Operation::Transfer {
                     distance_mm: work.distance_mm,
                     pin: None,
@@ -382,6 +417,10 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             if let Some(i)=remove{g.history.begin();g.history.current.lining.remove(i);g.history.commit();}
         });
         ui.collapsing("Rigid part", |ui| {
+            if s.matching.enabled {
+                ui.weak("Exit Match pose first.");
+                return;
+            }
             let Some(part) = g.selected else {
                 ui.weak("Select a single part in Placement first.");
                 return;

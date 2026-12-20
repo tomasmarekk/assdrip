@@ -39,6 +39,8 @@ impl Placement {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub pose: std::collections::BTreeMap<u32, [f64; 3]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub frozen: std::collections::BTreeSet<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -54,6 +56,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(count: usize) -> Self {
         Self {
+            pose: Default::default(),
             frozen: Default::default(),
             weight_locks: vec![],
             lining: vec![],
@@ -64,7 +67,11 @@ impl Layout {
         }
     }
     pub fn valid(&self, count: usize) -> bool {
-        self.parts.len() == count
+        self.pose
+            .values()
+            .flatten()
+            .all(|v| v.is_finite() && v.abs() <= 180.)
+            && self.parts.len() == count
             && (0.0..=100.0).contains(&self.gap_mm)
             && self.parts.iter().chain([&self.placement]).all(|p| {
                 p.translation_mm

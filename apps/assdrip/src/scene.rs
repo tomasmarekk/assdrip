@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub matching: crate::matching::Panel,
     pub audit: crate::scan::Audit,
     pub brushes: crate::brushes::Brushes,
     pub work: crate::author::Workbench,
@@ -94,6 +95,13 @@ impl Scene {
                     "AD_TOPOLOGY",
                     "Stored settings do not match the source mesh",
                 ));
+            }
+            if !snapshot.layout.pose.is_empty() {
+                let p = snapshot
+                    .profile
+                    .as_ref()
+                    .ok_or_else(|| Error::new("AD_PROFILE_MISMATCH", "Pose needs a profile"))?;
+                crate::matching::validate(p, &snapshot.layout.pose)?;
             }
             let edit = Garment {
                 save: SaveState::reopen(snapshot.item_id, path, snapshot.revision.0)?,
@@ -174,6 +182,7 @@ impl Scene {
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
             audit: Default::default(),
+            matching: Default::default(),
             work: Default::default(),
             brushes: Default::default(),
             profile,
