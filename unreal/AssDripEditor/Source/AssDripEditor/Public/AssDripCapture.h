@@ -1,0 +1,23 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Kismet/BlueprintFunctionLibrary.h"
+#include "AssDripCapture.generated.h"
+
+class USkeletalMesh;
+class USkeleton;
+
+UCLASS()
+class ASSDRIPEDITOR_API UAssDripCapture : public UBlueprintFunctionLibrary
+{
+    GENERATED_BODY()
+
+public:
+    /** Write LOD0 and reference bone data to a new capture in Saved/AssDrip. Returns an error or the empty string. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString CaptureBody(USkeletalMesh* Mesh, const FString& CaptureId);
+
+    /** Only for a fresh working copy and its own duplicate skeleton. Never changes the bone table. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static bool AssignWorkingSkeleton(USkeletalMesh* Mesh, USkeleton* Skeleton);
+};

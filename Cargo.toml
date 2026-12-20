@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ad-domain", "crates/ad-interchange", "apps/assdrip"]
+members = ["crates/ad-domain", "crates/ad-interchange", "crates/ad-project", "apps/assdrip"]
 resolver = "3"
 
 [workspace.package]
@@ -11,6 +11,7 @@ publish = false
 [workspace.dependencies]
 ad-domain = { path = "crates/ad-domain" }
 ad-interchange = { path = "crates/ad-interchange" }
+ad-project = { path = "crates/ad-project" }
 glam = "0.34"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }

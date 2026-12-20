@@ -18,9 +18,12 @@ pub struct Scene {
     pub dirty: bool,
 }
 impl Scene {
+    pub fn from_profile(profile: Profile) -> Result<Self> {
+        Self::new(profile, None, String::new(), None)
+    }
     pub fn open(path: &Path) -> Result<Self> {
         if path.file_name().is_some_and(|n| n == "profile.json") {
-            return Self::new(load_profile(path)?, None, String::new(), None);
+            return Self::from_profile(load_profile(path)?);
         }
         let job = load_job(path)?;
         let src = job

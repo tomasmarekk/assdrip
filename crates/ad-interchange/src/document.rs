@@ -146,7 +146,7 @@ fn reserved(segment: &str) -> bool {
             && stem.len() == 4
             && stem.as_bytes()[3].is_ascii_digit())
 }
-fn check_entry(p: &Path) -> Result<()> {
+pub fn check_entry(p: &Path) -> Result<()> {
     let m = fs::symlink_metadata(p)?;
     #[cfg(windows)]
     {
@@ -248,4 +248,11 @@ pub(crate) fn array(v: &Value) -> Result<&[Value]> {
 }
 pub fn document(path: &Path, kind: Kind) -> Result<Value> {
     Ok(Bundle::default().root(path, kind)?.0)
+}
+pub fn read_metadata(path: &Path) -> Result<Value> {
+    let bytes = Bundle::default().read(path, JSON_LIMIT, None)?;
+    parse_json(&bytes)
+}
+pub fn checked_file(base: &Path, reference: &Value) -> Result<Vec<u8>> {
+    Ok(Bundle::default().resolve(base, reference)?.1)
 }

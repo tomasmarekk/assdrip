@@ -1,11 +1,15 @@
+mod library;
 mod scene;
 mod viewport;
-use ad_interchange::{Error, Result, load_clip};
+use ad_interchange::{Error, Result};
+use ad_project::catalog::{self, Card, Origin};
+use ad_project::motion;
 use eframe::{
     egui::{self, Align2, Color32, FontId, Key, PointerButton, RichText, Stroke, Ui, Vec2},
     egui_wgpu::WgpuSetup,
 };
 use scene::Scene;
+use std::sync::mpsc::Receiver;
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -20,11 +24,25 @@ const CANVAS: Color32 = Color32::from_rgb(21, 23, 26);
 const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
-    let mut args = std::env::args_os().skip(1);
-    let initial = args.next().map(PathBuf::from).or_else(|| {
-        let sample = PathBuf::from("internal_docs/examples/fixed/manifest.json");
-        sample.is_file().then_some(sample)
-    });
+    let mut args = std::env::args_os().skip(1).peekable();
+    let body = if args.next_if(|s| s == "--body").is_some() {
+        args.next()
+    } else {
+        None
+    };
+    let initial = if body.is_some() {
+        None
+    } else {
+        args.next().map(PathBuf::from).or_else(|| {
+            let sample = PathBuf::from("internal_docs/examples/fixed/manifest.json");
+            sample.is_file().then_some(sample)
+        })
+    };
+    let clip = if args.next_if(|s| s == "--clip").is_some() {
+        args.next()
+    } else {
+        None
+    };
     let capture = if args.next().is_some_and(|s| s == "--snapshot") {
         args.next().map(PathBuf::from)
     } else {
@@ -70,6 +88,9 @@ fn main() -> eframe::Result {
                 s.spacing.interact_size.y = 26.;
             });
             let mut app = Editor {
+                cards: Vec::new(),
+                clips: Vec::new(),
+                loading: None,
                 scene: None,
                 renderer: Renderer::new(rs),
                 camera: Camera::default(),
@@ -85,13 +106,38 @@ fn main() -> eframe::Result {
                 capture,
                 passes: 0,
             };
-            if let Some(path) = initial {
-                if app.capture.is_some() {
-                    app.open(&path)?;
-                    app.scene.as_mut().unwrap().seek(frame_index)?;
-                } else {
-                    app.try_open(&path)
+            app.refresh();
+            if let Some(name) = body {
+                let mut matches = app
+                    .cards
+                    .iter()
+                    .filter(|c| c.name == name.to_string_lossy());
+                let card = matches.next().ok_or("Unknown body")?;
+                if matches.next().is_some() {
+                    return Err("Select a body revision in the catalog".into());
                 }
+                app.install(Scene::from_profile(catalog::reopen(
+                    &catalog::library()?,
+                    card,
+                )?)?);
+            } else if let Some(path) = initial
+                && let Err(e) = app.open(&path)
+            {
+                if app.capture.is_some() {
+                    return Err(e.into());
+                }
+                app.message = e.to_string();
+            }
+            if let Some(name) = clip {
+                let entry = app
+                    .clips
+                    .iter()
+                    .find(|c| c.name == name.to_string_lossy())
+                    .ok_or("Unknown clip")?;
+                app.add_clip(&entry.path.clone())?;
+            }
+            if app.capture.is_some() {
+                app.scene.as_mut().ok_or("No scene")?.seek(frame_index)?;
             }
             Ok(Box::new(app))
         }),
@@ -99,6 +145,9 @@ fn main() -> eframe::Result {
 }
 
 struct Editor {
+    clips: Vec<motion::Entry>,
+    cards: Vec<Card>,
+    loading: Option<Receiver<Result<Scene>>>,
     scene: Option<Scene>,
     renderer: Renderer,
     camera: Camera,
@@ -134,17 +183,21 @@ fn choose_file() -> Option<PathBuf> {
 impl Editor {
     fn open(&mut self, path: &Path) -> Result<()> {
         let scene = Scene::open(path)?;
+        self.install(scene);
+        Ok(())
+    }
+    fn install(&mut self, scene: Scene) {
+        self.loading = None;
+        self.message.clear();
+        self.clips.clear();
+        match catalog::library().and_then(|root| motion::list(&root, &scene.profile)) {
+            Ok(clips) => self.clips = clips,
+            Err(e) => self.message = e.to_string(),
+        }
         self.camera = scene.camera();
         self.scene = Some(scene);
         self.playing = false;
         self.progress = 0.;
-        self.message.clear();
-        Ok(())
-    }
-    fn try_open(&mut self, path: &Path) {
-        if let Err(e) = self.open(path) {
-            self.message = e.to_string()
-        }
     }
     fn add_clip(&mut self, path: &Path) -> Result<()> {
         let s = self
@@ -157,7 +210,9 @@ impl Editor {
                 "Transfer weights before previewing motion",
             ));
         }
-        let clip = load_clip(path, &s.profile)?;
+        let root = catalog::library()?;
+        let clip = motion::register(&root, &s.profile, path)?;
+        self.clips = motion::list(&root, &s.profile)?;
         let old = s.clip.replace(clip);
         if let Err(e) = s.seek(0) {
             s.clip = old;
@@ -175,7 +230,7 @@ impl Editor {
             if ui.button("Open job").clicked()
                 && let Some(p) = choose_file()
             {
-                self.try_open(&p)
+                self.load_async(ui, move || Scene::open(&p))
             }
             if ui
                 .button("Import My MetaHuman")
@@ -183,7 +238,7 @@ impl Editor {
                 .clicked()
                 && let Some(p) = choose_file()
             {
-                self.try_open(&p)
+                self.register(ui, p, Origin::Custom)
             }
             if let Some(s) = &self.scene {
                 ui.separator();
@@ -219,16 +274,7 @@ impl Editor {
             section(ui);
         }
         caption(ui, "BODY PRESETS");
-        ui.label("MetaHuman Creator");
-        if ui.button("Open local profile").clicked()
-            && let Some(p) = choose_file()
-        {
-            self.try_open(&p)
-        }
-        for count in [2, 4] {
-            ui.label(format!("Epic Set of {count}"));
-            ui.weak("Not connected");
-        }
+        self.library(ui);
         section(ui);
         caption(ui, "VIEW");
         ui.checkbox(&mut self.wire, "Wireframe");
@@ -242,6 +288,36 @@ impl Editor {
         }
     }
     fn inspector(&mut self, ui: &mut Ui) {
+        if !self.clips.is_empty() {
+            caption(ui, "LOCAL MOTION");
+            let mut selected = None;
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Reference").clicked()
+                    && let Some(s) = &mut self.scene
+                {
+                    self.playing = false;
+                    s.clip = None;
+                    if let Err(e) = s.seek(0) {
+                        self.message = e.to_string();
+                    }
+                }
+                for clip in &self.clips {
+                    if ui
+                        .button(&clip.name)
+                        .on_hover_text(format!("{} samples", clip.frames))
+                        .clicked()
+                    {
+                        selected = Some(clip.path.clone());
+                    }
+                }
+            });
+            if let Some(path) = selected
+                && let Err(e) = self.add_clip(&path)
+            {
+                self.message = e.to_string();
+            }
+            section(ui);
+        }
         caption(ui, "INSPECTOR");
         let Some(s) = &mut self.scene else {
             ui.label("Open a manifest or a body profile.");
@@ -535,8 +611,9 @@ impl Editor {
 }
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.poll_load();
         if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {
-            self.try_open(&path)
+            self.load_async(ui, move || Scene::open(&path))
         }
         let width = ui.available_width();
         egui::Panel::top("header")
@@ -551,7 +628,13 @@ impl eframe::App for Editor {
                     ui.colored_label(MINT, "DX12");
                     ui.weak(&self.gpu);
                     ui.separator();
-                    if self.message.is_empty() {
+                    if self.loading.is_some() {
+                        ui.spinner();
+                        ui.label("Reading files");
+                        if ui.button("Cancel").clicked() {
+                            self.loading = None;
+                        }
+                    } else if self.message.is_empty() {
                         ui.weak("Local preview    /    UE verification pending");
                     } else if ui.button("Dismiss").clicked() {
                         self.message.clear()
