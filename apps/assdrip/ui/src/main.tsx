@@ -81,6 +81,7 @@ const jobs: Record<string, string> = {
   scan: "Checking motion",
   solve: "Processing the garment",
   switch: "Fitting the wardrobe to another body",
+  fabric: "Updating fabric movement",
   importCaptures: "Importing bodies and motion",
   save: "Saving your wardrobe",
 };

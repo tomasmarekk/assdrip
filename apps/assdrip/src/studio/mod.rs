@@ -137,6 +137,10 @@ enum Action {
         id: String,
         stroke: crate::brushes::StudioStroke,
     },
+    Fabric {
+        id: String,
+        automatic: bool,
+    },
     Solve {
         id: String,
         mode: String,
@@ -476,11 +480,21 @@ impl Workspace {
                 if layout.placement != g.history.current.placement || layout.solved.is_some() {
                     g.history.begin();
                     layout.solved = None;
+                    layout.movement = Default::default();
                     g.history.current = layout;
                     g.history.commit();
                     scene.seek(0)?;
                     w.dirty = true;
                 }
+            }
+            Fabric { id, automatic } => {
+                let piece = w.get_mut(&id)?;
+                if !piece.visible {
+                    return Err(invalid("Show this garment first."));
+                }
+                let before = piece.edit().history.revision;
+                crate::brushes::fabric_preset(&mut piece.scene, automatic)?;
+                w.dirty |= before != piece.edit().history.revision;
             }
             Brush { id, stroke } => {
                 let piece = w.get_mut(&id)?;
@@ -689,6 +703,7 @@ impl Workspace {
             let materials:Vec<_>=g.draft.materials.iter().map(|m|json!({"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
+                "movement":g.history.current.movement.iter().filter(|&&b|b!=0).count(),
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,
                 "materials":materials,"warnings":g.draft.warnings,"frozen":g.history.current.frozen.len()}));
         }
@@ -765,6 +780,9 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
                 &p.rig,
             )
         };
+    }
+    if let Some(key) = id.strip_prefix("movement:") {
+        return Ok(w.get(key)?.edit().history.current.movement.to_vec());
     }
     let piece = w.get(id)?;
     if let Some(i) = image {

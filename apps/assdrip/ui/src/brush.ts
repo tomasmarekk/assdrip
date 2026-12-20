@@ -20,7 +20,7 @@ type Drag = {
   delta: Triple;
 };
 
-function heat(layer: Layer, bone: number | null) {
+function heat(layer: Layer, bone: number | null, fabric = false) {
   const mesh = layer.mesh;
   const geometry = mesh.geometry;
   const before = mesh.material;
@@ -32,7 +32,10 @@ function heat(layer: Layer, bone: number | null) {
   const table = layer.table;
   for (let i = 0; i < points.count; i++) {
     if (frozen.getX(i) > 0) c.set("#77ddff");
-    else if (bone !== null) {
+    else if (fabric) {
+      const w = (layer.movement?.mask[points.getX(i)] ?? 0) / 255;
+      c.setHSL(0.65 * (1 - w), 0.89, 0.27 + 0.25 * Math.sqrt(w));
+    } else if (bone !== null) {
       let w = 0;
       const start = spans.getX(i),
         end = start + spans.getY(i);
@@ -74,9 +77,14 @@ export function paintSurface(
   const layer = layers.get(item.id);
   if (!layer || !item.visible) return () => {};
   const weights = ["target", "add", "subtract", "blend"].includes(opts.tool);
+  const fabric = ["loosen", "pin"].includes(opts.tool);
   const clear =
-    weights || item.frozen || opts.tool === "freeze" || opts.tool === "thaw"
-      ? heat(layer, weights ? opts.bone : null)
+    weights ||
+    fabric ||
+    item.frozen ||
+    opts.tool === "freeze" ||
+    opts.tool === "thaw"
+      ? heat(layer, weights ? opts.bone : null, fabric)
       : undefined;
   draw();
   const ring = document.createElement("div");

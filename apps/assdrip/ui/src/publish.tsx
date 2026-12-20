@@ -45,6 +45,12 @@ export function Publish({
   create: () => void;
 }) {
   const layers = session.pieces;
+  const previewOnly = layers.some((p) => p.movement) && (
+    <small>
+      Fabric sway is a Studio preview. Save the editable wardrobe to keep its
+      movement maps. Exported meshes have no cloth simulation.
+    </small>
+  );
   const missing = layers.filter((p) => !p.weighted);
   const visible = layers.filter((p) => p.visible);
   const current = session.outfits[worn(session)];
@@ -205,6 +211,7 @@ export function Publish({
           skeleton. These meshes fit this body only. FBX excludes the character
           and parametric Wardrobe Items.
         </small>
+        {previewOnly}
         {transfer}
         <Button
           isDisabled={busy || !!missing.length}
@@ -455,6 +462,13 @@ export function Publish({
         selected={editable}
         onChange={includeSources}
       />
+      {previewOnly}
+      {!!layers.length && (
+        <small>
+          Unreal recalculates skin weights for resizable outfits. Choose FBX
+          for an exact copy of your painted weights on this body.
+        </small>
+      )}
       <small>
         Each piece becomes a separate parametric Wardrobe Item. One outfit can
         be active in the Outfits slot. Requires the matching UE 5.9 build.

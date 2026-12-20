@@ -1,5 +1,6 @@
 import * as T from "three";
 import { samplePose } from "./playback";
+import { fabricMotion } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
 
 function floats(
@@ -134,20 +135,29 @@ function skin(
   pose: Pose,
   weights: T.DataTexture,
   body: boolean,
+  secondary = false,
 ) {
   m.customProgramCacheKey = () =>
-    body ? (m.userData.tiles ? "profile-skin-v1" : "profile-v1") : "garment-v1";
+    body
+      ? m.userData.tiles
+        ? "profile-skin-v1"
+        : "profile-v1"
+      : secondary
+        ? "fabric-v1"
+        : "garment-v1";
   m.onBeforeCompile = (shader) => {
     shader.uniforms.influences = { value: weights };
     shader.uniforms.poses = { value: pose.matrix };
     shader.uniforms.posing = pose.enabled;
     shader.vertexShader =
+      (secondary ? "attribute vec3 extraOffset;\n" : "") +
       skinShader +
       shader.vertexShader
         .replace("void main() {", "void main() { mat4 blend = skinMatrix();")
         .replace(
           "#include <begin_vertex>",
-          "vec3 transformed = (blend*vec4(position,1.)).xyz;",
+          "vec3 transformed = (blend*vec4(position,1.)).xyz;" +
+            (secondary ? "if (posing) transformed += extraOffset;" : ""),
         )
         .replace(
           "#include <beginnormal_vertex>",
@@ -269,6 +279,14 @@ export async function makeMesh(
   table.set(skinData);
   const weights = floats(table, 1024, rows, T.RGFormat);
   const geometry = new T.BufferGeometry();
+  const movement = piece?.movement
+    ? fabricMotion(verts, table, new Uint8Array(await buffer("movement:" + id)))
+    : null;
+  if (movement)
+    geometry.setAttribute(
+      "extraOffset",
+      new T.BufferAttribute(movement.result, 3).setUsage(T.DynamicDrawUsage),
+    );
   const attr = new T.InterleavedBuffer(verts, 12);
   geometry.setAttribute(
     "position",
@@ -327,7 +345,7 @@ export async function makeMesh(
         console.warn("Using neutral preview", error);
       }
     }
-    skin(m, pose, weights, !piece && i === 0);
+    skin(m, pose, weights, !piece && i === 0, !!movement);
     if (!piece && slots === 9) faceMaterials(m, i);
     materials.push(m);
     geometry.addGroup(start, groups[i], i);
@@ -342,14 +360,15 @@ export async function makeMesh(
     depthPacking: T.RGBADepthPacking,
     side: T.DoubleSide,
   });
-  skin(depth, pose, weights, false);
+  skin(depth, pose, weights, false, !!movement);
   mesh.customDepthMaterial = depth;
-  let bytes = data.byteLength + table.byteLength;
+  let bytes = data.byteLength + table.byteLength + (movement?.bytes ?? 0);
   for (const t of textures.values())
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
     table,
+    movement,
     bytes,
     dispose() {
       mesh.removeFromParent();

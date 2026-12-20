@@ -212,16 +212,31 @@ impl Wardrobe {
                     }
                     snap.profile = Some(profile.clone());
                     snap.clip = clip.clone();
-                    author::fit_size(
-                        piece.edit().draft.clone(),
-                        &surface,
-                        &mut snap,
-                        distance,
-                        stop,
-                    )
+                    let fitted = snap.layout.solved.as_mut().unwrap();
+                    if dress::flared(&piece.edit().draft.mesh.positions)
+                        && dress::flared(&fitted.0.positions)
+                    {
+                        dress::resize(
+                            base,
+                            &profile,
+                            Arc::make_mut(&mut fitted.0),
+                            &piece.edit().draft.mesh,
+                            stop,
+                        )
+                    } else {
+                        author::fit_size(
+                            piece.edit().draft.clone(),
+                            &surface,
+                            &mut snap,
+                            distance,
+                            stop,
+                        )
+                        .map(|_| ())
+                    }
                     .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
                 } else {
                     snap.layout.solved = None;
+                    snap.layout.movement = Default::default();
                     snap.layout.weight_locks.clear();
                     snap.layout.body_mask.clear();
                 }
@@ -276,8 +291,10 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let embedded = doc["format"] == "assdrip.wardrobe/3";
-        let has_outfits = embedded || doc["format"] == "assdrip.wardrobe/2";
+        let fabric = doc["format"] == "assdrip.wardrobe/4";
+        let embedded =
+            doc["format"] == "assdrip.wardrobe/3" || (fabric && doc.get("preview").is_some());
+        let has_outfits = fabric || embedded || doc["format"] == "assdrip.wardrobe/2";
         if (!has_outfits && (doc["format"] != "assdrip.wardrobe/1" || doc.get("outfits").is_some()))
             || embedded != doc.get("preview").is_some()
             || (embedded && doc["portable"] != true)
@@ -314,6 +331,25 @@ impl Wardrobe {
             }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
+            if let Some(hash) = row.get("movement") {
+                if !fabric || !hash.is_string() {
+                    return Err(invalid("Invalid fabric preview version."));
+                }
+                let file = dir.join("movement.bin");
+                check_entry(&file)?;
+                let m = last.scene.garment().unwrap();
+                if m.skin.bones == 0
+                    || !file.is_file()
+                    || file.metadata()?.len() != m.positions.len() as u64
+                {
+                    return Err(invalid("Fabric preview does not match the garment."));
+                }
+                let bytes = std::fs::read(file)?;
+                if *hash != ad_interchange::sha256(&bytes) || !bytes.iter().any(|&v| v > 0) {
+                    return Err(invalid("Damaged fabric preview."));
+                }
+                last.scene.edit.as_mut().unwrap().history.current.movement = bytes.into();
+            }
             last.name = row["name"]
                 .as_str()
                 .ok_or_else(|| invalid("Invalid item name"))?
@@ -412,9 +448,19 @@ impl Wardrobe {
                 }
             }
             let project = dir.save(&s, false)?;
-            rows.push(
-                json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)}),
-            );
+            let mut row =
+                json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)});
+            let mask = &s.layout.movement;
+            if !mask.is_empty() {
+                let mesh = piece.scene.garment().unwrap();
+                if mask.len() != mesh.positions.len() || mesh.skin.bones == 0 {
+                    return Err(invalid("Stale fabric preview."));
+                }
+                std::fs::File::create_new(stage.path().join(i.to_string()).join("movement.bin"))?
+                    .write_all(mask)?;
+                row["movement"] = json!(ad_interchange::sha256(mask));
+            }
+            rows.push(row);
         }
         if rows.is_empty()
             && let Some(p) = &self.profile
@@ -447,6 +493,14 @@ impl Wardrobe {
                 doc["preview"] = skin.write(stage.path(), p)?;
             }
         }
+        if self
+            .pieces
+            .iter()
+            .any(|p| !p.edit().history.current.movement.is_empty())
+        {
+            doc["format"] = json!("assdrip.wardrobe/4");
+            doc["outfits"] = json!(self.outfits);
+        }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         let mut manifest = tempfile::NamedTempFile::new_in(root)?;
         manifest.write_all(&data)?;
@@ -475,6 +529,59 @@ impl Wardrobe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "Needs a saved dress and a second matching local Full Body profile"]
+    fn resize_dress_workflow() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let new_body = std::env::var("ASSDRIP_QA_OTHER").map_err(invalid)?;
+        let mut w = Wardrobe::open(&path)?;
+        let source = w.pieces[0].scene.garment().unwrap().clone();
+        let stop = AtomicBool::new(false);
+        crate::brushes::fabric_preset(&mut w.pieces[0].scene, true)?;
+        let mask = w.pieces[0].edit().history.current.movement.clone();
+        assert!(mask.contains(&255) && mask.contains(&0));
+        if let Ok(folder) = std::env::var("ASSDRIP_QA_FABRIC") {
+            let folder = PathBuf::from(folder);
+            std::fs::create_dir(&folder)?;
+            let path = w.save(Some(&folder.join("Wardrobe")), &stop)?;
+            w = Wardrobe::open(&path)?;
+            assert_eq!(w.pieces[0].edit().history.current.movement, mask);
+            std::fs::write(folder.join("movement.bin"), &mask)?;
+            println!(
+                "Hem preview · {} points",
+                mask.iter().filter(|&&v| v > 0).count()
+            );
+        }
+        assert_ne!(w.profile.as_ref().unwrap().hash, new_body);
+        let (library, card) = library::lookup(&new_body)?;
+        w.switch(catalog::reopen(&library, &card)?, card.name, 60., &stop)?;
+        let p = w.profile.as_ref().unwrap();
+        assert_eq!(p.hash, new_body);
+        assert!(w.dirty && w.file.is_none());
+        let m = w.pieces[0].scene.garment().unwrap();
+        assert_ne!(m.positions, source.positions);
+        assert_eq!(m.faces, source.faces);
+        assert_eq!(m.skin, source.skin);
+        assert_eq!(w.pieces[0].edit().history.current.movement, mask);
+        let mut scanner = ad_geometry::contact::Scanner::new(&p.body, m, 0.002, &stop)
+            .map_err(author::failure)?;
+        let rest = scanner
+            .measure(p.body.positions.clone(), m.positions.clone(), &stop)
+            .map_err(author::failure)?;
+        println!(
+            "Refit · {} crossings · {:.2} mm depth · {} self-intersections",
+            rest.crossings, rest.depth_mm, rest.cloth_pairs
+        );
+        assert_eq!(rest.crossings, 0);
+        assert_eq!(
+            rest.cloth_pairs,
+            ad_geometry::contact::SelfGuard::new(&source, &stop)
+                .map_err(author::failure)?
+                .initial()
+        );
+        Ok(())
+    }
 
     #[test]
     #[ignore = "Needs a local UE body, a free garment and a new test directory"]
@@ -784,6 +891,74 @@ mod tests {
                 .all(|p| p["weighted"] == true)
         );
         println!("{} {}", opened["peers"], opened["saved"]);
+        Ok(())
+    }
+
+    #[test]
+    fn movement_follows_the_layer_after_undo_save_and_reopen() -> Result<()> {
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let progress = TaskProgress::default();
+        let dir = tempfile::tempdir()?;
+        ws.wardrobe = Wardrobe::from_profile(body, "Base".into());
+        let mut scene = Scene::import(&vest(), ws.wardrobe.profile.clone())?;
+        author::batch(
+            &mut scene,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        ws.wardrobe.add(scene)?;
+        let id = ws.wardrobe.pieces[0].id.clone();
+        let key = format!("movement:{id}");
+        let original = payload(&ws.wardrobe, &id, None)?;
+        ws.apply(
+            Action::Fabric {
+                id: id.clone(),
+                automatic: true,
+            },
+            &stop,
+            &progress,
+        )?;
+        let values = payload(&ws.wardrobe, &key, None)?;
+        assert!(values.contains(&0) && values.contains(&255));
+        ws.apply(
+            Action::History {
+                id: id.clone(),
+                redo: false,
+            },
+            &stop,
+            &progress,
+        )?;
+        assert!(payload(&ws.wardrobe, &key, None)?.is_empty());
+        ws.apply(
+            Action::History {
+                id: id.clone(),
+                redo: true,
+            },
+            &stop,
+            &progress,
+        )?;
+        assert_eq!(values, payload(&ws.wardrobe, &key, None)?);
+        let file = ws.wardrobe.save(Some(&dir.path().join("saved")), &stop)?;
+        let doc = read_metadata(&file)?;
+        assert_eq!(doc["format"], "assdrip.wardrobe/4");
+        let loaded = Wardrobe::open(&file)?;
+        let new_id = &loaded.pieces[0].id;
+        assert_eq!(
+            values,
+            payload(&loaded, &format!("movement:{new_id}"), None)?
+        );
+        assert_eq!(original, payload(&loaded, new_id, None)?);
+        let path = file
+            .parent()
+            .unwrap()
+            .join(doc["revision"].as_str().unwrap())
+            .join("0/movement.bin");
+        std::fs::write(path, vec![42u8; values.len()])?;
+        assert!(Wardrobe::open(&file).is_err());
         Ok(())
     }
 

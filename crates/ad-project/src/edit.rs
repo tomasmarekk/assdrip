@@ -65,6 +65,10 @@ pub struct Layout {
     pub pose: std::collections::BTreeMap<u32, [f64; 3]>,
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub frozen: std::collections::BTreeSet<usize>,
+    /// Studio's secondary movement preview in topological point order.
+    /// Persisted by the wardrobe container, outside the single-item contract.
+    #[serde(skip)]
+    pub movement: Arc<[u8]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -86,6 +90,7 @@ impl Layout {
             body_mask: vec![],
             pose: Default::default(),
             frozen: Default::default(),
+            movement: Default::default(),
             weight_locks: vec![],
             lining: vec![],
             solved: None,

@@ -54,6 +54,27 @@ export function BrushPanel({
   const [query, filter] = useState("");
   const blend = opts.tool === "blend";
   const painting = paint.some(([id]) => id === opts.tool);
+  const fabric = opts.tool === "pin" || opts.tool === "loosen";
+  const section = fabric
+    ? "Fabric"
+    : painting || opts.tool === "inspect"
+      ? "Weights"
+      : "Sculpt";
+  const [confirm, ask] = useState<boolean | null>(null);
+  useEffect(() => {
+    ask(null);
+    inspect([]);
+    if (!item.weighted && section !== "Sculpt")
+      set((current) => ({ ...current, tool: "inflate" }));
+  }, [item.revision, item.weighted]);
+  function preset(automatic: boolean) {
+    if (item.movement && confirm !== automatic) {
+      ask(automatic);
+      return;
+    }
+    ask(null);
+    run({ type: "fabric", id: item.id, automatic });
+  }
   const choices = names
     .map((name, i) => ({ name, i }))
     .filter(
@@ -87,11 +108,115 @@ export function BrushPanel({
           Done
         </Button>
       </div>
-      <small>Sculpt</small>
-      {buttons(tools)}
-      {item.weighted && (
+      <div className="row gap">
+        {["Sculpt", "Weights", "Fabric"].map((tab) => (
+          <Button
+            size="sm"
+            key={tab}
+            variant={section === tab ? "primary" : "secondary"}
+            className="grow"
+            aria-pressed={section === tab}
+            isDisabled={!enabled || (tab !== "Sculpt" && !item.weighted)}
+            onPress={() => {
+              ask(null);
+              set({
+                ...opts,
+                tool:
+                  tab === "Sculpt"
+                    ? "inflate"
+                    : tab === "Weights"
+                      ? "inspect"
+                      : "loosen",
+                weight: tab === "Fabric" ? 1 : 0.5,
+              });
+            }}
+          >
+            {tab}
+          </Button>
+        ))}
+      </div>
+      {section === "Sculpt" && (
         <>
-          <h3>Movement</h3>
+          <p>
+            Move or smooth the surface. Freeze protects points from further
+            strokes.
+          </p>
+          {buttons(tools)}
+          {!item.weighted && (
+            <p>Transfer weights to enable bone and fabric painting.</p>
+          )}
+        </>
+      )}
+      {fabric && (
+        <>
+          <h3>Fabric movement</h3>
+          <p>
+            Paint loose areas or pin them to the rig. Play a clip to preview the
+            extra sway.
+          </p>
+          {buttons([
+            ["loosen", "Loosen"],
+            ["pin", "Pin"],
+          ])}
+          <div className="weightScale" />
+          <div className="row between">
+            <small>Pinned</small>
+            <small>Free · up to 45 mm</small>
+          </div>
+          <div className="row gap">
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={!enabled}
+              onPress={() => preset(true)}
+            >
+              Auto hem
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={!enabled || !item.movement}
+              onPress={() => preset(false)}
+            >
+              Clear
+            </Button>
+          </div>
+          {confirm !== null ? (
+            <>
+              <p>
+                {confirm
+                  ? "Replace your map with a gradual fade towards the hem?"
+                  : "Remove extra movement from this garment?"}{" "}
+                Undo restores this map.
+              </p>
+              <div className="row gap">
+                <Button
+                  size="sm"
+                  isDisabled={!enabled}
+                  onPress={() => preset(confirm)}
+                >
+                  Confirm
+                </Button>
+                <Button size="sm" variant="ghost" onPress={() => ask(null)}>
+                  Cancel
+                </Button>
+              </div>
+            </>
+          ) : (
+            <small>
+              {(item.movement ?? 0).toLocaleString()} movable points · Auto hem
+              loosens the bottom of the garment.
+            </small>
+          )}
+          <p>
+            Saved in the AssDrip wardrobe. This preview has no collision
+            detection. Unreal and FBX exports use bone motion only.
+          </p>
+        </>
+      )}
+      {item.weighted && section === "Weights" && (
+        <>
+          <h3>Bone movement</h3>
           <p>
             Paint where the cloth follows a body part. Stronger colour means
             more influence. Use Inspect to sample a point.
@@ -157,12 +282,10 @@ export function BrushPanel({
           )}
         </>
       )}
-      <small>Bone weights</small>
-      {item.weighted && names.length ? (
-        buttons(paint)
-      ) : (
-        <p>Transfer weights to enable bone painting.</p>
-      )}
+      {item.weighted &&
+        section === "Weights" &&
+        !!names.length &&
+        buttons(paint)}
       {painting && !blend && (
         <>
           <TextField value={query} onChange={filter} aria-label="Filter bones">
@@ -191,80 +314,90 @@ export function BrushPanel({
           </Select>
         </>
       )}
-      <h3>Brush reach</h3>
-      <div className="row gap">
-        <Button
-          size="sm"
-          variant={!opts.through ? "primary" : "secondary"}
-          onPress={() => set({ ...opts, through: false })}
-        >
-          Surface
-        </Button>
-        <Button
-          size="sm"
-          variant={opts.through ? "primary" : "secondary"}
-          onPress={() => set({ ...opts, through: true })}
-        >
-          Through layers
-        </Button>
-      </div>
-      <p>
-        {opts.through
-          ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
-          : "Follows connected fabric and stops at open seams."}
-      </p>
-      <small>Radius · {opts.radius} mm</small>
-      <Range
-        label="Brush radius"
-        value={opts.radius}
-        min={2}
-        max={150}
-        change={(radius) => set({ ...opts, radius })}
-      />
-      {["inflate", "deflate"].includes(opts.tool) && (
+      {opts.tool !== "inspect" && (
         <>
-          <small>Offset · {opts.amount} mm</small>
-          <Range
-            label="Offset"
-            value={opts.amount}
-            min={0.1}
-            max={15}
-            step={0.1}
-            change={(amount) => set({ ...opts, amount })}
-          />
-        </>
-      )}
-      {(painting || opts.tool === "smooth") && (
-        <>
-          <small>
-            {opts.tool === "target" ? "Target weight" : "Strength"} ·{" "}
-            {Math.round(100 * opts.weight)}%
-          </small>
-          <Range
-            label="Strength"
-            value={opts.weight}
-            min={0}
-            max={1}
-            step={0.01}
-            change={(weight) => set({ ...opts, weight })}
-          />
-        </>
-      )}
-      {painting && (
-        <>
-          <div className="weightScale" />
-          <div className="row between">
-            <small>0%</small>
-            <small>{names[opts.bone]}</small>
-            <small>100%</small>
+          <h3>Brush reach</h3>
+          <div className="row gap">
+            <Button
+              size="sm"
+              variant={!opts.through ? "primary" : "secondary"}
+              onPress={() => set({ ...opts, through: false })}
+            >
+              Surface
+            </Button>
+            <Button
+              size="sm"
+              variant={opts.through ? "primary" : "secondary"}
+              onPress={() => set({ ...opts, through: true })}
+            >
+              Through layers
+            </Button>
           </div>
+          <p>
+            {opts.through
+              ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
+              : "Follows connected fabric and stops at open seams."}
+          </p>
+          <small>Radius · {opts.radius} mm</small>
+          <Range
+            label="Brush radius"
+            value={opts.radius}
+            min={2}
+            max={150}
+            change={(radius) => set({ ...opts, radius })}
+          />
+          {["inflate", "deflate"].includes(opts.tool) && (
+            <>
+              <small>Offset · {opts.amount} mm</small>
+              <Range
+                label="Offset"
+                value={opts.amount}
+                min={0.1}
+                max={15}
+                step={0.1}
+                change={(amount) => set({ ...opts, amount })}
+              />
+            </>
+          )}
+          {(painting || opts.tool === "smooth" || opts.tool === "loosen") && (
+            <>
+              <small>
+                {opts.tool === "target"
+                  ? "Target weight"
+                  : opts.tool === "loosen"
+                    ? "Movement"
+                    : "Strength"}{" "}
+                · {Math.round(100 * opts.weight)}%
+              </small>
+              <Range
+                label="Strength"
+                value={opts.weight}
+                min={0}
+                max={1}
+                step={0.01}
+                change={(weight) => set({ ...opts, weight })}
+              />
+            </>
+          )}
+          {painting && (
+            <>
+              <div className="weightScale" />
+              <div className="row between">
+                <small>0%</small>
+                <small>{names[opts.bone]}</small>
+                <small>100%</small>
+              </div>
+            </>
+          )}
+          {item.frozen > 0 && (
+            <small>Frozen · {item.frozen} points in cyan</small>
+          )}
+          <p>
+            Drag on the visible surface in Reference. Release to apply. Esc
+            cancels a stroke. Ctrl+Z undoes it.
+          </p>
         </>
       )}
-      {item.frozen > 0 && <small>Frozen · {item.frozen} points in cyan</small>}
-      <p>
-        Drag on the visible surface in Reference. Release to apply. Esc cancels
-        a stroke. Ctrl+Z undoes it.
-      </p>
     </div>
   );
 }

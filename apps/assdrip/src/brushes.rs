@@ -754,6 +754,49 @@ pub(crate) struct StudioStroke {
     delta: [f64; 3],
     hits: Vec<Dab>,
 }
+fn set_movement(s: &mut Scene, values: Vec<u8>) {
+    let history = &mut s.edit.as_mut().unwrap().history;
+    history.begin();
+    history.current.movement = if values.iter().any(|&v| v > 0) {
+        values.into()
+    } else {
+        Default::default()
+    };
+    history.commit();
+}
+
+pub(crate) fn fabric_preset(s: &mut Scene, automatic: bool) -> Result<()> {
+    if s.garment().is_none_or(|m| m.skin.bones == 0) || s.edit.is_none() {
+        return Err(error("Transfer weights before adding secondary movement."));
+    }
+    if !automatic {
+        set_movement(s, vec![]);
+        return Ok(());
+    }
+    let points = &s.garment_points;
+    let (lo, hi) = points
+        .iter()
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+            (a.min(p.y), b.max(p.y))
+        });
+    if hi - lo < 0.001 {
+        return Err(error("Paint movement by hand on flat garments."));
+    }
+    let frozen = &s.edit.as_ref().unwrap().history.current.frozen;
+    let mask = points
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            if frozen.contains(&i) {
+                return 0;
+            }
+            let t = (1. - (p.y - lo) / ((hi - lo) * 0.43)).clamp(0., 1.);
+            (255. * t * t * (3. - 2. * t)).round() as u8
+        })
+        .collect();
+    set_movement(s, mask);
+    Ok(())
+}
 pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<String> {
     let g = s.edit.as_ref().ok_or_else(|| error("Choose a garment."))?;
     let revision = g.history.revision;
@@ -771,6 +814,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         return Err(error("Invalid brush size or displacement."));
     }
     let (tool, mode, shape) = match request.tool.as_str() {
+        "loosen" | "pin" => (Tool::Orbit, Paint::Target, None),
         "move" => (Tool::Move, Paint::Target, Some(Shape::Move(delta))),
         "inflate" => (
             Tool::Inflate,
@@ -846,6 +890,27 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             let sample = samples.entry(i).or_insert((0.0_f64, false));
             sample.0 = sample.0.max(strength);
         }
+    }
+    if matches!(request.tool.as_str(), "loosen" | "pin") {
+        if mesh.skin.bones == 0 {
+            return Err(error("Transfer weights before painting movement."));
+        }
+        let layout = &g.history.current;
+        let mut mask = layout.movement.to_vec();
+        mask.resize(base.len(), 0);
+        let target = if request.tool == "pin" {
+            0.
+        } else {
+            255. * request.weight
+        };
+        for (&i, &(falloff, _)) in &samples {
+            if !layout.frozen.contains(&i) {
+                let old = f64::from(mask[i]);
+                mask[i] = (old + (target - old) * falloff).round() as u8;
+            }
+        }
+        set_movement(s, mask);
+        return Ok(String::new());
     }
     if let Some(action) = shape {
         s.garment_points = patch.sculpt(&base, &samples, &g.history.current.frozen, action);
@@ -1081,6 +1146,21 @@ mod tests {
         };
         assert!(apply_stroke(&mut s, stroke.clone()).is_err());
         assert_eq!(s.garment().unwrap().skin, original.skin);
+        let mut mask = stroke.clone();
+        mask.tool = "loosen".into();
+        apply_stroke(&mut s, mask.clone())?;
+        let history = &s.edit.as_ref().unwrap().history;
+        assert_eq!(history.current.movement[i], 204);
+        mask.revision = history.revision.0;
+        mask.tool = "pin".into();
+        apply_stroke(&mut s, mask)?;
+        let history = &s.edit.as_ref().unwrap().history;
+        assert_eq!(
+            history.current.movement.get(i).copied().unwrap_or_default(),
+            0
+        );
+        assert_eq!(s.garment().unwrap().skin, original.skin);
+        stroke.revision = history.revision.0;
         stroke.bone = 0;
         apply_stroke(&mut s, stroke)?;
         ad_interchange::validate_mesh(s.garment().unwrap())?;

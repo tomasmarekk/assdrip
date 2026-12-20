@@ -359,6 +359,76 @@ pub(crate) fn fit(
         after.cloth_pairs
     ))
 }
+
+/// Transfer an already fitted skirt as a continuous surface. A closest-point
+/// anchor can jump from one thigh to the other, or even attach a fold to a
+/// wrist. Use the same normalized cross section of both bodies instead.
+/// The caller checks exact topology and bone correspondence first.
+pub(super) fn resize(
+    from: &Profile,
+    to: &Profile,
+    mesh: &mut Mesh,
+    source: &Mesh,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let a = Envelope::new(from, stop)?;
+    let b = Envelope::new(to, stop)?;
+    let ratio = b.height / a.height;
+    // One affine transform preserves seams and overlapping trim. Derive
+    // both cross-axis scales from torso sections rather than wrist or heel
+    // bounds. Use a robust upper quantile so one armhole cannot dominate.
+    let mut xs = Vec::new();
+    let mut zs = Vec::new();
+    let mut depth = Vec::new();
+    for row in 48..=79 {
+        let t = f64::from(row) * 0.01;
+        let (s, mid) = a.section(a.floor + t * a.height);
+        let (d, target) = b.section(b.floor + t * b.height);
+        let width = |v: &[f64; SIDES], i: usize| v[i] + v[i + SIDES / 2];
+        if !mid.is_finite()
+            || !target.is_finite()
+            || width(&s, 0) <= 0.
+            || width(&s, SIDES / 4) <= 0.
+        {
+            return Err(invalid("Cannot locate the dress on both bodies."));
+        }
+        xs.push(width(&d, 0) / width(&s, 0));
+        zs.push(width(&d, SIDES / 4) / width(&s, SIDES / 4));
+        depth.push((mid.y, target.y));
+    }
+    let factor = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() * 4 / 5].clamp(0.9 * ratio, 1.35 * ratio)
+    };
+    let sx = factor(xs);
+    let sz = factor(zs);
+    let shift = depth.iter().map(|(x, y)| y - x * sz).sum::<f64>() / depth.len() as f64;
+    let next: Vec<_> = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            DVec3::new(
+                b.centre.x + (p.x - a.centre.x) * sx,
+                b.floor + (p.y - a.floor) * ratio,
+                b.centre.y + (p.z - a.centre.y) * sz + shift,
+            )
+        })
+        .collect();
+    let mut scan = Scanner::new(&to.body, mesh, 0.002, stop).map_err(author::failure)?;
+    let check = scan
+        .measure(to.body.positions.clone(), next.clone(), stop)
+        .map_err(author::failure)?;
+    if check.crossings != 0 {
+        return Err(invalid(format!(
+            "{} body crossings after resizing. Kept the original wardrobe.",
+            check.crossings
+        )));
+    }
+    mesh.positions = next;
+    ad_import::refresh_basis(source, mesh)?;
+    ad_interchange::validate_mesh(mesh)?;
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

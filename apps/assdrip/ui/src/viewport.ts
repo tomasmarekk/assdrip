@@ -311,6 +311,14 @@ export class Viewport {
       cleanup();
     };
   }
+  private animateFabric(dt: number) {
+    for (const { mesh, movement } of this.layers.values()) {
+      if (!movement || (!mesh.visible && dt > 0)) continue;
+      if (dt <= 0) movement.reset();
+      else movement.advance(this.pose.values, dt);
+      mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
+    }
+  }
   seek(n: number | null) {
     if (n !== null) this.exitBrush?.();
     this.time.playing = false;
@@ -321,6 +329,7 @@ export class Viewport {
     this.time.reference = n === null;
     this.onReference?.(this.time.reference);
     this.pose.sample(n === null ? null : this.time.frame);
+    this.animateFabric(0);
     this.draw = true;
     this.onTick({ ...this.time });
   }
@@ -328,7 +337,8 @@ export class Viewport {
     if (!this.pose.clip) return;
     this.exitBrush?.();
     if (this.time.playing) {
-      this.seek(Math.round(this.time.frame));
+      this.time.playing = false;
+      this.onTick({ ...this.time });
       return;
     }
     if (this.time.frame >= this.pose.clip.frames - 1) this.time.frame = 0;
@@ -349,12 +359,14 @@ export class Viewport {
       const dt = Math.max(0, now - this.last);
       this.last = now;
       const end = clip.frames - 1;
+      const before = this.time.frame;
       this.time.frame += dt * 0.001 * this.speed * clip.fps;
       if (this.time.frame > end) {
         if (this.loop && end > 0) this.time.frame %= end;
         else this.seek(end);
       }
       this.pose.sample(this.time.frame);
+      this.animateFabric((this.time.frame - before) / clip.fps);
       this.draw = true;
       this.ticks++;
       if (now - this.statsStart >= 1000) {

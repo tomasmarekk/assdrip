@@ -411,8 +411,8 @@ export function Inspector({
               >
                 <p>
                   Reposition starts from the imported garment at its last
-                  placement. It clears sculpting, fitting and edited weights.
-                  Undo restores those edits.
+                  placement. It clears sculpting, fitting, weights and fabric
+                  maps. Undo restores those edits.
                 </p>
                 <Button
                   onPress={() => {
@@ -635,7 +635,7 @@ export function Inspector({
           onPress={brush}
         >
           <Paintbrush />
-          Sculpt &amp; paint weights
+          Sculpt, weights &amp; fabric
         </Button>
       </div>
       <div className="section">
@@ -643,6 +643,12 @@ export function Inspector({
           <Activity />
           Follow the body
         </h3>
+        {!!item.movement && (
+          <p>
+            Fabric preview · {item.movement.toLocaleString()} points. Play to
+            see the extra movement. Scan and Unreal use bone motion only.
+          </p>
+        )}
         <p>
           {item.weighted
             ? "Play a clip to check folds and adjust the influence of individual bones with the brush."

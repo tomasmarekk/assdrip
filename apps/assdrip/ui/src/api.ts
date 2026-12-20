@@ -25,6 +25,7 @@ export type Piece = {
   dress?: boolean;
   weighted: boolean;
   frozen: number;
+  movement?: number;
   faces: number;
   placement: Placement;
   warnings: string[];
