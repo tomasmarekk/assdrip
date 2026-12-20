@@ -1,0 +1,317 @@
+//! Interpolate from trusted body triangles, then extend within connected
+//! islands. Coincident points on separate panels never create graph edges.
+use ad_domain::{BoneId, Influence, Mesh, Skin};
+use ad_geometry::{Failure, Hit, Result, Surface, Topology, check, components, normals, solve};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::atomic::AtomicBool,
+};
+
+pub type Weights = BTreeMap<BoneId, f64>;
+
+#[derive(Debug)]
+pub struct Transfer {
+    pub skin: Skin,
+    pub samples: Vec<Hit>,
+    pub interpolated: Vec<usize>,
+    pub loss: Vec<(usize, f64)>,
+}
+
+pub fn sample(mesh: &Mesh, hit: Hit) -> Result<Weights> {
+    let face = mesh
+        .faces
+        .get(hit.face.0 as usize)
+        .ok_or(Failure::InvalidInput)?;
+    if !hit.bary.is_finite()
+        || (hit.bary.element_sum() - 1.).abs() > 1e-8
+        || hit.bary.min_element() < -1e-10
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let mut weights = Weights::new();
+    for (id, mix) in face.vertices.iter().zip(hit.bary.to_array()) {
+        if mix <= 0. {
+            continue;
+        }
+        for w in mesh.skin.at(*id).ok_or(Failure::InvalidInput)? {
+            *weights.entry(w.bone).or_default() += mix * f64::from(w.weight);
+        }
+    }
+    Ok(weights)
+}
+
+/// Resolve a budget of K influences, reserving exact fractions for locked bones.
+/// Return the fraction lost to truncation before normalization.
+pub fn reduce(weights: &Weights, locked: &Weights, limit: usize) -> Result<(Vec<Influence>, f64)> {
+    let valid = |&v: &f64| v.is_finite() && v >= -1e-8;
+    if !(1..=64).contains(&limit)
+        || !weights.values().all(valid)
+        || !locked.values().all(|&v| v > 0. && v <= 1.)
+        || locked.len() > limit
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let remaining = 1. - locked.values().sum::<f64>();
+    if remaining < 0. {
+        return Err(Failure::InvalidInput);
+    }
+    let mut free = weights
+        .iter()
+        .filter(|(k, v)| **v > 1e-12 && !locked.contains_key(k))
+        .map(|(&id, &v)| (id, v))
+        .collect::<Vec<_>>();
+    free.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.cmp(b)));
+    let full = free.iter().map(|(_, v)| v).sum::<f64>();
+    free.truncate(limit - locked.len());
+    let kept = free.iter().map(|(_, v)| v).sum::<f64>();
+    if remaining > 0. && kept == 0. {
+        return Err(Failure::InvalidInput);
+    }
+    let mut out: Vec<_> = locked
+        .iter()
+        .map(|(&bone, &w)| Influence {
+            bone,
+            weight: w as f32,
+        })
+        .collect();
+    if remaining > 0. {
+        for (bone, w) in free {
+            out.push(Influence {
+                bone,
+                weight: (remaining * w / kept) as f32,
+            });
+        }
+    }
+    out.sort_by_key(|x| x.bone);
+    let loss = if full > 0. {
+        remaining * (1. - kept / full)
+    } else {
+        0.
+    };
+    Ok((out, loss))
+}
+
+fn interpolate(graph: &[Vec<usize>], w: &mut [Weights], stop: &AtomicBool) -> Result<()> {
+    let mut missing = vec![];
+    let mut map = vec![usize::MAX; graph.len()];
+    for group in components(graph) {
+        check(stop)?;
+        let unknown = group
+            .iter()
+            .copied()
+            .filter(|&i| w[i].is_empty())
+            .collect::<Vec<_>>();
+        if unknown.is_empty() {
+            continue;
+        }
+        if group.len() == unknown.len() {
+            missing.extend(unknown);
+            continue;
+        }
+        let n = unknown.len();
+        for (row, &i) in unknown.iter().enumerate() {
+            map[i] = row;
+        }
+        let mut a = vec![vec![]; n];
+        let mut boundary = vec![vec![]; n];
+        let mut diag = vec![0.; n];
+        let mut bones = BTreeSet::new();
+        for (row, &i) in unknown.iter().enumerate() {
+            diag[row] = graph[i].len() as f64;
+            for &j in &graph[i] {
+                if map[j] == usize::MAX {
+                    boundary[row].push(j);
+                    bones.extend(w[j].keys().copied());
+                } else {
+                    a[row].push(map[j]);
+                }
+            }
+        }
+        let mut rhs = vec![0.; n];
+        let mut x = vec![0.; n];
+        for bone in bones {
+            check(stop)?;
+            x.fill(0.);
+            for (row, known) in boundary.iter().enumerate() {
+                rhs[row] = known.iter().filter_map(|&j| w[j].get(&bone)).sum();
+            }
+            solve(&a, &diag, &rhs, &mut x, 1000, stop)?;
+            for (&i, &weight) in unknown.iter().zip(&x) {
+                if !weight.is_finite() || weight < -1e-6 {
+                    return Err(Failure::NoConvergence);
+                }
+                if weight > 1e-10 {
+                    w[i].insert(bone, weight);
+                }
+            }
+        }
+    }
+    if missing.is_empty() {
+        Ok(())
+    } else {
+        Err(Failure::Unassigned(missing))
+    }
+}
+
+pub struct Options<'a> {
+    /// Explicit pairs of one vertex on the lining and one on its outer panel.
+    pub lining: &'a [(usize, usize)],
+    pub limit: usize,
+    pub distance_m: f64,
+    pub pinned: &'a BTreeMap<usize, Weights>,
+}
+pub fn transfer(
+    body: &Mesh,
+    garment: &Mesh,
+    options: Options<'_>,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
+    let surface = Surface::build(body, stop)?;
+    let graph = Topology::build(garment);
+    let n = normals(&garment.faces, &garment.positions);
+    let mut samples = vec![];
+    let mut interpolated = vec![];
+    let mut weights = vec![];
+    if !options.distance_m.is_finite() || options.distance_m <= 0. {
+        return Err(Failure::InvalidInput);
+    }
+    for (i, &p) in garment.positions.iter().enumerate() {
+        if i % 256 == 0 {
+            check(stop)?;
+        }
+        let hit = surface.nearest(p);
+        let w = if let Some(lock) = options.pinned.get(&i) {
+            if lock.is_empty() || lock.keys().any(|id| id.0 >= body.skin.bones) {
+                return Err(Failure::InvalidInput);
+            }
+            lock.clone()
+        } else if !hit.ambiguous
+            && hit.distance <= options.distance_m
+            && n[i].dot(hit.normal) >= 0.5
+        {
+            sample(body, hit)?
+        } else {
+            interpolated.push(i);
+            Weights::new()
+        };
+        samples.push(hit);
+        weights.push(w);
+    }
+    if !options.lining.is_empty() {
+        let mut group_ids = vec![0; weights.len()];
+        for (index, group) in graph.components.iter().enumerate() {
+            for &id in group {
+                group_ids[id] = index;
+            }
+        }
+        let mut links = BTreeMap::new();
+        for &(inside, outside) in options.lining {
+            let (&i, &j) = (
+                group_ids.get(inside).ok_or(Failure::InvalidInput)?,
+                group_ids.get(outside).ok_or(Failure::InvalidInput)?,
+            );
+            if i == j || links.insert(i, j).is_some() {
+                return Err(Failure::InvalidInput);
+            }
+        }
+        if links.values().any(|id| links.contains_key(id)) {
+            return Err(Failure::InvalidInput);
+        }
+        // Complete the source panels first. Missing sources on explicitly
+        // paired linings are resolved from those panels in a second pass.
+        match interpolate(&graph.adjacent, &mut weights, stop) {
+            Err(Failure::Unassigned(ids))
+                if ids.iter().all(|&id| links.contains_key(&group_ids[id])) => {}
+            result => result?,
+        }
+        for (&inside, &outside) in &links {
+            check(stop)?;
+            let outer = Surface::filtered(garment, stop, |f| {
+                group_ids[f.vertices[0].0 as usize] == outside
+            })?;
+            for &i in &graph.components[inside] {
+                if options.pinned.contains_key(&i) {
+                    continue;
+                }
+                let h = outer.nearest(garment.positions[i]);
+                let mut row = Weights::new();
+                if h.distance <= options.distance_m {
+                    let ids = garment.faces[h.face.0 as usize].vertices;
+                    for (id, mix) in ids.into_iter().zip(h.bary.to_array()) {
+                        for (&bone, &w) in &weights[id.0 as usize] {
+                            *row.entry(bone).or_default() += w * mix;
+                        }
+                    }
+                }
+                weights[i] = row;
+            }
+        }
+    }
+    interpolate(&graph.adjacent, &mut weights, stop)?;
+    let mut loss = vec![];
+    let mut skin = Skin {
+        bones: body.skin.bones,
+        offsets: vec![0],
+        influences: vec![],
+    };
+    for (i, w) in weights.iter().enumerate() {
+        let (influences, lost) = reduce(w, &Weights::new(), options.limit)?;
+        if lost > 1e-12 {
+            loss.push((i, lost));
+        }
+        skin.influences.extend(influences);
+        skin.offsets.push(skin.influences.len() as u32);
+    }
+    Ok(Transfer {
+        skin,
+        samples,
+        interpolated,
+        loss,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn harmonic_chain_and_isolated_component() {
+        let mut graph = vec![vec![1], vec![0, 2], vec![1, 3], vec![2, 4], vec![3]];
+        let mut weights = vec![Weights::new(); 5];
+        weights[0].insert(BoneId(0), 1.);
+        weights[4].insert(BoneId(1), 1.);
+        let token = AtomicBool::new(false);
+        interpolate(&graph, &mut weights, &token).unwrap();
+        for (i, values) in weights.iter().enumerate() {
+            assert!(
+                (values.get(&BoneId(0)).copied().unwrap_or(0.) - (1. - i as f64 / 4.)).abs() < 1e-5
+            );
+        }
+        graph.push(vec![]);
+        weights.push(Weights::new());
+        assert_eq!(
+            interpolate(&graph, &mut weights, &token),
+            Err(Failure::Unassigned(vec![5]))
+        );
+    }
+    #[test]
+    fn deterministic_budget_and_locked_fraction() {
+        let w = [(BoneId(0), 0.4), (BoneId(1), 0.2), (BoneId(2), 0.4)].into();
+        let lock = [(BoneId(1), 0.75)].into();
+        let (out, lost) = reduce(&w, &lock, 2).unwrap();
+        assert_eq!(
+            out,
+            [
+                Influence {
+                    bone: BoneId(0),
+                    weight: 0.25
+                },
+                Influence {
+                    bone: BoneId(1),
+                    weight: 0.75
+                }
+            ]
+        );
+        assert_eq!(lost, 0.125);
+        assert!(reduce(&w, &lock, 1).is_err());
+    }
+}

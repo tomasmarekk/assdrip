@@ -12,6 +12,8 @@ workspace = true
 ad-domain.workspace = true
 ad-interchange.workspace = true
 ad-project.workspace = true
+ad-geometry.workspace = true
+ad-motion.workspace = true
 ad-import.workspace = true
 glam.workspace = true
 eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
@@ -19,3 +21,6 @@ wgpu = { version = "30", default-features = false, features = ["std", "dx12", "w
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
+
+[dev-dependencies]
+tempfile.workspace = true

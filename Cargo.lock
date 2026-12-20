@@ -19,6 +19,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ad-geometry"
+version = "0.1.0"
+dependencies = [
+ "ad-domain",
+ "glam",
+]
+
+[[package]]
 name = "ad-import"
 version = "0.1.0"
 dependencies = [
@@ -47,6 +55,15 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "ad-motion"
+version = "0.1.0"
+dependencies = [
+ "ad-domain",
+ "ad-geometry",
+ "glam",
 ]
 
 [[package]]
@@ -135,14 +152,17 @@ name = "assdrip"
 version = "0.1.0"
 dependencies = [
  "ad-domain",
+ "ad-geometry",
  "ad-import",
  "ad-interchange",
+ "ad-motion",
  "ad-project",
  "bytemuck",
  "eframe",
  "glam",
  "image",
  "rfd",
+ "tempfile",
  "wgpu",
 ]
 

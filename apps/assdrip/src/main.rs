@@ -1,3 +1,4 @@
+mod author;
 mod library;
 mod placement;
 mod project;
@@ -39,6 +40,34 @@ fn main() -> eframe::Result {
     };
     let garment = if args.next_if(|s| s == "--garment").is_some() {
         args.next().map(PathBuf::from)
+    } else {
+        None
+    };
+    let placement = if args.next_if(|s| s == "--place").is_some() {
+        Some(std::array::from_fn::<_, 4, _>(|_| {
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<f64>().ok())
+                .unwrap_or(f64::NAN)
+        }))
+    } else {
+        None
+    };
+    let mut links = vec![];
+    while args.next_if(|s| s == "--link").is_some() {
+        let mut id = || {
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<usize>().ok())
+                .unwrap_or(usize::MAX)
+        };
+        links.push((id(), id()));
+    }
+    let fit = args.next_if(|s| s == "--fit").is_some();
+    let transfer = if args.next_if(|s| s == "--transfer").is_some() {
+        Some(
+            args.next()
+                .and_then(|s| s.to_str()?.parse::<f64>().ok())
+                .unwrap_or(20.),
+        )
     } else {
         None
     };
@@ -144,13 +173,54 @@ fn main() -> eframe::Result {
                 let profile = app.scene.as_ref().and_then(|s| s.profile.clone());
                 app.install(Scene::import(&path, profile)?);
             }
-            if let Some(name) = clip {
-                let entry = app
-                    .clips
-                    .iter()
-                    .find(|c| c.name == name.to_string_lossy())
-                    .ok_or("Unknown clip")?;
-                app.add_clip(&entry.path.clone())?;
+            if placement.is_some() || !links.is_empty() || fit || transfer.is_some() {
+                let scene = app.scene.as_mut().ok_or("Select a scene")?;
+                if let Some([scale, x, y, z]) = placement {
+                    let edit = scene.edit.as_mut().ok_or("Import a garment")?;
+                    let layout = &mut edit.history.current;
+                    layout.placement.scale = scale;
+                    layout.placement.translation_mm = [x, y, z];
+                    layout.solved = None;
+                    if !layout.valid(edit.draft.parts.len()) {
+                        return Err("Expected --place scale x_mm y_mm z_mm".into());
+                    }
+                    edit.history.revision.0 += 1;
+                    scene.seek(0)?;
+                }
+                if !links.is_empty() {
+                    let g = scene.edit.as_mut().ok_or("Import a garment")?;
+                    g.history.current.lining = links;
+                    g.history.revision.0 += 1;
+                }
+                if fit {
+                    author::batch(scene, author::Operation::Fit)?;
+                }
+                if let Some(distance_mm) = transfer {
+                    author::batch(
+                        scene,
+                        author::Operation::Transfer {
+                            distance_mm,
+                            pin: None,
+                        },
+                    )?;
+                }
+                app.camera = scene.camera();
+            }
+            if let Some(name) = &clip {
+                if let Some(s) = &mut app.scene
+                    && let Some(linked) = s.edit.as_ref().and_then(|e| e.linked_clip.clone())
+                    && linked.id.0 == name.to_string_lossy()
+                {
+                    s.clip = Some(linked);
+                    s.seek(0)?;
+                } else {
+                    let entry = app
+                        .clips
+                        .iter()
+                        .find(|c| c.name == name.to_string_lossy())
+                        .ok_or("Unknown clip")?;
+                    app.add_clip(&entry.path.clone())?;
+                }
             }
             if let Some(folder) = output {
                 let snapshot = app
@@ -161,11 +231,18 @@ fn main() -> eframe::Result {
                 let project = ad_project::storage::Directory::create(&folder)?;
                 let saved = project.save(&snapshot, false)?;
                 drop(project);
-                app.install(Scene::open(&saved)?);
+                let mut loaded = Scene::open(&saved)?;
+                if clip.is_some() {
+                    loaded.clip = loaded.edit.as_ref().and_then(|g| g.linked_clip.clone());
+                    loaded.seek(0)?;
+                }
+                app.install(loaded);
             }
             if app.capture.is_some() {
                 app.close_allowed = true;
-                app.scene.as_mut().ok_or("No scene")?.seek(frame_index)?;
+                let scene = app.scene.as_mut().ok_or("No scene")?;
+                scene.seek(frame_index)?;
+                app.camera = scene.camera();
             }
             Ok(Box::new(app))
         }),
@@ -342,7 +419,24 @@ impl Editor {
         }
     }
     fn inspector(&mut self, ui: &mut Ui) {
-        if !self.clips.is_empty() {
+        let linked = self
+            .scene
+            .as_ref()
+            .and_then(|s| s.edit.as_ref()?.linked_clip.clone());
+        if !self.clips.is_empty() || linked.is_some() {
+            if let Some(clip) = linked
+                && ui
+                    .button(format!("Project clip  /  {}", clip.id.0))
+                    .clicked()
+                && let Some(s) = &mut self.scene
+            {
+                let old = s.clip.replace(clip);
+                if let Err(e) = s.seek(0) {
+                    s.clip = old;
+                    self.message = e.to_string();
+                }
+                self.playing = false;
+            }
             caption(ui, "LOCAL MOTION");
             let mut selected = None;
             ui.horizontal_wrapped(|ui| {
@@ -383,7 +477,16 @@ impl Editor {
             "Full Body"
         });
         if s.edit.is_some() {
-            placement::controls(ui, s);
+            author::controls(ui, s);
+            if s.clip.is_none() {
+                if s.edit
+                    .as_ref()
+                    .is_some_and(|g| g.history.current.solved.is_some())
+                {
+                    ui.weak("Changing placement resets the fit and weights. Undo restores them.");
+                }
+                placement::controls(ui, s);
+            }
         }
         let max = s.points().len() - 1;
         ui.horizontal(|ui| {

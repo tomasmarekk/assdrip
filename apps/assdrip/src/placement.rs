@@ -105,6 +105,9 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             .has_focus();
     });
     if next != old && next.valid(d.parts.len()) {
+        if next.placement != old.placement || next.parts != old.parts {
+            next.solved = None;
+        }
         h.begin();
         h.current = next;
     }

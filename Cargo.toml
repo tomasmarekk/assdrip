@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/ad-domain", "crates/ad-interchange", "crates/ad-project", "crates/ad-import", "apps/assdrip"]
+members = ["crates/ad-domain", "crates/ad-interchange", "crates/ad-project", "crates/ad-import", "crates/ad-geometry", "crates/ad-motion", "apps/assdrip"]
 resolver = "3"
 
 [workspace.package]
@@ -10,6 +10,8 @@ publish = false
 
 [workspace.dependencies]
 ad-domain = { path = "crates/ad-domain" }
+ad-geometry = { path = "crates/ad-geometry" }
+ad-motion = { path = "crates/ad-motion" }
 ad-interchange = { path = "crates/ad-interchange" }
 ad-project = { path = "crates/ad-project" }
 ad-import = { path = "crates/ad-import" }

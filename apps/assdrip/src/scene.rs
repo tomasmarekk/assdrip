@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub work: crate::author::Workbench,
     pub profile: Option<Arc<Profile>>,
     pub edit: Option<Garment>,
     job_mesh: Option<Mesh>,
@@ -56,7 +57,13 @@ impl Scene {
     pub fn garment(&self) -> Option<&Mesh> {
         self.edit
             .as_ref()
-            .map(|e| &e.draft.mesh)
+            .map(|e| {
+                e.history
+                    .current
+                    .solved
+                    .as_ref()
+                    .map_or(&e.draft.mesh, |m| m.0.as_ref())
+            })
             .or(self.job_mesh.as_ref())
     }
     pub fn open(path: &Path) -> Result<Self> {
@@ -66,7 +73,9 @@ impl Scene {
         {
             let snapshot = Snapshot::read(path)?;
             let draft = ad_import::from_inputs(&snapshot.main, snapshot.inputs)?;
-            if draft.topology_hash() != snapshot.topology
+            if snapshot.layout.solved.as_ref().is_some_and(|m| {
+                m.0.faces != draft.mesh.faces || m.0.positions.len() != draft.mesh.positions.len()
+            }) || draft.topology_hash() != snapshot.topology
                 || !snapshot.layout.valid(draft.parts.len())
             {
                 return Err(Error::new(
@@ -152,6 +161,7 @@ impl Scene {
             .map_or(0, |m| 32.min(m.positions.len() - 1));
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
+            work: Default::default(),
             profile,
             job_mesh,
             edit,
@@ -197,7 +207,11 @@ impl Scene {
             .transpose()?
             .unwrap_or_default();
         let garment = if let Some(edit) = &self.edit {
-            edit.positions()
+            if let Some(m) = &edit.history.current.solved {
+                positions(&m.0)?
+            } else {
+                edit.positions()
+            }
         } else {
             self.job_mesh
                 .as_ref()

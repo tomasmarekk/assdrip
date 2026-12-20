@@ -1,0 +1,449 @@
+use super::*;
+use ad_domain::{BoneId, Mesh, Revision};
+use ad_geometry::{Failure, Surface, Topology};
+use ad_interchange::{Profile, validate_mesh};
+use ad_project::edit::{Layout, Solved};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+
+pub enum Operation {
+    Inspect,
+    Fit,
+    Transfer {
+        distance_mm: f64,
+        pin: Option<(BoneId, Vec<usize>)>,
+    },
+}
+struct Request {
+    source: Arc<ad_import::Draft>,
+    profile: Option<Arc<Profile>>,
+    layout: Layout,
+    op: Operation,
+}
+struct Outcome {
+    mesh: Option<Arc<Mesh>>,
+    summary: String,
+    focus: Option<usize>,
+}
+fn failure(f: Failure) -> Error {
+    match f {
+        Failure::Unassigned(ids) => Error::new(
+            "AD_SKIN",
+            format!(
+                "{} points on islands without reliable samples. First V{}. Check placement, range or anchor those parts.",
+                ids.len(),
+                ids[0]
+            ),
+        ),
+        other => Error::new("AD_FIT", format!("{other:?}")),
+    }
+}
+impl Request {
+    fn new(g: &scene::Garment, p: Option<Arc<Profile>>, op: Operation) -> Self {
+        Self {
+            source: g.draft.clone(),
+            profile: p,
+            layout: g.history.current.clone(),
+            op,
+        }
+    }
+    fn run(self, stop: &AtomicBool) -> Result<Outcome> {
+        let mut mesh = if let Some(current) = &self.layout.solved {
+            current.0.as_ref().clone()
+        } else {
+            let mut m = self.source.mesh.clone();
+            m.positions = self.layout.apply(
+                &m,
+                &self
+                    .source
+                    .parts
+                    .iter()
+                    .map(|p| p.faces.clone())
+                    .collect::<Vec<_>>(),
+            );
+            m
+        };
+        if let Operation::Inspect = self.op {
+            let graph = Topology::build(&mesh);
+            return Ok(Outcome {
+                mesh: None,
+                focus: graph
+                    .degenerate
+                    .first()
+                    .map(|face| mesh.faces[face.0 as usize].vertices[0].0 as usize),
+                summary: format!(
+                    "{} islands · {} open edges · {} non-manifold · {} winding conflicts · {} degenerate faces",
+                    graph.components.len(),
+                    graph.open_edges,
+                    graph.non_manifold_edges,
+                    graph.inconsistent_edges,
+                    graph.degenerate.len()
+                ),
+            });
+        }
+        let profile = self
+            .profile
+            .ok_or_else(|| Error::new("AD_PROFILE", "Select a body preset"))?;
+        let (summary, focus) = match self.op {
+            Operation::Inspect => unreachable!(),
+            Operation::Fit => {
+                let surface = Surface::build(&profile.body, stop).map_err(failure)?;
+                let fit = ad_geometry::fit(
+                    &surface,
+                    &mesh,
+                    self.layout.gap_mm / 1000.,
+                    &vec![false; mesh.positions.len()],
+                    stop,
+                )
+                .map_err(failure)?;
+                let r = fit.report;
+                mesh.positions = fit.points;
+                mesh.skin = self.source.mesh.skin.clone();
+                (
+                    format!(
+                        "{} steps · {} short of target · {} uncertain · maximum deficit {:.2} mm. Vertex check only. Transfer weights after fitting.",
+                        r.steps, r.unresolved, r.unknown, r.worst_mm
+                    ),
+                    r.worst_vertex,
+                )
+            }
+            Operation::Transfer { distance_mm, pin } => {
+                let mut pinned = std::collections::BTreeMap::new();
+                if let Some((bone, points)) = pin {
+                    for i in points {
+                        pinned.insert(i, [(bone, 1.)].into());
+                    }
+                }
+                let options = ad_motion::Options {
+                    lining: &self.layout.lining,
+                    limit: profile.meta["max_garment_influences"]
+                        .as_u64()
+                        .unwrap_or(8)
+                        .min(8) as usize,
+                    distance_m: distance_mm / 1000.,
+                    pinned: &pinned,
+                };
+                let tx =
+                    ad_motion::transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
+                let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
+                let focus = tx
+                    .loss
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| *i);
+                let summary = format!(
+                    "{} vertices · {} interpolated · {} pinned · {} lost over 2% weight. Check motion before export.",
+                    tx.samples.len(),
+                    tx.interpolated.len(),
+                    pinned.len(),
+                    significant
+                );
+                mesh.skin = tx.skin;
+                (summary, focus)
+            }
+        };
+        ad_geometry::check(stop).map_err(failure)?;
+        ad_import::refresh_basis(&self.source.mesh, &mut mesh)?;
+        validate_mesh(&mesh)?;
+        Ok(Outcome {
+            mesh: Some(Arc::new(mesh)),
+            summary,
+            focus,
+        })
+    }
+}
+struct Task {
+    revision: Revision,
+    rx: Receiver<Result<Outcome>>,
+    stop: Arc<AtomicBool>,
+}
+impl Drop for Task {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+pub struct Workbench {
+    task: Option<Task>,
+    preview: Option<(Revision, Arc<Mesh>)>,
+    before: bool,
+    pub status: String,
+    distance_mm: f64,
+    bone: usize,
+    filter: String,
+    lining: usize,
+    outer: usize,
+}
+impl Default for Workbench {
+    fn default() -> Self {
+        Self {
+            task: None,
+            preview: None,
+            before: false,
+            status: String::new(),
+            distance_mm: 20.,
+            bone: 0,
+            filter: String::new(),
+            lining: 0,
+            outer: 0,
+        }
+    }
+}
+fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
+    let g = scene.edit.as_mut().unwrap();
+    g.history.begin();
+    g.history.current.solved = Some(Solved(mesh.clone()));
+    g.history.commit();
+    scene.garment_points = mesh.positions.clone();
+    scene.dirty = true;
+}
+pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
+    let edit = scene
+        .edit
+        .as_ref()
+        .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
+    let result = Request::new(edit, scene.profile.clone(), op).run(&AtomicBool::new(false))?;
+    eprintln!("{}", result.summary);
+    if let Some(m) = result.mesh {
+        accept(scene, m);
+    }
+    Ok(())
+}
+pub fn controls(ui: &mut Ui, s: &mut Scene) {
+    let Some(g) = s.edit.as_mut() else { return };
+    let rev = g.history.revision;
+    let work = &mut s.work;
+    if let Some(t) = &work.task {
+        if t.revision != rev || g.history.preview() || s.clip.is_some() {
+            work.task = None;
+            work.status = "Inputs changed. Calculation cancelled.".into();
+        } else {
+            let result = match t.rx.try_recv() {
+                Ok(r) => Some(r),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(Error::new("AD_FIT", "Worker stopped")))
+                }
+                Err(_) => None,
+            };
+            if let Some(result) = result {
+                work.task = None;
+                match result {
+                    Ok(out) => {
+                        work.status = out.summary;
+                        if let Some(i) = out.focus {
+                            s.vertex = i;
+                        }
+                        if let Some(m) = out.mesh {
+                            s.garment_points = m.positions.clone();
+                            s.dirty = true;
+                            work.preview = Some((rev, m));
+                            work.before = false;
+                        }
+                    }
+                    Err(e) => work.status = e.to_string(),
+                }
+            }
+        }
+    }
+    if work.preview.as_ref().is_some_and(|(r, _)| *r != rev)
+        || g.history.preview()
+        || s.clip.is_some()
+    {
+        if work.preview.take().is_some() && s.clip.is_none() {
+            s.garment_points = g.positions();
+            s.dirty = true;
+        }
+        work.status.clear();
+    }
+    if s.clip.is_some() {
+        return;
+    }
+    caption(ui, "FIT & WEIGHTS");
+    if !work.status.is_empty() {
+        ui.colored_label(AMBER, &work.status);
+    }
+    if work.task.is_some() {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            if ui.button("Cancel").clicked() {
+                work.task = None;
+            }
+        });
+        return;
+    }
+    if let Some((_, m)) = &work.preview {
+        let mut yes = false;
+        let mut no = false;
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut work.before, "Before").changed() {
+                s.garment_points = if work.before {
+                    g.positions()
+                } else {
+                    m.positions.clone()
+                };
+                s.dirty = true;
+            }
+            yes = ui.button("Accept").clicked();
+            no = ui.button("Discard").clicked();
+        });
+        if no {
+            work.preview = None;
+            work.status.clear();
+            s.garment_points = g.positions();
+            s.dirty = true;
+        } else if yes {
+            let (_, mesh) = work.preview.take().unwrap();
+            let summary = work.status.clone();
+            accept(s, mesh);
+            s.work.status = format!("Applied  ·  {summary}");
+        }
+        return;
+    }
+    let mut op = None;
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Inspect mesh").clicked() {
+            op = Some(Operation::Inspect);
+        }
+        if s.profile.is_some()
+            && ui
+                .button("Fit")
+                .on_hover_text("Move nearby points outward toward the target gap")
+                .clicked()
+        {
+            op = Some(Operation::Fit);
+        }
+    });
+    if let Some(profile) = &s.profile {
+        ui.horizontal(|ui| {
+            if ui.button("Transfer weights").clicked() {
+                op = Some(Operation::Transfer {
+                    distance_mm: work.distance_mm,
+                    pin: None,
+                });
+            }
+            ui.add(
+                egui::DragValue::new(&mut work.distance_mm)
+                    .range(1.0..=300.0)
+                    .speed(1.)
+                    .suffix(" mm"),
+            )
+            .on_hover_text("Maximum distance for initial samples");
+        });
+        ui.collapsing("Link lining to outer panel",|ui|{
+            ui.weak("Choose one vertex ID on each island. The lining will follow the outer panel on the next transfer.");
+            let max=g.draft.mesh.positions.len()-1;
+            ui.horizontal(|ui|{
+                ui.add(egui::DragValue::new(&mut work.lining).range(0..=max).prefix("In V"));
+                ui.add(egui::DragValue::new(&mut work.outer).range(0..=max).prefix("Out V"));
+                if ui.button("Link").clicked()&&work.lining!=work.outer{
+                    g.history.begin();
+                    g.history.current.lining.push((work.lining,work.outer));
+                    g.history.commit();
+                }
+            });
+            let mut remove=None;
+            for (i,(a,b)) in g.history.current.lining.iter().enumerate(){
+                if ui.small_button(format!("V{a} → V{b}   ×")).clicked(){remove=Some(i);}
+            }
+            if let Some(i)=remove{g.history.begin();g.history.current.lining.remove(i);g.history.commit();}
+        });
+        ui.collapsing("Rigid part", |ui| {
+            let Some(part) = g.selected else {
+                ui.weak("Select a single part in Placement first.");
+                return;
+            };
+            ui.text_edit_singleline(&mut work.filter);
+            let name = &profile.rig.0[work.bone].name;
+            egui::ComboBox::from_id_salt("bone")
+                .selected_text(name)
+                .show_ui(ui, |ui| {
+                    for (i, b) in profile.rig.0.iter().enumerate() {
+                        if b.name.to_lowercase().contains(&work.filter.to_lowercase()) {
+                            ui.selectable_value(&mut work.bone, i, &b.name);
+                        }
+                    }
+                });
+            if ui.button("Pin part and transfer").clicked() {
+                let points = g.draft.mesh.faces[g.draft.parts[part].faces.clone()]
+                    .iter()
+                    .flat_map(|f| f.vertices.map(|id| id.0 as usize))
+                    .collect();
+                op = Some(Operation::Transfer {
+                    distance_mm: work.distance_mm,
+                    pin: Some((BoneId(work.bone as u32), points)),
+                });
+            }
+        });
+    }
+    if let Some(op) = op
+        && !g.history.preview()
+    {
+        let req = Request::new(g, s.profile.clone(), op);
+        let (tx, rx) = mpsc::sync_channel(1);
+        let stop = Arc::new(AtomicBool::new(false));
+        work.task = Some(Task {
+            revision: rev,
+            rx,
+            stop: stop.clone(),
+        });
+        work.status.clear();
+        let ctx = ui.ctx().clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(req.run(&stop));
+            ctx.request_repaint();
+        });
+    }
+    section(ui);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad_project::storage::Directory;
+    #[test]
+    fn fit_undo_clip_and_portable_checkpoint() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
+        let initial = scene.garment_points.clone();
+        batch(&mut scene, Operation::Fit)?;
+        assert_eq!(scene.garment_points, initial);
+        batch(
+            &mut scene,
+            Operation::Transfer {
+                distance_mm: 20.,
+                pin: None,
+            },
+        )?;
+        let accepted = scene.garment().unwrap().clone();
+        assert_eq!(accepted.skin.bones, p.body.skin.bones);
+        let edit = scene.edit.as_mut().unwrap();
+        edit.history.undo();
+        assert_eq!(
+            edit.history.current.solved.as_ref().unwrap().0.skin.bones,
+            0
+        );
+        edit.history.redo();
+        edit.linked_clip = Some(Arc::new(ad_interchange::load_clip(
+            &root.join("hinge.json"),
+            &p,
+        )?));
+        scene.clip = edit.linked_clip.clone();
+        scene.seek(30)?;
+        assert_ne!(initial, scene.garment_points);
+        let dir = tempfile::tempdir()?;
+        let project = Directory::create(&dir.path().join("Zkouška vah"))?;
+        let file = project.save(&scene.snapshot().unwrap(), false)?;
+        drop(project);
+        let mut restored = Scene::open(&file)?;
+        assert_eq!(restored.garment(), Some(&accepted));
+        assert_eq!(restored.garment_points, initial);
+        restored.clip = restored.edit.as_ref().unwrap().linked_clip.clone();
+        restored.seek(30)?;
+        assert_eq!(restored.garment_points, scene.garment_points);
+        Ok(())
+    }
+}

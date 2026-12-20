@@ -1,6 +1,14 @@
 use ad_domain::{Mesh, Revision};
 use glam::{DMat4, DQuat, DVec3, EulerRot};
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
+#[derive(Clone, Debug)]
+pub struct Solved(pub Arc<Mesh>);
+impl PartialEq for Solved {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -31,6 +39,10 @@ impl Placement {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lining: Vec<(usize, usize)>,
+    #[serde(skip)]
+    pub solved: Option<Solved>,
     pub placement: Placement,
     pub parts: Vec<Placement>,
     pub gap_mm: f64,
@@ -38,6 +50,8 @@ pub struct Layout {
 impl Layout {
     pub fn new(count: usize) -> Self {
         Self {
+            lining: vec![],
+            solved: None,
             placement: Placement::default(),
             parts: vec![Placement::default(); count],
             gap_mm: 3.,
@@ -55,6 +69,9 @@ impl Layout {
             })
     }
     pub fn apply(&self, mesh: &Mesh, ranges: &[std::ops::Range<usize>]) -> Vec<DVec3> {
+        if let Some(s) = &self.solved {
+            return s.0.positions.clone();
+        }
         let mut positions = mesh.positions.clone();
         let global = self.placement.matrix(DVec3::ZERO);
         for (transform, range) in self.parts.iter().zip(ranges) {
@@ -110,6 +127,9 @@ impl History {
             && old != self.current
         {
             self.undo.push(old);
+            while self.undo.len() > 100 {
+                self.undo.remove(0);
+            }
             self.redo.clear();
             self.revision.0 += 1;
         }

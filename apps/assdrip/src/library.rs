@@ -99,7 +99,13 @@ impl Editor {
                 {
                     scene.edit = previous.edit.take();
                     if let Some(edit) = &mut scene.edit {
-                        edit.history.revision.0 += 1;
+                        edit.history.cancel();
+                        let mut layout = edit.history.current.clone();
+                        layout.solved = None;
+                        edit.history = ad_project::edit::History::new(
+                            layout,
+                            ad_domain::Revision(edit.history.revision.0 + 1),
+                        );
                         edit.linked_clip = None;
                     }
                     scene.garment_visible = previous.garment_visible;
@@ -150,6 +156,7 @@ impl Editor {
                         .clicked()
                     })
                     .inner
+                    && !active
                 {
                     selected = Some(card.clone());
                 }

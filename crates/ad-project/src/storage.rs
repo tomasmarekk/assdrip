@@ -1,6 +1,6 @@
 //! Portable, single-garment projects. Source files are immutable, and only the
 //! small document is replaced after validating its complete dependency graph.
-use crate::edit::Layout;
+use crate::edit::{Layout, Solved};
 use ad_domain::Revision;
 use ad_interchange::{
     Clip, Encoded, Error, Kind, Profile, Result, check_entry, checked_file, load_project,
@@ -136,8 +136,8 @@ impl Snapshot {
         let profile = profiles.pop().map(Arc::new);
         ensure(
             rec.format == "assdrip.edit/1"
-                && rec.kind == "import_settings"
-                && rec.blobs.is_empty()
+                && (rec.kind == "import_settings" && rec.blobs.is_empty()
+                    || rec.kind == "checkpoint" && rec.blobs.len() == 1)
                 && rec.item_id == item["id"]
                 && rec.seq == doc["revision"]
                 && rec.profile_sha256.as_deref() == profile.as_ref().map(|p| p.hash.as_str())
@@ -155,7 +155,7 @@ impl Snapshot {
         let Settings {
             main,
             names,
-            layout,
+            mut layout,
         } = rec.params;
         ensure(
             layout.valid(layout.parts.len())
@@ -163,7 +163,26 @@ impl Snapshot {
                 && item["world_from_normalized"] == json!(canonical_matrix(&layout)),
             "Stored transform disagrees with placement",
         )?;
-        let deps = list(&doc["inputs"])?;
+        let mut deps = list(&doc["inputs"])?;
+        if let Some(blob) = rec.blobs.first() {
+            let (entry, rest) = deps
+                .split_last()
+                .ok_or_else(|| error("Missing checkpoint"))?;
+            ensure(
+                blob["role"] == "working_mesh" && blob["file"] == *entry,
+                "Checkpoint identity mismatch",
+            )?;
+            let mesh = ad_interchange::read_mesh(&checked_file(root, entry)?)?;
+            ensure(
+                mesh.skin.bones == 0
+                    || profile
+                        .as_ref()
+                        .is_some_and(|p| mesh.skin.bones as usize == p.rig.0.len()),
+                "Wrong working skeleton",
+            )?;
+            layout.solved = Some(Solved(Arc::new(mesh)));
+            deps = rest;
+        }
         ensure(
             names.len() == deps.len() && names.len() < 256,
             "Missing managed dependency",
@@ -284,6 +303,14 @@ impl Directory {
             }
         }
         let input = input.ok_or_else(|| error("No primary source"))?;
+        let mut blobs = vec![];
+        if let Some(mesh) = &s.layout.solved {
+            let mut data = vec![];
+            ad_interchange::write_mesh(&mut data, &mesh.0)?;
+            let entry = self.put(&format!("edits/{}.admesh", sha256(&data)), &data)?;
+            blobs.push(json!({"role":"working_mesh","file":entry}));
+            deps.push(entry);
+        }
         let dependencies = Value::Array(deps);
         let settings = Settings {
             main: s.main.clone(),
@@ -293,7 +320,12 @@ impl Directory {
         let profile = s.profile.as_ref().map(|p| p.hash.clone());
         let record = Record {
             format: "assdrip.edit/1".into(),
-            kind: "import_settings".into(),
+            kind: if blobs.is_empty() {
+                "import_settings"
+            } else {
+                "checkpoint"
+            }
+            .into(),
             seq: s.revision.0,
             item_id: s.item_id.clone(),
             topology_sha256: s.topology.clone(),
@@ -301,7 +333,7 @@ impl Directory {
             after_sha256: fingerprint(&settings, &input, &dependencies, &profile, &s.topology)?,
             profile_sha256: profile,
             params: settings,
-            blobs: vec![],
+            blobs,
         };
         let edit = encode(&record)?;
         let edit = self.put(&format!("edits/{}.json", sha256(&edit)), &edit)?;

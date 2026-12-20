@@ -241,6 +241,35 @@ impl Draft {
         )
     }
 }
+/// Rotate corner normals with each source triangle, retaining the original
+/// split between flat and smooth corners. Derive tangents again after fitting.
+pub fn refresh_basis(source: &Mesh, mesh: &mut Mesh) -> Result<()> {
+    checked(source.faces == mesh.faces, "Topology changed")?;
+    let frame = |m: &Mesh, f: &Face| {
+        let [a, b, c] = f.vertices.map(|id| m.positions[id.0 as usize]);
+        let x = (b - a)
+            .try_normalize()
+            .ok_or_else(|| bad("Collapsed edge"))?;
+        let z = x
+            .cross(c - a)
+            .try_normalize()
+            .ok_or_else(|| bad("Collapsed triangle"))?;
+        Ok::<_, Error>(glam::DMat3::from_cols(x, z.cross(x), z))
+    };
+    for (i, f) in mesh.faces.iter().enumerate() {
+        let rotation = frame(mesh, f)? * frame(source, f)?.transpose();
+        for j in i * 3..i * 3 + 3 {
+            let corner = &mut mesh.corners[j];
+            corner.normal = (rotation * source.corners[j].normal.as_dvec3())
+                .normalize()
+                .as_vec3();
+            corner.tangent = Vec3::ZERO;
+        }
+    }
+    bevy_mikktspace::generate_tangents(&mut Basis(mesh))
+        .map_err(|e| bad(format!("Tangent space {e:?}")))
+}
+
 struct Basis<'a>(&'a mut Mesh);
 impl bevy_mikktspace::Geometry for Basis<'_> {
     fn num_faces(&self) -> usize {
