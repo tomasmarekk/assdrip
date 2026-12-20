@@ -95,7 +95,9 @@ impl Request {
                     &surface,
                     &mesh,
                     self.layout.gap_mm / 1000.,
-                    &vec![false; mesh.positions.len()],
+                    &(0..mesh.positions.len())
+                        .map(|i| self.layout.frozen.contains(&i))
+                        .collect::<Vec<_>>(),
                     stop,
                 )
                 .map_err(failure)?;
@@ -126,6 +128,7 @@ impl Request {
                     distance_m: distance_mm / 1000.,
                     pinned: &pinned,
                 };
+                let limit = options.limit;
                 let tx =
                     ad_motion::transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
@@ -141,7 +144,24 @@ impl Request {
                     pinned.len(),
                     significant
                 );
-                mesh.skin = tx.skin;
+                let locks = ad_motion::paint::lock_table(
+                    &self.layout.weight_locks,
+                    mesh.positions.len(),
+                    tx.skin.bones,
+                )
+                .map_err(failure)?;
+                if pinned.keys().any(|i| locks.contains_key(i)) {
+                    return Err(Error::new(
+                        "AD_SKIN",
+                        "Unlock the pinned part before rigid transfer",
+                    ));
+                }
+                mesh.skin = if locks.is_empty() {
+                    tx.skin
+                } else {
+                    ad_motion::paint::correct(&tx.skin, &locks, &Default::default(), limit)
+                        .map_err(failure)?
+                };
                 (summary, focus)
             }
         };
@@ -175,6 +195,18 @@ pub struct Workbench {
     filter: String,
     lining: usize,
     outer: usize,
+}
+impl Workbench {
+    pub fn ready(&self) -> bool {
+        self.task.is_none() && self.preview.is_none()
+    }
+    pub fn proposed(&self) -> Option<&Mesh> {
+        if self.before {
+            None
+        } else {
+            self.preview.as_ref().map(|(_, m)| m.as_ref())
+        }
+    }
 }
 impl Default for Workbench {
     fn default() -> Self {

@@ -30,6 +30,7 @@ impl Garment {
     }
 }
 pub struct Scene {
+    pub brushes: crate::brushes::Brushes,
     pub work: crate::author::Workbench,
     pub profile: Option<Arc<Profile>>,
     pub edit: Option<Garment>,
@@ -73,9 +74,19 @@ impl Scene {
         {
             let snapshot = Snapshot::read(path)?;
             let draft = ad_import::from_inputs(&snapshot.main, snapshot.inputs)?;
-            if snapshot.layout.solved.as_ref().is_some_and(|m| {
-                m.0.faces != draft.mesh.faces || m.0.positions.len() != draft.mesh.positions.len()
-            }) || draft.topology_hash() != snapshot.topology
+            let size = draft.mesh.positions.len();
+            let bones = snapshot
+                .profile
+                .as_ref()
+                .map_or(0, |p| p.rig.0.len() as u32);
+            ad_motion::paint::lock_table(&snapshot.layout.weight_locks, size, bones)
+                .map_err(|_| Error::new("AD_SKIN", "Invalid weight locks"))?;
+            if snapshot.layout.frozen.iter().any(|&v| v >= size)
+                || snapshot.layout.solved.as_ref().is_some_and(|m| {
+                    m.0.faces != draft.mesh.faces
+                        || m.0.positions.len() != draft.mesh.positions.len()
+                })
+                || draft.topology_hash() != snapshot.topology
                 || !snapshot.layout.valid(draft.parts.len())
             {
                 return Err(Error::new(
@@ -162,6 +173,7 @@ impl Scene {
         let clip = clip.filter(|_| job_mesh.as_ref().is_none_or(|m| m.skin.bones > 0));
         let mut scene = Self {
             work: Default::default(),
+            brushes: Default::default(),
             profile,
             job_mesh,
             edit,

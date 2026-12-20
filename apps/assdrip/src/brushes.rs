@@ -1,0 +1,634 @@
+use super::*;
+use ad_domain::{BoneId, Mesh, Revision, VertexId};
+use ad_geometry::brush::{self, Contact, Patch, Shape};
+use ad_motion::paint::{Locks, correct, lock_table};
+use ad_project::edit::Solved;
+use egui::{Pos2, Rect};
+use glam::{DVec3, Mat4};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tool {
+    Orbit,
+    Move,
+    Inflate,
+    Deflate,
+    Smooth,
+    Freeze,
+    Thaw,
+    Paint,
+}
+struct Stroke {
+    patch: Patch,
+    start: Pos2,
+    hit: Contact,
+    base: Vec<DVec3>,
+    revision: Revision,
+    samples: BTreeMap<usize, (f64, bool)>,
+}
+pub struct Brushes {
+    tool: Tool,
+    radius_mm: f64,
+    strength: f64,
+    amount_mm: f64,
+    symmetric: bool,
+    bone: usize,
+    filter: String,
+    weight: f64,
+    stroke: Option<Stroke>,
+    status: String,
+}
+impl Default for Brushes {
+    fn default() -> Self {
+        Self {
+            tool: Tool::Orbit,
+            radius_mm: 20.,
+            strength: 0.5,
+            amount_mm: 2.,
+            symmetric: false,
+            bone: 0,
+            filter: String::new(),
+            weight: 0.75,
+            stroke: None,
+            status: String::new(),
+        }
+    }
+}
+impl Brushes {
+    pub fn enabled(&self) -> bool {
+        self.tool != Tool::Orbit
+    }
+    pub fn overlay(
+        &self,
+        mesh: &Mesh,
+        frozen: &std::collections::BTreeSet<usize>,
+        index: usize,
+    ) -> [f32; 3] {
+        let w = if self.tool == Tool::Paint && mesh.skin.bones > 0 {
+            weight_at(mesh, index, BoneId(self.bone as u32)) as f32
+        } else {
+            -1.
+        };
+        let dab = self
+            .stroke
+            .as_ref()
+            .and_then(|d| d.samples.get(&index))
+            .map_or(0., |s| s.0 as f32);
+        [w, f32::from(frozen.contains(&index)), dab]
+    }
+    pub fn active(&self) -> bool {
+        self.stroke.is_some()
+    }
+}
+fn error(msg: &str) -> Error {
+    Error::new("AD_BRUSH", msg)
+}
+
+fn max_influences(s: &Scene) -> usize {
+    s.profile
+        .as_ref()
+        .and_then(|p| p.meta["max_garment_influences"].as_u64())
+        .unwrap_or(8)
+        .min(8) as usize
+}
+fn commit(s: &mut Scene, mesh: Mesh) {
+    let h = &mut s.edit.as_mut().unwrap().history;
+    h.begin();
+    s.garment_points = mesh.positions.clone();
+    h.current.solved = Some(Solved(Arc::new(mesh)));
+    h.commit();
+    s.work.status.clear();
+    s.dirty = true;
+}
+fn weight_at(m: &Mesh, i: usize, bone: BoneId) -> f64 {
+    m.skin
+        .at(VertexId(i as u32))
+        .and_then(|w| w.iter().find(|x| x.bone == bone))
+        .map_or(0., |w| f64::from(w.weight))
+}
+fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> Result<String> {
+    let current = s.garment().unwrap();
+    let layout = &s.edit.as_ref().unwrap().history.current;
+    let locked = lock_table(
+        &layout.weight_locks,
+        current.positions.len(),
+        current.skin.bones,
+    )
+    .map_err(|_| error("Incompatible locks"))?;
+    let bone = BoneId(b.bone as u32);
+    let mut changes = Locks::new();
+    for (&i, &(falloff, _)) in sample {
+        if layout.frozen.contains(&i) || locked.get(&i).is_some_and(|row| row.contains_key(&bone)) {
+            continue;
+        }
+        let old = weight_at(current, i, bone);
+        let x = old + (b.weight - old) * falloff;
+        if (x - old).abs() > 1e-8 {
+            changes.insert(i, [(bone, x)].into());
+        }
+    }
+    if changes.is_empty() {
+        return Ok("No editable weights changed.".into());
+    }
+    let skin = correct(&current.skin, &locked, &changes, max_influences(s)).map_err(|_| {
+        error("Cannot normalize this stroke. Add another influence or unlock the vertex.")
+    })?;
+    let mut next = current.clone();
+    next.skin = skin;
+    ad_interchange::validate_mesh(&next)?;
+    commit(s, next);
+    Ok(format!(
+        "Painted {} vertices. Preview the clip again.",
+        changes.len()
+    ))
+}
+
+pub fn controls(ui: &mut Ui, s: &mut Scene) {
+    if s.edit.is_none() || s.clip.is_some() || !s.work.ready() {
+        return;
+    }
+    let mut b = std::mem::take(&mut s.brushes);
+    let before = (b.tool, b.bone);
+    let can_paint = s.garment().is_some_and(|m| m.skin.bones > 0) && s.profile.is_some();
+    if b.tool == Tool::Paint && !can_paint {
+        b.tool = Tool::Orbit;
+    }
+    egui::CollapsingHeader::new("Sculpt & paint")
+        .default_open(b.enabled())
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for (tool, label) in [
+                    (Tool::Orbit, "Orbit"),
+                    (Tool::Move, "Move"),
+                    (Tool::Inflate, "Inflate"),
+                    (Tool::Deflate, "Deflate"),
+                    (Tool::Smooth, "Smooth"),
+                    (Tool::Freeze, "Freeze"),
+                    (Tool::Thaw, "Thaw"),
+                    (Tool::Paint, "Weights"),
+                ] {
+                    if tool != Tool::Paint || can_paint {
+                        ui.selectable_value(&mut b.tool, tool, label);
+                    }
+                }
+            });
+            if b.enabled() {
+                ui.horizontal(|ui| {
+                    ui.label("Radius");
+                    ui.add(
+                        egui::DragValue::new(&mut b.radius_mm)
+                            .range(1.0..=500.)
+                            .suffix(" mm"),
+                    );
+                    if b.tool != Tool::Paint {
+                        ui.checkbox(&mut b.symmetric, "Mirror X");
+                    }
+                });
+                match b.tool {
+                    Tool::Inflate | Tool::Deflate => {
+                        ui.add(egui::Slider::new(&mut b.amount_mm, 0.1..=15.).text("mm"));
+                    }
+                    Tool::Smooth => {
+                        ui.add(egui::Slider::new(&mut b.strength, 0.01..=1.).text("Strength"));
+                    }
+                    _ => {}
+                }
+                ui.weak(
+                    "The active part limits the stroke. Hide the body to reach covered fabric.",
+                );
+            }
+            let g = s.edit.as_ref().unwrap();
+            let frozen = g.history.current.frozen.len();
+            if frozen > 0 {
+                ui.horizontal(|ui| {
+                    ui.label(format!("{frozen} frozen"));
+                    if ui.button("Thaw all").clicked() {
+                        let h = &mut s.edit.as_mut().unwrap().history;
+                        h.begin();
+                        h.current.frozen.clear();
+                        s.dirty = true;
+                        h.commit();
+                    }
+                });
+            }
+            if b.tool == Tool::Paint
+                && let Some(profile) = &s.profile
+            {
+                let rig = &profile.rig.0;
+                b.bone = b.bone.min(rig.len() - 1);
+                let name = &rig[b.bone].name;
+                egui::ComboBox::from_id_salt("paint_bone")
+                    .selected_text(name)
+                    .width(ui.available_width())
+                    .show_ui(ui, |ui| {
+                        ui.text_edit_singleline(&mut b.filter);
+                        let filter = b.filter.to_lowercase();
+                        for (i, bone) in rig.iter().enumerate() {
+                            if bone.name.to_lowercase().contains(&filter) {
+                                ui.selectable_value(&mut b.bone, i, &bone.name);
+                            }
+                        }
+                    });
+                ui.horizontal(|ui| {
+                    ui.colored_label(Color32::from_rgb(73, 98, 173), "0%");
+                    ui.colored_label(MINT, "50%");
+                    ui.colored_label(AMBER, "100%");
+                    ui.colored_label(Color32::LIGHT_BLUE, "Frozen");
+                });
+                let i = s.vertex;
+                let value = weight_at(s.garment().unwrap(), i, BoneId(b.bone as u32));
+                ui.label(format!("V{i}   ·   {:.2} %", 100. * value));
+                ui.add(
+                    egui::Slider::new(&mut b.weight, 0.0..=1.)
+                        .text("Target")
+                        .max_decimals(4),
+                );
+                let h = &mut s.edit.as_mut().unwrap().history;
+                let index = h
+                    .current
+                    .weight_locks
+                    .iter()
+                    .position(|&(v, k, _)| v == i && k == b.bone as u32);
+                if ui
+                    .add_enabled(
+                        value > 0. || index.is_some(),
+                        egui::Button::new(if index.is_some() {
+                            "Unlock influence"
+                        } else {
+                            "Lock current value"
+                        }),
+                    )
+                    .clicked()
+                {
+                    h.begin();
+                    if let Some(idx) = index {
+                        h.current.weight_locks.remove(idx);
+                    } else {
+                        h.current
+                            .weight_locks
+                            .push((i, b.bone as u32, value as f32));
+                    }
+                    h.commit();
+                }
+                if ui
+                    .add_enabled(
+                        index.is_none(),
+                        egui::Button::new("Apply to selected vertex"),
+                    )
+                    .clicked()
+                {
+                    b.status =
+                        paint(s, &b, &[(i, (1., false))].into()).unwrap_or_else(|e| e.to_string());
+                }
+            }
+            if !b.status.is_empty() {
+                ui.colored_label(AMBER, &b.status);
+            }
+        });
+    if b.enabled() && ui.small_button("Return to orbit  ·  Esc").clicked() {
+        b.tool = Tool::Orbit;
+    }
+    s.dirty |= before != (b.tool, b.bone);
+    s.brushes = b;
+}
+
+struct View {
+    rect: Rect,
+    m: Mat4,
+}
+impl View {
+    fn world(&self, pos: Pos2, z: f32) -> DVec3 {
+        let d = pos - self.rect.center();
+        self.m.as_dmat4().inverse().project_point3(DVec3::new(
+            (2. * d.x / self.rect.width()) as f64,
+            (-2. * d.y / self.rect.height()) as f64,
+            z as f64,
+        ))
+    }
+    fn hit(&self, s: &Scene, pos: Pos2, points: &[DVec3]) -> Option<Contact> {
+        let near = self.world(pos, 0.);
+        let dir = self.world(pos, 0.95) - near;
+        let hit = brush::pick(&s.garment()?.faces, points, near, dir)?;
+        if s.body_visible
+            && let Some(p) = &s.profile
+            && brush::pick(&p.body.faces, &s.body_points, near, dir)
+                .is_some_and(|x| x.depth < hit.depth - 1e-6)
+        {
+            return None;
+        }
+        Some(hit)
+    }
+    fn depth(&self, point: DVec3) -> f32 {
+        self.m.project_point3(point.as_vec3()).z
+    }
+    fn cursor(&self, hit: Contact, pos: Pos2, radius: f64) -> f32 {
+        let z = self.depth(hit.point);
+        let per_pixel = self.world(pos, z).distance(self.world(pos + Vec2::X, z));
+        (radius / per_pixel).clamp(2., 2000.) as f32
+    }
+}
+fn finish(s: &mut Scene, b: &Brushes, stroke: Stroke) -> Result<String> {
+    if stroke.samples.is_empty() {
+        return Ok("No vertices in range. Increase the radius.".into());
+    }
+    if b.tool == Tool::Paint {
+        return paint(s, b, &stroke.samples);
+    }
+    let g = s.edit.as_mut().unwrap();
+    if matches!(b.tool, Tool::Freeze | Tool::Thaw) {
+        let h = &mut g.history;
+        h.begin();
+        for &i in stroke.samples.keys() {
+            if b.tool == Tool::Freeze {
+                h.current.frozen.insert(i);
+            } else {
+                h.current.frozen.remove(&i);
+            }
+        }
+        h.commit();
+        s.work.status.clear();
+        return Ok(format!("{} frozen vertices", h.current.frozen.len()));
+    }
+    if stroke.base == s.garment_points {
+        return Ok("No displacement".into());
+    }
+    let mut mesh = g
+        .history
+        .current
+        .solved
+        .as_ref()
+        .map_or_else(|| g.draft.mesh.clone(), |m| m.0.as_ref().clone());
+    for face in &mesh.faces {
+        let area = |points: &[DVec3]| ad_geometry::area_vector(ad_geometry::triangle(face, points));
+        let old = area(&stroke.base);
+        if old.length_squared() > 1e-28 && old.dot(area(&s.garment_points)) <= 0. {
+            return Err(error(
+                "Stroke would invert a triangle. Reduce the displacement.",
+            ));
+        }
+    }
+    mesh.positions = s.garment_points.clone();
+    ad_import::refresh_basis(&g.draft.mesh, &mut mesh)?;
+    ad_interchange::validate_mesh(&mesh)?;
+    let weighted = mesh.skin.bones > 0;
+    commit(s, mesh);
+    Ok(if weighted {
+        "Shape changed. Recheck weights and motion."
+    } else {
+        "Shape updated."
+    }
+    .into())
+}
+fn nearest_vertex(s: &Scene, hit: Contact) -> usize {
+    s.garment().unwrap().faces[hit.face]
+        .vertices
+        .map(|v| v.0 as usize)
+        .into_iter()
+        .min_by(|&a, &b| {
+            s.garment_points[a]
+                .distance_squared(hit.point)
+                .total_cmp(&s.garment_points[b].distance_squared(hit.point))
+        })
+        .unwrap()
+}
+fn update(s: &mut Scene, b: &mut Brushes, ui: &Ui, response: &egui::Response, v: &View) {
+    let cancel = ui.input(|i| i.key_pressed(Key::Escape) || !i.focused);
+    let valid = s.edit.as_ref().is_some_and(|g| {
+        !g.history.preview()
+            && b.stroke
+                .as_ref()
+                .is_none_or(|d| d.revision == g.history.revision)
+    }) && s.work.ready()
+        && s.clip.is_none()
+        && s.garment_visible;
+    if cancel || !valid || !b.enabled() {
+        if b.stroke.take().is_some()
+            && s.clip.is_none()
+            && let Some(g) = &s.edit
+        {
+            s.garment_points = g.positions();
+            s.dirty = true;
+        }
+        if cancel {
+            b.tool = Tool::Orbit;
+        }
+        if response.clicked()
+            && s.garment_visible
+            && let Some(pos) = response.interact_pointer_pos()
+            && let Some(hit) = v.hit(s, pos, &s.garment_points)
+        {
+            s.vertex = nearest_vertex(s, hit);
+        }
+        return;
+    }
+    let pointer = ui.input(|i| i.pointer.interact_pos());
+    let Some(pos) = pointer else {
+        if let Some(stroke) = b.stroke.take() {
+            s.garment_points = stroke.base;
+            s.dirty = true;
+        }
+        return;
+    };
+    let radius = b.radius_mm * 0.001;
+    let start = response.drag_started_by(PointerButton::Primary)
+        || response.clicked_by(PointerButton::Primary);
+    let end =
+        response.clicked_by(PointerButton::Primary) || !ui.input(|i| i.pointer.primary_down());
+    if !response.hovered() && b.stroke.is_none() && !start {
+        return;
+    }
+    let p = if start {
+        ui.input(|i| i.pointer.press_origin()).unwrap_or(pos)
+    } else {
+        pos
+    };
+    let painter = ui.painter_at(v.rect);
+    let points = b.stroke.as_ref().map_or(&s.garment_points, |d| &d.base);
+    let g = s.edit.as_ref().unwrap();
+    let faces = &g.draft.mesh.faces;
+    let range = g
+        .selected
+        .map_or(0..faces.len(), |i| g.draft.parts[i].faces.clone());
+    let hit = v.hit(s, p, points).filter(|h| range.contains(&h.face));
+    if let Some(h) = hit {
+        painter.circle_stroke(pos, v.cursor(h, p, radius), egui::Stroke::new(1.6, AMBER));
+        if start {
+            s.vertex = nearest_vertex(s, h);
+            b.stroke = Some(Stroke {
+                patch: Patch::new(&faces[range.clone()], points),
+                start: p,
+                hit: h,
+                base: points.clone(),
+                revision: g.history.revision,
+                samples: BTreeMap::new(),
+            });
+        }
+    } else {
+        painter.circle_stroke(pos, 5., egui::Stroke::new(1., MUTED));
+    }
+    if let Some(d) = &mut b.stroke {
+        if let Some(h) = hit
+            && (b.tool != Tool::Move || start)
+        {
+            let mirrored = if b.symmetric && b.tool != Tool::Paint {
+                brush::mirror(&faces[range.clone()], &d.base, h, radius.min(0.03)).map(
+                    |mut other| {
+                        other.face += range.start;
+                        other
+                    },
+                )
+            } else {
+                None
+            };
+            for (hit, reverse) in [(Some(h), false), (mirrored, true)] {
+                if let Some(h) = hit {
+                    for (i, w) in d.patch.footprint(&faces[h.face], h.point, &d.base, radius) {
+                        let sample = d.samples.entry(i).or_insert((0., reverse));
+                        if w > sample.0 {
+                            *sample = (w, reverse);
+                        }
+                    }
+                }
+            }
+        }
+        let shape = match b.tool {
+            Tool::Move => {
+                let z = v.depth(d.hit.point);
+                Some(Shape::Move(v.world(pos, z) - v.world(d.start, z)))
+            }
+            Tool::Inflate => Some(Shape::Offset(b.amount_mm * 0.001)),
+            Tool::Deflate => Some(Shape::Offset(-b.amount_mm * 0.001)),
+            Tool::Smooth => Some(Shape::Smooth(b.strength)),
+            _ => None,
+        };
+        if let Some(tool) = shape {
+            s.garment_points = d
+                .patch
+                .sculpt(&d.base, &d.samples, &g.history.current.frozen, tool);
+            s.dirty = true;
+        }
+        s.dirty = true;
+    }
+    if end && let Some(stroke) = b.stroke.take() {
+        b.status = finish(s, b, stroke).unwrap_or_else(|e| {
+            s.garment_points = s.edit.as_ref().unwrap().positions();
+            s.dirty = true;
+            e.to_string()
+        });
+    }
+}
+pub fn interact(s: &mut Scene, ui: &Ui, response: &egui::Response, rect: Rect, m: Mat4) {
+    let mut b = std::mem::take(&mut s.brushes);
+    let before = (b.tool, b.active());
+    update(s, &mut b, ui, response, &View { rect, m });
+    s.dirty |= before != (b.tool, b.active());
+    s.brushes = b;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ad_project::storage::Directory;
+    use egui::{Context, Event, RawInput};
+    fn pointer(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Default::default(),
+        }
+    }
+    fn frame(ctx: &Context, s: &mut Scene, events: Vec<Event>, m: Mat4) {
+        let size = Rect::from_min_size(Pos2::ZERO, Vec2::splat(600.));
+        let input = RawInput {
+            screen_rect: Some(size),
+            events,
+            focused: true,
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(input, |ui| {
+            let (rect, response) =
+                ui.allocate_exact_size(size.size(), egui::Sense::click_and_drag());
+            interact(s, ui, &response, rect, m);
+        });
+        output.textures_delta.clear();
+    }
+    #[test]
+    fn drag_moves_only_front_badge_and_undo_restores_exact_shape() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/import/panel.obj");
+        let mut scene = Scene::import(&path, None)?;
+        let initial = scene.garment_points.clone();
+        let ctx = Context::default();
+        let mut camera = scene.camera();
+        camera.ortho = true;
+        camera.yaw = 0.;
+        camera.pitch = 0.;
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::splat(600.));
+        let (p, v) = camera.matrices(rect);
+        let m = p * v;
+        let a = screen(rect, m, glam::Vec3::new(0.1, 1.426, 0.02));
+        let b = a + Vec2::new(8., 0.);
+        let c = a + Vec2::new(11., 0.);
+        frame(&ctx, &mut scene, vec![Event::PointerMoved(a)], m);
+        scene.brushes.tool = Tool::Move;
+        frame(&ctx, &mut scene, vec![pointer(a, true)], m);
+        frame(&ctx, &mut scene, vec![Event::PointerMoved(b)], m);
+        frame(&ctx, &mut scene, vec![Event::PointerMoved(c)], m);
+        assert!(scene.brushes.active());
+        frame(&ctx, &mut scene, vec![pointer(c, false)], m);
+        assert!(!scene.brushes.active());
+        let delta = initial
+            .iter()
+            .zip(&scene.garment_points)
+            .filter(|(p, q)| p != q)
+            .collect::<Vec<_>>();
+        assert_eq!(delta.len(), 1);
+        assert!(delta[0].0.z > 0.019 && delta[0].1.x > delta[0].0.x);
+        let g = scene.edit.as_mut().unwrap();
+        assert_eq!(g.history.revision, Revision(1));
+        g.history.undo();
+        assert_eq!(g.positions(), initial);
+        Ok(())
+    }
+    #[test]
+    fn locks_and_freeze_survive_retransfer_and_reopen() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(p))?;
+        let transfer = || author::Operation::Transfer {
+            distance_mm: 20.,
+            pin: None,
+        };
+        author::batch(&mut scene, transfer())?;
+        let mesh = scene.garment().unwrap();
+        let source = (0..mesh.positions.len())
+            .find(|&i| mesh.skin.at(VertexId(i as u32)).unwrap().len() > 1)
+            .unwrap();
+        let bone = mesh.skin.at(VertexId(source as u32)).unwrap()[0].bone;
+        let brush = Brushes {
+            bone: bone.0 as usize,
+            weight: 0.75,
+            ..Default::default()
+        };
+        paint(&mut scene, &brush, &[(source, (1., false))].into())?;
+        assert_eq!(weight_at(scene.garment().unwrap(), source, bone), 0.75);
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        h.begin();
+        h.current.weight_locks.push((source, bone.0, 0.75));
+        h.current.frozen.insert(source);
+        h.commit();
+        author::batch(&mut scene, transfer())?;
+        let dir = tempfile::tempdir()?;
+        let path = Directory::create(&dir.path().join("locked"))?
+            .save(&scene.snapshot().unwrap(), false)?;
+        let opened = Scene::open(&path)?;
+        assert_eq!(weight_at(opened.garment().unwrap(), source, bone), 0.75);
+        let layout = &opened.edit.as_ref().unwrap().history.current;
+        assert!(layout.frozen.contains(&source));
+        assert_eq!(layout.weight_locks, vec![(source, bone.0, 0.75)]);
+        Ok(())
+    }
+}

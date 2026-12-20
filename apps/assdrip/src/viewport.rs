@@ -97,9 +97,9 @@ impl Renderer {
                 entry_point: Some("vertex"),
                 compilation_options: Default::default(),
                 buffers: &[Some(wgpu::VertexBufferLayout {
-                    array_stride: 40,
+                    array_stride: 52,
                     step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2],
+                    attributes: &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Float32x2,4=>Float32x3],
                 })],
             },
             fragment: Some(wgpu::FragmentState {
@@ -256,8 +256,22 @@ impl Renderer {
                 }
             }
         }
-        let mut buckets = vec![Vec::<[f32; 10]>::new(); self.materials.len()];
+        let mut buckets = vec![Vec::<[f32; 13]>::new(); self.materials.len()];
         for (mesh, points, tint, textured) in scene.objects() {
+            let overlay = scene
+                .edit
+                .as_ref()
+                .filter(|_| {
+                    textured
+                        && scene.brushes.enabled()
+                        && scene.clip.is_none()
+                        && scene.work.ready()
+                })
+                .map(|g| {
+                    (0..points.len())
+                        .map(|i| scene.brushes.overlay(mesh, &g.history.current.frozen, i))
+                        .collect::<Vec<_>>()
+                });
             for (fi, f) in mesh.faces.iter().enumerate() {
                 let slot = f.slot as usize;
                 let batch = if textured { 1 + slot } else { 0 };
@@ -271,7 +285,12 @@ impl Renderer {
                 for (corner, id) in f.vertices.iter().enumerate() {
                     let [x, y, z] = points[id.0 as usize].as_vec3().to_array();
                     let [u, v] = mesh.corners[3 * fi + corner].uv[0].to_array();
-                    buckets[batch].push([x, y, z, color[0], color[1], color[2], u, v, r, m]);
+                    let [weight, frozen, stroke] = overlay
+                        .as_ref()
+                        .map_or([-1., 0., 0.], |map| map[id.0 as usize]);
+                    buckets[batch].push([
+                        x, y, z, color[0], color[1], color[2], u, v, r, m, weight, frozen, stroke,
+                    ]);
                 }
             }
         }

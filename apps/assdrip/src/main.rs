@@ -1,4 +1,5 @@
 mod author;
+mod brushes;
 mod bundle;
 mod export;
 mod library;
@@ -514,6 +515,7 @@ impl Editor {
         if s.edit.is_some() {
             author::controls(ui, s);
             if s.clip.is_none() {
+                brushes::controls(ui, s);
                 if s.edit
                     .as_ref()
                     .is_some_and(|g| g.history.current.solved.is_some())
@@ -541,7 +543,11 @@ impl Editor {
             ui.weak("Choose a body preset to start fitting.");
             return;
         };
-        let mesh = s.garment().unwrap_or(&profile.body);
+        let mesh = s
+            .work
+            .proposed()
+            .or_else(|| s.garment())
+            .unwrap_or(&profile.body);
         caption(ui, "BONE WEIGHTS");
         if mesh.skin.bones == 0 {
             ui.label("Static source. Transfer weights to preview motion.");
@@ -693,7 +699,9 @@ impl Editor {
             });
         }
         let delta = response.drag_delta();
-        if response.dragged_by(PointerButton::Primary) {
+        let brushing =
+            s.brushes.enabled() && s.clip.is_none() && s.work.ready() && s.garment_visible;
+        if response.dragged_by(PointerButton::Primary) && !brushing {
             c.yaw -= delta.x * 0.009;
             c.pitch = (c.pitch + delta.y * 0.009).clamp(-1.57, 1.57);
         }
@@ -757,6 +765,10 @@ impl Editor {
         }
         self.renderer
             .draw(rs, &painter, rect, (proj, view), self.wire);
+        brushes::interact(s, ui, &response, rect, m);
+        if s.dirty || s.brushes.active() {
+            ui.ctx().request_repaint();
+        }
         if self.marker
             && if s.garment().is_some() {
                 s.garment_visible
@@ -801,7 +813,7 @@ impl Editor {
         painter.text(
             rect.center_bottom() - Vec2::new(0., 18.),
             Align2::CENTER_BOTTOM,
-            "Drag to orbit     •     Middle drag to pan     •     Scroll to zoom",
+            if brushing {"Drag to brush     •     Esc to cancel     •     Scroll to zoom"} else {"Click to select     •     Drag to orbit     •     Middle drag to pan     •     Scroll to zoom"},
             FontId::proportional(13.),
             MUTED,
         );

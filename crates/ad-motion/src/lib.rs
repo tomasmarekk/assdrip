@@ -1,5 +1,6 @@
 //! Interpolate from trusted body triangles, then extend within connected
 //! islands. Coincident points on separate panels never create graph edges.
+pub mod paint;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_geometry::{Failure, Hit, Result, Surface, Topology, check, components, normals, solve};
 use std::{

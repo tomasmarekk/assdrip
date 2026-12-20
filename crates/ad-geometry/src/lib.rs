@@ -1,4 +1,5 @@
 //! Double precision spatial queries and authoring in metres.
+pub mod brush;
 mod solve;
 use ad_domain::{Face, FaceId, Mesh};
 use glam::DVec3;

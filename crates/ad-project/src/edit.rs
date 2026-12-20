@@ -39,6 +39,10 @@ impl Placement {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub frozen: std::collections::BTreeSet<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub lining: Vec<(usize, usize)>,
     #[serde(skip)]
@@ -50,6 +54,8 @@ pub struct Layout {
 impl Layout {
     pub fn new(count: usize) -> Self {
         Self {
+            frozen: Default::default(),
+            weight_locks: vec![],
             lining: vec![],
             solved: None,
             placement: Placement::default(),

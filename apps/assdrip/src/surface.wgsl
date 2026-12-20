@@ -11,6 +11,7 @@ struct Camera {
 @group(1) @binding(3) var orm: texture_2d<f32>;
 
 struct Vertex {
+    @location(5) overlay: vec3f,
     @location(3) uv: vec2f,
     @location(4) factors: vec2f,
     @builtin(position) clip_pos: vec4f,
@@ -20,12 +21,13 @@ struct Vertex {
 }
 @vertex fn vertex(@location(0) position: vec3f, @location(1) color: vec3f,
                   @location(2) uv: vec2f, @location(3) factors: vec2f,
-                  @builtin(vertex_index) id: u32) -> Vertex {
+                  @location(4) overlay: vec3f, @builtin(vertex_index) id: u32) -> Vertex {
     let v = camera.view * vec4f(position, 1.);
     var out: Vertex;
     out.clip_pos = camera.clip * v;
     out.view_pos = v.xyz;
     out.tint = color;
+    out.overlay = overlay;
     out.uv = uv;
     out.factors = factors;
     let c = id % 3u;
@@ -66,6 +68,14 @@ struct Vertex {
     let ambient=(albedo*(0.29-0.18*metal)+f0*0.13)*masks.r;
     let rim=pow(1.-nv,3.);
     var rgb=ambient+2.9*nl*(diffuse+dist*vis*f)+rim*vec3f(0.045,0.055,0.07);
+    if in.overlay.x >= 0. {
+        let w = clamp(in.overlay.x, 0., 1.);
+        let mid = vec3f(0.06, 0.84, 0.49);
+        let cold = mix(vec3f(0.053, 0.104, 0.41), mid, min(2. * w, 1.));
+        rgb = mix(cold, vec3f(1., 0.35, 0.04), max(2. * w - 1., 0.)) * (0.62 + 0.38 * abs(face.z));
+    }
+    rgb = mix(rgb, vec3f(1., 0.61, 0.09), 0.72 * sqrt(max(in.overlay.z, 0.)));
+    rgb = mix(rgb, vec3f(0.34, 0.74, 1.), smoothstep(0.18, 0.92, in.overlay.y) * 0.93);
     let edges = smoothstep(vec3f(0.),fwidth(in.bary)*1.15,in.bary);
     if camera.params.x > 0.5 {
         rgb = mix(rgb*0.42,rgb,min(edges.x,min(edges.y,edges.z)));
