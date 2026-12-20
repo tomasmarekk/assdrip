@@ -417,6 +417,8 @@ mod tests {
         s.layout.placement.scale = 1.1;
         s.layout.placement.factors = [1., 0.82, 1.05];
         s.layout.placement.translation_mm[0] = 10.;
+        s.layout.retention = 85;
+        s.layout.smoothing = 40;
         let doc = project.save(&s, false)?;
         let saved = fs::read(&doc)?;
         s.layout.parts[0].translation_mm[2] = 20.;
@@ -436,6 +438,8 @@ mod tests {
         let reopened = Snapshot::read(&new.join(DOCUMENT))?;
         assert_eq!(reopened.revision, Revision(1));
         assert_eq!(reopened.layout.placement, s.layout.placement);
+        assert_eq!(reopened.layout.retention, 85);
+        assert_eq!(reopened.layout.smoothing, 40);
         assert_eq!(reopened.inputs, s.inputs);
         assert_eq!(reopened.profile.unwrap().hash, s.profile.unwrap().hash);
         assert_eq!(reopened.clip.unwrap().samples.frames(), 31);

@@ -152,7 +152,27 @@ pub fn fit(
     locked: &[bool],
     stop: &AtomicBool,
 ) -> Result<Fit> {
+    fit_with_controls(surface, mesh, gap, locked, 50, 50, stop)
+}
+/// Both controls are percentages. Divide the full objective by the smoothing
+/// coefficient so the off-diagonal entries remain -1 in the sparse operator.
+pub fn fit_with_controls(
+    surface: &Surface<'_>,
+    mesh: &Mesh,
+    gap: f64,
+    locked: &[bool],
+    retention: u8,
+    smoothing: u8,
+    stop: &AtomicBool,
+) -> Result<Fit> {
     check(stop)?;
+    if retention > 100 || smoothing > 100 {
+        return Err(Failure::InvalidInput);
+    }
+    let factor = |v: u8| 10.0_f64.powf(f64::from(v) * 0.04 - 2.);
+    let smooth = factor(smoothing);
+    let hold = 0.01 * factor(retention) / smooth;
+    let contact = 100. / smooth;
     let initial = &mesh.positions;
     if !(0.0..=0.1).contains(&gap) || locked.len() != initial.len() {
         return Err(Failure::InvalidInput);
@@ -175,7 +195,13 @@ pub fn fit(
                 if locked[i] || state.unknown[i] {
                     0.
                 } else {
-                    links.len() as f64 + 0.01 + if state.targets[i].is_some() { 100. } else { 0. }
+                    links.len() as f64
+                        + hold
+                        + if state.targets[i].is_some() {
+                            contact
+                        } else {
+                            0.
+                        }
                 }
             })
             .collect::<Vec<_>>();
@@ -189,9 +215,12 @@ pub fn fit(
             let rhs = state
                 .targets
                 .iter()
-                .map(|t| t.map_or(0., |p| 100. * p[axis]))
+                .map(|t| t.map_or(0., |p| contact * p[axis]))
                 .collect::<Vec<_>>();
-            solve(&graph, &diagonal, &rhs, &mut x, 100, stop)?;
+            solve(&graph, &diagonal, &rhs, &mut x, 100, stop).map_err(|e| match e {
+                Failure::NoConvergence => Failure::FitConvergence { step, axis },
+                error => error,
+            })?;
             for (p, v) in delta.iter_mut().zip(x) {
                 p[axis] = v;
             }

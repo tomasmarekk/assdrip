@@ -145,6 +145,13 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let fit_controls = args.next_if(|s| s == "--fit-controls").map(|_| {
+        std::array::from_fn::<_, 2, _>(|_| {
+            args.next()
+                .and_then(|v| v.to_str()?.parse::<u8>().ok())
+                .unwrap_or(255)
+        })
+    });
     let fit = args.next_if(|s| s == "--fit").is_some();
     let transfer = if args.next_if(|s| s == "--transfer").is_some() {
         Some(
@@ -349,6 +356,7 @@ fn main() -> eframe::Result {
                 || factors.is_some()
                 || !links.is_empty()
                 || fit
+                || fit_controls.is_some()
                 || transfer.is_some()
                 || matching_file.is_some()
             {
@@ -399,6 +407,18 @@ fn main() -> eframe::Result {
                         scene.matching.enabled = true;
                         matching::refresh(scene)?;
                     }
+                }
+                if let Some([retention, smoothing]) = fit_controls {
+                    let h = &mut scene.edit.as_mut().ok_or("Import a garment")?.history;
+                    if retention > 100 || smoothing > 100 {
+                        return Err(
+                            "Expected --fit-controls retention_percent smoothing_percent".into(),
+                        );
+                    }
+                    h.begin();
+                    h.current.retention = retention;
+                    h.current.smoothing = smoothing;
+                    h.commit();
                 }
                 if fit {
                     author::batch(scene, author::Operation::Fit)?;

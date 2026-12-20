@@ -45,6 +45,13 @@ impl Placement {
         ) * DMat4::from_translation(-center)
     }
 }
+fn midpoint() -> u8 {
+    50
+}
+fn is_midpoint(v: &u8) -> bool {
+    *v == midpoint()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -67,6 +74,10 @@ pub struct Layout {
     pub placement: Placement,
     pub parts: Vec<Placement>,
     pub gap_mm: f64,
+    #[serde(default = "midpoint", skip_serializing_if = "is_midpoint")]
+    pub retention: u8,
+    #[serde(default = "midpoint", skip_serializing_if = "is_midpoint")]
+    pub smoothing: u8,
 }
 impl Layout {
     pub fn new(count: usize) -> Self {
@@ -81,6 +92,8 @@ impl Layout {
             placement: Placement::default(),
             parts: vec![Placement::default(); count],
             gap_mm: 3.,
+            retention: midpoint(),
+            smoothing: midpoint(),
         }
     }
     pub fn valid(&self, count: usize) -> bool {
@@ -102,6 +115,8 @@ impl Layout {
                 .all(|v| v.is_finite() && v.abs() <= 180.)
             && self.parts.len() == count
             && (0.0..=100.0).contains(&self.gap_mm)
+            && self.retention <= 100
+            && self.smoothing <= 100
             && self.parts.iter().chain([&self.placement]).all(|p| {
                 p.translation_mm
                     .iter()

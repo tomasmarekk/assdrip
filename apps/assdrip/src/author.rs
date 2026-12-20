@@ -43,6 +43,13 @@ pub(super) fn failure(f: Failure) -> Error {
                 ids[0]
             ),
         ),
+        Failure::FitConvergence { step, axis } => Error::new(
+            "AD_FIT",
+            format!(
+                "Fit did not converge at step {step}, axis {}. Increase Shape retention or reduce Smoothing in Fit settings. The previous shape is unchanged.",
+                ["X", "Y", "Z"][axis]
+            ),
+        ),
         other => Error::new("AD_FIT", format!("{other:?}")),
     }
 }
@@ -91,13 +98,15 @@ impl Request {
             ),
             Operation::Fit => {
                 let surface = Surface::build(&profile.body, stop).map_err(failure)?;
-                let fit = ad_geometry::fit(
+                let fit = ad_geometry::fit_with_controls(
                     &surface,
                     &mesh,
                     self.layout.gap_mm / 1000.,
                     &(0..mesh.positions.len())
                         .map(|i| self.layout.frozen.contains(&i))
                         .collect::<Vec<_>>(),
+                    self.layout.retention,
+                    self.layout.smoothing,
                     stop,
                 )
                 .map_err(failure)?;
@@ -461,6 +470,25 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
         return;
     }
     let mut op = None;
+    if !s.matching.enabled && s.profile.is_some() {
+        ui.collapsing("Fit settings", |ui| {
+            let h = &mut g.history;
+            let (mut retention, mut smoothing) = (h.current.retention, h.current.smoothing);
+            ui.label("Shape retention");
+            ui.add(egui::Slider::new(&mut retention, 0..=100).suffix("%"));
+            ui.label("Smoothing");
+            ui.add(egui::Slider::new(&mut smoothing, 0..=100).suffix("%"));
+            if ui.small_button("Reset fit settings").clicked() {
+                retention = 50;
+                smoothing = 50;
+            }
+            if (retention, smoothing) != (h.current.retention, h.current.smoothing) {
+                h.begin();
+                h.current.retention = retention;
+                h.current.smoothing = smoothing;
+            }
+        });
+    }
     ui.horizontal_wrapped(|ui| {
         if !s.matching.enabled && ui.button("Inspect mesh").clicked() {
             op = Some(Operation::Inspect);

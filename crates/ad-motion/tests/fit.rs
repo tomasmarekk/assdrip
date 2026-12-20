@@ -178,3 +178,31 @@ fn gap_correction_stops_before_crossing_another_panel() {
     assert_eq!(fit.report.final_self_pairs, 0);
     assert!(fit.report.unresolved > fit.report.locked);
 }
+
+#[test]
+fn smoothing_and_retention_control_displacement_without_changing_locks() {
+    let stop = AtomicBool::new(false);
+    let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
+    let surface = Surface::build(&body, &stop).unwrap();
+    let mut m = patch(0.010);
+    m.positions[0].z = -0.002;
+    let locked = [false, false, true];
+    let apply = |r, s| ad_geometry::fit_with_controls(&surface, &m, 0.003, &locked, r, s, &stop);
+    let default = fit(&surface, &m, 0.003, &locked, &stop).unwrap();
+    assert_eq!(default.points, apply(50, 50).unwrap().points);
+    let higher = apply(100, 50).unwrap();
+    let lower = apply(50, 0).unwrap();
+    // Two free rows with diagonal 2 + hold, and one 5 mm soft target.
+    // With high retention the locked neighbor prevents full clearance.
+    for (x, hold, contact) in [(&higher, 1., 100.), (&lower, 1., 10000.)] {
+        let expected = 0.005 * contact / (contact + 2. + hold - 1. / (2. + hold));
+        assert_eq!(x.points[2], m.positions[2]);
+        assert!(x.points[1].z < default.points[1].z);
+        assert!((x.points[0].z + 0.002 - expected).abs() < 1e-10);
+        assert!((x.points[1].z - 0.010 - expected / (2. + hold)).abs() < 1e-10);
+    }
+    assert_eq!(higher.report.unresolved, 1);
+    assert_eq!(lower.report.unresolved, 0);
+    assert!(matches!(apply(101, 50), Err(Failure::InvalidInput)));
+    assert!(matches!(apply(50, 255), Err(Failure::InvalidInput)));
+}

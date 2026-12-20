@@ -17,6 +17,7 @@ pub enum Failure {
     Cancelled,
     InvalidInput,
     NoConvergence,
+    FitConvergence { step: usize, axis: usize },
     EmptySurface,
     PairLimit,
     CollapsedFace(FaceId),
