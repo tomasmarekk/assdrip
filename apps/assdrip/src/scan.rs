@@ -1,5 +1,5 @@
 use super::*;
-use ad_domain::{Mesh, Revision};
+use ad_domain::{FaceId, Mesh, Revision};
 use ad_geometry::contact::{Report, Scanner};
 use ad_interchange::{Clip, Profile};
 use std::sync::{
@@ -47,6 +47,7 @@ impl Source {
                 .map_err(error)?;
         let samples = &self.clip.samples;
         let mut frames = Vec::with_capacity(samples.frames());
+        let mut hits = Crossings::default();
         let mut worst = 0;
         for i in 0..samples.frames() {
             let report = scanner
@@ -61,6 +62,7 @@ impl Source {
             if i > 0 && report.worse_than(&frames[worst]) {
                 worst = i;
             }
+            hits.record(scanner.crossing_faces());
             frames.push(report);
             progress.store(i + 1, Ordering::Relaxed);
         }
@@ -70,11 +72,37 @@ impl Source {
         Ok(Summary {
             source: self.clone(),
             frames,
+            hits,
             worst,
         })
     }
 }
+// Retain up to 32 MiB of face indices. Later frames still get full metrics.
+#[derive(Default)]
+struct Crossings {
+    indices: Vec<FaceId>,
+    ends: Vec<usize>,
+    full: bool,
+}
+impl Crossings {
+    fn record(&mut self, faces: &[FaceId]) {
+        if self.full || self.indices.len() + faces.len() > 8 * 1024 * 1024 {
+            self.full = true;
+            return;
+        }
+        let start = self.indices.len();
+        self.indices.extend_from_slice(faces);
+        self.indices[start..].sort_unstable_by_key(|id| id.0);
+        self.ends.push(self.indices.len());
+    }
+    fn get(&self, frame: usize) -> Option<&[FaceId]> {
+        let end = *self.ends.get(frame)?;
+        let start = if frame == 0 { 0 } else { self.ends[frame - 1] };
+        Some(&self.indices[start..end])
+    }
+}
 struct Summary {
+    hits: Crossings,
     source: Source,
     frames: Vec<Report>,
     worst: usize,
@@ -174,8 +202,23 @@ pub struct Audit {
     delta: Option<(Revision, f64, i64)>,
     message: String,
     marked: Option<usize>,
+    hide_hits: bool,
+    hide_centers: bool,
+    selected: Option<(usize, FaceId)>,
 }
 impl Audit {
+    pub fn hits(&self, s: &Scene) -> Option<&[FaceId]> {
+        let report = self.last.as_ref()?;
+        if self.hide_hits || !report.source.matches(&Source::get(s)?) {
+            return None;
+        }
+        let frame = if s.clip.is_some() {
+            s.index
+        } else {
+            self.marked?
+        };
+        report.hits.get(frame).filter(|f| !f.is_empty())
+    }
     fn poll(&mut self, current: Option<&Source>) {
         if let Some(run) = &self.task {
             if current.is_none_or(|s| !s.matches(&run.source)) {
@@ -199,6 +242,7 @@ impl Audit {
     fn accept(&mut self, summary: Summary) {
         self.message.clear();
         self.marked = None;
+        self.selected = None;
         self.delta = self
             .last
             .as_ref()
@@ -238,8 +282,13 @@ impl Audit {
             return Err(e);
         }
         self.marked = Some(index);
-        if let Some(f) = report.frames[index].focus {
-            s.vertex = f.vertex.0 as usize;
+        let selected = self.selected.filter(|(i, _)| *i == index && reference);
+        self.selected = selected;
+        let vertex = selected
+            .map(|(_, id)| report.source.garment.faces[id.0 as usize].vertices[0])
+            .or_else(|| report.frames[index].focus.map(|f| f.vertex));
+        if let Some(vertex) = vertex {
+            s.vertex = vertex.0 as usize;
             camera.center = s.garment_points[s.vertex].as_vec3();
             camera.pan = Vec2::ZERO;
             camera.span = 0.28;
@@ -307,6 +356,7 @@ pub fn controls(
     let mut audit = std::mem::take(&mut s.audit);
     audit.poll(source.as_ref());
     let mut jump = None;
+    let mut next = None;
     if let Some(source) = &source {
         if let Some(task) = &audit.task {
             let n = task.progress.load(Ordering::Relaxed);
@@ -365,6 +415,51 @@ pub fn controls(
                     r.faces,
                     source.garment.faces.len()
                 ));
+                match last.hits.get(i) {
+                    Some(ids) if !ids.is_empty() => {
+                        let mut show = !audit.hide_hits;
+                        ui.horizontal_wrapped(|ui| {
+                            let text = RichText::new(format!("{} crossing faces", ids.len()))
+                                .color(Color32::from_rgb(255, 111, 118));
+                            if ui.checkbox(&mut show, text).changed() {
+                                audit.hide_hits = !show;
+                                s.dirty = true;
+                            }
+                            if ui.small_button("Next face").clicked() {
+                                let idx = audit
+                                    .selected
+                                    .filter(|(n, _)| *n == i)
+                                    .and_then(|(_, id)| {
+                                        ids.binary_search_by_key(&id.0, |f| f.0).ok()
+                                    })
+                                    .map_or(0, |k| (k + 1) % ids.len());
+                                next = Some((i, ids[idx]));
+                            }
+                        });
+                        if show && (s.clip.is_some() || audit.marked.is_some()) {
+                            let mut centers = !audit.hide_centers;
+                            if ui.checkbox(&mut centers,"X-ray face centers")
+                                .on_hover_text("Red dots locate garment faces through the body and fabric. Up to 2048 markers.")
+                                .changed() {
+                                audit.hide_centers = !centers;
+                            }
+                        }
+                        if let Some((_, id)) = audit.selected.filter(|(n, _)| *n == i) {
+                            ui.label(format!("Selected cloth face  F{}", id.0));
+                        }
+                        if s.clip.is_none() && show {
+                            if audit.marked.is_some() {
+                                ui.weak(format!("Showing frame #{i} crossings on the bind mesh."));
+                            } else {
+                                ui.weak("Select a frame to show its crossings.");
+                            }
+                        }
+                    }
+                    None => {
+                        ui.weak("Overlay memory limit reached. Metrics are complete.");
+                    }
+                    _ => {}
+                }
                 ui.colored_label(AMBER, format!("Sample depth   {:.3} mm", r.depth_mm));
                 ui.colored_label(MINT, format!("Crossing pairs   {}", r.crossings));
                 ui.weak(format!("{} touches   ·   {} unknown", r.touches, r.unknown));
@@ -387,6 +482,22 @@ pub fn controls(
             }
         }
     }
+    if let Some((i, id)) = next {
+        let bind = s.clip.is_none() && audit.marked == Some(i);
+        match audit.jump(s, i, bind, camera) {
+            Ok(()) => {
+                let face = &s.garment().unwrap().faces[id.0 as usize];
+                let [a, b, c] = ad_geometry::triangle(face, &s.garment_points);
+                s.vertex = face.vertices[0].0 as usize;
+                camera.center = ((a + b + c) / 3.).as_vec3();
+                audit.selected = Some((i, id));
+                audit.hide_hits = false;
+                *playing = false;
+                *marker = true;
+            }
+            Err(e) => audit.message = e.to_string(),
+        }
+    }
     if let Some((i, reference)) = jump {
         match audit.jump(s, i, reference, camera) {
             Ok(()) => {
@@ -402,11 +513,41 @@ pub fn controls(
     s.audit = audit;
 }
 pub fn outline(s: &Scene, p: &egui::Painter, rect: egui::Rect, m: glam::Mat4) {
+    if s.garment_visible
+        && !s.audit.hide_centers
+        && let Some(ids) = s.audit.hits(s)
+        && let Some(mesh) = s.garment()
+    {
+        for id in ids.iter().step_by(ids.len().div_ceil(2048)) {
+            let [a, b, c] = ad_geometry::triangle(&mesh.faces[id.0 as usize], &s.garment_points);
+            let center = ((a + b + c) / 3.).as_vec3();
+            let q = m * center.extend(1.);
+            if q.w > 0. && (0.0..q.w).contains(&q.z) {
+                p.circle_filled(
+                    screen(rect, m, center),
+                    2.2,
+                    Color32::from_rgba_unmultiplied(255, 66, 79, 207),
+                );
+            }
+        }
+    }
     let Some(i) = s.audit.marked else { return };
     let Some(summary) = &s.audit.last else { return };
     if (s.clip.is_some() && i != s.index)
         || !Source::get(s).is_some_and(|src| summary.source.matches(&src))
     {
+        return;
+    }
+    if let Some((_, id)) = s.audit.selected.filter(|(n, _)| *n == i) {
+        if s.garment_visible {
+            let face = &summary.source.garment.faces[id.0 as usize];
+            let xy = ad_geometry::triangle(face, &s.garment_points)
+                .map(|v| screen(rect, m, v.as_vec3()));
+            p.add(egui::Shape::closed_line(
+                xy.to_vec(),
+                Stroke::new(2., AMBER),
+            ));
+        }
         return;
     }
     let Some(f) = summary.frames[i].focus else {
@@ -491,8 +632,17 @@ mod tests {
         audit.jump(&mut s, 30, false, &mut camera)?;
         assert_eq!((s.index, s.vertex), (30, hit.vertex.0 as usize));
         assert_ne!(s.garment_points, base);
+        let ids = audit.hits(&s).unwrap().to_vec();
+        assert!(ids.windows(2).all(|p| p[0].0 < p[1].0));
+        s.seek(0)?;
+        assert!(audit.hits(&s).is_none());
+        s.seek(30)?;
+        audit.hide_hits = true;
+        assert!(audit.hits(&s).is_none());
+        audit.hide_hits = false;
         audit.jump(&mut s, 30, true, &mut camera)?;
         assert!(s.clip.is_none());
+        assert_eq!(audit.hits(&s), Some(ids.as_slice()));
         assert_eq!(s.garment_points, base);
         let mut corrected = s.garment().unwrap().clone();
         let changes = (0..16)
@@ -506,6 +656,7 @@ mod tests {
         h.current.solved = Some(ad_project::edit::Solved(Arc::new(corrected)));
         h.commit();
         assert!(audit.jump(&mut s, 30, false, &mut camera).is_err());
+        assert!(audit.hits(&s).is_none());
         let next = Source::get(&s).unwrap();
         let repaired = run(&next)?;
         assert!(

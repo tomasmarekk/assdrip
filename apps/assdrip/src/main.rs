@@ -868,7 +868,7 @@ impl Editor {
                 }
             }
         }
-        if s.dirty {
+        if s.dirty || self.renderer.showing_hits != s.audit.hits(s).is_some() {
             self.renderer.upload(rs, s);
             s.materials_dirty = false;
             s.dirty = false;

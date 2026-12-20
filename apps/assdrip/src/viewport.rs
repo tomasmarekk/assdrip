@@ -84,6 +84,7 @@ pub struct Renderer {
     materials: Vec<wgpu::BindGroup>,
     batches: Batches,
     linear: bool,
+    pub showing_hits: bool,
 }
 impl Renderer {
     pub fn new(rs: &RenderState) -> Self {
@@ -148,6 +149,7 @@ impl Renderer {
             batches: vec![],
             materials: vec![],
             linear: rs.target_format.is_srgb(),
+            showing_hits: false,
         }
     }
     fn material(
@@ -257,7 +259,14 @@ impl Renderer {
             }
         }
         let mut buckets = vec![Vec::<[f32; 13]>::new(); self.materials.len()];
+        let hits = scene.audit.hits(scene);
+        self.showing_hits = hits.is_some();
         for (mesh, points, tint, textured) in scene.objects() {
+            let mut ids = hits
+                .filter(|_| scene.garment().is_some_and(|g| std::ptr::eq(g, mesh)))
+                .unwrap_or_default()
+                .iter()
+                .peekable();
             let overlay = scene
                 .edit
                 .as_ref()
@@ -281,6 +290,7 @@ impl Renderer {
                 {
                     continue;
                 }
+                let crossed = ids.next_if(|id| id.0 as usize == fi).is_some();
                 let slot = f.slot as usize;
                 let batch = if textured { 1 + slot } else { 0 };
                 let (color, r, m) = draft.filter(|_| textured).map_or_else(
@@ -296,6 +306,7 @@ impl Renderer {
                     let [weight, frozen, stroke] = overlay
                         .as_ref()
                         .map_or([-1., 0., 0.], |map| map[id.0 as usize]);
+                    let stroke = if crossed { -1. } else { stroke };
                     buckets[batch].push([
                         x, y, z, color[0], color[1], color[2], u, v, r, m, weight, frozen, stroke,
                     ]);

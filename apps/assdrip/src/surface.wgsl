@@ -76,6 +76,9 @@ struct Vertex {
     }
     rgb = mix(rgb, vec3f(1., 0.61, 0.09), 0.72 * sqrt(max(in.overlay.z, 0.)));
     rgb = mix(rgb, vec3f(0.34, 0.74, 1.), smoothstep(0.18, 0.92, in.overlay.y) * 0.93);
+    if in.overlay.z < -0.5 {
+        rgb = vec3f(1.,0.035,0.072) * (0.76 + 0.24 * abs(face.z));
+    }
     let edges = smoothstep(vec3f(0.),fwidth(in.bary)*1.15,in.bary);
     if camera.params.x > 0.5 {
         rgb = mix(rgb*0.42,rgb,min(edges.x,min(edges.y,edges.z)));
