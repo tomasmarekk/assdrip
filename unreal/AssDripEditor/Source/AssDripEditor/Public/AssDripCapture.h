@@ -8,6 +8,7 @@ class USkeletalMesh;
 class USkeleton;
 class UMaterialInterface;
 class USkinnedAsset;
+class UMetaHumanCharacter;
 
 UCLASS()
 class ASSDRIPEDITOR_API UAssDripCapture : public UBlueprintFunctionLibrary
@@ -15,6 +16,10 @@ class ASSDRIPEDITOR_API UAssDripCapture : public UBlueprintFunctionLibrary
     GENERATED_BODY()
 
 public:
+    /** Read a transient editor preview without creating a skeletal mesh or saving the character. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString PreviewBody(UMetaHumanCharacter* Character);
+
     /** Read the active editor shader model, including launch overrides. */
     UFUNCTION(BlueprintPure, Category = "AssDrip")
     static bool IsShaderModel6Active();

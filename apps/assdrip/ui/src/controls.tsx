@@ -1,5 +1,6 @@
 import {
   Button,
+  Checkbox,
   Modal,
   Slider,
   Tooltip,
@@ -7,8 +8,16 @@ import {
   Input,
   Label,
 } from "@heroui/react";
-import { useEffect, useState, type ReactNode } from "react";
+import { validPlacement, type Mode } from "./placement";
+import { useRef, useEffect, useState, type ReactNode } from "react";
 import {
+  Move3D,
+  Rotate3D,
+  Scaling,
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Paintbrush,
   ChevronLeft,
   ChevronRight,
   Pause,
@@ -239,6 +248,9 @@ export function Timeline({
     </footer>
   );
 }
+function displayValue(value: number) {
+  return String(Number(value.toFixed(5)));
+}
 function Decimal({
   value,
   change,
@@ -246,12 +258,12 @@ function Decimal({
   value: number;
   change: (n: number) => void;
 }) {
-  const [text, set] = useState(String(value));
+  const [text, set] = useState(displayValue(value));
   useEffect(() => {
     set((previous) =>
       previous.trim() && Number(previous.replace(",", ".")) === value
         ? previous
-        : String(value),
+        : displayValue(value),
     );
   }, [value]);
   return (
@@ -265,18 +277,24 @@ function Decimal({
         if (v.trim() && Number.isFinite(Number(v.replace(",", "."))))
           change(Number(v.replace(",", ".")));
       }}
-      onBlur={() => set(String(value))}
+      onBlur={() => set(displayValue(value))}
     />
   );
 }
 export function Inspector({
   item,
+  view,
+  enabled,
+  brush,
   solve,
   run,
   report,
   jump,
 }: {
   item: Piece;
+  view?: Viewport;
+  enabled: boolean;
+  brush: () => void;
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => void;
   report?: Report;
@@ -289,16 +307,65 @@ export function Inspector({
     setPlacement(item.placement);
     setName(item.name);
   }, [item.id, item.revision, item.name]);
+  const [mode, setMode] = useState<Mode>("translate");
+  const [reference, pose] = useState(view?.time.reference ?? true);
+  const [numbers, showNumbers] = useState(false);
+  const [advanced, more] = useState(false);
+  const [dress, setDress] = useState(!!item.dress);
+  const [auto, align] = useState(!item.revision);
+  const dressMode = dress && !item.fit;
+  useEffect(() => {
+    if (item.revision) align(false);
+  }, [item.revision]);
+  const [reset, confirmReset] = useState(false);
+  const current = useRef<ReturnType<Viewport["manipulate"]>>(undefined);
+  useEffect(() => {
+    if (!view) return;
+    pose(view.time.reference);
+    view.onReference = pose;
+    return () => {
+      view.onReference = undefined;
+    };
+  }, [view]);
+  const editable = enabled && item.visible && !item.fit;
+  useEffect(() => {
+    if (!view || !editable || !reference) return;
+    const tool = view.manipulate(item, mode, setPlacement, (placement) => {
+      run({ type: "place", id: item.id, placement });
+    });
+    current.current = tool;
+    tool?.update(placement);
+    const key = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        e.ctrlKey ||
+        e.altKey ||
+        e.metaKey ||
+        (e.target as HTMLElement)?.closest(
+          "input,textarea,[contenteditable=true]",
+        )
+      )
+        return;
+      if (e.code === "KeyW") setMode("translate");
+      if (e.code === "KeyE") setMode("rotate");
+      if (e.code === "KeyR") setMode("scale");
+      if (e.code === "Escape") setPlacement(item.placement);
+    };
+    window.addEventListener("keydown", key);
+    return () => {
+      window.removeEventListener("keydown", key);
+      current.current = undefined;
+      tool?.dispose();
+    };
+  }, [view, mode, editable, reference, item]);
+  useEffect(() => current.current?.update(placement), [placement]);
   const dirty = JSON.stringify(placement) !== JSON.stringify(item.placement);
+  const valid = validPlacement(placement);
+  const blocked = dirty || !enabled || !item.visible;
+  const [material, setMaterial] = useState(false);
   return (
     <>
       <div className="section">
-        <div className="row between">
-          <h3>
-            <Shirt /> Garment
-          </h3>
-          <small>{item.faces.toLocaleString("en")} faces</small>
-        </div>
         <TextField
           value={name}
           onChange={setName}
@@ -310,132 +377,369 @@ export function Inspector({
         >
           <Input />
         </TextField>
-        <div className="mats">
-          {item.materials.map((m, i) => (
-            <div className="row" key={i}>
-              <span
-                className="swatch"
-                style={{
-                  background: "color(srgb-linear " + m.color.join(" ") + ")",
-                }}
-              />
-              {m.name}
-            </div>
-          ))}
-        </div>
         {item.warnings.map((x) => (
           <small key={x}>{x}</small>
         ))}
-      </div>
-      <div className="section">
-        <h3>Placement</h3>
-        {(["translation_mm", "degrees"] as const).map((field) => (
-          <div key={field}>
-            <small>
-              {field === "degrees" ? "Rotation (°)" : "Position (mm)"}
-            </small>
-            <div className="axes">
-              {["X", "Y", "Z"].map((axis, i) => (
-                <TextField
-                  key={axis}
-                  aria-label={field + " " + axis}
-                  className="axis"
-                >
-                  <Label>{axis}</Label>
-                  <Decimal
-                    value={placement[field][i]}
-                    change={(v) => {
-                      const next = structuredClone(placement);
-                      next[field][i] = v;
-                      setPlacement(next);
-                    }}
-                  />
-                </TextField>
-              ))}
-            </div>
-          </div>
-        ))}
-        <div className="row between">
-          <small>Scale</small>
-          <TextField className="mini" aria-label="Scale">
-            <Decimal
-              value={placement.scale}
-              change={(scale) => setPlacement({ ...placement, scale })}
-            />
-          </TextField>
-        </div>
-        {dirty && (
+        {!item.visible ? (
+          <Button
+            size="sm"
+            isDisabled={!enabled}
+            onPress={() => run({ type: "show", id: item.id, visible: true })}
+          >
+            Show garment to edit
+          </Button>
+        ) : item.fit ? (
           <>
-            {item.fit && (
-              <small>
-                Changing placement clears the current fit and weights. You can
-                undo it.
-              </small>
-            )}
-            <div className="row">
+            <div className="row between">
+              <h3>
+                <Check />
+                {item.weighted ? "Weights applied" : "Shape edited"}
+              </h3>
               <Button
                 size="sm"
-                onPress={() => run({ type: "place", id: item.id, placement })}
+                variant="tertiary"
+                isDisabled={!enabled}
+                onPress={() => confirmReset(true)}
               >
-                Apply placement
+                Reposition
               </Button>
+            </div>
+            {reset && (
+              <Dialog
+                title="Return to the original shape?"
+                close={() => confirmReset(false)}
+              >
+                <p>
+                  Reposition starts from the imported garment at its last
+                  placement. It clears sculpting, fitting and edited weights.
+                  Undo restores those edits.
+                </p>
+                <Button
+                  onPress={() => {
+                    confirmReset(false);
+                    run({
+                      type: "place",
+                      id: item.id,
+                      placement: item.placement,
+                      reset: true,
+                    });
+                  }}
+                >
+                  Reset shape and reposition
+                </Button>
+                <Button variant="ghost" onPress={() => confirmReset(false)}>
+                  Keep edits
+                </Button>
+              </Dialog>
+            )}
+          </>
+        ) : !reference ? (
+          <Button
+            size="sm"
+            variant="secondary"
+            onPress={() => view?.seek(null)}
+          >
+            Return to reference pose to place
+          </Button>
+        ) : (
+          <>
+            <div className="row between">
+              <h3>Place garment</h3>
               <Button
                 size="sm"
                 variant="ghost"
-                onPress={() => setPlacement(item.placement)}
+                onPress={() => showNumbers(!numbers)}
               >
-                Reset
+                {" "}
+                {numbers ? "Hide values" : "Exact values"}{" "}
               </Button>
             </div>
+            <div className="placeModes">
+              {(
+                [
+                  ["translate", "Move", "W", Move3D],
+                  ["rotate", "Rotate", "E", Rotate3D],
+                  ["scale", "Scale", "R", Scaling],
+                ] as const
+              ).map(([m, label, key, Icon]) => (
+                <Tooltip key={m} delay={300}>
+                  <Button
+                    size="sm"
+                    aria-pressed={mode === m}
+                    variant={mode === m ? "primary" : "secondary"}
+                    isDisabled={!enabled}
+                    onPress={() => setMode(m)}
+                  >
+                    <Icon />
+                    {label}
+                  </Button>
+                  <Tooltip.Content>
+                    {label} · {key}
+                  </Tooltip.Content>
+                </Tooltip>
+              ))}
+            </div>
+            <p>
+              {mode === "scale"
+                ? "Drag the centre for uniform scale or a coloured handle for one axis."
+                : mode === "rotate"
+                  ? "Drag a ring to turn the garment. Hold Shift for 15° steps."
+                  : "Drag an arrow on the garment. Hold Shift for 10 mm steps."}
+            </p>
+            {numbers && (
+              <>
+                {(["translation_mm", "degrees", "factors"] as const).map(
+                  (field) => (
+                    <div key={field}>
+                      <small>
+                        {field === "degrees"
+                          ? "Rotation (°)"
+                          : field === "factors"
+                            ? "Axis scale"
+                            : "Position (mm)"}
+                      </small>
+                      <div className="axes">
+                        {["X", "Y", "Z"].map((axis, i) => (
+                          <TextField
+                            key={axis}
+                            aria-label={field + " " + axis}
+                            className="axis"
+                          >
+                            <Label>{axis}</Label>
+                            <Decimal
+                              value={placement[field]?.[i] ?? 1}
+                              change={(v) => {
+                                const next = structuredClone(placement);
+                                (next[field] ??= [1, 1, 1])[i] = v;
+                                setPlacement(next);
+                              }}
+                            />
+                          </TextField>
+                        ))}
+                      </div>
+                    </div>
+                  ),
+                )}
+                <div className="row between">
+                  <small>Uniform scale</small>
+                  <TextField className="mini" aria-label="Scale">
+                    <Decimal
+                      value={placement.scale}
+                      change={(scale) => setPlacement({ ...placement, scale })}
+                    />
+                  </TextField>
+                </div>
+              </>
+            )}
+            {dirty && (
+              <>
+                {!valid && (
+                  <small>
+                    Use a positive scale and axis factors between 0.01 and 100.
+                  </small>
+                )}
+                <div className="row">
+                  <Button
+                    size="sm"
+                    isDisabled={!valid || !enabled}
+                    onPress={() =>
+                      run({ type: "place", id: item.id, placement })
+                    }
+                  >
+                    Apply placement
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => setPlacement(item.placement)}
+                  >
+                    Reset
+                  </Button>
+                </div>
+              </>
+            )}
           </>
         )}
       </div>
       <div className="section">
-        <h3>Fit &amp; skin</h3>
+        <h3>
+          <Shirt />
+          Shape &amp; fit
+        </h3>
+        {!item.fit && (
+          <>
+            <div className="row gap">
+              <Button
+                size="sm"
+                className="grow"
+                variant={!dress ? "primary" : "secondary"}
+                onPress={() => setDress(false)}
+              >
+                General
+              </Button>
+              <Button
+                size="sm"
+                className="grow"
+                variant={dress ? "primary" : "secondary"}
+                onPress={() => setDress(true)}
+              >
+                Dress
+              </Button>
+            </div>
+            {dressMode && (
+              <Checkbox
+                isSelected={auto}
+                onChange={align}
+                aria-label="Auto-place at shoulders"
+              >
+                <Checkbox.Content>
+                  <Checkbox.Control>
+                    <Checkbox.Indicator />
+                  </Checkbox.Control>
+                  <Label>Auto-place at shoulders</Label>
+                </Checkbox.Content>
+              </Checkbox>
+            )}
+          </>
+        )}
+        <p>
+          {dressMode
+            ? auto
+              ? "For upright, flared dresses without sleeves. Align the bodice, fit the skirt and add movement in one step."
+              : "Fit an open dress at its current height. Keep the waist centred around the body."
+            : item.fit
+              ? "Brush tight spots or run another correction. Painted weights stay in place."
+              : "Line up the garment first. Fit pushes fabric out of the body. Brush any remaining tight spots."}
+        </p>
+        <Tooltip delay={250}>
+          <Button
+            size="sm"
+            variant={item.fit ? "secondary" : "primary"}
+            isDisabled={blocked}
+            onPress={() =>
+              solve(dressMode ? (auto ? "dress" : "dressPlaced") : "fit", range)
+            }
+          >
+            Fit to body
+          </Button>
+          <Tooltip.Content className="tip">
+            {dressMode
+              ? "The bodice follows the torso. The skirt follows the hips and legs. Play a clip and brush any tight spots."
+              : "Correct intersections around the current placement. Frozen points stay fixed and painted weights are preserved."}
+          </Tooltip.Content>
+        </Tooltip>
         <Button
           size="sm"
-          variant={item.fit ? "secondary" : "primary"}
-          isDisabled={dirty}
-          onPress={() => solve("fit", range)}
+          variant="secondary"
+          isDisabled={blocked}
+          onPress={brush}
         >
-          Fit to body
+          <Paintbrush />
+          Sculpt &amp; paint weights
         </Button>
-        <div className="row between">
-          <small>Transfer distance</small>
-          <small>{range} mm</small>
-        </div>
-        <Range
-          label="Transfer distance"
-          value={range}
-          min={1}
-          max={300}
-          change={setRange}
-        />
-        <Button
-          size="sm"
-          variant={item.fit && !item.weighted ? "primary" : "secondary"}
-          isDisabled={dirty}
-          onPress={() => solve("transfer", range)}
-        >
-          Transfer weights
+      </div>
+      <div className="section">
+        <h3>
+          <Activity />
+          Follow the body
+        </h3>
+        <p>
+          {item.weighted
+            ? "Play a clip to check folds and adjust the influence of individual bones with the brush."
+            : "Copy bone movement from the body so the garment follows your character."}
+        </p>
+        <Tooltip delay={250}>
+          <Button
+            size="sm"
+            variant={item.fit && !item.weighted ? "primary" : "secondary"}
+            isDisabled={blocked}
+            onPress={() => solve("transfer", range)}
+          >
+            Transfer weights
+          </Button>
+          <Tooltip.Content className="tip">
+            Match nearby body points and spread their bone influences along the
+            fabric. Repeating this replaces painted weights.
+          </Tooltip.Content>
+        </Tooltip>
+        <Button size="sm" variant="ghost" onPress={() => more(!advanced)}>
+          Transfer distance · {range} mm{" "}
+          {advanced ? <ChevronUp /> : <ChevronDown />}
         </Button>
+        {advanced && (
+          <>
+            <p>
+              Maximum distance from a body surface for copying weights directly.
+              Increase it for loose fabric. Too high can attach sleeves to the
+              torso.
+            </p>
+            <Range
+              label="Transfer distance"
+              value={range}
+              min={1}
+              max={300}
+              change={setRange}
+            />
+          </>
+        )}
         {item.weighted && (
           <div className="row">
-            <Button
-              variant="tertiary"
-              size="sm"
-              onPress={() => solve("refine", range)}
-            >
-              Refine motion
-            </Button>
-            <Button
-              variant="tertiary"
-              size="sm"
-              onPress={() => solve("smooth", range)}
-            >
-              Smooth
-            </Button>
+            <Tooltip>
+              <Button
+                isDisabled={blocked}
+                variant="tertiary"
+                size="sm"
+                onPress={() => solve("refine", range)}
+              >
+                Refine motion
+              </Button>
+              <Tooltip.Content className="tip">
+                Use the current clip to reduce clipping during movement.
+              </Tooltip.Content>
+            </Tooltip>
+            <Tooltip>
+              <Button
+                isDisabled={blocked}
+                variant="tertiary"
+                size="sm"
+                onPress={() => solve("smooth", range)}
+              >
+                Smooth
+              </Button>
+              <Tooltip.Content className="tip">
+                Soften sharp changes in bone weights across neighbouring points.
+              </Tooltip.Content>
+            </Tooltip>
           </div>
+        )}
+      </div>
+      <div className="section">
+        <Button
+          size="sm"
+          variant="ghost"
+          onPress={() => setMaterial(!material)}
+        >
+          Materials · {item.materials.length}{" "}
+          {material ? <ChevronUp /> : <ChevronDown />}
+        </Button>
+        {material && (
+          <>
+            <small>{item.faces.toLocaleString("en")} faces</small>
+            <div className="mats">
+              {item.materials.map((m, i) => (
+                <div className="row" key={i}>
+                  <span
+                    className="swatch"
+                    style={{
+                      background:
+                        "color(srgb-linear " + m.color.join(" ") + ")",
+                    }}
+                  />
+                  {m.name}
+                </div>
+              ))}
+            </div>
+          </>
         )}
       </div>
       {item.weighted && (

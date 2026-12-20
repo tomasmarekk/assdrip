@@ -44,11 +44,13 @@ export function BrushPanel({
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
     tool: "inflate",
+    through: false,
     radius: 28,
     amount: 2,
     weight: 0.5,
     bone: Math.max(0, names.indexOf("spine_03")),
   });
+  const [influences, inspect] = useState<[number, number][]>([]);
   const [query, filter] = useState("");
   const blend = opts.tool === "blend";
   const painting = paint.some(([id]) => id === opts.tool);
@@ -60,7 +62,7 @@ export function BrushPanel({
     );
   useEffect(() => {
     if (!enabled || !view || !item.visible) return;
-    return view.brush(item, opts, run, close);
+    return view.brush(item, opts, run, close, inspect);
   }, [view, item, opts, enabled]);
   const buttons = (list: string[][]) => (
     <div className="row tabs">
@@ -87,7 +89,75 @@ export function BrushPanel({
       </div>
       <small>Sculpt</small>
       {buttons(tools)}
-      <small>Weights</small>
+      {item.weighted && (
+        <>
+          <h3>Movement</h3>
+          <p>
+            Paint where the cloth follows a body part. Stronger colour means
+            more influence. Use Inspect to sample a point.
+          </p>
+          <div className="row tabs">
+            {(
+              [
+                ["pelvis", "Hips"],
+                ["thigh_l", "Left leg"],
+                ["thigh_r", "Right leg"],
+                ["spine_03", "Chest"],
+              ] as const
+            ).map(([name, label]) => {
+              const bone = names.indexOf(name);
+              return bone >= 0 ? (
+                <Button
+                  key={name}
+                  size="sm"
+                  isDisabled={!enabled}
+                  variant={
+                    painting && bone === opts.bone ? "primary" : "secondary"
+                  }
+                  onPress={() =>
+                    set({ ...opts, tool: "target", bone, weight: 0.8 })
+                  }
+                >
+                  {label}
+                </Button>
+              ) : null;
+            })}
+            <Button
+              size="sm"
+              isDisabled={!enabled}
+              variant={opts.tool === "inspect" ? "primary" : "secondary"}
+              onPress={() => {
+                inspect([]);
+                set({ ...opts, tool: "inspect" });
+              }}
+            >
+              Inspect
+            </Button>
+          </div>
+          {opts.tool === "inspect" && (
+            <>
+              {!influences.length ? (
+                <p>Click a point on the garment to see its bone weights.</p>
+              ) : (
+                influences.map(([bone, w]) => (
+                  <Button
+                    size="sm"
+                    key={bone}
+                    variant="tertiary"
+                    onPress={() =>
+                      set({ ...opts, tool: "target", bone, weight: w })
+                    }
+                  >
+                    <span className="grow">{names[bone]}</span>
+                    {(w * 100).toFixed(1)}%
+                  </Button>
+                ))
+              )}
+            </>
+          )}
+        </>
+      )}
+      <small>Bone weights</small>
       {item.weighted && names.length ? (
         buttons(paint)
       ) : (
@@ -121,6 +191,28 @@ export function BrushPanel({
           </Select>
         </>
       )}
+      <h3>Brush reach</h3>
+      <div className="row gap">
+        <Button
+          size="sm"
+          variant={!opts.through ? "primary" : "secondary"}
+          onPress={() => set({ ...opts, through: false })}
+        >
+          Surface
+        </Button>
+        <Button
+          size="sm"
+          variant={opts.through ? "primary" : "secondary"}
+          onPress={() => set({ ...opts, through: true })}
+        >
+          Through layers
+        </Button>
+      </div>
+      <p>
+        {opts.through
+          ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
+          : "Follows connected fabric and stops at open seams."}
+      </p>
       <small>Radius · {opts.radius} mm</small>
       <Range
         label="Brush radius"

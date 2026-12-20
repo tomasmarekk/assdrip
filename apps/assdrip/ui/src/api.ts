@@ -22,6 +22,7 @@ export type Piece = {
   visible: boolean;
   revision: number;
   fit: boolean;
+  dress?: boolean;
   weighted: boolean;
   frozen: number;
   faces: number;

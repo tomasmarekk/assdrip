@@ -1,6 +1,8 @@
 mod creator;
+pub(crate) mod dress;
 mod fbx;
 mod library;
+mod live;
 mod look;
 mod outfits;
 mod preview;
@@ -39,6 +41,7 @@ struct Workspace {
 }
 #[derive(Default, Clone)]
 struct Studio {
+    preview: Arc<live::Preview>,
     current: Arc<Mutex<Workspace>>,
     stop: Arc<AtomicBool>,
     progress: Arc<TaskProgress>,
@@ -123,6 +126,8 @@ enum Action {
     Place {
         id: String,
         placement: Placement,
+        #[serde(default)]
+        reset: bool,
     },
     History {
         id: String,
@@ -453,7 +458,11 @@ impl Workspace {
                 w.get_mut(&id)?.name = validate_name(&name)?;
                 w.dirty = true;
             }
-            Place { id, placement } => {
+            Place {
+                id,
+                placement,
+                reset,
+            } => {
                 let scene = &mut w.get_mut(&id)?.scene;
                 let g = scene.edit.as_mut().unwrap();
                 let mut layout = g.history.current.clone();
@@ -461,7 +470,10 @@ impl Workspace {
                 if !layout.valid(g.draft.parts.len()) {
                     return Err(invalid("Placement is outside supported limits."));
                 }
-                if layout.placement != g.history.current.placement {
+                if layout.solved.is_some() && !reset {
+                    return Err(invalid("Confirm repositioning before clearing your fit."));
+                }
+                if layout.placement != g.history.current.placement || layout.solved.is_some() {
                     g.history.begin();
                     layout.solved = None;
                     g.history.current = layout;
@@ -504,7 +516,10 @@ impl Workspace {
                     return Err(invalid("Invalid fitting parameters."));
                 }
                 let op = match mode.as_str() {
-                    "fit" => Operation::Fit,
+                    "fit" => Operation::Correct,
+                    "dress" | "dressPlaced" => Operation::Dress {
+                        align: mode == "dress",
+                    },
                     "transfer" => Operation::Transfer {
                         distance_mm: distance,
                         pin: vec![],
@@ -673,6 +688,7 @@ impl Workspace {
             let m = p.scene.garment().unwrap();
             let materials:Vec<_>=g.draft.materials.iter().map(|m|json!({"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
+                "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,
                 "materials":materials,"warnings":g.draft.warnings,"frozen":g.history.current.frozen.len()}));
         }
@@ -709,6 +725,12 @@ async fn dispatch(
             .try_lock()
             .map_err(|_| "Another edit is still in progress.")?;
         state.stop.store(false, Ordering::Relaxed);
+        if matches!(
+            action,
+            Action::Capture { .. } | Action::Presets { .. } | Action::ImportProject { .. }
+        ) {
+            state.preview.close();
+        }
         ws.apply(action, &state.stop, &state.progress)
             .map_err(|e| e.detail)
     })
@@ -836,7 +858,13 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
     tauri::Builder::default()
         .manage(state)
         .invoke_handler(tauri::generate_handler![
-            dispatch, pick, scene_data, stop_task, progress
+            dispatch,
+            pick,
+            scene_data,
+            stop_task,
+            progress,
+            live::preview_preset,
+            live::close_preview
         ])
         .run(tauri::generate_context!())
         .expect("Could not start the AssDrip workspace");

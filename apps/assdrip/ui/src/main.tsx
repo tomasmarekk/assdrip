@@ -114,6 +114,9 @@ function App() {
   useEffect(() => {
     if (!editing) setBrush("");
   }, [editing, selected]);
+  useEffect(() => {
+    if (view && !busy && !editing && !panel) return view.pickGarment(select);
+  }, [busy, editing, panel, view]);
   const refs = useRef({ data, selected, view, panel });
   refs.current = { data, selected, view, panel };
   async function run(action: Action, viewport = view) {
@@ -226,6 +229,7 @@ function App() {
       if (
         [
           "place",
+          "add",
           "solve",
           "history",
           "switch",
@@ -364,17 +368,20 @@ function App() {
       clearInterval(interval);
     };
   }, [busy]);
+  const [details, expand] = useState(false);
+  useEffect(() => expand(false), [note]);
   const status = (
     <>
       {busy && (
-        <div className="notice row">
-          <Spinner size="sm" />
-          <span>
+        <div className="notice row" role="status" aria-live="polite">
+          <Spinner size="sm" className="taskSpinner" />
+          <span className="noticeText">
             {task.stage || jobs[busy] || "Working"}
             {task.count > 0 ? " · " + task.count : ""}
           </span>
           {[
             "index",
+            "reconnect",
             "scan",
             "solve",
             "transferMissing",
@@ -394,7 +401,18 @@ function App() {
       )}
       {(error || note) && (
         <div className={"notice row " + (error ? "error" : "")} role="status">
-          <span>{error || note}</span>
+          <span className="noticeText">
+            {error || (details ? note : note.split("\n")[0])}
+            {!error && note.includes("\n") && (
+              <Button
+                size="sm"
+                variant="ghost"
+                onPress={() => expand(!details)}
+              >
+                {details ? "Hide details" : "Details"}
+              </Button>
+            )}
+          </span>
           <Tool
             label="Dismiss"
             onPress={() => {
@@ -810,6 +828,9 @@ function App() {
         ) : item ? (
           <Inspector
             key={item.id}
+            view={view}
+            brush={() => setBrush(item.id)}
+            enabled={!busy && !panel}
             item={item}
             run={run}
             report={scan?.id === item.id ? scan.value : undefined}

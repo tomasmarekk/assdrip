@@ -11,7 +11,11 @@ use std::sync::{
 
 pub enum Operation {
     Inspect,
+    Dress {
+        align: bool,
+    },
     Fit,
+    Correct,
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
     Smooth {
@@ -101,6 +105,27 @@ impl Request {
         let mut review = None;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
+            Operation::Dress { align } => {
+                if !self.layout.frozen.is_empty()
+                    || !self.layout.weight_locks.is_empty()
+                    || self.layout.solved.is_some()
+                {
+                    return Err(Error::new(
+                        "AD_FIT",
+                        "Use local fitting to keep existing edits.",
+                    ));
+                }
+                (
+                    crate::studio::dress::fit(
+                        &profile,
+                        &mut mesh,
+                        align,
+                        self.layout.gap_mm / 1000.,
+                        stop,
+                    )?,
+                    None,
+                )
+            }
             Operation::Smooth {
                 passes,
                 part,
@@ -133,9 +158,10 @@ impl Request {
                 refine::propose(&profile, &clip, &mut mesh, &self.layout, stop)?,
                 None,
             ),
-            op @ (Operation::Fit | Operation::FitRegion(_)) => {
+            op @ (Operation::Fit | Operation::FitRegion(_) | Operation::Correct) => {
                 let surface = Surface::build(&profile.body, stop).map_err(failure)?;
-                let local = matches!(op, Operation::FitRegion(_));
+                let correction = matches!(op, Operation::Correct);
+                let local = correction || matches!(op, Operation::FitRegion(_));
                 let region::Selection { locked, label } = match op {
                     Operation::FitRegion(region) => {
                         region.select(&mesh, &profile, &surface, &self.layout.frozen, stop)?
@@ -171,6 +197,18 @@ impl Request {
                 let after = scanner
                     .measure(profile.body.positions.clone(), fit.points.clone(), stop)
                     .map_err(failure)?;
+                if correction
+                    && (after.crossings > before.crossings
+                        || after.depth_mm > before.depth_mm + 0.1)
+                {
+                    return Err(Error::new(
+                        "AD_FIT",
+                        format!(
+                            "This correction would make clipping worse ({} to {} crossings, {:.1} to {:.1} mm deep). Kept your previous shape. Adjust placement or brush the tight spots.",
+                            before.crossings, after.crossings, before.depth_mm, after.depth_mm
+                        ),
+                    ));
+                }
                 mesh.positions = fit.points;
                 if !local {
                     mesh.skin = self.source.mesh.skin.clone();
@@ -181,6 +219,18 @@ impl Request {
                     "Transfer weights after fitting."
                 };
                 let mut detail = String::new();
+                let label = if correction {
+                    if after.crossings > 0 || r.unresolved > 0 {
+                        format!(
+                            "Partial fit · {} body crossings remain. Brush tight spots before testing motion.\n",
+                            after.crossings
+                        )
+                    } else {
+                        format!("Fit applied. {next}\n")
+                    }
+                } else {
+                    label
+                };
                 if let Some(i) = r.worst_vertex {
                     let reason = if self.layout.frozen.contains(&i) {
                         "frozen"

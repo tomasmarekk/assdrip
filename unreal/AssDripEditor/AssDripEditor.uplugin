@@ -1,7 +1,7 @@
 {
     "FileVersion": 3,
-    "Version": 3,
-    "VersionName": "1.1.1",
+    "Version": 4,
+    "VersionName": "1.2.0",
     "FriendlyName": "AssDrip Editor",
     "Description": "Local garment authoring bridge for Unreal Editor.",
     "Category": "Editor",
@@ -15,6 +15,7 @@
         {"Name": "PythonScriptPlugin", "Enabled": true},
         {"Name": "EditorScriptingUtilities", "Enabled": true},
         {"Name": "MetaHumanCharacter", "Enabled": true, "TargetAllowList": ["Editor"]},
+        {"Name": "MetaHumanCoreTech", "Enabled": true, "TargetAllowList": ["Editor"]},
         {"Name": "ChaosClothAsset", "Enabled": true, "TargetAllowList": ["Editor"]},
         {"Name": "ChaosOutfitAsset", "Enabled": true, "TargetAllowList": ["Editor"]},
         {"Name": "Dataflow", "Enabled": true, "TargetAllowList": ["Editor"]}

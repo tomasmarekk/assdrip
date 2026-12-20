@@ -4,6 +4,7 @@ import type { Action, Piece, Triple } from "./api";
 
 export type Options = {
   tool: string;
+  through: boolean;
   radius: number;
   amount: number;
   weight: number;
@@ -68,6 +69,7 @@ export function paintSurface(
   run: (a: Action) => void,
   exit: () => void,
   draw: () => void,
+  inspect: (rows: [number, number][]) => void,
 ) {
   const layer = layers.get(item.id);
   if (!layer || !item.visible) return () => {};
@@ -160,6 +162,32 @@ export function paintSurface(
     if (ev.button !== 0 || ev.altKey || drag) return;
     const hit = sample(ev);
     if (!hit) return;
+    if (opts.tool === "inspect") {
+      ev.stopImmediatePropagation();
+      const spans = geo.getAttribute("span"),
+        points = geo.getAttribute("point");
+      const weights = new Map<number, number>();
+      const vertices = new Map(
+        hit.dab.vertices.map((id, i) => [id, hit.dab.bary[i]]),
+      );
+      for (let i = 0; i < points.count && vertices.size; i++) {
+        const id = points.getX(i),
+          coeff = vertices.get(id);
+        if (coeff === undefined) continue;
+        vertices.delete(id);
+        for (let j = spans.getX(i); j < spans.getX(i) + spans.getY(i); j++) {
+          const bone = layer!.table[2 * j];
+          weights.set(
+            bone,
+            (weights.get(bone) ?? 0) + coeff * layer!.table[2 * j + 1],
+          );
+        }
+      }
+      inspect(
+        [...weights].filter(([, v]) => v > 0.00001).sort((a, b) => b[1] - a[1]),
+      );
+      return;
+    }
     ev.stopImmediatePropagation();
     ev.preventDefault();
     canvas.setPointerCapture(ev.pointerId);

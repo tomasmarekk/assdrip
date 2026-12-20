@@ -1,0 +1,400 @@
+//! A continuous envelope for open, sleeveless dresses. Separate UV islands
+//! receive the same displacement at a shared position without welding seams.
+use super::*;
+use ad_domain::{BoneId, Mesh, Skin, VertexId};
+use ad_geometry::{Surface, contact::Scanner};
+use glam::{DVec2, DVec3};
+
+const RINGS: usize = 160;
+const SIDES: usize = 48;
+
+fn bounds(points: impl Iterator<Item = DVec3>) -> (DVec3, DVec3) {
+    points.fold(
+        (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
+        |(lo, hi), p| (lo.min(p), hi.max(p)),
+    )
+}
+fn flat(p: DVec3) -> DVec2 {
+    DVec2::new(p.x, p.z)
+}
+
+pub(super) fn flared(points: &[DVec3]) -> bool {
+    let (lo, hi) = bounds(points.iter().copied());
+    let height = hi.y - lo.y;
+    let (a, b) = bounds(
+        points
+            .iter()
+            .copied()
+            .filter(|p| p.y > lo.y + height * 0.55),
+    );
+    height > 0.
+        && a.is_finite()
+        && (hi.x - lo.x) > 1.55 * (b.x - a.x)
+        && hi.z - lo.z > 1.3 * (b.z - a.z)
+        && b.x - a.x < height * 0.75
+}
+
+struct Envelope {
+    directions: [DVec2; SIDES],
+    support: Vec<[f64; SIDES]>,
+    floor: f64,
+    height: f64,
+    centre: DVec2,
+    torso: Vec<bool>,
+}
+impl Envelope {
+    fn new(profile: &Profile, stop: &AtomicBool) -> Result<Self> {
+        let body = &profile.body;
+        let (lo, hi) = bounds(body.positions.iter().copied());
+        let height = hi.y - lo.y;
+        if !(0.5..=3.0).contains(&height) {
+            return Err(invalid("Check body scale before fitting a dress."));
+        }
+        let centre = DVec2::new((hi.x + lo.x) * 0.5, 0.);
+        let limbs: Vec<_> = profile
+            .rig
+            .0
+            .iter()
+            .map(|b| {
+                let n = b.name.to_ascii_lowercase();
+                [
+                    "arm", "hand", "thumb", "pinky", "index", "middle", "ring_", "finger", "wrist",
+                ]
+                .iter()
+                .any(|s| n.contains(s))
+            })
+            .collect();
+        let torso = body
+            .positions
+            .iter()
+            .enumerate()
+            .map(|(i, p)| {
+                let frac = (p.y - lo.y) / height;
+                let limit = if frac > 0.79 {
+                    0.124
+                } else if frac > 0.69 {
+                    0.089
+                } else {
+                    0.155
+                };
+                let arm = body
+                    .skin
+                    .at(VertexId(i as u32))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|w| limbs[w.bone.0 as usize])
+                    .map(|w| w.weight)
+                    .sum::<f32>();
+                (p.x - centre.x).abs() < limit * height && (arm < 0.4 || frac > 0.79) && frac < 0.89
+            })
+            .collect::<Vec<_>>();
+        let directions = std::array::from_fn(|i| {
+            DVec2::from_angle(std::f64::consts::TAU * i as f64 / SIDES as f64)
+        });
+        let mut support = vec![[f64::NEG_INFINITY; SIDES]; RINGS + 1];
+        // Sample triangle edges so even long shin and thigh faces contribute.
+        for (i, f) in body.faces.iter().enumerate() {
+            if i % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            for k in 0..3 {
+                let [a, b] = [f.vertices[k], f.vertices[(k + 1) % 3]].map(|v| v.0 as usize);
+                if !torso[a] || !torso[b] {
+                    continue;
+                }
+                let (p, q) = (body.positions[a], body.positions[b]);
+                let n = ((q.y - p.y).abs() / height * RINGS as f64).ceil().max(1.) as usize;
+                for step in 0..n {
+                    let v = p.lerp(q, step as f64 / n as f64);
+                    let j = (((v.y - lo.y) / height * RINGS as f64).round() as usize).min(RINGS);
+                    let off = flat(v) - centre;
+                    for (s, d) in support[j].iter_mut().zip(&directions) {
+                        *s = s.max(d.dot(off));
+                    }
+                }
+            }
+        }
+        let raw = support.clone();
+        for (j, row) in support.iter_mut().enumerate() {
+            for other in &raw[j.saturating_sub(1)..=(j + 1).min(RINGS)] {
+                for (s, t) in row.iter_mut().zip(other) {
+                    *s = s.max(*t);
+                }
+            }
+        }
+        Ok(Self {
+            directions,
+            support,
+            floor: lo.y,
+            height,
+            centre,
+            torso,
+        })
+    }
+    fn section(&self, y: f64) -> ([f64; SIDES], DVec2) {
+        let t = ((y - self.floor) / self.height * RINGS as f64).clamp(0., (RINGS - 1) as f64);
+        let j = t.floor() as usize;
+        let h = std::array::from_fn(|i| {
+            self.support[j][i] * (1. - t.fract()) + self.support[j + 1][i] * t.fract()
+        });
+        let centre = DVec2::new(0., (h[SIDES / 4] - h[SIDES * 3 / 4]) * 0.5);
+        (h, centre)
+    }
+    fn project(&self, y: f64, offset: DVec2, gap: f64) -> Result<DVec3> {
+        let (h, mid) = self.section(y);
+        let r = offset.length();
+        if !mid.is_finite() || r < 1e-6 {
+            return Err(invalid(
+                "Cannot locate an open dress around the torso. Use manual placement.",
+            ));
+        }
+        let dir = offset / r;
+        let mut radius = f64::INFINITY;
+        for (d, s) in self.directions.iter().zip(h) {
+            let t = dir.dot(*d);
+            if t > 0.00001 {
+                radius = radius.min((s - d.dot(mid) + gap) / t);
+            }
+        }
+        if !(0.0..self.height * 0.5).contains(&radius) {
+            return Err(invalid("No suitable body outline at this height."));
+        }
+        // Smooth maximum with a nonzero derivative on the inside keeps the
+        // folds of overlapping fabric distinct while pushing them out.
+        let diff = radius - r;
+        let push = 0.5 * (diff + (diff * diff + 0.000064).sqrt());
+        let out = self.centre + mid + dir * (r + push);
+        Ok(DVec3::new(out.x, y, out.y))
+    }
+}
+fn shape(
+    env: &Envelope,
+    mesh: &Mesh,
+    gap: f64,
+    align: bool,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let (lo, hi) = bounds(mesh.positions.iter().copied());
+    let h = hi.y - lo.y;
+    if !align && hi.y < env.floor + env.height * 0.68 {
+        return Err(invalid(
+            "Line up the neckline with the shoulders or enable auto-placement.",
+        ));
+    }
+    let (min, max) = bounds(mesh.positions.iter().copied().filter(|p| {
+        let t = (p.y - lo.y) / h;
+        (0.56..0.83).contains(&t)
+    }));
+    if h <= 0. || !min.is_finite() {
+        return Err(invalid("No bodice found. Use manual placement."));
+    }
+    let centre = flat(min + max) * 0.5;
+    let scale = if align { env.height * 0.65 / h } else { 1. };
+    let mut preliminary = Vec::with_capacity(mesh.positions.len());
+    let mut required = vec![[0.0f64; SIDES]; RINGS + 1];
+    // Project the required clearance onto a cylindrical lattice. Spread
+    // displacements over neighbouring directions and heights so trim and
+    // seams move with the fabric under them, without collapsing thickness.
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let y = if align {
+            env.floor + env.height * 0.876 + (p.y - hi.y) * scale
+        } else {
+            p.y
+        };
+        let upper = (((p.y - lo.y) / h - 0.8) * 8.).clamp(0., 1.);
+        let collar = centre - DVec2::new(0., h * 0.047) * upper;
+        let off = if align {
+            (flat(p) - collar) * scale
+        } else {
+            flat(p) - env.centre - env.section(y).1
+        };
+        let base = env.centre + env.section(y).1;
+        let target = flat(env.project(y, off, gap)?);
+        let push = (target - base - off).dot(off.normalize()).max(0.);
+        let row = (y - env.floor) / env.height * RINGS as f64;
+        let col = (off.to_angle() / std::f64::consts::TAU).rem_euclid(1.) * SIDES as f64;
+        let j = row as usize;
+        if j >= RINGS {
+            return Err(invalid("Move the dress to shoulder height first."));
+        }
+        let k = col as usize % SIDES;
+        for r in &mut required[j..=j + 1] {
+            for c in [k, (k + 1) % SIDES] {
+                r[c] = r[c].max(push);
+            }
+        }
+        preliminary.push((row, col, base, off, y));
+    }
+    for _ in 0..3 {
+        let old = required.clone();
+        for j in 1..RINGS {
+            for k in 0..SIDES {
+                let next = (old[j - 1][k]
+                    + old[j + 1][k]
+                    + old[j][(k + 1) % SIDES]
+                    + old[j][(k + SIDES - 1) % SIDES])
+                    * 0.25;
+                required[j][k] = next.max(old[j][k] - 0.0015);
+            }
+        }
+    }
+    Ok(preliminary
+        .into_iter()
+        .map(|(row, col, base, off, y)| {
+            let j = row as usize;
+            let k = col as usize % SIDES;
+            let at = |r: usize| {
+                required[r][k] * (1. - col.fract()) + required[r][(k + 1) % SIDES] * col.fract()
+            };
+            let delta = at(j) * (1. - row.fract()) + at(j + 1) * row.fract();
+            let mut out = base + off + delta * off.normalize();
+            // Keep sleeveless openings close to the ribs as the arms swing down.
+            let fraction = (y - env.floor) / env.height;
+            let armhole = (1. - ((fraction - 0.735) / 0.065).powi(2)).max(0.).powi(2);
+            let side = off.normalize().x.abs().powi(4);
+            out.x -= env.height * 0.003 * armhole * side * off.x.signum();
+            DVec3::new(out.x, y, out.y)
+        })
+        .collect())
+}
+
+fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> Result<Skin> {
+    let pelvis = profile
+        .rig
+        .0
+        .iter()
+        .position(|b| b.name.eq_ignore_ascii_case("pelvis"))
+        .ok_or_else(|| invalid("Dress weights need a pelvis bone."))?;
+    let legs = ["thigh_l", "thigh_r"].map(|leg| {
+        profile
+            .rig
+            .0
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case(leg))
+    });
+    let surface = Surface::filtered(&profile.body, stop, |f| {
+        f.vertices.iter().all(|v| env.torso[v.0 as usize])
+    })
+    .map_err(author::failure)?;
+    let limit = profile.meta["max_garment_influences"]
+        .as_u64()
+        .unwrap_or(8)
+        .min(8) as usize;
+    let mut skin = Skin {
+        bones: profile.body.skin.bones,
+        offsets: vec![0],
+        influences: vec![],
+    };
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        if i % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        // Wide hems must not attach to hands, ankles or the opposite knee.
+        let t = (((p.y - env.floor) / env.height - 0.44) / 0.12).clamp(0., 1.);
+        let mix = t * t * (3. - 2. * t);
+        let mut weights = ad_motion::Weights::new();
+        if mix > 0. {
+            weights =
+                ad_motion::sample(&profile.body, surface.nearest(p)).map_err(author::failure)?;
+            for w in weights.values_mut() {
+                *w *= mix;
+            }
+        }
+        let mut skirt = 1. - mix;
+        if let [Some(a), Some(b)] = legs {
+            let x = (p.x - env.centre.x) / (env.height * 0.067);
+            let left = if profile.rig.0[a].bind.w_axis.x > profile.rig.0[b].bind.w_axis.x {
+                x
+            } else {
+                -x
+            };
+            let share = (0.5 + left * 0.5).clamp(0., 1.);
+            let support = skirt * 0.82;
+            *weights.entry(BoneId(a as u32)).or_default() += support * share;
+            *weights.entry(BoneId(b as u32)).or_default() += support * (1. - share);
+            skirt -= support;
+        }
+        *weights.entry(BoneId(pelvis as u32)).or_default() += skirt;
+        let (row, _) =
+            ad_motion::reduce(&weights, &Default::default(), limit).map_err(author::failure)?;
+        skin.influences.extend(row);
+        skin.offsets.push(skin.influences.len() as u32);
+    }
+    Ok(skin)
+}
+pub(crate) fn fit(
+    profile: &Profile,
+    mesh: &mut Mesh,
+    align: bool,
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let env = Envelope::new(profile, stop)?;
+    let points = shape(&env, mesh, gap.max(0.012), align, stop)?;
+    let mut scan = Scanner::new(&profile.body, mesh, gap, stop).map_err(author::failure)?;
+    let before = scan
+        .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
+        .map_err(author::failure)?;
+    let after = scan
+        .measure(profile.body.positions.clone(), points.clone(), stop)
+        .map_err(author::failure)?;
+    if after.crossings > before.crossings && (!align || before.crossings > 0) {
+        return Err(invalid(
+            "This fit would add crossings. Adjust placement first.",
+        ));
+    }
+    mesh.positions = points;
+    mesh.skin = weight(profile, &env, mesh, stop)?;
+    Ok(format!(
+        "Dress fitted and weighted. {} body crossings remain. Check the hem in motion.\nBody crossings {} to {} · sample depth {:.2} to {:.2} mm · self-intersections {} to {}.",
+        after.crossings,
+        before.crossings,
+        after.crossings,
+        before.depth_mm,
+        after.depth_mm,
+        before.cloth_pairs,
+        after.cloth_pairs
+    ))
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn flared_silhouette_does_not_depend_on_the_filename_or_origin() {
+        let mut points = vec![
+            DVec3::new(-0.2, 1., -0.1),
+            DVec3::new(0.2, 1., 0.1),
+            DVec3::new(-0.2, 0., -0.1),
+            DVec3::new(0.2, 0., 0.1),
+        ];
+        assert!(!flared(&points));
+        points.push(DVec3::new(-0.6, 0., -0.5));
+        assert!(flared(&points));
+        for p in &mut points {
+            *p = *p * 100. + DVec3::splat(75.);
+        }
+        assert!(flared(&points));
+    }
+    #[test]
+    fn radial_correction_preserves_detail_and_rejects_points_on_axis() {
+        let env = Envelope {
+            directions: std::array::from_fn(|i| {
+                DVec2::from_angle(std::f64::consts::TAU * i as f64 / SIDES as f64)
+            }),
+            support: vec![[0.14; SIDES]; RINGS + 1],
+            floor: 0.,
+            height: 1.75,
+            centre: DVec2::ZERO,
+            torso: vec![],
+        };
+        assert!(env.project(1., DVec2::ZERO, 0.008).is_err());
+        let a = env.project(1., DVec2::X * 0.115, 0.008).unwrap();
+        let b = env.project(1., DVec2::X * 0.135, 0.008).unwrap();
+        assert!(a.x >= 0.148 && b.x > a.x);
+        assert_eq!(a.y, 1.);
+        assert_eq!(a, env.project(1., DVec2::X * 0.115, 0.008).unwrap());
+    }
+}

@@ -1,6 +1,8 @@
 import * as T from "three";
 import { paintSurface, type Options } from "./brush";
-import type { Action, Piece } from "./api";
+import { handles } from "./handles";
+import type { Mode } from "./placement";
+import type { Action, Piece, Placement } from "./api";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
@@ -220,12 +222,76 @@ export class Viewport {
     );
     this.draw = true;
   }
+  pickGarment(select: (id: string) => void) {
+    let start: PointerEvent | undefined;
+    const down = (e: PointerEvent) => {
+      start =
+        this.time.reference && e.button === 0 && !e.altKey ? e : undefined;
+    };
+    const up = (e: PointerEvent) => {
+      if (
+        !start ||
+        start.pointerId !== e.pointerId ||
+        !this.time.reference ||
+        Math.hypot(start.clientX - e.clientX, start.clientY - e.clientY) > 4
+      )
+        return;
+      start = undefined;
+      const b = this.canvas.getBoundingClientRect();
+      const ray = new T.Raycaster();
+      ray.setFromCamera(
+        new T.Vector2(
+          ((e.clientX - b.left) / b.width) * 2 - 1,
+          1 - ((e.clientY - b.top) / b.height) * 2,
+        ),
+        this.camera,
+      );
+      const surfaces = [...this.layers.values()]
+        .map((l) => l.mesh)
+        .filter((m) => m.visible);
+      const first = ray.intersectObjects(surfaces, false)[0]?.object;
+      if (first && first.name !== "body") select(first.name);
+    };
+    this.canvas.addEventListener("pointerdown", down);
+    this.canvas.addEventListener("pointerup", up);
+    return () => {
+      this.canvas.removeEventListener("pointerdown", down);
+      this.canvas.removeEventListener("pointerup", up);
+    };
+  }
+  onReference?: (reference: boolean) => void;
+  manipulate(
+    item: Piece,
+    mode: Mode,
+    preview: (p: Placement) => void,
+    commit: (p: Placement) => void,
+  ) {
+    const l = this.layers.get(item.id);
+    if (
+      !this.time.reference ||
+      !l?.mesh.visible ||
+      l.revision !== item.revision
+    )
+      return;
+    return handles(
+      this.canvas,
+      this.scene,
+      this.camera,
+      l.mesh,
+      item.placement,
+      mode,
+      preview,
+      commit,
+      () => (this.draw = true),
+    );
+  }
   private exitBrush?: () => void;
   brush(
     item: Piece,
     opts: Options,
     run: (a: Action) => void,
     close: () => void,
+    inspect: (rows: [number, number][]) => void,
   ) {
     this.seek(null);
     const cleanup = paintSurface(
@@ -237,6 +303,7 @@ export class Viewport {
       run,
       close,
       () => (this.draw = true),
+      inspect,
     );
     this.exitBrush = close;
     return () => {
@@ -252,6 +319,7 @@ export class Viewport {
       Math.min(n ?? 0, (this.pose.clip?.frames ?? 1) - 1),
     );
     this.time.reference = n === null;
+    this.onReference?.(this.time.reference);
     this.pose.sample(n === null ? null : this.time.frame);
     this.draw = true;
     this.onTick({ ...this.time });
@@ -267,6 +335,7 @@ export class Viewport {
     this.time.playing = true;
     this.time.rate = 0;
     this.time.reference = false;
+    this.onReference?.(false);
     this.last = this.statsStart = performance.now();
     this.ticks = 0;
     this.onTick({ ...this.time });

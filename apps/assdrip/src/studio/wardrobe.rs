@@ -477,6 +477,144 @@ mod tests {
     use super::*;
 
     #[test]
+    #[ignore = "Needs a local UE body, a free garment and a new test directory"]
+    fn dress_workflow() -> Result<()> {
+        let get = |key: &str| std::env::var(key).map_err(invalid);
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let dir = PathBuf::from(get("ASSDRIP_QA_OUTPUT")?);
+        std::fs::create_dir(&dir)?;
+        ws.apply(
+            Action::New {
+                hash: get("ASSDRIP_QA_HASH")?,
+                name: "Dress study".into(),
+            },
+            &stop,
+            &task,
+        )?;
+        let state = ws.apply(
+            Action::Add {
+                path: get("ASSDRIP_QA_GARMENT")?.into(),
+            },
+            &stop,
+            &task,
+        )?;
+        let id = ws.wardrobe.pieces[0].id.clone();
+        let dump = |ws: &Workspace, state: &Value, tag: &str| -> Result<()> {
+            std::fs::write(
+                dir.join(format!("{tag}.json")),
+                serde_json::to_vec(state).map_err(invalid)?,
+            )?;
+            std::fs::write(
+                dir.join(format!("{tag}.bin")),
+                payload(&ws.wardrobe, &id, None)?,
+            )?;
+            Ok(())
+        };
+        dump(&ws, &state, "raw")?;
+        std::fs::write(dir.join("body.bin"), payload(&ws.wardrobe, "body", None)?)?;
+        for tex in 0..ws.wardrobe.pieces[0].edit().draft.textures.len() {
+            std::fs::write(
+                dir.join(format!("cloth-{tex}.bin")),
+                payload(&ws.wardrobe, &id, Some(tex))?,
+            )?;
+        }
+        let piece = &ws.wardrobe.pieces[0];
+        let mesh = piece.scene.garment().unwrap();
+        println!(
+            "{} vertices, {} faces, {} components",
+            mesh.positions.len(),
+            mesh.faces.len(),
+            ad_geometry::Topology::build(mesh).components.len()
+        );
+        assert_eq!(state["pieces"][0]["dress"], true);
+        let next = ws.apply(
+            Action::Solve {
+                id: id.clone(),
+                mode: "dress".into(),
+                distance: 60.,
+                passes: 4,
+            },
+            &stop,
+            &task,
+        )?;
+        println!("{}", next["message"]);
+        dump(&ws, &next, "fitted")?;
+        assert!(next["pieces"][0]["weighted"] == true);
+        let w = &ws.wardrobe;
+        let body = w.profile.as_ref().unwrap();
+        let m = w.pieces[0].scene.garment().unwrap();
+        let mut scanner = ad_geometry::contact::Scanner::new(&body.body, m, 0.002, &stop)
+            .map_err(author::failure)?;
+        let rest = scanner
+            .measure(body.body.positions.clone(), m.positions.clone(), &stop)
+            .map_err(author::failure)?;
+        let raw = &w.pieces[0].edit().draft.mesh;
+        let mut baseline = ad_geometry::contact::Scanner::new(&body.body, raw, 0.002, &stop)
+            .map_err(author::failure)?;
+        let source = baseline
+            .measure(body.body.positions.clone(), raw.positions.clone(), &stop)
+            .map_err(author::failure)?;
+        assert!(source.crossings > rest.crossings && source.cloth_pairs >= rest.cloth_pairs);
+        assert_eq!(rest.crossings, 0);
+        assert!(rest.depth_mm < 0.01);
+        assert_eq!(m.faces, w.pieces[0].edit().draft.mesh.faces);
+        if let Some(clip) = &w.clip {
+            std::fs::write(dir.join("animation.bin"), payload(w, "animation", None)?)?;
+            for frame in [0, 10, 20, 30, 40, 50, 60] {
+                if let Some(pose) = clip.samples.frame(frame) {
+                    let r = scanner
+                        .sample(&body.rig, pose, &stop)
+                        .map_err(author::failure)?;
+                    assert!(r.crossings < source.crossings);
+                    println!(
+                        "Walk {frame} · {} crossings · {:.2} mm depth",
+                        r.crossings, r.depth_mm
+                    );
+                }
+            }
+        }
+        let saved = ws.apply(
+            Action::Save {
+                folder: Some(dir.join("Wardrobe")),
+            },
+            &stop,
+            &task,
+        )?;
+        let opened = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+        assert_eq!(
+            opened.pieces[0].scene.garment(),
+            ws.wardrobe.pieces[0].scene.garment()
+        );
+        assert!(
+            ws.apply(
+                Action::Place {
+                    id: id.clone(),
+                    placement: Placement::default(),
+                    reset: false
+                },
+                &stop,
+                &task
+            )
+            .is_err()
+        );
+        let undo = ws.apply(
+            Action::History {
+                id: id.clone(),
+                redo: false,
+            },
+            &stop,
+            &task,
+        )?;
+        assert_eq!(undo["pieces"][0]["fit"], false);
+        let redo = ws.apply(Action::History { id, redo: true }, &stop, &task)?;
+        assert_eq!(redo["pieces"][0]["weighted"], true);
+        println!("{}", saved["saved"]);
+        Ok(())
+    }
+
+    #[test]
     fn new_body_preserves_outfits_visibility_and_original_save_when_refitting() -> Result<()> {
         let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
         let mut w = Wardrobe::from_profile(body, "First".into());

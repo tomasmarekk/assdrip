@@ -743,6 +743,8 @@ pub(crate) struct Dab {
 }
 #[derive(serde::Deserialize, Clone)]
 pub(crate) struct StudioStroke {
+    #[serde(default)]
+    through: bool,
     revision: u64,
     tool: String,
     radius: f64,
@@ -825,7 +827,22 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             normal: ad_geometry::area_vector(tri).normalize_or_zero(),
             depth: 0.,
         });
-        for (i, strength) in patch.footprint(&faces[face], point, &base, request.radius * 0.001) {
+        let radius = request.radius * 0.001;
+        if request.through {
+            // Deliberately opt in. This can affect both sides of a fold or
+            // coincident trim, but never changes connectivity or UVs.
+            for (i, p) in base.iter().enumerate() {
+                let d = p.distance_squared(point);
+                if d >= radius * radius {
+                    continue;
+                }
+                let t = d.sqrt() / radius;
+                let sample = samples.entry(i).or_insert((0.0_f64, false));
+                sample.0 = sample.0.max((1. - t).powi(2) * (1. + 2. * t));
+            }
+            continue;
+        }
+        for (i, strength) in patch.footprint(&faces[face], point, &base, radius) {
             let sample = samples.entry(i).or_insert((0.0_f64, false));
             sample.0 = sample.0.max(strength);
         }
@@ -927,6 +944,36 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn brush_reach_can_cross_disconnected_panels_only_on_request() -> Result<()> {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/import/panel.obj");
+        for through in [false, true] {
+            let mut s = Scene::import(&path, None)?;
+            let mesh = s.garment().unwrap();
+            let badge = mesh.faces.last().unwrap().vertices;
+            let panel = mesh.faces[2].vertices[2].0 as usize;
+            let request = StudioStroke {
+                through,
+                revision: s.edit.as_ref().unwrap().history.revision.0,
+                tool: "freeze".into(),
+                radius: 250.,
+                amount: 1.,
+                bone: 0,
+                weight: 0.5,
+                delta: [0.; 3],
+                hits: vec![Dab {
+                    vertices: badge.map(|v| v.0),
+                    bary: [0., 0.5, 0.5],
+                }],
+            };
+            apply_stroke(&mut s, request)?;
+            let frozen = &s.edit.as_ref().unwrap().history.current.frozen;
+            assert!(frozen.contains(&(badge[1].0 as usize)));
+            assert_eq!(frozen.contains(&panel), through);
+        }
+        Ok(())
+    }
+    #[test]
     fn studio_dabs_use_original_points_discard_stale_edits_and_replay() -> Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../internal_docs/examples/import/panel.obj");
@@ -941,6 +988,7 @@ mod tests {
             .vertices
             .map(|v| v.0);
         let request = |rev, tool: &str| StudioStroke {
+            through: false,
             revision: rev,
             tool: tool.into(),
             radius: 20.,
@@ -1021,6 +1069,7 @@ mod tests {
             bary: face.vertices.map(|v| f64::from(v.0 as usize == i)),
         };
         let mut stroke = StudioStroke {
+            through: true,
             revision: s.edit.as_ref().unwrap().history.revision.0,
             tool: "target".into(),
             radius: 10.,

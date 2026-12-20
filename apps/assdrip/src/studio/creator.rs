@@ -70,7 +70,11 @@ pub(super) struct Character {
     pub name: String,
 }
 impl Character {
-    fn validate(&self, installation: &Path, index: Option<&unreal::Inventory>) -> Result<()> {
+    pub(super) fn validate(
+        &self,
+        installation: &Path,
+        index: Option<&unreal::Inventory>,
+    ) -> Result<()> {
         let authorized = |path: &str, kind: &str| {
             index.is_some_and(|i| i.assets.iter().any(|a| a.kind == kind && a.path == path))
         };
@@ -92,9 +96,34 @@ impl Character {
         }
         for (key, value) in &self.measurements {
             let range = match key.as_str() {
-                "Height" => 140.0..=210.0,
-                "Waist" => 50.0..=145.0,
-                "Chest" | "Hip" => 65.0..=155.0,
+                "Height" => 100.0..=250.0,
+                "Masculine/Feminine" | "Fat" | "Muscularity" => -5.0..=5.0,
+                "Waist"
+                | "Chest"
+                | "Hip"
+                | "Across Shoulder"
+                | "Bicep"
+                | "Bust Span"
+                | "Calf"
+                | "Elbow"
+                | "Forearm"
+                | "Front Interscye Length"
+                | "Hand Circumference"
+                | "High Hip"
+                | "Inseam"
+                | "Knee"
+                | "Lower Arm Length"
+                | "Neck"
+                | "Neck Base"
+                | "Neck Length"
+                | "Neck to Waist"
+                | "Rise"
+                | "Shoulder Height"
+                | "Shoulder to Apex"
+                | "Thigh"
+                | "Underbust"
+                | "Upper Arm Length"
+                | "Wrist" => 1.0..=250.0,
                 _ => return Err(invalid("Unknown body measurement.")),
             };
             if !range.contains(value) {
@@ -111,12 +140,27 @@ pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
     f.sync_all()?;
     Ok(())
 }
-pub(super) fn execute(
+pub(super) fn preview_file(installation: &Path, preset: &str) -> Result<PathBuf> {
+    let root = unreal::engine_dir(installation);
+    let source = root.join(PRESETS).join(format!("{preset}.uasset"));
+    let identity = format!(
+        "{}:{}",
+        ad_interchange::sha256(&fs::read(root.join("Build/Build.version"))?),
+        ad_interchange::sha256(&fs::read(source)?)
+    );
+    Ok(studio_root()?
+        .with_file_name("BodyPreviews")
+        .join("v2")
+        .join(format!(
+            "{}.bin",
+            ad_interchange::sha256(identity.as_bytes())
+        )))
+}
+pub(super) fn launch(
     installation: &Path,
     project: &Path,
     script: &str,
-    stop: &AtomicBool,
-) -> Result<()> {
+) -> Result<std::process::Child> {
     let root = project
         .parent()
         .ok_or_else(|| invalid("Invalid authoring project."))?;
@@ -128,7 +172,7 @@ pub(super) fn execute(
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x08000000);
     }
-    let mut child = command
+    let child = command
         .current_dir(root)
         .arg(project)
         .args([
@@ -149,6 +193,18 @@ pub(super) fn execute(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()?;
+    Ok(child)
+}
+pub(super) fn execute(
+    installation: &Path,
+    project: &Path,
+    script: &str,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let root = project
+        .parent()
+        .ok_or_else(|| invalid("Invalid authoring project."))?;
+    let mut child = launch(installation, project, script)?;
     let start = Instant::now();
     loop {
         if let Some(status) = child.try_wait()? {

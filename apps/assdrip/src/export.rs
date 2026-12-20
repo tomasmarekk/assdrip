@@ -320,7 +320,12 @@ fn stage_checked(
         }
         Some(crate::mask::encode(p, &s.layout.body_mask)?)
     };
-    if sizes.len() > 1 && !matches!(probe["adapter_version"].as_str(), Some("1.1.0" | "1.1.1")) {
+    if sizes.len() > 1
+        && !matches!(
+            probe["adapter_version"].as_str(),
+            Some("1.1.0" | "1.1.1" | "1.2.0")
+        )
+    {
         return Err(Error::new(
             "AD_CAPABILITY",
             "Use a matching AssDripEditor 1.1 plugin and run Check project settings again.",
