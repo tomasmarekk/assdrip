@@ -688,7 +688,7 @@ impl Workspace {
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
             json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
         }).collect::<Vec<_>>();
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"canConnect":reconnect::source_asset(p).is_some(),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"name":w.name,"profile":profile,"pieces":pieces,"outfits":w.outfits,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w),

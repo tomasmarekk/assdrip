@@ -10,6 +10,22 @@ import assdrip_trial as trial
 root = bridge._saved().parent.parent.resolve()
 
 
+def source_character(working, motion):
+    # A dressed character keeps every palette item even when nothing is worn.
+    # Capture the dependency closure of the original working copy instead.
+    asset = working.split(".")[0]
+    clip = None
+    if motion == "Custom":
+        captures = json.loads((root / "response.json").read_bytes())
+        requests = json.loads((root / "request.json").read_bytes())
+        index, = [i for i, row in enumerate(captures.get("profiles", [captures]))
+                  if row.get("working") == working]
+        clip = requests.get("characters", [requests])[index].get("clip")
+        if not clip or not clip.startswith("/Game/") or not isinstance(unreal.load_asset(clip), unreal.AnimSequence):
+            raise RuntimeError("The original custom animation is unavailable for team export")
+    return dict(asset=asset, clip=clip, packages=dependencies([asset] + ([clip] if clip else [])))
+
+
 def export(request):
     if not re.fullmatch("Studio_[a-f0-9]{12}", root.name) or root.name != request["studio"]:
         raise RuntimeError("Expected the paired private workspace")
@@ -46,8 +62,11 @@ def export(request):
         characters.append(dress("/MetaHumanCharacter/Optional/Presets/" + preset,
                                 base + "Alternate_" + preset, items, request["active"]))
     wardrobe = [package(item) for item in items]
-    return dict(characters=characters, wardrobe=wardrobe, active=request["active"],
-                packages=dependencies(characters + wardrobe))
+    result = dict(characters=characters, wardrobe=wardrobe, active=request["active"],
+                  packages=dependencies(characters + wardrobe))
+    if request["editable"]:
+        result["editable_source"] = source_character(working, request["motion"])
+    return result
 
 
 def run():

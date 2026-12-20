@@ -124,6 +124,20 @@ pub(super) fn copy_content(
     Ok(())
 }
 
+fn package_list(report: &Value) -> Result<Vec<String>> {
+    report["packages"]
+        .as_array()
+        .filter(|v| !v.is_empty())
+        .ok_or_else(|| invalid("Unreal did not return any packages."))?
+        .iter()
+        .map(|p| {
+            p.as_str()
+                .map(str::to_owned)
+                .ok_or_else(|| invalid("Invalid package name."))
+        })
+        .collect()
+}
+
 pub(super) fn copy_native(
     source: &Path,
     out: &Path,
@@ -133,10 +147,7 @@ pub(super) fn copy_native(
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<PathBuf> {
-    let packages = report["packages"]
-        .as_array()
-        .filter(|v| !v.is_empty())
-        .ok_or_else(|| invalid("Unreal did not return any packages."))?;
+    let packages = package_list(report)?;
     let parent = out
         .parent()
         .ok_or_else(|| invalid("Choose a destination for the Unreal project."))?;
@@ -149,14 +160,6 @@ pub(super) fn copy_native(
     let stage = tempfile::Builder::new()
         .prefix("Preparing-")
         .tempdir_in(parent)?;
-    let packages = packages
-        .iter()
-        .map(|p| {
-            p.as_str()
-                .map(str::to_owned)
-                .ok_or_else(|| invalid("Invalid package name."))
-        })
-        .collect::<Result<Vec<_>>>()?;
     copy_content(
         source,
         &stage.path().join("Content"),
@@ -165,23 +168,55 @@ pub(super) fn copy_native(
         progress,
     )?;
     let project = "Wardrobe.uproject";
-    creator::write_json(
-        &stage.path().join(project),
-        &json!({"FileVersion":3,"EngineAssociation":engine,
-        "Plugins":[{"Name":"MetaHumanCharacter","Enabled":true}]}),
-    )?;
+    let descriptor = json!({"FileVersion":3,"EngineAssociation":engine,
+        "Plugins":[{"Name":"MetaHumanCharacter","Enabled":true}]});
+    creator::write_json(&stage.path().join(project), &descriptor)?;
     fs::create_dir(stage.path().join("Config"))?;
     fs::write(
         stage.path().join("Config/DefaultEngine.ini"),
         include_bytes!("../../../../packaging/DefaultEngine.ini"),
     )?;
-    creator::write_json(&stage.path().join("wardrobe.json"), report)?;
+    let mut native = report.clone();
+    let original = native.as_object_mut().unwrap().remove("editable_source");
+    creator::write_json(&stage.path().join("wardrobe.json"), &native)?;
     for (index, w) in editable.iter().enumerate() {
         let mut dir = stage.path().join("Editable");
         if index > 0 {
             dir.push(format!("Size{:02}", index + 1));
         }
         w.write_snapshot(Some(&dir), stop)?;
+    }
+    if let Some(w) = editable.first() {
+        let profile = w
+            .profile
+            .as_ref()
+            .ok_or_else(|| invalid("Missing source body."))?;
+        let original = original.ok_or_else(|| invalid("Missing source character."))?;
+        let asset = reconnect::source_asset(profile)
+            .ok_or_else(|| invalid("Missing working character."))?;
+        let packages = package_list(&original)?;
+        let clip = &original["clip"];
+        if original["asset"] != asset
+            || !packages.contains(&asset)
+            || (!clip.is_null() && !packages.iter().any(|key| clip == key))
+            || packages.iter().any(|key| {
+                report["wardrobe"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item == key))
+            })
+        {
+            return Err(invalid("Unexpected source dependencies for this wardrobe."));
+        }
+        let dir = stage.path().join("Editable/Source");
+        copy_content(source, &dir.join("Content"), &packages, stop, progress)?;
+        creator::write_json(&dir.join("Character.uproject"), &descriptor)?;
+        creator::write_json(
+            &dir.join("character.json"),
+            &json!({
+                "format":"assdrip.character-source/1","profile":profile.hash,
+                "asset":asset,"clip":clip,"target":native["characters"][0]
+            }),
+        )?;
     }
     if stop.load(Ordering::Relaxed) {
         return Err(invalid("Export cancelled."));
@@ -479,7 +514,8 @@ pub(super) fn build(
     let id = new_item_id();
     let file = format!("publish_{id}");
     let request = json!({"id":id,"studio":root.file_name().unwrap().to_string_lossy(),"name":slug(w.name.strip_prefix("MH_").unwrap_or(&w.name),"Character"),
-        "jobs":jobs,"active":choice,"second":second,"working":response["working"],"additional":extras});
+        "jobs":jobs,"active":choice,"second":second,"working":response["working"],"additional":extras,
+        "editable":selection.editable,"motion":w.clip.as_ref().map(|c|&c.id.0)});
     creator::write_json(&root.join(format!("{file}.json")), &request)?;
     let script = format!("{file}.py");
     write_script(&root.join(&script), include_str!("publish.py"))?;
@@ -648,6 +684,7 @@ mod tests {
         let report = json!({"packages":["/Game/Kit/WI_A"]});
         let file = copy_native(&src, &out, &report, "5.9", &[], &stop, &progress)?;
         assert!(!unreal::inspect(&file)?.plugin);
+        assert!(!out.join("Editable").exists());
         assert!(out.join("Content/Kit/WI_A.ubulk").exists());
         assert_eq!(fs::read_dir(out.join("Content/Kit"))?.count(), 2);
         assert!(copy_native(&src, &out, &report, "5.9", &[], &stop, &progress).is_err());

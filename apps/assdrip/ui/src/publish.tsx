@@ -61,7 +61,7 @@ export function Publish({
   const [editable, includeSources] = useState(false);
   const [installation, setInstallation] = useState<string | null>(null);
   const [format, setFormat] = useState(
-    session.profile?.project || session.previewKey || !layers.length
+    session.profile?.project || session.profile?.canConnect || !layers.length
       ? "native"
       : "fbx",
   );
@@ -222,17 +222,17 @@ export function Publish({
     return (
       <div className="stack">
         {selector}
-        {session.previewKey && (
+        {session.profile?.canConnect && (
           <>
             <h3>Connect this wardrobe to Unreal</h3>
             <p>
               Select Wardrobe.uproject from the shared collection. AssDrip will
-              capture the first character in a private copy and compare the
+              capture the original character in a private copy and compare the
               mesh, skeleton and motion before keeping your edits.
             </p>
             <small>
-              Requires the matching UE 5.9 build and the same Walk clip. Save
-              the connected wardrobe to a new folder.
+              Keep Editable/Source with the project. Use the matching UE 5.9
+              build and save your connected wardrobe to a new folder.
             </small>
             <Button
               isDisabled={busy}
@@ -268,7 +268,7 @@ export function Publish({
             </div>
           </>
         )}
-        {!session.previewKey && (
+        {!session.profile?.canConnect && (
           <p>
             Native export needs a character created from a preset or imported
             from a compatible Unreal project.
@@ -450,7 +450,7 @@ export function Publish({
       )}
       <AssetCheckbox
         name="Include editable AssDrip files"
-        detail="For your team. Includes the original garments, edits, body, available skin textures and active clip for each size."
+        detail="Includes original garments, edits, skin previews, motion, the source character and its Unreal dependencies."
         disabled={busy}
         selected={editable}
         onChange={includeSources}

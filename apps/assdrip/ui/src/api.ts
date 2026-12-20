@@ -37,6 +37,7 @@ export type Clip = {
 };
 export type Profile = {
   skin: boolean;
+  canConnect: boolean;
   project: string | null;
   hash: string;
   name: string;

@@ -1,7 +1,51 @@
 //! A received wardrobe never provides a plugin, an executable path or an editor
 //! identity. Pair only with an independent, newly captured local character.
 use super::*;
-use ad_interchange::{parse_json, read_metadata};
+use ad_interchange::{check_entry, parse_json, read_metadata};
+
+pub(super) fn source_asset(p: &Profile) -> Option<String> {
+    let mesh = p.meta["source_mesh"].as_str()?;
+    let (parent, leaf) = mesh.rsplit_once("/Source/")?;
+    let (name, object) = leaf.split_once('.')?;
+    let asset = name.strip_suffix("_FullBody")?;
+    (p.meta["origin"] == "ue"
+        && parent.starts_with("/Game/AssDripLab/Profiles/")
+        && asset.starts_with("MH_")
+        && name == object)
+        .then(|| format!("{parent}/{asset}"))
+}
+
+fn source_project(project: &Path, p: &Profile) -> Result<(PathBuf, String, Option<String>)> {
+    let report = read_metadata(&project.with_file_name("wardrobe.json")).map_err(|_| {
+        invalid("Select Wardrobe.uproject from the original export with its wardrobe.json file.")
+    })?;
+    let editable = project.with_file_name("Editable");
+    let dir = editable.join("Source");
+    for folder in [&editable, &dir, &dir.join("Content")] {
+        check_entry(folder)
+            .map_err(|_| invalid("Use the full team export including Editable/Source."))?;
+    }
+    let original = read_metadata(&dir.join("character.json"))?;
+    let asset = source_asset(p).ok_or_else(|| invalid("Choose an editable MetaHuman wardrobe."))?;
+    if original["format"] != "assdrip.character-source/1"
+        || original["profile"] != p.hash
+        || original["asset"] != asset
+        || original["target"] != report["characters"][0]
+        || !original["target"]
+            .as_str()
+            .is_some_and(|s| s.starts_with("/Game/AssDrip/Characters/"))
+    {
+        return Err(invalid(
+            "Choose the team export that came with this character.",
+        ));
+    }
+    let clip = match &original["clip"] {
+        Value::Null => None,
+        Value::String(key) if key.starts_with("/Game/") => Some(key.clone()),
+        _ => return Err(invalid("Invalid source animation.")),
+    };
+    Ok((dir.join("Character.uproject"), asset, clip))
+}
 
 fn same_body(a: &Profile, b: &Profile) -> bool {
     // All geometry, influences and rig data have to match, even for near-identical bodies.
@@ -75,9 +119,10 @@ pub(super) fn from_project(
     stop: &AtomicBool,
     task: &TaskProgress,
 ) -> Result<String> {
-    if w.profile.as_ref().is_none_or(|p| p.meta["origin"] != "ue") {
-        return Err(invalid("Choose an editable MetaHuman wardrobe."));
-    }
+    let profile = w
+        .profile
+        .as_ref()
+        .ok_or_else(|| invalid("Choose an editable MetaHuman wardrobe."))?;
     if !bundle::compatible(engine) {
         return Err(invalid(
             "Select the Unreal Engine installation that matches the bundled editor plugin.",
@@ -85,15 +130,9 @@ pub(super) fn from_project(
     }
     let meta = unreal::inspect(project)?;
     unreal::editor(engine, &meta)?;
-    let report = read_metadata(&project.with_file_name("wardrobe.json")).map_err(|_| {
-        invalid("Select Wardrobe.uproject from the original export with its wardrobe.json file.")
-    })?;
-    let source = report["characters"][0]
-        .as_str()
-        .filter(|s| s.starts_with("/Game/AssDrip/Characters/"))
-        .ok_or_else(|| invalid("Missing the exported character."))?;
-    task.begin("Finding the exported character in a private copy");
-    let index = unreal::scan(project, engine, stop, |n| {
+    let (base, source, clip) = source_project(project, profile)?;
+    task.begin("Finding the source character in a private copy");
+    let index = unreal::scan(&base, engine, stop, |n| {
         task.count.store(n, Ordering::Relaxed)
     })?;
     if !index
@@ -105,8 +144,8 @@ pub(super) fn from_project(
             "The exported character was not found in this collection.",
         ));
     }
-    let request = creator::selected_characters(&index, &[source.to_owned()], None)?;
-    let (fresh, _) = creator::capture(&request, engine, Some((project, &index)), stop, task)?;
+    let request = creator::selected_characters(&index, &[source], clip)?;
+    let (fresh, _) = creator::capture(&request, engine, Some((&base, &index)), stop, task)?;
     let (studio, installed) = fresh
         .profile
         .as_deref()
@@ -128,6 +167,77 @@ mod tests {
         w.attach_clip(Some(Arc::new(job.clips.remove(0))));
         w.add(Scene::import(&d.join("data/vest.obj"), w.profile.clone())?)?;
         Ok(w)
+    }
+
+    #[test]
+    fn team_export_keeps_the_original_palette_separate_from_built_items() -> Result<()> {
+        let mut w = sample()?;
+        w.pieces.clear();
+        let p = Arc::get_mut(w.profile.as_mut().unwrap()).unwrap();
+        p.meta["origin"] = json!("ue");
+        p.meta["source_mesh"] =
+            json!("/Game/AssDripLab/Profiles/P_Test/Source/MH_Test_FullBody.MH_Test_FullBody");
+        let source = source_asset(p).unwrap();
+        let clip = "/Game/Moves/Turn";
+        let built = "/Game/Kit/WI_New";
+        let original = "/Game/Kit/WI_Original";
+        let report = json!({
+            "characters":["/Game/AssDrip/Characters/Test"],
+            "wardrobe":[built],"packages":[built, original],
+            "editable_source":{"asset":source,"clip":clip,"packages":[source,clip,original]}
+        });
+        let root = tempfile::tempdir()?;
+        let src = root.path().join("studio");
+        let out = root.path().join("out");
+        for path in [source.as_str(), clip, built, original] {
+            let file = src
+                .join("Content")
+                .join(&path[6..])
+                .with_extension("uasset");
+            std::fs::create_dir_all(file.parent().unwrap())?;
+            std::fs::write(file, b"fixture")?;
+        }
+        let export = |report: &Value| {
+            publish::copy_native(
+                &src,
+                &out,
+                report,
+                "5.9",
+                &[&w],
+                &AtomicBool::new(false),
+                &AtomicUsize::new(0),
+            )
+        };
+        for wrong in [
+            json!([source, clip, built]),
+            json!([source]),
+            json!([source, clip, "/Game/../bad"]),
+        ] {
+            let mut bad = report.clone();
+            bad["editable_source"]["packages"] = wrong;
+            assert!(export(&bad).is_err());
+            assert!(!out.exists());
+        }
+        let project = export(&report)?;
+        assert!(out.join("Content/Kit/WI_New.uasset").exists());
+        assert!(!out.join("Content/Moves/Turn.uasset").exists());
+        assert!(
+            read_metadata(&out.join("wardrobe.json"))?
+                .get("editable_source")
+                .is_none()
+        );
+        let p = w.profile.as_ref().unwrap();
+        let (base, asset, motion) = source_project(&project, p)?;
+        assert_eq!(asset, source);
+        assert_eq!(motion.as_deref(), Some(clip));
+        assert!(!unreal::inspect(&base)?.plugin);
+        let data = base.with_file_name("Content");
+        assert!(data.join("Kit/WI_Original.uasset").exists());
+        assert!(data.join("Moves/Turn.uasset").exists());
+        assert!(!data.join("Kit/WI_New.uasset").exists());
+        Arc::get_mut(w.profile.as_mut().unwrap()).unwrap().hash = "other".into();
+        assert!(source_project(&project, w.profile.as_ref().unwrap()).is_err());
+        Ok(())
     }
 
     #[test]
