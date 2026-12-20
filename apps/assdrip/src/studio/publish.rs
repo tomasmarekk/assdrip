@@ -125,9 +125,7 @@ pub(super) fn build(
     let root = project.parent().unwrap();
     let _lease = ad_project::storage::Directory::open(root)?;
     let response = read_metadata(&root.join("response.json"))?;
-    if response["hash"] != p.hash {
-        return Err(invalid("The captured profile changed."));
-    }
+    let response = creator::profile_response(&response, &p.hash)?;
     if let Some(name) = second
         && !creator::presets(&engine)?.iter().any(|s| s == name)
     {

@@ -1,5 +1,5 @@
 //! Inspect projects without launching them, loading their plugins or editing their contents.
-//! Asset classes come from a matching Unreal registry in a data-only sandbox.
+//! Asset classes come from a compatible Unreal registry in a data-only copy.
 use ad_interchange::{Error, Result, check_entry, read_metadata};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -104,10 +104,10 @@ pub fn editor(root: &Path, project: &Project) -> Result<PathBuf> {
         return Err(error("Select an Unreal Engine 5 installation."));
     }
     if let Some(n) = minor(&project.association)
-        && version["MinorVersion"] != n
+        && version["MinorVersion"].as_u64().unwrap() < n
     {
         return Err(error(format!(
-            "This project requires UE 5.{n}. Choose that installation to inspect the content."
+            "This project requires UE 5.{n} or newer to inspect a copy of the content."
         )));
     }
     let path = engine.join("Binaries/Win64/UnrealEditor-Cmd.exe");
@@ -363,6 +363,27 @@ fn run_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn allow_forward_read_of_copies_but_never_downgrade_assets() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("Data.uproject");
+        let editor_path = d.path().join("Binaries/Win64/UnrealEditor-Cmd.exe");
+        fs::create_dir_all(editor_path.parent().unwrap())?;
+        fs::create_dir_all(d.path().join("Build"))?;
+        fs::write(&editor_path, b"test marker")?;
+        fs::write(
+            d.path().join("Build/Build.version"),
+            r#"{"MajorVersion":5,"MinorVersion":9}"#,
+        )?;
+        for n in 0..=10 {
+            fs::write(
+                &p,
+                json!({"FileVersion":3,"EngineAssociation":format!("5.{n}")}).to_string(),
+            )?;
+            assert_eq!(editor(d.path(), &inspect(&p)?).is_ok(), n <= 9);
+        }
+        Ok(())
+    }
     #[test]
     fn no_plugin_never_points_to_a_missing_menu() -> Result<()> {
         let d = tempfile::tempdir()?;

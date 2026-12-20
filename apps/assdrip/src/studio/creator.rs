@@ -79,7 +79,8 @@ impl Character {
             (Some(preset), None)
                 if presets(installation)?.contains(preset) && self.clip.is_none() => {}
             (None, Some(asset))
-                if authorized(asset, "MetaHumanCharacter")
+                if (authorized(asset, "MetaHumanCharacter")
+                    || (authorized(asset, "SkeletalMesh") && self.measurements.is_empty()))
                     && self
                         .clip
                         .as_ref()
@@ -133,6 +134,7 @@ pub(super) fn execute(
         .arg(project)
         .args([
             "-unattended",
+            "-RenderOffscreen",
             "-NoP4",
             "-NoSound",
             "-nosplash",
@@ -212,32 +214,78 @@ pub(super) fn create_workspace(
     Ok(project)
 }
 
+pub(super) fn selected_characters(
+    index: &unreal::Inventory,
+    paths: &[String],
+    clip: Option<String>,
+) -> Result<Vec<Character>> {
+    let mut keys = std::collections::BTreeSet::new();
+    if paths.is_empty() || paths.iter().any(|key| !keys.insert(key)) {
+        return Err(invalid("Select one or more distinct characters."));
+    }
+    paths
+        .iter()
+        .map(|path| {
+            let entry = index
+                .assets
+                .iter()
+                .find(|a| {
+                    matches!(a.kind.as_str(), "MetaHumanCharacter" | "SkeletalMesh")
+                        && a.path == *path
+                })
+                .ok_or_else(|| invalid("Refresh the character list."))?;
+            Ok(Character {
+                asset: Some(path.clone()),
+                preset: None,
+                clip: clip.clone(),
+                name: entry.name.clone(),
+                measurements: Default::default(),
+            })
+        })
+        .collect()
+}
+
+// Older studios stored one result directly. A shared workspace must always
+// resolve the exact profile before selecting a working MetaHuman for export.
+pub(super) fn profile_response<'a>(response: &'a Value, hash: &str) -> Result<&'a Value> {
+    let entries = response["profiles"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_else(|| std::slice::from_ref(response));
+    let mut found = entries.iter().filter(|v| v["hash"] == hash);
+    match (found.next(), found.next()) {
+        (Some(entry), None) => Ok(entry),
+        _ => Err(invalid("The captured profile changed.")),
+    }
+}
+
 pub(super) fn capture(
-    request: Character,
+    requests: &[Character],
     installation: &Path,
     source: Option<(&Path, &unreal::Inventory)>,
     stop: &AtomicBool,
     progress: &AtomicUsize,
 ) -> Result<(Wardrobe, String)> {
-    request.validate(installation, source.map(|(_, i)| i))?;
-    let path = if request.asset.is_some() {
-        Some(source.ok_or_else(|| invalid("Scan a project first."))?.0)
-    } else {
-        None
-    };
-    let project = create_workspace(installation, path, stop, progress)?;
+    let mut characters = Vec::new();
+    for request in requests {
+        request.validate(installation, source.map(|(_, i)| i))?;
+        let label: String = request
+            .name
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+            .take(32)
+            .collect();
+        let label = if label.is_empty() { "Custom" } else { &label };
+        characters.push(json!({"asset":request.asset,"preset":request.preset,"measurements":request.measurements,"label":label,"clip":request.clip}));
+    }
+    if characters.is_empty() {
+        return Err(invalid("Choose characters to import."));
+    }
+    let project = create_workspace(installation, source.map(|(path, _)| path), stop, progress)?;
     let root = project.parent().unwrap();
-    let label: String = request
-        .name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .take(32)
-        .collect();
-    let label = if label.is_empty() { "Custom" } else { &label };
     write_json(
         &root.join("request.json"),
-        &json!({"workspace":root.file_name().unwrap().to_string_lossy(),"asset":request.asset,
-        "preset":request.preset,"measurements":request.measurements,"label":label,"clip":request.clip}),
+        &json!({"workspace":root.file_name().unwrap().to_string_lossy(),"characters":characters}),
     )?;
     fs::File::create_new(root.join("capture.py"))?.write_all(include_bytes!("capture.py"))?;
     execute(installation, &project, "capture.py", stop)?;
@@ -247,57 +295,79 @@ pub(super) fn capture(
             root.join("Saved/Logs").display()
         ))
     })?;
-    if let Some(err) = response["error"].as_str() {
-        return Err(invalid(err));
-    }
+    let entries = response["profiles"]
+        .as_array()
+        .filter(|entries| entries.len() == requests.len())
+        .ok_or_else(|| invalid("Incomplete character import."))?;
     let list = captures::discover(&project, stop)?;
-    let (i, found) = list
-        .profiles
-        .iter()
-        .enumerate()
-        .find(|(_, p)| response["hash"] == p.profile_hash)
-        .ok_or_else(|| {
-            invalid(format!(
-                "Unreal capture did not validate. {}",
-                list.issues.join(" ")
-            ))
-        })?;
     let library = catalog::library()?;
-    list.copy(i, &library, true, stop)?;
-    let card = catalog::list(&library)?
-        .into_iter()
-        .find(|c| c.hash == found.profile_hash)
-        .ok_or_else(|| invalid("Body registration failed."))?;
-    let profile = catalog::reopen(&library, &card)?;
-    let clip = motion::list(&library, &profile)?
-        .first()
-        .map(|c| load_clip(&c.path, &profile).map(Arc::new))
-        .transpose()?;
-    write_json(
-        &library.join(&card.hash).join("studio.json"),
-        &json!({"studio":root.file_name().unwrap().to_string_lossy(),"installation":installation,"body":card.body_hash,"label":request.name}),
-    )?;
-    let mut w = Wardrobe::from_profile(profile, validate_name(&request.name)?);
-    w.attach_clip(clip);
-    w.dirty = true;
-    let mut summary = format!("{} · {:.1} cm", w.name, card.height_cm);
-    if let Some(warnings) = response["warnings"].as_array() {
-        for warning in warnings.iter().filter_map(Value::as_str) {
-            summary.push('\n');
-            summary.push_str(warning);
+    let mut active = None;
+    let mut notes = Vec::new();
+    let mut count = 0;
+    for (response, request) in entries.iter().zip(requests) {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid(
+                "Import cancelled. Registered profiles remain in My characters.",
+            ));
+        }
+        if response["asset"] != json!(request.asset) {
+            return Err(invalid("The character selection changed."));
+        }
+        if let Some(reason) = response["error"].as_str() {
+            notes.push(format!("{} · {reason}", request.name));
+            continue;
+        }
+        let (i, found) = list
+            .profiles
+            .iter()
+            .enumerate()
+            .find(|(_, p)| response["hash"] == p.profile_hash)
+            .ok_or_else(|| {
+                invalid(format!(
+                    "Unreal capture did not validate. {}",
+                    list.issues.join(" ")
+                ))
+            })?;
+        list.copy(i, &library, true, stop)?;
+        let card = catalog::list(&library)?
+            .into_iter()
+            .find(|c| c.hash == found.profile_hash)
+            .ok_or_else(|| invalid("Body registration failed."))?;
+        if response["working"].is_string() {
+            write_json(
+                &library.join(&card.hash).join("studio.json"),
+                &json!({"studio":root.file_name().unwrap().to_string_lossy(),"installation":installation,"body":card.body_hash,"label":request.name}),
+            )?;
+        }
+        if active.is_none() {
+            let profile = catalog::reopen(&library, &card)?;
+            let clip = motion::list(&library, &profile)?
+                .first()
+                .map(|c| load_clip(&c.path, &profile).map(Arc::new))
+                .transpose()?;
+            let mut w = Wardrobe::from_profile(profile, validate_name(&request.name)?);
+            w.attach_clip(clip);
+            w.dirty = true;
+            notes.push(format!("{} · {:.1} cm", w.name, card.height_cm));
+            active = Some(w);
+        }
+        count += 1;
+        if let Some(warnings) = response["warnings"].as_array() {
+            for warning in warnings.iter().filter_map(Value::as_str) {
+                notes.push(format!("{} · {warning}", request.name));
+            }
         }
     }
-    Ok((w, summary))
+    let w = active.ok_or_else(|| invalid(notes.join("\n")))?;
+    if requests.len() > 1 {
+        notes.insert(0,format!("Imported {count} of {} characters. Use Change body to try this wardrobe on the others.",requests.len()));
+    }
+    Ok((w, notes.join("\n")))
 }
 
 pub(super) fn linked(profile: &Profile) -> Option<(PathBuf, PathBuf)> {
-    let meta = read_metadata(
-        &catalog::library()
-            .ok()?
-            .join(&profile.hash)
-            .join("studio.json"),
-    )
-    .ok()?;
+    let library = library::for_profile(profile).ok()?;
+    let meta = read_metadata(&library.join(&profile.hash).join("studio.json")).ok()?;
     let name = meta["studio"].as_str()?;
     if !name
         .strip_prefix("Studio_")
@@ -306,14 +376,16 @@ pub(super) fn linked(profile: &Profile) -> Option<(PathBuf, PathBuf)> {
     {
         return None;
     }
-    let root = studio_root().ok()?.join(name);
+    let root = library.with_file_name("Studios").join(name);
     check_entry(&root).ok()?;
     let project = root.join(format!("{name}.uproject"));
     check_entry(&project).ok()?;
     Some((project, PathBuf::from(meta["installation"].as_str()?)))
 }
 pub(super) fn skin_dir(profile: &Profile) -> Option<PathBuf> {
-    let root = linked(profile)?.0.parent()?.join("Saved/Preview");
+    let base = linked(profile)?.0.parent()?.join("Saved/Preview");
+    let nested = base.join(&profile.hash);
+    let root = if nested.is_dir() { nested } else { base };
     check_entry(&root).ok()?;
     if !IMAGES.iter().all(|file| root.join(file).is_file()) {
         return None;
@@ -474,8 +546,42 @@ mod tests {
         req.measurements.insert("Height".into(), f64::NAN);
         assert!(req.validate(engine, Some(&index)).is_err());
         req.measurements.clear();
+        req.asset = Some("/Game/Mesh".into());
+        req.validate(engine, Some(&index))?;
+        req.measurements.insert("Height".into(), 170.);
+        assert!(req.validate(engine, Some(&index)).is_err());
+        req.measurements.clear();
         req.asset = Some("/Game/Other".into());
         assert!(req.validate(engine, Some(&index)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn selections_keep_order_and_export_uses_exact_character() -> Result<()> {
+        let index = unreal::Inventory {
+            engine: "5.9".into(),
+            count: 2,
+            assets: ["A", "B"]
+                .map(|n| unreal::Asset {
+                    kind: "MetaHumanCharacter".into(),
+                    path: format!("/Game/{n}"),
+                    name: n.into(),
+                })
+                .into(),
+        };
+        let paths = ["/Game/B".to_owned(), "/Game/A".to_owned()];
+        assert_eq!(selected_characters(&index, &paths, None)?[0].name, "B");
+        assert!(selected_characters(&index, &[paths[0].clone(), paths[0].clone()], None).is_err());
+        assert!(selected_characters(&index, &["/Game/C".into()], None).is_err());
+        let a = json!({"hash":"A","working":"MH_A"});
+        let b = json!({"hash":"B","working":"MH_B"});
+        assert_eq!(profile_response(&a, "A")?["working"], "MH_A");
+        assert_eq!(
+            profile_response(&json!({"profiles":[a,b]}), "B")?["working"],
+            "MH_B"
+        );
+        assert!(profile_response(&json!({"profiles":[a,a]}), "A").is_err());
+        assert!(profile_response(&b, "A").is_err());
         Ok(())
     }
 

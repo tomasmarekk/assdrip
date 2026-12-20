@@ -60,6 +60,7 @@ type Panel =
 const jobs: Record<string, string> = {
   publish: "Building native wardrobe items and collecting dependencies",
   garments: "Reading clothing from a data-only copy",
+  importProject: "Importing characters and garments from a private copy",
   capture: "Preparing the MetaHuman, materials and motion in Unreal",
   presets: "Looking for installed characters",
   index: "Reading Unreal assets in a temporary project",
@@ -146,9 +147,15 @@ function App() {
           : next,
       );
       if (
-        ["new", "open", "add", "remove", "garments", "capture"].includes(
-          action.type,
-        )
+        [
+          "new",
+          "open",
+          "add",
+          "remove",
+          "garments",
+          "capture",
+          "importProject",
+        ].includes(action.type)
       )
         filter("");
       if (current.message) notify(current.message);
@@ -161,6 +168,7 @@ function App() {
           "motion",
           "garments",
           "capture",
+          "importProject",
           "importCaptures",
           "remove",
         ].includes(action.type)
@@ -187,7 +195,8 @@ function App() {
     } else task();
   }
   function createAction(action: Action) {
-    if (action.type === "capture") guard(() => void run(action));
+    if (action.type === "capture" || action.type === "importProject")
+      guard(() => void run(action));
     else void run(action);
   }
   function open(path: string) {
@@ -306,6 +315,7 @@ function App() {
             "publish",
             "garments",
             "capture",
+            "importProject",
             "importCaptures",
             "save",
           ].includes(busy) && (

@@ -45,7 +45,7 @@ def texture(target, tex):
         raise RuntimeError("Could not read " + target.stem + " from the preview materials")
 
 
-def appearance(source):
+def appearance(source, key):
     obj = unreal.load_asset(source["working"])
     if not SUB.try_add_object_to_edit(obj):
         raise RuntimeError("Could not open the preview materials")
@@ -54,8 +54,8 @@ def appearance(source):
         assembled = SUB.get_preview_collection(obj).default_instance.get_existing_assembly_output().get_value()
         face = assembled.face_mesh.get_editor_property("materials")[0].material_interface
         body = assembled.body_mesh.get_editor_property("materials")[0].material_interface
-        stage = ROOT / "Saved" / "Preview"
-        stage.mkdir()
+        stage = ROOT / "Saved" / "Preview" / key
+        stage.mkdir(parents=True)
         texture(stage / "face.png", face.get_texture_parameter_value("Basecolor"))
         texture(stage / "body.png", body.get_texture_parameter_value("Basecolor"))
         texture(stage / "mask.png", body.get_texture_parameter_value("Underwear_Mask"))
@@ -66,6 +66,13 @@ def appearance(source):
 def make_profile(request):
     if request["asset"]:
         character = unreal.load_asset(request["asset"])
+        if isinstance(character, unreal.SkeletalMesh) and not request["measurements"]:
+            profile = Path(bridge.capture_body(request["asset"]))
+            skeleton = character.get_editor_property("skeleton")
+            bridge._write(profile.with_name("source.json"),
+                          dict(origin="SkeletalMesh", mesh=character.get_path_name(),
+                               skeleton=skeleton.get_path_name()))
+            return profile
         if not isinstance(character, unreal.MetaHumanCharacter):
             raise ValueError("This asset is not an editable MetaHuman Character")
     else:
@@ -99,19 +106,22 @@ def capture(request):
     profile = make_profile(request)
     source = json.loads(profile.with_name("source.json").read_bytes())
     warnings = []
-    try:
-        appearance(source)
-    except Exception as e:
-        warnings.append("Using neutral preview materials. " + str(e))
-        unreal.log_warning(traceback.format_exc())
+    if source["origin"] == "SkeletalMesh":
+        warnings.append("Reference body for fitting and motion. Native export needs a MetaHuman Character.")
+    else:
+        try:
+            appearance(source, bridge._ref(profile)["sha256"])
+        except Exception as e:
+            warnings.append("Using neutral preview materials. " + str(e))
+            unreal.log_warning(traceback.format_exc())
     try:
         for _ in bridge.capture_sequence(profile.parent.name, request.get("clip") or WALK, "Custom" if request.get("clip") else "Walk"):
             pass
     except Exception as e:
         warnings.append("Motion was not imported. " + str(e))
         unreal.log_warning(traceback.format_exc())
-    return dict(hash=bridge._ref(profile)["sha256"], working=source["working"],
-                measurements=source["measurements"], warnings=warnings)
+    return dict(hash=bridge._ref(profile)["sha256"], working=source.get("working"),
+                measurements=source.get("measurements"), warnings=warnings)
 
 
 def main():
@@ -119,12 +129,19 @@ def main():
     if (not re.fullmatch("Studio_[a-f0-9]{12}", ROOT.name) or ROOT.name != request["workspace"]
             or not (ROOT / (ROOT.name + ".uproject")).is_file() or (ROOT / "response.json").exists()):
         raise RuntimeError("Expected a fresh private studio project")
-    try:
-        response = capture(request)
-    except Exception as exc:
-        unreal.log_warning(traceback.format_exc())
-        response = dict(error=str(exc))
-    bridge._write(ROOT / "response.json", response)
+    profiles = []
+    for entry in request["characters"]:
+        try:
+            response = capture(entry)
+        except Exception as exc:
+            unreal.log_warning(traceback.format_exc())
+            response = dict(error=str(exc))
+        response["asset"] = entry["asset"]
+        profiles.append(response)
+        # Release transient preview meshes before loading the next person.
+        if len(request["characters"]) > 1:
+            unreal.SystemLibrary.collect_garbage()
+    bridge._write(ROOT / "response.json", dict(profiles=profiles))
 
 
 main()

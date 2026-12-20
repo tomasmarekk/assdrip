@@ -1,4 +1,5 @@
 mod creator;
+mod library;
 mod publish;
 mod stream;
 mod wardrobe;
@@ -43,6 +44,11 @@ enum Action {
     },
     Capture {
         request: creator::Character,
+    },
+    ImportProject {
+        characters: Vec<String>,
+        garments: Vec<String>,
+        clip: Option<String>,
     },
     Open {
         path: PathBuf,
@@ -155,8 +161,23 @@ fn inspect_project(path: &Path, workspace: &mut Workspace, stop: &AtomicBool) ->
     workspace.project = Some(path.to_owned());
     workspace.index = None;
     workspace.scan = captures;
-    let installation =
-        creator::find_engine(&meta.association).filter(|p| unreal::editor(p, &meta).is_ok());
+    // Prefer the bundled writer's engine for a compatible private copy. Never
+    // load its plugin into the source project or rewrite the source version.
+    let installation = meta
+        .wardrobe
+        .and_then(|_| creator::find_engine("5.9"))
+        .filter(|p| unreal::editor(p, &meta).is_ok())
+        .or_else(|| {
+            creator::find_engine(&meta.association).filter(|p| unreal::editor(p, &meta).is_ok())
+        });
+    if let Some(dir) = installation.as_deref() {
+        let version =
+            ad_interchange::read_metadata(&unreal::engine_dir(dir).join("Build/Build.version"))?;
+        let engine = format!("5.{}", version["MinorVersion"]);
+        if engine != meta.association {
+            notes.push(format!("Reading a separate copy in UE {engine}. Native packages created in that editor require UE {engine} or newer."));
+        }
+    }
     Ok(
         json!({"project":meta,"file":path,"installation":installation,"captures":list,"notes":notes}),
     )
@@ -197,9 +218,49 @@ impl Workspace {
                     self.engine.as_ref()
                 }
                 .ok_or_else(|| invalid("Select a matching Unreal Engine installation."))?;
-                let (next, msg) = creator::capture(request, installation, source, stop, progress)?;
+                let (next, msg) =
+                    creator::capture(&[request], installation, source, stop, progress)?;
                 *w = next;
                 message = msg;
+            }
+            ImportProject {
+                characters,
+                garments,
+                clip,
+            } => {
+                let project = self
+                    .project
+                    .as_deref()
+                    .ok_or_else(|| invalid("Choose a project."))?;
+                let index = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| invalid("Scan the project first."))?;
+                let requests = creator::selected_characters(&index.1, &characters, clip)?;
+                let (mut next, mut summary) = creator::capture(
+                    &requests,
+                    &index.0,
+                    Some((project, &index.1)),
+                    stop,
+                    progress,
+                )?;
+                if !garments.is_empty() {
+                    let result =
+                        creator::garments(&mut next, project, index, &garments, stop, progress);
+                    if stop.load(Ordering::Relaxed) {
+                        return Err(invalid(
+                            "Import cancelled. Imported profiles remain in My characters.",
+                        ));
+                    }
+                    summary.push('\n');
+                    summary.push_str(
+                        &result.unwrap_or_else(|e| {
+                            format!("Could not add the garments. {}", e.detail)
+                        }),
+                    );
+                }
+                *w = next;
+                message = summary;
             }
             Start => {
                 if let Some(path) = self.initial.take() {
@@ -214,7 +275,7 @@ impl Workspace {
                             .profile
                             .as_ref()
                             .ok_or_else(|| invalid("Select a body for the requested clip."))?;
-                        let entry = motion::list(&library, profile)?
+                        let entry = motion::list(&library::for_profile(profile)?, profile)?
                             .into_iter()
                             .find(|c| c.name == name)
                             .ok_or_else(|| {
@@ -224,15 +285,15 @@ impl Workspace {
                     }
                     *w = loaded;
                 } else if w.profile.is_none() && w.pieces.is_empty() {
-                    let cards = catalog::list(&library)?;
-                    if let Some(card) = cards.iter().min_by_key(|c| {
+                    let cards = library::cards()?;
+                    if let Some((library, card)) = cards.iter().min_by_key(|(library, c)| {
                         (
                             c.name != "Ada",
                             !library.join(&c.hash).join("studio.json").is_file(),
                         )
                     }) {
                         w.switch(
-                            catalog::reopen(&library, card)?,
+                            catalog::reopen(library, card)?,
                             card.name.clone(),
                             60.,
                             stop,
@@ -251,10 +312,7 @@ impl Workspace {
                 w.add(scene)?;
             }
             New { hash, name } => {
-                let card = catalog::list(&library)?
-                    .into_iter()
-                    .find(|c| c.hash == hash)
-                    .ok_or_else(|| invalid("This preset is no longer available."))?;
+                let (library, card) = library::lookup(&hash)?;
                 let p = catalog::reopen(&library, &card)?;
                 let mut next = Wardrobe::from_profile(p, validate_name(&name)?);
                 if let Some(p) = &next.profile
@@ -266,10 +324,7 @@ impl Workspace {
                 *w = next;
             }
             Switch { hash, distance } => {
-                let card = catalog::list(&library)?
-                    .into_iter()
-                    .find(|c| c.hash == hash)
-                    .ok_or_else(|| invalid("Reconnect that body preset."))?;
+                let (library, card) = library::lookup(&hash)?;
                 if !(1.0..=300.0).contains(&distance) {
                     return Err(invalid("Choose a transfer range from 1 to 300 mm."));
                 }
@@ -447,14 +502,14 @@ impl Workspace {
                 "materials":materials,"warnings":g.draft.warnings}));
         }
         let clips = if let Some(p) = &w.profile {
-            motion::list(&library, p)?
+            motion::list(&library::for_profile(p)?, p)?
                 .into_iter()
                 .map(|x| json!({"name":x.name,"path":x.path}))
                 .collect::<Vec<_>>()
         } else {
             vec![]
         };
-        let cards=catalog::list(&library)?.into_iter().map(|card|{
+        let cards=library::cards()?.into_iter().map(|(library,card)|{
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
             json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some()})
         }).collect::<Vec<_>>();
@@ -602,7 +657,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
 /// Batch entry point for creating a wardrobe through the same validated actions as the desktop.
 pub(super) fn create_character(
     engine: &Path,
-    source: &Path,
+    source: Option<&Path>,
     output: &Path,
     project: Option<&Path>,
 ) -> Result<()> {
@@ -613,7 +668,7 @@ pub(super) fn create_character(
     let progress = AtomicUsize::new(0);
     let cancel = AtomicBool::new(false);
     let mut dispatch = |action| ws.apply(action, &cancel, &progress);
-    let value = source.to_str().ok_or_else(|| invalid("Invalid source"))?;
+    let mut index = Value::Null;
     if let Some(path) = project {
         if output
             .parent()
@@ -632,7 +687,7 @@ pub(super) fn create_character(
         dispatch(Action::Inspect {
             path: path.to_owned(),
         })?;
-        dispatch(Action::Index {
+        index = dispatch(Action::Index {
             installation: engine.to_owned(),
         })?;
     } else {
@@ -640,20 +695,39 @@ pub(super) fn create_character(
             installation: Some(engine.to_owned()),
         })?;
     }
-    let request = creator::Character {
-        preset: project.is_none().then(|| value.to_owned()),
-        asset: project.map(|_| value.to_owned()),
-        clip: None,
-        measurements: Default::default(),
-        name: value.rsplit('/').next().unwrap_or(value).to_owned(),
+    let result = if let Some(source) = source {
+        let value = source.to_str().ok_or_else(|| invalid("Invalid source"))?;
+        let request = creator::Character {
+            preset: project.is_none().then(|| value.to_owned()),
+            asset: project.map(|_| value.to_owned()),
+            clip: None,
+            measurements: Default::default(),
+            name: value.rsplit('/').next().unwrap_or(value).to_owned(),
+        };
+        dispatch(Action::Capture { request })?
+    } else {
+        let assets = index["result"]["assets"]
+            .as_array()
+            .ok_or_else(|| invalid("No Unreal inventory."))?;
+        let select = |kind: &str| {
+            assets
+                .iter()
+                .filter(|a| a["kind"] == kind)
+                .filter_map(|a| a["path"].as_str().map(str::to_owned))
+                .collect()
+        };
+        dispatch(Action::ImportProject {
+            characters: select("MetaHumanCharacter"),
+            garments: select("MetaHumanWardrobeItem"),
+            clip: None,
+        })?
     };
-    let result = dispatch(Action::Capture { request })?;
     let saved = dispatch(Action::Save {
         folder: Some(output.to_owned()),
     })?;
     println!(
         "{}",
-        json!({"profile":result["profile"],"clip":result["clip"],"message":result["message"],"wardrobe":saved["saved"]})
+        json!({"profile":result["profile"],"clip":result["clip"],"message":result["message"],"items":result["pieces"].as_array().map(Vec::len),"wardrobe":saved["saved"]})
     );
     Ok(())
 }

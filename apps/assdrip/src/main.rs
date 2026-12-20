@@ -47,6 +47,20 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
     let launch = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [flag, engine, source, output] = launch.as_slice()
+        && flag == "--import-project"
+    {
+        if let Err(e) = studio::create_character(
+            engine.as_ref(),
+            None,
+            output.as_ref(),
+            Some(source.as_ref()),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if let [flag, file, folder, rest @ ..] = launch.as_slice()
         && flag == "--export-wardrobe"
         && rest.len() <= 1
@@ -83,7 +97,7 @@ fn main() -> eframe::Result {
     {
         if let Err(e) = studio::create_character(
             engine.as_ref(),
-            source.as_ref(),
+            Some(source.as_ref()),
             output.as_ref(),
             project.first().map(Path::new),
         ) {

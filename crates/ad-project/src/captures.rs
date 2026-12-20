@@ -91,6 +91,26 @@ fn paired(project: &Path) -> Result<(PathBuf, Value)> {
     Ok((base, probe))
 }
 fn identify(source: &Value, meta: &Value) -> Result<(Origin, String)> {
+    if source["origin"] == "SkeletalMesh" {
+        let path = source["mesh"].as_str().unwrap_or_default();
+        let skeleton = source["skeleton"].as_str().unwrap_or_default();
+        if !path.starts_with("/Game/")
+            || !skeleton.starts_with("/Game/")
+            || path.contains("..")
+            || skeleton.contains("..")
+            || meta["origin"] != "ue"
+            || meta["source_mesh"] != path
+            || meta["source_skeleton"] != skeleton
+        {
+            return Err(error("Body mesh and capture do not match."));
+        }
+        let name = path
+            .rsplit_once('.')
+            .map(|(_, n)| n)
+            .filter(|n| !n.is_empty() && !n.contains('/'))
+            .ok_or_else(|| error("Missing asset name."))?;
+        return Ok((Origin::Custom, name.to_owned()));
+    }
     let path = source["character"].as_str().unwrap_or_default();
     let origin = match source["origin"].as_str() {
         Some("Creator") if path.starts_with("/MetaHumanCharacter/Optional/Presets/") => {

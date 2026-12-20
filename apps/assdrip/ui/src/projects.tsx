@@ -50,6 +50,7 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
   const [query, filter] = useState(""),
     [tab, select] = useState(0);
   const [motion, pickClip] = useState<string | null>(null);
+  const [people, selectPeople] = useState<string[]>([]);
   const [garments, toggle] = useState<string[]>([]);
   const [checked, check] = useState<number[]>([]);
   const [slug, name] = useState(
@@ -72,6 +73,14 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
       a.path.toLowerCase().includes(query.toLowerCase()),
   );
   const meta = source?.project;
+  const foundPeople = assets
+    .filter((a) => a.kind === "MetaHumanCharacter")
+    .map((a) => a.path);
+  const items = assets
+    .filter((a) => a.kind === "MetaHumanWardrobeItem")
+    .map((a) => a.path);
+  const batch = (characters: string[], clothes: string[]) =>
+    run({ type: "importProject", characters, garments: clothes, clip: motion });
   return (
     <div className="stack">
       <div className="row">
@@ -119,8 +128,8 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
             )}
             {meta?.wardrobe === false && (
               <small>
-                Native Wardrobe Items require UE 5.6 or newer. Check Meshes for
-                legacy clothing.
+                Native Wardrobe Items require UE 5.6 or newer. Under Meshes,
+                choose a skeletal body for fitting, then import clothing meshes.
               </small>
             )}
             {source.notes.map((n) => (
@@ -217,8 +226,68 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
               )}
               {tab === 0 && (
                 <small>
-                  Import creates an editable copy with a motion preview. Choose
-                  an animation under Motion or use the default walk.
+                  The first character opens in Studio. Switch to the others from
+                  Character. Choose a clip under Motion or use the default walk.
+                </small>
+              )}
+              {foundPeople.length > 0 &&
+                tab === 0 &&
+                !people.length &&
+                !garments.length &&
+                !query && (
+                  <Button
+                    size="sm"
+                    isDisabled={busy}
+                    onPress={() => batch(foundPeople, items)}
+                  >
+                    Import project · {foundPeople.length} characters &{" "}
+                    {items.length} wardrobe items
+                  </Button>
+                )}
+              {people.length > 0 && (
+                <div className="row between">
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={busy}
+                    onPress={() => {
+                      selectPeople([]);
+                      toggle([]);
+                    }}
+                  >
+                    Clear selection
+                  </Button>
+                  <Button
+                    size="sm"
+                    isDisabled={busy}
+                    onPress={() => batch(people, garments)}
+                  >
+                    Import selected · {people.length} characters &{" "}
+                    {garments.length} garments
+                  </Button>
+                </div>
+              )}
+              {tab === 0 && !!results.length && (
+                <Button
+                  size="sm"
+                  variant="tertiary"
+                  isDisabled={busy}
+                  onPress={() =>
+                    selectPeople(
+                      people.length ? [] : results.map((a) => a.path),
+                    )
+                  }
+                >
+                  {people.length
+                    ? "Clear characters"
+                    : "Select all visible characters"}
+                </Button>
+              )}
+              {tab === 2 && (
+                <small>
+                  Use body opens a reference mesh for fitting and motion. Select
+                  its garment meshes with the checkboxes. A reference body
+                  cannot build native Wardrobe Items.
                 </small>
               )}
               {(tab === 1 || tab === 2) && (
@@ -248,13 +317,15 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                       : "Select all " +
                         (tab === 1 ? "wardrobe items" : "meshes")}
                   </Button>
-                  <Button
-                    size="sm"
-                    isDisabled={busy || !garments.length}
-                    onPress={() => run({ type: "garments", paths: garments })}
-                  >
-                    Add to wardrobe ({garments.length})
-                  </Button>
+                  {!people.length && (
+                    <Button
+                      size="sm"
+                      isDisabled={busy || !garments.length}
+                      onPress={() => run({ type: "garments", paths: garments })}
+                    >
+                      Add to wardrobe ({garments.length})
+                    </Button>
+                  )}
                 </div>
               )}
               <div className="results">
@@ -262,13 +333,30 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                   const Icon = groups[tab].icon;
                   return (
                     <div className="row asset" key={a.path}>
-                      {[
-                        "MetaHumanWardrobeItem",
-                        "ChaosClothAsset",
-                        "ChaosOutfitAsset",
-                        "StaticMesh",
-                        "SkeletalMesh",
-                      ].includes(a.kind) ? (
+                      {a.kind === "MetaHumanCharacter" ? (
+                        <Checkbox
+                          aria-label={a.name}
+                          isDisabled={busy}
+                          isSelected={people.includes(a.path)}
+                          onChange={(v) =>
+                            selectPeople(
+                              v
+                                ? [...people, a.path]
+                                : people.filter((p) => p !== a.path),
+                            )
+                          }
+                        >
+                          <Checkbox.Control>
+                            <Checkbox.Indicator />
+                          </Checkbox.Control>
+                        </Checkbox>
+                      ) : [
+                          "MetaHumanWardrobeItem",
+                          "ChaosClothAsset",
+                          "ChaosOutfitAsset",
+                          "StaticMesh",
+                          "SkeletalMesh",
+                        ].includes(a.kind) ? (
                         <Checkbox
                           aria-label={a.name}
                           isSelected={garments.includes(a.path)}
@@ -293,23 +381,26 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
                           {a.kind} · {a.path}
                         </small>
                       </div>
-                      {a.kind === "MetaHumanCharacter" && (
+                      {a.kind === "SkeletalMesh" && !people.length && (
+                        <Button
+                          size="sm"
+                          isDisabled={busy || garments.includes(a.path)}
+                          variant="secondary"
+                          onPress={() => batch([a.path], garments)}
+                        >
+                          Use body
+                        </Button>
+                      )}
+                      {a.kind === "MetaHumanCharacter" && !people.length && (
                         <Button
                           size="sm"
                           variant="secondary"
                           isDisabled={busy}
-                          onPress={() =>
-                            run({
-                              type: "capture",
-                              request: {
-                                asset: a.path,
-                                name: a.name,
-                                clip: motion,
-                              },
-                            })
-                          }
+                          onPress={() => batch([a.path], garments)}
                         >
-                          Import
+                          {garments.length
+                            ? `Import + ${garments.length}`
+                            : "Import"}
                         </Button>
                       )}
                       {a.kind === "AnimSequence" && (

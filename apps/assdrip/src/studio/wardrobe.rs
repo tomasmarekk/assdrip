@@ -164,7 +164,7 @@ impl Wardrobe {
             self.name = name;
             return Ok(());
         }
-        let root = catalog::library()?;
+        let root = library::for_profile(&p)?;
         let entries = motion::list(&root, &p)?;
         let same = entries
             .iter()
@@ -302,13 +302,7 @@ impl Wardrobe {
                 }
                 out.profile = Some(Arc::new(p));
             } else {
-                let library = catalog::library()?;
-                let card = catalog::list(&library)?
-                    .into_iter()
-                    .find(|c| c.hash == hash)
-                    .ok_or_else(|| {
-                        invalid("Reconnect the body profile for this empty wardrobe.")
-                    })?;
+                let (library, card) = library::lookup(hash)?;
                 out.profile = Some(Arc::new(catalog::reopen(&library, &card)?));
             }
         }
