@@ -274,7 +274,7 @@ mod tests {
             &mut first,
             author::Operation::Transfer {
                 distance_mm: 20.,
-                pin: None,
+                pin: vec![],
             },
         )?;
         let g = first.edit.as_mut().unwrap();

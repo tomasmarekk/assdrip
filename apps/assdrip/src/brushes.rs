@@ -603,7 +603,7 @@ mod tests {
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p))?;
         let transfer = || author::Operation::Transfer {
             distance_mm: 20.,
-            pin: None,
+            pin: vec![],
         };
         author::batch(&mut scene, transfer())?;
         let mesh = scene.garment().unwrap();

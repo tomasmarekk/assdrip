@@ -24,5 +24,4 @@ bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }
 
-[dev-dependencies]
 tempfile.workspace = true

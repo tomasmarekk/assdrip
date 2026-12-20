@@ -1,6 +1,7 @@
 //! Double precision spatial queries and authoring in metres.
 pub mod brush;
 pub mod contact;
+pub mod resize;
 mod solve;
 use ad_domain::{Face, FaceId, Mesh};
 use glam::DVec3;
@@ -18,6 +19,8 @@ pub enum Failure {
     EmptySurface,
     PairLimit,
     CollapsedFace(FaceId),
+    SurfaceMismatch,
+    FlippedFrame(FaceId),
     Unassigned(Vec<usize>),
 }
 pub type Result<T> = std::result::Result<T, Failure>;

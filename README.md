@@ -2,7 +2,9 @@
 
 AssDrip is a native Windows x64 garment authoring tool for MetaHuman Creator. The desktop uses Rust, egui and wgpu on DirectX 12. AssDripEditor runs inside the local Unreal Editor for Full Body and motion capture and for building native test wardrobe items.
 
-The current version is a development preview. A staged wardrobe item still needs in-engine checks. The parametric path accepts one to eight separately fitted sizes with one LOD and a captured clip per size. Unreal transfers the weights again. Assembly qualification and independent reuse tests are in progress.
+The current version is a development preview. A staged wardrobe item still needs in-engine checks. The parametric path accepts one to eight fitted sizes with one LOD and a captured clip per size. Unreal transfers the weights again. Assembly qualification and independent reuse tests are in progress.
+
+Use **Project → Fit selected sizes** to transfer a weighted fit to compatible registered bodies. Each size keeps its own copy of the inputs, body, edits and clip. Review each size before staging the set. See [Getting started](packaging/GettingStarted.md) for the full workflow.
 
 ## Use the bundle
 

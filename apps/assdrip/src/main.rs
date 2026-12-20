@@ -9,6 +9,7 @@ mod placement;
 mod project;
 mod scan;
 mod scene;
+mod sizes;
 mod viewport;
 use ad_interchange::{Error, Result};
 use ad_project::catalog::{self, Card, Origin};
@@ -62,6 +63,13 @@ fn main() -> eframe::Result {
                 eprintln!("{e}");
                 std::process::exit(1);
             }
+        }
+        return Ok(());
+    }
+    if args.next_if(|s| s == "--fit-sizes").is_some() {
+        if let Err(e) = sizes::cli(args) {
+            eprintln!("{e}");
+            std::process::exit(1);
         }
         return Ok(());
     }
@@ -302,7 +310,7 @@ fn main() -> eframe::Result {
                         scene,
                         author::Operation::Transfer {
                             distance_mm,
-                            pin: None,
+                            pin: vec![],
                         },
                     )?;
                 }
@@ -413,6 +421,7 @@ impl Editor {
     }
     fn install(&mut self, scene: Scene) {
         self.staging.sizes.clear();
+        self.staging.fitting.reset_selection();
         self.loading = None;
         self.message.clear();
         self.clips.clear();

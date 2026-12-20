@@ -17,7 +17,7 @@ pub enum Operation {
     },
     Transfer {
         distance_mm: f64,
-        pin: Option<(BoneId, Vec<usize>)>,
+        pin: Vec<(BoneId, Vec<usize>)>,
     },
 }
 struct Request {
@@ -128,7 +128,7 @@ impl Request {
             }
             Operation::Transfer { distance_mm, pin } => {
                 let mut pinned = std::collections::BTreeMap::new();
-                if let Some((bone, points)) = pin {
+                for (bone, points) in pin {
                     for i in points {
                         pinned.insert(i, [(bone, 1.)].into());
                     }
@@ -164,7 +164,10 @@ impl Request {
                     tx.skin.bones,
                 )
                 .map_err(failure)?;
-                if pinned.keys().any(|i| locks.contains_key(i)) {
+                if pinned
+                    .iter()
+                    .any(|(i, row)| locks.get(i).is_some_and(|locked| locked != row))
+                {
                     return Err(Error::new(
                         "AD_SKIN",
                         "Unlock the pinned part before rigid transfer",
@@ -189,6 +192,77 @@ impl Request {
         })
     }
 }
+/// Run the same proposal steps as a single size, without mutating the open scene.
+pub(super) fn fit_size(
+    source: Arc<ad_import::Draft>,
+    base: &Surface<'_>,
+    target: &mut ad_project::storage::Snapshot,
+    distance_mm: f64,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let profile = target
+        .profile
+        .as_ref()
+        .ok_or_else(|| Error::new("AD_PROFILE", "Missing size profile"))?;
+    let layout = &mut target.layout;
+    let mut mesh = layout
+        .solved
+        .as_ref()
+        .ok_or_else(|| Error::new("AD_FIT", "Missing source fit"))?
+        .0
+        .as_ref()
+        .clone();
+    let mapped =
+        ad_geometry::resize::resize(base, &profile.body, &mesh, stop).map_err(|e| match e {
+            Failure::Unassigned(ids) => Error::new(
+                "AD_FIT",
+                format!(
+                    "V{} has an ambiguous body anchor. Fit this size by hand.",
+                    ids[0]
+                ),
+            ),
+            _ => failure(e),
+        })?;
+    let projection = format!(
+        "{} points adjusted to prevent flipped faces · max {:.2} mm.",
+        mapped.adjusted, mapped.largest_adjustment_mm
+    );
+    mesh.positions = mapped.points;
+    mesh.skin = source.mesh.skin.clone();
+    ad_import::refresh_basis(&source.mesh, &mut mesh)?;
+    layout.pose.clear();
+    layout.solved = Some(Solved(Arc::new(mesh)));
+    let mut fitting = layout.clone();
+    for (_, group) in &mapped.rigid {
+        fitting.frozen.extend(group);
+    }
+    let fit = Request {
+        source: source.clone(),
+        profile: Some(profile.clone()),
+        layout: fitting,
+        op: Operation::Fit,
+    }
+    .run(stop)?;
+    layout.solved = fit.mesh.map(Solved);
+    let weighted = Request {
+        source,
+        profile: Some(profile.clone()),
+        layout: layout.clone(),
+        op: Operation::Transfer {
+            distance_mm,
+            pin: mapped.rigid,
+        },
+    }
+    .run(stop)?;
+    layout.solved = weighted.mesh.map(Solved);
+    Ok(format!(
+        "{projection}\n{}\n{}",
+        fit.summary
+            .trim_end_matches(" Transfer weights after fitting."),
+        weighted.summary
+    ))
+}
+
 struct Task {
     revision: Revision,
     rx: Receiver<Result<Outcome>>,
@@ -204,7 +278,7 @@ pub struct Workbench {
     preview: Option<(Revision, Arc<Mesh>)>,
     before: bool,
     pub status: String,
-    distance_mm: f64,
+    pub distance_mm: f64,
     bone: usize,
     filter: String,
     lining: usize,
@@ -387,7 +461,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             } else if ui.button("Transfer weights").clicked() {
                 op = Some(Operation::Transfer {
                     distance_mm: work.distance_mm,
-                    pin: None,
+                    pin: vec![],
                 });
             }
             ui.add(
@@ -443,7 +517,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
                     .collect();
                 op = Some(Operation::Transfer {
                     distance_mm: work.distance_mm,
-                    pin: Some((BoneId(work.bone as u32), points)),
+                    pin: vec![(BoneId(work.bone as u32), points)],
                 });
             }
         });
@@ -486,7 +560,7 @@ mod tests {
             &mut scene,
             Operation::Transfer {
                 distance_mm: 20.,
-                pin: None,
+                pin: vec![],
             },
         )?;
         let accepted = scene.garment().unwrap().clone();

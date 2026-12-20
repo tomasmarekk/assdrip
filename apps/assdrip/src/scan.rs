@@ -460,7 +460,7 @@ mod tests {
             &mut s,
             Operation::Transfer {
                 distance_mm: 20.,
-                pin: None,
+                pin: vec![],
             },
         )?;
         s.edit.as_mut().unwrap().linked_clip = Some(Arc::new(ad_interchange::load_clip(

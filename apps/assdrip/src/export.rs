@@ -95,7 +95,7 @@ fn materials(root: &Path, d: &ad_import::Draft) -> Result<Vec<Value>> {
     Ok(table)
 }
 
-fn validate_source(s: &Snapshot, d: &ad_import::Draft) -> Result<()> {
+pub(super) fn validate_source(s: &Snapshot, d: &ad_import::Draft) -> Result<()> {
     let p = s
         .profile
         .as_ref()
@@ -128,7 +128,7 @@ fn validate_source(s: &Snapshot, d: &ad_import::Draft) -> Result<()> {
     Ok(())
 }
 
-fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
+pub(super) fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
     let (Some(a), Some(b)) = (&first.profile, &other.profile) else {
         return Err(error("Missing Full Body"));
     };
@@ -181,12 +181,28 @@ fn collect_sizes(
     if additional.len() >= 8 {
         return Err(error("Up to eight source sizes per outfit."));
     }
+    let members = if let [set] = additional
+        && set.extension().is_some_and(|s| s == "adsizes")
+    {
+        sizes::members(set, &first)?
+    } else {
+        additional
+            .iter()
+            .enumerate()
+            .map(|(i, path)| {
+                Scene::open(path)
+                    .and_then(|scene| {
+                        scene
+                            .snapshot()
+                            .ok_or_else(|| error("Choose a saved garment project"))
+                    })
+                    .map_err(|e| error(format!("Size {:02} · {e}", i + 2)))
+            })
+            .collect::<Result<Vec<_>>>()?
+    };
     let mut sizes = vec![first];
-    for (i, path) in additional.iter().enumerate() {
+    for (i, extra) in members.into_iter().enumerate() {
         let load = || -> Result<Snapshot> {
-            let extra = Scene::open(path)?
-                .snapshot()
-                .ok_or_else(|| error("Choose a saved garment project"))?;
             validate_source(&extra, d)?;
             for existing in &sizes {
                 compatible(existing, &extra)?;
@@ -456,6 +472,7 @@ pub struct Staging {
     pub sizes: Vec<PathBuf>,
     task: Option<Receiver<Result<String>>>,
     report: Option<String>,
+    pub fitting: sizes::Selection,
 }
 impl Default for Staging {
     fn default() -> Self {
@@ -464,6 +481,7 @@ impl Default for Staging {
             sizes: vec![],
             task: None,
             report: None,
+            fitting: Default::default(),
         }
     }
 }
@@ -484,9 +502,11 @@ impl Staging {
                 Err(e) => e.to_string(),
             };
             self.task = None;
+            self.fitting.finished();
         }
     }
     pub fn report(&mut self, ui: &mut Ui) {
+        self.fitting.cancel_ui(ui);
         let Some(report) = &self.report else { return };
         let mut open = true;
         egui::Window::new("Unreal Engine · AssDrip")
@@ -538,17 +558,33 @@ impl Staging {
             self.start(ui, move || read_report(&path));
         }
     }
-    pub fn controls(&mut self, ui: &mut Ui, scene: &Scene) {
+    pub fn controls(&mut self, ui: &mut Ui, scene: &Scene, cards: &[Card]) {
         if self.task.is_some() {
             ui.spinner();
             return;
         }
         caption(ui, "UNREAL ENGINE   /   TEST COPY");
         ui.text_edit_singleline(&mut self.slug);
-        ui.label(format!(
-            "{} source sizes  ·  1 wardrobe item",
-            1 + self.sizes.len()
-        ));
+        if !scene.work.ready() || scene.matching.enabled || scene.brushes.active() {
+            ui.weak("Finish the current edit and return from Match pose before staging.");
+            return;
+        }
+        if let Some(task) = self.fitting.controls(ui, scene, cards) {
+            self.start(ui, task);
+            return;
+        }
+        let grouped = self
+            .sizes
+            .iter()
+            .any(|p| p.extension().is_some_and(|s| s == "adsizes"));
+        if grouped {
+            ui.label("Saved size set  ·  1 wardrobe item");
+        } else {
+            ui.label(format!(
+                "{} source sizes  ·  1 wardrobe item",
+                1 + self.sizes.len()
+            ));
+        }
         ui.weak("Size 01 uses this project. Additional sizes use their saved fit and clip at staging time.");
         let mut remove = None;
         for (i, path) in self.sizes.iter().enumerate() {
@@ -557,14 +593,27 @@ impl Staging {
                     remove = Some(i);
                 }
                 let name = path.parent().and_then(Path::file_name).unwrap_or_default();
-                ui.label(format!("Size {:02}   {}", i + 2, name.to_string_lossy()))
-                    .on_hover_text(path.display().to_string());
+                let label = if grouped {
+                    format!("Set   {}", name.to_string_lossy())
+                } else {
+                    format!("Size {:02}   {}", i + 2, name.to_string_lossy())
+                };
+                ui.label(label).on_hover_text(path.display().to_string());
             });
         }
         if let Some(i) = remove {
             self.sizes.remove(i);
         }
-        if self.sizes.len() < 7
+        if self.sizes.is_empty()
+            && ui.small_button("Load size set…").clicked()
+            && let Some(file) = rfd::FileDialog::new()
+                .add_filter("Fitted size set", &["adsizes"])
+                .pick_file()
+        {
+            self.sizes.push(file);
+        }
+        if !grouped
+            && self.sizes.len() < 7
             && ui.small_button("Add saved size…").clicked()
             && let Some(path) = rfd::FileDialog::new()
                 .add_filter("AssDrip project", &["assdrip"])
@@ -572,10 +621,6 @@ impl Staging {
             && !self.sizes.contains(&path)
         {
             self.sizes.push(path);
-        }
-        if !scene.work.ready() || scene.matching.enabled || scene.brushes.active() {
-            ui.weak("Finish the current edit and return from Match pose before staging.");
-            return;
         }
         ui.weak("Prepare a parametric job for a paired project copy. UE will recalculate all weights, including rigid assignments. Check the fit and resizing in the editor.");
         if ui.button("Select test project…").clicked()
@@ -656,6 +701,26 @@ mod tests {
             sizes.push(next);
         }
         assert!(compatible(&sizes[0], &sizes[0]).is_err());
+        let group = tempfile::tempdir()?;
+        let mut rows = vec![];
+        for (i, s) in sizes.iter().enumerate() {
+            let folder = group.path().join(format!("Size{:02}", i + 1));
+            ad_project::storage::Directory::create(&folder)?.save(s, false)?;
+            rows.push(json!({"item":s.item_id,"profile":s.profile.as_ref().unwrap().hash}));
+        }
+        let index = group.path().join("sizes.adsizes");
+        let write = |rows: &[Value]| {
+            fs::write(
+                &index,
+                json!({"format":"assdrip.sizes/1","sizes":rows}).to_string(),
+            )
+        };
+        write(&rows)?;
+        assert_eq!(sizes::members(&index, &sizes[0])?.len(), 3);
+        assert!(sizes::members(&index, &sizes[1]).is_err());
+        rows.swap(2, 3);
+        write(&rows)?;
+        assert!(sizes::members(&index, &sizes[0]).is_err());
         let dir = tempfile::tempdir()?;
         let (sources, tests, digest) = write_sizes(dir.path(), &sizes)?;
         fs::create_dir(dir.path().join("data"))?;

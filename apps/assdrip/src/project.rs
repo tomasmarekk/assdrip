@@ -301,7 +301,7 @@ impl Editor {
                 && let Some(scene) = &self.scene
                 && !scene.synthetic()
             {
-                self.staging.controls(ui, scene);
+                self.staging.controls(ui, scene, &self.cards);
                 ui.separator();
             }
             if let Some(g) = self.edited() {
