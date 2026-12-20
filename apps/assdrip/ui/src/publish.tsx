@@ -4,12 +4,19 @@ import { FolderOutput } from "lucide-react";
 import { pick, type Action, type Session } from "./api";
 import type { Options } from "./character";
 
-export type Collection = {
-  project: string;
-  characters: string[];
-  wardrobe: string[];
-  status: "staged";
-};
+export type Collection =
+  | {
+      status: "skeletal";
+      folder: string;
+      meshes: { name: string; file: string }[];
+      bones: number;
+    }
+  | {
+      project: string;
+      characters: string[];
+      wardrobe: string[];
+      status: "staged";
+    };
 export function Publish({
   session,
   options,
@@ -33,6 +40,68 @@ export function Publish({
   );
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
+  const [format, setFormat] = useState(
+    session.profile?.project || !layers.length ? "native" : "fbx",
+  );
+  const transfer = !!missing.length && (
+    <>
+      <p>{missing.map((p) => p.name).join(", ")} · missing weights</p>
+      <Button
+        size="sm"
+        variant="secondary"
+        isDisabled={busy}
+        onPress={() => run({ type: "transferMissing", distance: 85 })}
+      >
+        Transfer missing weights · 85 mm
+      </Button>
+    </>
+  );
+  const selector = layers.length > 0 && (
+    <Select fullWidth value={format} onChange={(v) => setFormat(String(v))}>
+      <Label>Export format</Label>
+      <Select.Trigger>
+        <Select.Value />
+        <Select.Indicator />
+      </Select.Trigger>
+      <Select.Popover>
+        <ListBox>
+          <ListBox.Item id="native" textValue="MetaHuman wardrobe">
+            MetaHuman wardrobe
+            <ListBox.ItemIndicator />
+          </ListBox.Item>
+          <ListBox.Item id="fbx" textValue="Skeletal meshes (.fbx)">
+            Skeletal meshes (.fbx)
+            <ListBox.ItemIndicator />
+          </ListBox.Item>
+        </ListBox>
+      </Select.Popover>
+    </Select>
+  );
+  if (result?.status === "skeletal")
+    return (
+      <div className="stack">
+        <h3>Skeletal meshes saved</h3>
+        <small>{result.folder}</small>
+        <div className="results">
+          {result.meshes.map((m) => (
+            <div className="asset" key={m.file}>
+              <strong>{m.name}</strong>
+              <small>{m.file}</small>
+            </div>
+          ))}
+        </div>
+        <p>
+          Import the FBX files into the Content Browser as Skeletal Meshes. Use
+          a matching skeleton with the same reference pose ({result.bones}{" "}
+          bones). If needed, create a skeleton with the first file and select it
+          for the others.
+        </p>
+        <small>
+          Check textures and skinning after import. The material settings are in
+          meshes.json.
+        </small>
+      </div>
+    );
   if (result)
     return (
       <div className="stack">
@@ -65,9 +134,38 @@ export function Publish({
         </small>
       </div>
     );
+  if (format === "fbx" && layers.length)
+    return (
+      <div className="stack">
+        {selector}
+        <h3>{session.name}</h3>
+        <p>
+          Save one skinned FBX per piece, including hidden layers. Each uses the
+          current fit, your painted weights and the selected body’s skeleton. No
+          motion clip is required.
+        </p>
+        <small>
+          For projects without MetaHuman Creator or teams using a shared
+          skeleton. These meshes fit this body only. FBX excludes the character
+          and parametric Wardrobe Items.
+        </small>
+        {transfer}
+        <Button
+          isDisabled={busy || !!missing.length}
+          onPress={async () => {
+            const folder = await pick("exchange");
+            if (folder) run({ type: "exchange", folder });
+          }}
+        >
+          <FolderOutput />
+          Export {layers.length} {layers.length === 1 ? "mesh" : "meshes"}
+        </Button>
+      </div>
+    );
   if (!session.profile?.project)
     return (
       <div className="stack">
+        {selector}
         <p>
           Choose a character created in this app or import a MetaHuman from an
           Unreal project. Older captures need their original paired project for
@@ -78,6 +176,7 @@ export function Publish({
     );
   return (
     <div className="stack">
+      {selector}
       <div className="row between">
         <h3>{session.name}</h3>
         <Chip size="sm">
@@ -181,19 +280,7 @@ export function Publish({
           </Select.Popover>
         </Select>
       )}
-      {!!missing.length && (
-        <>
-          <p>{missing.map((p) => p.name).join(", ")} · missing weights</p>
-          <Button
-            size="sm"
-            variant="secondary"
-            isDisabled={busy}
-            onPress={() => run({ type: "transferMissing", distance: 85 })}
-          >
-            Transfer missing weights · 85 mm
-          </Button>
-        </>
-      )}
+      {transfer}
       {active === "combined" && (
         <p>
           Creates an additional Wardrobe Item with{" "}

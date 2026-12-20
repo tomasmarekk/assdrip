@@ -5,7 +5,7 @@ use ad_project::storage::new_item_id;
 use std::fs;
 use std::io::Write;
 
-fn slug(input: &str, fallback: &str) -> String {
+pub(super) fn slug(input: &str, fallback: &str) -> String {
     let name: String = input
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_')

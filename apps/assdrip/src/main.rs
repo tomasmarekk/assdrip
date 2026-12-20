@@ -47,6 +47,15 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
     let launch = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [flag, file, folder] = launch.as_slice()
+        && flag == "--export-fbx"
+    {
+        if let Err(e) = studio::export_fbx(file.as_ref(), folder.as_ref()) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if let [flag, engine, source, output] = launch.as_slice()
         && flag == "--import-project"
     {

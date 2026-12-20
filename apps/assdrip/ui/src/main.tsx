@@ -60,6 +60,7 @@ type Panel =
   | "remove"
   | null;
 const jobs: Record<string, string> = {
+  exchange: "Writing skeletal meshes and their materials",
   publish: "Building native wardrobe items and collecting dependencies",
   garments: "Reading clothing from a data-only copy",
   transferMissing: "Transferring missing weights",
@@ -133,7 +134,7 @@ function App() {
           });
           setInventory(current.result as Inventory);
         }
-      } else if (action.type === "publish") {
+      } else if (action.type === "publish" || action.type === "exchange") {
         setCollection(current.result as Collection);
         show("publish");
       } else if (action.type === "presets")

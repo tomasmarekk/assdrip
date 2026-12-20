@@ -1,4 +1,5 @@
 mod creator;
+mod fbx;
 mod library;
 mod look;
 mod publish;
@@ -118,6 +119,9 @@ enum Action {
         second: Option<String>,
         #[serde(default)]
         wearers: Vec<String>,
+    },
+    Exchange {
+        folder: PathBuf,
     },
     Garments {
         paths: Vec<String>,
@@ -456,6 +460,9 @@ impl Workspace {
                 result = serde_json::to_value(&index).map_err(invalid)?;
                 self.index = Some((installation, index));
             }
+            Exchange { folder } => {
+                result = fbx::write(w, &folder, stop, progress)?;
+            }
             Publish {
                 folder,
                 active,
@@ -646,6 +653,10 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
                 .set_title("Choose a new wardrobe folder")
                 .set_file_name("MyWardrobe")
                 .save_file(),
+            "exchange" => dialog
+                .set_title("Create a new folder for skeletal meshes")
+                .set_file_name("SkeletalMeshes")
+                .save_file(),
             "export" => dialog
                 .set_title("Create an independent Unreal project")
                 .set_file_name("MyCollection")
@@ -763,6 +774,13 @@ pub(super) fn create_character(
         "{}",
         json!({"profile":result["profile"],"clip":result["clip"],"message":result["message"],"items":result["pieces"].as_array().map(Vec::len),"wardrobe":saved["saved"]})
     );
+    Ok(())
+}
+
+pub(super) fn export_fbx(file: &Path, folder: &Path) -> Result<()> {
+    let w = Wardrobe::open(file)?;
+    let value = fbx::write(&w, folder, &AtomicBool::new(false), &AtomicUsize::new(0))?;
+    println!("{value}");
     Ok(())
 }
 
