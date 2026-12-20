@@ -407,6 +407,10 @@ function App() {
     </>
   );
   const cards = data?.cards ?? [];
+  const reference = cards.find(
+    (card) => card.hash === data?.profile?.hash,
+  )?.reference;
+  const bodyLabel = reference ? "Reference mesh" : "Full Body";
   const starter = options?.names.includes("Ada") ? "Ada" : options?.names[0];
   const items = data?.pieces ?? [];
   const layerIndex = items.findIndex((p) => p.id === selected);
@@ -506,7 +510,8 @@ function App() {
               <strong>{data?.profile ? title : "Choose a body"}</strong>
               <small>
                 {data?.profile
-                  ? "MetaHuman · " + data.profile.name
+                  ? (reference ? "FBX reference · " : "MetaHuman · ") +
+                    data.profile.name
                   : "Open body library"}
               </small>
             </div>
@@ -515,7 +520,7 @@ function App() {
           <div className="row between">
             <span className="row subtle">
               <UserRound />
-              Full Body
+              {bodyLabel}
             </span>
             <Tool
               label={body ? "Hide body" : "Show body"}
@@ -819,7 +824,7 @@ function App() {
             <h3>{title}</h3>
             {data?.profile && (
               <small>
-                Full Body · {data.profile.faces.toLocaleString("en")} faces ·{" "}
+                {bodyLabel} · {data.profile.faces.toLocaleString("en")} faces ·{" "}
                 {data.profile.bones} bones
               </small>
             )}

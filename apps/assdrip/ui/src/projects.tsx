@@ -1,3 +1,4 @@
+import { countLabel, visibleSelection } from "./selection";
 import { AssetCheckbox } from "./asset-checkbox";
 import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
 import { useEffect, useState } from "react";
@@ -99,8 +100,19 @@ export function Projects({
   const results = assets.filter(
     (a) =>
       groups[tab].types.includes(a.kind) &&
-      a.path.toLowerCase().includes(query.toLowerCase()),
+      a.path.toLowerCase().includes(query.trim().toLowerCase()),
   );
+  const selection = visibleSelection(
+    results,
+    tab === 0 ? people : garments,
+    [
+      ["MetaHumanCharacter"],
+      ["MetaHumanWardrobeItem"],
+      ["SkeletalMesh", "StaticMesh"],
+      [],
+    ][tab],
+  );
+  const groupName = ["characters", "wardrobe items", "meshes"][tab];
   const meta = source?.project;
   const foundPeople = assets
     .filter((a) => a.kind === "MetaHumanCharacter")
@@ -127,153 +139,202 @@ export function Projects({
       />
     );
   return (
-    <div className="stack">
-      <div className="row">
-        <Button size="sm" isDisabled={busy} onPress={open}>
-          <FolderOpen />
-          Open Unreal project
-        </Button>
-        <Button
-          size="sm"
-          isDisabled={busy}
-          variant="secondary"
-          onPress={create}
-        >
-          <FolderPlus />
-          New project
-        </Button>
-      </div>
-      {studio && studio !== source?.file && (
-        <div className="stack projectInfo">
-          <div className="row between">
-            <h3>Current character’s authoring project</h3>
-            <Button
-              size="sm"
-              isDisabled={busy}
-              variant="secondary"
-              onPress={() => run({ type: "reveal", target: "studio" })}
-            >
-              <FolderOpen />
-              Show in Explorer
-            </Button>
-          </div>
-          <p>
-            Open the highlighted .uproject file in Unreal Editor for Tools &gt;
-            AssDrip. Close that editor before exporting from Studio.
-          </p>
+    <div className={source ? "projectGrid" : "stack"}>
+      <div className="stack projectSidebar">
+        <div className="row">
+          <Button size="sm" isDisabled={busy} onPress={open}>
+            <FolderOpen />
+            Open Unreal project
+          </Button>
+          <Button
+            size="sm"
+            isDisabled={busy}
+            variant="secondary"
+            onPress={create}
+          >
+            <FolderPlus />
+            New project
+          </Button>
         </div>
-      )}
-      {!source ? (
-        <p>
-          Open a game project to browse its assets in a temporary copy. Create
-          an authoring project to capture bodies and build wardrobe items with
-          AssDripEditor.
-        </p>
-      ) : (
-        <>
-          <div className="stack projectInfo">
-            <div className="row between">
-              <h3>{meta?.name}</h3>
-              <Chip size="sm">UE {meta?.association || "custom"}</Chip>
-            </div>
-            <small>{source.file}</small>
-            {source.installation && (
+        {!source ? (
+          <p>
+            Open a game project to browse its assets in a temporary copy. Create
+            an authoring project to capture bodies and build wardrobe items with
+            AssDripEditor.
+          </p>
+        ) : (
+          <>
+            <div className="stack projectInfo">
               <div className="row between">
+                <h3>{meta?.name}</h3>
+                <Chip size="sm">UE {meta?.association || "custom"}</Chip>
+              </div>
+              <small>{source.file}</small>
+              {source.installation && (
+                <div className="row between">
+                  <small>
+                    {editor ? "Reader · UE " + editor : "Unreal project reader"}
+                    {inventory?.native ? " · Creator enabled" : ""}
+                  </small>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={busy}
+                    onPress={async () => {
+                      const installation = await pick("engine");
+                      if (installation) run({ type: "index", installation });
+                    }}
+                  >
+                    Change editor
+                  </Button>
+                </div>
+              )}
+              {editor && editor !== meta?.association && (
                 <small>
-                  {editor ? "Reader · UE " + editor : "Unreal project reader"}
-                  {inventory?.native ? " · Creator enabled" : ""}
+                  Reading a copy in UE {editor}. Native assets created in that
+                  editor require UE {editor} or newer. Select your game's editor
+                  to keep its version.
                 </small>
+              )}
+              {meta?.plugin && meta.enabled !== false ? (
+                <>
+                  <p>
+                    This project contains AssDripEditor. Open it in the matching
+                    Unreal Editor and choose Tools &gt; AssDrip once loading
+                    finishes.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={busy}
+                    onPress={() => run({ type: "reveal", target: "project" })}
+                  >
+                    Show project in Explorer
+                  </Button>
+                </>
+              ) : (
+                <p>
+                  Read-only project.{" "}
+                  {meta?.enabled === false
+                    ? "AssDripEditor is disabled."
+                    : "This project has no local AssDripEditor plugin."}{" "}
+                  Importing keeps the game unchanged. For Tools &gt; AssDrip,
+                  use an authoring project.
+                </p>
+              )}
+              {meta?.wardrobe === false && (
+                <small>
+                  Native Wardrobe Items require UE 5.6 or newer. Under Meshes,
+                  choose a skeletal body for fitting, then import clothing
+                  meshes.
+                </small>
+              )}
+              {source.notes.map((n) => (
+                <small key={n}>{n}</small>
+              ))}
+            </div>
+
+            {inventory?.shareVersion && foundPeople.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={busy}
+                onPress={() => share(true)}
+              >
+                <Shirt /> Share existing wardrobe with characters
+              </Button>
+            )}
+            {source.captures.length > 0 && (
+              <>
+                <h3>Captured bodies</h3>
+                {source.captures.map((entry, i) => (
+                  <Checkbox
+                    key={entry.hash}
+                    isSelected={checked.includes(i)}
+                    onChange={(v) =>
+                      check(
+                        v ? [...checked, i] : checked.filter((n) => n !== i),
+                      )
+                    }
+                  >
+                    <Checkbox.Content>
+                      <Checkbox.Control>
+                        <Checkbox.Indicator />
+                      </Checkbox.Control>
+                      <Label>
+                        {entry.name} · {countLabel(entry.clips.length, "clip")}
+                      </Label>
+                    </Checkbox.Content>
+                  </Checkbox>
+                ))}
                 <Button
                   size="sm"
-                  variant="ghost"
-                  isDisabled={busy}
-                  onPress={async () => {
-                    const installation = await pick("engine");
-                    if (installation) run({ type: "index", installation });
-                  }}
+                  isDisabled={busy || !checked.length}
+                  onPress={() =>
+                    run({ type: "importCaptures", indices: checked })
+                  }
                 >
-                  Change editor
+                  Import selected
+                </Button>
+              </>
+            )}
+            {item && meta?.paired && meta.plugin && meta.enabled !== false && (
+              <div className="stack">
+                <h3>Build a wardrobe item</h3>
+                <TextField value={slug} onChange={name}>
+                  <Label>Asset name</Label>
+                  <Input />
+                </TextField>
+                <Button
+                  size="sm"
+                  isDisabled={!item.weighted || !slug || busy}
+                  onPress={() =>
+                    run({ type: "stage", id: item.id, path: source.file, slug })
+                  }
+                >
+                  Prepare {item.name} for Unreal
                 </Button>
               </div>
             )}
-            {editor && editor !== meta?.association && (
-              <small>
-                Reading a copy in UE {editor}. Native assets created in that
-                editor require UE {editor} or newer. Select your game's editor
-                to keep its version.
-              </small>
-            )}
-            {meta?.plugin && meta.enabled !== false ? (
-              <>
-                <p>
-                  This project contains AssDripEditor. Open it in the matching
-                  Unreal Editor and choose Tools &gt; AssDrip once loading
-                  finishes.
-                </p>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={busy}
-                  onPress={() => run({ type: "reveal", target: "project" })}
-                >
-                  Show project in Explorer
-                </Button>
-              </>
-            ) : (
-              <p>
-                Read-only project.{" "}
-                {meta?.enabled === false
-                  ? "AssDripEditor is disabled."
-                  : "This project has no local AssDripEditor plugin."}{" "}
-                The AssDrip menu is available in an authoring project. You can
-                import here without changing your game.
-              </p>
-            )}
-            {meta?.wardrobe === false && (
-              <small>
-                Native Wardrobe Items require UE 5.6 or newer. Under Meshes,
-                choose a skeletal body for fitting, then import clothing meshes.
-              </small>
-            )}
-            {source.notes.map((n) => (
-              <small key={n}>{n}</small>
-            ))}
-          </div>
-          {source.captures.length > 0 && (
-            <>
-              <h3>Captured bodies</h3>
-              {source.captures.map((entry, i) => (
-                <Checkbox
-                  key={entry.hash}
-                  isSelected={checked.includes(i)}
-                  onChange={(v) =>
-                    check(v ? [...checked, i] : checked.filter((n) => n !== i))
-                  }
-                >
-                  <Checkbox.Content>
-                    <Checkbox.Control>
-                      <Checkbox.Indicator />
-                    </Checkbox.Control>
-                    <Label>
-                      {entry.name} · {entry.clips.length} clips
-                    </Label>
-                  </Checkbox.Content>
-                </Checkbox>
-              ))}
+          </>
+        )}
+        {studio && studio !== source?.file && (
+          <div className="stack projectInfo">
+            <div className="row between">
+              <h3>Current character’s authoring project</h3>
               <Button
                 size="sm"
-                isDisabled={busy || !checked.length}
-                onPress={() =>
-                  run({ type: "importCaptures", indices: checked })
-                }
+                isDisabled={busy}
+                variant="secondary"
+                onPress={() => run({ type: "reveal", target: "studio" })}
               >
-                Import selected
+                <FolderOpen />
+                Show in Explorer
               </Button>
-            </>
-          )}
+            </div>
+            <p>
+              Open the highlighted .uproject file in Unreal Editor for Tools
+              &gt; AssDrip. Close that editor before exporting from Studio.
+            </p>
+          </div>
+        )}
+        <Button
+          size="sm"
+          variant="ghost"
+          onPress={async () => {
+            const path = await pick("report");
+            if (path) run({ type: "report", path });
+          }}
+        >
+          Read an Unreal build result
+        </Button>
+      </div>
+      {source && (
+        <div className="stack projectBrowser">
           <div className="row between">
             <h3>
-              Content {inventory ? " · " + inventory.count + " assets" : ""}
+              Content{" "}
+              {inventory ? " · " + countLabel(inventory.count, "asset") : ""}
             </h3>
             <Button
               size="sm"
@@ -295,23 +356,18 @@ export function Projects({
           </div>
           {inventory && (
             <>
-              {inventory.shareVersion && foundPeople.length > 0 && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={busy}
-                  onPress={() => share(true)}
-                >
-                  <Shirt /> Share existing wardrobe with characters
-                </Button>
-              )}
               <div className="row tabs">
                 {groups.map((g, i) => (
                   <Button
                     size="sm"
                     variant={tab === i ? "secondary" : "ghost"}
                     key={g.name}
-                    onPress={() => select(i)}
+                    onPress={() => {
+                      if (tab !== i) {
+                        select(i);
+                        filter("");
+                      }
+                    }}
                   >
                     {g.name}{" "}
                     {assets.filter((a) => g.types.includes(a.kind)).length}
@@ -361,8 +417,9 @@ export function Projects({
                     isDisabled={busy}
                     onPress={() => batch(foundPeople, items)}
                   >
-                    Import project · {foundPeople.length} characters &{" "}
-                    {items.length} wardrobe items
+                    Import project ·{" "}
+                    {countLabel(foundPeople.length, "character")} &{" "}
+                    {countLabel(items.length, "wardrobe item")}
                   </Button>
                 )}
               {people.length > 0 && (
@@ -383,26 +440,10 @@ export function Projects({
                     isDisabled={busy}
                     onPress={() => batch(people, garments)}
                   >
-                    Import selected · {people.length} characters &{" "}
-                    {garments.length} garments
+                    Import selected · {countLabel(people.length, "character")} &{" "}
+                    {countLabel(garments.length, "garment")}
                   </Button>
                 </div>
-              )}
-              {tab === 0 && inventory.native && !!results.length && (
-                <Button
-                  size="sm"
-                  variant="tertiary"
-                  isDisabled={busy}
-                  onPress={() =>
-                    selectPeople(
-                      people.length ? [] : results.map((a) => a.path),
-                    )
-                  }
-                >
-                  {people.length
-                    ? "Clear characters"
-                    : "Select all visible characters"}
-                </Button>
               )}
               {tab === 2 && (
                 <>
@@ -432,34 +473,20 @@ export function Projects({
                   </small>
                 </>
               )}
-              {(tab === 1 || tab === 2) && (
+              {(tab === 1 || tab === 2 || (tab === 0 && inventory.native)) && (
                 <div className="row between">
                   <Button
                     size="sm"
                     variant="tertiary"
-                    isDisabled={busy}
+                    isDisabled={busy || !selection.count}
                     onPress={() =>
-                      toggle(
-                        garments.length
-                          ? []
-                          : results
-                              .filter((a) =>
-                                tab === 1
-                                  ? a.kind === "MetaHumanWardrobeItem"
-                                  : ["StaticMesh", "SkeletalMesh"].includes(
-                                      a.kind,
-                                    ),
-                              )
-                              .map((a) => a.path),
-                      )
+                      (tab === 0 ? selectPeople : toggle)(selection.toggle())
                     }
                   >
-                    {garments.length
-                      ? "Clear"
-                      : "Select all " +
-                        (tab === 1 ? "wardrobe items" : "meshes")}
+                    {selection.all ? "Clear visible " : "Select visible "}
+                    {groupName}
                   </Button>
-                  {!people.length && (
+                  {tab !== 0 && !people.length && (
                     <Button
                       size="sm"
                       isDisabled={busy || !garments.length}
@@ -470,7 +497,7 @@ export function Projects({
                   )}
                 </div>
               )}
-              <div className="results">
+              <div className="results" key={tab}>
                 {results.map((a) => {
                   const Icon = groups[tab].icon;
                   const person =
@@ -491,7 +518,7 @@ export function Projects({
                       {selectable ? (
                         <AssetCheckbox
                           name={a.name}
-                          detail={a.kind + " · " + a.path}
+                          detail={person ? a.path : a.kind + " · " + a.path}
                           disabled={busy}
                           selected={selected.includes(a.path)}
                           onChange={(on) =>
@@ -560,36 +587,8 @@ export function Projects({
               </div>
             </>
           )}
-          {item && meta?.paired && meta.plugin && meta.enabled !== false && (
-            <div className="stack">
-              <h3>Build a wardrobe item</h3>
-              <TextField value={slug} onChange={name}>
-                <Label>Asset name</Label>
-                <Input />
-              </TextField>
-              <Button
-                size="sm"
-                isDisabled={!item.weighted || !slug || busy}
-                onPress={() =>
-                  run({ type: "stage", id: item.id, path: source.file, slug })
-                }
-              >
-                Prepare {item.name} for Unreal
-              </Button>
-            </div>
-          )}
-        </>
+        </div>
       )}
-      <Button
-        size="sm"
-        variant="ghost"
-        onPress={async () => {
-          const path = await pick("report");
-          if (path) run({ type: "report", path });
-        }}
-      >
-        Read an Unreal build result
-      </Button>
     </div>
   );
 }
