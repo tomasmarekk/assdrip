@@ -527,6 +527,10 @@ impl Staging {
         self.task.is_some()
     }
     fn start(&mut self, ui: &mut Ui, task: impl FnOnce() -> Result<String> + Send + 'static) {
+        self.queue(ui, task);
+        ui.close();
+    }
+    fn queue(&mut self, ui: &Ui, task: impl FnOnce() -> Result<String> + Send + 'static) {
         let (send, recv) = std::sync::mpsc::sync_channel(1);
         let ctx = ui.ctx().clone();
         self.task = Some(recv);
@@ -534,7 +538,13 @@ impl Staging {
             let _ = send.send(task());
             ctx.request_repaint();
         });
-        ui.close();
+    }
+    pub fn setup(&mut self, ui: &mut Ui) {
+        if !self.busy()
+            && let Some((engine, folder)) = bundle::choose()
+        {
+            self.queue(ui, move || bundle::setup(&engine, &folder));
+        }
     }
     pub fn project_actions(&mut self, ui: &mut Ui) {
         if ui
@@ -543,9 +553,9 @@ impl Staging {
                 "Create a fresh authoring project with the bundled AssDripEditor plugin.",
             )
             .clicked()
-            && let Some((engine, folder)) = bundle::choose()
         {
-            self.start(ui, move || bundle::setup(&engine, &folder));
+            self.setup(ui);
+            ui.close();
             return;
         }
         if ui
@@ -635,7 +645,7 @@ impl Staging {
             self.start(ui, move || {
                 let p=stage_test(s,&d,&path,&slug,&sizes)?;
                 let job=p.parent().unwrap().file_name().unwrap().to_string_lossy();
-                Ok(format!("Test request prepared\n{}\nChoose Tools → AssDrip → Build pending test job in your paired project. To select this specific job, run this in the UE Python console.\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{job}')",p.display()))
+                Ok(format!("Test request prepared\n{}\nChoose Tools > AssDrip > Build pending test job in your paired project. To select this specific job, run this in the UE Python console.\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{job}')",p.display()))
             });
         }
     }

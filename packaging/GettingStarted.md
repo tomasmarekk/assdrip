@@ -7,8 +7,10 @@ This local preview includes the native desktop app and its matching Unreal Edito
 1. Start `assdrip.exe` and choose **Project → New Unreal project**. Pick the UE installation and a location for a new project folder. AssDrip checks the files and creates a project with its own plugin and MetaHuman rendering settings.
 2. Open the new `.uproject` in the matching Unreal Editor. Wait for shader compilation and the Content Browser scan to finish. Run **Tools → AssDrip → Check project settings**.
 3. Choose a character in **Tools → AssDrip → Body Presets**. To capture your own character, first put a copy in this project, save it and close the character editor. Select its MetaHuman Character asset in the Content Browser and use **Capture selected MetaHuman**.
-4. In AssDrip, use **Add preset** or **Import My MetaHuman** to open the reported `profile.json`. Each capture creates a separate local profile. Keep the UE working assets and `Saved/AssDrip` together in this authoring project.
-5. In UE, select a compatible Anim Sequence in the Content Browser and choose **Tools → AssDrip → Capture animation for last body** in the same editor session. Keep the reported `motion.json` path for preview.
+4. Optionally select a compatible Anim Sequence in the Content Browser and choose **Tools → AssDrip → Capture animation for last body** in the same editor session. Repeat this for each body before capturing the next one.
+5. In AssDrip, choose **Import bodies and clips** on the welcome screen or drag the `.uproject` into the app. Check the bodies you want, then choose **Import selected**. Select a body again when adding new clips. Open the copy under **Body Presets**. Keep the UE working assets and `Saved/AssDrip` together in the original authoring project for export.
+
+You can also open a single `profile.json` with **Add preset** or **Import My MetaHuman** and attach its `motion.json` separately. Use this method for individual captures from earlier plugin versions.
 
 ## Make a test wardrobe item
 

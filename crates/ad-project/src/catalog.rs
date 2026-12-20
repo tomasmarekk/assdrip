@@ -142,6 +142,14 @@ pub fn bind_error(p: &Profile) -> Result<f64> {
 
 /// Copy an immutable capture. Only the exact bytes recorded by the local adapter are accepted.
 pub fn register(root: &Path, path: &Path, origin: Origin) -> Result<Card> {
+    register_expected(root, path, origin, None)
+}
+pub(super) fn register_expected(
+    root: &Path,
+    path: &Path,
+    origin: Origin,
+    selection: Option<(&str, &str)>,
+) -> Result<Card> {
     let profile = load_profile(path)?;
     if profile.meta["origin"] != "ue" {
         return Err(Error::new("AD_SYNTHETIC", "Test data is read-only"));
@@ -154,6 +162,12 @@ pub fn register(root: &Path, path: &Path, origin: Origin) -> Result<Card> {
     let probe_path = parent.join("probe.json");
     let probe = document(&probe_path, Kind::Probe)?;
     let expected = capture(&profile, &probe)?;
+    if selection.is_some_and(|(project, hash)| expected.project != project || profile.hash != hash)
+    {
+        return Err(invalid(
+            "The selected capture has changed. Scan the project again.",
+        ));
+    }
     let receipt = read_metadata(&dir.join("capture.json"))?;
     if receipt["project_id"] != expected.project
         || receipt["profile"]["sha256"] != expected.profile_hash

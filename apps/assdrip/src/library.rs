@@ -28,6 +28,10 @@ impl Scene {
 
 impl Editor {
     pub fn open_async(&mut self, ui: &Ui, path: PathBuf) {
+        if connect::is_project(&path) {
+            self.connect.scan(ui.ctx(), path);
+            return;
+        }
         if Scene::is_garment(&path) {
             let profile = self
                 .scene
@@ -182,6 +186,9 @@ impl Editor {
         });
     }
     pub fn library(&mut self, ui: &mut Ui) {
+        if ui.button("Import from UE project…").clicked() {
+            self.connect.choose(ui);
+        }
         let mut selected = None;
         let mut register = None;
         for (origin, title, required) in [

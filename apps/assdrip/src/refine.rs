@@ -288,7 +288,7 @@ pub fn propose(
         if !result.score.improves(&score) || !result.score.improves(&first.score) {
             let r = &result.score;
             reason = format!(
-                "Rejected pass. Crossings {} → {}, depth {:.3} → {:.3} mm, unknown {} → {}, peak stretch {:.2} → {:.2}×. Reference crossings {} → {}, depth {:.3} → {:.3} mm.",
+                "Rejected pass. Crossings {} to {}, depth {:.3} to {:.3} mm, unknown {} to {}, peak stretch {:.2} to {:.2}×. Reference crossings {} to {}, depth {:.3} to {:.3} mm.",
                 score.crossings,
                 r.crossings,
                 score.depth,
@@ -352,7 +352,7 @@ pub fn propose(
         .fold(0., f64::max);
     mesh.positions = trial.positions;
     Ok(format!(
-        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} → {}\nPeak depth {:.2} → {:.2} mm\nUnknown samples {} → {}\nPeak edge stretch {:.2}× → {:.2}×\nBind crossings {} → {}\nBind self-intersections {} → {}\nLargest edit {:.2} mm. Check other clips and UE.",
+        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} to {}\nPeak depth {:.2} to {:.2} mm\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nBind crossings {} to {}\nBind self-intersections {} to {}\nLargest edit {:.2} mm. Check other clips and UE.",
         clip.id.0,
         clip.samples.frames(),
         first.score.crossings,

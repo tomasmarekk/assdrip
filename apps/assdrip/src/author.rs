@@ -162,7 +162,7 @@ impl Request {
                 }
                 (
                     format!(
-                        "{label}{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.{detail}\nBody crossings {} → {}\nSample depth {:.2} → {:.2} mm\nMinimum gap {:.2} → {:.2} mm\nBind self-intersections {} → {}. {next}",
+                        "{label}{} steps · {} vertices short of target ({} locked) · {} uncertain · maximum deficit {:.2} mm.{detail}\nBody crossings {} to {}\nSample depth {:.2} to {:.2} mm\nMinimum gap {:.2} to {:.2} mm\nBind self-intersections {} to {}. {next}",
                         r.steps,
                         r.unresolved,
                         r.locked,
@@ -268,7 +268,7 @@ pub(super) fn check_shape(
         .check_positions(points, &mut affected, stop)
         .map_err(failure)?;
     let first = affected.iter().position(|&b| b);
-    let mut status = format!("Self-intersections {} → {total}.", guard.initial());
+    let mut status = format!("Self-intersections {} to {total}.", guard.initial());
     if let Some(i) = first {
         let count = affected.iter().filter(|&&b| b).count();
         status.push_str(&format!(
@@ -636,7 +636,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             });
             let mut remove=None;
             for (i,(a,b)) in g.history.current.lining.iter().enumerate(){
-                if ui.small_button(format!("V{a} → V{b}   ×")).clicked(){remove=Some(i);}
+                if ui.small_button(format!("V{a} to V{b}   ×")).clicked(){remove=Some(i);}
             }
             if let Some(i)=remove{g.history.begin();g.history.current.lining.remove(i);g.history.commit();}
         });

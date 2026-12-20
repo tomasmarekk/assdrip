@@ -165,6 +165,14 @@ impl Package {
         Ok(folder.join(file))
     }
 }
+pub fn summary() -> Result<String> {
+    let package = Package::verify(&location()?)?;
+    let ue = package.manifest["engine"].as_str().unwrap_or_default();
+    Ok(format!(
+        "AssDripEditor included   /   UE {ue}   /   CL {}",
+        package.manifest["changelist"]
+    ))
+}
 pub fn cli(args: Vec<std::ffi::OsString>) -> Result<()> {
     let package = Package::verify(&location()?)?;
     match args.as_slice() {
@@ -200,7 +208,7 @@ pub fn choose() -> Option<(PathBuf, PathBuf)> {
 pub fn setup(engine: &Path, folder: &Path) -> Result<String> {
     let path = Package::verify(&location()?)?.create(engine, folder)?;
     Ok(format!(
-        "Unreal project created\n{}\nOpen the project in UE. Choose Tools → AssDrip → Body Presets when the asset scan completes.",
+        "Unreal project created\n{}\nOpen the project in UE. Choose Tools > AssDrip > Body Presets when the asset scan completes.",
         path.display()
     ))
 }

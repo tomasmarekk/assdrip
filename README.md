@@ -10,6 +10,8 @@ Use **Project → Fit selected sizes** to transfer a weighted fit to compatible 
 
 See [Getting started](packaging/GettingStarted.md) for body setup, garment import, fitting, motion and test export. The desktop and the matching editor plugin ship in the same Windows ZIP. Keep the extracted folder together. Unreal Engine, MetaHuman Creator Core Data, personal bodies and sample garments are separate local inputs.
 
+Choose **New Unreal project** on the welcome screen to set up a local authoring project. After capturing bodies and animations in Unreal Editor, drop its `.uproject` onto the desktop app. Choose the profiles and clips to copy into the local library. Reopen that project to add more clips later.
+
 ## Build the Windows bundle
 
 Use a Windows x64 shell with PowerShell 7.2 or newer, Rust 1.97 or newer with the MSVC toolchain, Visual Studio C++ Build Tools, a Windows SDK and an installed Unreal Engine 5.9 with its automation tools. The integration reference is UE 5.9.0 changelist 61469031.

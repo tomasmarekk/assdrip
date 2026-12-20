@@ -275,7 +275,10 @@ impl Editor {
             .on_hover_text("Open project, job or profile")
             .clicked()
             && let Some(path) = rfd::FileDialog::new()
-                .add_filter("AssDrip project or job", &["assdrip", "json"])
+                .add_filter(
+                    "AssDrip, Unreal project or job",
+                    &["assdrip", "uproject", "json"],
+                )
                 .pick_file()
         {
             self.open_async(ui, path);

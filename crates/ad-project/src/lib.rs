@@ -1,3 +1,4 @@
+pub mod captures;
 pub mod catalog;
 
 use ad_interchange::Result;

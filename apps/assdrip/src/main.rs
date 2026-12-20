@@ -2,9 +2,11 @@ mod anchors;
 mod author;
 mod brushes;
 mod bundle;
+mod connect;
 mod diagnostics;
 mod export;
 mod gizmo;
+mod home;
 mod inspect;
 mod library;
 mod mask;
@@ -42,6 +44,13 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--import-captures").is_some() {
+        if let Err(e) = connect::cli(args.map(PathBuf::from).collect()) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if args.next_if(|s| s == "--inspect-mesh").is_some() {
         if let Err(e) = diagnostics::cli(args.next().map(PathBuf::from)) {
             eprintln!("{e}");
@@ -106,7 +115,8 @@ fn main() -> eframe::Result {
     } else {
         None
     };
-    let initial = if body.is_some() {
+    let home = args.next_if(|s| s == "--home").is_some();
+    let initial = if body.is_some() || home {
         None
     } else {
         args.next().map(PathBuf::from)
@@ -315,6 +325,9 @@ fn main() -> eframe::Result {
             eprintln!("AssDrip  {:?}  {}", info.backend, info.name);
             cc.egui_ctx.set_visuals(egui::Visuals::dark());
             cc.egui_ctx.global_style_mut(|s| {
+                if capture.is_some() {
+                    s.animation_time = 0.;
+                }
                 s.visuals.panel_fill = PANEL;
                 s.visuals.window_fill = PANEL;
                 s.visuals.extreme_bg_color = CANVAS;
@@ -328,6 +341,8 @@ fn main() -> eframe::Result {
                 s.spacing.interact_size.y = 26.;
             });
             let mut app = Editor {
+                home: home::Welcome::new(&cc.egui_ctx),
+                connect: Default::default(),
                 repair: Default::default(),
                 staging: Default::default(),
                 cards: Vec::new(),
@@ -352,6 +367,7 @@ fn main() -> eframe::Result {
                 close_allowed: false,
             };
             app.refresh();
+            let project = initial.as_deref().is_some_and(connect::is_project);
             if let Some(name) = body {
                 let mut matches = app
                     .cards
@@ -365,13 +381,15 @@ fn main() -> eframe::Result {
                     &catalog::library()?,
                     card,
                 )?)?);
-            } else if let Some(path) = initial
-                && let Err(e) = app.open(&path)
-            {
-                if app.capture.is_some() {
-                    return Err(e.into());
+            } else if let Some(path) = initial {
+                if project {
+                    app.connect.scan(&cc.egui_ctx, path);
+                } else if let Err(e) = app.open(&path) {
+                    if app.capture.is_some() {
+                        return Err(e.into());
+                    }
+                    app.message = e.to_string();
                 }
-                app.message = e.to_string();
             }
             if let Some(path) = garment {
                 let profile = app.scene.as_ref().and_then(|s| s.profile.clone());
@@ -523,9 +541,11 @@ fn main() -> eframe::Result {
             }
             if app.capture.is_some() {
                 app.close_allowed = true;
-                let scene = app.scene.as_mut().ok_or("No scene")?;
-                scene.seek(frame_index)?;
-                app.camera = scene.camera();
+                if !home && !project {
+                    let scene = app.scene.as_mut().ok_or("No scene")?;
+                    scene.seek(frame_index)?;
+                    app.camera = scene.camera();
+                }
             }
             if review_weights {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
@@ -575,6 +595,8 @@ fn main() -> eframe::Result {
 }
 
 struct Editor {
+    home: home::Welcome,
+    connect: connect::Panel,
     repair: diagnostics::CopyJob,
     staging: export::Staging,
     clips: Vec<motion::Entry>,
@@ -679,12 +701,8 @@ impl Editor {
                 ui.weak("Entire garment");
                 return;
             }
-            if ui.button("Import garment").clicked()
-                && let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Static garments", &["glb", "gltf", "obj", "fbx"])
-                    .pick_file()
-            {
-                self.open_async(ui, p);
+            if ui.button("Import garment").clicked() {
+                self.pick_garment(ui);
             }
             self.project_buttons(ui);
             if ui
@@ -714,6 +732,11 @@ impl Editor {
         });
     }
     fn tree(&mut self, ui: &mut Ui) {
+        if self.scene.is_none() {
+            caption(ui, "BODY PRESETS");
+            self.library(ui);
+            return;
+        }
         if self.scene.as_ref().is_some_and(|s| s.anchors.is_some()) {
             caption(ui, "ALIGNMENT");
             ui.colored_label(AMBER, "1    Garment");
@@ -1006,9 +1029,7 @@ impl Editor {
     }
     fn viewport(&mut self, ui: &mut Ui, frame: &eframe::Frame) {
         let Some(s) = &mut self.scene else {
-            ui.centered_and_justified(|ui| {
-                ui.heading("Drop a garment here   /   GLB, glTF, OBJ or FBX")
-            });
+            self.welcome(ui);
             return;
         };
         let (rect, response) =
@@ -1196,6 +1217,15 @@ impl eframe::App for Editor {
         self.repair.poll(&mut self.message);
         self.staging.poll(&mut self.message);
         self.staging.report(ui);
+        if self.connect.show(ui, &self.cards) {
+            self.refresh();
+            if let Some(p) = self.scene.as_ref().and_then(|s| s.profile.as_ref()) {
+                match catalog::library().and_then(|root| motion::list(&root, p)) {
+                    Ok(clips) => self.clips = clips,
+                    Err(e) => self.message = e.to_string(),
+                }
+            }
+        }
         if self.scene.as_ref().is_none_or(|s| s.anchors.is_none())
             && let Some(path) =
                 ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned()))
@@ -1244,24 +1274,29 @@ impl eframe::App for Editor {
                     egui::ScrollArea::vertical().show(ui, |ui| self.tree(ui));
                 });
         }
-        egui::Panel::right("inspect")
-            .exact_size(266.)
-            .frame(panel())
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    if width <= 1050. {
-                        ui.collapsing("Scene", |ui| self.tree(ui));
-                    }
-                    self.inspector(ui);
+        if self.scene.is_some() {
+            egui::Panel::right("inspect")
+                .exact_size(266.)
+                .frame(panel())
+                .show(ui, |ui| {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        if width <= 1050. {
+                            ui.collapsing("Scene", |ui| self.tree(ui));
+                        }
+                        self.inspector(ui);
+                    });
                 });
-            });
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::new().fill(CANVAS))
             .show(ui, |ui| self.viewport(ui, frame));
         self.review(ui);
         self.save_updates(ui);
         self.guard_close(ui);
-        if self.capture.is_some() {
+        if self.capture.is_some()
+            && !self.connect.busy()
+            && (self.scene.is_some() || self.home.ready())
+        {
             self.passes += 1;
             ui.ctx().request_repaint_after(Duration::from_millis(32));
             if self.passes >= 4
