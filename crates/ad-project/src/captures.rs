@@ -77,11 +77,7 @@ fn paired(project: &Path) -> Result<(PathBuf, Value)> {
         .join("Saved");
     let base = saved.join("AssDrip");
     for folder in [&saved, &base] {
-        check_entry(folder).map_err(|_| {
-            error(
-                "In Unreal Editor, choose Tools → AssDrip → Body Presets and capture a body first.",
-            )
-        })?;
+        check_entry(folder).map_err(|_| error(crate::unreal::capture_help(&project)))?;
     }
     let pair = read_metadata(&base.join("pairing.json"))?;
     let probe = document(&base.join("probe.json"), Kind::Probe)?;
