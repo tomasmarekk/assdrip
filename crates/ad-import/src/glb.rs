@@ -232,7 +232,7 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
                         let [x, y, z, sign] = a[i];
                         let dir = (linear * Vec3::new(x, y, z).as_dvec3()).as_vec3();
                         (
-                            (dir - normal * normal.dot(dir)).normalize_or_zero(),
+                            project_tangent(normal, dir).unwrap_or_default(),
                             sign * det.signum() as f32,
                         )
                     });

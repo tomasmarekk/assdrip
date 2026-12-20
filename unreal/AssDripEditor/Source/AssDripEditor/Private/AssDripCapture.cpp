@@ -8,6 +8,9 @@
 #include "Serialization/JsonSerializer.h"
 #include "Misc/FileHelper.h"
 #include "HAL/FileManager.h"
+#if WITH_DEV_AUTOMATION_TESTS
+#include "Misc/AutomationTest.h"
+#endif
 
 IMPLEMENT_MODULE(FDefaultModuleImpl, AssDripEditor)
 
@@ -18,6 +21,37 @@ namespace
     FVector3f ToD(const FVector3f& P)
     {
         return { P.X, P.Z, P.Y };
+    }
+
+    // Work in the converted winding and UV space. Only replace a missing
+    // attribute in the outgoing corner. Never commit changes to the mesh.
+    bool RecoverBasis(const FVector3d& Edge1, const FVector3d& Edge2,
+        const FVector2d& D1, const FVector2d& D2, FVector3f& N, FVector3f& X, float& Sign)
+    {
+        if (Edge1.ContainsNaN() || Edge2.ContainsNaN() || D1.ContainsNaN() || D2.ContainsNaN() ||
+            N.ContainsNaN() || X.ContainsNaN() || !FMath::IsFinite(Sign)) return false;
+        FVector3d Normal(N);
+        if (Normal.IsNearlyZero()) Normal = FVector3d::CrossProduct(Edge1, Edge2).GetSafeNormal(1.e-24);
+        if (Normal.IsNearlyZero()) return false;
+        const double Det = D1.X * D2.Y - D1.Y * D2.X;
+        const bool HasUV = FMath::Abs(Det) > 1.e-16;
+        FVector3d Tangent(X);
+        if (Tangent.IsNearlyZero() && HasUV)
+            Tangent = (Edge1 * D2.Y - Edge2 * D1.Y) / Det;
+        Tangent -= Normal * FVector3d::DotProduct(Tangent, Normal);
+        if (!Tangent.Normalize(1.e-24)) return false;
+        if (FMath::Abs(Sign) != 1.f)
+        {
+            if (!HasUV) return false;
+            const auto Bitangent = (Edge2 * D1.X - Edge1 * D2.X) / Det;
+            const double Orientation = FVector3d::DotProduct(FVector3d::CrossProduct(Normal, Tangent), Bitangent);
+            if (FMath::Abs(Orientation) < 1.e-12) return false;
+            Sign = Orientation < 0. ? -1.f : 1.f;
+        }
+        N = FVector3f(Normal);
+        X = FVector3f(Tangent);
+        return !N.ContainsNaN() && !X.ContainsNaN() && N.IsNormalized() && X.IsNormalized() &&
+            FMath::Abs(FVector3f::DotProduct(N,X)) < 1.e-4f;
     }
 
     // Unreal stores row vectors. Transpose, swap Y/Z on both axes, convert translations only.
@@ -36,6 +70,28 @@ namespace
         return Values;
     }
 }
+
+#if WITH_DEV_AUTOMATION_TESTS
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FAssDripBasisTest, "AssDrip.Capture.CornerBasis",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+bool FAssDripBasisTest::RunTest(const FString& Parameters)
+{
+    const FVector3d E1(1,0,0), E2(0,1,0);
+    const FVector2d U(1,0), V(0,1);
+    FVector3f N(0,0,1), X(0,0,0);
+    float Sign = 0.f;
+    TestTrue(TEXT("Derive tangent from mirrored UVs"), RecoverBasis(E1,E2,-U,V,N,X,Sign));
+    TestTrue(TEXT("Winding and handedness"), N.Z == 1.f && X.X == -1.f && Sign == -1.f);
+    N = X = FVector3f::ZeroVector;
+    Sign = 0.f;
+    TestTrue(TEXT("Complete missing basis"), RecoverBasis(E1,E2,U,V,N,X,Sign));
+    TestTrue(TEXT("Standard frame"), N.Z == 1.f && X.X == 1.f && Sign == 1.f);
+    N = X = FVector3f::ZeroVector;
+    TestFalse(TEXT("Collapsed triangle"), RecoverBasis(E1,E1,U,V,N,X,Sign));
+    TestFalse(TEXT("No UV gradient"), RecoverBasis(E1,E2,U,U,N,X,Sign));
+    return true;
+}
+#endif
 
 bool UAssDripCapture::IsShaderModel6Active()
 {
@@ -156,6 +212,7 @@ FString UAssDripCapture::CaptureBody(USkeletalMesh* Mesh, const FString& Capture
         Double(P.X * 0.01); Double(P.Y * 0.01); Double(P.Z * 0.01);
     }
     // Determine the source winding once from the majority of non-degenerate triangles.
+    int32 RecoveredCorners = 0;
     int32 Vote = 0;
     for (auto T : MD->Triangles().GetElementIDs())
     {
@@ -187,13 +244,47 @@ FString UAssDripCapture::CaptureBody(USkeletalMesh* Mesh, const FString& Capture
         for (int32 K : Order)
         {
             const auto I = C[K];
-            const FVector3f N = ToD(Normals[I]).GetSafeNormal();
+            if (Normals[I].ContainsNaN() || Tangents[I].ContainsNaN() || !FMath::IsFinite(Signs[I]))
+                return FString::Printf(TEXT("Non-finite basis at corner %d"), I.GetValue());
+            FVector3f N = ToD(Normals[I]).GetSafeNormal();
             const auto Raw = ToD(Tangents[I]);
-            const FVector3f X = (Raw - N * FVector3f::DotProduct(Raw,N)).GetSafeNormal();
-            if (N.IsNearlyZero() || X.IsNearlyZero() || FMath::Abs(Signs[I]) != 1.f)
-                return FString::Printf(TEXT("Invalid tangent at corner %d"), I.GetValue());
+            FVector3f X = (Raw - N * FVector3f::DotProduct(Raw,N)).GetSafeNormal();
+            float Sign = -Signs[I];
+            if (N.IsNearlyZero() || X.IsNearlyZero() || FMath::Abs(Sign) != 1.f ||
+                FMath::Abs(FVector3f::DotProduct(N,X)) >= 1.e-4f)
+            {
+                const auto FromFace = [&](FTriangleID Face)
+                {
+                    const auto Corners = MD->GetTriangleVertexInstances(Face);
+                    const auto P = [&](int32 J){ return FVector3d(ToD(Points[MD->GetVertexInstanceVertex(Corners[Order[J]])])); };
+                    const auto UV = [&](int32 J){ return FVector2d(UVs.Get(Corners[Order[J]], 0)); };
+                    return RecoverBasis(P(1)-P(0), P(2)-P(0), UV(1)-UV(0), UV(2)-UV(0), N, X, Sign);
+                };
+                bool Recovered = FromFace(T);
+                if (!Recovered)
+                {
+                    // Ignore other UV islands, other materials and hard edges.
+                    for (auto Other : MD->GetVertexVertexInstances(MD->GetVertexInstanceVertex(I)))
+                    {
+                        if (UVs.Get(Other,0) != UVs.Get(I,0)) continue;
+                        const FVector3f Neighbor = ToD(Normals[Other]).GetSafeNormal();
+                        if (!N.IsNearlyZero() && FVector3f::DotProduct(N,Neighbor) < 0.99f) continue;
+                        for (auto Face : MD->GetVertexInstanceConnectedTriangles(Other))
+                        {
+                            if (Face != T && MD->GetTrianglePolygonGroup(Face) == MD->GetTrianglePolygonGroup(T) && FromFace(Face))
+                            {
+                                Recovered = true;
+                                break;
+                            }
+                        }
+                        if (Recovered) break;
+                    }
+                }
+                if (!Recovered) return FString::Printf(TEXT("No valid tangent at corner %d"), I.GetValue());
+                ++RecoveredCorners;
+            }
             Single(N.X); Single(N.Y); Single(N.Z); Single(X.X); Single(X.Y); Single(X.Z);
-            Single(-Signs[I]);
+            Single(Sign);
             for (int32 J = 0; J < U; ++J)
             {
                 auto UV = UVs.Get(I, J);
@@ -205,6 +296,7 @@ FString UAssDripCapture::CaptureBody(USkeletalMesh* Mesh, const FString& Capture
     for (auto Weight : Influences) { Int(Weight.GetBoneIndex()); Single(Weight.GetWeight()); }
     auto Info = MakeShared<FJsonObject>();
     Info->SetArrayField(TEXT("bone_table"), Bones);
+    Info->SetNumberField(TEXT("recovered_corners"), RecoveredCorners);
     Info->SetStringField(TEXT("source_mesh"), Mesh->GetPathName());
     Info->SetStringField(TEXT("source_skeleton"), Mesh->GetSkeleton()->GetPathName());
     FString Json;

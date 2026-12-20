@@ -20,10 +20,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             &keys,
         )?;
         for entry in &output.items {
-            if let Some(i) = entry.index {
+            if let (Some(i), Some(triangles)) = (entry.index, entry.triangles) {
                 let buf = std::fs::read_to_string(output.file(i))?;
                 let count = buf.lines().filter(|s| s.starts_with("f ")).count();
-                assert_eq!(Some(count), entry.triangles);
+                assert_eq!(count, triangles);
+            } else if let Some(i) = entry.index {
+                let mesh = output.file(i);
+                assert!(
+                    [
+                        mesh.with_file_name("skinned.fbx"),
+                        mesh.with_extension("fbx")
+                    ]
+                    .iter()
+                    .any(|file| file.metadata().is_ok_and(|m| m.len() > 0))
+                );
             }
         }
         serde_json::to_writer(std::io::stdout(), &output.items)?;

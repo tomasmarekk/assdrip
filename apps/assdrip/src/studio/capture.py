@@ -106,6 +106,9 @@ def capture(request):
     profile = make_profile(request)
     source = json.loads(profile.with_name("source.json").read_bytes())
     warnings = []
+    repaired = json.loads(profile.with_name("native.json").read_bytes()).get("recovered_corners", 0)
+    if repaired:
+        warnings.append("Recovered the tangent basis at %d corners in the local preview. Check the shading." % repaired)
     if source["origin"] == "SkeletalMesh":
         warnings.append("Reference body for fitting and motion. Native export needs a MetaHuman Character.")
     else:

@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.1.0"
+                && desc["VersionName"] == "1.1.1"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -190,6 +190,16 @@ pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
             "Unexpected plugin in the private studio.",
         )?;
     }
+    check_plugin_files(&plugins, &package)
+}
+
+fn check_plugin_files(plugins: &Path, package: &Package) -> Result<()> {
+    // Keep studios created by the original 5.9.0 distribution exportable.
+    // Pin the complete, ordered 1.1.0 file set, including DLL and Python code.
+    // Mixing files between distributions is never a supported configuration.
+    const PREVIOUS: &str = "ca5614238efc13a4db396815026eb54fa27fd7be7919417352b3bbdbb5ebebd7";
+    let mut same = true;
+    let mut signatures = Vec::new();
     for (name, expected) in &package.files {
         let mut file = plugins.join("AssDripEditor");
         check_entry(&file)?;
@@ -198,11 +208,19 @@ pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
             check_entry(&file)?;
         }
         require(
-            file.metadata()?.len() == expected.len() as u64 && fs::read(file)? == *expected,
-            "Studio plugin changed. Recreate this character.",
+            file.is_file() && file.metadata()?.len() <= 32 << 20,
+            "Unexpected plugin file.",
         )?;
+        let bytes = fs::read(file)?;
+        same &= bytes == *expected;
+        signatures.push(format!("{name}={}", sha256(&bytes)));
     }
-    Ok(())
+    require(
+        same || (package.manifest["engine"] == "5.9.0"
+            && package.manifest["changelist"] == 61469031
+            && sha256(signatures.join("\n").as_bytes()) == PREVIOUS),
+        "Studio plugin changed. Recreate this character.",
+    )
 }
 pub fn compatible(installation: &Path) -> bool {
     location()
@@ -278,7 +296,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.1.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.1.1","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))
@@ -322,6 +340,13 @@ mod tests {
                 .contains("+D3D12TargetedShaderFormats=PCD3D_SM6")
         );
         assert!(package.create(&engine, &project).is_err());
+        let plugins = project.join("Plugins");
+        check_plugin_files(&plugins, &package)?;
+        put(
+            &plugins.join("AssDripEditor/Content/Python/init_unreal.py"),
+            b"changed",
+        )?;
+        assert!(check_plugin_files(&plugins, &package).is_err());
         let dll = data.join("AssDripEditor/Binaries/Win64").join(DLL);
         fs::rename(&dll, root.join("missing.dll"))?;
         assert!(Package::verify(&data).is_err());

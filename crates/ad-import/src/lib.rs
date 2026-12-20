@@ -308,6 +308,28 @@ pub fn refresh_basis(source: &Mesh, mesh: &mut Mesh) -> Result<()> {
         .map_err(|e| bad(format!("Tangent space {e:?}")))
 }
 
+// Near a UV pole, subtracting two nearly parallel f32 vectors loses the
+// component perpendicular to the normal. Take both cross products in f64.
+fn project_tangent(n: Vec3, dir: Vec3) -> Option<Vec3> {
+    let normal = n.as_dvec3();
+    normal
+        .cross(dir.as_dvec3())
+        .cross(normal)
+        .try_normalize()
+        .map(|t| t.as_vec3())
+}
+
+#[test]
+fn tangent_stays_orthogonal_near_uv_poles() {
+    let n = Vec3::new(1., 0.00015, 0.).normalize();
+    let tangent = project_tangent(n, Vec3::X).unwrap();
+    assert!(tangent.is_normalized());
+    assert!(tangent.dot(n).abs() < 1e-6);
+    assert!(tangent.y < -0.999);
+    assert_eq!(project_tangent(n, n), None);
+    assert_eq!(project_tangent(Vec3::Y, Vec3::X), Some(Vec3::X));
+}
+
 struct Basis<'a>(&'a mut Mesh);
 impl bevy_mikktspace::Geometry for Basis<'_> {
     fn num_faces(&self) -> usize {
@@ -336,9 +358,7 @@ impl bevy_mikktspace::Geometry for Basis<'_> {
         let n = point.normal;
         let t = t.unwrap_or_default();
         let dir = Vec3::from_array(t.tangent());
-        point.tangent = (dir - n * n.dot(dir))
-            .try_normalize()
-            .unwrap_or_else(|| n.any_orthonormal_vector());
+        point.tangent = project_tangent(n, dir).unwrap_or_else(|| n.any_orthonormal_vector());
         point.sign = if t.is_orientation_preserving() {
             1.
         } else {

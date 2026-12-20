@@ -92,7 +92,7 @@ def probe():
         else:
             details.append("Active SM6, skin cache, 16-bit indices and unlimited bone influences")
     report = dict(format="assdrip.probe/1", project_id=_identity(), engine=version.group(1),
-                  engine_build=build, adapter_major=1, adapter_version="1.1.0",
+                  engine_build=build, adapter_major=1, adapter_version="1.1.1",
                   capabilities=caps, details=details)
     _write(_saved() / "probe.json", report)
     return report
@@ -112,6 +112,10 @@ def capture_body(mesh_path, max_influences=8):
         raise RuntimeError(error)
     folder = _saved() / "Captures" / capture_id
     raw = json.loads((folder / "native.json").read_bytes())
+    # Keep diagnostics local. They aren't part of the versioned profile.
+    recovered = raw.pop("recovered_corners", 0)
+    if recovered:
+        unreal.log_warning("AssDrip recovered %d corner frames while reading LOD0." % recovered)
     profile = dict(format="assdrip.profile/1", origin="ue", profile_id=capture_id,
                    engine=report["engine"], engine_build=report["engine_build"],
                    to_d=[0.01, 0, 0, 0, 0, 0, 0.01, 0, 0, 0.01, 0, 0, 0, 0, 0, 1],

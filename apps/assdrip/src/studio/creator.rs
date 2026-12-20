@@ -492,6 +492,7 @@ pub(super) fn garments(
     let mut ids = BTreeSet::new();
     let mut imported = Vec::new();
     let mut notes = Vec::new();
+    let mut simplified = 0;
     for entry in &raw.items {
         let name = entry.path.rsplit('/').next().unwrap_or("Garment");
         if let Some(reason) = &entry.error {
@@ -507,7 +508,15 @@ pub(super) fn garments(
         let mut scene = match reference::garment(&raw.file(id), w.profile.clone(), stop) {
             Ok(s) => s,
             Err(e) => {
-                notes.push(format!("{name} · {}", e.detail));
+                let issue = match e.code {
+                    "AD_TANGENT" => {
+                        format!("Invalid normal or tangent at mesh corner {}.", e.detail)
+                    }
+                    "AD_UV" => format!("Invalid texture coordinates at mesh corner {}.", e.detail),
+                    "AD_INDEX" => format!("Invalid vertex or material index at face {}.", e.detail),
+                    _ => e.to_string(),
+                };
+                notes.push(format!("{name} · {issue}"));
                 continue;
             }
         };
@@ -523,6 +532,7 @@ pub(super) fn garments(
                 entry.neutral_slots.len()
             ));
         }
+        simplified += entry.simplified_slots.len();
         scene.edit.as_mut().unwrap().linked_clip = w.clip.clone();
         let mut piece = wardrobe::Piece::new(scene)?;
         piece.name = name.to_owned();
@@ -552,6 +562,11 @@ pub(super) fn garments(
             count - weighted
         ));
     }
+    if simplified > 0 {
+        message.push_str(&format!(
+            " {simplified} material slots use base colors without vertex shading."
+        ));
+    }
     if !notes.is_empty() {
         message.push('\n');
         message.push_str(&notes.join("\n"));
@@ -562,6 +577,59 @@ pub(super) fn garments(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Uses a local UE inventory containing standalone Wardrobe Items and an imported character"]
+    fn editor_imports_all_wardrobe_items() -> Result<()> {
+        let get = |key: &str| {
+            std::env::var_os(key)
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid(key))
+        };
+        let project = get("ASSDRIP_QA_PROJECT")?;
+        let engine = get("ASSDRIP_QA_ENGINE")?;
+        let mut wardrobe = Wardrobe::open(&get("ASSDRIP_QA_CHARACTER")?)?;
+        let original = wardrobe.pieces.len();
+        let stop = AtomicBool::new(false);
+        let index = unreal::scan(&project, &engine, &stop, |_| {})?;
+        let items = index
+            .assets
+            .iter()
+            .filter(|a| a.kind == "MetaHumanWardrobeItem")
+            .map(|a| a.path.clone())
+            .collect::<Vec<_>>();
+        assert!(!items.is_empty());
+        let result = garments(
+            &mut wardrobe,
+            &project,
+            &(engine, index),
+            &items,
+            &stop,
+            &AtomicUsize::new(0),
+        )?;
+        println!("{result}");
+        let added = &wardrobe.pieces[original..];
+        assert_eq!(added.len(), items.len());
+        for (piece, path) in added.iter().zip(&items) {
+            assert_eq!(Some(piece.name.as_str()), path.rsplit('/').next());
+            let mesh = piece.scene.garment().unwrap();
+            ad_interchange::validate_mesh(mesh)?;
+            assert!(!mesh.faces.is_empty());
+            let draft = &piece.edit().draft;
+            println!(
+                "{} base maps, first tint {:?}",
+                draft.materials.iter().filter(|m| m.base.is_some()).count(),
+                draft.materials[0].color
+            );
+            println!(
+                "{} vertices, {} faces, {} slots, {} influences",
+                mesh.positions.len(),
+                mesh.faces.len(),
+                mesh.slots,
+                mesh.skin.influences.len()
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn only_character_and_animation_from_active_index_are_eligible() -> Result<()> {
         let assets = [

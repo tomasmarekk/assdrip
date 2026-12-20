@@ -213,6 +213,8 @@ pub struct Garment {
     pub triangles: Option<usize>,
     #[serde(default)]
     pub neutral_slots: Vec<usize>,
+    #[serde(default)]
+    pub simplified_slots: Vec<usize>,
     pub error: Option<String>,
 }
 pub struct Extraction {
