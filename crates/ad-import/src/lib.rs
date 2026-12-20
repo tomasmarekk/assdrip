@@ -110,7 +110,44 @@ struct Point {
     corner: u32,
 }
 
+/// Keep each UV attached to its original vertex and preserve split normals.
+/// If the source already supplied normals on the corrected side, retain them.
+pub fn reverse_faces(mesh: &mut Mesh, ids: &[u32]) -> Result<()> {
+    checked(
+        ids.windows(2).all(|pair| pair[0] < pair[1])
+            && ids
+                .last()
+                .is_none_or(|&id| (id as usize) < mesh.faces.len())
+            && mesh.corners.len() == 3 * mesh.faces.len(),
+        "Invalid winding repair",
+    )?;
+    for &id in ids {
+        let i = id as usize;
+        let f = &mut mesh.faces[i];
+        f.vertices.swap(1, 2);
+        mesh.corners.swap(3 * i + 1, 3 * i + 2);
+        let [a, b, c] = f.vertices.map(|v| mesh.positions[v.0 as usize]);
+        let face = (b - a).cross(c - a);
+        for p in &mut mesh.corners[3 * i..3 * i + 3] {
+            if face.dot(p.normal.as_dvec3()) < 0. {
+                p.normal = -p.normal;
+                p.sign = -p.sign;
+            }
+        }
+    }
+    Ok(())
+}
 impl Draft {
+    pub fn reverse_faces(&mut self, ids: &[u32]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        reverse_faces(&mut self.mesh, ids)?;
+        for &id in ids {
+            self.source[id as usize].corners.swap(1, 2);
+        }
+        validate_mesh(&self.mesh)
+    }
     /// Stable identity independent of positions, normals and author transforms.
     pub fn topology_hash(&self) -> String {
         let mut bytes = Vec::new();

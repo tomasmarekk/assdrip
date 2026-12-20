@@ -82,6 +82,95 @@ fn crosses(a: Tri, b: Tri) -> bool {
     hi.min(h) - lo.max(l) > TOUCH
 }
 
+// Strict area overlap, not point contact or touching edges. This check is
+// necessary even on adjacent faces folded back over their shared edge.
+fn coplanar_overlap(a: Tri, b: Tri) -> bool {
+    let n = area_vector(a).normalize();
+    if b.iter().any(|&v| (v - a[0]).dot(n).abs() > TOUCH) {
+        return false;
+    }
+    let m = area_vector(b).normalize();
+    if a.iter().any(|&v| (v - b[0]).dot(m).abs() > TOUCH) {
+        return false;
+    }
+    for t in [a, b] {
+        for i in 0..3 {
+            let axis = n.cross(t[(i + 1) % 3] - t[i]).normalize();
+            let project = |tri: Tri| {
+                let v = tri.map(|p| (p - t[i]).dot(axis));
+                (v[0].min(v[1]).min(v[2]), v[0].max(v[1]).max(v[2]))
+            };
+            let (lo, hi) = project(a);
+            let (l, h) = project(b);
+            if hi.min(h) - lo.max(l) <= TOUCH {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+impl Surface<'_> {
+    /// Walk unordered BVH node pairs exactly once, including pairs in the same leaf.
+    pub(super) fn self_intersections(
+        &self,
+        stop: &AtomicBool,
+        mut found: impl FnMut(FaceId, FaceId, bool),
+    ) -> Result<()> {
+        let mut stack = vec![(0, 0)];
+        let mut visited = 0;
+        let mut tests = 0;
+        while let Some((l, r)) = stack.pop() {
+            if visited % 512 == 0 {
+                check(stop)?;
+            }
+            visited += 1;
+            let (a, b) = (&self.nodes[l], &self.nodes[r]);
+            if Bounds(a.low, a.high).gap_sq(Bounds(b.low, b.high)) > TOUCH * TOUCH {
+                continue;
+            }
+            if l == r
+                && let Some((i, j)) = a.children
+            {
+                stack.extend([(i, i), (i, j), (j, j)]);
+                continue;
+            }
+            if let Some((i, j)) = a.children
+                && (b.children.is_none() || a.range.len() >= b.range.len())
+            {
+                stack.extend([(i, r), (j, r)]);
+                continue;
+            }
+            if let Some((i, j)) = b.children {
+                stack.extend([(l, i), (l, j)]);
+                continue;
+            }
+            for &i in &self.order[a.range.clone()] {
+                let t = self.tri(i);
+                let bb = Bounds::new(t);
+                for &j in &self.order[b.range.clone()] {
+                    if l == r && i >= j {
+                        continue;
+                    }
+                    let u = self.tri(j);
+                    if bb.gap_sq(Bounds::new(u)) > TOUCH * TOUCH {
+                        continue;
+                    }
+                    tests += 1;
+                    if tests > PAIR_LIMIT {
+                        return Err(Failure::PairLimit);
+                    }
+                    let crossing = crosses(t, u);
+                    if crossing || coplanar_overlap(t, u) {
+                        found(FaceId(i.min(j) as u32), FaceId(i.max(j) as u32), !crossing);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 fn segment_distance_sq(p: DVec3, q: DVec3, a: DVec3, b: DVec3) -> f64 {
     let u = q - p;
     let v = b - a;

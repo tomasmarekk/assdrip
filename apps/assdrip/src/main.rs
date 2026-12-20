@@ -1,6 +1,7 @@
 mod author;
 mod brushes;
 mod bundle;
+mod diagnostics;
 mod export;
 mod inspect;
 mod library;
@@ -37,6 +38,13 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args.next_if(|s| s == "--inspect-mesh").is_some() {
+        if let Err(e) = diagnostics::cli(args.next().map(PathBuf::from)) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.next_if(|s| s == "--refine-motion").is_some() {
         if let Err(e) = refine::cli(args) {
             eprintln!("{e}");
@@ -162,6 +170,7 @@ fn main() -> eframe::Result {
         None
     };
     let show_mask = args.next_if(|s| s == "--show-mask").is_some();
+    let inspect_mesh = args.next_if(|s| s == "--inspect").is_some();
     let scan = args.next_if(|s| s == "--scan").is_some();
     let mut view = inspect::View::default();
     let mut part = None;
@@ -271,6 +280,7 @@ fn main() -> eframe::Result {
                 s.spacing.interact_size.y = 26.;
             });
             let mut app = Editor {
+                repair: Default::default(),
                 staging: Default::default(),
                 cards: Vec::new(),
                 clips: Vec::new(),
@@ -436,6 +446,12 @@ fn main() -> eframe::Result {
                     .mask
                     .open_editor();
             }
+            if inspect_mesh {
+                author::batch(
+                    app.scene.as_mut().ok_or("Select a scene")?,
+                    author::Operation::Inspect,
+                )?;
+            }
             if scan {
                 let s = app.scene.as_mut().ok_or("Select a scene")?;
                 scan::preload(s)?;
@@ -456,6 +472,7 @@ fn main() -> eframe::Result {
 }
 
 struct Editor {
+    repair: diagnostics::CopyJob,
     staging: export::Staging,
     clips: Vec<motion::Entry>,
     cards: Vec<Card>,
@@ -638,6 +655,9 @@ impl Editor {
         self.library(ui);
     }
     fn inspector(&mut self, ui: &mut Ui) {
+        if let Some(path) = self.repair.saved(ui) {
+            self.open_async(ui, path);
+        }
         let linked = self
             .scene
             .as_ref()
@@ -700,6 +720,8 @@ impl Editor {
             mask::controls(ui, s);
             matching::controls(ui, s);
             author::controls(ui, s);
+            self.repair
+                .controls(ui, s, &mut self.camera, &mut self.marker);
             if !self.playing {
                 brushes::controls(ui, s);
             }
@@ -955,7 +977,10 @@ impl Editor {
                 }
             }
         }
-        if s.dirty || self.renderer.showing_hits != s.audit.hits(s).is_some() {
+        if s.dirty
+            || self.renderer.showing_hits != s.audit.hits(s).is_some()
+            || self.renderer.showing_winding == diagnostics::preview(s).is_empty()
+        {
             self.renderer.upload(rs, s);
             s.materials_dirty = false;
             s.dirty = false;
@@ -965,6 +990,7 @@ impl Editor {
         inspect::axes(&painter, rect, view);
         brushes::interact(s, ui, &response, rect, m);
         scan::outline(s, &painter, rect, m);
+        diagnostics::outline(s, &painter, rect, m);
         if s.dirty || s.brushes.active() {
             ui.ctx().request_repaint();
         }
@@ -1024,6 +1050,7 @@ impl Editor {
 impl eframe::App for Editor {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.poll_load();
+        self.repair.poll(&mut self.message);
         self.staging.poll(&mut self.message);
         self.staging.report(ui);
         if let Some(path) = ui.input(|i| i.raw.dropped_files.first().map(|f| f.path().to_owned())) {

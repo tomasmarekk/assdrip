@@ -204,7 +204,7 @@ impl Editor {
         self.scene.as_ref()?.edit.as_ref()
     }
     pub fn saving(&self) -> bool {
-        self.edited().is_some_and(|g| g.save.writing.is_some())
+        self.repair.busy() || self.edited().is_some_and(|g| g.save.writing.is_some())
     }
     pub fn unsaved(&self) -> bool {
         self.edited()

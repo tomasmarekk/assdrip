@@ -48,6 +48,9 @@ impl Placement {
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
+    /// Sorted face IDs with corrected winding relative to the immutable import.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reversed_faces: Vec<u32>,
     /// Black spans in the 1024 x 1024 body UV tile. [row, start, end), sorted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub body_mask: Vec<[u16; 3]>,
@@ -68,6 +71,7 @@ pub struct Layout {
 impl Layout {
     pub fn new(count: usize) -> Self {
         Self {
+            reversed_faces: vec![],
             body_mask: vec![],
             pose: Default::default(),
             frozen: Default::default(),
@@ -80,7 +84,9 @@ impl Layout {
         }
     }
     pub fn valid(&self, count: usize) -> bool {
-        self.body_mask.len() <= 32768
+        self.reversed_faces.len() <= 250_000
+            && self.reversed_faces.windows(2).all(|p| p[0] < p[1])
+            && self.body_mask.len() <= 32768
             && self
                 .body_mask
                 .iter()

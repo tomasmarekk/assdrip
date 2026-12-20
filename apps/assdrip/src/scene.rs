@@ -77,7 +77,8 @@ impl Scene {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("assdrip"))
         {
             let snapshot = Snapshot::read(path)?;
-            let draft = ad_import::from_inputs(&snapshot.main, snapshot.inputs)?;
+            let mut draft = ad_import::from_inputs(&snapshot.main, snapshot.inputs)?;
+            draft.reverse_faces(&snapshot.layout.reversed_faces)?;
             let size = draft.mesh.positions.len();
             let bones = snapshot
                 .profile

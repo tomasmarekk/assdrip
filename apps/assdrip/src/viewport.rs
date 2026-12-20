@@ -87,6 +87,7 @@ pub struct Renderer {
     batches: Batches,
     linear: bool,
     pub showing_hits: bool,
+    pub showing_winding: bool,
 }
 impl Renderer {
     pub fn new(rs: &RenderState) -> Self {
@@ -165,6 +166,7 @@ impl Renderer {
             materials: vec![],
             linear: rs.target_format.is_srgb(),
             showing_hits: false,
+            showing_winding: false,
         }
     }
     fn material(
@@ -278,6 +280,8 @@ impl Renderer {
         let isolated = scene.isolated();
         let hits = scene.audit.hits(scene);
         self.showing_hits = hits.is_some();
+        let winding = crate::diagnostics::preview(scene);
+        self.showing_winding = !winding.is_empty();
         for (mesh, points, tint, textured) in scene.objects() {
             let garment = scene.garment().is_some_and(|g| std::ptr::eq(g, mesh));
             let mut ids = hits
@@ -312,6 +316,11 @@ impl Renderer {
                 if garment && isolated.as_ref().is_some_and(|r| !r.contains(&fi)) {
                     continue;
                 }
+                let reversed = garment
+                    && !winding.is_empty()
+                    && winding
+                        .binary_search_by_key(&(fi as u32), |id| id.0)
+                        .is_ok();
                 let slot = f.slot as usize;
                 let batch = if !garment {
                     body_slot
@@ -333,7 +342,13 @@ impl Renderer {
                     let [weight, frozen, stroke] = overlay
                         .as_ref()
                         .map_or([-1., 0., 0.], |map| map[id.0 as usize]);
-                    let stroke = if crossed { -1. } else { stroke };
+                    let stroke = if reversed {
+                        -2.
+                    } else if crossed {
+                        -1.
+                    } else {
+                        stroke
+                    };
                     buckets[batch].push([
                         x, y, z, color[0], color[1], color[2], u, v, r, m, weight, frozen, stroke,
                     ]);

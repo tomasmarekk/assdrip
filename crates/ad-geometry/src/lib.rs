@@ -1,6 +1,7 @@
 //! Double precision spatial queries and authoring in metres.
 pub mod brush;
 pub mod contact;
+pub mod diagnosis;
 pub mod resize;
 mod solve;
 use ad_domain::{Face, FaceId, Mesh};

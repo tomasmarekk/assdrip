@@ -1,6 +1,6 @@
 use super::*;
 use ad_domain::{BoneId, Mesh, Revision};
-use ad_geometry::{Failure, Surface, Topology};
+use ad_geometry::{Failure, Surface, diagnosis};
 use ad_interchange::{Profile, validate_mesh};
 use ad_project::edit::{Layout, Solved};
 use std::sync::{
@@ -28,6 +28,7 @@ struct Request {
     op: Operation,
 }
 struct Outcome {
+    findings: Option<diagnosis::Report>,
     mesh: Option<Arc<Mesh>>,
     summary: String,
     focus: Option<usize>,
@@ -71,21 +72,12 @@ impl Request {
             m
         };
         if let Operation::Inspect = self.op {
-            let graph = Topology::build(&mesh);
+            let report = diagnosis::inspect(&mesh, stop).map_err(failure)?;
             return Ok(Outcome {
                 mesh: None,
-                focus: graph
-                    .degenerate
-                    .first()
-                    .map(|face| mesh.faces[face.0 as usize].vertices[0].0 as usize),
-                summary: format!(
-                    "{} islands · {} open edges · {} non-manifold · {} winding conflicts · {} degenerate faces",
-                    graph.components.len(),
-                    graph.open_edges,
-                    graph.non_manifold_edges,
-                    graph.inconsistent_edges,
-                    graph.degenerate.len()
-                ),
+                focus: None,
+                summary: String::new(),
+                findings: Some(report),
             });
         }
         let profile = self
@@ -191,6 +183,7 @@ impl Request {
         ad_import::refresh_basis(&self.source.mesh, &mut mesh)?;
         validate_mesh(&mesh)?;
         Ok(Outcome {
+            findings: None,
             mesh: Some(Arc::new(mesh)),
             summary,
             focus,
@@ -279,6 +272,7 @@ impl Drop for Task {
     }
 }
 pub struct Workbench {
+    pub inspection: Option<crate::diagnostics::Panel>,
     task: Option<Task>,
     preview: Option<(Revision, Arc<Mesh>)>,
     before: bool,
@@ -304,6 +298,7 @@ impl Workbench {
 impl Default for Workbench {
     fn default() -> Self {
         Self {
+            inspection: None,
             task: None,
             preview: None,
             before: false,
@@ -330,7 +325,14 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
         .as_ref()
         .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
     let result = Request::new(edit, scene.profile.clone(), op).run(&AtomicBool::new(false))?;
-    eprintln!("{}", result.summary);
+    if let Some(report) = result.findings {
+        scene.work.inspection = Some(crate::diagnostics::Panel::new(
+            edit.history.revision,
+            report,
+        ));
+    } else {
+        eprintln!("{}", result.summary);
+    }
     if let Some(m) = result.mesh {
         accept(scene, m);
     }
@@ -357,6 +359,8 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
                 match result {
                     Ok(out) => {
                         work.status = out.summary;
+                        work.inspection =
+                            out.findings.map(|r| crate::diagnostics::Panel::new(rev, r));
                         if let Some(i) = out.focus {
                             s.vertex = i;
                         }
@@ -371,6 +375,9 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
                 }
             }
         }
+    }
+    if work.inspection.as_ref().is_some_and(|p| p.revision != rev) {
+        work.inspection = None;
     }
     if work.preview.as_ref().is_some_and(|(r, _)| *r != rev)
         || g.history.preview()
@@ -429,7 +436,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
     }
     let mut op = None;
     ui.horizontal_wrapped(|ui| {
-        if ui.button("Inspect mesh").clicked() {
+        if !s.matching.enabled && ui.button("Inspect mesh").clicked() {
             op = Some(Operation::Inspect);
         }
         if !s.matching.enabled
