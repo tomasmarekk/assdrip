@@ -151,13 +151,28 @@ pub fn studio_report(
         )
     })?;
     let report = source.run(stop, progress)?;
+    // Send original point IDs, never render indices (split at UV seams and
+    // reordered by material). Bound the extra IPC data independently of the
+    // scanner's full statistics, retaining the primary finding on every frame.
+    let triangle = |face: FaceId| source.garment.faces[face.0 as usize].vertices.map(|v| v.0);
+    let mut budget = 65536usize;
     let frames: Vec<_> = report
         .frames
         .iter()
-        .map(|f| {
+        .enumerate()
+        .map(|(index, f)| {
+            let focus = f.focus.filter(|_| f.crossings > 0 || f.depth_mm > 0.);
+            let faces = report.hits.get(index).unwrap_or_default();
+            let limit = budget.min(256).min(faces.len());
+            budget -= limit;
+            let marks: Vec<_> = faces[..limit].iter().copied().map(triangle).collect();
             serde_json::json!({
                 "crossings":f.crossings,"self":f.cloth_pairs,"depth":f.depth_mm,"stretch":f.stretch,
-                "min":f.minimum_mm,"unknown":f.unknown,"touches":f.touches
+                "min":f.minimum_mm,"unknown":f.unknown,"touches":f.touches,
+                "focus":focus.map(|v|triangle(v.garment)), "marks":marks,
+                "partial":limit < faces.len() || (f.crossings>0 && faces.is_empty()),
+                "edge":f.stretch_edge.map(|(_,v)|v.map(|p|p.0)),
+                "fold":f.cloth_example.map(|pair|pair.map(triangle))
             })
         })
         .collect();
@@ -800,6 +815,37 @@ mod tests {
     use super::*;
     use crate::author::{Operation, batch};
     #[test]
+    #[ignore = "Needs a saved weighted project with a motion clip and a fresh output file"]
+    fn export_studio_findings_for_viewport_qa() -> Result<()> {
+        use std::io::Write;
+        let project = std::env::var_os("ASSDRIP_QA_SCAN").expect("Set ASSDRIP_QA_SCAN");
+        let output = std::env::var_os("ASSDRIP_QA_REPORT").expect("Set ASSDRIP_QA_REPORT");
+        let scene = Scene::open(Path::new(&project))?;
+        let report = studio_report(&scene, &AtomicBool::new(false), &AtomicUsize::new(0))?;
+        let frames = report["frames"].as_array().unwrap();
+        let mesh = scene.garment().unwrap();
+        assert_eq!(
+            frames.len(),
+            Source::get(&scene).unwrap().clip.samples.frames()
+        );
+        assert!(frames.iter().any(|f| f["crossings"].as_u64().unwrap() > 0));
+        for frame in frames {
+            let marks = frame["marks"].as_array().unwrap();
+            assert!(marks.len() <= 256);
+            for triangle in marks {
+                let ids = triangle.as_array().unwrap();
+                assert_eq!(ids.len(), 3);
+                assert!(
+                    ids.iter()
+                        .all(|i| i.as_u64().unwrap() < mesh.positions.len() as u64)
+                );
+            }
+        }
+        std::fs::File::create_new(output)?.write_all(report.to_string().as_bytes())?;
+        Ok(())
+    }
+
+    #[test]
     fn replay_focus_reference_invalidation_and_comparison() -> Result<()> {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
@@ -829,6 +875,28 @@ mod tests {
         assert_eq!(record.worst, 30);
         assert_eq!(record.frames[30].crossings, 34);
         let hit = record.frames[30].focus.unwrap();
+        let report = studio_report(&s, &AtomicBool::new(false), &AtomicUsize::new(0))?;
+        let start = &report["frames"][0];
+        assert!(start["marks"].as_array().unwrap().is_empty());
+        let end = &report["frames"][30];
+        assert_eq!(end["partial"], false);
+        assert_eq!(end["crossings"], 34);
+        let points = |id: FaceId| first.garment.faces[id.0 as usize].vertices.map(|v| v.0);
+        assert_eq!(end["focus"], serde_json::json!(points(hit.garment)));
+        assert_eq!(
+            end["marks"],
+            serde_json::json!(
+                record
+                    .hits
+                    .get(30)
+                    .unwrap()
+                    .iter()
+                    .copied()
+                    .map(points)
+                    .collect::<Vec<_>>()
+            )
+        );
+        assert_eq!(end["edge"].as_array().unwrap().len(), 2);
         assert_eq!(hit.kind, ad_geometry::contact::Kind::Inside);
         let peak = record.frames[30].depth_mm;
         let pairs = record

@@ -35,6 +35,7 @@ import {
   type Action,
 } from "./api";
 import type { Time, Viewport } from "./viewport";
+import { mostCrossings, type Issue } from "./findings";
 
 export function Tool({
   label,
@@ -289,7 +290,6 @@ export function Inspector({
   solve,
   run,
   report,
-  jump,
 }: {
   item: Piece;
   view?: Viewport;
@@ -298,7 +298,6 @@ export function Inspector({
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => void;
   report?: Report;
-  jump: (frame: number) => void;
 }) {
   const [range, setRange] = useState(60);
   const [placement, setPlacement] = useState<Placement>(item.placement);
@@ -759,32 +758,192 @@ export function Inspector({
             <Activity />
             Scan motion
           </Button>
-          {report && (
-            <>
-              <small>
-                {report.frames.length} frames ·{" "}
-                {report.frames.reduce((a, f) => a + f.crossings, 0)} body
-                crossings · {report.frames.reduce((a, f) => a + f.self, 0)}{" "}
-                self-intersections
-              </small>
-              <Button
-                size="sm"
-                variant="tertiary"
-                onPress={() => jump(report.worst)}
-              >
-                Worst depth · {report.frames[report.worst].depth.toFixed(2)} mm
-              </Button>
-              <Button
-                size="sm"
-                variant="tertiary"
-                onPress={() => jump(report.peak)}
-              >
-                Peak stretch · {report.frames[report.peak].stretch.toFixed(2)}×
-              </Button>
-            </>
+          {report && view && (
+            <Findings
+              report={report}
+              item={item}
+              view={view}
+              enabled={enabled}
+              brush={brush}
+            />
           )}
         </div>
       )}
     </>
+  );
+}
+
+function Findings({
+  report,
+  item,
+  view,
+  enabled,
+  brush,
+}: {
+  report: Report;
+  item: Piece;
+  view: Viewport;
+  enabled: boolean;
+  brush: () => void;
+}) {
+  const { frames, worst, peak, fold } = report;
+  const panel = useRef<HTMLDivElement>(null);
+  const [sample, choose] = useState<{ index: number; issue: Issue }>({
+    index: worst,
+    issue: "contact",
+  });
+  useEffect(() => {
+    choose({ index: report.worst, issue: "contact" });
+    panel.current?.scrollIntoView({ block: "nearest" });
+  }, [report]);
+  const { issue, index } = frames[sample.index]
+    ? sample
+    : { index: worst, issue: "contact" as const };
+  const f = frames[index];
+  const most = mostCrossings(report);
+  const last = frames.length - 1;
+  const crossed = frames.filter((x) => x.crossings > 0).length;
+  const active = enabled && item.visible;
+  const jump = (n: number, kind: Issue, reference = false) => {
+    if (!active) return;
+    choose({ index: n, issue: kind });
+    view.locateIssue(item, report, n, kind, reference);
+  };
+  const marked =
+    issue === "contact"
+      ? f.focus || f.marks.length
+      : issue === "stretch"
+        ? f.edge
+        : f.fold;
+  const max = Math.max(1, frames[most].crossings);
+  const x = (i: number) => (100 * i) / Math.max(1, last);
+  return (
+    <div className="stack findings" ref={panel}>
+      <h3>
+        {crossed} of {frames.length} frames with crossings
+      </h3>
+      {!item.visible && <p>Show this garment to locate a finding.</p>}
+      <div className="row tabs">
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active || !frames[worst].depth}
+          onPress={() => jump(worst, "contact")}
+        >
+          Deepest · {frames[worst].depth.toFixed(2)} mm
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active || !crossed}
+          onPress={() => jump(most, "contact")}
+        >
+          Most crossings · {frames[most].crossings}
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active || !frames[peak].edge}
+          onPress={() => jump(peak, "stretch")}
+        >
+          Stretch · {frames[peak].stretch.toFixed(2)}×
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active || !frames[fold].fold}
+          onPress={() => jump(fold, "fold")}
+        >
+          Folds · {frames[fold].self}
+        </Button>
+      </div>
+      <div className="row between">
+        <small>Body crossings</small>
+        <strong>Frame {index}</strong>
+      </div>
+      {last > 0 && (
+        <>
+          <svg
+            viewBox="0 0 100 30"
+            preserveAspectRatio="none"
+            aria-hidden="true"
+          >
+            <polyline
+              points={frames
+                .map((r, i) => x(i) + "," + (28 - (r.crossings * 26) / max))
+                .join(" ")}
+              fill="none"
+              stroke="#fd9674"
+              strokeWidth="1.5"
+              vectorEffect="non-scaling-stroke"
+            />
+            <line
+              x1={x(index)}
+              y1={0}
+              x2={x(index)}
+              y2={30}
+              stroke="currentColor"
+              vectorEffect="non-scaling-stroke"
+            />
+          </svg>
+          <Range
+            value={index}
+            min={0}
+            max={last}
+            label="Review frame"
+            change={(n) => jump(n, "contact")}
+          />
+        </>
+      )}
+      <p>
+        {f.crossings.toLocaleString()} crossing pairs · {f.depth.toFixed(2)} mm
+        depth · {f.self.toLocaleString()} self-intersections
+      </p>
+      <small>
+        {issue === "stretch"
+          ? "The highlighted edge stretches most in this frame."
+          : issue === "fold"
+            ? "The two marked faces intersect each other."
+            : f.partial
+              ? "Only a sample of crossing faces is marked."
+              : marked
+                ? "Red marks show crossing faces, even beneath the skin."
+                : "No body crossing found here."}{" "}
+        {f.unknown > 0 && f.unknown + " uncertain samples."} Bone motion only.
+      </small>
+      <div className="row tabs">
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active}
+          onPress={() => jump(index, issue)}
+        >
+          Show pose
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!active || !marked}
+          onPress={() => jump(index, issue, true)}
+        >
+          Find in reference
+        </Button>
+      </div>
+      <Button
+        size="sm"
+        variant="primary"
+        isDisabled={!active || !marked}
+        onPress={() => {
+          jump(index, issue, true);
+          brush();
+        }}
+      >
+        Sculpt here
+      </Button>
+      <small>
+        The marks refer to the scanned pose. Moving the timeline clears them.
+        Scan again after an edit.
+      </small>
+    </div>
   );
 }

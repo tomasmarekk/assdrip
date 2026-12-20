@@ -44,7 +44,7 @@ export function BrushPanel({
 }) {
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
-    tool: "inflate",
+    tool: view?.reviewFrame !== undefined ? "move" : "inflate",
     through: false,
     island: false,
     radius: 28,
@@ -139,6 +139,12 @@ export function BrushPanel({
       </div>
       {section === "Sculpt" && (
         <>
+          {view?.reviewFrame !== undefined && (
+            <p>
+              Frame {view.reviewFrame} · Edit the marked area in Reference. Hide
+              the body to reach covered fabric. Scan again after editing.
+            </p>
+          )}
           <p>
             Move or smooth the surface. Freeze protects points from further
             strokes.

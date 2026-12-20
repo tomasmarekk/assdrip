@@ -2,7 +2,8 @@ import * as T from "three";
 import { paintSurface, type Options } from "./brush";
 import { handles } from "./handles";
 import type { Mode } from "./placement";
-import type { Action, Piece, Placement } from "./api";
+import type { Action, Piece, Placement, Report } from "./api";
+import { locate, marker, type Issue } from "./findings";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
@@ -44,6 +45,8 @@ export class Viewport {
   private visibility = true;
   private wire = false;
   private generation = 0;
+  private removeMark?: () => void;
+  reviewFrame?: number;
   time: Time = { frame: 0, playing: false, reference: true, rate: 0 };
   speed = 1;
   loop = true;
@@ -112,6 +115,7 @@ export class Viewport {
     this.draw = true;
   }
   async sync(state: Session) {
+    this.clearMark();
     const gen = ++this.generation;
     const identity = state.profile
       ? state.profile.hash + (state.previewKey ?? "")
@@ -286,6 +290,48 @@ export class Viewport {
     );
   }
   private exitBrush?: () => void;
+  clearMark() {
+    if (!this.removeMark) return;
+    this.removeMark();
+    this.removeMark = undefined;
+    this.reviewFrame = undefined;
+    this.draw = true;
+  }
+  locateIssue(
+    item: Piece,
+    report: Report,
+    index: number,
+    issue: Issue,
+    reference: boolean,
+  ) {
+    const layer = this.layers.get(item.id);
+    if (
+      !layer?.mesh.visible ||
+      layer.revision !== item.revision ||
+      !this.pose.clip ||
+      report.frames.length !== this.pose.clip.frames ||
+      !report.frames[index]
+    )
+      return;
+    this.seek(reference ? null : index);
+    const info = locate(
+      layer,
+      report.frames[index],
+      issue,
+      reference ? null : this.pose.values,
+    );
+    if (!info) return;
+    this.removeMark = marker(this.scene, info);
+    if (reference) this.reviewFrame = index;
+    const { center } = info;
+    const look = new T.Vector3(center.x, 0, center.z);
+    if (look.length() < 0.045) look.set(0, 0, 1);
+    look.normalize().y = 0.12;
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(look, 1.08);
+    this.controls.update();
+    this.draw = true;
+  }
   brush(
     item: Piece,
     opts: Options,
@@ -293,7 +339,7 @@ export class Viewport {
     close: () => void,
     inspect: (rows: [number, number][]) => void,
   ) {
-    this.seek(null);
+    if (!this.time.reference) this.seek(null);
     const cleanup = paintSurface(
       this.canvas,
       this.camera,
@@ -320,6 +366,7 @@ export class Viewport {
     }
   }
   seek(n: number | null) {
+    this.clearMark();
     if (n !== null) this.exitBrush?.();
     this.time.playing = false;
     this.time.frame = Math.max(
@@ -335,6 +382,7 @@ export class Viewport {
   }
   toggle() {
     if (!this.pose.clip) return;
+    this.clearMark();
     this.exitBrush?.();
     if (this.time.playing) {
       this.time.playing = false;
@@ -387,6 +435,7 @@ export class Viewport {
     }
   };
   dispose() {
+    this.clearMark();
     this.disposed = true;
     cancelAnimationFrame(this.request);
     this.observer.disconnect();

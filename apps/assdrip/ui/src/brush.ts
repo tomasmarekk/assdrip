@@ -96,9 +96,6 @@ export function paintSurface(
   canvas.parentElement!.appendChild(ring);
   const ray = new T.Raycaster();
   const ndc = new T.Vector2();
-  const meshes = [...layers.values()]
-    .filter((l) => l.mesh.visible)
-    .map((l) => l.mesh);
   const geo = layer.mesh.geometry;
   const overlay =
     opts.tool === "inspect" ? undefined : footprintOverlay(layer.mesh, draw);
@@ -133,7 +130,10 @@ export function paintSurface(
     }
     if (drag && opts.island) return;
     const hit = ray
-      .intersectObjects(meshes, false)
+      .intersectObjects(
+        [...layers.values()].filter((l) => l.mesh.visible).map((l) => l.mesh),
+        false,
+      )
       .find(
         (h) =>
           h.face &&

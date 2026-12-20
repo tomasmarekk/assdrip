@@ -106,6 +106,11 @@ export type Report = {
     stretch: number;
     unknown: number;
     touches: number;
+    focus: Triple | null;
+    marks: Triple[];
+    partial: boolean;
+    fold: [Triple, Triple] | null;
+    edge: [number, number] | null;
   }[];
   worst: number;
   fold: number;

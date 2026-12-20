@@ -113,6 +113,9 @@ function App() {
   const item = data?.pieces.find((p) => p.id === selected);
   const editing = !!item?.visible && brushing === item.id;
   useEffect(() => {
+    view?.clearMark();
+  }, [selected, scan, view]);
+  useEffect(() => {
     if (!editing) setBrush("");
   }, [editing, selected]);
   useEffect(() => {
@@ -835,7 +838,6 @@ function App() {
             item={item}
             run={run}
             report={scan?.id === item.id ? scan.value : undefined}
-            jump={(n) => view?.seek(n)}
             solve={(mode, distance) =>
               void run({
                 type: "solve",
