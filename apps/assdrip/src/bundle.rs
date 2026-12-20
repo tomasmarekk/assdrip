@@ -1,0 +1,276 @@
+//! Validate the co-shipped editor plugin and create a self-contained authoring project.
+use super::*;
+use ad_interchange::{check_entry, parse_json, read_metadata, sha256};
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+
+const PLUGIN: &str = include_str!("../../../packaging/plugin-files.txt");
+const CONFIG: &str = include_str!("../../../packaging/DefaultEngine.ini");
+const MODULES: &str = "Binaries/Win64/UnrealEditor.modules";
+const DLL: &str = "UnrealEditor-AssDripEditor.dll";
+
+fn require(ok: bool, reason: impl ToString) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(Error::new("AD_BUNDLE", reason))
+    }
+}
+pub fn location() -> Result<PathBuf> {
+    let mut path = std::env::current_exe()?;
+    path.pop();
+    Ok(path)
+}
+
+struct Package {
+    files: BTreeMap<String, Vec<u8>>,
+    manifest: Value,
+}
+impl Package {
+    fn verify(base: &Path) -> Result<Self> {
+        require(
+            base.join("bundle.json").is_file(),
+            "Open the complete AssDrip bundle, including the AssDripEditor folder.",
+        )?;
+        let m = read_metadata(&base.join("bundle.json"))?;
+        require(
+            m["format"] == "assdrip.bundle/1"
+                && m["desktop"] == env!("CARGO_PKG_VERSION")
+                && m["engine"].as_str().is_some_and(|s| s.starts_with("5.9."))
+                && m["changelist"].as_u64().is_some_and(|n| n > 0)
+                && m["build_id"].as_str().is_some_and(|s| !s.is_empty()),
+            "Unsupported desktop or Unreal version",
+        )?;
+        let mut files = BTreeMap::new();
+        let wanted = ["assdrip.exe".to_string(), "GettingStarted.md".to_string()]
+            .into_iter()
+            .chain(PLUGIN.lines().map(|name| format!("AssDripEditor/{name}")));
+        require(
+            m["files"]
+                .as_object()
+                .is_some_and(|map| map.len() == PLUGIN.lines().count() + 2),
+            "Incomplete bundle file list",
+        )?;
+        for name in wanted {
+            let hash = &m["files"][&name];
+            let message = format!("Missing or damaged bundle file {name}");
+            let mut path = base.to_path_buf();
+            for component in name.split('/') {
+                path.push(component);
+                require(check_entry(&path).is_ok(), &message)?;
+            }
+            let mut bytes = Vec::new();
+            let limit = if name == "assdrip.exe" {
+                256 << 20
+            } else {
+                32 << 20
+            };
+            let len = hash["bytes"].as_u64().unwrap_or_default();
+            require(
+                len > 0 && len <= limit && path.is_file() && path.metadata()?.len() == len,
+                &message,
+            )?;
+            fs::File::open(&path)?
+                .take(len + 1)
+                .read_to_end(&mut bytes)?;
+            require(
+                bytes.len() as u64 == len && hash["sha256"] == sha256(&bytes),
+                message,
+            )?;
+            if let Some(subpath) = name.strip_prefix("AssDripEditor/") {
+                files.insert(subpath.to_string(), bytes);
+            }
+        }
+        let modules = parse_json(&files[MODULES])?;
+        let desc = parse_json(&files["AssDripEditor.uplugin"])?;
+        require(
+            modules["BuildId"] == m["build_id"]
+                && modules["Modules"]["AssDripEditor"] == DLL
+                && desc["Modules"][0]["Type"] == "Editor"
+                && desc["Modules"][0]["Name"] == "AssDripEditor"
+                && desc["VersionName"] == "1.0.0"
+                && desc["EngineVersion"] == m["engine"],
+            "Mismatched UE plugin, engine version or module build ID",
+        )?;
+        Ok(Self { files, manifest: m })
+    }
+    fn create(&self, installation: &Path, folder: &Path) -> Result<PathBuf> {
+        let engine = if installation.join("Engine").is_dir() {
+            installation.join("Engine")
+        } else {
+            installation.to_path_buf()
+        };
+        require(
+            engine.join("Binaries/Win64/UnrealEditor.exe").is_file(),
+            "Select your UE 5.9 installation directory",
+        )?;
+        let version = read_metadata(&engine.join("Build/Build.version"))?;
+        let modules = read_metadata(&engine.join(MODULES))?;
+        let m = &self.manifest;
+        let version_name = format!(
+            "{}.{}.{}",
+            version["MajorVersion"], version["MinorVersion"], version["PatchVersion"]
+        );
+        require(
+            m["engine"] == version_name
+                && m["changelist"] == version["Changelist"]
+                && m["build_id"] == modules["BuildId"],
+            format!(
+                "The bundled plugin needs UE {} with changelist {}",
+                m["engine"], m["changelist"]
+            ),
+        )?;
+        let parent = folder
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        check_entry(parent)?;
+        require(
+            !folder.try_exists()?,
+            "Choose a new project folder. Existing projects are preserved.",
+        )?;
+        let name = folder
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default();
+        require(
+            name.len() <= 32
+                && name.starts_with(|c: char| c.is_ascii_alphabetic())
+                && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_'),
+            "Use up to 32 ASCII letters, numbers or underscores, starting with a letter",
+        )?;
+        let id = ad_project::storage::new_item_id();
+        let temp = parent.join(format!("{name}-{}.partial", &id[..8]));
+        fs::create_dir(&temp)?;
+        let write = |rel: &str, bytes: &[u8]| -> Result<()> {
+            let path = temp.join(rel);
+            fs::create_dir_all(path.parent().unwrap())?;
+            let mut file = fs::File::create_new(&path)?;
+            file.write_all(bytes)?;
+            file.sync_all()?;
+            Ok(())
+        };
+        for (subpath, data) in &self.files {
+            write(&format!("Plugins/AssDripEditor/{subpath}"), data)?;
+        }
+        fs::create_dir(temp.join("Content"))?;
+        write("Config/DefaultEngine.ini", CONFIG.as_bytes())?;
+        let descriptor = json!({"FileVersion":3,"EngineAssociation":"5.9","Category":"Games",
+           "Plugins":[{"Name":"AssDripEditor","Enabled":true,"TargetAllowList":["Editor"],"SupportedTargetPlatforms":["Win64"]}]});
+        let file = format!("{name}.uproject");
+        write(&file, descriptor.to_string().as_bytes())?;
+        fs::rename(&temp, folder)?;
+        Ok(folder.join(file))
+    }
+}
+pub fn cli(args: Vec<std::ffi::OsString>) -> Result<()> {
+    let package = Package::verify(&location()?)?;
+    match args.as_slice() {
+        [flag] if flag == "--check-bundle" => println!(
+            "AssDrip {} with AssDripEditor for UE {} build {}. All files match.",
+            env!("CARGO_PKG_VERSION"),
+            package.manifest["engine"],
+            package.manifest["build_id"]
+        ),
+        [flag, engine, folder] if flag == "--new-ue-project" => println!(
+            "{}",
+            package.create(engine.as_ref(), folder.as_ref())?.display()
+        ),
+        _ => {
+            return Err(Error::new(
+                "AD_BUNDLE",
+                "Expected --check-bundle or --new-ue-project <UE installation> <new directory>",
+            ));
+        }
+    }
+    Ok(())
+}
+pub fn choose() -> Option<(PathBuf, PathBuf)> {
+    let engine = rfd::FileDialog::new()
+        .set_title("Select the Unreal Engine 5.9 installation folder")
+        .pick_folder()?;
+    let folder = rfd::FileDialog::new()
+        .set_title("Choose a name and location for the new project folder")
+        .set_file_name("AssDripStudio")
+        .save_file()?;
+    Some((engine, folder))
+}
+pub fn setup(engine: &Path, folder: &Path) -> Result<String> {
+    let path = Package::verify(&location()?)?.create(engine, folder)?;
+    Ok(format!(
+        "Unreal project created\n{}\nOpen the project in UE. Choose Tools → AssDrip → Body Presets when the asset scan completes.",
+        path.display()
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn put(path: &Path, data: &[u8]) -> Result<()> {
+        fs::create_dir_all(path.parent().unwrap())?;
+        fs::write(path, data)?;
+        Ok(())
+    }
+    #[test]
+    fn exact_editor_build_and_complete_bundle_required_before_writing() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        let data = root.join("bundle");
+        let engine = root.join("engine-install/Engine");
+        let project = root.join("Wardrobe");
+        let mut files = json!({});
+        let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.0.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        for name in PLUGIN
+            .lines()
+            .map(|name| format!("AssDripEditor/{name}"))
+            .chain(["assdrip.exe".into(), "GettingStarted.md".into()])
+        {
+            let contents = if name.ends_with(MODULES) {
+                modules.as_bytes()
+            } else if name.ends_with(".uplugin") {
+                descriptor.as_bytes()
+            } else {
+                b"fixture".as_slice()
+            };
+            files[&name] = json!({"bytes":contents.len(),"sha256":sha256(contents)});
+            put(&data.join(&name), contents)?;
+        }
+        let manifest = json!({"format":"assdrip.bundle/1","desktop":env!("CARGO_PKG_VERSION"),"engine":"5.9.0","build_id":"123","changelist":123,"files":files});
+        put(&data.join("bundle.json"), manifest.to_string().as_bytes())?;
+        let version = json!({"MajorVersion":5,"MinorVersion":9,"PatchVersion":0,"Changelist":123});
+        put(
+            &engine.join("Build/Build.version"),
+            version.to_string().as_bytes(),
+        )?;
+        put(&engine.join("Binaries/Win64/UnrealEditor.exe"), b"fixture")?;
+        put(&engine.join(MODULES), br#"{"BuildId":"456"}"#)?;
+        let package = Package::verify(&data)?;
+        assert!(package.create(&engine, &project).is_err());
+        assert!(!project.exists());
+        put(&engine.join(MODULES), modules.as_bytes())?;
+        let uproject = package.create(&engine, &project)?;
+        assert_eq!(
+            read_metadata(&uproject)?["Plugins"][0]["Name"],
+            "AssDripEditor"
+        );
+        assert!(
+            project
+                .join("Plugins/AssDripEditor/Content/Python/init_unreal.py")
+                .is_file()
+        );
+        assert!(
+            fs::read_to_string(project.join("Config/DefaultEngine.ini"))?
+                .contains("+D3D12TargetedShaderFormats=PCD3D_SM6")
+        );
+        assert!(package.create(&engine, &project).is_err());
+        let dll = data.join("AssDripEditor/Binaries/Win64").join(DLL);
+        fs::rename(&dll, root.join("missing.dll"))?;
+        assert!(Package::verify(&data).is_err());
+        put(&dll, b"changed")?;
+        assert!(Package::verify(&data).is_err());
+        Ok(())
+    }
+}

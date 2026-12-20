@@ -334,7 +334,7 @@ impl Staging {
     pub fn report(&mut self, ui: &mut Ui) {
         let Some(report) = &self.report else { return };
         let mut open = true;
-        egui::Window::new("Unreal Engine · Job report")
+        egui::Window::new("Unreal Engine · AssDrip")
             .open(&mut open)
             .default_width(510.)
             .vscroll(true)
@@ -348,7 +348,31 @@ impl Staging {
             self.report = None;
         }
     }
-    pub fn read_button(&mut self, ui: &mut Ui) {
+    pub fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+    fn start(&mut self, ui: &mut Ui, task: impl FnOnce() -> Result<String> + Send + 'static) {
+        let (send, recv) = std::sync::mpsc::sync_channel(1);
+        let ctx = ui.ctx().clone();
+        self.task = Some(recv);
+        std::thread::spawn(move || {
+            let _ = send.send(task());
+            ctx.request_repaint();
+        });
+        ui.close();
+    }
+    pub fn project_actions(&mut self, ui: &mut Ui) {
+        if ui
+            .add_enabled(!self.busy(), egui::Button::new("New Unreal project…"))
+            .on_hover_text(
+                "Create a fresh authoring project with the bundled AssDripEditor plugin.",
+            )
+            .clicked()
+            && let Some((engine, folder)) = bundle::choose()
+        {
+            self.start(ui, move || bundle::setup(&engine, &folder));
+            return;
+        }
         if ui
             .add_enabled(self.task.is_none(), egui::Button::new("Open UE result…"))
             .clicked()
@@ -356,14 +380,7 @@ impl Staging {
                 .add_filter("UE job result", &["json"])
                 .pick_file()
         {
-            let (send, recv) = std::sync::mpsc::sync_channel(1);
-            let ctx = ui.ctx().clone();
-            self.task = Some(recv);
-            std::thread::spawn(move || {
-                let _ = send.send(read_report(&path));
-                ctx.request_repaint();
-            });
-            ui.close();
+            self.start(ui, move || read_report(&path));
         }
     }
     pub fn controls(&mut self, ui: &mut Ui, scene: &Scene) {
@@ -380,16 +397,13 @@ impl Staging {
                 .add_filter("Unreal project copy", &["uproject"])
                 .pick_file()
         {
-            let (send, recv) = std::sync::mpsc::sync_channel(1);
             let d = Arc::clone(&scene.edit.as_ref().unwrap().draft);
-            let ctx = ui.ctx().clone();
             let slug = self.slug.clone();
-            self.task = Some(recv);
-            std::thread::spawn(move || {
-                let _ = send.send(stage_test(s, &d, &path, &slug).map(|p|format!("Test request prepared\n{}\nIn the paired UE Python console run\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{}')",p.display(),p.parent().unwrap().file_name().unwrap().to_string_lossy())));
-                ctx.request_repaint();
+            self.start(ui, move || {
+                let p=stage_test(s,&d,&path,&slug)?;
+                let job=p.parent().unwrap().file_name().unwrap().to_string_lossy();
+                Ok(format!("Test request prepared\n{}\nChoose Tools → AssDrip → Build pending test job in your paired project. To select this specific job, run this in the UE Python console.\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{job}')",p.display()))
             });
-            ui.close();
         }
     }
 }

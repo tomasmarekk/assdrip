@@ -154,7 +154,9 @@ impl Editor {
         if self.close_allowed {
             return;
         }
-        if ui.input(|i| i.viewport().close_requested()) && (self.unsaved() || self.saving()) {
+        if ui.input(|i| i.viewport().close_requested())
+            && (self.unsaved() || self.saving() || self.staging.busy())
+        {
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::CancelClose);
             self.closing = true;
@@ -164,8 +166,8 @@ impl Editor {
         }
         let modal = egui::Modal::new(egui::Id::unique("closing"));
         let r = modal.show(ui.ctx(), |ui| {
-            if self.saving() {
-                ui.label("Finishing project write…");
+            if self.saving() || self.staging.busy() {
+                ui.label("Finishing project operation…");
                 ui.spinner();
             } else if self.unsaved() {
                 ui.heading("Save your garment before closing?");
@@ -294,7 +296,7 @@ impl Editor {
             self.write_project(ui, false, copy);
         }
         ui.menu_button("Project", |ui| {
-            self.staging.read_button(ui);
+            self.staging.project_actions(ui);
             if can_write
                 && let Some(scene) = &self.scene
                 && !scene.synthetic()

@@ -1,0 +1,9 @@
+AssDripEditor.uplugin
+Binaries/Win64/UnrealEditor-AssDripEditor.dll
+Binaries/Win64/UnrealEditor.modules
+Binaries/Win64/UnrealEditor.uclasses
+Content/Python/assdrip_bridge.py
+Content/Python/assdrip_bodies.py
+Content/Python/assdrip_menu.py
+Content/Python/assdrip_trial.py
+Content/Python/init_unreal.py

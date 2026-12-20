@@ -1,4 +1,5 @@
 mod author;
+mod bundle;
 mod export;
 mod library;
 mod placement;
@@ -29,6 +30,16 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    if args
+        .peek()
+        .is_some_and(|s| s == "--check-bundle" || s == "--new-ue-project")
+    {
+        if let Err(e) = bundle::cli(args.collect()) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if args.next_if(|s| s == "--read-result").is_some() {
         let report = args
             .next()

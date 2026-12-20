@@ -1,0 +1,38 @@
+# AssDrip
+
+AssDrip is a native Windows x64 garment authoring tool for MetaHuman Creator. The desktop uses Rust, egui and wgpu on DirectX 12. AssDripEditor runs inside the local Unreal Editor for Full Body and motion capture and for building native test wardrobe items.
+
+The current version is a development preview. A staged wardrobe item still needs in-engine checks. The parametric path builds one source size, one LOD and one clip per job and transfers weights again in Unreal. Additional sizes, assembly qualification and independent reuse tests are in progress.
+
+## Use the bundle
+
+See [Getting started](packaging/GettingStarted.md) for body setup, garment import, fitting, motion and test export. The desktop and the matching editor plugin ship in the same Windows ZIP. Keep the extracted folder together. Unreal Engine, MetaHuman Creator Core Data, personal bodies and sample garments are separate local inputs.
+
+## Build the Windows bundle
+
+Use a Windows x64 shell with PowerShell 7.2 or newer, Rust 1.97 or newer with the MSVC toolchain, Visual Studio C++ Build Tools, a Windows SDK and an installed Unreal Engine 5.9 with its automation tools. The integration reference is UE 5.9.0 changelist 61469031.
+
+```powershell
+./packaging/Build-Bundle.ps1 -Engine 'D:\Epic Games\UE_5.9\Engine'
+```
+
+The script compiles AssDripEditor from this checkout through Unreal Automation Tool, builds the desktop, checks the plugin version and module ID, then verifies all required files before and after ZIP extraction. Each invocation returns a fresh archive under `target/bundles`. Only explicitly selected runtime files enter the archive. Keep development logs, source projects and engine assets private. The manifest checks local file integrity. Release signing and distribution review are separate steps.
+
+After extracting, these commands verify a copy and set up a new local project with the bundled plugin. The second command requires an unused destination.
+
+```powershell
+./assdrip.exe --check-bundle
+./assdrip.exe --new-ue-project 'D:\Epic Games\UE_5.9' 'D:\Projects\WardrobeStudio'
+```
+
+## Develop
+
+```powershell
+cargo fmt --all -- --check
+cargo check --workspace --all-targets --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
+cargo build --release --locked --target x86_64-pc-windows-msvc
+```
+
+The Cargo build produces the desktop executable. Use the bundle command above for distribution. Integration tests that use reference garments and interchange fixtures currently require the local development data.
