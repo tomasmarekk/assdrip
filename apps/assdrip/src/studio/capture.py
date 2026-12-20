@@ -129,19 +129,19 @@ def main():
     if (not re.fullmatch("Studio_[a-f0-9]{12}", ROOT.name) or ROOT.name != request["workspace"]
             or not (ROOT / (ROOT.name + ".uproject")).is_file() or (ROOT / "response.json").exists()):
         raise RuntimeError("Expected a fresh private studio project")
-    profiles = []
-    for entry in request["characters"]:
-        try:
-            response = capture(entry)
-        except Exception as exc:
-            unreal.log_warning(traceback.format_exc())
-            response = dict(error=str(exc))
-        response["asset"] = entry["asset"]
-        profiles.append(response)
-        # Release transient preview meshes before loading the next person.
-        if len(request["characters"]) > 1:
-            unreal.SystemLibrary.collect_garbage()
-    bridge._write(ROOT / "response.json", dict(profiles=profiles))
+    script = Path(__file__).resolve()
+    match = re.fullmatch(r"capture_(\d+)", script.stem)
+    report = script.with_suffix(".json")
+    if script.parent != ROOT or not match or report.exists():
+        raise RuntimeError("Unexpected capture request")
+    entry = request["characters"][int(match[1])]
+    try:
+        response = capture(entry)
+    except Exception as exc:
+        unreal.log_warning(traceback.format_exc())
+        response = dict(error=str(exc))
+    response["asset"] = entry["asset"]
+    bridge._write(report, response)
 
 
 main()

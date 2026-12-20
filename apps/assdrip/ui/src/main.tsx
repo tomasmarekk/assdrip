@@ -82,7 +82,7 @@ function App() {
   const [error, warn] = useState(""),
     [note, notify] = useState(""),
     [busy, setBusy] = useState(""),
-    [amount, count] = useState(0);
+    [task, setTask] = useState({ stage: "", count: 0 });
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
   const [collection, setCollection] = useState<Collection>();
@@ -112,7 +112,7 @@ function App() {
     warn("");
     notify("");
     setBusy(action.type);
-    count(0);
+    setTask({ stage: "", count: 0 });
     running.current = true;
     const before = refs.current;
     try {
@@ -151,9 +151,13 @@ function App() {
           ? before.selected
           : (current.pieces.at(-1)?.id ?? "");
       select(
-        action.type === "garments"
-          ? (current.pieces[before.data?.pieces.length ?? 0]?.id ?? next)
-          : next,
+        ["open", "start", "importProject"].includes(action.type)
+          ? (current.pieces.find((p) => p.visible)?.id ??
+              current.pieces[0]?.id ??
+              "")
+          : action.type === "garments"
+            ? (current.pieces[before.data?.pieces.length ?? 0]?.id ?? next)
+            : next,
       );
       if (
         [
@@ -310,8 +314,18 @@ function App() {
   }, [body, grid, wire, light, view]);
   useEffect(() => {
     if (!busy) return;
-    const interval = setInterval(() => void progress().then(count), 500);
-    return () => clearInterval(interval);
+    let alive = true;
+    const interval = setInterval(
+      () =>
+        void progress().then((t) => {
+          if (alive) setTask(t);
+        }),
+      500,
+    );
+    return () => {
+      alive = false;
+      clearInterval(interval);
+    };
   }, [busy]);
   const status = (
     <>
@@ -319,8 +333,8 @@ function App() {
         <div className="notice row">
           <Spinner size="sm" />
           <span>
-            {jobs[busy] ?? "Working"}
-            {amount > 0 ? " · " + amount : ""}
+            {task.stage || jobs[busy] || "Working"}
+            {task.count > 0 ? " · " + task.count : ""}
           </span>
           {[
             "index",

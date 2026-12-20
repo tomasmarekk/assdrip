@@ -449,7 +449,7 @@ mod tests {
         };
         let mut ws = Workspace::default();
         let stop = AtomicBool::new(false);
-        let progress = AtomicUsize::new(0);
+        let progress = TaskProgress::default();
         let mut run = |a| ws.apply(a, &stop, &progress);
         let before = run(Action::Open {
             path: get("ASSDRIP_QA_CHARACTER")?,

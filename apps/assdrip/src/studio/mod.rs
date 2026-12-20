@@ -35,7 +35,20 @@ struct Workspace {
 struct Studio {
     current: Arc<Mutex<Workspace>>,
     stop: Arc<AtomicBool>,
-    progress: Arc<AtomicUsize>,
+    progress: Arc<TaskProgress>,
+}
+
+#[derive(Default)]
+struct TaskProgress {
+    count: AtomicUsize,
+    stage: Mutex<String>,
+}
+impl TaskProgress {
+    fn begin(&self, label: impl Into<String>) {
+        let mut stage = self.stage.lock().unwrap_or_else(|e| e.into_inner());
+        self.count.store(0, Ordering::Relaxed);
+        *stage = label.into();
+    }
 }
 
 #[derive(Deserialize)]
@@ -199,13 +212,10 @@ fn inspect_project(path: &Path, workspace: &mut Workspace, stop: &AtomicBool) ->
 }
 
 impl Workspace {
-    fn apply(
-        &mut self,
-        action: Action,
-        stop: &AtomicBool,
-        progress: &AtomicUsize,
-    ) -> Result<Value> {
+    fn apply(&mut self, action: Action, stop: &AtomicBool, task: &TaskProgress) -> Result<Value> {
         use Action::*;
+        task.begin("");
+        let progress = &task.count;
         let w = &mut self.wardrobe;
         let library = catalog::library()?;
         let mut result = Value::Null;
@@ -233,8 +243,7 @@ impl Workspace {
                     self.engine.as_ref()
                 }
                 .ok_or_else(|| invalid("Select a matching Unreal Engine installation."))?;
-                let (next, msg) =
-                    creator::capture(&[request], installation, source, stop, progress)?;
+                let (next, msg) = creator::capture(&[request], installation, source, stop, task)?;
                 *w = next;
                 message = msg;
             }
@@ -265,15 +274,10 @@ impl Workspace {
                     }
                     reference::import(&index.0, project, &requests[0], stop, progress)?
                 } else {
-                    creator::capture(
-                        &requests,
-                        &index.0,
-                        Some((project, &index.1)),
-                        stop,
-                        progress,
-                    )?
+                    creator::capture(&requests, &index.0, Some((project, &index.1)), stop, task)?
                 };
                 if !garments.is_empty() {
+                    task.begin("Reading wardrobe items from a private copy");
                     let result =
                         creator::garments(&mut next, project, index, &garments, stop, progress);
                     if stop.load(Ordering::Relaxed) {
@@ -294,7 +298,7 @@ impl Workspace {
             Start => {
                 if let Some(path) = self.initial.take() {
                     if crate::connect::is_project(&path) {
-                        return self.apply(Inspect { path }, stop, progress);
+                        return self.apply(Inspect { path }, stop, task);
                     }
                     let mut loaded = Wardrobe::open(&path)?;
                     if let Some(name) = self.initial_clip.take()
@@ -574,7 +578,6 @@ async fn dispatch(
             .try_lock()
             .map_err(|_| "Another edit is still in progress.")?;
         state.stop.store(false, Ordering::Relaxed);
-        state.progress.store(0, Ordering::Relaxed);
         ws.apply(action, &state.stop, &state.progress)
             .map_err(|e| e.detail)
     })
@@ -586,8 +589,10 @@ fn stop_task(state: tauri::State<'_, Studio>) {
     state.stop.store(true, Ordering::Relaxed);
 }
 #[tauri::command]
-fn progress(state: tauri::State<'_, Studio>) -> usize {
-    state.progress.load(Ordering::Relaxed)
+fn progress(state: tauri::State<'_, Studio>) -> Value {
+    let task = &state.progress;
+    let stage = task.stage.lock().unwrap_or_else(|e| e.into_inner());
+    json!({"stage":*stage,"count":task.count.load(Ordering::Relaxed)})
 }
 fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
     if id == "body" || id == "animation" {
@@ -717,7 +722,7 @@ pub(super) fn create_character(
         return Err(invalid("Choose a new wardrobe folder."));
     }
     let mut ws = Workspace::default();
-    let progress = AtomicUsize::new(0);
+    let progress = TaskProgress::default();
     let cancel = AtomicBool::new(false);
     let mut dispatch = |action| ws.apply(action, &cancel, &progress);
     let mut index = Value::Null;

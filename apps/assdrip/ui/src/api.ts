@@ -109,4 +109,5 @@ export const buffer = (id: string, image: number | null = null) =>
   invoke<ArrayBuffer>("scene_data", { id, image });
 export const pick = (kind: string) => invoke<string | null>("pick", { kind });
 export const cancel = () => invoke<void>("stop_task");
-export const progress = () => invoke<number>("progress");
+export const progress = () =>
+  invoke<{ stage: string; count: number }>("progress");

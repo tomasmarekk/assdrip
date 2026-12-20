@@ -264,8 +264,9 @@ pub(super) fn capture(
     installation: &Path,
     source: Option<(&Path, &unreal::Inventory)>,
     stop: &AtomicBool,
-    progress: &AtomicUsize,
+    task: &TaskProgress,
 ) -> Result<(Wardrobe, String)> {
+    let progress = &task.count;
     let mut characters = Vec::new();
     for request in requests {
         request.validate(installation, source.map(|(_, i)| i))?;
@@ -290,38 +291,60 @@ pub(super) fn capture(
     {
         return reference::import(installation, project, request, stop, progress);
     }
+    task.begin("Preparing a private Unreal project");
     let project = create_workspace(installation, source.map(|(path, _)| path), stop, progress)?;
     let root = project.parent().unwrap();
     write_json(
         &root.join("request.json"),
         &json!({"workspace":root.file_name().unwrap().to_string_lossy(),"characters":characters}),
     )?;
-    fs::File::create_new(root.join("capture.py"))?.write_all(include_bytes!("capture.py"))?;
-    execute(installation, &project, "capture.py", stop)?;
-    let response = read_metadata(&root.join("response.json")).map_err(|_| {
-        invalid(format!(
-            "Unreal could not prepare the body. See {}",
-            root.join("Saved/Logs").display()
-        ))
-    })?;
-    let entries = response["profiles"]
-        .as_array()
-        .filter(|entries| entries.len() == requests.len())
-        .ok_or_else(|| invalid("Incomplete character import."))?;
+    // Creator keeps transient face data alive even after releasing a character
+    // and collecting garbage. Reuse the private project and skeleton, but let
+    // each process exit before reserving GPU and host memory for the next body.
+    let mut entries = Vec::with_capacity(requests.len());
+    for (i, request) in requests.iter().enumerate() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Import cancelled."));
+        }
+        task.begin(format!(
+            "Preparing character {} of {} · {}",
+            i + 1,
+            requests.len(),
+            request.name
+        ));
+        let script = format!("capture_{i}.py");
+        fs::File::create_new(root.join(&script))?.write_all(include_bytes!("capture.py"))?;
+        execute(installation, &project, &script, stop)?;
+        let entry = read_metadata(&root.join(format!("capture_{i}.json"))).map_err(|_| {
+            invalid(format!(
+                "Unreal could not prepare {}. See {}",
+                request.name,
+                root.join("Saved/Logs").display()
+            ))
+        })?;
+        if entry["asset"] != json!(request.asset) {
+            return Err(invalid("The character selection changed."));
+        }
+        entries.push(entry);
+    }
+    write_json(&root.join("response.json"), &json!({"profiles":entries}))?;
+    task.begin("Checking bodies and motion");
     let list = captures::discover(&project, stop)?;
     let library = catalog::library()?;
     let mut active = None;
     let mut notes = Vec::new();
     let mut count = 0;
-    for (response, request) in entries.iter().zip(requests) {
+    for (i, (response, request)) in entries.iter().zip(requests).enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(invalid(
                 "Import cancelled. Registered profiles remain in My characters.",
             ));
         }
-        if response["asset"] != json!(request.asset) {
-            return Err(invalid("The character selection changed."));
-        }
+        task.begin(format!(
+            "Adding character {} of {} to your library",
+            i + 1,
+            requests.len()
+        ));
         if let Some(reason) = response["error"].as_str() {
             notes.push(format!("{} · {reason}", request.name));
             continue;
@@ -626,7 +649,7 @@ mod tests {
         assert!(!out.exists());
         let mut ws = Workspace::default();
         let stop = AtomicBool::new(false);
-        let progress = AtomicUsize::new(0);
+        let progress = TaskProgress::default();
         let mut dispatch = |a| ws.apply(a, &stop, &progress);
         let before = dispatch(Action::Open { path: wardrobe })?;
         assert_eq!(before["profile"]["skin"], true);
