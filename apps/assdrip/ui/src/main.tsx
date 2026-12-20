@@ -11,6 +11,7 @@ import {
   Eye,
   EyeOff,
   FilePlus2,
+  FolderOutput,
   FolderOpen,
   Focus,
   Grid2x2,
@@ -41,11 +42,26 @@ import {
 } from "./api";
 import { Viewport } from "./viewport";
 import { Dialog, Inspector, Timeline, Tool, Range } from "./controls";
+import { Character, type Options } from "./character";
+import { Publish, type Collection } from "./publish";
 import { Projects } from "./projects";
 import "./style.css";
 
-type Panel = "unreal" | "body" | "clips" | "new" | "discard" | "remove" | null;
+type Panel =
+  | "publish"
+  | "creator"
+  | "unreal"
+  | "body"
+  | "clips"
+  | "new"
+  | "discard"
+  | "remove"
+  | null;
 const jobs: Record<string, string> = {
+  publish: "Building native wardrobe items and collecting dependencies",
+  garments: "Reading clothing from a data-only copy",
+  capture: "Preparing the MetaHuman, materials and motion in Unreal",
+  presets: "Looking for installed characters",
   index: "Reading Unreal assets in a temporary project",
   start: "Opening your workspace",
   scan: "Checking motion",
@@ -64,6 +80,8 @@ function App() {
     [amount, count] = useState(0);
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
+  const [collection, setCollection] = useState<Collection>();
+  const [options, setOptions] = useState<Options>();
   const [scan, setScan] = useState<{ id: unknown; value: Report }>();
   const [query, filter] = useState(""),
     [name, setName] = useState("");
@@ -106,7 +124,12 @@ function App() {
           });
           setInventory(current.result as Inventory);
         }
-      } else if (action.type === "index")
+      } else if (action.type === "publish") {
+        setCollection(current.result as Collection);
+        show("publish");
+      } else if (action.type === "presets")
+        setOptions((current.result as Options) || undefined);
+      else if (action.type === "index")
         setInventory(current.result as Inventory);
       else if (action.type === "scan")
         setScan({ id: action.id, value: current.result as Report });
@@ -117,8 +140,17 @@ function App() {
         action.type !== "add"
           ? before.selected
           : (current.pieces.at(-1)?.id ?? "");
-      select(next);
-      if (["new", "open", "add", "remove"].includes(action.type)) filter("");
+      select(
+        action.type === "garments"
+          ? (current.pieces[before.data?.pieces.length ?? 0]?.id ?? next)
+          : next,
+      );
+      if (
+        ["new", "open", "add", "remove", "garments", "capture"].includes(
+          action.type,
+        )
+      )
+        filter("");
       if (current.message) notify(current.message);
       if (
         [
@@ -127,6 +159,8 @@ function App() {
           "add",
           "switch",
           "motion",
+          "garments",
+          "capture",
           "importCaptures",
           "remove",
         ].includes(action.type)
@@ -151,6 +185,10 @@ function App() {
       pending.current = task;
       show("discard");
     } else task();
+  }
+  function createAction(action: Action) {
+    if (action.type === "capture") guard(() => void run(action));
+    else void run(action);
   }
   function open(path: string) {
     if (/\.uproject$/i.test(path))
@@ -265,6 +303,9 @@ function App() {
             "scan",
             "solve",
             "switch",
+            "publish",
+            "garments",
+            "capture",
             "importCaptures",
             "save",
           ].includes(busy) && (
@@ -342,6 +383,20 @@ function App() {
           {data?.dirty && <i aria-label="Unsaved changes" />}
         </div>
         <div className="spacer" />
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!data?.profile || !!busy}
+          onPress={() => {
+            setCollection(undefined);
+            show("publish");
+            if (!options && data?.profile?.project)
+              void run({ type: "presets", installation: null });
+          }}
+        >
+          <FolderOutput />
+          Export
+        </Button>
         <Button size="sm" variant="secondary" onPress={() => show("unreal")}>
           <Box />
           Unreal Engine
@@ -594,6 +649,8 @@ function App() {
           close={() => show(null)}
           title={
             {
+              publish: "Export wardrobe",
+              creator: "Create a MetaHuman",
               new: "New character",
               body: "Change body",
               unreal: "Unreal Engine",
@@ -604,10 +661,20 @@ function App() {
           }
         >
           {status}
+          {panel === "publish" && data && (
+            <Publish
+              session={data}
+              busy={!!busy}
+              run={run}
+              options={options}
+              result={collection}
+              create={() => show("new")}
+            />
+          )}
           {panel === "unreal" && (
             <Projects
               key={source?.file}
-              run={run}
+              run={createAction}
               busy={!!busy}
               source={source}
               inventory={inventory}
@@ -647,6 +714,15 @@ function App() {
               </Button>
             </>
           )}
+          {panel === "creator" && (
+            <Character
+              busy={!!busy}
+              options={options}
+              name={name}
+              run={createAction}
+              back={() => show("new")}
+            />
+          )}
           {(panel === "new" || panel === "body") && (
             <div className="stack">
               {panel === "new" ? (
@@ -660,6 +736,18 @@ function App() {
                   work first to keep both versions.
                 </p>
               )}
+              <Button
+                isDisabled={!!busy}
+                onPress={() => {
+                  show("creator");
+                  if (!options)
+                    void run({ type: "presets", installation: null });
+                }}
+              >
+                <Plus />
+                Create from Unreal presets
+              </Button>
+              {cards.length > 0 && <h3>My characters</h3>}
               {cards.map((card) => (
                 <Button
                   className="choice"
@@ -684,14 +772,15 @@ function App() {
                   <UserRound />
                   <strong>{card.name}</strong>
                   <small>
-                    {card.height_cm.toFixed(1)} cm · UE {card.engine}
+                    {card.height_cm.toFixed(1)} cm ·{" "}
+                    {card.studio ? "Studio" : "Capture"} · UE {card.engine}
                   </small>
                   {data?.profile?.hash === card.hash && <Check />}
                 </Button>
               ))}
               {!cards.length && (
                 <p>
-                  No captured bodies yet. Import profiles from an authoring
+                  Choose a local preset or import a character from your Unreal
                   project.
                 </p>
               )}

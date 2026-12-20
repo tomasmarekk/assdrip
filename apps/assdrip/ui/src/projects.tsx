@@ -49,6 +49,8 @@ type Props = {
 export function Projects({ source, inventory, run, busy, item }: Props) {
   const [query, filter] = useState(""),
     [tab, select] = useState(0);
+  const [motion, pickClip] = useState<string | null>(null);
+  const [garments, toggle] = useState<string[]>([]);
   const [checked, check] = useState<number[]>([]);
   const [slug, name] = useState(
     item?.name.replace(/[^A-Za-z0-9_]/g, "").slice(0, 40) ?? "",
@@ -201,18 +203,129 @@ export function Projects({ source, inventory, run, busy, item }: Props) {
               >
                 <Input placeholder="Search asset names and folders" />
               </TextField>
+              {motion && (
+                <div className="row between">
+                  <small>Selected clip · {motion.split("/").at(-1)}</small>
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onPress={() => pickClip(null)}
+                  >
+                    Clear
+                  </Button>
+                </div>
+              )}
+              {tab === 0 && (
+                <small>
+                  Import creates an editable copy with a motion preview. Choose
+                  an animation under Motion or use the default walk.
+                </small>
+              )}
+              {(tab === 1 || tab === 2) && (
+                <div className="row between">
+                  <Button
+                    size="sm"
+                    variant="tertiary"
+                    isDisabled={busy}
+                    onPress={() =>
+                      toggle(
+                        garments.length
+                          ? []
+                          : results
+                              .filter((a) =>
+                                tab === 1
+                                  ? a.kind === "MetaHumanWardrobeItem"
+                                  : ["StaticMesh", "SkeletalMesh"].includes(
+                                      a.kind,
+                                    ),
+                              )
+                              .map((a) => a.path),
+                      )
+                    }
+                  >
+                    {garments.length
+                      ? "Clear"
+                      : "Select all " +
+                        (tab === 1 ? "wardrobe items" : "meshes")}
+                  </Button>
+                  <Button
+                    size="sm"
+                    isDisabled={busy || !garments.length}
+                    onPress={() => run({ type: "garments", paths: garments })}
+                  >
+                    Add to wardrobe ({garments.length})
+                  </Button>
+                </div>
+              )}
               <div className="results">
                 {results.map((a) => {
                   const Icon = groups[tab].icon;
                   return (
                     <div className="row asset" key={a.path}>
-                      <Icon />
+                      {[
+                        "MetaHumanWardrobeItem",
+                        "ChaosClothAsset",
+                        "ChaosOutfitAsset",
+                        "StaticMesh",
+                        "SkeletalMesh",
+                      ].includes(a.kind) ? (
+                        <Checkbox
+                          aria-label={a.name}
+                          isSelected={garments.includes(a.path)}
+                          onChange={(v) =>
+                            toggle(
+                              v
+                                ? [...garments, a.path]
+                                : garments.filter((k) => k !== a.path),
+                            )
+                          }
+                        >
+                          <Checkbox.Control>
+                            <Checkbox.Indicator />
+                          </Checkbox.Control>
+                        </Checkbox>
+                      ) : (
+                        <Icon />
+                      )}
                       <div>
                         <strong>{a.name}</strong>
                         <small>
                           {a.kind} · {a.path}
                         </small>
                       </div>
+                      {a.kind === "MetaHumanCharacter" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={busy}
+                          onPress={() =>
+                            run({
+                              type: "capture",
+                              request: {
+                                asset: a.path,
+                                name: a.name,
+                                clip: motion,
+                              },
+                            })
+                          }
+                        >
+                          Import
+                        </Button>
+                      )}
+                      {a.kind === "AnimSequence" && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={busy}
+                          onPress={() => {
+                            pickClip(a.path);
+                            select(0);
+                            filter("");
+                          }}
+                        >
+                          Use clip
+                        </Button>
+                      )}
                     </div>
                   );
                 })}

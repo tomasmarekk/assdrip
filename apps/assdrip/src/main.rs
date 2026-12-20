@@ -47,6 +47,20 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
     let launch = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [flag, file, folder, rest @ ..] = launch.as_slice()
+        && flag == "--export-wardrobe"
+        && rest.len() <= 1
+    {
+        if let Err(e) = studio::export_wardrobe(
+            file.as_ref(),
+            folder.as_ref(),
+            rest.first().and_then(|v| v.to_str()),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1)
+        }
+        return Ok(());
+    }
     if let [] | [_] | [_, _, _] = launch.as_slice()
         && (launch.is_empty()
             || !launch[0].to_string_lossy().starts_with("--")
@@ -61,6 +75,21 @@ fn main() -> eframe::Result {
                 .get(2)
                 .map(|name| name.to_string_lossy().into_owned()),
         );
+        return Ok(());
+    }
+    if let [flag, engine, source, output, project @ ..] = launch.as_slice()
+        && flag == "--create-character"
+        && project.len() <= 1
+    {
+        if let Err(e) = studio::create_character(
+            engine.as_ref(),
+            source.as_ref(),
+            output.as_ref(),
+            project.first().map(Path::new),
+        ) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
         return Ok(());
     }
     if args.next_if(|s| s == "--import-captures").is_some() {

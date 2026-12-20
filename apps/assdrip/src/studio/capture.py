@@ -1,0 +1,130 @@
+"""Private Unreal session launched in a new, data-only copy by the desktop."""
+import json
+from pathlib import Path
+import re
+import traceback
+import unreal
+import assdrip_bodies as bodies
+import assdrip_bridge as bridge
+
+ROOT = bridge._saved().parent.parent.resolve()
+SUB = unreal.get_editor_subsystem(unreal.MetaHumanCharacterEditorSubsystem)
+ASSETS = unreal.EditorAssetLibrary
+WALK = "/MetaHumanCharacter/Optional/Animation/UEFNAnimPreset/Locomotion/AS_MH_Neutral_Walk_Loop_F"
+
+
+def texture(target, tex):
+    # Creator edits the face in GPU memory. TextureExporterPNG may return true
+    # without writing anything when a transient texture has no source art.
+    if tex.get_path_name().startswith("/Engine/Transient."):
+        lib = unreal.RenderingLibrary
+        world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
+        size = min(2048, tex.blueprint_get_size_x())
+        rt = lib.create_render_target2d(world, size, size, unreal.TextureRenderTargetFormat.RTF_RGBA8_SRGB)
+        try:
+            canvas, dimensions, ctx = lib.begin_draw_canvas_to_render_target(world, rt)
+            try:
+                zero = unreal.Vector2D(0, 0)
+                canvas.draw_texture(tex, zero, dimensions, zero, unreal.Vector2D(1, 1),
+                                    unreal.LinearColor(1, 1, 1, 1), unreal.BlendMode.BLEND_OPAQUE, 0, zero)
+            finally:
+                lib.end_draw_canvas_to_render_target(world, ctx)
+            lib.export_render_target(world, rt, str(target.parent), target.name)
+        finally:
+            lib.release_render_target2d(rt)
+    else:
+        task = unreal.AssetExportTask()
+        task.object = tex
+        task.filename = str(target)
+        task.automated = True
+        task.prompt = False
+        task.replace_identical = False
+        task.exporter = unreal.TextureExporterPNG()
+        unreal.Exporter.run_asset_export_task(task)
+    if not target.is_file() or target.stat().st_size < 128:
+        raise RuntimeError("Could not read " + target.stem + " from the preview materials")
+
+
+def appearance(source):
+    obj = unreal.load_asset(source["working"])
+    if not SUB.try_add_object_to_edit(obj):
+        raise RuntimeError("Could not open the preview materials")
+    try:
+        SUB.assemble_for_preview(character=obj)
+        assembled = SUB.get_preview_collection(obj).default_instance.get_existing_assembly_output().get_value()
+        face = assembled.face_mesh.get_editor_property("materials")[0].material_interface
+        body = assembled.body_mesh.get_editor_property("materials")[0].material_interface
+        stage = ROOT / "Saved" / "Preview"
+        stage.mkdir()
+        texture(stage / "face.png", face.get_texture_parameter_value("Basecolor"))
+        texture(stage / "body.png", body.get_texture_parameter_value("Basecolor"))
+        texture(stage / "mask.png", body.get_texture_parameter_value("Underwear_Mask"))
+    finally:
+        SUB.remove_object_to_edit(obj)
+
+
+def make_profile(request):
+    if request["asset"]:
+        character = unreal.load_asset(request["asset"])
+        if not isinstance(character, unreal.MetaHumanCharacter):
+            raise ValueError("This asset is not an editable MetaHuman Character")
+    else:
+        name = request["preset"]
+        if name not in bodies.presets():
+            raise ValueError("Install the MetaHuman Creator core data for this preset")
+        character = unreal.load_asset(bodies.PRESETS + name)
+    if request["measurements"]:
+        root = "/Game/AssDripLab/Custom/" + ROOT.name
+        if ASSETS.does_directory_exist(root):
+            raise RuntimeError("The customization folder already exists")
+        character = ASSETS.duplicate_asset(character.get_path_name(), root + "/MH_" + request["label"])
+        if not character or not character.get_path_name().startswith(root + "/") or not SUB.try_add_object_to_edit(character):
+            raise RuntimeError("Could not edit the character copy")
+        try:
+            constraints = {str(k.name): k for k in SUB.get_body_constraints(character)}
+            for key, value in request["measurements"].items():
+                constraints[key].is_active = True
+                constraints[key].target_measurement = float(value)
+            SUB.set_body_constraints(character, list(constraints.values()))
+            SUB.commit_body_state(character)
+        finally:
+            SUB.remove_object_to_edit(character)
+        bodies._save(character, root)
+    elif not request["asset"]:
+        return Path(bodies.prepare_preset(request["preset"]))
+    return Path(bodies.prepare_character(character))
+
+
+def capture(request):
+    profile = make_profile(request)
+    source = json.loads(profile.with_name("source.json").read_bytes())
+    warnings = []
+    try:
+        appearance(source)
+    except Exception as e:
+        warnings.append("Using neutral preview materials. " + str(e))
+        unreal.log_warning(traceback.format_exc())
+    try:
+        for _ in bridge.capture_sequence(profile.parent.name, request.get("clip") or WALK, "Custom" if request.get("clip") else "Walk"):
+            pass
+    except Exception as e:
+        warnings.append("Motion was not imported. " + str(e))
+        unreal.log_warning(traceback.format_exc())
+    return dict(hash=bridge._ref(profile)["sha256"], working=source["working"],
+                measurements=source["measurements"], warnings=warnings)
+
+
+def main():
+    request = json.loads((ROOT / "request.json").read_bytes())
+    if (not re.fullmatch("Studio_[a-f0-9]{12}", ROOT.name) or ROOT.name != request["workspace"]
+            or not (ROOT / (ROOT.name + ".uproject")).is_file() or (ROOT / "response.json").exists()):
+        raise RuntimeError("Expected a fresh private studio project")
+    try:
+        response = capture(request)
+    except Exception as exc:
+        unreal.log_warning(traceback.format_exc())
+        response = dict(error=str(exc))
+    bridge._write(ROOT / "response.json", response)
+
+
+main()

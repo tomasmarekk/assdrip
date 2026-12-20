@@ -57,9 +57,29 @@ fn is_hash(name: &str) -> bool {
 }
 
 pub fn library() -> Result<PathBuf> {
-    let dir =
-        std::env::var_os("LOCALAPPDATA").ok_or_else(|| invalid("Local AppData is unavailable"))?;
-    Ok(PathBuf::from(dir).join("AssDrip").join("Bodies"))
+    // UE pairs the studio with an absolute path. Packaged Windows launchers
+    // can redirect LocalAppData into their own per-package storage. Keep
+    // established libraries in place and use a stable path for new ones.
+    if let Some(home) = std::env::var_os("ASSDRIP_HOME") {
+        let path = PathBuf::from(home);
+        if !path.is_absolute() {
+            return Err(invalid("ASSDRIP_HOME must be an absolute directory."));
+        }
+        return Ok(path.join("Bodies"));
+    }
+    let old = std::env::var_os("LOCALAPPDATA")
+        .map(PathBuf::from)
+        .map(|p| p.join("AssDrip/Bodies"));
+    if let Some(existing) = &old
+        && existing.is_dir()
+    {
+        return Ok(existing.clone());
+    }
+    std::env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .map(|p| p.join(".assdrip/Bodies"))
+        .or(old)
+        .ok_or_else(|| invalid("Local profile storage is unavailable."))
 }
 pub fn list(root: &Path) -> Result<Vec<Card>> {
     if !root.try_exists()? {

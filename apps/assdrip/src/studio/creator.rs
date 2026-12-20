@@ -1,0 +1,552 @@
+//! Launch only a fresh project created by this installation. The chosen game is a data source.
+use super::*;
+use ad_interchange::{check_entry, read_metadata};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::Write;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const PRESETS: &str = "Plugins/MetaHuman/MetaHumanCharacter/Content/Optional/Presets";
+const IMAGES: [&str; 3] = ["face.png", "body.png", "mask.png"];
+
+pub(super) fn find_engine(version: &str) -> Option<PathBuf> {
+    if !version.starts_with("5.") || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let app = format!("UE_{version}");
+    let mut roots = Vec::new();
+    if let Some(data) = std::env::var_os("PROGRAMDATA")
+        && let Ok(info) = read_metadata(
+            &PathBuf::from(data).join("Epic/UnrealEngineLauncher/LauncherInstalled.dat"),
+        )
+        && let Some(entries) = info["InstallationList"].as_array()
+    {
+        for entry in entries {
+            if entry["AppName"] == app
+                && let Some(dir) = entry["InstallLocation"].as_str()
+            {
+                roots.push(PathBuf::from(dir));
+            }
+        }
+    }
+    for key in ["ProgramFiles", "USERPROFILE"] {
+        if let Some(home) = std::env::var_os(key) {
+            roots.push(PathBuf::from(home).join("Epic Games").join(&app));
+        }
+    }
+    roots
+        .into_iter()
+        .find(|r| r.join("Engine/Binaries/Win64/UnrealEditor.exe").is_file())
+}
+pub(super) fn presets(installation: &Path) -> Result<Vec<String>> {
+    let base = unreal::engine_dir(installation).join(PRESETS);
+    check_entry(&base).map_err(|_| {
+        invalid("Install MetaHuman Creator Core Data in the Epic Games Launcher for your editor.")
+    })?;
+    let mut names = vec![];
+    for entry in fs::read_dir(base)? {
+        let entry = entry?;
+        let path = entry.path();
+        if path.extension().is_some_and(|e| e == "uasset")
+            && entry.file_type()?.is_file()
+            && let Some(name) = path.file_stem().and_then(|s| s.to_str())
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        {
+            names.push(name.to_owned());
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+#[derive(Deserialize)]
+pub(super) struct Character {
+    pub preset: Option<String>,
+    pub asset: Option<String>,
+    pub clip: Option<String>,
+    #[serde(default)]
+    pub measurements: BTreeMap<String, f64>,
+    pub name: String,
+}
+impl Character {
+    fn validate(&self, installation: &Path, index: Option<&unreal::Inventory>) -> Result<()> {
+        let authorized = |path: &str, kind: &str| {
+            index.is_some_and(|i| i.assets.iter().any(|a| a.kind == kind && a.path == path))
+        };
+        match (&self.preset, &self.asset) {
+            (Some(preset), None)
+                if presets(installation)?.contains(preset) && self.clip.is_none() => {}
+            (None, Some(asset))
+                if authorized(asset, "MetaHumanCharacter")
+                    && self
+                        .clip
+                        .as_ref()
+                        .is_none_or(|clip| authorized(clip, "AnimSequence")) => {}
+            _ => {
+                return Err(invalid(
+                    "Select an installed preset or refresh the Unreal project.",
+                ));
+            }
+        }
+        for (key, value) in &self.measurements {
+            let range = match key.as_str() {
+                "Height" => 140.0..=210.0,
+                "Waist" => 50.0..=145.0,
+                "Chest" | "Hip" => 65.0..=155.0,
+                _ => return Err(invalid("Unknown body measurement.")),
+            };
+            if !range.contains(value) {
+                return Err(invalid(format!("Check the target for {key}.")));
+            }
+        }
+        validate_name(&self.name)?;
+        Ok(())
+    }
+}
+pub(super) fn write_json(path: &Path, value: &Value) -> Result<()> {
+    let mut f = fs::File::create_new(path)?;
+    f.write_all(&serde_json::to_vec(value).map_err(invalid)?)?;
+    f.sync_all()?;
+    Ok(())
+}
+pub(super) fn execute(
+    installation: &Path,
+    project: &Path,
+    script: &str,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let root = project
+        .parent()
+        .ok_or_else(|| invalid("Invalid authoring project."))?;
+    let editor = unreal::engine_dir(installation).join("Binaries/Win64/UnrealEditor.exe");
+    check_entry(&editor)?;
+    let mut command = Command::new(editor);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x08000000);
+    }
+    let mut child = command
+        .current_dir(root)
+        .arg(project)
+        .args([
+            "-unattended",
+            "-NoP4",
+            "-NoSound",
+            "-nosplash",
+            "-NoCrashDialog",
+            "-NoPythonStartupScripts",
+        ])
+        .arg(format!(
+            "-ExecutePythonScript={}",
+            root.join(script).display()
+        ))
+        .env_remove("PYTHONPATH")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let start = Instant::now();
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err(invalid(format!(
+                    "Unreal exited with {status}. See {}",
+                    root.join("Saved/Logs").display()
+                )));
+            }
+            return Ok(());
+        }
+        let cancel = stop.load(Ordering::Relaxed);
+        if cancel || start.elapsed() > Duration::from_secs(1800) {
+            child.kill()?;
+            child.wait()?;
+            return Err(invalid(if cancel {
+                "Unreal processing cancelled."
+            } else {
+                "Unreal took too long to respond."
+            }));
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+pub(super) fn studio_root() -> Result<PathBuf> {
+    Ok(catalog::library()?.with_file_name("Studios"))
+}
+pub(super) fn create_workspace(
+    installation: &Path,
+    source: Option<&Path>,
+    stop: &AtomicBool,
+    progress: &AtomicUsize,
+) -> Result<PathBuf> {
+    let id = ad_project::storage::new_item_id();
+    let name = format!("Studio_{}", &id[..12]);
+    let studios = studio_root()?;
+    fs::create_dir_all(&studios)?;
+    check_entry(&studios)?;
+    let root = studios.join(name);
+    if let Some(path) = source {
+        unreal::editor(installation, &unreal::inspect(path)?)?;
+        if studios
+            .canonicalize()?
+            .starts_with(path.parent().unwrap().canonicalize()?)
+        {
+            return Err(invalid(
+                "Import into a separate project outside the source.",
+            ));
+        }
+    }
+    let project = bundle::create_project(installation, &root)?;
+    if let Some(path) = source {
+        let dest = root.join("Imported");
+        unreal::copy_packages(&path.parent().unwrap().join("Content"), &dest, stop, &|n| {
+            progress.store(n, Ordering::Relaxed)
+        })?;
+        // The freshly created Content directory is guaranteed empty.
+        fs::remove_dir(root.join("Content"))?;
+        fs::rename(dest, root.join("Content"))?;
+        progress.store(0, Ordering::Relaxed);
+    }
+    Ok(project)
+}
+
+pub(super) fn capture(
+    request: Character,
+    installation: &Path,
+    source: Option<(&Path, &unreal::Inventory)>,
+    stop: &AtomicBool,
+    progress: &AtomicUsize,
+) -> Result<(Wardrobe, String)> {
+    request.validate(installation, source.map(|(_, i)| i))?;
+    let path = if request.asset.is_some() {
+        Some(source.ok_or_else(|| invalid("Scan a project first."))?.0)
+    } else {
+        None
+    };
+    let project = create_workspace(installation, path, stop, progress)?;
+    let root = project.parent().unwrap();
+    let label: String = request
+        .name
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .take(32)
+        .collect();
+    let label = if label.is_empty() { "Custom" } else { &label };
+    write_json(
+        &root.join("request.json"),
+        &json!({"workspace":root.file_name().unwrap().to_string_lossy(),"asset":request.asset,
+        "preset":request.preset,"measurements":request.measurements,"label":label,"clip":request.clip}),
+    )?;
+    fs::File::create_new(root.join("capture.py"))?.write_all(include_bytes!("capture.py"))?;
+    execute(installation, &project, "capture.py", stop)?;
+    let response = read_metadata(&root.join("response.json")).map_err(|_| {
+        invalid(format!(
+            "Unreal could not prepare the body. See {}",
+            root.join("Saved/Logs").display()
+        ))
+    })?;
+    if let Some(err) = response["error"].as_str() {
+        return Err(invalid(err));
+    }
+    let list = captures::discover(&project, stop)?;
+    let (i, found) = list
+        .profiles
+        .iter()
+        .enumerate()
+        .find(|(_, p)| response["hash"] == p.profile_hash)
+        .ok_or_else(|| {
+            invalid(format!(
+                "Unreal capture did not validate. {}",
+                list.issues.join(" ")
+            ))
+        })?;
+    let library = catalog::library()?;
+    list.copy(i, &library, true, stop)?;
+    let card = catalog::list(&library)?
+        .into_iter()
+        .find(|c| c.hash == found.profile_hash)
+        .ok_or_else(|| invalid("Body registration failed."))?;
+    let profile = catalog::reopen(&library, &card)?;
+    let clip = motion::list(&library, &profile)?
+        .first()
+        .map(|c| load_clip(&c.path, &profile).map(Arc::new))
+        .transpose()?;
+    write_json(
+        &library.join(&card.hash).join("studio.json"),
+        &json!({"studio":root.file_name().unwrap().to_string_lossy(),"installation":installation,"body":card.body_hash,"label":request.name}),
+    )?;
+    let mut w = Wardrobe::from_profile(profile, validate_name(&request.name)?);
+    w.attach_clip(clip);
+    w.dirty = true;
+    let mut summary = format!("{} · {:.1} cm", w.name, card.height_cm);
+    if let Some(warnings) = response["warnings"].as_array() {
+        for warning in warnings.iter().filter_map(Value::as_str) {
+            summary.push('\n');
+            summary.push_str(warning);
+        }
+    }
+    Ok((w, summary))
+}
+
+pub(super) fn linked(profile: &Profile) -> Option<(PathBuf, PathBuf)> {
+    let meta = read_metadata(
+        &catalog::library()
+            .ok()?
+            .join(&profile.hash)
+            .join("studio.json"),
+    )
+    .ok()?;
+    let name = meta["studio"].as_str()?;
+    if !name
+        .strip_prefix("Studio_")
+        .is_some_and(|s| s.len() == 12 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        || meta["body"] != profile.meta["mesh"]["sha256"]
+    {
+        return None;
+    }
+    let root = studio_root().ok()?.join(name);
+    check_entry(&root).ok()?;
+    let project = root.join(format!("{name}.uproject"));
+    check_entry(&project).ok()?;
+    Some((project, PathBuf::from(meta["installation"].as_str()?)))
+}
+pub(super) fn skin_dir(profile: &Profile) -> Option<PathBuf> {
+    let root = linked(profile)?.0.parent()?.join("Saved/Preview");
+    check_entry(&root).ok()?;
+    if !IMAGES.iter().all(|file| root.join(file).is_file()) {
+        return None;
+    }
+    Some(root)
+}
+pub(super) fn texture(profile: &Profile, index: usize) -> Result<Vec<u8>> {
+    let file = IMAGES
+        .get(index)
+        .ok_or_else(|| invalid("Unknown preview image."))?;
+    let path = skin_dir(profile)
+        .ok_or_else(|| invalid("Missing skin materials."))?
+        .join(file);
+    check_entry(&path)?;
+    if path.metadata()?.len() > 32 << 20 {
+        return Err(invalid("Preview texture is too large."));
+    }
+    let mut image = image::ImageReader::open(path)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(4096);
+    limits.max_image_height = Some(4096);
+    image.limits(limits);
+    let tex = image.decode().map_err(invalid)?.into_rgba8();
+    let mut data = Vec::with_capacity(tex.as_raw().len() + 8);
+    data.extend_from_slice(&tex.width().to_le_bytes());
+    data.extend_from_slice(&tex.height().to_le_bytes());
+    data.extend_from_slice(tex.as_raw());
+    Ok(data)
+}
+
+/// Keep the previous wardrobe unchanged until the requested batch has been read.
+pub(super) fn garments(
+    w: &mut Wardrobe,
+    project: &Path,
+    index: &(PathBuf, unreal::Inventory),
+    paths: &[String],
+    stop: &AtomicBool,
+    progress: &AtomicUsize,
+) -> Result<String> {
+    use std::collections::BTreeSet;
+    let known: BTreeSet<_> = index
+        .1
+        .assets
+        .iter()
+        .filter(|a| {
+            matches!(
+                a.kind.as_str(),
+                "StaticMesh"
+                    | "SkeletalMesh"
+                    | "ChaosClothAsset"
+                    | "ChaosOutfitAsset"
+                    | "MetaHumanWardrobeItem"
+            )
+        })
+        .map(|a| &a.path)
+        .collect();
+    if paths.is_empty() || paths.iter().any(|key| !known.contains(key)) {
+        return Err(invalid(
+            "Select garments from the current project inventory.",
+        ));
+    }
+    let raw = unreal::extract(
+        project,
+        &index.0,
+        stop,
+        |n| progress.store(n, Ordering::Relaxed),
+        paths,
+    )?;
+    let mut ids = BTreeSet::new();
+    let mut imported = Vec::new();
+    let mut notes = Vec::new();
+    for entry in &raw.items {
+        let name = entry.path.rsplit('/').next().unwrap_or("Garment");
+        if let Some(reason) = &entry.error {
+            notes.push(format!("{name} · {reason}"));
+            continue;
+        }
+        let id = entry
+            .index
+            .ok_or_else(|| invalid("Missing garment mesh."))?;
+        if !ids.insert(id) {
+            continue;
+        }
+        let mut scene = match Scene::import(&raw.file(id), w.profile.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                notes.push(format!("{name} · {}", e.detail));
+                continue;
+            }
+        };
+        if Some(scene.garment().unwrap().faces.len()) != entry.triangles {
+            return Err(invalid("The imported topology differs from Unreal LOD0."));
+        }
+        if !entry.neutral_slots.is_empty() {
+            notes.push(format!(
+                "{name} · {} material slots use neutral preview colors.",
+                entry.neutral_slots.len()
+            ));
+        }
+        scene.edit.as_mut().unwrap().linked_clip = w.clip.clone();
+        let mut piece = wardrobe::Piece::new(scene)?;
+        piece.name = name.to_owned();
+        piece.visible = imported.is_empty();
+        imported.push(piece);
+    }
+    if stop.load(Ordering::Relaxed) {
+        return Err(invalid("Import cancelled."));
+    }
+    if imported.is_empty() {
+        return Err(invalid(notes.join("\n")));
+    }
+    let count = imported.len();
+    w.pieces.extend(imported);
+    w.dirty = true;
+    let mut message = format!(
+        "Added {count} garment(s) from Unreal LOD0. Fit and transfer weights to animate them."
+    );
+    if !notes.is_empty() {
+        message.push('\n');
+        message.push_str(&notes.join("\n"));
+    }
+    Ok(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn only_character_and_animation_from_active_index_are_eligible() -> Result<()> {
+        let assets = [
+            ("MetaHumanCharacter", "/Game/A"),
+            ("AnimSequence", "/Game/Walk"),
+            ("SkeletalMesh", "/Game/Mesh"),
+        ]
+        .map(|(kind, path)| unreal::Asset {
+            kind: kind.into(),
+            path: path.into(),
+            name: path.into(),
+        });
+        let index = unreal::Inventory {
+            assets: assets.into(),
+            engine: "5.9".into(),
+            count: 3,
+        };
+        let mut req = Character {
+            preset: None,
+            asset: Some("/Game/A".into()),
+            name: "Sample".into(),
+            clip: Some("/Game/Walk".into()),
+            measurements: BTreeMap::new(),
+        };
+        let engine = Path::new(".");
+        req.validate(engine, Some(&index))?;
+        assert!(req.validate(engine, None).is_err());
+        req.clip = Some("/Game/Mesh".into());
+        assert!(req.validate(engine, Some(&index)).is_err());
+        req.clip = None;
+        req.measurements.insert("Height".into(), f64::NAN);
+        assert!(req.validate(engine, Some(&index)).is_err());
+        req.measurements.clear();
+        req.asset = Some("/Game/Other".into());
+        assert!(req.validate(engine, Some(&index)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Needs local UE 5.9 and isolated Arc and Studio fixtures"]
+    fn arc_selection_includes_one_mesh_and_roundtrips_with_walk() -> Result<()> {
+        let var = |name: &str| {
+            std::env::var_os(name)
+                .map(PathBuf::from)
+                .ok_or_else(|| invalid(name.to_string()))
+        };
+        let path = var("ASSDRIP_QA_ARC_PROJECT")?;
+        let engine = var("ASSDRIP_QA_ENGINE")?;
+        let wardrobe = var("ASSDRIP_QA_CHARACTER")?;
+        let out = var("ASSDRIP_QA_OUTPUT")?;
+        assert!(!out.exists());
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let progress = AtomicUsize::new(0);
+        let mut dispatch = |a| ws.apply(a, &stop, &progress);
+        let before = dispatch(Action::Open { path: wardrobe })?;
+        assert_eq!(before["profile"]["skin"], true);
+        assert_eq!(before["clip"]["frames"], 121);
+        let info = dispatch(Action::Inspect { path })?;
+        assert_eq!(info["result"]["project"]["plugin"], false);
+        let index = dispatch(Action::Index {
+            installation: engine,
+        })?;
+        let paths = index["result"]["assets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|a| {
+                matches!(
+                    a["kind"].as_str(),
+                    Some(
+                        "ChaosClothAsset"
+                            | "ChaosOutfitAsset"
+                            | "MetaHumanWardrobeItem"
+                            | "StaticMesh"
+                    )
+                )
+            })
+            .map(|a| a["path"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>();
+        assert_eq!(paths.len(), 4);
+        let result = dispatch(Action::Garments { paths })?;
+        assert_eq!(result["pieces"].as_array().unwrap().len(), 1);
+        let piece = &result["pieces"][0];
+        assert_eq!(piece["faces"], 9856);
+        assert_eq!(piece["materials"].as_array().unwrap().len(), 2);
+        let id = piece["id"].as_str().unwrap().to_owned();
+        dispatch(Action::Rename {
+            id: id.clone(),
+            name: "Arc".into(),
+        })?;
+        let transfer = dispatch(Action::Solve {
+            id,
+            mode: "transfer".into(),
+            distance: 85.,
+            passes: 4,
+        })?;
+        assert_eq!(transfer["pieces"][0]["weighted"], true);
+        let result = dispatch(Action::Save { folder: Some(out) })?;
+        let reloaded = dispatch(Action::Open {
+            path: PathBuf::from(result["saved"].as_str().unwrap()),
+        })?;
+        assert_eq!(reloaded["pieces"][0]["weighted"], true);
+        assert_eq!(reloaded["clip"], before["clip"]);
+        assert_eq!(reloaded["profile"], before["profile"]);
+        println!("{}", reloaded["pieces"]);
+        Ok(())
+    }
+}

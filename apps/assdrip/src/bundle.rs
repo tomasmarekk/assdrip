@@ -96,7 +96,7 @@ impl Package {
         )?;
         Ok(Self { files, manifest: m })
     }
-    fn create(&self, installation: &Path, folder: &Path) -> Result<PathBuf> {
+    fn check_installation(&self, installation: &Path) -> Result<()> {
         let engine = if installation.join("Engine").is_dir() {
             installation.join("Engine")
         } else {
@@ -122,6 +122,10 @@ impl Package {
                 m["engine"], m["changelist"]
             ),
         )?;
+        Ok(())
+    }
+    fn create(&self, installation: &Path, folder: &Path) -> Result<PathBuf> {
+        self.check_installation(installation)?;
         let parent = folder
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -157,13 +161,48 @@ impl Package {
         }
         fs::create_dir(temp.join("Content"))?;
         write("Config/DefaultEngine.ini", CONFIG.as_bytes())?;
-        let descriptor = json!({"FileVersion":3,"EngineAssociation":"5.9","Category":"Games",
-           "Plugins":[{"Name":"AssDripEditor","Enabled":true,"TargetAllowList":["Editor"],"SupportedTargetPlatforms":["Win64"]}]});
+        let descriptor = studio_descriptor();
         let file = format!("{name}.uproject");
         write(&file, descriptor.to_string().as_bytes())?;
         fs::rename(&temp, folder)?;
         Ok(folder.join(file))
     }
+}
+fn studio_descriptor() -> Value {
+    json!({"FileVersion":3,"EngineAssociation":"5.9","Category":"Games",
+           "Plugins":[{"Name":"AssDripEditor","Enabled":true,"TargetAllowList":["Editor"],"SupportedTargetPlatforms":["Win64"]}]})
+}
+pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
+    let package = Package::verify(&location()?)?;
+    package.check_installation(installation)?;
+    let dir = project
+        .parent()
+        .ok_or_else(|| Error::new("AD_BUNDLE", "Missing studio root"))?;
+    require(
+        read_metadata(project)? == studio_descriptor(),
+        "The private studio descriptor was modified.",
+    )?;
+    let plugins = dir.join("Plugins");
+    check_entry(&plugins)?;
+    for item in fs::read_dir(&plugins)? {
+        require(
+            item?.file_name() == "AssDripEditor",
+            "Unexpected plugin in the private studio.",
+        )?;
+    }
+    for (name, expected) in &package.files {
+        let mut file = plugins.join("AssDripEditor");
+        check_entry(&file)?;
+        for part in name.split('/') {
+            file.push(part);
+            check_entry(&file)?;
+        }
+        require(
+            file.metadata()?.len() == expected.len() as u64 && fs::read(file)? == *expected,
+            "Studio plugin changed. Recreate this character.",
+        )?;
+    }
+    Ok(())
 }
 pub fn summary() -> Result<String> {
     let package = Package::verify(&location()?)?;
@@ -205,8 +244,11 @@ pub fn choose() -> Option<(PathBuf, PathBuf)> {
         .save_file()?;
     Some((engine, folder))
 }
+pub(super) fn create_project(engine: &Path, folder: &Path) -> Result<PathBuf> {
+    Package::verify(&location()?)?.create(engine, folder)
+}
 pub fn setup(engine: &Path, folder: &Path) -> Result<String> {
-    let path = Package::verify(&location()?)?.create(engine, folder)?;
+    let path = create_project(engine, folder)?;
     Ok(format!(
         "Unreal project created\n{}\nOpen the project in UE. Choose Tools > AssDrip > Body Presets when the asset scan completes.",
         path.display()

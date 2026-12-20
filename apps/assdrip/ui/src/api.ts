@@ -35,12 +35,15 @@ export type Clip = {
   fps: number;
 };
 export type Profile = {
+  skin: boolean;
+  project: string | null;
   hash: string;
   name: string;
   bones: number;
   faces: number;
 };
 export type Card = {
+  studio: boolean;
   name: string;
   hash: string;
   height_cm: number;

@@ -3,6 +3,44 @@ use ad_interchange::{check_entry, load_clip, read_metadata};
 use ad_project::storage::{DOCUMENT, Directory, new_item_id};
 use std::io::Write;
 
+// Captures and samples are immutable, content-addressed blobs. Seed links within a
+// new snapshot only. Directory::save checks each file and falls back to writing
+// a regular copy when links aren't supported on the selected volume.
+fn seed_capture(stage: &Path, piece: usize, encoded: &ad_interchange::Encoded) -> Result<()> {
+    let relative = Path::new("sources").join(ad_interchange::sha256(&encoded.json));
+    let source = stage.join("0").join(&relative);
+    let target = stage.join(piece.to_string()).join(relative);
+    if !source.is_dir() {
+        return Ok(());
+    }
+    check_entry(&source)?;
+    std::fs::create_dir_all(&target)?;
+    for item in std::fs::read_dir(source)? {
+        let item = item?;
+        if item.file_type()?.is_file() {
+            let _ = std::fs::hard_link(item.path(), target.join(item.file_name()));
+        }
+    }
+    Ok(())
+}
+fn store_capture(dir: &Path, file: &str, key: &str, data: &ad_interchange::Encoded) -> Result<()> {
+    let doc = ad_interchange::parse_json(&data.json)?;
+    let relative = doc[key]["path"]
+        .as_str()
+        .ok_or_else(|| invalid("Invalid payload reference."))?;
+    if relative.is_empty()
+        || relative.starts_with('.')
+        || !relative
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_.-".contains(&b))
+    {
+        return Err(invalid("Expected a local capture filename."));
+    }
+    std::fs::File::create_new(dir.join(file))?.write_all(&data.json)?;
+    std::fs::File::create_new(dir.join(relative))?.write_all(&data.payload)?;
+    Ok(())
+}
+
 pub(super) struct Piece {
     pub id: String,
     pub scene: Scene,
@@ -253,12 +291,26 @@ impl Wardrobe {
         if rows.is_empty()
             && let Some(hash) = doc["profile"].as_str()
         {
-            let library = catalog::library()?;
-            let card = catalog::list(&library)?
-                .into_iter()
-                .find(|c| c.hash == hash)
-                .ok_or_else(|| invalid("Reconnect the body profile for this empty wardrobe."))?;
-            out.profile = Some(Arc::new(catalog::reopen(&library, &card)?));
+            if doc["portable"] == true {
+                let p = ad_interchange::load_profile(&root.join("profile.json"))?;
+                if let Some(expected) = doc["motion"].as_str() {
+                    let clip = load_clip(&root.join("motion.json"), &p)?;
+                    if ad_interchange::sha256(&clip.original.json) != expected {
+                        return Err(invalid("Wardrobe animation mismatch."));
+                    }
+                    out.clip = Some(Arc::new(clip));
+                }
+                out.profile = Some(Arc::new(p));
+            } else {
+                let library = catalog::library()?;
+                let card = catalog::list(&library)?
+                    .into_iter()
+                    .find(|c| c.hash == hash)
+                    .ok_or_else(|| {
+                        invalid("Reconnect the body profile for this empty wardrobe.")
+                    })?;
+                out.profile = Some(Arc::new(catalog::reopen(&library, &card)?));
+            }
         }
         if doc["profile"] != json!(out.profile.as_ref().map(|p| &p.hash)) {
             return Err(invalid("Wardrobe profile mismatch."));
@@ -298,12 +350,30 @@ impl Wardrobe {
                 .ok_or_else(|| invalid("Finish edits before saving."))?;
             s.visible = piece.visible;
             let dir = Directory::create(&stage.path().join(i.to_string()))?;
+            if i > 0 {
+                if let Some(p) = &s.profile {
+                    seed_capture(stage.path(), i, &p.original)?;
+                }
+                if let Some(c) = &s.clip {
+                    seed_capture(stage.path(), i, &c.original)?;
+                }
+            }
             let project = dir.save(&s, false)?;
             rows.push(
                 json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)}),
             );
         }
-        let doc = json!({"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
+        if rows.is_empty()
+            && let Some(p) = &self.profile
+        {
+            store_capture(stage.path(), "profile.json", "mesh", &p.original)?;
+            let check = ad_interchange::load_profile(&stage.path().join("profile.json"))?;
+            if let Some(c) = &self.clip {
+                store_capture(stage.path(), "motion.json", "poses", &c.original)?;
+                load_clip(&stage.path().join("motion.json"), &check)?;
+            }
+        }
+        let doc = json!({"portable":rows.is_empty(),"motion":self.clip.as_ref().map(|c|ad_interchange::sha256(&c.original.json)),"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
             "profile":self.profile.as_ref().map(|p|&p.hash),"pieces":rows});
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         let mut manifest = tempfile::NamedTempFile::new_in(root)?;
@@ -333,6 +403,50 @@ impl Wardrobe {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_body_and_animation_roundtrip_then_one_hundred_layers() -> Result<()> {
+        let mut job = ad_interchange::load_job(
+            &vest()
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("manifest.json"),
+        )?;
+        let body = job.sources.remove(0).profile;
+        let mut w = Wardrobe::from_profile(body, "Base".into());
+        w.attach_clip(Some(Arc::new(job.clips.remove(0))));
+        let scratch = tempfile::tempdir()?;
+        let stop = AtomicBool::new(false);
+        let path = w.save(Some(&scratch.path().join("portable")), &stop)?;
+        let mut loaded = Wardrobe::open(&path)?;
+        assert_eq!(
+            loaded.profile.as_ref().unwrap().hash,
+            w.profile.as_ref().unwrap().hash
+        );
+        assert_eq!(
+            loaded.clip.as_ref().unwrap().original.json,
+            w.clip.as_ref().unwrap().original.json
+        );
+        for i in 0..100 {
+            loaded.add(Scene::import(&vest(), loaded.profile.clone())?)?;
+            let piece = &mut loaded.pieces[i];
+            piece.visible = i % 10 == 0;
+            piece.name = format!("Layer {i}");
+        }
+        loaded.save(None, &stop)?;
+        let reopened = Wardrobe::open(&path)?;
+        assert_eq!(reopened.pieces.len(), 100);
+        assert_eq!(reopened.pieces.iter().filter(|p| p.visible).count(), 10);
+        assert_eq!(reopened.pieces[99].name, "Layer 99");
+        assert!(Arc::ptr_eq(
+            reopened.pieces[0].edit().linked_clip.as_ref().unwrap(),
+            reopened.pieces[99].edit().linked_clip.as_ref().unwrap()
+        ));
+        Ok(())
+    }
+
     fn vest() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../internal_docs/examples/fixed/data/vest.obj")

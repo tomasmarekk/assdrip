@@ -1,3 +1,5 @@
+mod creator;
+mod publish;
 mod stream;
 mod wardrobe;
 use crate::{author, bundle, export, scan, scene::Scene};
@@ -22,6 +24,8 @@ struct Workspace {
     initial_clip: Option<String>,
     scan: Option<(PathBuf, captures::List)>,
     project: Option<PathBuf>,
+    index: Option<(PathBuf, unreal::Inventory)>,
+    engine: Option<PathBuf>,
 }
 #[derive(Default, Clone)]
 struct Studio {
@@ -34,6 +38,12 @@ struct Studio {
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Action {
     Start,
+    Presets {
+        installation: Option<PathBuf>,
+    },
+    Capture {
+        request: creator::Character,
+    },
     Open {
         path: PathBuf,
     },
@@ -88,6 +98,14 @@ enum Action {
     Index {
         installation: PathBuf,
     },
+    Publish {
+        folder: PathBuf,
+        active: Option<String>,
+        second: Option<String>,
+    },
+    Garments {
+        paths: Vec<String>,
+    },
     ImportCaptures {
         indices: Vec<usize>,
     },
@@ -135,21 +153,10 @@ fn inspect_project(path: &Path, workspace: &mut Workspace, stop: &AtomicBool) ->
         None
     };
     workspace.project = Some(path.to_owned());
+    workspace.index = None;
     workspace.scan = captures;
-    let installation = std::env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .filter(|_| {
-            meta.association.starts_with("5.")
-                && meta
-                    .association
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || c == '.')
-        })
-        .map(|root| {
-            root.join("Epic Games")
-                .join(format!("UE_{}", meta.association))
-        })
-        .filter(|p| unreal::editor(p, &meta).is_ok());
+    let installation =
+        creator::find_engine(&meta.association).filter(|p| unreal::editor(p, &meta).is_ok());
     Ok(
         json!({"project":meta,"file":path,"installation":installation,"captures":list,"notes":notes}),
     )
@@ -168,6 +175,32 @@ impl Workspace {
         let mut result = Value::Null;
         let mut message = String::new();
         match action {
+            Presets { installation } => {
+                let selected = installation.or_else(|| creator::find_engine("5.9"));
+                if let Some(installation) = selected {
+                    let options = creator::presets(&installation)?;
+                    result = json!({"installation":installation,"names":options});
+                    self.engine = Some(installation);
+                }
+            }
+            Capture { request } => {
+                let source = if request.asset.is_some() {
+                    self.project
+                        .as_deref()
+                        .zip(self.index.as_ref().map(|(_, i)| i))
+                } else {
+                    None
+                };
+                let installation = if request.asset.is_some() {
+                    self.index.as_ref().map(|(p, _)| p)
+                } else {
+                    self.engine.as_ref()
+                }
+                .ok_or_else(|| invalid("Select a matching Unreal Engine installation."))?;
+                let (next, msg) = creator::capture(request, installation, source, stop, progress)?;
+                *w = next;
+                message = msg;
+            }
             Start => {
                 if let Some(path) = self.initial.take() {
                     if crate::connect::is_project(&path) {
@@ -192,7 +225,12 @@ impl Workspace {
                     *w = loaded;
                 } else if w.profile.is_none() && w.pieces.is_empty() {
                     let cards = catalog::list(&library)?;
-                    if let Some(card) = cards.iter().find(|c| c.name == "Ada").or(cards.first()) {
+                    if let Some(card) = cards.iter().min_by_key(|c| {
+                        (
+                            c.name != "Ada",
+                            !library.join(&c.hash).join("studio.json").is_file(),
+                        )
+                    }) {
                         w.switch(
                             catalog::reopen(&library, card)?,
                             card.name.clone(),
@@ -329,10 +367,40 @@ impl Workspace {
                     .project
                     .as_ref()
                     .ok_or_else(|| invalid("Choose a project."))?;
-                result = serde_json::to_value(unreal::scan(path, &installation, stop, |n| {
+                let index = unreal::scan(path, &installation, stop, |n| {
                     progress.store(n, Ordering::Relaxed)
-                })?)
-                .map_err(invalid)?;
+                })?;
+                result = serde_json::to_value(&index).map_err(invalid)?;
+                self.index = Some((installation, index));
+            }
+            Publish {
+                folder,
+                active,
+                second,
+            } => {
+                result = publish::build(
+                    w,
+                    &folder,
+                    active.as_deref(),
+                    second.as_deref(),
+                    stop,
+                    progress,
+                )?;
+                message = format!(
+                    "Saved an independent Unreal project with {} wardrobe items. Open Wardrobe.uproject to review the fit.",
+                    w.pieces.len()
+                );
+            }
+            Garments { paths } => {
+                let project = self
+                    .project
+                    .as_deref()
+                    .ok_or_else(|| invalid("Choose a project."))?;
+                let index = self
+                    .index
+                    .as_ref()
+                    .ok_or_else(|| invalid("Scan the project first."))?;
+                message = creator::garments(w, project, index, &paths, stop, progress)?;
             }
             ImportCaptures { indices } => {
                 let (_, list) = self
@@ -386,10 +454,14 @@ impl Workspace {
         } else {
             vec![]
         };
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p)}));
+        let cards=catalog::list(&library)?.into_iter().map(|card|{
+            let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
+            json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some()})
+        }).collect::<Vec<_>>();
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"skin":creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
-            json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":catalog::list(&library)?,"clips":clips,
+            json!({"name":w.name,"profile":profile,"pieces":pieces,"clip":clip,"cards":cards,"clips":clips,
             "saved":w.file,"dirty":w.dirty,"message":message,"result":result}),
         )
     }
@@ -429,7 +501,11 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
             .as_ref()
             .ok_or_else(|| invalid("No body selected."))?;
         return if id == "body" {
-            stream::surface(&p.body, &p.body.positions)
+            if let Some(i) = image {
+                creator::texture(p, i)
+            } else {
+                stream::surface(&p.body, &p.body.positions)
+            }
         } else {
             stream::palette(
                 &w.clip.as_ref().ok_or_else(|| invalid("No clip."))?.samples,
@@ -481,6 +557,10 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
                 .set_title("Choose a new wardrobe folder")
                 .set_file_name("MyWardrobe")
                 .save_file(),
+            "export" => dialog
+                .set_title("Create an independent Unreal project")
+                .set_file_name("MyCollection")
+                .save_file(),
             "studio" => dialog
                 .set_title("Create an Unreal authoring project")
                 .set_file_name("AssDripStudio")
@@ -517,4 +597,78 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
         ])
         .run(tauri::generate_context!())
         .expect("Could not start the AssDrip workspace");
+}
+
+/// Batch entry point for creating a wardrobe through the same validated actions as the desktop.
+pub(super) fn create_character(
+    engine: &Path,
+    source: &Path,
+    output: &Path,
+    project: Option<&Path>,
+) -> Result<()> {
+    if output.try_exists()? {
+        return Err(invalid("Choose a new wardrobe folder."));
+    }
+    let mut ws = Workspace::default();
+    let progress = AtomicUsize::new(0);
+    let cancel = AtomicBool::new(false);
+    let mut dispatch = |action| ws.apply(action, &cancel, &progress);
+    let value = source.to_str().ok_or_else(|| invalid("Invalid source"))?;
+    if let Some(path) = project {
+        if output
+            .parent()
+            .ok_or_else(|| invalid("Choose a separate output directory."))?
+            .canonicalize()?
+            .starts_with(
+                path.parent()
+                    .ok_or_else(|| invalid("Invalid project path."))?
+                    .canonicalize()?,
+            )
+        {
+            return Err(invalid(
+                "Choose a wardrobe folder outside of your Unreal project.",
+            ));
+        }
+        dispatch(Action::Inspect {
+            path: path.to_owned(),
+        })?;
+        dispatch(Action::Index {
+            installation: engine.to_owned(),
+        })?;
+    } else {
+        dispatch(Action::Presets {
+            installation: Some(engine.to_owned()),
+        })?;
+    }
+    let request = creator::Character {
+        preset: project.is_none().then(|| value.to_owned()),
+        asset: project.map(|_| value.to_owned()),
+        clip: None,
+        measurements: Default::default(),
+        name: value.rsplit('/').next().unwrap_or(value).to_owned(),
+    };
+    let result = dispatch(Action::Capture { request })?;
+    let saved = dispatch(Action::Save {
+        folder: Some(output.to_owned()),
+    })?;
+    println!(
+        "{}",
+        json!({"profile":result["profile"],"clip":result["clip"],"message":result["message"],"wardrobe":saved["saved"]})
+    );
+    Ok(())
+}
+
+pub(super) fn export_wardrobe(file: &Path, folder: &Path, second: Option<&str>) -> Result<()> {
+    let w = Wardrobe::open(file)?;
+    let active = w.pieces.iter().find(|p| p.visible).map(|p| p.id.as_str());
+    let result = publish::build(
+        &w,
+        folder,
+        active,
+        second,
+        &AtomicBool::new(false),
+        &AtomicUsize::new(0),
+    )?;
+    println!("{result}");
+    Ok(())
 }

@@ -18,6 +18,7 @@ export class Pose {
   values: Float32Array;
   keys: Float32Array | null = null;
   enabled = { value: false };
+  covered = { value: false };
   clip: Clip | null = null;
   constructor(bones: number) {
     this.values = new Float32Array(16 * Math.max(1, bones));
@@ -69,13 +70,81 @@ const skinShader = `
   }
 `;
 
+// Match the two UV tiles at the neck. Epic supplies a neutral body map and
+// a character-specific face map, with a different white point for each head.
+function tint(
+  verts: Float32Array,
+  maps: T.DataTexture[],
+  height: number,
+  bottom: number,
+) {
+  const sums = [new T.Vector3(), new T.Vector3()],
+    n = [0, 0];
+  const color = new T.Color();
+  for (let offset = 0; offset < verts.length; offset += 11) {
+    const y = (verts[offset + 1] - bottom) / height;
+    if (y < 0.779 || y > 0.84) continue;
+    const u = verts[offset + 6],
+      v = verts[offset + 7],
+      tile = Math.floor(u);
+    if ((tile !== 0 && tile !== 1) || v < 0 || v >= 1) continue;
+    const { width, height: h, data } = maps[tile].image;
+    const i = 4 * (Math.floor((u - tile) * width) + Math.floor(v * h) * width);
+    color.setRGB(
+      data![i] / 255,
+      data![i + 1] / 255,
+      data![i + 2] / 255,
+      T.SRGBColorSpace,
+    );
+    sums[tile].x += color.r;
+    sums[tile].y += color.g;
+    sums[tile].z += color.b;
+    n[tile]++;
+  }
+  if (Math.min(...n) < 20 || sums[1].lengthSq() === 0)
+    return new T.Vector3(1, 1, 1);
+  return sums[0]
+    .divideScalar(n[0])
+    .divide(sums[1].divideScalar(n[1]).clampScalar(0.001, 1))
+    .clampScalar(0.06, 6);
+}
+function faceMaterials(m: T.MeshStandardMaterial, i: number) {
+  // Full Body LOD0 also includes tear film and lash cards. These need their
+  // original opacity maps. Omit those overlays from the fitting preview.
+  if ([2, 5, 6, 8].includes(i)) m.visible = false;
+  if (i === 1) m.color.set("#eee5d9");
+  if (i === 7) m.color.set("#975950");
+  if (i === 3 || i === 4) {
+    m.roughness = 0.26;
+    const original = m.onBeforeCompile;
+    m.customProgramCacheKey = () => "eyes-v1";
+    m.onBeforeCompile = (shader, renderer) => {
+      original.call(m, shader, renderer);
+      shader.vertexShader =
+        "varying vec2 eyeUV;\n" +
+        shader.vertexShader.replace("mat4 blend =", "eyeUV=uv; mat4 blend =");
+      shader.fragmentShader =
+        "varying vec2 eyeUV;\n" +
+        shader.fragmentShader.replace(
+          "#include <color_fragment>",
+          `
+        #include <color_fragment>
+        float d=distance(eyeUV,vec2(.5));
+        vec3 iris=mix(vec3(.11,.062,.025),vec3(.018,.014,.009),smoothstep(.08,.122,d));
+        diffuseColor.rgb=mix(vec3(.006,.004,.003),mix(iris,vec3(.54,.51,.49),smoothstep(.12,.13,d)),smoothstep(.039,.046,d));
+      `,
+        );
+    };
+  }
+}
 function skin(
   m: T.Material,
   pose: Pose,
   weights: T.DataTexture,
   body: boolean,
 ) {
-  m.customProgramCacheKey = () => (body ? "profile-v1" : "garment-v1");
+  m.customProgramCacheKey = () =>
+    body ? (m.userData.tiles ? "profile-skin-v1" : "profile-v1") : "garment-v1";
   m.onBeforeCompile = (shader) => {
     shader.uniforms.influences = { value: weights };
     shader.uniforms.poses = { value: pose.matrix };
@@ -113,16 +182,54 @@ function skin(
         float side = .087 - .014*smoothstep(.706,.76,torso);
         float top = min(min(torso-hem,neck-torso),side-center);
         float shorts = min(min(torso-.42,.558-torso),.138-center);
-        float dist = max(shorts,top);
+        // Keep a compact base layer under tops and a continuous neckline in the fitting pose.
+        float straps = min(min(torso-.751,.861-torso),.011-abs(center-.056));
+        float tank = min(min(torso-.636,.772+.015*smoothstep(.02,.055,center)-torso),.08-center);
+        float dist = max(shorts,covered?top:max(tank,straps));
         float aa = max(fwidth(dist),.0001);
         vec3 fabric=mix(vec3(.033,.039,.049),vec3(.09,.1,.11),1.-smoothstep(.0,.002,dist));
         diffuseColor.rgb=mix(diffuseColor.rgb,fabric,smoothstep(-aa,aa,dist));
       `,
         );
+      if (m.userData.tiles) {
+        const [face, body, mask] = m.userData.tiles;
+        shader.uniforms.faceMap = { value: face };
+        shader.uniforms.bodyMap = { value: body };
+        shader.uniforms.underlay = { value: mask };
+        shader.uniforms.bodyTint = { value: m.userData.tint };
+        shader.vertexShader =
+          "varying vec2 tileUV;\n" +
+          shader.vertexShader.replace(
+            "rest=position;",
+            "rest=position;tileUV=uv;",
+          );
+        shader.fragmentShader =
+          `
+          varying vec2 tileUV;
+          uniform sampler2D faceMap;
+          uniform sampler2D bodyMap;
+          uniform sampler2D underlay;
+          uniform vec3 bodyTint;
+        ` +
+          shader.fragmentShader.replace(
+            "#include <color_fragment>",
+            `
+          #include <color_fragment>
+          vec3 tile=texture2D(bodyMap,tileUV).rgb*bodyTint;
+          vec3 head=texture2D(faceMap,tileUV).rgb;
+          diffuseColor.rgb=mix(head,tile,step(1.,tileUV.x));
+          vec3 mask=texture2D(underlay,tileUV).rgb*step(1.,tileUV.x);
+          float cloth=max(covered?0.:mask.r,mask.g);
+          diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.033,.039,.049),cloth);
+        `,
+          );
+      }
+      shader.uniforms.covered = pose.covered;
       shader.uniforms.bottom = { value: m.userData.bottom };
       shader.uniforms.height = { value: m.userData.height };
       shader.fragmentShader =
-        "uniform float bottom; uniform float height;\n" + shader.fragmentShader;
+        "uniform bool covered; uniform float bottom; uniform float height;\n" +
+        shader.fragmentShader;
     }
   };
 }
@@ -139,7 +246,11 @@ async function colorMap(id: string, index: number, srgb: boolean) {
   t.needsUpdate = true;
   return t;
 }
-export async function makeMesh(piece: Piece | null, pose: Pose) {
+export async function makeMesh(
+  piece: Piece | null,
+  pose: Pose,
+  textured = false,
+) {
   const id = piece?.id ?? "body";
   const data = await buffer(id);
   const [version, n, count, total, slots] = new Uint32Array(data, 0, 5);
@@ -202,7 +313,26 @@ export async function makeMesh(piece: Piece | null, pose: Pose) {
       m.userData.height = bounds.max.y - bounds.min.y;
       m.userData.bottom = bounds.min.y;
     }
-    skin(m, pose, weights, !piece);
+    if (!piece && i === 0 && textured) {
+      try {
+        const tiles = await Promise.all([
+          load(0, true),
+          load(1, true),
+          load(2),
+        ]);
+        m.userData.tint = tint(
+          verts,
+          tiles,
+          m.userData.height,
+          m.userData.bottom,
+        );
+        m.userData.tiles = tiles;
+      } catch (error) {
+        console.warn("Using neutral preview", error);
+      }
+    }
+    skin(m, pose, weights, !piece && i === 0);
+    if (!piece && slots === 9) faceMaterials(m, i);
     materials.push(m);
     geometry.addGroup(start, groups[i], i);
     start += groups[i];

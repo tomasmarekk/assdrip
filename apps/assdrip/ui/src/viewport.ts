@@ -135,7 +135,7 @@ export class Viewport {
     }
     for (const p of [...(state.profile ? [null] : []), ...state.pieces]) {
       const id = p?.id ?? "body",
-        revision = p?.revision ?? 0;
+        revision = p?.revision ?? Number(!!state.profile?.skin);
       const before = this.layers.get(id);
       if (before && before.revision === revision) {
         before.mesh.visible = p?.visible ?? this.visibility;
@@ -145,7 +145,7 @@ export class Viewport {
         if (before) before.mesh.visible = false;
         continue;
       }
-      const next = await makeMesh(p, this.pose);
+      const next = await makeMesh(p, this.pose, state.profile?.skin);
       if (gen !== this.generation || this.disposed) {
         next.dispose();
         return;
@@ -155,6 +155,22 @@ export class Viewport {
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
       this.layers.set(id, { ...next, revision });
       this.scene.add(next.mesh);
+    }
+    const body = this.layers.get("body")?.mesh.geometry.boundingBox;
+    if (body) {
+      const h = body.max.y - body.min.y;
+      const chest = body.min.y + h * 0.705;
+      this.pose.covered.value = state.pieces.some((p) => {
+        const bounds = this.layers.get(p.id)?.mesh.geometry.boundingBox;
+        return (
+          !!bounds &&
+          p.visible &&
+          bounds.min.y < chest &&
+          bounds.max.y > chest &&
+          bounds.min.x < -0.04 * h &&
+          bounds.max.x > 0.04 * h
+        );
+      });
     }
     if (changed || initial) this.frame();
     this.draw = true;

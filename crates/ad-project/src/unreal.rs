@@ -202,6 +202,64 @@ pub fn scan(
     stop: &AtomicBool,
     progress: impl Fn(usize),
 ) -> Result<Inventory> {
+    Ok(run_index(path, installation, stop, progress, &[])?.0)
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct Garment {
+    pub path: String,
+    pub source: Option<String>,
+    pub index: Option<usize>,
+    pub triangles: Option<usize>,
+    #[serde(default)]
+    pub neutral_slots: Vec<usize>,
+    pub error: Option<String>,
+}
+pub struct Extraction {
+    pub items: Vec<Garment>,
+    folder: tempfile::TempDir,
+}
+impl Extraction {
+    pub fn file(&self, id: usize) -> PathBuf {
+        self.folder.path().join(id.to_string()).join("garment.obj")
+    }
+}
+pub fn extract(
+    path: &Path,
+    installation: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(usize),
+    keys: &[String],
+) -> Result<Extraction> {
+    if keys.is_empty()
+        || keys
+            .iter()
+            .any(|k| !k.starts_with("/Game/") || k.contains(".."))
+    {
+        return Err(error("Choose garments from the project inventory."));
+    }
+    let (_, folder) = run_index(path, installation, stop, progress, keys)?;
+    let result = folder.path().join("garments.json");
+    let items: Vec<Garment> = serde_json::from_value(read_metadata(&result)?).map_err(error)?;
+    if items.len() != keys.len()
+        || items
+            .iter()
+            .zip(keys)
+            .any(|(item, key)| item.path != *key || item.index.is_some_and(|id| id >= keys.len()))
+    {
+        return Err(error(
+            "The garment selection changed. Scan the project again.",
+        ));
+    }
+    Ok(Extraction { items, folder })
+}
+fn run_index(
+    path: &Path,
+    installation: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(usize),
+    keys: &[String],
+) -> Result<(Inventory, tempfile::TempDir)> {
     let meta = inspect(path)?;
     let editor = editor(installation, &meta)?;
     let temp = tempfile::Builder::new().prefix("AssDripIndex-").tempdir()?;
@@ -217,10 +275,25 @@ pub fn scan(
     {
         plugins.push(json!({"Name":"MetaHumanCharacter","Enabled":true}));
     }
+    if !keys.is_empty() {
+        plugins.push(json!({"Name":"GeometryScripting","Enabled":true}));
+        crate::create(
+            &root.join("selection.json"),
+            &serde_json::to_vec(keys).map_err(error)?,
+        )?;
+    }
     let descriptor = json!({"FileVersion":3,"Plugins":plugins});
     crate::create(&project, descriptor.to_string().as_bytes())?;
     let script = root.join("inventory.py");
-    crate::create(&script, include_bytes!("index_content.py"))?;
+    crate::create(
+        &script,
+        concat!(
+            include_str!("index_content.py"),
+            "\n",
+            include_str!("extract_content.py")
+        )
+        .as_bytes(),
+    )?;
     crate::create(&root.join("index.request"), b"1")?;
     let mut command = Command::new(editor);
     #[cfg(windows)]
@@ -284,7 +357,7 @@ pub fn scan(
     {
         return Err(error("Unreal did not return a readable content index."));
     }
-    Ok(inv)
+    Ok((inv, temp))
 }
 
 #[cfg(test)]

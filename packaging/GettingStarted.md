@@ -2,7 +2,27 @@
 
 This local preview includes the native desktop app and its matching Unreal Editor plugin. Unzip the entire folder and keep it together. Use a Windows x64 machine with DirectX 12 and a matching Unreal Engine 5.9 installation with MetaHuman Creator Core Data. Check the exact changelist in `bundle.json`. Installations on a different engine build need a matching plugin build.
 
-## Set up an authoring project
+## Start a wardrobe
+
+1. Launch `assdrip.exe` on Windows with WebView2. Click **New character** and choose **Create from Unreal presets**. Pick a locally installed character, enter a name, and optionally set height, chest, waist or hip targets in centimetres. AssDrip uses the installed editor in a new private workspace. It creates a Full Body capture, a skin preview and a walk clip when available. Starting Unreal and compiling shaders can take several minutes.
+2. You can also choose **Unreal Engine** and **Open Unreal project** or drop a `.uproject` into AssDrip. The content browser scans package files from a data-only copy. It does not launch your game, enable plugins there or edit its Content folder. For a character-specific animation, first select **Use clip** under **Motion**. Click **Import** on a saved MetaHuman under **Characters**. Keep enough free space for the copied packages and Unreal cache.
+3. Choose **Add garment** or drop an OBJ, glTF, GLB or unskinned FBX onto the viewport. Under **Unreal Engine**, you can also check existing wardrobe items or meshes and choose **Add to wardrobe**. The importer looks for one original garment mesh per item and skips duplicate sources in the same selection. For multiple source sizes, choose a mesh directly. This path reads LOD0 geometry, UV0 and simple constant colors. Complex materials use a neutral preview where needed. Skeletal meshes start from their reference geometry.
+4. Choose a layer on the left. Use its eye button to show or hide it. Check position, rotation and scale, then use **Apply placement**, **Fit to body** and **Transfer weights** as needed. Placement changes invalidate previous fitting and weights. Use Ctrl+Z to undo an edit on the selected layer.
+5. Play the clip with Space or the playback button. Use the timeline to inspect individual frames. **Scan motion** reports contacts on the sampled frames. **Home** frames the body and **F** frames the selected layer. To try the same fitted layers on another compatible body, save first and choose the body in the left panel. Keep both wardrobes by saving the resized one to a new folder.
+6. Press Ctrl+S and choose a new folder. Reopen `wardrobe.adwardrobe` inside that folder. Keep the revision directories with the file. The original meshes and motion are part of the wardrobe. Preview textures and the native authoring project stay in the local library. New installations use `%USERPROFILE%\.assdrip`. Existing libraries in `%LOCALAPPDATA%\AssDrip` continue to work. Use an absolute `ASSDRIP_HOME` to choose another local library before starting the application. Keep the paired studio in place.
+
+## Export and reuse
+
+1. Click **Export**. Choose an outfit to wear on open and optionally choose a second MetaHuman preset. Create a new project folder outside your game. Every garment becomes a separate native Wardrobe Item. One item is selected at a time in the Creator Outfits slot. Hidden layers are included. Building a new character and its wardrobe requires the matching bundled plugin and the original local studio.
+2. Open the new `Wardrobe.uproject` and review the characters under **AssDrip / Characters**. Open a character in MetaHuman Creator and switch outfits. The asset list is in `wardrobe.json`. The output contains native packages and requires no AssDrip plugin.
+3. In Unreal's Content Browser, select the character or the individual WI_ assets and use **Asset Actions > Migrate**. Review dependencies and destination conflicts before choosing your game's Content directory. Review the appearance and movement on each wearer. Unreal transfers native weights during the build. The desktop preview and the final assembly can differ. The app does not request cloud rigging or high-resolution downloads.
+4. Project discovery and the registry reader target Unreal Engine 5. Native Creator capture, wardrobe generation and the supplied editor plugin have been tested with UE 5.9.0 CL 61469031 only. Older installations may offer mesh import only. Do not copy native packages back to an older engine.
+
+## Advanced single-garment tools
+
+Use `assdrip.exe --home` to access the single-garment editor for the manual workflows below, including sculpting, mask editing and multi-size staging. Its commands and controls differ from the main wardrobe editor.
+
+### Set up an authoring project
 
 1. Start `assdrip.exe` and choose **Project → New Unreal project**. Pick the UE installation and a location for a new project folder. AssDrip checks the files and creates a project with its own plugin and MetaHuman rendering settings.
 2. Open the new `.uproject` in the matching Unreal Editor. Wait for shader compilation and the Content Browser scan to finish. Run **Tools → AssDrip → Check project settings**.
@@ -12,7 +32,7 @@ This local preview includes the native desktop app and its matching Unreal Edito
 
 You can also open a single `profile.json` with **Add preset** or **Import My MetaHuman** and attach its `motion.json` separately. Use this method for individual captures from earlier plugin versions.
 
-## Make a test wardrobe item
+### Make a test wardrobe item
 
 1. Use **Import garment** to open an unskinned GLB, glTF, OBJ or FBX. Confirm the units, face direction and material report. Use the placement controls in the reference pose.
    - For an unfitted garment and a body, choose **Align by points**. Alternate between matching locations on the two surfaces. Each side keeps its own camera. Pick three or more pairs spread across the garment, for example both shoulders and the middle of the hem. Use **Preview alignment** to review each error in mm. Choose **Edit pairs** to change the matches or **Accept** to update the entire garment in one Undo step. The saved placement includes translation, rotation and uniform scale. Adjust individual dimensions separately.
