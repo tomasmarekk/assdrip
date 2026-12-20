@@ -94,6 +94,11 @@ pub struct Patch {
     pub normals: Vec<DVec3>,
 }
 impl Patch {
+    /// Only edges from the active part are present. UV splits do not add neighbors.
+    pub fn neighbors(&self, index: usize) -> Option<&[usize]> {
+        self.adjacent.get(index).map(Vec::as_slice)
+    }
+
     pub fn new(faces: &[Face], points: &[DVec3]) -> Self {
         let mut adjacent = vec![vec![]; points.len()];
         for f in faces {

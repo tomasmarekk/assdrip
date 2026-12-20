@@ -98,10 +98,124 @@ pub fn correct(skin: &Skin, locked: &Locks, changes: &Locks, limit: usize) -> Re
     Ok(result)
 }
 
+/// Blend whole weight rows toward the mean of their topological neighbors.
+/// All reads come from the same stroke-start skin, never a row updated earlier.
+pub fn smooth(
+    skin: &Skin,
+    patch: &ad_geometry::brush::Patch,
+    locked: &Locks,
+    factors: &BTreeMap<usize, f64>,
+    limit: usize,
+) -> Result<Skin> {
+    let rows = skin
+        .offsets
+        .len()
+        .checked_sub(1)
+        .ok_or(Failure::InvalidInput)?;
+    if skin.bones == 0
+        || !(1..=64).contains(&limit)
+        || factors.keys().chain(locked.keys()).any(|&i| i >= rows)
+        || factors.values().any(|v| !(0.0..=1.0).contains(v))
+    {
+        return Err(Failure::InvalidInput);
+    }
+    let mut result = Skin {
+        bones: skin.bones,
+        offsets: vec![0],
+        influences: Vec::with_capacity(skin.influences.len()),
+    };
+    let at = |i: usize| skin.at(VertexId(i as u32)).ok_or(Failure::InvalidInput);
+    let empty = Weights::new();
+    for i in 0..rows {
+        let current = at(i)?;
+        let fixed = locked.get(&i).unwrap_or(&empty);
+        let alpha = factors.get(&i).copied().unwrap_or(0.);
+        let neighbors = patch.neighbors(i).ok_or(Failure::InvalidInput)?;
+        let sum = fixed.values().sum::<f64>();
+        if fixed.len() > limit
+            || sum > 1. + 1e-6
+            || fixed
+                .iter()
+                .any(|(id, &w)| id.0 >= skin.bones || !(0. < w && w <= 1.))
+        {
+            return Err(Failure::InvalidInput);
+        }
+        if alpha == 0. || neighbors.is_empty() || sum >= 1. - 1e-7 {
+            result.influences.extend_from_slice(current);
+        } else {
+            let mut weights = Weights::new();
+            let mut add = |row: &[ad_domain::Influence], scale: f64| {
+                for w in row {
+                    *weights.entry(w.bone).or_default() += scale * f64::from(w.weight);
+                }
+            };
+            add(current, 1. - alpha);
+            for &j in neighbors {
+                add(at(j)?, alpha / neighbors.len() as f64);
+            }
+            // If all adjacent mass is on locked bones there is no evidence for
+            // distributing the remaining budget. Preserve the existing free row.
+            if weights
+                .iter()
+                .any(|(k, &v)| !fixed.contains_key(k) && v > 1e-12)
+            {
+                result.influences.extend(reduce(&weights, fixed, limit)?.0);
+            } else {
+                result.influences.extend_from_slice(current);
+            }
+        }
+        result.offsets.push(result.influences.len() as u32);
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use ad_domain::Influence;
+    #[test]
+    fn smoothing_reads_original_neighbors_preserves_locks_and_ignores_disconnected_points() {
+        use ad_domain::Face;
+        let patch = ad_geometry::brush::Patch::new(
+            &[Face {
+                vertices: [VertexId(0), VertexId(1), VertexId(2)],
+                slot: 0,
+            }],
+            &[
+                glam::DVec3::ZERO,
+                glam::DVec3::X,
+                glam::DVec3::Y,
+                glam::DVec3::ZERO,
+            ],
+        );
+        let skin = Skin {
+            bones: 3,
+            offsets: vec![0, 2, 3, 4, 5],
+            influences: [(0, 0.75), (1, 0.25), (1, 1.), (2, 1.), (0, 1.)]
+                .map(|(i, weight)| Influence {
+                    bone: BoneId(i),
+                    weight,
+                })
+                .to_vec(),
+        };
+        let locks = lock_table(&[(0, 0, 0.75)], 4, 3).unwrap();
+        let factors = [(0, 1.), (1, 1.), (3, 0.5)].into();
+        let out = smooth(&skin, &patch, &locks, &factors, 3).unwrap();
+        let values = |i| {
+            out.at(VertexId(i))
+                .unwrap()
+                .iter()
+                .map(|w| (w.bone.0, w.weight))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(values(0), vec![(0, 0.75), (1, 0.125), (2, 0.125)]);
+        assert_eq!(values(1), vec![(0, 0.375), (1, 0.125), (2, 0.5)]);
+        assert_eq!(values(2), vec![(2, 1.)]);
+        assert_eq!(values(3), vec![(0, 1.)]);
+        let capped = smooth(&skin, &patch, &locks, &factors, 2).unwrap();
+        assert_eq!(capped.at(VertexId(0)), skin.at(VertexId(0)));
+        assert!(smooth(&skin, &patch, &locks, &[(0, f64::NAN)].into(), 3).is_err());
+    }
     #[test]
     fn exact_paint_respects_locks_and_neighbors() {
         let skin = Skin {

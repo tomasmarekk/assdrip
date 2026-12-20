@@ -88,6 +88,7 @@ pub struct Renderer {
     batches: Batches,
     linear: bool,
     pub showing_hits: bool,
+    pub showing_transfer: bool,
     pub showing_winding: bool,
 }
 impl Renderer {
@@ -167,6 +168,7 @@ impl Renderer {
             materials: vec![],
             linear: rs.target_format.is_srgb(),
             showing_hits: false,
+            showing_transfer: false,
             showing_winding: false,
         }
     }
@@ -280,6 +282,8 @@ impl Renderer {
         let mut buckets = vec![Vec::<[f32; 13]>::new(); body_slot + 1];
         let isolated = scene.isolated();
         let hits = scene.audit.hits(scene);
+        let review = crate::transfer_review::active(scene);
+        self.showing_transfer = review.is_some();
         self.showing_hits = hits.is_some();
         let winding = crate::diagnostics::preview(scene);
         self.showing_winding = !winding.is_empty();
@@ -341,9 +345,14 @@ impl Renderer {
                 for (corner, id) in f.vertices.iter().enumerate() {
                     let [x, y, z] = points[id.0 as usize].as_vec3().to_array();
                     let [u, v] = mesh.corners[3 * fi + corner].uv[0].to_array();
-                    let [weight, frozen, stroke] = overlay
-                        .as_ref()
-                        .map_or([-1., 0., 0.], |map| map[id.0 as usize]);
+                    let [weight, frozen, stroke] =
+                        if let Some(r) = review.filter(|_| garment && !crossed && !reversed) {
+                            r.attribute(id.0 as usize)
+                        } else {
+                            overlay
+                                .as_ref()
+                                .map_or([-1., 0., 0.], |map| map[id.0 as usize])
+                        };
                     let stroke = if reversed {
                         -2.
                     } else if crossed {

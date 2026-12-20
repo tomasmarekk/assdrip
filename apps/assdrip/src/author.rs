@@ -29,6 +29,7 @@ struct Request {
     op: Operation,
 }
 struct Outcome {
+    review: Option<transfer_review::Review>,
     findings: Option<diagnosis::Report>,
     mesh: Option<Arc<Mesh>>,
     summary: String,
@@ -82,6 +83,7 @@ impl Request {
         if let Operation::Inspect = self.op {
             let report = diagnosis::inspect(&mesh, stop).map_err(failure)?;
             return Ok(Outcome {
+                review: None,
                 mesh: None,
                 focus: None,
                 summary: String::new(),
@@ -91,6 +93,7 @@ impl Request {
         let profile = self
             .profile
             .ok_or_else(|| Error::new("AD_PROFILE", "Select a body preset"))?;
+        let mut review = None;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
             Operation::Refine(clip) => (
@@ -207,15 +210,11 @@ impl Request {
                 let tx =
                     ad_motion::transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
-                let focus = tx
-                    .loss
-                    .iter()
-                    .max_by(|a, b| a.1.total_cmp(&b.1))
-                    .map(|(i, _)| *i);
                 let summary = format!(
-                    "{} vertices · {} interpolated · {} pinned · {} lost over 2% weight. Check motion before export.",
+                    "{} vertices · {} interpolated · {} linked · {} pinned · {} lost over 2% weight. Check motion before export.",
                     tx.samples.len(),
                     tx.interpolated.len(),
+                    tx.linked.len(),
                     pinned.len(),
                     significant
                 );
@@ -234,6 +233,9 @@ impl Request {
                         "Unlock the pinned part before rigid transfer",
                     ));
                 }
+                let report = transfer_review::Review::new(&tx, &pinned, &locks);
+                let focus = report.first();
+                review = Some(report);
                 mesh.skin = if locks.is_empty() {
                     tx.skin
                 } else {
@@ -247,6 +249,7 @@ impl Request {
         ad_import::refresh_basis(&self.source.mesh, &mut mesh)?;
         validate_mesh(&mesh)?;
         Ok(Outcome {
+            review,
             findings: None,
             mesh: Some(Arc::new(mesh)),
             summary,
@@ -357,6 +360,8 @@ impl Drop for Task {
     }
 }
 pub struct Workbench {
+    pub review: Option<transfer_review::Review>,
+    pub pending_review: Option<transfer_review::Review>,
     region: region::Panel,
     pub inspection: Option<crate::diagnostics::Panel>,
     task: Option<Task>,
@@ -384,6 +389,8 @@ impl Workbench {
 impl Default for Workbench {
     fn default() -> Self {
         Self {
+            review: None,
+            pending_review: None,
             region: Default::default(),
             inspection: None,
             task: None,
@@ -403,6 +410,10 @@ fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
     g.history.begin();
     g.history.current.solved = Some(Solved(mesh.clone()));
     g.history.commit();
+    scene.work.review = scene.work.pending_review.take().map(|mut review| {
+        review.revision = g.history.revision;
+        review
+    });
     scene.garment_points = mesh.positions.clone();
     scene.dirty = true;
 }
@@ -421,6 +432,7 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
         eprintln!("{}", result.summary);
     }
     if let Some(m) = result.mesh {
+        scene.work.pending_review = result.review;
         accept(scene, m);
     }
     Ok(())
@@ -452,6 +464,10 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
                             s.vertex = i;
                         }
                         if let Some(m) = out.mesh {
+                            work.pending_review = out.review.map(|mut review| {
+                                review.revision = rev;
+                                review
+                            });
                             s.garment_points = m.positions.clone();
                             s.dirty = true;
                             work.preview = Some((rev, m));
@@ -466,10 +482,14 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
     if work.inspection.as_ref().is_some_and(|p| p.revision != rev) {
         work.inspection = None;
     }
+    if work.review.as_ref().is_some_and(|r| r.revision != rev) {
+        work.review = None;
+    }
     if work.preview.as_ref().is_some_and(|(r, _)| *r != rev)
         || g.history.preview()
         || s.clip.is_some()
     {
+        work.pending_review = None;
         if work.preview.take().is_some() && s.clip.is_none() {
             s.garment_points = g.positions();
             s.dirty = true;
@@ -508,6 +528,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             no = ui.button("Discard").clicked();
         });
         if no {
+            work.pending_review = None;
             work.preview = None;
             work.status.clear();
             s.garment_points = g.positions();

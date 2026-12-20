@@ -16,6 +16,7 @@ mod region;
 mod scan;
 mod scene;
 mod sizes;
+mod transfer_review;
 mod viewport;
 use ad_interchange::{Error, Result};
 use ad_project::catalog::{self, Card, Origin};
@@ -185,6 +186,7 @@ fn main() -> eframe::Result {
     } else {
         None
     };
+    let review_weights = args.next_if(|s| s == "--review-weights").is_some();
     let clip = if args.next_if(|s| s == "--clip").is_some() {
         args.next()
     } else {
@@ -525,6 +527,15 @@ fn main() -> eframe::Result {
                 scene.seek(frame_index)?;
                 app.camera = scene.camera();
             }
+            if review_weights {
+                let s = app.scene.as_mut().ok_or("Select a scene")?;
+                let review=s.work.review.as_mut().ok_or("Use --review-weights immediately after --transfer without saving a new project.")?;
+                if review.revision != s.edit.as_ref().ok_or("Missing garment")?.history.revision {
+                    return Err("The weights need a new transfer for this revision.".into());
+                }
+                review.visible = true;
+                s.vertex = review.first().unwrap_or(0);
+            }
             if show_mask {
                 app.scene
                     .as_mut()
@@ -839,6 +850,7 @@ impl Editor {
                 return;
             }
             author::controls(ui, s);
+            transfer_review::controls(ui, s);
             self.repair
                 .controls(ui, s, &mut self.camera, &mut self.marker);
             if !self.playing {
@@ -1102,6 +1114,7 @@ impl Editor {
             }
         }
         if s.dirty
+            || self.renderer.showing_transfer != transfer_review::active(s).is_some()
             || self.renderer.showing_hits != s.audit.hits(s).is_some()
             || self.renderer.showing_winding == diagnostics::preview(s).is_empty()
         {

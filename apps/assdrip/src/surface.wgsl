@@ -91,7 +91,10 @@ struct Vertex {
     }
     rgb = mix(rgb, vec3f(1., 0.61, 0.09), 0.72 * sqrt(max(in.overlay.z, 0.)));
     rgb = mix(rgb, vec3f(0.34, 0.74, 1.), smoothstep(0.18, 0.92, in.overlay.y) * 0.93);
-    if in.overlay.z < -1.5 {
+    if in.overlay.x < -2. {
+        let source = mix(vec3f(0.13,0.25,0.78),vec3f(0.05,0.82,0.59),in.overlay.y);
+        rgb = mix(source,vec3f(1.,0.31,0.046),in.overlay.z) * (0.62 + 0.38 * abs(face.z));
+    } else if in.overlay.z < -1.5 {
         rgb = vec3f(0.58,0.12,1.) * (0.65 + 0.35 * abs(face.z));
     } else if in.overlay.z < -0.5 {
         rgb = vec3f(1.,0.035,0.072) * (0.76 + 0.24 * abs(face.z));

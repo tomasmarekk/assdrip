@@ -145,6 +145,8 @@ fn separate_lining_requires_explicit_outer_panel() {
     assert!(matches!(tx(&[]), Err(Failure::Unassigned(_))));
     assert!(matches!(tx(&[(3, 4)]), Err(Failure::InvalidInput)));
     let out = tx(&[(3, 0)]).unwrap();
+    assert!(out.interpolated.is_empty());
+    assert_eq!(out.linked, [3, 4, 5]);
     for i in 0..3 {
         assert_eq!(out.skin.at(VertexId(i)), out.skin.at(VertexId(i + 3)));
     }

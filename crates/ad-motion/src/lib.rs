@@ -16,6 +16,8 @@ pub struct Transfer {
     pub skin: Skin,
     pub samples: Vec<Hit>,
     pub interpolated: Vec<usize>,
+    /// Points projected onto the explicitly selected outer panel.
+    pub linked: Vec<usize>,
     pub loss: Vec<(usize, f64)>,
 }
 
@@ -172,7 +174,8 @@ pub fn transfer(
     let graph = Topology::build(garment);
     let n = normals(&garment.faces, &garment.positions);
     let mut samples = vec![];
-    let mut interpolated = vec![];
+    let mut missing = vec![false; garment.positions.len()];
+    let mut linked = vec![];
     let mut weights = vec![];
     if !options.distance_m.is_finite() || options.distance_m <= 0. {
         return Err(Failure::InvalidInput);
@@ -193,7 +196,7 @@ pub fn transfer(
         {
             sample(body, hit)?
         } else {
-            interpolated.push(i);
+            missing[i] = true;
             Weights::new()
         };
         samples.push(hit);
@@ -245,6 +248,10 @@ pub fn transfer(
                         }
                     }
                 }
+                missing[i] = row.is_empty();
+                if !missing[i] {
+                    linked.push(i);
+                }
                 weights[i] = row;
             }
         }
@@ -267,7 +274,12 @@ pub fn transfer(
     Ok(Transfer {
         skin,
         samples,
-        interpolated,
+        interpolated: missing
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, m)| m.then_some(i))
+            .collect(),
+        linked,
         loss,
     })
 }

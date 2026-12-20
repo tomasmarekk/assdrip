@@ -19,6 +19,13 @@ enum Tool {
     Thaw,
     Paint,
 }
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Target,
+    Add,
+    Subtract,
+    Smooth,
+}
 struct Stroke {
     patch: Patch,
     start: Pos2,
@@ -37,6 +44,7 @@ pub struct Brushes {
     bone: usize,
     filter: String,
     weight: f64,
+    mode: Paint,
     stroke: Option<Stroke>,
     status: String,
 }
@@ -44,6 +52,7 @@ impl Default for Brushes {
     fn default() -> Self {
         Self {
             tool: Tool::Orbit,
+            mode: Paint::Target,
             paused_edit: false,
             radius_mm: 20.,
             strength: 0.5,
@@ -118,6 +127,14 @@ fn weight_at(m: &Mesh, i: usize, bone: BoneId) -> f64 {
         .map_or(0., |w| f64::from(w.weight))
 }
 fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> Result<String> {
+    paint_patch(s, b, sample, None)
+}
+fn paint_patch(
+    s: &mut Scene,
+    b: &Brushes,
+    sample: &BTreeMap<usize, (f64, bool)>,
+    patch: Option<&Patch>,
+) -> Result<String> {
     let current = s.garment().unwrap();
     let layout = &s.edit.as_ref().unwrap().history.current;
     let locked = lock_table(
@@ -126,6 +143,38 @@ fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> R
         current.skin.bones,
     )
     .map_err(|_| error("Incompatible locks"))?;
+    let active = s.selection().unwrap_or(0..current.faces.len());
+    if b.mode == Paint::Smooth {
+        let built;
+        let patch = if let Some(patch) = patch {
+            patch
+        } else {
+            built = Patch::new(&current.faces[active], &current.positions);
+            &built
+        };
+        let factors = sample
+            .iter()
+            .filter(|(i, _)| !layout.frozen.contains(*i))
+            .map(|(&i, &(falloff, _))| (i, falloff * b.weight))
+            .collect();
+        let skin =
+            ad_motion::paint::smooth(&current.skin, patch, &locked, &factors, max_influences(s))
+                .map_err(|_| error("Smoothing would violate a lock or influence limit."))?;
+        let changed = factors
+            .keys()
+            .filter(|&&i| skin.at(VertexId(i as u32)) != current.skin.at(VertexId(i as u32)))
+            .count();
+        if changed == 0 {
+            return Ok("No editable weights changed.".into());
+        }
+        let mut next = current.clone();
+        next.skin = skin;
+        ad_interchange::validate_mesh(&next)?;
+        commit(s, next);
+        return Ok(format!(
+            "Smoothed {changed} vertices. Preview the clip again."
+        ));
+    }
     let bone = BoneId(b.bone as u32);
     let mut changes = Locks::new();
     for (&i, &(falloff, _)) in sample {
@@ -133,7 +182,12 @@ fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> R
             continue;
         }
         let old = weight_at(current, i, bone);
-        let x = old + (b.weight - old) * falloff;
+        let x = match b.mode {
+            Paint::Target => old + (b.weight - old) * falloff,
+            Paint::Add => (old + b.weight * falloff).min(1.),
+            Paint::Subtract => (old - b.weight * falloff).max(0.),
+            Paint::Smooth => unreachable!(),
+        };
         if (x - old).abs() > 1e-8 {
             changes.insert(i, [(bone, x)].into());
         }
@@ -144,6 +198,9 @@ fn paint(s: &mut Scene, b: &Brushes, sample: &BTreeMap<usize, (f64, bool)>) -> R
     let skin = correct(&current.skin, &locked, &changes, max_influences(s)).map_err(|_| {
         error("Cannot normalize this stroke. Add another influence or unlock the vertex.")
     })?;
+    if skin == current.skin {
+        return Ok("No editable weights changed.".into());
+    }
     let mut next = current.clone();
     next.skin = skin;
     ad_interchange::validate_mesh(&next)?;
@@ -288,9 +345,23 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             let i = s.vertex;
             let value = weight_at(s.garment().unwrap(), i, BoneId(b.bone as u32));
             ui.label(format!("V{i}   ·   {:.2} %", 100. * value));
+            ui.horizontal_wrapped(|ui|{
+                ui.selectable_value(&mut b.mode,Paint::Target,"Set");
+                ui.selectable_value(&mut b.mode,Paint::Add,"Add");
+                ui.selectable_value(&mut b.mode,Paint::Subtract,"Subtract");
+                ui.selectable_value(&mut b.mode,Paint::Smooth,"Smooth");
+            });
+            let label=match b.mode{
+                Paint::Target=>"Target",
+                Paint::Smooth=>{
+                    ui.weak("Blend all unlocked weights with connected neighbors. The selected bone controls the color only.");
+                    "Strength"
+                },
+                _=>"Amount",
+            };
             ui.add(
                 egui::Slider::new(&mut b.weight, 0.0..=1.)
-                    .text("Target")
+                    .text(label)
                     .max_decimals(4),
             );
             let h = &mut s.edit.as_mut().unwrap().history;
@@ -322,7 +393,7 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
             }
             if ui
                 .add_enabled(
-                    index.is_none(),
+                    (index.is_none() || b.mode==Paint::Smooth) && !h.current.frozen.contains(&i),
                     egui::Button::new("Apply to selected vertex"),
                 )
                 .clicked()
@@ -408,7 +479,7 @@ fn finish(s: &mut Scene, b: &Brushes, stroke: Stroke) -> Result<String> {
         return Ok("No vertices in range. Increase the radius.".into());
     }
     if b.tool == Tool::Paint {
-        return paint(s, b, &stroke.samples);
+        return paint_patch(s, b, &stroke.samples, Some(&stroke.patch));
     }
     let g = s.edit.as_mut().unwrap();
     if matches!(b.tool, Tool::Freeze | Tool::Thaw) {
@@ -836,6 +907,69 @@ mod tests {
         loaded.brushes.paused_edit = true;
         loaded.seek(0)?;
         assert!(!loaded.brushes.posing());
+        Ok(())
+    }
+    #[test]
+    fn add_subtract_and_smooth_use_falloff_and_one_undo_without_moving_points() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut s = Scene::import(&root.join("vest.obj"), Some(p))?;
+        author::batch(
+            &mut s,
+            author::Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        let i = (0..s.garment_points.len())
+            .find(|&i| {
+                let w = weight_at(s.garment().unwrap(), i, BoneId(0));
+                (0.25..0.75).contains(&w)
+            })
+            .unwrap();
+        let original = s.garment().unwrap().clone();
+        let w = weight_at(&original, i, BoneId(0));
+        let sample = [(i, (0.5, false))].into();
+        let mut brush = Brushes {
+            weight: 0.25,
+            mode: Paint::Add,
+            ..Default::default()
+        };
+        paint(&mut s, &brush, &sample)?;
+        assert!((weight_at(s.garment().unwrap(), i, BoneId(0)) - w - 0.125).abs() < 1e-6);
+        brush.mode = Paint::Subtract;
+        paint(&mut s, &brush, &sample)?;
+        assert!((weight_at(s.garment().unwrap(), i, BoneId(0)) - w).abs() < 1e-6);
+        brush.mode = Paint::Target;
+        brush.weight = 0.9375;
+        paint(&mut s, &brush, &[(i, (1., false))].into())?;
+        let frozen = (i + 1) % original.positions.len();
+        s.edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .frozen
+            .insert(frozen);
+        let before = s.snapshot().unwrap();
+        brush.mode = Paint::Smooth;
+        brush.weight = 0.5;
+        paint(
+            &mut s,
+            &brush,
+            &[(i, (1., false)), (frozen, (1., false))].into(),
+        )?;
+        let mesh = s.garment().unwrap();
+        assert!(weight_at(mesh, i, BoneId(0)) < 0.9375);
+        assert_eq!(mesh.positions, original.positions);
+        assert_eq!(
+            mesh.skin.at(VertexId(frozen as u32)),
+            original.skin.at(VertexId(frozen as u32))
+        );
+        assert_eq!(s.snapshot().unwrap().revision.0, before.revision.0 + 1);
+        s.edit.as_mut().unwrap().history.undo();
+        assert_eq!(s.snapshot().unwrap().layout, before.layout);
         Ok(())
     }
     #[test]
