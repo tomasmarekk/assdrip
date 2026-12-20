@@ -1,0 +1,28 @@
+{
+  "name": "assdrip-studio",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc --noEmit && vite build",
+    "dev": "vite --host 127.0.0.1"
+  },
+  "dependencies": {
+    "@fontsource-variable/public-sans": "^5.2.0",
+    "@heroui/react": "3.2.9",
+    "@heroui/styles": "3.2.9",
+    "@tauri-apps/api": "^2.13.0",
+    "lucide-react": "latest",
+    "react": "^19.2",
+    "react-dom": "^19.2",
+    "three": "^0.182.0"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1",
+    "@types/three": "^0.182.0",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "tailwindcss": "^4.1",
+    "vite": "^7.3.0",
+    "typescript": "^5.9.3"
+  }
+}

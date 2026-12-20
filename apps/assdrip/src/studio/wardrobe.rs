@@ -1,0 +1,377 @@
+use super::*;
+use ad_interchange::{check_entry, load_clip, read_metadata};
+use ad_project::storage::{DOCUMENT, Directory, new_item_id};
+use std::io::Write;
+
+pub(super) struct Piece {
+    pub id: String,
+    pub scene: Scene,
+    pub name: String,
+    pub visible: bool,
+}
+impl Piece {
+    pub fn edit(&self) -> &crate::scene::Garment {
+        self.scene
+            .edit
+            .as_ref()
+            .expect("piece always owns an editable garment")
+    }
+    pub fn new(mut scene: Scene) -> Result<Self> {
+        let edit = scene
+            .edit
+            .as_ref()
+            .ok_or_else(|| invalid("Open an editable garment or an AssDrip project."))?;
+        let name = Path::new(&edit.filename)
+            .file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_string();
+        let visible = scene.garment_visible;
+        scene.clip = None;
+        scene.seek(0)?;
+        Ok(Self {
+            id: new_item_id(),
+            name,
+            visible,
+            scene,
+        })
+    }
+}
+#[derive(Default)]
+pub(super) struct Wardrobe {
+    pub pieces: Vec<Piece>,
+    pub profile: Option<Arc<Profile>>,
+    pub clip: Option<Arc<Clip>>,
+    pub name: String,
+    pub dirty: bool,
+    pub file: Option<PathBuf>,
+    pub saved_hash: Option<String>,
+}
+pub(super) fn profile_name(p: &Profile) -> String {
+    p.meta["source_mesh"]
+        .as_str()
+        .unwrap_or("Body")
+        .rsplit('/')
+        .next()
+        .unwrap_or("Body")
+        .split('.')
+        .next()
+        .unwrap_or("Body")
+        .trim_start_matches("MH_")
+        .trim_end_matches("_FullBody")
+        .to_owned()
+}
+impl Wardrobe {
+    pub fn get(&self, id: &str) -> Result<&Piece> {
+        self.pieces
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or_else(|| invalid("Select a garment."))
+    }
+    pub fn get_mut(&mut self, id: &str) -> Result<&mut Piece> {
+        self.pieces
+            .iter_mut()
+            .find(|p| p.id == id)
+            .ok_or_else(|| invalid("Select a garment."))
+    }
+    pub fn from_profile(p: Profile, name: String) -> Self {
+        Self {
+            profile: Some(Arc::new(p)),
+            name,
+            ..Self::default()
+        }
+    }
+    pub fn attach_clip(&mut self, clip: Option<Arc<Clip>>) {
+        for piece in &mut self.pieces {
+            piece.scene.edit.as_mut().unwrap().linked_clip = clip.clone();
+        }
+        self.clip = clip;
+    }
+    pub fn add(&mut self, scene: Scene) -> Result<()> {
+        let mut piece = Piece::new(scene)?;
+        let p = &piece.scene.profile;
+        if let (Some(a), Some(b)) = (&self.profile, p)
+            && a.hash != b.hash
+        {
+            return Err(invalid(
+                "That garment was fitted to another body. Open it separately and resize a copy first.",
+            ));
+        }
+        if self.profile.is_none()
+            && let Some(p) = p
+        {
+            self.name = profile_name(p);
+            self.profile = Some(p.clone());
+            for other in &mut self.pieces {
+                other.scene.profile = self.profile.clone()
+            }
+        }
+        piece.scene.profile = self.profile.clone();
+        if self.clip.is_none() {
+            self.attach_clip(piece.edit().linked_clip.clone());
+        }
+        piece.scene.edit.as_mut().unwrap().linked_clip = self.clip.clone();
+        self.pieces.push(piece);
+        self.dirty = true;
+        Ok(())
+    }
+    pub fn switch(
+        &mut self,
+        p: Profile,
+        name: String,
+        distance: f64,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        if self.profile.as_ref().is_some_and(|old| old.hash == p.hash) {
+            self.name = name;
+            return Ok(());
+        }
+        let root = catalog::library()?;
+        let entries = motion::list(&root, &p)?;
+        let same = entries
+            .iter()
+            .find(|e| self.clip.as_ref().is_some_and(|c| e.name == c.id.0));
+        let clip = same
+            .or(entries.first())
+            .map(|e| load_clip(&e.path, &p).map(Arc::new))
+            .transpose()?;
+        let profile = Arc::new(p);
+        let mut layouts = Vec::new();
+        if let Some(base) = &self.profile {
+            let surface = ad_geometry::Surface::build(&base.body, stop).map_err(author::failure)?;
+            for piece in &self.pieces {
+                let mut snap = piece
+                    .scene
+                    .snapshot()
+                    .ok_or_else(|| invalid("Finish the current edit first."))?;
+                if snap
+                    .layout
+                    .solved
+                    .as_ref()
+                    .is_some_and(|m| m.0.skin.bones > 0)
+                {
+                    if !ad_geometry::resize::matching_surface(&base.body, &profile.body)
+                        || base.rig.0.iter().map(|b| (&b.name, b.parent)).ne(profile
+                            .rig
+                            .0
+                            .iter()
+                            .map(|b| (&b.name, b.parent)))
+                    {
+                        return Err(invalid(
+                            "Different body topology or bone order. The current wardrobe is unchanged.",
+                        ));
+                    }
+                    snap.profile = Some(profile.clone());
+                    snap.clip = clip.clone();
+                    author::fit_size(
+                        piece.edit().draft.clone(),
+                        &surface,
+                        &mut snap,
+                        distance,
+                        stop,
+                    )?;
+                } else {
+                    snap.layout.solved = None;
+                    snap.layout.weight_locks.clear();
+                    snap.layout.body_mask.clear();
+                }
+                snap.layout.pose.clear();
+                layouts.push(snap.layout);
+            }
+        }
+        if stop.load(Ordering::Relaxed) {
+            return Err(invalid("Body change cancelled."));
+        }
+        self.name = name;
+        self.profile = Some(profile);
+        for (i, piece) in self.pieces.iter_mut().enumerate() {
+            let h = &mut piece.scene.edit.as_mut().unwrap().history;
+            if let Some(layout) = layouts.get(i) {
+                *h = ad_project::edit::History::new(
+                    layout.clone(),
+                    ad_domain::Revision(h.revision.0 + 1),
+                );
+            }
+            piece.scene.profile = self.profile.clone();
+            piece.scene.seek(0)?;
+        }
+        self.attach_clip(clip);
+        self.dirty = true;
+        self.file = None;
+        self.saved_hash = None;
+        Ok(())
+    }
+    pub fn open(path: &Path) -> Result<Self> {
+        let mut out = Self::default();
+        if !path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("adwardrobe"))
+        {
+            let scene = Scene::open(path)?;
+            if scene.edit.is_some() {
+                out.add(scene)?;
+            } else if let Some(p) = scene.profile {
+                out.name = profile_name(&p);
+                out.profile = Some(p);
+            } else {
+                return Err(invalid("Choose an AssDrip project, garment or profile."));
+            }
+            out.dirty = Scene::is_garment(path);
+            return Ok(out);
+        }
+        check_entry(path)?;
+        let doc = read_metadata(path)?;
+        let rows = doc["pieces"]
+            .as_array()
+            .ok_or_else(|| invalid("Invalid wardrobe."))?;
+        let rev = doc["revision"].as_str().unwrap_or_default();
+        if doc["format"] != "assdrip.wardrobe/1"
+            || rev.len() != 32
+            || !rev.bytes().all(|b| b.is_ascii_hexdigit())
+            || rows.len() > 10000
+        {
+            return Err(invalid("Invalid wardrobe revision."));
+        }
+        let root = path.parent().unwrap().join(rev);
+        check_entry(&root)?;
+        for (i, row) in rows.iter().enumerate() {
+            let dir = root.join(i.to_string());
+            check_entry(&dir)?;
+            let project = dir.join(DOCUMENT);
+            check_entry(&project)?;
+            if row["hash"] != ad_interchange::sha256(&std::fs::read(&project)?) {
+                return Err(invalid("A saved garment changed outside this wardrobe."));
+            }
+            let s = Scene::open(&project)?;
+            out.add(s)?;
+            let last = out.pieces.last_mut().unwrap();
+            last.name = row["name"]
+                .as_str()
+                .ok_or_else(|| invalid("Invalid item name"))?
+                .to_owned();
+        }
+        if rows.is_empty()
+            && let Some(hash) = doc["profile"].as_str()
+        {
+            let library = catalog::library()?;
+            let card = catalog::list(&library)?
+                .into_iter()
+                .find(|c| c.hash == hash)
+                .ok_or_else(|| invalid("Reconnect the body profile for this empty wardrobe."))?;
+            out.profile = Some(Arc::new(catalog::reopen(&library, &card)?));
+        }
+        if doc["profile"] != json!(out.profile.as_ref().map(|p| &p.hash)) {
+            return Err(invalid("Wardrobe profile mismatch."));
+        }
+        out.name = doc["name"].as_str().unwrap_or_default().to_owned();
+        out.dirty = false;
+        out.file = Some(path.to_owned());
+        out.saved_hash = Some(ad_interchange::sha256(&std::fs::read(path)?));
+        Ok(out)
+    }
+    pub fn save(&mut self, folder: Option<&Path>, stop: &AtomicBool) -> Result<PathBuf> {
+        let file = if let Some(dir) = folder {
+            std::fs::create_dir(dir)?;
+            dir.join("wardrobe.adwardrobe")
+        } else {
+            self.file
+                .clone()
+                .ok_or_else(|| invalid("Choose a new wardrobe folder."))?
+        };
+        let root = file
+            .parent()
+            .ok_or_else(|| invalid("Missing wardrobe folder"))?;
+        check_entry(root)?;
+        let _lock = Directory::open(root)?;
+        let rev = new_item_id();
+        let stage = tempfile::Builder::new()
+            .prefix("writing-")
+            .tempdir_in(root)?;
+        let mut rows = vec![];
+        for (i, piece) in self.pieces.iter().enumerate() {
+            if stop.load(Ordering::Relaxed) {
+                return Err(invalid("Save cancelled."));
+            }
+            let mut s = piece
+                .scene
+                .snapshot()
+                .ok_or_else(|| invalid("Finish edits before saving."))?;
+            s.visible = piece.visible;
+            let dir = Directory::create(&stage.path().join(i.to_string()))?;
+            let project = dir.save(&s, false)?;
+            rows.push(
+                json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)}),
+            );
+        }
+        let doc = json!({"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
+            "profile":self.profile.as_ref().map(|p|&p.hash),"pieces":rows});
+        let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
+        let mut manifest = tempfile::NamedTempFile::new_in(root)?;
+        manifest.write_all(&data)?;
+        manifest.as_file().sync_all()?;
+        if folder.is_none() {
+            check_entry(&file)?;
+            if Some(ad_interchange::sha256(&std::fs::read(&file)?)) != self.saved_hash {
+                return Err(invalid(
+                    "This wardrobe changed on disk. Save a separate copy.",
+                ));
+            }
+        }
+        std::fs::rename(stage.path(), root.join(&rev))?;
+        if folder.is_none() {
+            manifest.persist(&file).map_err(invalid)?;
+        } else {
+            manifest.persist_noclobber(&file).map_err(invalid)?;
+        }
+        self.file = Some(file.clone());
+        self.saved_hash = Some(ad_interchange::sha256(&data));
+        self.dirty = false;
+        Ok(file)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn vest() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/fixed/data/vest.obj")
+    }
+    #[test]
+    fn wardrobe_roundtrip_visibility_order_and_revision_conflict() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("Černý šatník");
+        let mut w = Wardrobe::default();
+        for i in 0..3 {
+            w.add(Scene::import(&vest(), None)?)?;
+            let piece = &mut w.pieces[i];
+            piece.name = format!("Layer {i}");
+            piece.visible = i != 1;
+        }
+        let stop = AtomicBool::new(false);
+        let path = w.save(Some(&root), &stop)?;
+        let mut a = Wardrobe::open(&path)?;
+        let mut b = Wardrobe::open(&path)?;
+        assert_eq!(a.pieces.len(), 3);
+        assert!(a.pieces[0].visible && !a.pieces[1].visible && a.pieces[2].visible);
+        assert_eq!(a.pieces[1].name, "Layer 1");
+        a.pieces.remove(1);
+        assert!(a.save(None, &AtomicBool::new(true)).is_err());
+        assert_eq!(Wardrobe::open(&path)?.pieces.len(), 3);
+        a.save(None, &stop)?;
+        assert!(b.save(None, &stop).is_err());
+        assert_eq!(Wardrobe::open(&path)?.pieces[1].name, "Layer 2");
+        Ok(())
+    }
+    #[test]
+    fn invalid_manifest_cannot_escape_the_wardrobe_directory() -> Result<()> {
+        let d = tempfile::tempdir()?;
+        let p = d.path().join("wardrobe.adwardrobe");
+        std::fs::write(
+            &p,
+            r#"{"format":"assdrip.wardrobe/1","revision":"../other","pieces":[]}"#,
+        )?;
+        assert!(Wardrobe::open(&p).is_err());
+        Ok(())
+    }
+}

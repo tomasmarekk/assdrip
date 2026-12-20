@@ -458,24 +458,29 @@ fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
     scene.dirty = true;
 }
 pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
+    let message = apply(scene, op, &AtomicBool::new(false))?;
+    if !message.is_empty() {
+        eprintln!("{message}");
+    }
+    Ok(())
+}
+pub fn apply(scene: &mut Scene, op: Operation, stop: &AtomicBool) -> Result<String> {
     let edit = scene
         .edit
         .as_ref()
         .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
-    let result = Request::new(edit, scene.profile.clone(), op).run(&AtomicBool::new(false))?;
+    let result = Request::new(edit, scene.profile.clone(), op).run(stop)?;
     if let Some(report) = result.findings {
         scene.work.inspection = Some(crate::diagnostics::Panel::new(
             edit.history.revision,
             report,
         ));
-    } else {
-        eprintln!("{}", result.summary);
     }
     if let Some(m) = result.mesh {
         scene.work.pending_review = result.review;
         accept(scene, m);
     }
-    Ok(())
+    Ok(result.summary)
 }
 pub fn controls(ui: &mut Ui, s: &mut Scene) {
     let Some(g) = s.edit.as_mut() else { return };

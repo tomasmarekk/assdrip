@@ -1,0 +1,730 @@
+import { createRoot } from "react-dom/client";
+import { useEffect, useRef, useState } from "react";
+import { Button, Chip, Input, Label, Spinner, TextField } from "@heroui/react";
+import {
+  Activity,
+  Box,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Eye,
+  EyeOff,
+  FilePlus2,
+  FolderOpen,
+  Focus,
+  Grid2x2,
+  Layers3,
+  Maximize2,
+  Plus,
+  Redo2,
+  Save,
+  Shirt,
+  SlidersHorizontal,
+  Sun,
+  Trash2,
+  Undo2,
+  UserRound,
+  X,
+} from "lucide-react";
+import { getCurrentWindow } from "@tauri-apps/api/window";
+import {
+  cancel,
+  pick,
+  progress,
+  send,
+  type Action,
+  type Session,
+  type Project,
+  type Inventory,
+  type Report,
+} from "./api";
+import { Viewport } from "./viewport";
+import { Dialog, Inspector, Timeline, Tool, Range } from "./controls";
+import { Projects } from "./projects";
+import "./style.css";
+
+type Panel = "unreal" | "body" | "clips" | "new" | "discard" | "remove" | null;
+const jobs: Record<string, string> = {
+  index: "Reading Unreal assets in a temporary project",
+  start: "Opening your workspace",
+  scan: "Checking motion",
+  solve: "Processing the garment",
+  switch: "Fitting the wardrobe to another body",
+  importCaptures: "Importing bodies and motion",
+  save: "Saving your wardrobe",
+};
+function App() {
+  const [data, setData] = useState<Session>(),
+    [selected, select] = useState(""),
+    [panel, show] = useState<Panel>(null);
+  const [error, warn] = useState(""),
+    [note, notify] = useState(""),
+    [busy, setBusy] = useState(""),
+    [amount, count] = useState(0);
+  const [source, setSource] = useState<Project>(),
+    [inventory, setInventory] = useState<Inventory>();
+  const [scan, setScan] = useState<{ id: unknown; value: Report }>();
+  const [query, filter] = useState(""),
+    [name, setName] = useState("");
+  const [body, reveal] = useState(true),
+    [grid, toggleGrid] = useState(false),
+    [wire, toggleWire] = useState(false),
+    [light, expose] = useState(2.2),
+    [settings, adjust] = useState(false);
+  const [view, setView] = useState<Viewport>();
+  const canvas = useRef<HTMLCanvasElement>(null),
+    running = useRef(false),
+    pending = useRef<() => void>(() => {});
+  const item = data?.pieces.find((p) => p.id === selected);
+  const refs = useRef({ data, selected, view, panel });
+  refs.current = { data, selected, view, panel };
+  async function run(action: Action, viewport = view) {
+    if (running.current) return;
+    warn("");
+    notify("");
+    setBusy(action.type);
+    count(0);
+    running.current = true;
+    const before = refs.current;
+    try {
+      let current = await send(action);
+      setData(current);
+      if (
+        action.type === "inspect" ||
+        (action.type === "start" && current.result)
+      ) {
+        const project = current.result as Project;
+        setSource(project);
+        setInventory(undefined);
+        show("unreal");
+        if (project.installation) {
+          setBusy("index");
+          current = await send({
+            type: "index",
+            installation: project.installation,
+          });
+          setInventory(current.result as Inventory);
+        }
+      } else if (action.type === "index")
+        setInventory(current.result as Inventory);
+      else if (action.type === "scan")
+        setScan({ id: action.id, value: current.result as Report });
+      else if (!["show", "rename", "save"].includes(action.type))
+        setScan(undefined);
+      const next =
+        current.pieces.some((p) => p.id === before.selected) &&
+        action.type !== "add"
+          ? before.selected
+          : (current.pieces.at(-1)?.id ?? "");
+      select(next);
+      if (["new", "open", "add", "remove"].includes(action.type)) filter("");
+      if (current.message) notify(current.message);
+      if (
+        [
+          "new",
+          "open",
+          "add",
+          "switch",
+          "motion",
+          "importCaptures",
+          "remove",
+        ].includes(action.type)
+      )
+        show(null);
+      if (
+        ["place", "solve", "history", "switch", "new", "open"].includes(
+          action.type,
+        )
+      )
+        viewport?.seek(null);
+      await viewport?.sync(current);
+    } catch (e) {
+      warn(String(e));
+    } finally {
+      setBusy("");
+      running.current = false;
+    }
+  }
+  function guard(task: () => void) {
+    if (refs.current.data?.dirty) {
+      pending.current = task;
+      show("discard");
+    } else task();
+  }
+  function open(path: string) {
+    if (/\.uproject$/i.test(path))
+      void run({ type: "inspect", path }, refs.current.view);
+    else if (/\.(obj|fbx|glb|gltf)$/i.test(path))
+      void run({ type: "add", path }, refs.current.view);
+    else if (/\.json$/i.test(path))
+      void run({ type: "motion", path }, refs.current.view);
+    else guard(() => void run({ type: "open", path }, refs.current.view));
+  }
+  async function choose(kind: string) {
+    try {
+      const path = await pick(kind);
+      if (!path) return;
+      if (kind === "garment")
+        void run({ type: "add", path }, refs.current.view);
+      else open(path);
+    } catch (e) {
+      warn(String(e));
+    }
+  }
+  async function save(copy = false) {
+    const folder =
+      copy || !refs.current.data?.saved ? await pick("wardrobe") : null;
+    if (!folder && (copy || !refs.current.data?.saved)) return;
+    void run({ type: "save", folder }, refs.current.view);
+  }
+  function history(redo: boolean) {
+    const { selected: id, view } = refs.current;
+    if (id) void run({ type: "history", id, redo }, view);
+  }
+  useEffect(() => {
+    let viewport: Viewport;
+    try {
+      viewport = new Viewport(canvas.current!);
+    } catch (e) {
+      warn("Could not start GPU rendering. " + e);
+      return;
+    }
+    setView(viewport);
+    void run({ type: "start" }, viewport);
+    const win = getCurrentWindow();
+    const drag = win.onDragDropEvent((e) => {
+      if (e.payload.type === "drop" && e.payload.paths[0])
+        open(e.payload.paths[0]);
+    });
+    const close = win.onCloseRequested((e) => {
+      e.preventDefault();
+      if (running.current) {
+        warn("Finish or cancel the current task before closing.");
+        return;
+      }
+      guard(() => void win.destroy());
+    });
+    const keys = (e: KeyboardEvent) => {
+      if (
+        refs.current.panel ||
+        running.current ||
+        (e.target as HTMLElement)?.closest(
+          "input,textarea,[contenteditable=true]",
+        )
+      )
+        return;
+      if (e.code === "Space" && !(e.target as HTMLElement)?.closest("button")) {
+        e.preventDefault();
+        viewport.toggle();
+      }
+      if (e.code === "Home") viewport.frame();
+      if (e.key.toLowerCase() === "f") viewport.frame(refs.current.selected);
+      if (e.ctrlKey) {
+        if (e.key.toLowerCase() === "s") {
+          e.preventDefault();
+          void save(e.shiftKey);
+        }
+        if (e.key.toLowerCase() === "z") {
+          e.preventDefault();
+          history(e.shiftKey);
+        }
+        if (e.key.toLowerCase() === "o") {
+          e.preventDefault();
+          void choose("open");
+        }
+      }
+    };
+    window.addEventListener("keydown", keys);
+    return () => {
+      window.removeEventListener("keydown", keys);
+      void drag.then((f) => f());
+      void close.then((f) => f());
+      viewport.dispose();
+    };
+  }, []);
+  useEffect(() => {
+    view?.settings(body, grid, wire, light);
+  }, [body, grid, wire, light, view]);
+  useEffect(() => {
+    if (!busy) return;
+    const interval = setInterval(() => void progress().then(count), 500);
+    return () => clearInterval(interval);
+  }, [busy]);
+  const status = (
+    <>
+      {busy && (
+        <div className="notice row">
+          <Spinner size="sm" />
+          <span>
+            {jobs[busy] ?? "Working"}
+            {amount > 0 ? " · " + amount : ""}
+          </span>
+          {[
+            "index",
+            "scan",
+            "solve",
+            "switch",
+            "importCaptures",
+            "save",
+          ].includes(busy) && (
+            <Button size="sm" variant="tertiary" onPress={() => void cancel()}>
+              Cancel
+            </Button>
+          )}
+        </div>
+      )}
+      {(error || note) && (
+        <div className={"notice row " + (error ? "error" : "")} role="status">
+          <span>{error || note}</span>
+          <Tool
+            label="Dismiss"
+            onPress={() => {
+              warn("");
+              notify("");
+            }}
+          >
+            <X />
+          </Tool>
+        </div>
+      )}
+    </>
+  );
+  const cards = data?.cards ?? [];
+  const items = data?.pieces ?? [];
+  const shown = items.filter((p) =>
+    p.name.toLowerCase().includes(query.toLowerCase()),
+  );
+  const title = data?.name || "Untitled";
+  return (
+    <main className="editor">
+      <header>
+        <div className="brand">
+          <svg width="26" height="26" viewBox="0 0 128 128" aria-hidden="true">
+            <path
+              fill="currentColor"
+              d="M17 103L58 22H75L112 103H90L65 49L39 103Z"
+            />
+            <circle fill="currentColor" cx="65" cy="94" r="9" />
+          </svg>
+          AssDrip
+        </div>
+        <div className="row gap">
+          <Tool label="New character" onPress={() => show("new")}>
+            <FilePlus2 />
+          </Tool>
+          <Tool
+            label="Open wardrobe or Unreal project (Ctrl+O)"
+            onPress={() => void choose("open")}
+          >
+            <FolderOpen />
+          </Tool>
+          <Tool label="Save wardrobe (Ctrl+S)" onPress={() => void save()}>
+            <Save />
+          </Tool>
+          <Tool label="Save a copy" onPress={() => void save(true)}>
+            <Copy />
+          </Tool>
+        </div>
+        <div className="divider" />
+        <div className="row gap">
+          <Tool label="Undo" disabled={!item} onPress={() => history(false)}>
+            <Undo2 />
+          </Tool>
+          <Tool label="Redo" disabled={!item} onPress={() => history(true)}>
+            <Redo2 />
+          </Tool>
+        </div>
+        <div className="crumb">
+          <span>Wardrobe</span>
+          <ChevronRight />
+          {title}
+          {data?.dirty && <i aria-label="Unsaved changes" />}
+        </div>
+        <div className="spacer" />
+        <Button size="sm" variant="secondary" onPress={() => show("unreal")}>
+          <Box />
+          Unreal Engine
+        </Button>
+        <Button size="sm" onPress={() => void choose("garment")}>
+          <Plus />
+          Add garment
+        </Button>
+      </header>
+      <aside className="left">
+        <div className="section">
+          <div className="row between">
+            <h2>Character</h2>
+            <Tool label="New character" onPress={() => show("new")}>
+              <Plus />
+            </Tool>
+          </div>
+          <Button
+            className="person"
+            variant="tertiary"
+            onPress={() => show("body")}
+          >
+            <div className="portrait">
+              <UserRound />
+            </div>
+            <div className="grow">
+              <strong>{data?.profile ? title : "Choose a body"}</strong>
+              <small>
+                {data?.profile
+                  ? "MetaHuman · " + data.profile.name
+                  : "Open body library"}
+              </small>
+            </div>
+            <ChevronDown />
+          </Button>
+          <div className="row between">
+            <span className="row subtle">
+              <UserRound />
+              Full Body
+            </span>
+            <Tool
+              label={body ? "Hide body" : "Show body"}
+              onPress={() => reveal(!body)}
+            >
+              {body ? <Eye /> : <EyeOff />}
+            </Tool>
+          </div>
+        </div>
+        <div className="section shelf">
+          <div className="row between">
+            <h2>
+              Wardrobe <span className="quantity">{items.length}</span>
+            </h2>
+            <Tool label="Add garment" onPress={() => void choose("garment")}>
+              <Plus />
+            </Tool>
+          </div>
+          {items.length > 4 && (
+            <TextField
+              value={query}
+              onChange={filter}
+              aria-label="Search wardrobe"
+            >
+              <Input placeholder="Search wardrobe" />
+            </TextField>
+          )}
+          <div className="pieces">
+            {shown.map((p) => (
+              <div
+                key={p.id}
+                className={"layer row " + (p.id === selected ? "selected" : "")}
+              >
+                <Button
+                  className="layer-main"
+                  variant="ghost"
+                  onPress={() => select(p.id)}
+                >
+                  <Shirt
+                    style={{
+                      fill: p.materials.length
+                        ? "color(srgb-linear " +
+                          p.materials[0].color.join(" ") +
+                          ")"
+                        : "transparent",
+                    }}
+                  />
+                  <div className="grow">
+                    <strong>{p.name}</strong>
+                    <small>
+                      {p.weighted ? "Weighted" : p.fit ? "Fitted" : "Imported"}
+                    </small>
+                  </div>
+                </Button>
+                <Tool
+                  label={(p.visible ? "Hide " : "Show ") + p.name}
+                  onPress={() =>
+                    void run({ type: "show", id: p.id, visible: !p.visible })
+                  }
+                >
+                  {p.visible ? <Eye /> : <EyeOff />}
+                </Tool>
+              </div>
+            ))}
+            {!items.length && (
+              <div className="empty">
+                <Shirt />
+                <strong>Dress your character</strong>
+                <small>
+                  Drop an OBJ, FBX, glTF or GLB here to get started.
+                </small>
+                <Button
+                  variant="secondary"
+                  size="sm"
+                  onPress={() => void choose("garment")}
+                >
+                  Choose a garment
+                </Button>
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="leftBottom">
+          <Button variant="ghost" size="sm" onPress={() => show("clips")}>
+            <Activity />
+            Motion library
+            <ChevronRight />
+          </Button>
+        </div>
+      </aside>
+      <section className="stage">
+        <canvas ref={canvas} aria-label="Garment fitting viewport" />
+        <div className="camera">
+          <Tool label="Frame character (Home)" onPress={() => view?.frame()}>
+            <Maximize2 />
+          </Tool>
+          <Tool
+            label="Frame selection (F)"
+            disabled={!item}
+            onPress={() => view?.frame(selected)}
+          >
+            <Focus />
+          </Tool>
+          <Tool
+            label="Ground grid"
+            active={grid}
+            onPress={() => toggleGrid(!grid)}
+          >
+            <Grid2x2 />
+          </Tool>
+          <Tool
+            label="Wireframe"
+            active={wire}
+            onPress={() => toggleWire(!wire)}
+          >
+            <Layers3 />
+          </Tool>
+          <Tool
+            label="Lighting"
+            active={settings}
+            onPress={() => adjust(!settings)}
+          >
+            <Sun />
+          </Tool>
+        </div>
+        {settings && (
+          <div className="lighting">
+            <small>Key light</small>
+            <Range
+              value={light}
+              min={0}
+              max={5}
+              step={0.1}
+              change={expose}
+              label="Key light"
+            />
+          </div>
+        )}
+        {!data?.profile && !items.length && !busy && (
+          <div className="onboard">
+            <h1>Start a wardrobe</h1>
+            <p>
+              Choose a MetaHuman, open an Unreal project or drop a garment into
+              the viewport.
+            </p>
+            <div className="row">
+              <Button onPress={() => show("new")}>New character</Button>
+              <Button variant="secondary" onPress={() => show("unreal")}>
+                Unreal Engine
+              </Button>
+            </div>
+          </div>
+        )}
+        {!panel && <div className="overlay">{status}</div>}
+        <div className="viewLabel">
+          Drag to orbit · Scroll to zoom · Right drag to pan
+        </div>
+      </section>
+      <aside className="right">
+        <div className="row between inspectorTitle">
+          <h2>
+            <SlidersHorizontal />
+            Inspector
+          </h2>
+          {item && (
+            <Tool label="Remove from wardrobe" onPress={() => show("remove")}>
+              <Trash2 />
+            </Tool>
+          )}
+        </div>
+        {item ? (
+          <Inspector
+            key={item.id}
+            item={item}
+            run={run}
+            report={scan?.id === item.id ? scan.value : undefined}
+            jump={(n) => view?.seek(n)}
+            solve={(mode, distance) =>
+              void run({
+                type: "solve",
+                id: item.id,
+                mode,
+                distance,
+                passes: 4,
+              })
+            }
+          />
+        ) : (
+          <div className="section">
+            <h3>{title}</h3>
+            {data?.profile && (
+              <small>
+                Full Body · {data.profile.faces.toLocaleString("en")} faces ·{" "}
+                {data.profile.bones} bones
+              </small>
+            )}
+            <p>
+              Select a garment to adjust its placement, fit and skin weights.
+            </p>
+          </div>
+        )}
+      </aside>
+      <Timeline
+        view={view}
+        clip={data?.clip}
+        choose={() => show("clips")}
+        disabled={!!busy}
+      />
+      {panel && (
+        <Dialog
+          close={() => show(null)}
+          title={
+            {
+              new: "New character",
+              body: "Change body",
+              unreal: "Unreal Engine",
+              clips: "Motion library",
+              discard: "Unsaved changes",
+              remove: "Remove garment?",
+            }[panel]
+          }
+        >
+          {status}
+          {panel === "unreal" && (
+            <Projects
+              key={source?.file}
+              run={run}
+              busy={!!busy}
+              source={source}
+              inventory={inventory}
+              item={item}
+            />
+          )}
+          {panel === "discard" && (
+            <>
+              <p>Discard your unsaved changes to this wardrobe?</p>
+              <div className="row">
+                <Button variant="secondary" onPress={() => show(null)}>
+                  Keep editing
+                </Button>
+                <Button
+                  variant="danger"
+                  onPress={() => {
+                    show(null);
+                    pending.current();
+                  }}
+                >
+                  Discard changes
+                </Button>
+              </div>
+            </>
+          )}
+          {panel === "remove" && item && (
+            <>
+              <p>
+                Remove {item.name} from this wardrobe? The original file stays
+                in place.
+              </p>
+              <Button
+                variant="danger"
+                onPress={() => void run({ type: "remove", id: item.id })}
+              >
+                Remove
+              </Button>
+            </>
+          )}
+          {(panel === "new" || panel === "body") && (
+            <div className="stack">
+              {panel === "new" ? (
+                <TextField value={name} onChange={setName}>
+                  <Label>Character name</Label>
+                  <Input placeholder="Use the preset name" />
+                </TextField>
+              ) : (
+                <p>
+                  Fitted pieces are resized as a new wardrobe. Save your current
+                  work first to keep both versions.
+                </p>
+              )}
+              {cards.map((card) => (
+                <Button
+                  className="choice"
+                  key={card.hash}
+                  variant="tertiary"
+                  isDisabled={!!busy}
+                  onPress={() =>
+                    guard(
+                      () =>
+                        void run(
+                          panel === "new"
+                            ? {
+                                type: "new",
+                                hash: card.hash,
+                                name: name || card.name,
+                              }
+                            : { type: "switch", hash: card.hash, distance: 85 },
+                        ),
+                    )
+                  }
+                >
+                  <UserRound />
+                  <strong>{card.name}</strong>
+                  <small>
+                    {card.height_cm.toFixed(1)} cm · UE {card.engine}
+                  </small>
+                  {data?.profile?.hash === card.hash && <Check />}
+                </Button>
+              ))}
+              {!cards.length && (
+                <p>
+                  No captured bodies yet. Import profiles from an authoring
+                  project.
+                </p>
+              )}
+              <Button variant="secondary" onPress={() => show("unreal")}>
+                Connect Unreal project
+              </Button>
+            </div>
+          )}
+          {panel === "clips" && (
+            <div className="stack">
+              {data?.clip && (
+                <Chip size="sm">
+                  Current · {data.clip.name} · {data.clip.frames} frames
+                </Chip>
+              )}
+              {data?.clips.map((c) => (
+                <Button
+                  key={c.path}
+                  variant="secondary"
+                  onPress={() => void run({ type: "motion", path: c.path })}
+                >
+                  <Activity />
+                  {c.name}
+                </Button>
+              ))}
+              <Button onPress={() => void choose("motion")}>
+                Open motion.json
+              </Button>
+            </div>
+          )}
+        </Dialog>
+      )}
+    </main>
+  );
+}
+createRoot(document.getElementById("root")!).render(<App />);

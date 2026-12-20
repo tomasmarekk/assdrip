@@ -139,6 +139,32 @@ impl Summary {
         }
     }
 }
+pub fn studio_report(
+    scene: &Scene,
+    stop: &AtomicBool,
+    progress: &AtomicUsize,
+) -> Result<serde_json::Value> {
+    let source = Source::get(scene).ok_or_else(|| {
+        Error::new(
+            "AD_SCAN",
+            "Transfer skin weights and choose a motion clip first.",
+        )
+    })?;
+    let report = source.run(stop, progress)?;
+    let frames: Vec<_> = report
+        .frames
+        .iter()
+        .map(|f| {
+            serde_json::json!({
+                "crossings":f.crossings,"self":f.cloth_pairs,"depth":f.depth_mm,"stretch":f.stretch,
+                "min":f.minimum_mm,"unknown":f.unknown,"touches":f.touches
+            })
+        })
+        .collect();
+    Ok(
+        serde_json::json!({"frames":frames,"worst":report.worst,"peak":report.stretch_frame,"fold":report.fold_frame}),
+    )
+}
 pub fn cli(path: Option<PathBuf>) -> Result<()> {
     let path =
         path.ok_or_else(|| Error::new("AD_SCAN", "Expected project.assdrip or manifest.json"))?;

@@ -17,3 +17,7 @@ AGENTS.md
 *.admesh
 *.adclip
 *.assdrip
+**/node_modules/
+/apps/assdrip/ui/dist/
+/apps/assdrip/gen/
+*.tsbuildinfo

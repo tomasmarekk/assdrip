@@ -19,6 +19,7 @@ mod scan;
 mod scene;
 mod sizes;
 mod smooth;
+mod studio;
 mod transfer_review;
 mod viewport;
 use ad_interchange::{Error, Result};
@@ -45,6 +46,23 @@ const LINE: Color32 = Color32::from_rgb(51, 55, 60);
 
 fn main() -> eframe::Result {
     let mut args = std::env::args_os().skip(1).peekable();
+    let launch = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let [] | [_] | [_, _, _] = launch.as_slice()
+        && (launch.is_empty()
+            || !launch[0].to_string_lossy().starts_with("--")
+                && (launch.len() == 1 || launch[1] == "--clip")
+                && !Path::new(&launch[0])
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("json")))
+    {
+        studio::run(
+            launch.first().map(PathBuf::from),
+            launch
+                .get(2)
+                .map(|name| name.to_string_lossy().into_owned()),
+        );
+        return Ok(());
+    }
     if args.next_if(|s| s == "--import-captures").is_some() {
         if let Err(e) = connect::cli(args.map(PathBuf::from).collect()) {
             eprintln!("{e}");

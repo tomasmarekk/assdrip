@@ -1,0 +1,100 @@
+import { invoke } from "@tauri-apps/api/core";
+
+export type Triple = [number, number, number];
+export type Placement = {
+  translation_mm: Triple;
+  degrees: Triple;
+  scale: number;
+  factors?: Triple;
+};
+export type Textures = {
+  color: Triple;
+  name: string;
+  roughness: number;
+  metallic: number;
+  base: number | null;
+  normal: number | null;
+  orm: number | null;
+};
+export type Piece = {
+  id: string;
+  name: string;
+  visible: boolean;
+  revision: number;
+  fit: boolean;
+  weighted: boolean;
+  faces: number;
+  placement: Placement;
+  warnings: string[];
+  materials: Textures[];
+};
+export type Clip = {
+  identity: string;
+  name: string;
+  frames: number;
+  fps: number;
+};
+export type Profile = {
+  hash: string;
+  name: string;
+  bones: number;
+  faces: number;
+};
+export type Card = {
+  name: string;
+  hash: string;
+  height_cm: number;
+  engine: string;
+  origin: string;
+};
+export type Session = {
+  name: string;
+  profile: Profile | null;
+  pieces: Piece[];
+  cards: Card[];
+  clips: { name: string; path: string }[];
+  saved: string | null;
+  dirty: boolean;
+  clip: Clip | null;
+  message: string;
+  result: unknown;
+};
+export type Capture = { hash: string; name: string; clips: string[] };
+export type Project = {
+  project: {
+    name: string;
+    associated?: string;
+    association: string;
+    enabled: boolean | null;
+    plugin: boolean;
+    paired: boolean;
+    wardrobe: boolean | null;
+  };
+  file: string;
+  installation: string | null;
+  captures: Capture[];
+  notes: string[];
+};
+export type Asset = { name: string; path: string; kind: string };
+export type Inventory = { engine: string; count: number; assets: Asset[] };
+export type Report = {
+  frames: {
+    crossings: number;
+    self: number;
+    depth: number;
+    min: number;
+    stretch: number;
+    unknown: number;
+    touches: number;
+  }[];
+  worst: number;
+  fold: number;
+  peak: number;
+};
+export type Action = { type: string; [k: string]: unknown };
+export const send = (action: Action) => invoke<Session>("dispatch", { action });
+export const buffer = (id: string, image: number | null = null) =>
+  invoke<ArrayBuffer>("scene_data", { id, image });
+export const pick = (kind: string) => invoke<string | null>("pick", { kind });
+export const cancel = () => invoke<void>("stop_task");
+export const progress = () => invoke<number>("progress");

@@ -1,0 +1,273 @@
+import * as T from "three";
+import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
+import { buffer, type Session } from "./api";
+import { type Layer, makeMesh, Pose } from "./geometry";
+
+export type Time = {
+  frame: number;
+  playing: boolean;
+  reference: boolean;
+  rate: number;
+};
+export class Viewport {
+  private renderer: T.WebGLRenderer;
+  private scene = new T.Scene();
+  private camera = new T.PerspectiveCamera(28, 1, 0.005, 500);
+  private controls: OrbitControls;
+  private grid = new T.GridHelper(12, 120, 0x90929a, 0x74767e);
+  private ground = new T.Mesh(
+    new T.PlaneGeometry(200, 200),
+    new T.ShadowMaterial({ opacity: 0.34 }),
+  );
+  private light = new T.DirectionalLight(0xfff3e7, 2.2);
+  private layers = new Map<string, Layer & { revision: number }>();
+  private pose = new Pose(0);
+  private profile = "";
+  private motion = "";
+  private floor = 0;
+  private request = 0;
+  private observer: ResizeObserver;
+  private last = 0;
+  private statsStart = 0;
+  private ticks = 0;
+  private stamp = 0;
+  private draw = true;
+  private disposed = false;
+  private visibility = true;
+  private wire = false;
+  private generation = 0;
+  time: Time = { frame: 0, playing: false, reference: true, rate: 0 };
+  speed = 1;
+  loop = true;
+  onTick: (t: Time) => void = () => {};
+  constructor(private canvas: HTMLCanvasElement) {
+    this.renderer = new T.WebGLRenderer({
+      canvas,
+      alpha: true,
+      antialias: true,
+      powerPreference: "high-performance",
+    });
+    const renderer = this.renderer;
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
+    renderer.setClearColor(0, 0);
+    renderer.toneMapping = T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.1;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = T.PCFShadowMap;
+    this.controls = new OrbitControls(this.camera, canvas);
+    this.controls.enableDamping = true;
+    this.controls.dampingFactor = 0.15;
+    this.controls.maxPolarAngle = Math.PI * 0.94;
+    this.controls.addEventListener("change", () => {
+      this.draw = true;
+    });
+    this.ground.rotation.x = -Math.PI * 0.5;
+    this.ground.receiveShadow = true;
+    this.grid.visible = false;
+    this.grid.material.transparent = true;
+    this.grid.material.opacity = 0.16;
+    this.grid.material.depthWrite = false;
+    const sky = new T.HemisphereLight(0xfff7f0, 0xdac6be, 1.16);
+    const fill = new T.DirectionalLight(0xdce9ff, 1.05);
+    fill.position.set(1, 1, 1);
+    const rim = new T.DirectionalLight(0xdceaff, 3.15);
+    rim.position.set(1, 1, -1.7);
+    this.light.position.set(-2.2, 4, 2.5);
+    this.light.castShadow = true;
+    this.light.shadow.mapSize.set(2048, 2048);
+    Object.assign(this.light.shadow.camera, {
+      left: -1.6,
+      right: 1.6,
+      top: 2.1,
+      bottom: -1.15,
+      near: 0.1,
+      far: 12,
+    });
+    this.light.shadow.camera.updateProjectionMatrix();
+    this.light.shadow.normalBias = 0.0025;
+    this.light.shadow.bias = -0.00015;
+    this.scene.add(this.ground, this.grid, this.light, sky, fill, rim);
+    this.camera.position.set(0.45, 1.03, 4);
+    this.controls.target.set(0, 0.9, 0);
+    this.observer = new ResizeObserver(() => this.resize());
+    this.observer.observe(canvas);
+    this.resize();
+    this.request = requestAnimationFrame(this.tick);
+  }
+  private resize() {
+    const w = this.canvas.clientWidth,
+      h = this.canvas.clientHeight;
+    if (!w || !h) return;
+    this.renderer.setSize(w, h, false);
+    this.camera.aspect = w / h;
+    this.camera.updateProjectionMatrix();
+    this.draw = true;
+  }
+  async sync(state: Session) {
+    const gen = ++this.generation;
+    const changed = this.profile !== (state.profile?.hash ?? "");
+    const initial = !this.layers.size;
+    if (changed) {
+      this.layers.forEach((l) => l.dispose());
+      this.layers.clear();
+      this.pose.dispose();
+      this.pose = new Pose(state.profile?.bones ?? 0);
+      this.profile = state.profile?.hash ?? "";
+      this.motion = "";
+      this.seek(null);
+    }
+    const items = new Map(state.pieces.map((p) => [p.id, p]));
+    for (const [id, layer] of this.layers) {
+      if (id !== "body" && !items.has(id)) {
+        layer.dispose();
+        this.layers.delete(id);
+      }
+    }
+    const motion = state.clip ? JSON.stringify(state.clip) : "";
+    if (changed || this.motion !== motion) {
+      const samples = state.clip
+        ? new Float32Array(await buffer("animation"))
+        : null;
+      if (gen !== this.generation) return;
+      this.pose.load(state.clip, samples);
+      this.motion = motion;
+      this.seek(null);
+    }
+    for (const p of [...(state.profile ? [null] : []), ...state.pieces]) {
+      const id = p?.id ?? "body",
+        revision = p?.revision ?? 0;
+      const before = this.layers.get(id);
+      if (before && before.revision === revision) {
+        before.mesh.visible = p?.visible ?? this.visibility;
+        continue;
+      }
+      if (p && !p.visible) {
+        if (before) before.mesh.visible = false;
+        continue;
+      }
+      const next = await makeMesh(p, this.pose);
+      if (gen !== this.generation || this.disposed) {
+        next.dispose();
+        return;
+      }
+      before?.dispose();
+      next.mesh.visible = p?.visible ?? this.visibility;
+      next.mesh.material.forEach((m) => (m.wireframe = this.wire));
+      this.layers.set(id, { ...next, revision });
+      this.scene.add(next.mesh);
+    }
+    if (changed || initial) this.frame();
+    this.draw = true;
+  }
+  frame(id?: string, angle = 0.12) {
+    const layer =
+      this.layers.get(id ?? "body") ?? this.layers.values().next().value;
+    if (!layer) return;
+    const bounds = layer.mesh.geometry.boundingBox!;
+    const size = bounds.getSize(new T.Vector3()),
+      center = bounds.getCenter(new T.Vector3());
+    if (!id) {
+      this.floor = bounds.min.y;
+      this.ground.position.y = this.floor - 0.001;
+      this.grid.position.y = this.floor;
+    }
+    const dist =
+      Math.max(size.y, Math.max(size.x, size.z) / this.camera.aspect, 0.01) *
+      2.46;
+    this.controls.target.copy(center);
+    this.camera.position
+      .copy(center)
+      .add(
+        new T.Vector3(
+          Math.sin(angle) * dist,
+          0.085 * dist,
+          Math.cos(angle) * dist,
+        ),
+      );
+    this.controls.update();
+    this.draw = true;
+  }
+  settings(body: boolean, grid: boolean, wire: boolean, light: number) {
+    this.visibility = body;
+    this.wire = wire;
+    const person = this.layers.get("body");
+    if (person) person.mesh.visible = body;
+    this.grid.visible = grid;
+    this.light.intensity = light;
+    this.layers.forEach((l) =>
+      l.mesh.material.forEach((m) => (m.wireframe = wire)),
+    );
+    this.draw = true;
+  }
+  seek(n: number | null) {
+    this.time.playing = false;
+    this.time.frame = Math.max(
+      0,
+      Math.min(n ?? 0, (this.pose.clip?.frames ?? 1) - 1),
+    );
+    this.time.reference = n === null;
+    this.pose.sample(n === null ? null : this.time.frame);
+    this.draw = true;
+    this.onTick({ ...this.time });
+  }
+  toggle() {
+    if (!this.pose.clip) return;
+    if (this.time.playing) {
+      this.seek(Math.round(this.time.frame));
+      return;
+    }
+    if (this.time.frame >= this.pose.clip.frames - 1) this.time.frame = 0;
+    this.time.playing = true;
+    this.time.reference = false;
+    this.last = this.statsStart = performance.now();
+    this.ticks = 0;
+    this.onTick({ ...this.time });
+  }
+  private tick = (now: number) => {
+    if (this.disposed) return;
+    this.request = requestAnimationFrame(this.tick);
+    this.controls.update();
+    const clip = this.pose.clip;
+    if (this.time.playing && clip) {
+      const dt = Math.max(0, now - this.last);
+      this.last = now;
+      const end = clip.frames - 1;
+      this.time.frame += dt * 0.001 * this.speed * clip.fps;
+      if (this.time.frame > end) {
+        if (this.loop && end > 0) this.time.frame %= end;
+        else this.seek(end);
+      }
+      this.pose.sample(this.time.frame);
+      this.draw = true;
+      this.ticks++;
+      if (now - this.statsStart >= 1000) {
+        this.time.rate = Math.round(
+          (this.ticks * 1000) / (now - this.statsStart),
+        );
+        this.ticks = 0;
+        this.statsStart = now;
+      }
+      if (now - this.stamp >= 50) {
+        this.onTick({ ...this.time });
+        this.stamp = now;
+      }
+    }
+    if (this.draw) {
+      this.renderer.render(this.scene, this.camera);
+      this.draw = false;
+    }
+  };
+  dispose() {
+    this.disposed = true;
+    cancelAnimationFrame(this.request);
+    this.observer.disconnect();
+    this.controls.dispose();
+    this.layers.forEach((l) => l.dispose());
+    this.pose.dispose();
+    this.ground.geometry.dispose();
+    this.ground.material.dispose();
+    this.grid.dispose();
+    this.light.shadow.dispose();
+    this.renderer.dispose();
+  }
+}
