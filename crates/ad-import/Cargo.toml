@@ -12,7 +12,10 @@ workspace = true
 ad-domain.workspace = true
 ad-interchange.workspace = true
 glam.workspace = true
-gltf = { version = "1.4.1", default-features = false, features = ["utils", "names"] }
+gltf = { version = "1.4.1", default-features = false, features = ["utils", "names", "extensions", "KHR_materials_pbrSpecularGlossiness"] }
+meshoptimizer = { package = "meshopt-pure", version = "1.3.0", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
 ufbx = "0.11.8"
 bevy_mikktspace = "1"
 base64 = "0.22"

@@ -15,6 +15,14 @@ This local preview includes the native desktop app and its matching Unreal Edito
 
 For a large collection, position each piece first. **Transfer missing weights** uses an 85 mm search distance for every unweighted layer. If one transfer fails, none of the new weights are applied. Previously weighted pieces stay unchanged. Adjust individual layers in the Inspector if a piece needs a different range.
 
+## Large imports
+
+Add a static GLB or glTF as usual. Studio reads Meshopt compression and quantized attributes locally. Older specular/glossiness materials use an approximation based on their diffuse color and gloss. Review highlights before exporting.
+
+If the mesh or decoded textures exceed the working limits, **Create working copy** prepares a smaller version in the wardrobe. You can cancel and supply your own version instead. The original file stays untouched. For dense geometry Studio removes triangles drawn repeatedly with the same indices and winding within each part. It targets about 150,000 triangles, keeping open boundaries and using UVs and normals to guide simplification. Complex seams may leave more faces. Oversized texture sets use a maximum of 2,048 pixels per side, sometimes less to fit memory. Studio only reduces the resource that exceeds the limit.
+
+Inspect the result, especially trim, thin straps and printed designs. Save the wardrobe to keep this version. Reopening or exporting uses that same copy. For sources above two million triangles or positions, separate parts first.
+
 ## Reuse a garment
 
 Select a visible layer. Open **My garments** with **G**, choose **Save copy**, enter a name and category, then press **Save to library**. The local library stores a separate copy with the original mesh and materials, plus the fit, weights and cloth selections for weighted garments. The project file and other layers stay unchanged. Each saved fit includes its reference body, so allow space for that data on this PC.
@@ -163,3 +171,34 @@ You can also open a single `profile.json` with **Add preset** or **Import My Met
 5. Check the resulting `WI_` in MetaHuman Creator on a working copy. Keep the native dependencies together, including the outfit, cloth, meshes, materials, textures and source body. The editor plugin supports authoring. The wardrobe item uses the native UE pipeline.
 
 A **staged** result still needs fit, material, motion, resizing, assembly and independent reuse checks. The desktop LBS preview can differ from the final engine result. This preview build has not passed release qualification.
+
+## Mesh processing
+
+AssDrip uses meshopt-pure 1.3.0 for compressed meshes and lighter working copies.
+
+MIT License
+
+Copyright (c) 2016-2026 Arseny Kapoulkine (meshoptimizer, gltfpack, clusterlod)
+Copyright (c) 2018-2021 Johannes Kuhlmann (cgltf)
+Copyright (c) 2018-2021 Richard Knight (fast_obj)
+Copyright (c) 2020 Nick Klingensmith (micro_ply)
+Copyright (c) 2020-2023 Micha Mettke (sdefl)
+Copyright (c) 2026 meshopt-pure contributors (Rust port)
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -1,0 +1,483 @@
+//! Explicit, self-contained working copies for oversized static garments.
+//! Re-import the generated source through the ordinary validator. Loading
+//! a wardrobe never has to simplify again or consult the user's source file.
+use super::*;
+use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const GENERATOR: &str = "AssDrip working copy";
+const COPY_LIMIT: usize = 512 << 20;
+const TARGET: usize = 150_000;
+const TEXTURE_MAX: u32 = 2048;
+
+fn active(stop: &AtomicBool) -> Result<()> {
+    checked(!stop.load(Ordering::Relaxed), "Import cancelled.")
+}
+
+enum ImageData<'a> {
+    Embedded(&'a [u8]),
+    External(Arc<[u8]>),
+}
+impl ImageData<'_> {
+    fn bytes(&self) -> &[u8] {
+        match self {
+            Self::Embedded(slice) => slice,
+            Self::External(data) => data,
+        }
+    }
+}
+fn images<'a>(asset: &'a codec::Asset, files: &mut Resolver) -> Result<Vec<ImageData<'a>>> {
+    checked(asset.doc.images().len() <= 128, "Too many textures")?;
+    asset
+        .doc
+        .images()
+        .map(|src| match src.source() {
+            gltf::image::Source::View { view, .. } => {
+                Ok(ImageData::Embedded(slice(&asset.buffers, &view)?))
+            }
+            gltf::image::Source::Uri { uri, .. } => Ok(ImageData::External(files.uri(uri)?)),
+        })
+        .collect()
+}
+
+fn dimensions(bytes: &[u8]) -> Result<(u32, u32)> {
+    let (w, h) = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()?
+        .into_dimensions()
+        .map_err(bad)?;
+    checked(
+        w > 0 && h > 0 && w <= 8192 && h <= 8192,
+        "Expected an image up to 8192 px per side",
+    )?;
+    Ok((w, h))
+}
+
+struct Plan {
+    faces: usize,
+    positions: usize,
+    pixels: usize,
+}
+impl Plan {
+    fn geometry(&self) -> bool {
+        self.faces > MAX_FACES || self.positions > MAX_VERTICES
+    }
+    fn textures(&self) -> bool {
+        self.pixels > (COPY_LIMIT / 4)
+    }
+    fn needed(&self) -> bool {
+        self.geometry() || self.textures()
+    }
+    fn inspect(asset: &codec::Asset, images: &[ImageData<'_>]) -> Result<Self> {
+        let doc = &asset.doc;
+        let mut plan = Plan {
+            faces: 0,
+            positions: 0,
+            pixels: 0,
+        };
+        let scene = doc
+            .default_scene()
+            .or_else(|| doc.scenes().next())
+            .ok_or_else(|| bad("No scene"))?;
+        let mut stack: Vec<_> = scene.nodes().collect();
+        let mut seen = std::collections::HashSet::new();
+        while let Some(node) = stack.pop() {
+            checked(seen.insert(node.index()), "Cyclic or repeated scene node")?;
+            stack.extend(node.children());
+            if let Some(mesh) = node.mesh() {
+                for p in mesh.primitives() {
+                    let n = p
+                        .get(&Semantic::Positions)
+                        .ok_or_else(|| bad("No positions"))?
+                        .count();
+                    plan.faces += p.indices().map_or(n, |a| a.count()) / 3;
+                    plan.positions += n;
+                    checked(
+                        plan.faces <= 2_000_000 && plan.positions <= 2_000_000,
+                        "Select fewer parts before import. Working copies support up to 2 million source triangles and positions.",
+                    )?;
+                }
+            }
+        }
+        for img in images {
+            let (w, h) = dimensions(img.bytes())?;
+            plan.pixels += w as usize * h as usize;
+        }
+        Ok(plan)
+    }
+}
+
+pub(super) fn load_textures(
+    asset: &codec::Asset,
+    files: &mut Resolver,
+    d: &mut Draft,
+) -> Result<()> {
+    let images = images(asset, files)?;
+    let plan = Plan::inspect(asset, &images)?;
+    if asset.doc.as_json().asset.generator.as_deref() == Some(GENERATOR) {
+        d.warn("Working copy. Check fine details, seams and textures before fitting.");
+    }
+    if plan.needed() {
+        let mut reason = Vec::new();
+        if plan.geometry() {
+            reason.push(format!("This mesh has {} triangles and {} points. Studio will remove duplicate triangles and aim for about 150,000 triangles while preserving open edges.",plan.faces,plan.positions));
+        }
+        if plan.textures() {
+            reason.push(format!("Textures need {} MiB when decoded. Studio will reduce large images to at most 2,048 px per side.",plan.pixels.div_ceil(1<<18)));
+        }
+        return Err(Error::new("AD_COPY", reason.join(" ")));
+    }
+    for img in images {
+        d.texture(img.bytes())?;
+    }
+    Ok(())
+}
+
+// Collapse repeated calls to draw the exact same triangle within one
+// primitive. Cyclic shifts preserve winding. Reversed faces, independent
+// points, other material slots and intentionally stacked shells stay distinct.
+fn unique_triangles(indices: &mut Vec<u32>) {
+    let mut seen = std::collections::HashSet::with_capacity(indices.len() / 3);
+    let mut end = 0;
+    for i in (0..indices.len()).step_by(3) {
+        let (a, b, c) = (indices[i], indices[i + 1], indices[i + 2]);
+        let key = [a, b, c].min([b, c, a]).min([c, a, b]);
+        if seen.insert(key) {
+            if end != i {
+                indices.copy_within(i..i + 3, end);
+            }
+            end += 3;
+        }
+    }
+    indices.truncate(end);
+}
+
+#[derive(Default)]
+struct Pack {
+    bin: Vec<u8>,
+    views: Vec<Value>,
+    accessors: Vec<Value>,
+}
+impl Pack {
+    fn view(&mut self, bytes: &[u8]) -> Result<usize> {
+        let offset = self.bin.len().next_multiple_of(4);
+        checked(
+            offset + bytes.len() <= COPY_LIMIT,
+            "Working copy exceeds 512 MiB",
+        )?;
+        self.bin.resize(offset, 0);
+        self.bin.extend_from_slice(bytes);
+        let id = self.views.len();
+        self.views
+            .push(json!({"buffer":0,"byteOffset":offset,"byteLength":bytes.len()}));
+        Ok(id)
+    }
+    fn accessor(&mut self, bytes: &[u8], kind: &str, count: usize) -> Result<usize> {
+        let view = self.view(bytes)?;
+        let ty = if kind == "SCALAR" { 5125 } else { 5126 };
+        let id = self.accessors.len();
+        self.accessors
+            .push(json!({"bufferView":view,"componentType":ty,"count":count,"type":kind}));
+        Ok(id)
+    }
+    fn attribute<const N: usize>(&mut self, values: &[[f32; N]], used: &[usize]) -> Result<usize> {
+        let bytes: Vec<_> = used
+            .iter()
+            .flat_map(|&i| values[i])
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let kind = match N {
+            2 => "VEC2",
+            3 => "VEC3",
+            4 => "VEC4",
+            _ => unreachable!(),
+        };
+        self.accessor(&bytes, kind, used.len())
+    }
+    fn primitive(
+        &mut self,
+        p: gltf::Primitive<'_>,
+        asset: &codec::Asset,
+        plan: &Plan,
+    ) -> Result<Value> {
+        checked(
+            p.mode() == gltf::mesh::Mode::Triangles && p.morph_targets().next().is_none(),
+            "Expected static TRIANGLES",
+        )?;
+        let buffers = &asset.buffers;
+        let quantized = asset.quantized;
+        let pos = p
+            .get(&Semantic::Positions)
+            .ok_or_else(|| bad("No positions"))?;
+        let n = pos.count();
+        checked(
+            n > 0
+                && n <= 2_000_000
+                && p.attributes().all(|(s, a)| {
+                    a.count() == n
+                        && matches!(
+                            s,
+                            Semantic::Positions
+                                | Semantic::Normals
+                                | Semantic::Tangents
+                                | Semantic::TexCoords(0..=3)
+                        )
+                }),
+            "Working copies require positions with optional normals, tangents and up to four UV sets.",
+        )?;
+        let positions = vectors::<3>(pos, buffers, quantized, false)?;
+        let normals = p
+            .get(&Semantic::Normals)
+            .map(|a| vectors::<3>(a, buffers, quantized, true))
+            .transpose()?;
+        let uv = (0..4)
+            .map(|i| {
+                p.get(&Semantic::TexCoords(i))
+                    .map(|a| vectors::<2>(a, buffers, quantized, false))
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let mut ids = read_indices(&p, buffers, n)?;
+        checked(
+            !ids.is_empty() && ids.len().is_multiple_of(3),
+            "Invalid triangles",
+        )?;
+        if plan.geometry() {
+            let goal = (ids.len() / 3 * TARGET / plan.faces.max(1)).max(32) * 3;
+            unique_triangles(&mut ids);
+            if ids.len() > goal {
+                let mut out = vec![0u32; ids.len()];
+                let mut attr = Vec::with_capacity(n * 5);
+                for i in 0..n {
+                    attr.extend(normals.as_ref().map_or([0.; 3], |v| v[i]));
+                    attr.extend(uv[0].as_ref().map_or([0.; 2], |v| v[i]));
+                }
+                // Preserve topology and material boundaries, penalize UV and
+                // normal changes. Never fall back to dropping arbitrary faces.
+                let flags =
+                    meshoptimizer::SIMPLIFY_LOCK_BORDER | meshoptimizer::SIMPLIFY_PRESERVE_FOLDS;
+                let count = meshoptimizer::simplify_with_attributes(
+                    &mut out,
+                    &ids,
+                    ids.len(),
+                    positions.as_flattened(),
+                    n,
+                    12,
+                    &attr,
+                    20,
+                    &[0.04, 0.04, 0.04, 0.4, 0.4],
+                    5,
+                    None,
+                    goal,
+                    0.05,
+                    flags,
+                    None,
+                )
+                .map_err(bad)?;
+                checked(
+                    count > 0 && count.is_multiple_of(3) && count <= ids.len(),
+                    "Could not preserve a garment part",
+                )?;
+                out.truncate(count);
+                ids = out;
+            }
+        }
+        let mut used = Vec::new();
+        let mut remap = vec![u32::MAX; n];
+        if !plan.geometry() {
+            used.extend(0..n);
+        } else {
+            for id in &mut ids {
+                let i = *id as usize;
+                if remap[i] == u32::MAX {
+                    remap[i] = used.len() as u32;
+                    used.push(i);
+                }
+                *id = remap[i];
+            }
+        }
+        let index = self.accessor(
+            &ids.iter()
+                .copied()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>(),
+            "SCALAR",
+            ids.len(),
+        )?;
+        let v = self.attribute(&positions, &used)?;
+        let xyz = used.iter().map(|&i| Vec3::from_array(positions[i]));
+        self.accessors[v]["min"] = json!(xyz.clone().reduce(Vec3::min).unwrap().to_array());
+        self.accessors[v]["max"] = json!(xyz.reduce(Vec3::max).unwrap().to_array());
+        let mut attrs = json!({"POSITION":v});
+        if let Some(ns) = normals {
+            attrs["NORMAL"] = json!(self.attribute(&ns, &used)?);
+        }
+        if let Some(t) = p.get(&Semantic::Tangents) {
+            attrs["TANGENT"] =
+                json!(self.attribute(&vectors::<4>(t, buffers, quantized, true)?, &used)?);
+        }
+        for (i, u) in uv.into_iter().enumerate() {
+            if let Some(tex) = u {
+                attrs[format!("TEXCOORD_{i}")] = json!(self.attribute(&tex, &used)?);
+            }
+        }
+        let mut primitive = json!({"attributes":attrs,"indices":index});
+        if let Some(m) = p.material().index() {
+            primitive["material"] = json!(m);
+        }
+        Ok(primitive)
+    }
+}
+
+fn pack_image(pack: &mut Pack, bytes: &[u8], max: u32) -> Result<Value> {
+    let (w, h) = dimensions(bytes)?;
+    let (view, mime) = if w.max(h) <= max {
+        let mime = match image::guess_format(bytes).map_err(bad)? {
+            image::ImageFormat::Png => "image/png",
+            image::ImageFormat::Jpeg => "image/jpeg",
+            _ => return Err(bad("Expected PNG or JPEG")),
+        };
+        (pack.view(bytes)?, mime)
+    } else {
+        let mut scratch = Draft::empty();
+        scratch.texture(bytes)?;
+        let img = scratch.textures.pop().unwrap();
+        let scale = max as f64 / w.max(h) as f64;
+        let small = image::imageops::resize(
+            &img,
+            ((w as f64 * scale).round() as u32).max(1),
+            ((h as f64 * scale).round() as u32).max(1),
+            image::imageops::FilterType::Triangle,
+        );
+        let mut data = std::io::Cursor::new(Vec::new());
+        small
+            .write_to(&mut data, image::ImageFormat::Png)
+            .map_err(bad)?;
+        (pack.view(data.get_ref())?, "image/png")
+    };
+    Ok(json!({"bufferView":view,"mimeType":mime}))
+}
+
+pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
+    active(stop)?;
+    let (mut files, main) = Resolver::open(path)?;
+    let ext = main.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+    checked(
+        matches!(ext.as_str(), "glb" | "gltf"),
+        "Select a GLB or glTF garment",
+    )?;
+    let data = files.file(&main)?;
+    let asset = codec::load(&mut files, &data)?;
+    ranges(&asset.doc, &asset.buffers)?;
+    let images = images(&asset, &mut files)?;
+    let plan = Plan::inspect(&asset, &images)?;
+    checked(plan.needed(), "The source changed. Add the garment again.")?;
+    let doc = &asset.doc;
+    checked(
+        doc.skins().len() == 0
+            && doc.animations().len() == 0
+            && doc.nodes().all(|n| n.skin().is_none()),
+        "Export a static copy before simplifying a rigged or animated garment.",
+    )?;
+    let mut scene = serde_json::to_value(doc.as_json()).map_err(bad)?;
+    scene["asset"]["generator"] = json!(GENERATOR);
+    if let Some(exts) = scene
+        .get_mut("extensionsUsed")
+        .and_then(Value::as_array_mut)
+    {
+        exts.retain(|e| e != "KHR_mesh_quantization" && e != "EXT_meshopt_compression");
+        if exts.is_empty() {
+            scene.as_object_mut().unwrap().remove("extensionsUsed");
+        }
+    }
+    let mut pack = Pack::default();
+    let mut faces = 0;
+    let mut vertices = 0;
+    for mesh in doc.meshes() {
+        for p in mesh.primitives() {
+            active(stop)?;
+            let n = p
+                .get(&Semantic::Positions)
+                .ok_or_else(|| bad("Missing positions"))?
+                .count();
+            vertices += n;
+            faces += p.indices().map_or(n, |a| a.count()) / 3;
+            checked(
+                faces <= 2_000_000 && vertices <= 2_000_000,
+                "Too much source geometry for a working copy",
+            )?;
+            let i = p.index();
+            scene["meshes"][mesh.index()]["primitives"][i] = pack.primitive(p, &asset, &plan)?;
+        }
+    }
+    let mut max = if plan.textures() { TEXTURE_MAX } else { 8192 };
+    while plan.textures() && (max as usize).pow(2) * doc.images().len() * 4 > 384 << 20 {
+        max /= 2;
+    }
+    for (i, img) in images.into_iter().enumerate() {
+        active(stop)?;
+        scene["images"][i] = pack_image(&mut pack, img.bytes(), max)?;
+    }
+    active(stop)?;
+    scene["accessors"] = Value::Array(pack.accessors);
+    scene["bufferViews"] = Value::Array(pack.views);
+    scene["buffers"] = json!([{"byteLength":pack.bin.len()}]);
+    let mut inputs = Inputs::new();
+    if ext == "glb" {
+        let glb = gltf::binary::Glb {
+            header: gltf::binary::Header {
+                magic: *b"glTF",
+                version: 2,
+                length: 0,
+            },
+            json: serde_json::to_vec(&scene).map_err(bad)?.into(),
+            bin: Some(pack.bin.into()),
+        };
+        checked(
+            glb.json.len() + glb.bin.as_ref().unwrap().len() + 36 <= COPY_LIMIT,
+            "Working copy exceeds 512 MiB",
+        )?;
+        inputs.insert(main.clone(), glb.to_vec().map_err(bad)?.into());
+    } else {
+        scene["buffers"][0]["uri"] = json!("working.bin");
+        let text = serde_json::to_vec(&scene).map_err(bad)?;
+        checked(
+            text.len() + pack.bin.len() <= COPY_LIMIT,
+            "Working copy exceeds 512 MiB",
+        )?;
+        inputs.insert(main.clone(), text.into());
+        inputs.insert("working.bin".into(), pack.bin.into());
+    }
+    drop(asset);
+    drop(files);
+    drop(data);
+    let draft=from_inputs(&main,inputs).map_err(|e|if e.code=="AD_COPY"{
+        bad("Preserving the borders leaves too many triangles. Separate the garment into smaller parts.")
+    } else {e})?;
+    active(stop)?;
+    Ok(draft)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn remove_only_repeated_oriented_triangles() {
+        let mut ids = vec![2, 0, 1, 1, 2, 0, 0, 1, 2, 0, 2, 1, 1, 2, 3];
+        unique_triangles(&mut ids);
+        assert_eq!(ids, [2, 0, 1, 0, 2, 1, 1, 2, 3]);
+    }
+    #[test]
+    fn texture_copy_respects_aspect_ratio_and_smaller_images() {
+        let mut pack = Pack::default();
+        let mut original = std::io::Cursor::new(Vec::new());
+        image::RgbaImage::from_pixel(32, 16, image::Rgba([1, 50, 100, 255]))
+            .write_to(&mut original, image::ImageFormat::Png)
+            .unwrap();
+        let image = pack_image(&mut pack, original.get_ref(), 8).unwrap();
+        assert_eq!(image["mimeType"], "image/png");
+        assert_eq!(dimensions(&pack.bin).unwrap(), (8, 4));
+        let mut pass = Pack::default();
+        pack_image(&mut pass, original.get_ref(), 64).unwrap();
+        assert_eq!(pass.bin, original.into_inner());
+    }
+}

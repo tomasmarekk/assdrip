@@ -156,7 +156,9 @@ impl Scene {
             })
     }
     pub fn import(path: &Path, profile: Option<Arc<Profile>>) -> Result<Self> {
-        let draft = ad_import::read(path)?;
+        Self::from_draft(path, profile, ad_import::read(path)?)
+    }
+    pub fn from_draft(path: &Path, profile: Option<Arc<Profile>>, draft: Draft) -> Result<Self> {
         let filename = path
             .file_name()
             .unwrap_or_default()

@@ -660,6 +660,7 @@ mod tests {
         )?;
         let state = ws.apply(
             Action::Add {
+                copy: false,
                 path: get("ASSDRIP_QA_GARMENT")?.into(),
             },
             &stop,
@@ -919,7 +920,10 @@ mod tests {
         }
         assert_eq!(before["profile"]["skin"], true);
         if let Some(path) = accessory {
-            run(Action::Add { path: path.into() })?;
+            run(Action::Add {
+                copy: false,
+                path: path.into(),
+            })?;
         }
         let done = run(Action::TransferMissing { distance: 85. })?;
         assert!(

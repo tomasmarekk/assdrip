@@ -1,6 +1,7 @@
 //! CPU-side import of static garments. No implicit IO through third-party parsers.
 mod fbx;
 mod glb;
+pub use glb::working_copy;
 mod obj;
 pub mod reference;
 mod resolver;

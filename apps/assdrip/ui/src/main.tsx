@@ -69,10 +69,12 @@ type Panel =
   | "body"
   | "clips"
   | "new"
+  | "workingCopy"
   | "discard"
   | "remove"
   | null;
 const jobs: Record<string, string> = {
+  add: "Reading garment",
   tailor: "Fitting and applying weights",
   exchange: "Writing skeletal meshes and their materials",
   publish: "Building native wardrobe items and collecting dependencies",
@@ -103,6 +105,7 @@ function App() {
     [task, setTask] = useState({ stage: "", count: 0 });
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
+  const [copyOffer, offerCopy] = useState<{ path: string; detail: string }>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
   const [scan, setScan] = useState<{ id: unknown; value: Report }>();
@@ -198,6 +201,14 @@ function App() {
     const before = refs.current;
     try {
       let current = await send(action);
+      if (action.type === "add" && !action.copy) {
+        const offer = (current.result as { offer?: string } | null)?.offer;
+        if (offer) {
+          offerCopy({ path: String(action.path), detail: offer });
+          show("workingCopy");
+          return false;
+        }
+      }
       if (action.type === "reviewMask") {
         isolate("");
         reveal(true);
@@ -531,6 +542,7 @@ function App() {
               "importProject",
               "importCaptures",
               "reviewMask",
+              "add",
               "saveToLibrary",
               "tryOn",
               "save",
@@ -1219,6 +1231,7 @@ function App() {
               body: "Change body",
               unreal: "Unreal Engine",
               clips: "Motion library",
+              workingCopy: "Use a lighter copy?",
               discard: "Unsaved changes",
               remove: "Remove garment?",
             }[panel]
@@ -1248,6 +1261,41 @@ function App() {
               inventory={inventory}
               item={item}
             />
+          )}
+          {panel === "workingCopy" && copyOffer && (
+            <>
+              <div className="copyPreview">
+                <Shirt size={19} />
+                <strong>{copyOffer.path.split(/[\\/]/).at(-1)}</strong>
+              </div>
+              <p>
+                {copyOffer.detail.replace(/\b\d{4,}\b/g, (value) =>
+                  Number(value).toLocaleString("en-US"),
+                )}
+              </p>
+              <p>
+                Fine details may change. The wardrobe and its exports will use
+                the copy. Your original file stays untouched.
+              </p>
+              <div className="row">
+                <Button
+                  isDisabled={!!busy}
+                  variant="ghost"
+                  onPress={() => show(null)}
+                >
+                  Cancel
+                </Button>
+                <Button
+                  isDisabled={!!busy}
+                  onPress={() => {
+                    show(null);
+                    void run({ type: "add", path: copyOffer.path, copy: true });
+                  }}
+                >
+                  <Copy size={15} /> Create working copy
+                </Button>
+              </div>
+            </>
           )}
           {(panel === "discard" || panel === "refit") && (
             <>

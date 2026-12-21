@@ -135,6 +135,8 @@ enum Action {
     },
     Add {
         path: PathBuf,
+        #[serde(default)]
+        copy: bool,
     },
     SetLayering {
         id: String,
@@ -555,13 +557,28 @@ impl Workspace {
                 });
                 closet::wear(&library.with_file_name("Garments"), w, &key, source, stop)?;
             }
-            Add { path } => {
-                let scene = if Scene::is_garment(&path) {
-                    Scene::import(&path, w.profile.clone())?
+            Add { path, copy } => {
+                let imported = if copy {
+                    task.begin("Preparing a lighter working copy");
+                    let draft = ad_import::working_copy(&path, stop)?;
+                    Scene::from_draft(&path, w.profile.clone(), draft)
+                } else if Scene::is_garment(&path) {
+                    Scene::import(&path, w.profile.clone())
                 } else {
-                    Scene::open(&path)?
+                    Scene::open(&path)
                 };
-                w.add(scene)?;
+                match imported {
+                    Err(e) if !copy && e.code == "AD_COPY" => {
+                        result = json!({"offer":e.detail});
+                    }
+                    other => {
+                        let scene = other?;
+                        if stop.load(Ordering::Relaxed) {
+                            return Err(invalid("Import cancelled."));
+                        }
+                        w.add(scene)?;
+                    }
+                }
             }
             New { hash, name } => {
                 let (library, card) = library::lookup(&hash)?;
@@ -1613,6 +1630,7 @@ mod interaction_tests {
             )?;
             ws.apply(
                 Action::Add {
+                    copy: false,
                     path: if skirt {
                         PathBuf::from(var("ASSDRIP_QA_GARMENT")?)
                     } else {
@@ -1732,6 +1750,80 @@ mod interaction_tests {
         Ok(())
     }
     #[test]
+    #[ignore = "Requires dense static trousers and a local Full Body profile"]
+    fn dense_trousers_working_copy() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let path = PathBuf::from(var("ASSDRIP_QA_GARMENT")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        let source = ad_interchange::sha256(&std::fs::read(&path)?);
+        let mut ws = Workspace::default();
+        let mut run = |action| ws.apply(action, &stop, &task);
+        run(Action::New {
+            hash: var("ASSDRIP_QA_HASH")?,
+            name: "Denim".into(),
+        })?;
+        let offered = run(Action::Add {
+            path: path.clone(),
+            copy: false,
+        })?;
+        assert!(offered["result"]["offer"].is_string());
+        assert_eq!(offered["pieces"], json!([]));
+        let raw = run(Action::Add {
+            path: path.clone(),
+            copy: true,
+        })?;
+        let layer = &raw["pieces"][0];
+        let id = layer["id"].as_str().unwrap().to_owned();
+        assert!(layer["faces"].as_u64().unwrap() <= 250_000);
+        assert!(
+            layer["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().unwrap().starts_with("Working copy."))
+        );
+        println!("{} triangles after explicit import", layer["faces"]);
+        let start = std::time::Instant::now();
+        let fitted = run(Action::Tailor {
+            id: id.clone(),
+            revision: 0,
+            placement: Placement::default(),
+            dress: false,
+            hem: None,
+            distance: 85.,
+            ease: Some(3.),
+            pattern: Some(pattern::Pattern {
+                cut: pattern::Cut::Legs,
+                low: 0.052,
+                high: 0.57,
+                cuff: 0.58,
+            }),
+        })?;
+        println!("{} · {:?}", fitted["message"], start.elapsed());
+        assert_eq!(fitted["pieces"][0]["weighted"], true);
+        let saved = ws.wardrobe.save(Some(&output), &stop)?;
+        let restored = Wardrobe::open(&saved)?;
+        let expected = ws.wardrobe.get(&id)?.scene.garment().unwrap();
+        let actual = restored.pieces[0].scene.garment().unwrap();
+        ad_interchange::validate_mesh(actual)?;
+        assert_eq!(actual.positions, expected.positions);
+        assert_eq!(actual.faces, expected.faces);
+        assert_eq!(actual.skin.offsets, expected.skin.offsets);
+        assert_eq!(
+            restored.pieces[0].edit().draft.textures,
+            ws.wardrobe.get(&id)?.edit().draft.textures
+        );
+        assert_eq!(source, ad_interchange::sha256(&std::fs::read(&path)?));
+        let skin = ad_geometry::Surface::build(&restored.profile.as_ref().unwrap().body, &stop)
+            .map_err(author::failure)?;
+        let crossings = skin.crossed_faces(actual, &stop).map_err(author::failure)?;
+        println!("{} crossing faces after reload", crossings.len());
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires local wardrobe samples and the reference library"]
     fn pattern_workflow() -> Result<()> {
         let stop = AtomicBool::new(false);
@@ -1759,6 +1851,7 @@ mod interaction_tests {
             )?;
             let raw = workspace.apply(
                 Action::Add {
+                    copy: false,
                     path: models.join(format!("{name}.glb")),
                 },
                 &stop,
@@ -1985,6 +2078,7 @@ mod interaction_tests {
         ];
         for (index, (file, label)) in looks.into_iter().enumerate() {
             let state = run(Action::Add {
+                copy: false,
                 path: models.join(format!("{file}.glb")),
             })?;
             let id = state["pieces"][index]["id"].as_str().unwrap().to_string();
@@ -2080,6 +2174,7 @@ mod interaction_tests {
         )?;
         let state = ws.apply(
             Action::Add {
+                copy: false,
                 path: std::env::var("ASSDRIP_QA_GARMENT").map_err(invalid)?.into(),
             },
             &stop,
@@ -2254,6 +2349,7 @@ mod interaction_tests {
         )?;
         let state = ws.apply(
             Action::Add {
+                copy: false,
                 path: std::env::var("ASSDRIP_QA_GARMENT").map_err(invalid)?.into(),
             },
             &stop,

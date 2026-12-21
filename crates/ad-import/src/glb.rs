@@ -1,5 +1,9 @@
+mod codec;
+mod copy;
 use super::*;
+pub use copy::working_copy;
 use glam::{DMat3, DMat4};
+use gltf::Semantic;
 use gltf::buffer::View;
 
 fn span(view: View<'_>, offset: usize, n: usize, size: usize) -> Result<()> {
@@ -25,7 +29,10 @@ fn ranges(doc: &gltf::Document, buffers: &[Arc<[u8]>]) -> Result<()> {
         slice(buffers, &view)?;
     }
     for a in doc.accessors() {
-        checked(a.count() <= MAX_VERTICES, "Accessor exceeds working limit")?;
+        checked(
+            a.count() > 0 && a.count() <= 6_000_000,
+            "Accessor exceeds working limit",
+        )?;
         if let Some(view) = a.view() {
             span(view, a.offset(), a.count(), a.size())?;
         }
@@ -59,46 +66,143 @@ fn ranges(doc: &gltf::Document, buffers: &[Arc<[u8]>]) -> Result<()> {
     }
     Ok(())
 }
+// The standard position/normal readers assume float data. Read the actual
+// component type so quantized, sparse and interleaved streams share bounds checks.
+fn vectors<const N: usize>(
+    a: gltf::Accessor<'_>,
+    buffers: &[Arc<[u8]>],
+    quantized: bool,
+    direction: bool,
+) -> Result<Vec<[f32; N]>>
+where
+    [f32; N]: gltf::accessor::Item,
+    [i8; N]: gltf::accessor::Item,
+    [i16; N]: gltf::accessor::Item,
+    [u8; N]: gltf::accessor::Item,
+    [u16; N]: gltf::accessor::Item,
+{
+    use gltf::accessor::{DataType::*, Iter};
+    let normalized = a.normalized();
+    let ty = a.data_type();
+    checked(
+        a.dimensions().multiplicity() == N
+            && a.count() > 0
+            && a.count() <= 2_000_000
+            && (ty == F32 && !normalized
+                || (quantized || N == 2 && normalized && matches!(ty, U8 | U16))
+                    && (!direction || normalized && matches!(ty, I8 | I16))),
+        "Invalid vertex attribute format",
+    )?;
+    let data = |b: gltf::Buffer<'_>| buffers.get(b.index()).map(AsRef::as_ref);
+    macro_rules! read {
+        ($t:ty) => {
+            Iter::<[$t; N]>::new(a, data).ok_or_else(|| bad("Missing attribute data"))?
+        };
+    }
+    macro_rules! integers {
+        ($t:ty) => {{
+            let scale = if normalized { <$t>::MAX as f32 } else { 1. };
+            read!($t)
+                .map(|p| {
+                    p.map(|v| {
+                        if normalized {
+                            (v as f32 / scale).max(-1.)
+                        } else {
+                            v as f32
+                        }
+                    })
+                })
+                .collect()
+        }};
+    }
+    let out: Vec<[f32; N]> = match ty {
+        F32 => read!(f32).collect(),
+        I8 => integers!(i8),
+        I16 => integers!(i16),
+        U8 => integers!(u8),
+        U16 => integers!(u16),
+        U32 => return Err(bad("Unsupported vertex attribute type")),
+    };
+    checked(
+        out.iter().flatten().all(|v| v.is_finite()),
+        "Invalid vertex attribute value",
+    )?;
+    Ok(out)
+}
+
+fn read_indices(p: &gltf::Primitive<'_>, buffers: &[Arc<[u8]>], n: usize) -> Result<Vec<u32>> {
+    use gltf::accessor::{DataType, Dimensions};
+    let Some(a) = p.indices() else {
+        return Ok((0..n as u32).collect());
+    };
+    checked(
+        a.dimensions() == Dimensions::Scalar
+            && !a.normalized()
+            && matches!(a.data_type(), DataType::U8 | DataType::U16 | DataType::U32),
+        "Invalid index type",
+    )?;
+    let indices: Vec<_> = p
+        .reader(|b| buffers.get(b.index()).map(AsRef::as_ref))
+        .read_indices()
+        .ok_or_else(|| bad("Missing index data"))?
+        .into_u32()
+        .collect();
+    checked(
+        indices.len() == a.count() && indices.iter().all(|&i| (i as usize) < n),
+        "Invalid triangle indices",
+    )?;
+    Ok(indices)
+}
+
+fn legacy(
+    d: &mut Draft,
+    mat: &mut Material,
+    source: gltf::material::PbrSpecularGlossiness<'_>,
+) -> Result<()> {
+    mat.color = source.diffuse_factor()[..3].try_into().unwrap();
+    mat.base = if let Some(t) = source.diffuse_texture() {
+        checked(t.tex_coord() == 0, "Diffuse color requires UV0")?;
+        Some(t.texture().source().index())
+    } else {
+        None
+    };
+    mat.metallic = 0.;
+    let gloss = source.glossiness_factor().clamp(0., 1.);
+    mat.roughness = 1. - gloss;
+    mat.orm = None;
+    if let Some(t) = source.specular_glossiness_texture() {
+        checked(t.tex_coord() == 0, "Glossiness requires UV0")?;
+        let img = &d.textures[t.texture().source().index()];
+        let used: usize = d.textures.iter().map(|t| t.as_raw().len()).sum();
+        checked(
+            used + img.as_raw().len() <= 512 << 20 && d.textures.len() < 128,
+            "Texture budget exceeded",
+        )?;
+        let orm = image::RgbaImage::from_fn(img.width(), img.height(), |x, y| {
+            let alpha = img.get_pixel(x, y)[3] as f32;
+            image::Rgba([255, (255. - gloss * alpha).round() as u8, 0, 255])
+        });
+        mat.orm = Some(d.textures.len());
+        mat.roughness = 1.;
+        d.textures.push(orm);
+    }
+    d.warn("Specular/glossiness material approximated using diffuse color and roughness. Check reflective details.");
+    Ok(())
+}
+
 pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
-    let gltf::Gltf {
-        document: doc,
-        blob,
-    } = gltf::Gltf::from_slice(bytes).map_err(|e| {
-        let details=e.to_string();
-        if details.contains("Unsupported extension"){
-            bad(format!("Export an uncompressed static copy with PNG/JPEG and up to 250,000 triangles. {details}"))
-        }else{bad(details)}
-    })?;
-    checked(
-        doc.extensions_required().next().is_none(),
-        "Bake required extensions before import",
-    )?;
-    checked(
-        doc.nodes().len() <= 10000 && doc.materials().len() <= 32,
-        "Too many scene nodes or materials",
-    )?;
+    let asset = codec::load(files, bytes)?;
+    ranges(&asset.doc, &asset.buffers)?;
+    copy::load_textures(&asset, files, d)?;
+    let codec::Asset {
+        doc,
+        buffers,
+        quantized,
+    } = asset;
     if doc.animations().next().is_some() {
         d.warn("Animated scene. Preview uses the initial node transforms only.")
     }
-    let mut blob = blob.map(Arc::<[u8]>::from);
-    let mut buffers = vec![];
-    for b in doc.buffers() {
-        let data = match b.source() {
-            gltf::buffer::Source::Bin => {
-                blob.take().ok_or_else(|| bad("Missing GLB binary chunk"))?
-            }
-            gltf::buffer::Source::Uri(uri) => files.uri(uri)?,
-        };
-        checked(b.length() <= data.len(), "Truncated buffer")?;
-        buffers.push(data);
-    }
-    ranges(&doc, &buffers)?;
-    for src in doc.images() {
-        match src.source() {
-            gltf::image::Source::View { view, .. } => d.texture(slice(&buffers, &view)?)?,
-            gltf::image::Source::Uri { uri, .. } => d.texture(&files.uri(uri)?)?,
-        };
-    }
+
     for source in doc.materials() {
         let p = source.pbr_metallic_roughness();
         let mut mat = Material::new(source.name().unwrap_or("Material"));
@@ -119,6 +223,9 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
         mat.orm = p
             .metallic_roughness_texture()
             .map(|t| t.texture().source().index());
+        if let Some(sg) = source.pbr_specular_glossiness() {
+            legacy(d, &mut mat, sg)?;
+        }
         if source
             .occlusion_texture()
             .is_some_and(|t| Some(t.texture().source().index()) != mat.orm)
@@ -169,11 +276,10 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
                 p.mode() == gltf::mesh::Mode::Triangles && p.morph_targets().next().is_none(),
                 "Expected static TRIANGLES",
             )?;
-            let reader = p.reader(|b| buffers.get(b.index()).map(AsRef::as_ref));
-            let pos = reader
-                .read_positions()
+            let pos = p
+                .get(&Semantic::Positions)
                 .ok_or_else(|| bad("Missing positions"))?;
-            let n = pos.len();
+            let n = pos.count();
             let count = p.indices().map_or(n, |a| a.count());
             checked(
                 count % 3 == 0 && n > 0 && p.attributes().all(|(_, a)| a.count() == n),
@@ -181,19 +287,31 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
             )?;
             d.check_room(n, count / 3)?;
             let first = d.mesh.positions.len() as u32;
-            d.mesh
-                .positions
-                .extend(pos.map(|v| world.transform_point3(Vec3::from_array(v).as_dvec3())));
-            let normals = reader.read_normals().map(|x| x.collect::<Vec<_>>());
-            let tangents = reader.read_tangents().map(|x| x.collect::<Vec<_>>());
-            let uv: Vec<_> = (0..4)
+            d.mesh.positions.extend(
+                vectors::<3>(pos, &buffers, quantized, false)?
+                    .into_iter()
+                    .map(|v| world.transform_point3(Vec3::from_array(v).as_dvec3())),
+            );
+            let normals = p
+                .get(&Semantic::Normals)
+                .map(|a| vectors::<3>(a, &buffers, quantized, true))
+                .transpose()?;
+            let tangents = p
+                .get(&Semantic::Tangents)
+                .map(|a| vectors::<4>(a, &buffers, quantized, true))
+                .transpose()?;
+            let uv = (0..4)
                 .map(|i| {
-                    reader
-                        .read_tex_coords(i)
-                        .map(|x| x.into_f32().collect::<Vec<_>>())
+                    p.get(&Semantic::TexCoords(i))
+                        .map(|a| vectors::<2>(a, &buffers, quantized, false))
+                        .transpose()
                 })
-                .collect();
-            checked(reader.read_tex_coords(4).is_none(), "Too many UV sets")?;
+                .collect::<Result<Vec<_>>>()?;
+            checked(
+                !p.attributes()
+                    .any(|(s, _)| matches!(s,Semantic::TexCoords(i) if i>=4)),
+                "Too many UV sets",
+            )?;
             if uv[0].is_none() {
                 d.warn("Missing UV0. Geometry preview only.")
             }
@@ -202,14 +320,7 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
                     .rposition(Option::is_some)
                     .map_or(1, |i| i as u32 + 1),
             );
-            let indices: Vec<_> = match reader.read_indices() {
-                Some(x) => x.into_u32().collect(),
-                None => (0..n as u32).collect(),
-            };
-            checked(
-                indices.len() == count && indices.iter().all(|&i| (i as usize) < n),
-                "Invalid triangle indices",
-            )?;
+            let indices = read_indices(&p, &buffers, n)?;
             let slot = if let Some(index) = p.material().index() {
                 index as u32
             } else if let Some(i) = default {
