@@ -367,6 +367,43 @@ fn shape(
         .collect())
 }
 
+// Ignore isolated ties and one-sided trains. Ease in the different
+// support only when both sides of the lower skirt extend past the hips.
+fn hem_flare(samples: &[DVec3], centre: f64, floor: f64, height: f64) -> f64 {
+    let (mut count, mut left, mut right) = (0usize, 0usize, 0usize);
+    for p in samples {
+        if p.y < floor + 0.44 * height {
+            count += 1;
+            left += usize::from(p.x < centre - 0.175 * height);
+            right += usize::from(p.x > centre + 0.175 * height);
+        }
+    }
+    let fraction = left.min(right) as f64 / count.max(1) as f64;
+    let t = ((fraction - 0.02) / 0.06).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+// Return total thigh influence and the fraction on the positive X side.
+// Coordinates are relative to the body centre and scaled by standing
+// height. Only the existing hip/thigh binding changes, never the cloth map.
+fn hem_support(x: f64, y: f64, z: f64) -> (f64, f64) {
+    fn smooth(v: f64) -> f64 {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+    // A wide train should travel mostly with the pelvis. Fade the pull
+    // of a leg with radial distance from its approximate knee axis.
+    let radius = (x.abs() - 0.055).hypot(z - 0.02);
+    let flare = smooth((0.46 - y) / 0.19) * smooth((radius - 0.015) / 0.23);
+    // Allow each knee to carry the fabric directly in front of it. Near
+    // the hip, lifting the full depth of a flounce opens gaps between tiers.
+    let front = smooth((z - 0.045) / 0.06) * smooth((0.47 - y) / 0.105);
+    let flounce = smooth((z - 0.083) / 0.04) * smooth((y - 0.337) / 0.09);
+    let influence = (0.82 - 0.64 * flare - 0.38 * flounce).max(0.18);
+    let share = (0.5 + 0.5 * x / (0.067 - 0.031 * front)).clamp(0., 1.);
+    (influence, share)
+}
+
 fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> Result<Skin> {
     sample_weights(profile, env, &mesh.positions, stop)
 }
@@ -402,6 +439,7 @@ fn sample_weights(
         offsets: vec![0],
         influences: vec![],
     };
+    let flare = hem_flare(samples, env.centre.x, env.floor, env.height);
     for (i, &p) in samples.iter().enumerate() {
         if i % 512 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
@@ -419,14 +457,24 @@ fn sample_weights(
         }
         let mut skirt = 1. - mix;
         if let [Some(a), Some(b)] = legs {
-            let x = (p.x - env.centre.x) / (env.height * 0.067);
-            let left = if profile.rig.0[a].bind.w_axis.x > profile.rig.0[b].bind.w_axis.x {
-                x
+            let side = if profile.rig.0[a].bind.w_axis.x > profile.rig.0[b].bind.w_axis.x {
+                1.
             } else {
-                -x
+                -1.
             };
-            let share = (0.5 + left * 0.5).clamp(0., 1.);
-            let support = skirt * 0.82;
+            let x = side * (p.x - env.centre.x);
+            let mut share = (0.5 + 0.5 * (x / (env.height * 0.067))).clamp(0., 1.);
+            let mut pull = 0.82;
+            if flare > 0. && skirt > 0. {
+                let (amount, local) = hem_support(
+                    x / env.height,
+                    (p.y - env.floor) / env.height,
+                    (p.z - env.centre.y) / env.height,
+                );
+                pull += flare * (amount - pull);
+                share += flare * (local - share);
+            }
+            let support = skirt * pull;
             *weights.entry(BoneId(a as u32)).or_default() += support * share;
             *weights.entry(BoneId(b as u32)).or_default() += support * (1. - share);
             skirt -= support;
@@ -785,6 +833,49 @@ mod tests {
             for i in 1..=1000 {
                 let t = f64::from(i) / 1000.;
                 assert!(y(t) > y(t - 0.001));
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_skirts_and_one_sided_trim_keep_the_original_leg_binding() {
+        let mut cloth = vec![DVec3::new(0.1, 0.4, 0.); 100];
+        cloth.extend([DVec3::new(0.3, 0.3, 0.); 12]);
+        cloth.push(DVec3::new(-0.4, 0.3, 0.));
+        cloth.extend([DVec3::new(-0.3, 0.65, 0.); 12]);
+        assert_eq!(hem_flare(&cloth, 0., 0., 1.), 0.);
+        cloth.extend([DVec3::new(-0.3, 0.3, 0.); 4]);
+        let partial = hem_flare(&cloth, 0., 0., 1.);
+        assert!(partial > 0. && partial < 1.);
+        cloth.extend([DVec3::new(-0.3, 0.3, 0.); 8]);
+        assert_eq!(hem_flare(&cloth, 0., 0., 1.), 1.);
+        for p in &mut cloth {
+            *p = *p * 1.8 + DVec3::new(0.25, 0.2, 0.);
+        }
+        assert_eq!(hem_flare(&cloth, 0.25, 0.2, 1.8), 1.);
+    }
+
+    #[test]
+    fn wide_hems_follow_the_pelvis_but_keep_local_knee_support() {
+        let (leg, right) = hem_support(0.04, 0.34, 0.115);
+        assert!(leg > 0.60 && right > 0.99);
+        let (train, _) = hem_support(0.18, 0.24, -0.25);
+        assert!(train < 0.25);
+        let (outer, _) = hem_support(0.08, 0.45, 0.14);
+        assert!(outer < hem_support(0.08, 0.45, 0.07).0);
+        for y in [0.2, 0.33, 0.4, 0.47, 0.54] {
+            for z in [-0.3, 0., 0.09, 0.16, 0.35] {
+                let mut last = 0.;
+                for i in -300..=300 {
+                    let x = f64::from(i) * 0.001;
+                    let (pull, share) = hem_support(x, y, z);
+                    let (opposite, mirror) = hem_support(-x, y, z);
+                    assert!((0.18..=0.82).contains(&pull));
+                    assert_eq!(pull, opposite);
+                    assert!((share + mirror - 1.).abs() < 1e-12);
+                    assert!((last..=1.).contains(&share) && share - last < 0.015);
+                    last = share;
+                }
             }
         }
     }
