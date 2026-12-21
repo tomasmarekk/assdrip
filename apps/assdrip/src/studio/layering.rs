@@ -1,5 +1,6 @@
 //! Compute outfit clearance from bottom to top without baking the result
 //! into individual items. The viewer and combined Wardrobe Item use this pass.
+mod lining;
 use super::*;
 use ad_domain::Mesh;
 use ad_geometry::Surface;
@@ -693,8 +694,19 @@ fn resolve(
     if prefix.is_empty() {
         fit_collar(profile, &body.skin, layers, &mut meshes, stop)?;
     }
-    for inner in 0..meshes.len() - 1 {
-        let base = layers[inner].settings;
+    for inner in 0..meshes.len() {
+        let layer = &layers[inner];
+        let base = layer.settings;
+        // Finalize this layer before using it as an obstacle for every
+        // subsequent one. A reused prefix already contains the correction.
+        if inner >= prefix.len()
+            && base.enabled
+            && base.outward > 0
+            && let Some(solved) = Arc::get_mut(&mut meshes[inner])
+        {
+            lining::separate(&layer.source, &mut solved.positions, &layer.frozen, stop)
+                .map_err(author::failure)?;
+        }
         if !(base.enabled && base.push_out) {
             continue;
         }
