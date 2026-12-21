@@ -379,35 +379,76 @@ export class Viewport {
     );
     this.draw = true;
   }
+  // Resolve a click in the same pose as the rendered meshes. A CPU ray on
+  // the source triangles would miss displaced cloth and select covered layers.
+  private atPixel(e: PointerEvent) {
+    const rect = this.canvas.getBoundingClientRect();
+    const { width, height } = this.canvas;
+    const x = Math.floor(((e.clientX - rect.left) * width) / rect.width);
+    const y = Math.floor(((e.clientY - rect.top) * height) / rect.height);
+    if (x < 0 || y < 0 || x >= width || y >= height) return;
+    const camera = this.camera.clone();
+    camera.setViewOffset(width, height, x, y, 1, 1);
+    const scene = new T.Scene();
+    scene.background = new T.Color(0);
+    const ids: string[] = [];
+    for (const [id, layer] of this.layers) {
+      const { mesh, pick } = layer;
+      if (!mesh.visible) continue;
+      const code = ids.push(id);
+      pick.color.setHex(code, T.LinearSRGBColorSpace);
+      // The body can omit eyelash cards and other transparent face slots.
+      const materials = mesh.material.map((m) => (m.visible ? pick : m));
+      const proxy = new T.Mesh(mesh.geometry, materials);
+      proxy.frustumCulled = false;
+      proxy.matrixAutoUpdate = false;
+      mesh.updateWorldMatrix(true, false);
+      proxy.matrix.copy(mesh.matrixWorld);
+      scene.add(proxy);
+    }
+    const before = this.renderer.getRenderTarget();
+    const target = new T.WebGLRenderTarget(1, 1);
+    try {
+      this.renderer.setRenderTarget(target);
+      this.renderer.render(scene, camera);
+      const pixel = new Uint8Array(4);
+      this.renderer.readRenderTargetPixels(target, 0, 0, 1, 1, pixel);
+      const code = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
+      return ids[code - 1];
+    } finally {
+      this.renderer.setRenderTarget(before);
+      target.dispose();
+    }
+  }
+
+  private flash?: { id: string; start: number };
+  highlight(id: string) {
+    if (this.flash) {
+      const prev = this.layers.get(this.flash.id);
+      if (prev) prev.highlight.value = 0;
+    }
+    this.flash = { id, start: performance.now() };
+    this.draw = true;
+  }
+
   pickGarment(select: (id: string) => void) {
     let start: PointerEvent | undefined;
     const down = (e: PointerEvent) => {
-      start =
-        this.time.reference && e.button === 0 && !e.altKey ? e : undefined;
+      start = e.button === 0 && !e.altKey ? e : undefined;
     };
     const up = (e: PointerEvent) => {
-      if (
-        !start ||
-        start.pointerId !== e.pointerId ||
-        !this.time.reference ||
-        Math.hypot(start.clientX - e.clientX, start.clientY - e.clientY) > 4
-      )
-        return;
-      start = undefined;
-      const b = this.canvas.getBoundingClientRect();
-      const ray = new T.Raycaster();
-      ray.setFromCamera(
-        new T.Vector2(
-          ((e.clientX - b.left) / b.width) * 2 - 1,
-          1 - ((e.clientY - b.top) / b.height) * 2,
-        ),
-        this.camera,
+      if (!start || start.pointerId !== e.pointerId) return;
+      const distance = Math.hypot(
+        start.clientX - e.clientX,
+        start.clientY - e.clientY,
       );
-      const surfaces = [...this.layers.values()]
-        .map((l) => l.mesh)
-        .filter((m) => m.visible);
-      const first = ray.intersectObjects(surfaces, false)[0]?.object;
-      if (first && first.name !== "body") select(first.name);
+      start = undefined;
+      if (distance > 4) return;
+      const id = this.atPixel(e);
+      if (id && id !== "body") {
+        this.highlight(id);
+        select(id);
+      }
     };
     this.canvas.addEventListener("pointerdown", down);
     this.canvas.addEventListener("pointerup", up);
@@ -685,6 +726,13 @@ export class Viewport {
     if (this.disposed) return;
     this.request = requestAnimationFrame(this.tick);
     this.controls.update();
+    if (this.flash) {
+      const layer = this.layers.get(this.flash.id);
+      const left = Math.max(0, 1 - (now - this.flash.start) / 650);
+      if (layer) layer.highlight.value = left;
+      this.draw = true;
+      if (!layer || !left) this.flash = undefined;
+    }
     const clip = this.pose.clip;
     if (this.time.playing && clip) {
       const dt = Math.max(0, now - this.last);

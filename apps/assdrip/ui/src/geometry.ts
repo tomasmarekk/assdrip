@@ -139,15 +139,20 @@ function skin(
   weights: T.DataTexture,
   body: boolean,
   secondary = false,
+  highlight?: { value: number },
 ) {
   m.customProgramCacheKey = () =>
     body
       ? m.userData.tiles
         ? "profile-skin-v1"
         : "profile-v1"
-      : secondary
-        ? "fabric-v1"
-        : "garment-v1";
+      : highlight
+        ? secondary
+          ? "fabric-highlight-v1"
+          : "garment-highlight-v1"
+        : secondary
+          ? "fabric-v1"
+          : "garment-v1";
   m.onBeforeCompile = (shader) => {
     shader.uniforms.influences = { value: weights };
     shader.uniforms.poses = { value: pose.matrix };
@@ -167,6 +172,17 @@ function skin(
           "#include <beginnormal_vertex>",
           "vec3 objectNormal=normalize(mat3(blend)*normal);",
         );
+    if (highlight) {
+      shader.uniforms.highlight = highlight;
+      shader.fragmentShader =
+        "uniform float highlight;\n" +
+        shader.fragmentShader.replace(
+          "#include <opaque_fragment>",
+          `float edge = 1.0 - clamp(abs(dot(normal,normalize(vViewPosition))),0.0,1.0);
+         outgoingLight += vec3(.12,.48,1.) * highlight * (.075+edge*edge);
+         #include <opaque_fragment>`,
+        );
+    }
     if (body && m instanceof T.MeshStandardMaterial) {
       // A consistent matte studio base layer in bind space for undecorated Full Body captures.
       shader.vertexShader =
@@ -320,6 +336,7 @@ export async function makeMesh(
     return textures.get(key)!;
   };
   const materials: T.MeshStandardMaterial[] = [];
+  const highlight = { value: 0 };
   let start = 0;
   for (let i = 0; i < groups.length; i++) {
     const source = piece?.materials[i];
@@ -355,7 +372,14 @@ export async function makeMesh(
         console.warn("Using neutral preview", error);
       }
     }
-    skin(m, pose, weights, !piece && i === 0, !!movement);
+    skin(
+      m,
+      pose,
+      weights,
+      !piece && i === 0,
+      !!movement,
+      piece ? highlight : undefined,
+    );
     if (!piece && slots === 9) faceMaterials(m, i);
     materials.push(m);
     geometry.addGroup(start, groups[i], i);
@@ -372,12 +396,19 @@ export async function makeMesh(
   });
   skin(depth, pose, weights, false, !!movement);
   mesh.customDepthMaterial = depth;
+  const pick = new T.MeshBasicMaterial({
+    side: T.DoubleSide,
+    toneMapped: false,
+  });
+  skin(pick, pose, weights, false, !!movement);
   let bytes =
     data.byteLength + 12 * n + table.byteLength + (movement?.bytes ?? 0);
   for (const t of textures.values())
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
+    pick,
+    highlight,
     table,
     movement,
     bytes,
@@ -387,6 +418,7 @@ export async function makeMesh(
       geometry.dispose();
       weights.dispose();
       depth.dispose();
+      pick.dispose();
       for (const [key, t] of textures) if (keep?.get(key) !== t) t.dispose();
       for (const m of materials) m.dispose();
     },

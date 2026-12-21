@@ -240,7 +240,7 @@ function App() {
           : ["open", "start", "importProject", "wear", "solo"].includes(
                 action.type,
               )
-            ? (current.pieces.find((p) => p.visible)?.id ??
+            ? ([...current.pieces].reverse().find((p) => p.visible)?.id ??
               current.pieces[0]?.id ??
               "")
             : action.type === "garments"
@@ -767,7 +767,10 @@ function App() {
                   <Button
                     className="layer-main"
                     variant="ghost"
-                    onPress={() => select(p.id)}
+                    onPress={() => {
+                      if (p.visible && !editing) view?.highlight(p.id);
+                      select(p.id);
+                    }}
                   >
                     <LayerThumb piece={p} view={view} ready={!busy} />
                     <div className="grow">
