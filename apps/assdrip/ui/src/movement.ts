@@ -52,9 +52,9 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     samples.push(i / 12);
   }
   const centers = new Float32Array(samples.length * 3);
-  // A 16 mm inset matches the rest sample spacing. The extra 6 mm
-  // covers gaps between samples and leaves clearance at curved joints.
-  const radius = 0.022,
+  // With a 17 mm inset these spheres cover an 18 mm radius at the skin
+  // plane, spanning gaps between samples without lifting cloth over 8 mm.
+  const radius = 0.025,
     width = radius * 2;
   const buckets = new Map<number, number>();
   const next = new Int32Array(samples.length * 8);
@@ -62,7 +62,7 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     buckets.clear();
     for (let i = 0; i < samples.length; i++) {
       const p = 3 * i;
-      skinPoint(verts, table, pose, samples[i], centers, p, radius - 0.006);
+      skinPoint(verts, table, pose, samples[i], centers, p, radius - 0.008);
       const base = cell(
         centers[p] / width - 0.5,
         centers[p + 1] / width - 0.5,

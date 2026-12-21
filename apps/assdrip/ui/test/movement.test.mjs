@@ -96,6 +96,23 @@ test("a moving hem pulls the next row while attachment vertices remain pinned", 
   assert.ok(v.every((n) => n === 0));
 });
 
+test("a loose tip between sparse body samples stays above the skin", () => {
+  const { data, table, pose } = ribbon();
+  const patch = data.slice(0, 4 * 12);
+  for (let i = 0; i < 4; ++i) {
+    patch[i * 12] = (i % 2) * 0.023;
+    patch[i * 12 + 1] = Math.floor(i / 2) * 0.023;
+  }
+  const body = bodyContacts(patch, table);
+  body.poseBody(pose);
+  const tip = new Float32Array([0.0115, 0.0115, -0.001]);
+  body.pushOut(tip, 0);
+  assert.ok(tip[2] > 0);
+  const clear = new Float32Array([0, 0, 0.009]);
+  body.pushOut(clear, 0);
+  assert.equal(clear[2], Math.fround(0.009));
+});
+
 test("contact follows the rig, pushes outward, and resets its spatial bins", () => {
   const { data, table, pose } = ribbon();
   const body = bodyContacts(data.slice(0, 12), table);
