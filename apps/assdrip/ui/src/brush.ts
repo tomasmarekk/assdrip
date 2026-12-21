@@ -6,7 +6,9 @@ import {
   brushTool,
   footprintOverlay,
   liveSculpt,
+  surfaceFor,
 } from "./footprint";
+import { strapUnderTrim } from "./cord";
 import { closestHit } from "./hit-grid";
 
 export type Options = {
@@ -158,7 +160,16 @@ export function paintSurface(
       } else ring.hidden = true;
       return;
     }
-    const point = hit.point;
+    const cord =
+      opts.tool === "cord"
+        ? strapUnderTrim(
+            geo,
+            surfaceFor(geo),
+            geo.getAttribute("point").getX(hit.face.a),
+            hit.point,
+          )
+        : undefined;
+    const point = cord?.point ?? hit.point;
     const px = anchored
       ? 18
       : opts.island || opts.tool === "inspect"
@@ -179,7 +190,7 @@ export function paintSurface(
         Math.hypot(drag.lastX - x, drag.lastY - y) < Math.max(1, px * 0.11))
     )
       return;
-    const { a, b, c } = hit.face;
+    const { a, b, c } = cord ?? hit.face;
     const bary = T.Triangle.getBarycoord(
       point,
       read(a),
@@ -211,7 +222,11 @@ export function paintSurface(
             ? "No editable points"
             : "No editable points · Check radius and freeze");
       if (anchored) {
-        const label = opts.tool === "cord" ? "Strap" : "Hemline";
+        const label = cord
+          ? "Strap under trim"
+          : opts.tool === "cord"
+            ? "Strap"
+            : "Hemline";
         const pin = tool.startsWith("fix");
         let pinned = 0;
         if (!pin) for (const w of overlay.values.values()) if (!w) pinned++;

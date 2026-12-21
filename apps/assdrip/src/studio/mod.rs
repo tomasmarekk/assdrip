@@ -1421,6 +1421,100 @@ pub(super) fn export_wardrobe(
 mod interaction_tests {
     use super::*;
     #[test]
+    #[ignore = "Requires a saved sweater and the two buckle hits captured in Studio"]
+    fn strap_attachments() -> Result<()> {
+        let path = |name| std::env::var(name).map(PathBuf::from).map_err(invalid);
+        let mut ws = Workspace::default();
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        ws.apply(
+            Action::Open {
+                path: path("ASSDRIP_QA_SWEATER")?,
+            },
+            &stop,
+            &task,
+        )?;
+        let hits: Vec<Value> =
+            serde_json::from_slice(&std::fs::read(path("ASSDRIP_QA_HITS")?)?).map_err(invalid)?;
+        assert_eq!(hits.len(), 2);
+        let id = ws.wardrobe.pieces[0].id.clone();
+        let key = format!("movement:{id}");
+        let mut previous = payload(&ws.wardrobe, &key, None)?;
+        for hit in hits {
+            let piece = &ws.wardrobe.pieces[0];
+            let rev = piece.edit().history.revision.0;
+            let stroke = serde_json::from_value(json!({
+                "revision":rev,"tool":"cord","radius":10.,"amount":1.,"weight":1.,"bone":0,
+                "delta":[0.,0.,0.],"hits":[hit]
+            }))
+            .map_err(invalid)?;
+            ws.apply(
+                Action::Brush {
+                    id: id.clone(),
+                    stroke,
+                },
+                &stop,
+                &task,
+            )?;
+            let mesh = ws.wardrobe.pieces[0].scene.garment().unwrap();
+            let mask = payload(&ws.wardrobe, &key, None)?;
+            let picked = hit["vertices"][0].as_u64().unwrap() as usize;
+            let side = mesh.positions[picked].x.signum();
+            let mut min = f64::INFINITY;
+            let mut max = f64::NEG_INFINITY;
+            for (i, p) in mesh.positions.iter().enumerate() {
+                if p.x * side <= 0. {
+                    assert_eq!(previous[i], mask[i]);
+                    continue;
+                }
+                if mask[i] != 0 {
+                    max = max.max(p.y);
+                    min = min.min(p.y);
+                }
+            }
+            println!("Cloth range {min:.3} to {max:.3} m");
+            assert!(max - min > 0.28);
+            assert!(mask.iter().filter(|&&m| m != 0).count() < 1000);
+            previous = mask;
+        }
+        let dir = path("ASSDRIP_QA_OUTPUT")?;
+        std::fs::create_dir(&dir)?;
+        let saved = ws.apply(
+            Action::Save {
+                folder: Some(dir.join("Wardrobe")),
+            },
+            &stop,
+            &task,
+        )?;
+        let restored = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+        assert_eq!(
+            payload(
+                &restored,
+                &format!("movement:{}", restored.pieces[0].id),
+                None
+            )?,
+            previous
+        );
+        println!(
+            "{} moving points after reload",
+            previous.iter().filter(|&&m| m != 0).count()
+        );
+        for (file, data) in [
+            ("fitted.bin", payload(&ws.wardrobe, &id, None)?),
+            ("fitted.json", serde_json::to_vec(&saved).unwrap()),
+            ("movement.bin", previous),
+            ("body.bin", payload(&restored, "body", None)?),
+            ("animation.bin", payload(&restored, "animation", None)?),
+            (
+                "cloth-0.bin",
+                payload(&restored, &restored.pieces[0].id, Some(0))?,
+            ),
+        ] {
+            std::fs::write(dir.join(file), data)?;
+        }
+        Ok(())
+    }
+    #[test]
     #[ignore = "Requires the local sample dress, sweater and a Full Body profile with motion"]
     fn fabric_workflow() -> Result<()> {
         let stop = AtomicBool::new(false);

@@ -248,7 +248,7 @@ export function BrushPanel({
           ])}
           <p>
             {opts.tool === "cord"
-              ? "Click just below the attachment. The highlighted strap swings freely below the green ring. The top stays pinned."
+              ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
               : opts.tool === "hem"
                 ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
                 : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
