@@ -798,6 +798,25 @@ fn armhole_ease(point: DVec3, shoulder: DVec3, height: f64) -> DVec3 {
     point + ease * (height * blend)
 }
 
+// When a shoulder rolls forward the rear seam stretches diagonally
+// across the shoulder blade. Keep a little depth behind the fold even
+// on a tight shirt, without adding volume to the chest or cuff.
+fn rear_fold(point: DVec3, shoulder: DVec3, height: f64) -> DVec3 {
+    let q = (point - shoulder) / height;
+    let zone = DVec3::new(
+        (q.x - shoulder.x.signum() * 0.007) / 0.042,
+        (q.y + 0.072) / 0.069,
+        (q.z + 0.010) / 0.056,
+    );
+    let smooth = |t: f64| {
+        let v = t.clamp(0., 1.);
+        v * v * (3. - 2. * v)
+    };
+    let envelope = smooth(1.6 * (1. - zone.length_squared()));
+    let rear = smooth((0.019 - q.z) / 0.025);
+    DVec3::new(0., -0.0045, -0.005) * (height * rear * envelope)
+}
+
 fn ease_sleeves(
     profile: &Profile,
     points: &mut [DVec3],
@@ -832,7 +851,8 @@ fn ease_sleeves(
         // A fitted shirt underneath another fitted sleeve only needs
         // a fraction of the full allowance for a relaxed armhole.
         let eased = center + armhole_ease(*p - center, arm - center, height);
-        *p = p.lerp(eased, (gap / 0.016).clamp(0.2, 1.));
+        let fold = rear_fold(*p - center, arm - center, height);
+        *p = p.lerp(eased, (gap / 0.016).clamp(0.2, 1.)) + fold;
     }
     Ok(())
 }
@@ -1357,6 +1377,11 @@ mod tests {
         let point = arm + DVec3::new(0.01, -0.11, 0.02);
         let mirror = DVec3::new(-1., 1., 1.);
         let result = armhole_ease(point, arm, h);
+        let back = point - DVec3::Z * 0.045;
+        let fold = rear_fold(back, arm, h);
+        assert!(fold.y < 0. && fold.z < 0. && fold.length() < 0.012);
+        assert_eq!(rear_fold(back * mirror, arm * mirror, h), fold * mirror);
+        assert_eq!(rear_fold(point + DVec3::Z * 0.03, arm, h), DVec3::ZERO);
         assert!(result.y < point.y - 0.02 && result.y > point.y - 0.035);
         assert!(result.z > point.z && result.x == point.x);
         assert_eq!(

@@ -362,6 +362,34 @@ fn trousers_follow_the_same_side_of_the_saddle_and_respect_pins_and_distance() {
     assert_eq!(fallback.skin.influences, original.influences);
 }
 
+// Two skin surfaces face each other across an armpit.
+fn armhole_body(tip: f64, bones: u32) -> Mesh {
+    let mut body = plane([
+        DVec3::new(-0.5, 0., 0.),
+        DVec3::new(0.5, 0., 0.),
+        DVec3::new(tip, 1., 0.),
+    ]);
+    for i in 0..3 {
+        body.positions.push(body.positions[i] + DVec3::Z * 0.04);
+    }
+    body.faces.push(Face {
+        vertices: [VertexId(3), VertexId(5), VertexId(4)],
+        slot: 0,
+    });
+    body.corners.extend_from_within(..3);
+    body.skin = Skin {
+        bones,
+        offsets: (0..=6).collect(),
+        influences: (0..6)
+            .map(|i| Influence {
+                bone: BoneId(i / 3),
+                weight: 1.,
+            })
+            .collect(),
+    };
+    body
+}
+
 #[test]
 fn armhole_weights_are_continuous_across_the_nearest_surface_change() {
     use ad_domain::{Bone, Skeleton};
@@ -377,29 +405,7 @@ fn armhole_weights_are_continuous_across_the_nearest_surface_change() {
             })
             .collect(),
     );
-    let mut body = plane([
-        DVec3::new(-0.5, 0., 0.),
-        DVec3::new(0.5, 0., 0.),
-        DVec3::new(0.18, 1., 0.),
-    ]);
-    for i in 0..3 {
-        body.positions.push(body.positions[i] + DVec3::Z * 0.04);
-    }
-    body.faces.push(Face {
-        vertices: [VertexId(3), VertexId(5), VertexId(4)],
-        slot: 0,
-    });
-    body.corners.extend_from_within(..3);
-    body.skin = Skin {
-        bones: 2,
-        offsets: (0..=6).collect(),
-        influences: (0..6)
-            .map(|i| Influence {
-                bone: BoneId(i / 3),
-                weight: 1.,
-            })
-            .collect(),
-    };
+    let body = armhole_body(0.18, 2);
     let sleeve = plane([
         DVec3::new(0.10, 0.73, 0.0199),
         DVec3::new(0.12, 0.73, 0.0201),
@@ -447,4 +453,73 @@ fn armhole_weights_are_continuous_across_the_nearest_surface_change() {
             }]
         );
     }
+}
+
+#[test]
+fn loose_sleeve_blends_across_the_armhole_without_overriding_pins_or_range() {
+    use ad_domain::{Bone, Skeleton};
+    use ad_motion::transfer_sleeves;
+    use glam::DMat4;
+
+    let body = armhole_body(0.16, 4);
+    let panel = plane([
+        DVec3::new(0.123, 0.736, 0.012),
+        DVec3::new(0.123, 0.736, 0.028),
+        DVec3::new(0.159, 0.723, 0.021),
+    ]);
+    let pins = [(2, [(BoneId(3), 1.)].into())].into();
+    let bind = |elbow, distance_m| {
+        let rig = Skeleton(
+            [
+                ("spine_04", DVec3::ZERO),
+                ("upperarm_l", DVec3::new(0.10, 0.825, 0.02)),
+                ("upperarm_r", DVec3::new(-0.10, 0.825, 0.02)),
+                ("lowerarm_l", DVec3::new(elbow, 0.72, 0.02)),
+            ]
+            .into_iter()
+            .map(|(name, p)| Bone {
+                name: name.into(),
+                parent: None,
+                bind: DMat4::from_translation(p),
+                inverse_bind: DMat4::from_translation(-p),
+            })
+            .collect(),
+        );
+        transfer_sleeves(
+            &body,
+            &rig,
+            &panel,
+            Options {
+                distance_m,
+                limit: 2,
+                pinned: &pins,
+                lining: &[],
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .skin
+    };
+    let arm_share = |s: &Skin, i| {
+        s.at(VertexId(i))
+            .unwrap()
+            .iter()
+            .filter(|w| w.bone == BoneId(1))
+            .map(|w| w.weight)
+            .sum::<f32>()
+    };
+    let local = bind(0.35, 0.085);
+    let loose = bind(0.175, 0.085);
+    let gradient = |s: &Skin| (arm_share(s, 0) - arm_share(s, 1)).abs();
+    assert!(gradient(&loose) < gradient(&local));
+    assert_eq!(
+        loose.at(VertexId(2)).unwrap(),
+        [Influence {
+            bone: BoneId(3),
+            weight: 1.
+        }]
+    );
+    let close = bind(0.175, 0.019);
+    assert_eq!(arm_share(&close, 0), 0.);
+    assert_eq!(arm_share(&close, 1), 1.);
 }

@@ -15,10 +15,11 @@ fn fade(x: f64) -> f64 {
 // B-spline keeps both the weights and their first derivative continuous
 // across cells, including on disconnected buckles, folds and button rows.
 struct Field<'a> {
-    nodes: std::collections::HashMap<glam::IVec3, (DVec3, Weights)>,
+    nodes: std::collections::HashMap<glam::IVec3, Vec<(DVec3, Weights)>>,
     surface: &'a Surface<'a>,
     origin: DVec3,
     cell: f64,
+    wide: bool,
 }
 
 impl Field<'_> {
@@ -50,19 +51,35 @@ impl Field<'_> {
             for (j, v) in y.into_iter().enumerate() {
                 for (k, w) in z.into_iter().enumerate() {
                     let key = base + glam::IVec3::new(i as i32 - 1, j as i32 - 1, k as i32 - 1);
-                    let (point, weights) = match self.nodes.entry(key) {
+                    let node = match self.nodes.entry(key) {
                         std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
                         std::collections::hash_map::Entry::Vacant(e) => {
-                            let h = self
-                                .surface
-                                .nearest(self.origin + key.as_dvec3() * self.cell);
-                            e.insert((h.point, sample(body, h)?))
+                            let center = self.origin + key.as_dvec3() * self.cell;
+                            let mut samples = Vec::with_capacity(if self.wide { 6 } else { 1 });
+                            let mut add = |q| -> Result<()> {
+                                let hit = self.surface.nearest(q);
+                                samples.push((hit.point, sample(body, hit)?));
+                                Ok(())
+                            };
+                            if self.wide {
+                                for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+                                    let offset = axis * (0.8 * self.cell);
+                                    add(center - offset)?;
+                                    add(center + offset)?;
+                                }
+                            } else {
+                                add(center)?;
+                            }
+                            e.insert(samples)
                         }
                     };
-                    let share = u * v * w * fade((range - p.distance(*point)) / (0.4 * self.cell));
-                    sum += share;
-                    for (&b, &s) in weights.iter() {
-                        *field.entry(b).or_default() += share * s;
+                    let share = u * v * w / node.len() as f64;
+                    for (point, weights) in node.iter() {
+                        let amount = share * fade((range - p.distance(*point)) / (0.4 * self.cell));
+                        sum += amount;
+                        for (&b, &s) in weights {
+                            *field.entry(b).or_default() += amount * s;
+                        }
                     }
                 }
             }
@@ -146,6 +163,7 @@ pub(super) fn blend(
                     surface,
                     nodes: Default::default(),
                     cell: h * 0.019,
+                    wide: false,
                     origin: DVec3::new(mid, lo.y, 0.),
                 },
                 (a + b) * 0.5,
@@ -255,6 +273,63 @@ pub(super) fn blend(
                 0.42 * f * f * (3. - 2. * f),
                 row,
             )?;
+        }
+
+        // Ties and sleeveless bodices use this transfer path too.
+        // Only widen sampling on a side with material near the elbow.
+        if options.distance_m < h * 0.024 {
+            return Ok(());
+        }
+        let mut covered = [false; 2];
+        for name in ["lowerarm_l", "lowerarm_r"] {
+            if let Some(elbow) = shoulder(name) {
+                for (i, p) in garment.positions.iter().enumerate() {
+                    if i % 1024 == 0 {
+                        check(stop)?;
+                    }
+                    if p.distance_squared(elbow) < (span * 0.33).powi(2) {
+                        covered[usize::from(elbow.x > center.x)] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !covered.contains(&true) {
+            return Ok(());
+        }
+        // Sample both sides of each cell to avoid a whole
+        // section of one sleeve switching to the ribs during a bend.
+        // Leave close-fitting points on their local body weights.
+        field.nodes.clear();
+        field.cell = h * 0.024;
+        field.wide = true;
+        for (i, (&p, row)) in garment.positions.iter().zip(rows.iter_mut()).enumerate() {
+            if i % 512 == 0 {
+                check(stop)?;
+            }
+            let delta = (p - center) / span;
+            let r = DVec3::new(
+                (delta.x.abs() - 0.70) / 0.51,
+                (delta.y + 0.44) / 0.72,
+                (delta.z - 0.05) / 0.77,
+            );
+            let f = fade((1. - r.length_squared()) * 2.);
+            if f == 0. || !covered[usize::from(p.x > center.x)] || options.pinned.contains_key(&i) {
+                continue;
+            }
+            // Keep the side seam attached to the ribs as the arm
+            // swings past. Let the back fold follow part of the swing
+            // when the shoulder blade rolls towards the spine.
+            let arm = fade((delta.x.abs() - 0.51) / 0.18);
+            let back = fade((0.155 - delta.z) / 0.18);
+            let across = arm.max(0.65 * back);
+            if across == 0. {
+                continue;
+            }
+            let gap = surface.nearest(p).distance;
+            let free = fade((gap - 0.0012 * h) / (0.011 * h));
+            let amount = 0.8 * f * f * (3. - 2. * f) * free * across * across * (3. - 2. * across);
+            field.blend(body, p, p, options.distance_m, amount, row)?;
         }
     }
     Ok(())

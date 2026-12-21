@@ -114,6 +114,22 @@ impl Armhole {
         })
     }
 
+    // Give the rib panel a little lateral room when the arm closes.
+    // Fade back to zero before the facing sleeve, which must be able
+    // to slide down past this panel during a shoulder swing.
+    fn rib_share(&self, p: DVec3) -> f64 {
+        let q = (p - self.origin) / self.span;
+        let x = self.outward.x.signum() * q.x;
+        let r = DVec3::new((x - 0.05) / 0.25, (q.y + 0.59) / 0.41, (q.z - 0.05) / 0.53);
+        let side = ((0.165 - x) / 0.145).clamp(0., 1.);
+        let zone = (1. - r.length_squared()).max(0.);
+        let smooth = |t: f64| t * t * (3. - 2. * t);
+        // The elbow swings behind the body. Space in front of the
+        // crease must not push the back panel into that returning arm.
+        let front = ((q.z + 0.025) / 0.165).clamp(0., 1.);
+        smooth(side) * smooth(zone) * (0.30 + 0.70 * smooth(front))
+    }
+
     fn direction(&self, p: DVec3, normal: DVec3) -> DVec3 {
         let q = (p - self.origin) / self.span;
         let x = q.dot(self.outward);
@@ -300,6 +316,39 @@ impl<'a> Obstacle<'a> {
         })
     }
 
+    fn ease_armholes(
+        &self,
+        arms: &[Armhole],
+        mesh: &mut Arc<Mesh>,
+        locked: &BTreeSet<usize>,
+        allowance: f64,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        if allowance <= 0. || arms.is_empty() {
+            return Ok(());
+        }
+        for (i, p) in Arc::make_mut(mesh).positions.iter_mut().enumerate() {
+            if i % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if p.cmplt(self.lo).any() || p.cmpgt(self.hi).any() || locked.contains(&i) {
+                continue;
+            }
+            for arm in arms {
+                let amount = arm.rib_share(*p);
+                if amount <= 0. {
+                    continue;
+                }
+                // A neighbouring layer must actually occupy the crease.
+                let hit = self.surface.nearest(*p);
+                let close = ((CELL - hit.distance) / (0.5 * CELL)).clamp(0., 1.);
+                let room = allowance.min(arm.span * 0.06);
+                p.x += arm.outward.x.signum() * amount * room * close;
+            }
+        }
+        Ok(())
+    }
+
     fn displace(
         &self,
         support: &Support,
@@ -332,7 +381,11 @@ impl<'a> Obstacle<'a> {
         }
         if power > 0. {
             field.diffuse(stop)?;
-            return field.apply(mesh, &layer.frozen, stop);
+            field.apply(mesh, &layer.frozen, stop)?;
+            // Use the same user-controlled spacing and yielding as the
+            // main pass. Only the outside of a layered fold needs ease.
+            let allowance = (gap * 5.5).min(0.0165) * power;
+            return self.ease_armholes(&support.arms, mesh, &layer.frozen, allowance, stop);
         }
 
         // Tucking is opt-in. The shared field can move an adjacent seam
@@ -969,6 +1022,39 @@ mod tests {
     }
 
     #[test]
+    fn armhole_ease_requires_local_contact_and_respects_both_sides_and_locks() -> Result<()> {
+        let w = pair()?;
+        let source = Layer::new(&w.pieces[0])?.source;
+        let stop = AtomicBool::new(false);
+        let obstacle = Obstacle::new(&source, &stop)?;
+        for outward in [DVec3::X, DVec3::NEG_X] {
+            let p = *source
+                .positions
+                .iter()
+                .max_by(|a, b| a.dot(outward).total_cmp(&b.dot(outward)))
+                .unwrap();
+            let arms = [Armhole {
+                origin: p + DVec3::new(0., 0.15, -0.041),
+                outward,
+                down: DVec3::NEG_Y,
+                front: DVec3::Z,
+                span: 0.26,
+            }];
+            let open = p + outward * (CELL + 0.002);
+            let mut mesh = source.clone();
+            Arc::make_mut(&mut mesh).positions = vec![p, p, open];
+            let locked = BTreeSet::from([1]);
+            obstacle.ease_armholes(&arms, &mut mesh, &locked, 0., &stop)?;
+            assert_eq!(mesh.positions, [p, p, open]);
+            obstacle.ease_armholes(&arms, &mut mesh, &locked, 0.012, &stop)?;
+            let shift = (mesh.positions[0] - p).dot(outward);
+            assert!((0.010..=0.012).contains(&shift));
+            assert_eq!(&mesh.positions[1..], &[p, open]);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn opposing_normals_exit_the_armhole_without_moving_the_collar_or_wrist() {
         let arm = Armhole {
             origin: DVec3::ZERO,
@@ -978,6 +1064,11 @@ mod tests {
             span: 0.26,
         };
         let under = DVec3::new(0.015, -0.13, 0.01);
+        let side = DVec3::new(0.0, -0.15, 0.041);
+        assert!(arm.rib_share(side - DVec3::Z * 0.08) < 0.31);
+        assert!(arm.rib_share(side) > 0.9);
+        assert_eq!(arm.rib_share(side + DVec3::X * 0.05), 0.);
+        assert_eq!(arm.rib_share(DVec3::ZERO), 0.);
         let a = arm.direction(under, DVec3::X);
         let b = arm.direction(under, DVec3::NEG_X);
         assert!(a.dot(b) > 0.99 && a.y < -0.75 && a.is_normalized());
@@ -1443,6 +1534,84 @@ mod tests {
                 .compute(profile, &layers, &AtomicBool::new(true))
                 .is_err()
         );
+        Ok(())
+    }
+
+    // Check what can actually be seen from an oblique view. Counting
+    // intersecting triangles alone can favour an exposed patch if the
+    // rest of that intersection moved to a less densely tessellated fold.
+    #[test]
+    #[ignore = "requires a freshly fitted full_outfit wardrobe with Walk and Run"]
+    fn sleeve_swing_keeps_the_shirt_inside_the_jacket() -> Result<()> {
+        const SIDE: usize = 540;
+        const PIXELS_PER_METRE: f64 = 500.;
+        let path = std::env::var_os("ASSDRIP_QA_WARDROBE")
+            .ok_or_else(|| invalid("ASSDRIP_QA_WARDROBE"))?;
+        let w = Wardrobe::open(Path::new(&path))?;
+        let profile = w.profile.as_ref().unwrap();
+        let layers = w.visible_layers();
+        let meshes = outfit(&w, &layers, &AtomicBool::new(false))?;
+        let piece = |label: &str| {
+            let at = layers
+                .iter()
+                .position(|&i| w.pieces[i].name == label)
+                .unwrap();
+            &meshes[at]
+        };
+        let clips = motion::list(&library::for_profile(profile)?, profile)?;
+        for (name, frame, yaw) in [("Walk", 15, -1.15_f64), ("Run", 57, 1.15)] {
+            let entry = clips.iter().find(|c| c.name == name).unwrap();
+            let clip = load_clip(&entry.path, profile)?;
+            let pose = clip.samples.frame(frame).unwrap();
+            let mut coverage = 0;
+            let mut view = vec![(f64::NEG_INFINITY, false); SIDE * SIDE];
+            let (s, c) = yaw.sin_cos();
+            for (mesh, shirt) in [(piece("03_Shirt"), true), (piece("02_Jacket"), false)] {
+                let mut projected = mesh.deform(&profile.rig, pose).unwrap();
+                for p in &mut projected {
+                    *p = DVec3::new(
+                        (c * p.x - s * p.z) * PIXELS_PER_METRE + SIDE as f64 / 2.,
+                        (1.68 - p.y) * PIXELS_PER_METRE,
+                        s * p.x + c * p.z,
+                    );
+                }
+                for face in &mesh.faces {
+                    let rest = mesh.positions[face.vertices[0].0 as usize];
+                    let underarm = shirt
+                        && (1.12..1.34).contains(&rest.y)
+                        && (0.11..0.245).contains(&rest.x.abs());
+                    let [a, b, c] = ad_geometry::triangle(face, &projected);
+                    let u = b - a;
+                    let v = c - a;
+                    let det = u.cross(v).z;
+                    if det.abs() < 1e-10 {
+                        continue;
+                    }
+                    let lo = a.min(b).min(c).ceil().max(DVec3::ZERO);
+                    let hi = a.max(b).max(c).floor().min(DVec3::splat((SIDE - 1) as f64));
+                    for y in lo.y as usize..=hi.y as usize {
+                        for x in lo.x as usize..=hi.x as usize {
+                            let q = DVec3::new(x as f64, y as f64, 0.) - a;
+                            let r = q.cross(v).z / det;
+                            let t = u.cross(q).z / det;
+                            let z = a.z + r * u.z + t * v.z;
+                            let pixel = &mut view[y * SIDE + x];
+                            if r >= 0. && t >= 0. && r + t <= 1. && z > pixel.0 {
+                                if underarm {
+                                    coverage += 1;
+                                }
+                                *pixel = (z, underarm);
+                            }
+                        }
+                    }
+                }
+            }
+            assert!(coverage > 500, "underarm outside the view");
+            let exposed = view.iter().filter(|(_, inside)| *inside).count();
+            println!("{name} frame {frame} · {exposed} exposed samples");
+            // Each sample covers 4 mm². Reject patches of 2 cm² or more.
+            assert!(exposed < 50, "{name} frame {frame}");
+        }
         Ok(())
     }
 
