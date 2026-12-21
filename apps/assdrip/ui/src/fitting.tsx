@@ -204,7 +204,8 @@ export function Fitting({
   run,
 }: Props) {
   const materials = useMaterials(item, view);
-  const [step, go] = useState(added ? 0 : 1);
+  const adjusting = item.fit;
+  const [step, go] = useState(adjusting ? 2 : added ? 0 : 1);
   const [kind, pick] = useState(() => initialStyle(item.name, item.dress));
   const [selection, select] = useState(() => selectionFor(kind));
   const [mirror, reflect] = useState(true),
@@ -213,7 +214,8 @@ export function Fitting({
     [exact, precision] = useState(false);
   const [distance, range] = useState(85);
   const [advanced, expand] = useState(false);
-  const [placement, set] = useState(item.placement);
+  const initial = adjusting ? identity : item.placement;
+  const [placement, set] = useState(initial);
   const [ease, allow] = useState(3);
   const [matchRise, setMatchRise] = useState(true);
   const [turns, setTurns] = useState(0);
@@ -235,42 +237,53 @@ export function Fitting({
     points: Float32Array;
   }>();
   const [failed, fail] = useState<{ key: string; error: string }>();
-  const hem = dressHem(selection, kind, keep);
-  const cut = patternFor(selection, kind, keep, matchRise, turns);
+  const hem = adjusting ? null : dressHem(selection, kind, keep);
+  const cut = adjusting
+    ? null
+    : patternFor(selection, kind, keep, matchRise, turns);
   const shape = JSON.stringify({ revision: item.revision, hem, pattern: cut });
-  const key =
-    hem === null && !cut
+  const key = adjusting
+    ? shape
+    : hem === null && !cut
       ? null
       : JSON.stringify({ revision: item.revision, hem, pattern: cut, ease });
   const isolated = step === 0;
   const memo = useRef(new Map<string, Float32Array>());
-  const base = useRef(item.placement);
+  const base = useRef(initial);
   const stack = useRef<Placement[]>([]),
     undo = useRef<Placement[]>([]);
   const tool = useRef<ReturnType<Viewport["manipulate"]>>(undefined);
-  const prev = useRef(item.placement);
+  const prev = useRef(initial);
   // A clearance change keeps the same coordinate system. Continue showing
   // the last compatible registration while the replacement is being solved.
   const points =
     key !== null && pattern?.shape === shape ? pattern.points : undefined;
   const error = key !== null && failed?.key === key ? failed.error : undefined;
   const session = useRef<string>(undefined);
-  const scope = points
-    ? shape
-    : JSON.stringify([item.revision, keep, ...selection]);
+  const scope =
+    adjusting || points
+      ? shape
+      : JSON.stringify([item.revision, keep, ...selection]);
   useLayoutEffect(() => {
-    if (contact && step === 2 && automatic && !busy && points)
+    if (contact && step === 2 && automatic && !busy && (points || adjusting))
       return view.liveContact(item.id);
-  }, [contact, step, automatic, busy, view, item.id, points]);
+  }, [contact, step, automatic, busy, view, item.id, points, adjusting]);
   const pending = key !== null && pattern?.key !== key && !error;
   const ready =
-    !!selection.size &&
+    (adjusting ? placement !== identity : !!selection.size) &&
     !pending &&
     !error &&
     !busy &&
     validPlacement(placement);
   const [hover, read] = useState<Placement>();
   function change(p: Placement) {
+    if (
+      p.scale === 1 &&
+      (p.factors ?? []).every((n) => n === 1) &&
+      p.degrees.every((n) => n === 0) &&
+      p.translation_mm.every((n) => n === 0)
+    )
+      p = identity;
     if (JSON.stringify(prev.current) !== JSON.stringify(p)) {
       stack.current.push(prev.current);
       if (stack.current.length > 128) stack.current.shift();
@@ -334,33 +347,36 @@ export function Fitting({
             if (current) fail({ key, error: String(e) });
           },
         ),
-      60,
+      adjusting ? 0 : 60,
     );
     return () => {
       current = false;
       clearTimeout(timer);
       cancelAnimationFrame(frame);
     };
-  }, [key, shape, item.id, item.revision]);
+  }, [key, shape, item.id, item.revision, adjusting]);
   useLayoutEffect(() => {
     if (isolated) return;
     const restore = points ? view.pattern(item.id, points) : undefined;
     if (session.current === scope) return restore;
     session.current = scope;
-    const p = points ? identity : view.placementFor(item.id, selection, keep);
+    const p =
+      adjusting || points
+        ? identity
+        : view.placementFor(item.id, selection, keep);
     stack.current = [];
     undo.current = [];
     base.current = prev.current = p;
     set(p);
     read(undefined);
     return restore;
-  }, [scope, item.id, view, selection, points, keep, isolated]);
+  }, [scope, item.id, view, selection, points, keep, isolated, adjusting]);
   useLayoutEffect(() => {
     if (isolated) return;
     if (step === 1 || busy) {
       return view.showPlacement(
         item.id,
-        points ? identity : item.placement,
+        points ? identity : initial,
         prev.current,
       );
     }
@@ -369,7 +385,7 @@ export function Fitting({
       mode,
       exact ? read : () => {},
       change,
-      points ? identity : item.placement,
+      points ? identity : initial,
     );
     handles?.update(prev.current);
     tool.current = handles;
@@ -472,6 +488,15 @@ export function Fitting({
       go(step + 1);
       return;
     }
+    if (adjusting) {
+      finish({
+        type: "adjustFit",
+        id: item.id,
+        revision: item.revision,
+        placement,
+      });
+      return;
+    }
     finish({
       type: "tailor",
       id: item.id,
@@ -488,23 +513,36 @@ export function Fitting({
     <>
       <aside className="right fitting">
         <div className="section">
-          <small className="eyebrow">GARMENT SETUP　/　0{step + 1}</small>
-          <h2>
-            {
-              ["Review your garment", "Fit to character", "Adjust the fit"][
-                step
-              ]
-            }
-          </h2>
-          <p>
-            {
-              [
-                "Rotate and inspect the source before fitting it to your character.",
-                "Pick a style, then select the areas it covers.",
-                "Adjust the garment in the viewport. Fit & wear adds animation weights.",
-              ][step]
-            }
-          </p>
+          {adjusting ? (
+            <>
+              <small className="eyebrow">ADJUST FIT</small>
+              <h2>{item.name}</h2>
+              <p>
+                Slide the fitted garment over the body. Your edits, weights and
+                fabric map stay with it.
+              </p>
+            </>
+          ) : (
+            <>
+              <small className="eyebrow">GARMENT SETUP　/　0{step + 1}</small>
+              <h2>
+                {
+                  ["Review your garment", "Fit to character", "Adjust the fit"][
+                    step
+                  ]
+                }
+              </h2>
+              <p>
+                {
+                  [
+                    "Rotate and inspect the source before fitting it to your character.",
+                    "Pick a style, then select the areas it covers.",
+                    "Adjust the garment in the viewport. Fit & wear adds animation weights.",
+                  ][step]
+                }
+              </p>
+            </>
+          )}
         </div>
         {step === 0 ? (
           <>
@@ -672,13 +710,17 @@ export function Fitting({
                     ? "E · Drag a ring. Hold Shift for 15° steps."
                     : "R · Drag the centre to resize evenly, or a box for one axis."}
               </p>
-              {points && (
+              {(points || adjusting) && (
                 <div className="autoFit">
-                  <div className="row between">
-                    <Label>Body clearance</Label>
-                    <small>{ease} mm</small>
-                  </div>
-                  <Clearance ease={ease} allow={allow} />
+                  {!adjusting && (
+                    <>
+                      <div className="row between">
+                        <Label>Body clearance</Label>
+                        <small>{ease} mm</small>
+                      </div>
+                      <Clearance ease={ease} allow={allow} />
+                    </>
+                  )}
                   <Option
                     label="Follow body while moving"
                     checked={automatic}
@@ -688,7 +730,9 @@ export function Fitting({
                     {error
                       ? error
                       : pending
-                        ? "Updating clearance… Your placement is kept."
+                        ? adjusting
+                          ? "Preparing surface…"
+                          : "Updating clearance… Your placement is kept."
                         : automatic
                           ? status ||
                             (contact
@@ -696,7 +740,9 @@ export function Fitting({
                               : contact === false
                                 ? "Live surface unavailable. Release to refit."
                                 : "Preparing live surface…")
-                          : "Preview placement only until Fit & wear."}
+                          : adjusting
+                            ? "Preview only. Apply move will fit the surface."
+                            : "Preview placement only until Fit & wear."}
                   </small>
                 </div>
               )}
@@ -785,105 +831,141 @@ export function Fitting({
                 </p>
               )}
             </div>
-            <div className="section">
-              <h3>
-                <Shirt />
-                {kind}
-              </h3>
-              <p>
-                {kind === "Dress"
-                  ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
-                  : cut?.cut === "sleeves"
-                    ? "Fit & wear blends arm and torso weights at the armholes so the sleeves move with the shoulders."
-                    : cut
-                      ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
-                      : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
-              </p>
-              {kind !== "Dress" && cut?.cut !== "skirt" && (
-                <>
-                  <Tooltip delay={300}>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      aria-expanded={advanced}
-                      onPress={() => expand(!advanced)}
-                    >
-                      Weight search · {distance} mm
-                      {advanced ? <ChevronUp /> : <ChevronDown />}
-                    </Button>
-                    <Tooltip.Content className="tip">
-                      Maximum distance for copying movement from the body. This
-                      leaves the fitted shape in place.
-                    </Tooltip.Content>
-                  </Tooltip>
-                  {advanced && (
-                    <>
-                      <Range
-                        label="Weight search (mm)"
-                        min={1}
-                        max={300}
-                        step={1}
-                        value={distance}
-                        change={range}
-                      />
-                      <small>
-                        Increase the search distance for loose panels. A large
-                        range can attach fabric to nearby limbs.
-                      </small>
-                    </>
-                  )}
-                </>
-              )}
-              {key === null && (
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={!ready}
-                  onPress={() =>
-                    finish({ type: "place", id: item.id, placement })
-                  }
-                >
-                  Keep placement only
-                </Button>
-              )}
-            </div>
+            {adjusting ? (
+              <div className="section">
+                <h3>Before applying</h3>
+                <p>
+                  Small adjustments work best. Apply move checks the fit against
+                  the body. Use Ctrl+Z to undo after applying.
+                </p>
+                {item.masked && (
+                  <p>
+                    Check body visibility after moving. Your existing mask stays
+                    in place.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="section">
+                <h3>
+                  <Shirt />
+                  {kind}
+                </h3>
+                <p>
+                  {kind === "Dress"
+                    ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
+                    : cut?.cut === "sleeves"
+                      ? "Fit & wear blends arm and torso weights at the armholes so the sleeves move with the shoulders."
+                      : cut
+                        ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
+                        : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
+                </p>
+                {kind !== "Dress" && cut?.cut !== "skirt" && (
+                  <>
+                    <Tooltip delay={300}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        aria-expanded={advanced}
+                        onPress={() => expand(!advanced)}
+                      >
+                        Weight search · {distance} mm
+                        {advanced ? <ChevronUp /> : <ChevronDown />}
+                      </Button>
+                      <Tooltip.Content className="tip">
+                        Maximum distance for copying movement from the body.
+                        This leaves the fitted shape in place.
+                      </Tooltip.Content>
+                    </Tooltip>
+                    {advanced && (
+                      <>
+                        <Range
+                          label="Weight search (mm)"
+                          min={1}
+                          max={300}
+                          step={1}
+                          value={distance}
+                          change={range}
+                        />
+                        <small>
+                          Increase the search distance for loose panels. A large
+                          range can attach fabric to nearby limbs.
+                        </small>
+                      </>
+                    )}
+                  </>
+                )}
+                {key === null && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={!ready}
+                    onPress={() =>
+                      finish({ type: "place", id: item.id, placement })
+                    }
+                  >
+                    Keep placement only
+                  </Button>
+                )}
+              </div>
+            )}
           </>
         )}
       </aside>
       <div className="setupSteps">
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={busy}
-          onPress={() =>
-            step
-              ? go(step - 1)
-              : finish(added ? { type: "remove", id: item.id } : undefined)
-          }
-        >
-          <ArrowLeft />
-          {step ? "Back" : "Cancel import"}
-        </Button>
-        <ol>
-          {steps.map((s, i) => (
-            <li
-              key={s}
-              aria-current={i === step ? "step" : undefined}
-              className={i < step ? "done" : ""}
+        {adjusting ? (
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={busy}
+              onPress={() => finish(undefined)}
             >
-              <span>{i < step ? <Check /> : i + 1}</span>
-              {s}
-            </li>
-          ))}
-        </ol>
-        <Button
-          size="sm"
-          isDisabled={busy || (!ready && step > 0)}
-          onPress={next}
-        >
-          {["Choose area", "Position garment", "Fit & wear"][step]}
-          <ArrowRight />
-        </Button>
+              Cancel
+            </Button>
+            <span className="subtle">Move · W　 Rotate · E　 Scale · R</span>
+            <Button size="sm" isDisabled={!ready} onPress={next}>
+              <Check />
+              Apply move
+            </Button>
+          </>
+        ) : (
+          <>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={busy}
+              onPress={() =>
+                step
+                  ? go(step - 1)
+                  : finish(added ? { type: "remove", id: item.id } : undefined)
+              }
+            >
+              <ArrowLeft />
+              {step ? "Back" : "Cancel import"}
+            </Button>
+            <ol>
+              {steps.map((s, i) => (
+                <li
+                  key={s}
+                  aria-current={i === step ? "step" : undefined}
+                  className={i < step ? "done" : ""}
+                >
+                  <span>{i < step ? <Check /> : i + 1}</span>
+                  {s}
+                </li>
+              ))}
+            </ol>
+            <Button
+              size="sm"
+              isDisabled={busy || (!ready && step > 0)}
+              onPress={next}
+            >
+              {["Choose area", "Position garment", "Fit & wear"][step]}
+              <ArrowRight />
+            </Button>
+          </>
+        )}
       </div>
     </>
   );

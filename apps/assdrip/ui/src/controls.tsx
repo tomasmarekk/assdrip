@@ -486,7 +486,7 @@ export function Inspector({
                 isDisabled={!enabled}
                 onPress={() => confirmReset(true)}
               >
-                Reposition
+                Start over
               </Button>
             </div>
             {reset && (
@@ -495,7 +495,7 @@ export function Inspector({
                 close={() => confirmReset(false)}
               >
                 <p>
-                  Reposition starts from the imported garment at its last
+                  Start over returns to the imported garment at its last
                   placement. It clears sculpting, fitting, weights, fabric maps
                   and the body mask. Undo restores those edits.
                 </p>

@@ -37,6 +37,7 @@ fn invalid(message: impl ToString) -> Error {
 // Keep the full precision solution inside Rust. A preview from a different
 // project, source mesh, body, revision or placement must never be accepted.
 struct CachedFit {
+    solved: Option<std::sync::Weak<ad_domain::Mesh>>,
     basis: Option<Arc<contour::PlacementBasis>>,
     placement: Placement,
     source: std::sync::Weak<ad_import::Draft>,
@@ -58,7 +59,13 @@ impl CachedFit {
         placement: &Placement,
     ) -> bool {
         let edit = piece.edit();
-        self.revision == edit.history.revision.0
+        let same_shape = match (&self.solved, &edit.history.current.solved) {
+            (None, None) => true,
+            (Some(cached), Some(current)) => cached.ptr_eq(&Arc::downgrade(&current.0)),
+            _ => false,
+        };
+        same_shape
+            && self.revision == edit.history.revision.0
             && self.gap == gap
             && self.hem == hem
             && self.pattern == cut
@@ -216,6 +223,11 @@ enum Action {
     },
     Remove {
         id: String,
+    },
+    AdjustFit {
+        id: String,
+        revision: u64,
+        placement: Placement,
     },
     Place {
         id: String,
@@ -687,6 +699,43 @@ impl Workspace {
                 w.get_mut(&id)?.name = validate_name(&name)?;
                 w.dirty = true;
             }
+            AdjustFit {
+                id,
+                revision,
+                placement,
+            } => {
+                let piece = w.get_mut(&id)?;
+                let g = piece.edit();
+                let mut layout = g.history.current.clone();
+                layout.placement = placement;
+                if !piece.visible
+                    || g.history.revision.0 != revision
+                    || layout.solved.is_none()
+                    || !layout.valid(g.draft.parts.len())
+                    || placement == Placement::default()
+                {
+                    return Err(invalid("Select a fitted garment and adjust its placement."));
+                }
+                if !layout.frozen.is_empty() {
+                    return Err(invalid(
+                        "Unfreeze the garment before moving the entire fit.",
+                    ));
+                }
+                let cached = self
+                    .fitted
+                    .take()
+                    .filter(|f| f.matches(piece, None, None, layout.gap_mm / 1000., &placement))
+                    .map(|f| f.points);
+                self.registered = None;
+                task.begin("Checking the adjusted fit");
+                message = author::apply(
+                    &mut piece.scene,
+                    author::Operation::Slide { placement, cached },
+                    stop,
+                    &|_| {},
+                )?;
+                w.dirty = true;
+            }
             Place {
                 id,
                 placement,
@@ -1091,14 +1140,19 @@ async fn dress_preview(
         old.store(true, Ordering::Relaxed);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (profile, source, gap, registered) = {
+        let (profile, source, solved, gap, registered) = {
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
             let piece = ws.wardrobe.get(&id).map_err(|e| e.detail)?;
             let g = piece.edit();
             let mut layout = g.history.current.clone();
             layout.placement = placement;
             if g.history.revision.0 != revision
-                || layout.solved.is_some()
+                || !piece.visible
+                || (layout.solved.is_some()
+                    && (hem.is_some()
+                        || pattern.is_some()
+                        || ease.is_some()
+                        || !layout.frozen.is_empty()))
                 || !layout.valid(g.draft.parts.len())
             {
                 return Err("Garment changed during placement.".to_owned());
@@ -1113,11 +1167,13 @@ async fn dress_preview(
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
                 g.draft.clone(),
+                layout.solved.map(|shape| shape.0),
                 gap,
                 registered,
             )
         };
         let cache = |placement, points, basis| CachedFit {
+            solved: solved.as_ref().map(Arc::downgrade),
             basis,
             placement,
             source: Arc::downgrade(&source),
@@ -1136,6 +1192,10 @@ async fn dress_preview(
             existing
         } else {
             let points = match (hem, pattern) {
+                (None, None) => solved
+                    .as_ref()
+                    .map(|mesh| mesh.positions.clone())
+                    .ok_or_else(|| invalid("Select a fitted garment.")),
                 (Some(hem), None) => {
                     dress::preview(&profile, &source.mesh, gap, hem, &origin, &stop)
                 }
@@ -1159,10 +1219,11 @@ async fn dress_preview(
             (points, basis)
         };
         if placement != origin {
+            let mesh = solved.as_deref().unwrap_or(&source.mesh);
             if let Some(basis) = &basis {
-                basis.apply(&source.mesh, &mut points, &placement, &stop)
+                basis.apply(mesh, &mut points, &placement, &stop)
             } else {
-                contour::reposition(&profile, &source.mesh, &mut points, &placement, &stop)
+                contour::reposition(&profile, mesh, &mut points, &placement, &stop)
             }
             .map_err(|e| e.detail)?;
         }
@@ -1955,6 +2016,7 @@ mod interaction_tests {
                 )?;
             }
             let cache = CachedFit {
+                solved: None,
                 basis: None,
                 placement: Placement::default(),
                 revision: 0,
@@ -2277,6 +2339,97 @@ mod interaction_tests {
     }
 
     #[test]
+    #[ignore = "Requires a saved fitted garment and private profile"]
+    fn adjust_saved_fit() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let output = PathBuf::from(std::env::var("ASSDRIP_QA_OUTPUT").map_err(invalid)?);
+        assert!(!output.exists());
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut ws = Workspace::default();
+        ws.apply(Action::Open { path }, &stop, &task)?;
+        let p = &ws.wardrobe.pieces[0];
+        let id = p.id.clone();
+        let old = p.scene.garment().unwrap().clone();
+        let layout = p.edit().history.current.clone();
+        let rev = p.edit().history.revision.0;
+        let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+        let adjust = |revision, y| Action::AdjustFit {
+            id: id.clone(),
+            revision,
+            placement: Placement {
+                translation_mm: [0., y, 0.],
+                ..Default::default()
+            },
+        };
+        let history = |redo| Action::History {
+            id: id.clone(),
+            redo,
+        };
+        assert!(ws.apply(adjust(rev + 1, 4.), &stop, &task).is_err());
+        assert!(ws.apply(adjust(rev, 0.), &stop, &task).is_err());
+        assert!(ws.apply(adjust(rev, f64::NAN), &stop, &task).is_err());
+        assert!(
+            ws.apply(adjust(rev, 4.), &AtomicBool::new(true), &task)
+                .is_err()
+        );
+        let current = &mut ws.wardrobe.pieces[0]
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current;
+        current.frozen.insert(0);
+        assert!(ws.apply(adjust(rev, 4.), &stop, &task).is_err());
+        ws.wardrobe.pieces[0]
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .frozen
+            .remove(&0);
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
+        let result = ws.apply(adjust(rev, 4.), &stop, &task)?;
+        println!("{}", result["message"]);
+        let next = ws.wardrobe.pieces[0].scene.garment().unwrap().clone();
+        assert_ne!(old.positions, next.positions);
+        assert_eq!(old.skin, next.skin);
+        assert_eq!(old.faces, next.faces);
+        let updated = &ws.wardrobe.pieces[0].edit().history.current;
+        assert_eq!(updated.body_mask, layout.body_mask);
+        assert_eq!(updated.movement, layout.movement);
+        assert_eq!(updated.weight_locks, layout.weight_locks);
+        assert_eq!(updated.placement, layout.placement);
+        assert!(ws.apply(adjust(rev, 4.), &stop, &task).is_err());
+        ws.apply(history(false), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
+        ws.apply(history(true), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &next);
+        let saved = ws.apply(
+            Action::Save {
+                folder: Some(output),
+            },
+            &stop,
+            &task,
+        )?;
+        let w = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+        assert_eq!(w.pieces[0].scene.garment().unwrap(), &next);
+        assert_eq!(
+            mask,
+            payload(&w, &format!("movement:{}", w.pieces[0].id), None)?
+        );
+        println!(
+            "{} vertices, {} movable",
+            next.positions.len(),
+            mask.iter().filter(|&&m| m != 0).count()
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires a local saved dress with a skirt mask and an older neckline"]
     fn refit_saved_neckline() -> Result<()> {
         let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
@@ -2515,6 +2668,7 @@ mod interaction_tests {
         let preview = dress::preview(profile, &source.mesh, 0.003, 0.226, &delta, &stop)?;
         std::fs::write(output.join("adjusted.bin"), encode_points(&preview))?;
         let cache = CachedFit {
+            solved: None,
             basis: None,
             body: Arc::downgrade(profile),
             source: Arc::downgrade(source),

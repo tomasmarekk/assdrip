@@ -17,6 +17,10 @@ pub enum Operation {
     Fit,
     Correct,
     Conform,
+    Slide {
+        placement: ad_project::edit::Placement,
+        cached: Option<Vec<glam::DVec3>>,
+    },
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
     AdaptWeights(Arc<ad_interchange::Clip>),
@@ -115,13 +119,38 @@ impl Request {
         let mut review = None;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
-            Operation::Conform => {
+            op @ (Operation::Conform | Operation::Slide { .. }) => {
+                let sliding = matches!(op, Operation::Slide { .. });
                 let gap = self.layout.gap_mm / 1000.;
                 let locked: Vec<_> = (0..mesh.positions.len())
                     .map(|i| self.layout.frozen.contains(&i))
                     .collect();
                 let mut points = mesh.positions.clone();
-                if crate::studio::dress::flared(&points) {
+                if let Operation::Slide { placement, cached } = op {
+                    if self.layout.solved.is_none() || !self.layout.frozen.is_empty() {
+                        return Err(Error::new("AD_FIT", "Select an unfrozen fitted garment."));
+                    }
+                    if let Some(preview) = cached {
+                        points = preview;
+                    } else {
+                        crate::studio::contour::reposition(
+                            &profile,
+                            &mesh,
+                            &mut points,
+                            &placement,
+                            stop,
+                        )?;
+                    }
+                    // Keep the existing seams, hardware and overlapping trim
+                    // together. The preview stays interactive, while Apply
+                    // also checks pairs within the garment.
+                    if !crate::studio::contour::preserve_trim(&mesh, &mut points, stop)? {
+                        return Err(Error::new(
+                            "AD_FIT",
+                            "Could not keep overlapping trim together. Try a smaller move.",
+                        ));
+                    }
+                } else if crate::studio::dress::flared(&points) {
                     crate::studio::dress::tighten(
                         &profile,
                         &mesh,
@@ -158,6 +187,20 @@ impl Request {
                     || after.depth_mm > before.depth_mm + 0.1
                     || after.cloth_pairs > before.cloth_pairs
                 {
+                    if sliding {
+                        return Err(Error::new(
+                            "AD_FIT",
+                            format!(
+                                "Try a smaller move. The previous fit is intact. Body crossings {} to {}, depth {:.1} to {:.1} mm, self-intersections {} to {}.",
+                                before.crossings,
+                                after.crossings,
+                                before.depth_mm,
+                                after.depth_mm,
+                                before.cloth_pairs,
+                                after.cloth_pairs
+                            ),
+                        ));
+                    }
                     return Err(Error::new(
                         "AD_FIT",
                         "Tightening would add intersections. Kept the previous shape.",
@@ -165,7 +208,15 @@ impl Request {
                 }
                 let changed = mesh.positions != points;
                 mesh.positions = points;
-                let note = if changed {
+                if sliding && !changed {
+                    return Err(Error::new(
+                        "AD_FIT",
+                        "No change to the fit. Try moving along the surface.",
+                    ));
+                }
+                let note = if sliding {
+                    "Placement updated. Weights and fabric preserved. Check the motion and body mask."
+                } else if changed {
                     "Fitted to the body. Existing weights kept."
                 } else {
                     "No safe change found. Try the sculpt brush."
@@ -1194,6 +1245,61 @@ pub fn controls(ui: &mut Ui, s: &mut Scene) {
 mod tests {
     use super::*;
     use ad_project::storage::Directory;
+    #[test]
+    fn slide_follows_current_fit_and_preserves_paint_and_history() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
+        let delta = ad_project::edit::Placement {
+            translation_mm: [0., 4., 0.],
+            ..Default::default()
+        };
+        let slide = |cached| Operation::Slide {
+            placement: delta,
+            cached,
+        };
+        assert!(batch(&mut scene, slide(None)).is_err());
+        batch(&mut scene, Operation::Fit)?;
+        batch(
+            &mut scene,
+            Operation::Transfer {
+                distance_mm: 20.,
+                pin: vec![],
+            },
+        )?;
+        let before = scene.garment().unwrap().clone();
+        let mask: Arc<[u8]> = (0..before.positions.len())
+            .map(|i| (i % 2) as u8 * 255)
+            .collect();
+        let edit = scene.edit.as_mut().unwrap();
+        edit.history.current.movement = mask.clone();
+        edit.history.current.frozen.insert(0);
+        assert!(batch(&mut scene, slide(None)).is_err());
+        assert_eq!(scene.garment().unwrap(), &before);
+        scene.edit.as_mut().unwrap().history.current.frozen.clear();
+        batch(&mut scene, slide(None))?;
+        let moved = scene.garment().unwrap().clone();
+        assert_ne!(before.positions, moved.positions);
+        assert_eq!(before.skin, moved.skin);
+        let edit = scene.edit.as_mut().unwrap();
+        assert_eq!(edit.history.current.movement, mask);
+        edit.history.undo();
+        assert_eq!(scene.garment().unwrap(), &before);
+        let stop = AtomicBool::new(false);
+        let mut preview = before.positions.clone();
+        crate::studio::contour::PlacementBasis::prepare(p, &preview, &stop)?.apply(
+            &before,
+            &mut preview,
+            &delta,
+            &stop,
+        )?;
+        batch(&mut scene, slide(Some(preview)))?;
+        assert_eq!(scene.garment().unwrap(), &moved);
+        assert_eq!(scene.edit.as_ref().unwrap().history.current.movement, mask);
+        Ok(())
+    }
+
     #[test]
     fn fit_undo_clip_and_portable_checkpoint() -> Result<()> {
         let root =

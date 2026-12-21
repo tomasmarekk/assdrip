@@ -95,7 +95,7 @@ pub(super) fn sample_into<T: Send>(
 /// Slide a solved shape over the body. Rotating or scaling the raw sleeves
 /// before registration can put the inner wall on the opposite side of the
 /// arm, at which point nearest-surface attraction folds the cuff in half.
-pub(super) fn reposition(
+pub(crate) fn reposition(
     profile: &Profile,
     mesh: &Mesh,
     points: &mut [DVec3],
@@ -117,12 +117,12 @@ struct Slide {
     anchors: Vec<(f64, DVec3)>,
 }
 
-pub(super) struct PlacementBasis {
+pub(crate) struct PlacementBasis {
     skin: ad_geometry::StaticSurface<Profile>,
     slide: Slide,
 }
 impl PlacementBasis {
-    pub(super) fn prepare(
+    pub(crate) fn prepare(
         profile: std::sync::Arc<Profile>,
         points: &[DVec3],
         stop: &AtomicBool,
@@ -133,7 +133,7 @@ impl PlacementBasis {
         Ok(Self { skin, slide })
     }
 
-    pub(super) fn apply(
+    pub(crate) fn apply(
         &self,
         mesh: &Mesh,
         points: &mut [DVec3],
@@ -909,7 +909,7 @@ fn seam_parents(source: &[DVec3]) -> Vec<usize> {
     shared
 }
 
-pub(super) fn preserve_trim(
+pub(crate) fn preserve_trim(
     mesh: &Mesh,
     positions: &mut [DVec3],
     stop: &AtomicBool,

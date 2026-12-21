@@ -20,6 +20,7 @@ import {
   Layers3,
   Library,
   Maximize2,
+  Move3D,
   Paintbrush,
   Plus,
   Redo2,
@@ -131,7 +132,11 @@ function App() {
   const [browsing, browse] = useState(false);
   const [spacing, setSpacing] = useState(false);
   const [mask, review] = useState<Proposal>();
-  const [setup, arrange] = useState<{ id: string; added: boolean }>();
+  const [setup, arrange] = useState<{
+    id: string;
+    added: boolean;
+    adjust?: number;
+  }>();
   const [brushing, setBrush] = useState("");
   const canvas = useRef<HTMLCanvasElement>(null),
     running = useRef(false),
@@ -142,7 +147,7 @@ function App() {
     view &&
     item &&
     item.id === setup.id &&
-    !item.fit &&
+    (item.fit ? setup.adjust === item.revision : setup.adjust === undefined) &&
     item.visible &&
     data?.profile
       ? setup
@@ -641,7 +646,9 @@ function App() {
           </>
         ) : fitting ? (
           <>
-            <span className="subtle">Garment setup</span>
+            <span className="subtle">
+              {item?.fit ? "Adjust fit" : "Garment setup"}
+            </span>
             <ChevronRight />
             <strong>{item?.name}</strong>
             <div className="spacer" />
@@ -651,7 +658,11 @@ function App() {
               isDisabled={!!busy}
               onPress={() => arrange(undefined)}
             >
-              {fitting.added ? "Keep original & exit" : "Exit setup"}
+              {item?.fit
+                ? "Discard changes"
+                : fitting.added
+                  ? "Keep original & exit"
+                  : "Exit setup"}
             </Button>
           </>
         ) : (
@@ -1113,6 +1124,33 @@ function App() {
                   </Tool>
                 )}
               </div>
+              {item &&
+                item.visible &&
+                item.fit &&
+                !editing &&
+                data?.profile && (
+                  <div className="section">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={!!busy || item.frozen > 0}
+                      onPress={() =>
+                        arrange({
+                          id: item.id,
+                          added: false,
+                          adjust: item.revision,
+                        })
+                      }
+                    >
+                      <Move3D /> Move fitted garment
+                    </Button>
+                    <small>
+                      {item.frozen
+                        ? "Unfreeze points before moving the whole garment."
+                        : "Keep the current shape, weights and fabric map."}
+                    </small>
+                  </div>
+                )}
               {item &&
                 item.visible &&
                 !item.fit &&
