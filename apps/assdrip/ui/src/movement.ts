@@ -232,53 +232,90 @@ function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
   }
 }
 
-// Average displacement (never position) on a sparse grid in material space.
-// This keeps unwelded lace panels together without pulling folds flat or
-// changing the original mesh. A tetrahedral stencil touches four nodes.
+// Average offsets in the fitted material space, keeping the model's relief.
+// During constraints a tetrahedron gives four neighbours per particle.
+// The render transfer samples all eight corners, so opposite sides of a
+// folded hem share the same motion regardless of scan density or UV splits.
 function materialGrid(
   verts: Float32Array,
   rep: Int32Array,
   particles: Int32Array,
+  render?: Int32Array,
 ) {
   const keys = new Map<number, number>();
-  const nodes = new Int32Array(4 * particles.length);
-  const bary = new Float32Array(nodes.length);
   const sums: number[] = [];
-  let i = 0;
-  function corner(key: number, w: number) {
-    let j = keys.get(key);
-    if (j === undefined) {
-      j = keys.size;
-      keys.set(key, j);
-      sums.push(0);
+  const width = render ? 8 : 4;
+  const pitch = render ? 0.049 : 0.027;
+  const step = [1048576, 1024, 1];
+  function stencil(points: Int32Array, gather: boolean) {
+    const nodes = new Int32Array(width * points.length);
+    const weights = new Float32Array(nodes.length);
+    let at = 0;
+    function corner(key: number, weight: number) {
+      let i = keys.get(key);
+      if (i === undefined) {
+        i = keys.size;
+        keys.set(key, i);
+        sums.push(0);
+      }
+      nodes[at] = 3 * i;
+      weights[at++] = weight;
+      if (!gather) sums[i] += weight;
     }
-    nodes[i] = j * 3;
-    bary[i++] = w;
-    sums[j] += w;
+    for (const p of points) {
+      const base = rep[p / 3] * 12;
+      const x = verts[base] / pitch,
+        y = verts[base + 1] / pitch,
+        z = verts[base + 2] / pitch;
+      const i = Math.floor(x),
+        j = Math.floor(y),
+        k = Math.floor(z);
+      let key = i * step[0] + j * step[1] + k;
+      if (render) {
+        for (let a = 0; a <= 1; a++) {
+          const u = a ? x - i : 1 - (x - i);
+          for (let b = 0; b <= 1; b++) {
+            const w = u * (b ? y - j : 1 - (y - j));
+            const id = key + a * step[0] + b * step[1];
+            corner(id, w * (1 - (z - k)));
+            corner(id + 1, w * (z - k));
+          }
+        }
+      } else {
+        const f = [x - i, y - j, z - k];
+        const [a, b, c] = [0, 1, 2].sort((a, b) => f[b] - f[a]);
+        corner(key, 1 - f[a]);
+        corner((key += step[a]), f[a] - f[b]);
+        corner((key += step[b]), f[b] - f[c]);
+        corner(key + step[c], f[c]);
+      }
+    }
+    // A render point can straddle an empty cell at a panel edge.
+    // Normalize only over the part of its footprint with samples.
+    if (gather) {
+      for (let i = 0; i < nodes.length; i += width) {
+        let total = 0;
+        for (let j = i; j < i + width; j++) {
+          if (!sums[nodes[j] / 3]) weights[j] = 0;
+          total += weights[j];
+        }
+        if (total) for (let j = i; j < i + width; j++) weights[j] /= total;
+      }
+    }
+    return { nodes, weights };
   }
-  for (const p of particles) {
-    const base = rep[p / 3] * 12;
-    const c = [0, 1, 2].map((j) => verts[base + j] / 0.027);
-    const fract = c.map((t) => t - Math.floor(t));
-    const [x, y, z] = [0, 1, 2].sort((a, b) => fract[b] - fract[a]);
-    const step = [1048576, 1024, 1];
-    let key =
-      Math.floor(c[0]) * step[0] +
-      Math.floor(c[1]) * step[1] +
-      Math.floor(c[2]);
-    corner(key, 1 - fract[x]);
-    corner((key += step[x]), fract[x] - fract[y]);
-    corner((key += step[y]), fract[y] - fract[z]);
-    corner(key + step[z], fract[z]);
-  }
-  const scatter = bary.map((w, k) => (w ? w / sums[nodes[k] / 3] : 0));
+  const input = stencil(particles, false);
+  const output = render ? stencil(render, true) : input;
+  const scatter = render ? input.weights : input.weights.slice();
+  for (let i = 0; i < scatter.length; i++)
+    if (scatter[i]) scatter[i] /= sums[input.nodes[i] / 3];
   const data = new Float32Array(3 * sums.length);
   function smooth(values: Float32Array, dest: Float32Array) {
     data.fill(0);
     let offset = 0;
     for (const p of particles) {
-      for (let k = 0; k < 4; k++) {
-        const j = nodes[offset],
+      for (let k = 0; k < width; k++) {
+        const j = input.nodes[offset],
           w = scatter[offset++];
         data[j] += w * values[p];
         data[j + 1] += w * values[p + 1];
@@ -286,13 +323,13 @@ function materialGrid(
       }
     }
     offset = 0;
-    for (const p of particles) {
+    for (const p of render ?? particles) {
       let a = 0,
         b = 0,
         c = 0;
-      for (let k = 0; k < 4; k++) {
-        const j = nodes[offset],
-          w = bary[offset++];
+      for (let k = 0; k < width; k++) {
+        const j = output.nodes[offset],
+          w = output.weights[offset++];
         a += w * data[j];
         b += w * data[j + 1];
         c += w * data[j + 2];
@@ -302,7 +339,13 @@ function materialGrid(
       dest[p + 2] = c;
     }
   }
-  return { smooth, bytes: nodes.byteLength * 3 + data.byteLength };
+  return {
+    smooth,
+    bytes:
+      input.nodes.byteLength * (render ? 2 : 3) +
+      (render ? output.nodes.byteLength * 2 : 0) +
+      data.byteLength,
+  };
 }
 
 // Dense scans often have thousands of submillimetre edges along a folded
@@ -356,38 +399,32 @@ function sampleCloth(
     triangles.push(rep[a], rep[b], rep[c]);
   }
   if (!triangles.length) return;
-  const stencil = materialGrid(verts, rep, moving);
-  const spread = new Float32Array(3 * mask.length);
-  function project(data: Float32Array) {
+  const ids = Int32Array.from(cells.values(), (id) => id * 3);
+  const stencil = materialGrid(verts, rep, ids, moving);
+  function project(data: Float32Array, hanging: boolean) {
+    stencil.smooth(data, data);
     for (const p of moving) {
-      const offset = leader[p / 3] * 3;
-      spread[p] = data[offset];
-      spread[p + 1] = data[offset + 1];
-      spread[p + 2] = data[offset + 2];
-    }
-    stencil.smooth(spread, data);
-    for (const p of moving) {
+      // Approach the painted radius smoothly. A hard cut at the
+      // boundary can wrench a narrow triangle around its neighbour.
       const limit = (0.105 * mask[p / 3]) / 255;
-      const sq = data[p] ** 2 + data[p + 1] ** 2 + data[p + 2] ** 2;
-      if (sq > limit * limit) {
-        const scale = limit / Math.sqrt(sq);
-        data[p] *= scale;
-        data[p + 1] *= scale;
-        data[p + 2] *= scale;
-      }
+      const ratio =
+        (data[p] ** 2 + data[p + 1] ** 2 + data[p + 2] ** 2) / (limit * limit);
+      // Free pendants need the full radius for a coherent swing.
+      const scale = hanging
+        ? 1 / Math.sqrt(Math.max(1, ratio))
+        : 1 / Math.sqrt(Math.cbrt(1 + ratio * ratio * ratio));
+      data[p] *= scale;
+      data[p + 1] *= scale;
+      data[p + 2] *= scale;
     }
   }
   return {
     project,
     contacts,
     triangles: new Uint32Array(triangles),
-    moving: Int32Array.from(cells.values(), (id) => id * 3),
+    moving: ids,
     bytes:
-      stencil.bytes +
-      moving.byteLength +
-      leader.byteLength +
-      contacts.byteLength +
-      spread.byteLength,
+      stencil.bytes + moving.byteLength + ids.byteLength + contacts.byteLength,
   };
 }
 
@@ -669,7 +706,7 @@ export function fabricMotion(
       }
       i += count;
     }
-    proxy?.project(display);
+    proxy?.project(display, !!hanging);
     for (const i of render) {
       const src = 3 * verts[12 * i + 10],
         dst = 3 * i;
@@ -697,6 +734,15 @@ export function fabricMotion(
       );
       if (length > limit)
         for (let j = p; j < p + 3; j++) spread[j] *= limit / length;
+    }
+    // A hip contact can push one particle across the edge of a cell.
+    // Relax the sampled offsets before the final transfer. Render
+    // vertices outside the painted area are never written.
+    if (proxy && !hanging) {
+      for (let k = 0; k < 2; k++) {
+        grid.smooth(spread, world);
+        grid.smooth(world, spread);
+      }
     }
     publish(spread);
   }
@@ -808,6 +854,7 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
   );
   const hull = new Float32Array(256 * n);
   const slices = new Float64Array(hull.length);
+  const padding = upper.movement.contacts ? 0.016 : 0.01;
   const p = new Float32Array(3);
   const samples = Int32Array.from(members),
     moving = Int32Array.from(ids);
@@ -826,7 +873,7 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
       for (let d = 0; d < n; d++) {
         // Allow for irregular sampling, diagonal triangles spanning
         // adjacent rows and the seam relaxation after projection.
-        const h = x * dx[d] + z * dz[d] + gap + 0.01;
+        const h = x * dx[d] + z * dz[d] + gap + padding;
         const k = row * n + d;
         slices[k] = Math.max(slices[k], h);
       }

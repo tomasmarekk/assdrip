@@ -384,11 +384,53 @@ impl<'a> Obstacle<'a> {
     }
 }
 
+// A folded collar can only rise so far. Seat the side and back of the
+// loop in the space already left under it. The knot stays in front and
+// the blade keeps its clearance above the buttons.
+fn band_share(delta: DVec3) -> f64 {
+    fn smooth(v: f64) -> f64 {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    }
+    let back = smooth((0.069 - delta.z) / 0.029);
+    let side = smooth((delta.x.abs() - 0.022) / 0.024) * smooth((0.093 - delta.z) / 0.037);
+    let height = smooth((delta.y + 0.043) / 0.036) * smooth((0.090 - delta.y) / 0.030);
+    back.max(side) * height * smooth((0.135 - delta.length()) / 0.025)
+}
+
+fn seat_band(
+    skin: &Surface,
+    neck: DVec3,
+    layer: &Layer,
+    mesh: &mut Arc<Mesh>,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let allowance = 0.004 + f64::from(layer.settings.thickness_mm) * 0.001;
+    for (i, p) in Arc::make_mut(mesh).positions.iter_mut().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let amount = band_share(*p - neck);
+        if amount <= 0. || layer.frozen.contains(&i) {
+            continue;
+        }
+        let hit = skin.nearest(*p);
+        let toward = hit.point - *p;
+        if hit.distance <= allowance || toward.dot(hit.normal) >= 0. {
+            continue;
+        }
+        let travel = ((hit.distance - allowance) * 0.84).min(0.027);
+        *p += toward * (amount * travel / hit.distance);
+    }
+    Ok(())
+}
+
 // Inside a collar the order reverses. Let only the collar near the
 // neck yield to the band. Do this before the ordinary inside-out pass
 // so a jacket outside both still sees the new shirt surface.
 fn fit_collar(
     profile: &Profile,
+    skin: &Surface,
     layers: &[Layer],
     meshes: &mut [Arc<Mesh>],
     stop: &AtomicBool,
@@ -409,6 +451,7 @@ fn fit_collar(
         }
         let (below, above) = meshes.split_at_mut(outer);
         let band = Surface::build(&above[0], stop).map_err(author::failure)?;
+        let mut has_collar = false;
         for (under, mesh) in layers.iter().zip(below) {
             let shirt = under.settings;
             if !shirt.enabled || shirt.outward == 0 || shirt.under_collar {
@@ -426,6 +469,7 @@ fn fit_collar(
                 {
                     continue;
                 }
+                has_collar |= band_share(q) > 0.5;
                 let radial = DVec3::new(q.x, 0., q.z);
                 let Some(dir) = radial.try_normalize() else {
                     continue;
@@ -447,6 +491,9 @@ fn fit_collar(
                 }
             }
             field.apply(mesh, &under.frozen, stop)?;
+        }
+        if has_collar {
+            seat_band(skin, neck, &layers[outer], &mut above[0], stop)?;
         }
     }
     Ok(())
@@ -591,7 +638,7 @@ fn resolve(
         }
     }
     if prefix.is_empty() {
-        fit_collar(profile, layers, &mut meshes, stop)?;
+        fit_collar(profile, &body.skin, layers, &mut meshes, stop)?;
     }
     for inner in 0..meshes.len() - 1 {
         let base = layers[inner].settings;
@@ -608,29 +655,53 @@ fn resolve(
         let (below, above) = meshes.split_at_mut(first);
         let obstacle = Obstacle::new(&below[inner], stop)?;
         let surface = &obstacle.surface;
+        let mut folded = layers[inner + 1..first]
+            .iter()
+            .any(|l| l.settings.enabled && l.settings.under_collar && l.settings.push_out);
         for (layer, mesh) in layers[first..].iter().zip(above) {
             let top = layer.settings;
+            let over_fold = folded && !top.under_collar;
+            folded |= top.enabled && top.under_collar && top.push_out;
             if !top.enabled || top.outward == 0 {
                 continue;
             }
             // The neck band runs beneath a folded collar. Fade the
             // pressure from the layer below over the knot, leaving the
             // hanging panel free to sit above shirt buttons.
-            let collar = top
-                .under_collar
-                .then(|| {
-                    profile
-                        .rig
-                        .0
-                        .iter()
-                        .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
-                })
-                .flatten()
+            let neck = profile
+                .rig
+                .0
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
                 .map(|b| b.bind.w_axis.truncate());
+            let collar = neck.filter(|_| top.under_collar);
             let before = collar.map(|_| mesh.clone());
             let locked = &layer.frozen;
             let power = f64::from(top.outward) / 100.;
             obstacle.displace(&body, mesh, layer, gap(base, top), power, stop)?;
+            // A fold presents two faces. Preserve space for both at the
+            // actual closest point, even when the stand is nearly tangent
+            // to the body and a radial clearance test misses its edge.
+            if let Some(neck) = neck.filter(|_| over_fold) {
+                let reserve = gap(base, top) + f64::from(base.thickness_mm) * 0.001;
+                let mut field = Field::default();
+                for (i, &p) in mesh.positions.iter().enumerate() {
+                    if i % 1024 == 0 {
+                        ad_geometry::check(stop).map_err(author::failure)?;
+                    }
+                    let amount = band_share(p - neck);
+                    if amount <= 0. || locked.contains(&i) {
+                        continue;
+                    }
+                    let hit = surface.nearest(p);
+                    if hit.distance < reserve && hit.distance > 1e-8 {
+                        let dir = (p - hit.point) / hit.distance;
+                        field.push(p, dir, (reserve - hit.distance).min(0.005) * amount * power);
+                    }
+                }
+                field.diffuse(stop)?;
+                field.apply(mesh, locked, stop)?;
+            }
             // A waistband may pass through a large triangle without hitting
             // any of its vertices. Check the faces after lifting the panels.
             let mut best = mesh.clone();
@@ -868,6 +939,33 @@ mod tests {
         let id = w.pieces[i].id.clone();
         let rev = w.pieces[i].edit().history.revision.0;
         apply(w, &id, rev, settings)
+    }
+
+    #[test]
+    fn folded_collar_only_seats_the_loop_and_respects_locked_points() -> Result<()> {
+        let w = pair()?;
+        let stop = AtomicBool::new(false);
+        let profile = w.profile.as_ref().unwrap();
+        let body = Surface::build(&profile.body, &stop).map_err(author::failure)?;
+        let mut layer = Layer::new(&w.pieces[0])?;
+        let mut mesh = layer.source.clone();
+        let top = *profile
+            .body
+            .positions
+            .iter()
+            .max_by(|a, b| a.y.total_cmp(&b.y))
+            .unwrap();
+        let p = top + DVec3::Y * 0.024;
+        let neck = p + DVec3::Z * 0.065;
+        let knot = neck + DVec3::Z * 0.085;
+        let blade = neck + DVec3::new(0., -0.084, 0.050);
+        Arc::make_mut(&mut mesh).positions = vec![p, p, knot, blade];
+        layer.frozen.insert(1);
+        seat_band(&body, neck, &layer, &mut mesh, &stop)?;
+        let gap = body.nearest(mesh.positions[0]).distance;
+        assert!((0.007..0.024).contains(&gap));
+        assert_eq!(&mesh.positions[1..], &[p, knot, blade]);
+        Ok(())
     }
 
     #[test]

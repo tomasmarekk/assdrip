@@ -502,3 +502,43 @@ test("dense fabric keeps the full draw mesh and hard pins under sampled contacts
   assert.ok(a.result.subarray(-size * 3).every((v) => v === 0));
   assert.ok(a.result[1] < 0);
 });
+
+test("a local contact spreads over a dense hem without a spike or a pull on the pins", () => {
+  const size = 111,
+    verts = [],
+    faces = [],
+    mask = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = size * y + x;
+      verts.push(x * 0.001, y * 0.001, 0, 0, 0, 1, 0, 0, 0, 1, i, 0);
+      if (x && y) faces.push(i - size - 1, i - size, i, i - size - 1, i, i - 1);
+      mask.push(y >= size - 4 ? 0 : y < 70 ? 255 : 96);
+    }
+  }
+  const motion = fabricMotion(
+    Float32Array.from(verts),
+    Float32Array.of(0, 1),
+    Uint8Array.from(mask),
+    Uint32Array.from(faces),
+  );
+  // A local support plane moves the centre of the loose panel forward.
+  for (let i = 0; i < mask.length; i++) {
+    const d = Math.hypot((i % size) - 55, Math.floor(i / size) - 48);
+    if (motion.contacts[i] && d < 22) motion.result[3 * i + 2] = 0.09;
+  }
+  motion.settleContacts();
+  let slope = 0,
+    peak = 0;
+  for (let i = 0; i < mask.length; i++) {
+    const z = motion.result[3 * i + 2];
+    assert.ok(z >= 0 && z <= (mask[i] * 0.105) / 255 + 1e-8);
+    if (!mask[i]) assert.equal(z, 0);
+    peak = Math.max(peak, z);
+    if (i % size)
+      slope = Math.max(slope, Math.abs(z - motion.result[3 * i - 1]));
+  }
+  assert.ok(peak > 0.01, "support still moves the cloth");
+  // At most half a millimetre of differential offset on a 1 mm edge.
+  assert.ok(slope < 0.0005, String(slope));
+});
