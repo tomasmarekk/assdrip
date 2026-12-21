@@ -668,6 +668,7 @@ impl Pattern {
             return Ok(points);
         }
         let target = contour::Target {
+            cut: Some(self.cut),
             torso: None,
             locked: &[],
             gap,

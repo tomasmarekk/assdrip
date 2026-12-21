@@ -131,6 +131,7 @@ impl Request {
                         &mesh,
                         &mut points,
                         crate::studio::contour::Target {
+                            cut: None,
                             torso: None,
                             locked: &locked,
                             gap,

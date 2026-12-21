@@ -453,6 +453,7 @@ pub(super) fn skirt(
         mesh,
         &mut fitted,
         contour::Target {
+            cut: None,
             torso: Some(&env.torso),
             locked: &[],
             gap,
@@ -477,6 +478,7 @@ pub(crate) fn tighten(
         mesh,
         points,
         contour::Target {
+            cut: None,
             torso: Some(&env.torso),
             locked,
             gap,
@@ -552,6 +554,7 @@ fn solve(
         mesh,
         &mut points,
         contour::Target {
+            cut: None,
             torso: Some(&env.torso),
             locked: &[],
             gap,

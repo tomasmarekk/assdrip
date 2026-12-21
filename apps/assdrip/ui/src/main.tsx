@@ -923,7 +923,7 @@ function App() {
           {isolated
             ? "Isolated · Esc to return"
             : editing
-              ? "Drag to brush · Alt + drag to orbit · Esc to cancel"
+              ? "Alt + drag to orbit · Scroll to zoom · Esc to cancel"
               : "Drag to orbit · Scroll to zoom · Right drag to pan"}
         </div>
       </section>

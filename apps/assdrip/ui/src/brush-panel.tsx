@@ -248,16 +248,12 @@ export function BrushPanel({
           ])}
           <p>
             {opts.tool === "cord"
-              ? "Hover over a strap just below its attachment. Click to free the connected length below the green ring. The top stays pinned."
+              ? "Click just below the attachment. The highlighted strap swings freely below the green ring. The top stays pinned."
               : opts.tool === "hem"
-                ? "Click where the skirt should start moving. All panels below that line become progressively looser, including the back."
+                ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
                 : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
           </p>
-          {anchored && (
-            <small>
-              Shift + click pins that region again. Ctrl+Z undoes a click.
-            </small>
-          )}
+          {anchored && <small>Shift + click to pin · Ctrl+Z to undo</small>}
           {buttons([
             ["loosen", "Loosen"],
             ["pin", "Pin"],

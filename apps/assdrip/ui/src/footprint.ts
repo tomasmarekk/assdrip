@@ -218,7 +218,33 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
     draw();
     return n;
   }
+  // Anchored selections can cover an entire skirt. Show a continuous
+  // preview on the temporary heat map instead of drawing thousands of dots.
+  const colors = mesh.geometry.getAttribute("color");
+  let saved: Float32Array | undefined;
+  function previewRegion(pin: boolean) {
+    if (!colors) return show();
+    if (!saved) saved = Float32Array.from(colors.array);
+    colors.array.set(saved);
+    for (const [id, w] of values) {
+      if (pin) tint.set("#77b2ff");
+      else tint.setHSL(0.46 - 0.29 * w, 0.91, 0.35 + 0.13 * w);
+      for (const i of surface.splits.get(id)!)
+        colors.setXYZ(i, tint.r, tint.g, tint.b);
+    }
+    colors.needsUpdate = true;
+    draw();
+    return values.size;
+  }
+  function restoreRegion() {
+    if (!saved) return;
+    colors.array.set(saved);
+    colors.needsUpdate = true;
+    saved = undefined;
+    draw();
+  }
   function hide() {
+    restoreRegion();
     values.clear();
     if (dots.visible) draw();
     dots.visible = false;
@@ -232,12 +258,16 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
     ) {
       if (!accumulate) values.clear();
       surface.stamp(vertices, point, reach, values);
+      if (anchorTool(reach.tool))
+        return previewRegion(reach.tool.startsWith("fix"));
+      restoreRegion();
       return show();
     },
     show,
     values,
     hide,
     dispose() {
+      restoreRegion();
       dots.removeFromParent();
       geometry.dispose();
       material.dispose();

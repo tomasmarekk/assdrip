@@ -1735,6 +1735,18 @@ mod interaction_tests {
                         );
                         if cut == pattern::Cut::Sleeves {
                             assert!(r.depth_mm < 9., "{name} frame {frame}");
+                        } else if cut == pattern::Cut::Legs {
+                            // Count both sides of the actual bend. Centred
+                            // face samples alone can miss the shin crossing.
+                            assert!(
+                                scanner.crossing_faces().iter().all(|face| {
+                                    m.faces[face.0 as usize]
+                                        .vertices
+                                        .iter()
+                                        .all(|v| m.positions[v.0 as usize].y > 0.70)
+                                }),
+                                "Knee crossing in {name}, frame {frame}"
+                            );
                         }
                     }
                 }

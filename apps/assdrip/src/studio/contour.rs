@@ -16,6 +16,7 @@ fn smooth(x: f64) -> f64 {
 }
 
 pub(crate) struct Target<'a> {
+    pub cut: Option<super::pattern::Cut>,
     pub torso: Option<&'a [bool]>,
     pub locked: &'a [bool],
     pub gap: f64,
@@ -296,8 +297,20 @@ pub(crate) fn conform(
             points[s.index] += s.delta(&field) * s.strength;
         }
     }
+    if target.cut == Some(super::pattern::Cut::Sleeves) && target.locked.is_empty() {
+        let (lo, hi) = body
+            .positions
+            .iter()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                (a.min(p.x), b.max(p.x))
+            });
+        regularize_sleeves((lo + hi) * 0.5, height, mesh, points, stop)?;
+    }
     field.fill(DVec3::ZERO);
     guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
+    if target.cut == Some(super::pattern::Cut::Legs) && target.locked.is_empty() {
+        knee_allowance(profile, &skin, points, stop)?;
+    }
     if target.torso.is_none() && target.locked.is_empty() {
         return clear_faces(mesh, points, &skin, &samples, &mut field, stop);
     }
@@ -307,6 +320,192 @@ pub(crate) fn conform(
     }
     points.clone_from_slice(&full);
     clear_faces(mesh, points, &skin, &samples, &mut field, stop)
+}
+
+// Map a small neighbourhood of the source cloth with one affine transform.
+// The same grid supports both sides of a seam and every UV island. A new
+// cross section at the elbow should not crease an otherwise straight sleeve.
+#[derive(Clone, Copy)]
+struct Region {
+    weight: f64,
+    rest: DVec3,
+    fit: DVec3,
+    xx: DMat3,
+    yx: DMat3,
+}
+impl Default for Region {
+    fn default() -> Self {
+        Self {
+            weight: 0.,
+            rest: DVec3::ZERO,
+            fit: DVec3::ZERO,
+            xx: DMat3::ZERO,
+            yx: DMat3::ZERO,
+        }
+    }
+}
+fn outer(a: DVec3, b: DVec3) -> DMat3 {
+    DMat3::from_cols(a * b.x, a * b.y, a * b.z)
+}
+fn regularize_sleeves(
+    center: f64,
+    h: f64,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let source = &mesh.positions;
+    let (lo, hi) = source
+        .iter()
+        .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
+            (a.min(p), b.max(p))
+        });
+    let scale = (hi.y - lo.y) * 0.092;
+    if scale < 1e-10 {
+        return Ok(());
+    }
+    let mut keys = HashMap::new();
+    let mut samples = Vec::with_capacity(points.len());
+    for (i, &p) in source.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        samples.push(stencil(p - lo, scale, &mut keys));
+    }
+    let mut regions = vec![Region::default(); keys.len()];
+    for (i, s) in samples.iter().enumerate() {
+        let x = (source[i] - lo) / scale;
+        let y = points[i];
+        for &(j, w) in s {
+            let r = &mut regions[j];
+            r.weight += w;
+            r.rest += w * x;
+            r.fit += w * y;
+            r.xx += outer(w * x, x);
+            r.yx += outer(w * y, x);
+        }
+    }
+    for r in &mut regions {
+        let mass = r.weight.max(1e-9);
+        r.rest /= mass;
+        r.fit /= mass;
+        let gram = r.xx - outer(r.rest, r.rest) * mass;
+        let cov = r.yx - outer(r.fit, r.rest) * mass;
+        let ridge = mass * 0.002;
+        r.yx = cov * (gram + DMat3::IDENTITY * ridge).inverse();
+    }
+    let mut candidate = points.to_vec();
+    for (i, s) in samples.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let x = (source[i] - lo) / scale;
+        let mut y = DVec3::ZERO;
+        for &(j, w) in s {
+            let r = &regions[j];
+            y += w * (r.fit + r.yx * (x - r.rest));
+        }
+        let mix = smooth(((points[i].x - center).abs() / h - 0.114) / 0.042);
+        candidate[i] = points[i].lerp(y, mix);
+    }
+    // An already even sleeve (often a low-poly jacket) may lose
+    // clearance for no improvement in local stretch. Keep it unchanged.
+    let before = sleeve_strain(mesh, points, center, h, stop)?;
+    if before > 1.6 && sleeve_strain(mesh, &candidate, center, h, stop)? < before * 0.98 {
+        points.copy_from_slice(&candidate);
+    }
+    Ok(())
+}
+
+fn sleeve_strain(
+    mesh: &Mesh,
+    points: &[DVec3],
+    center: f64,
+    h: f64,
+    stop: &AtomicBool,
+) -> Result<f64> {
+    let mut stretch = Vec::new();
+    let mut source = 0.;
+    let mut target = 0.;
+    for (i, f) in mesh.faces.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let v = f.vertices.map(|id| id.0 as usize);
+        for (a, b) in [(v[0], v[1]), (v[1], v[2]), (v[2], v[0])] {
+            if (points[a].x - center)
+                .abs()
+                .min((points[b].x - center).abs())
+                < 0.126 * h
+            {
+                continue;
+            }
+            let dx = mesh.positions[a].distance(mesh.positions[b]);
+            if dx <= 1e-10 {
+                continue;
+            }
+            let dy = points[a].distance(points[b]);
+            source += dx;
+            target += dy;
+            stretch.push(dy / dx);
+        }
+    }
+    if stretch.is_empty() || target < 1e-10 {
+        return Ok(1.);
+    }
+    let index = stretch.len() * 99 / 100;
+    let (_, high, _) = stretch.select_nth_unstable_by(index, f64::total_cmp);
+    Ok(*high * source / target)
+}
+
+// A long triangle spanning a bending knee cuts across the curved skin.
+// Reserve a smooth allowance in front and a smaller one behind the joint.
+// The reference pose, including its proportions, comes from the wearer.
+fn knee_allowance(
+    profile: &Profile,
+    skin: &Surface,
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let joint = |name: &str| {
+        profile
+            .rig
+            .0
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(name))
+            .map(|b| b.bind.w_axis.truncate())
+    };
+    let (Some(left), Some(right), Some(hip)) = (joint("calf_l"), joint("calf_r"), joint("thigh_l"))
+    else {
+        return Ok(());
+    };
+    let span = (hip.y - left.y).abs();
+    if span < 0.01 {
+        return Ok(());
+    }
+    for (i, p) in points.iter_mut().enumerate() {
+        if i % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let knee = if p.distance_squared(left) < p.distance_squared(right) {
+            left
+        } else {
+            right
+        };
+        let dy = (p.y - knee.y - 0.09 * span) / (0.35 * span);
+        if dy.abs() >= 1. {
+            continue;
+        }
+        let hit = skin.nearest(*p);
+        if hit.normal.dot(*p - hit.point) <= 0. {
+            continue;
+        }
+        let taper = smooth((span * 0.12 - hit.distance) / (span * 0.06));
+        let front = ((hit.normal.z + 0.1) * 1.6).clamp(0., 1.);
+        let extra = span * 0.024 * (1. - dy * dy).powi(2) * (0.35 + 0.65 * front) * taper;
+        *p += (*p - hit.point).try_normalize().unwrap_or(hit.normal) * extra;
+    }
+    Ok(())
 }
 
 // Long edges can cut through a convex body even if both endpoints are clear.
@@ -578,6 +777,49 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sleeve_registration_relaxes_abrupt_sections_but_preserves_even_sleeves() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut mesh = ad_interchange::load_profile(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../internal_docs/examples/fixed/data/profile.json"),
+        )?
+        .body;
+        mesh.positions.clear();
+        mesh.faces.clear();
+        for row in 0..64 {
+            for col in 0..24 {
+                let id = mesh.positions.len() as u32;
+                mesh.positions.push(DVec3::new(
+                    0.31 + col as f64 * 0.004,
+                    1.0 + row as f64 * 0.004,
+                    0.,
+                ));
+                if row > 0 && col > 0 {
+                    for f in [[id - 25, id - 24, id], [id - 25, id, id - 1]] {
+                        mesh.faces.push(ad_domain::Face {
+                            vertices: f.map(ad_domain::VertexId),
+                            slot: 0,
+                        });
+                    }
+                }
+            }
+        }
+        let mut even = mesh.positions.clone();
+        regularize_sleeves(0., 1.7, &mesh, &mut even, &stop)?;
+        assert_eq!(even, mesh.positions);
+        let mut bumpy = even;
+        for (i, p) in bumpy.iter_mut().enumerate() {
+            if i / 24 % 8 == 4 {
+                p.z += 0.012;
+            }
+        }
+        assert!(sleeve_strain(&mesh, &bumpy, 0., 1.7, &stop)? > 1.6);
+        regularize_sleeves(0., 1.7, &mesh, &mut bumpy, &stop)?;
+        assert!(sleeve_strain(&mesh, &bumpy, 0., 1.7, &stop)? < 1.2);
+        assert!(bumpy.iter().all(|v| v.z.abs() < 0.006));
+        Ok(())
+    }
     #[test]
     fn adjacent_trim_keeps_translation_and_respects_locked_points() {
         let start = [DVec3::X, DVec3::Y, DVec3::ZERO, DVec3::ZERO];

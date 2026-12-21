@@ -167,3 +167,25 @@ test("strap preview stops at the eyelet, excludes nearby cloth and matches the p
   assert.equal(brushTool("hem", true), "fixHem");
   assert.deepEqual(pick("fixCord"), strap);
 });
+
+test("anchor hover previews a smooth region and restores the original heat map", () => {
+  const geometry = fixture();
+  const color = new T.BufferAttribute(new Float32Array(9 * 3).fill(0.25), 3);
+  geometry.setAttribute("color", color);
+  const stored = color.array.slice();
+  const mesh = new T.Mesh(geometry);
+  const overlay = footprintOverlay(mesh, () => {});
+  const point = new T.Vector3(0, 0.034, 0);
+  assert.ok(
+    overlay.stamp([0, 1, 2], point, { ...reach, tool: "hem" }, false) > 0,
+  );
+  assert.notDeepEqual(color.array, stored);
+  assert.equal(mesh.children[0].visible, false);
+  assert.equal(color.getX(2), 0.25);
+  assert.equal(color.getX(1), color.getX(4));
+  overlay.hide();
+  assert.deepEqual(color.array, stored);
+  overlay.stamp([0, 1, 2], point, { ...reach, tool: "fixHem" }, false);
+  overlay.dispose();
+  assert.deepEqual(color.array, stored);
+});
