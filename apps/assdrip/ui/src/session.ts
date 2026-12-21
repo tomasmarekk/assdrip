@@ -9,6 +9,38 @@ export function continuesBrush(active: string, action: Action) {
   );
 }
 
+// Reuse a surface only when its vertices, skin weights, materials and
+// freeze flags are intact. History and Discard can cross tools.
+export function brushRefresh(
+  action: Action,
+  active?: string | null,
+  revision?: number,
+) {
+  if (!active || active !== action.id || revision === undefined) return;
+  // Finishing a group advances the outer history without editing the mesh.
+  if (action.type === "endBrush" && action.discard === false)
+    return { id: active, revision, fabric: false };
+  if (action.type === "brush") {
+    const stroke = action.stroke as
+      { tool?: string; revision?: number } | undefined;
+    if (
+      stroke?.revision !== revision ||
+      ![
+        "pin",
+        "loosen",
+        "cord",
+        "fixCord",
+        "pair",
+        "fixPair",
+        "hem",
+        "fixHem",
+      ].includes(stroke.tool ?? "")
+    )
+      return;
+  } else if (action.type !== "fabric") return;
+  return { id: active, revision, fabric: true };
+}
+
 export function quickAction(type: string) {
   return [
     "brush",

@@ -53,6 +53,29 @@ test("surface follows edges, through reaches trim, connected part crosses UV spl
   assert.deepEqual([...brush({ island: true, tool: "thaw" })], [[2, 1]]);
   assert.deepEqual([...brush({ through: true }).keys()], [0, 1, 3, 4, 5, 6]);
 });
+test("sparse point IDs retain first-seen order and distinct corner and edge counts", () => {
+  const geometry = fixture();
+  const ids = geometry.getAttribute("point");
+  const source = [909, 80, 410, 7, 33, 18, 75];
+  for (let i = 0; i < ids.count; i++) ids.setX(i, source[ids.getX(i)]);
+  const s = surfaceFor(geometry);
+  assert.deepEqual([...s.points], source);
+  assert.deepEqual([...s.splits(80)], [1, 4]);
+  assert.deepEqual(s.neighbors(80), [410, 909, 7]);
+  assert.deepEqual(s.neighbors(410), [909, 80, 7]);
+  assert.deepEqual(s.normal(80).toArray(), [0, 0, 1]);
+  assert.equal(s.relaxLimit(80), 0);
+  assert.ok(s.frozen.has(410));
+  const values = new Map();
+  s.stamp(
+    source.slice(0, 3),
+    new T.Vector3(),
+    { ...reach, island: true },
+    values,
+  );
+  assert.deepEqual([...values.keys()], [909, 80, 7]);
+});
+
 test("footprint accumulates strongest falloff once, shows move without editing reference, cleans up", () => {
   const mesh = new T.Mesh(fixture());
   const overlay = footprintOverlay(mesh, () => {});

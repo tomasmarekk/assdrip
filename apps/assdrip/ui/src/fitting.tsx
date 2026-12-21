@@ -550,10 +550,17 @@ export function Fitting({
       status !== "Fit updated"
     )
       return;
-    const timer = setTimeout(() => {
-      if (!tool.current?.dragging()) view.setupSpacing(item.id, accessory);
+    // A second drag can overlap the settlement timer. Escape or a click
+    // without motion will not change placement, so retry after release.
+    let frame = 0;
+    const timer = setTimeout(function settle() {
+      if (tool.current?.dragging()) frame = requestAnimationFrame(settle);
+      else view.setupSpacing(item.id, accessory);
     }, 75);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
   }, [
     isolated,
     busy,

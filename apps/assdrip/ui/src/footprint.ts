@@ -4,104 +4,128 @@ import * as T from "three";
 // break a brush at a UV boundary, nor connect two coincident panels.
 const cache = new WeakMap<T.BufferGeometry, Surface>();
 const sculptCache = new WeakMap<T.BufferGeometry, Surface>();
+// Group render corners and face corners independently by physical point.
+// The input IDs are indices into the original mesh, with gaps at seams.
+// Offsets avoid allocating a JS object and a Set for every point on entry.
+function groupByPoint(ids: Uint32Array, count: number) {
+  const starts = new Uint32Array(count + 1);
+  for (const id of ids) starts[id + 1]++;
+  for (let i = 1; i <= count; i++) starts[i] += starts[i - 1];
+  const next = starts.slice();
+  const data = new Uint32Array(ids.length);
+  for (let i = 0; i < ids.length; i++) data[next[ids[i]]++] = i;
+  return { starts, data };
+}
+
 class Surface {
-  points = new Map<number, T.Vector3>();
-  frozen = new Set<number>();
-  splits = new Map<number, number[]>();
-  normals = new Map<number, T.Vector3>();
-  edges = new Map<number, Set<number>>();
-
-  private readonly source: T.BufferGeometry;
+  readonly points: Uint32Array;
+  readonly frozen = new Set<number>();
   readonly ids: T.BufferAttribute | T.InterleavedBufferAttribute;
-  private limits?: Map<number, number>;
-
-  // Build once, only for Relax. Match Patch::relax using point IDs so a
-  // split UV corner is still an interior point of the physical surface.
-  relaxLimit(id: number) {
-    if (!this.limits) {
-      const ids = this.ids,
-        index = this.source.getIndex()!,
-        counts = new Map<number, number>(),
-        limits = new Map<number, number>();
-      const u = new T.Vector3(),
-        v = new T.Vector3();
-      let stride = 1;
-      for (const point of this.points.keys())
-        stride = Math.max(stride, point + 1);
-      const record = (a: number, b: number, step: number) => {
-        const key = Math.min(a, b) * stride + Math.max(a, b);
-        counts.set(key, (counts.get(key) ?? 0) + 1);
-        limits.set(a, Math.min(limits.get(a) ?? Infinity, step));
-      };
-      for (let i = 0; i < index.count; i += 3) {
-        const a = ids.getX(index.getX(i)),
-          b = ids.getX(index.getX(i + 1)),
-          c = ids.getX(index.getX(i + 2));
-        const p = this.points.get(a)!,
-          q = this.points.get(b)!,
-          r = this.points.get(c)!;
-        u.subVectors(q, p);
-        v.subVectors(r, p);
-        const longest = Math.max(
-          u.lengthSq(),
-          v.lengthSq(),
-          q.distanceToSquared(r),
-        );
-        const step =
-          longest > 0 ? (0.2 * u.cross(v).length()) / Math.sqrt(longest) : 0;
-        record(a, b, step);
-        record(b, c, step);
-        record(c, a, step);
-      }
-      for (const [edge, count] of counts)
-        if (count !== 2) {
-          limits.set(Math.floor(edge / stride), 0);
-          limits.set(edge % stride, 0);
-        }
-      this.limits = limits;
-    }
-    return this.limits.get(id) ?? 0;
-  }
+  private readonly copies: ReturnType<typeof groupByPoint>;
+  private readonly incident: ReturnType<typeof groupByPoint>;
+  private readonly faces: Uint32Array;
+  private readonly positions: T.BufferAttribute | T.InterleavedBufferAttribute;
+  private readonly adjacent = new Map<number, number[]>();
+  private readonly normals = new Map<number, T.Vector3>();
+  private readonly limits = new Map<number, number>();
 
   constructor(geometry: T.BufferGeometry, sculpt: boolean) {
-    this.source = geometry;
     const ids = (this.ids = geometry.getAttribute(
       sculpt ? "sculptPoint" : "point",
     ));
-    const pos = geometry.getAttribute("position");
+    this.positions = geometry.getAttribute("position");
     const frozen = geometry.getAttribute("frozen");
     const index = geometry.getIndex()!;
+    const corners = new Uint32Array(ids.count);
+    let count = 0;
     for (let i = 0; i < ids.count; i++) {
-      const id = ids.getX(i);
+      const id = (corners[i] = ids.getX(i));
       if (frozen.getX(i)) this.frozen.add(id);
-      const existing = this.splits.get(id);
-      if (existing) {
-        existing.push(i);
-        continue;
+      count = Math.max(count, id + 1);
+    }
+    const copies = (this.copies = groupByPoint(corners, count));
+    const points = new Uint32Array(ids.count);
+    let n = 0;
+    for (let i = 0; i < ids.count; i++) {
+      const id = corners[i];
+      if (copies.data[copies.starts[id]] === i) points[n++] = id;
+    }
+    this.points = points.subarray(0, n);
+    const faces = (this.faces = new Uint32Array(index.count));
+    for (let i = 0; i < index.count; i++) faces[i] = corners[index.getX(i)];
+    this.incident = groupByPoint(faces, count);
+  }
+
+  point(id: number, into = new T.Vector3()) {
+    return into.fromBufferAttribute(
+      this.positions,
+      this.copies.data[this.copies.starts[id]],
+    );
+  }
+  splits(id: number) {
+    const { starts, data } = this.copies;
+    return data.subarray(starts[id], starts[id + 1]);
+  }
+
+  // Only materialise neighborhoods touched by the current tool. Keep the
+  // same face order as Rust, including both sides of a stitched UV seam.
+  neighbors(id: number) {
+    let list = this.adjacent.get(id);
+    if (!list) {
+      const { starts, data } = this.incident;
+      const unique = new Set<number>();
+      for (let i = starts[id]; i < starts[id + 1]; i++) {
+        const k = data[i],
+          first = k - (k % 3);
+        unique.add(this.faces[first + ((k + 1) % 3)]);
+        unique.add(this.faces[first + ((k + 2) % 3)]);
       }
-      this.splits.set(id, [i]);
-      this.normals.set(id, new T.Vector3());
-      this.points.set(id, new T.Vector3().fromBufferAttribute(pos, i));
-      this.edges.set(id, new Set());
+      list = [...unique];
+      this.adjacent.set(id, list);
     }
+    return list;
+  }
+
+  // Compute area-weighted normals and the shortest altitude only where a
+  // sculpt tool needs them. A boundary or non-manifold edge blocks Relax.
+  normal(id: number) {
+    const cached = this.normals.get(id);
+    if (cached) return cached;
+    const { starts, data } = this.incident;
+    const p = this.point(id),
+      u = new T.Vector3(),
+      v = new T.Vector3();
     const normal = new T.Vector3(),
-      edge = new T.Vector3();
-    for (let i = 0; i < index.count; i += 3) {
-      const a = ids.getX(index.getX(i));
-      const b = ids.getX(index.getX(i + 1));
-      const c = ids.getX(index.getX(i + 2));
-      const p = this.points.get(a)!;
-      normal
-        .subVectors(this.points.get(b)!, p)
-        .cross(edge.subVectors(this.points.get(c)!, p));
-      this.normals.get(a)!.add(normal);
-      this.normals.get(b)!.add(normal);
-      this.normals.get(c)!.add(normal);
-      this.edges.get(a)!.add(b).add(c);
-      this.edges.get(b)!.add(a).add(c);
-      this.edges.get(c)!.add(a).add(b);
+      counts = new Map<number, number>();
+    let limit = Infinity;
+    for (let i = starts[id]; i < starts[id + 1]; i++) {
+      const k = data[i],
+        first = k - (k % 3);
+      const a = this.faces[first + ((k + 1) % 3)],
+        b = this.faces[first + ((k + 2) % 3)];
+      counts.set(a, (counts.get(a) ?? 0) + 1);
+      counts.set(b, (counts.get(b) ?? 0) + 1);
+      this.point(a, u).sub(p);
+      this.point(b, v).sub(p);
+      const longest = Math.max(
+        u.lengthSq(),
+        v.lengthSq(),
+        u.distanceToSquared(v),
+      );
+      normal.add(u.cross(v));
+      limit = Math.min(
+        limit,
+        longest > 0 ? (0.2 * u.length()) / Math.sqrt(longest) : 0,
+      );
     }
-    for (const n of this.normals.values()) n.normalize();
+    for (const n of counts.values()) if (n !== 2) limit = 0;
+    this.limits.set(id, Number.isFinite(limit) ? limit : 0);
+    this.normals.set(id, normal.normalize());
+    return normal;
+  }
+  relaxLimit(id: number) {
+    if (!this.limits.has(id)) this.normal(id);
+    return this.limits.get(id)!;
   }
 
   // Bounded shortest paths on triangle edges, as in Patch::footprint.
@@ -114,11 +138,12 @@ class Surface {
     movement?: Uint8Array,
   ) {
     const radius = reach.radius * 0.001;
+    const scratch = new T.Vector3();
     const mark = (id: number, t: number) => {
       if (this.frozen.has(id) !== (reach.tool === "thaw")) return;
       if (
         reach.tool === "relax" &&
-        (!this.relaxLimit(id) || !this.normals.get(id)?.lengthSq())
+        (!this.relaxLimit(id) || !this.normal(id).lengthSq())
       )
         return;
       const w = (1 - t) ** 2 * (1 + 2 * t);
@@ -133,7 +158,7 @@ class Surface {
         const bounds = new T.Box3();
         while (ids.length) {
           const id = ids.pop()!;
-          const p = this.points.get(id)!;
+          const p = this.point(id);
           if (below.has(id) || p.y > cap) continue;
           below.add(id);
           bounds.expandByPoint(p);
@@ -142,21 +167,23 @@ class Surface {
             bounds.max.z - bounds.min.z,
           );
           if (width > 0.16) return;
-          for (const n of this.edges.get(id)!) ids.push(n);
+          for (const n of this.neighbors(id)) ids.push(n);
         }
         const size = bounds.getSize(new T.Vector3());
         if (Math.max(size.x, size.z) > (center.y - bounds.min.y) * 0.85 + 0.012)
           return;
       } else {
-        for (const [id, p] of this.points) if (p.y <= cap) below.add(id);
+        const q = new T.Vector3();
+        for (const id of this.points)
+          if (this.point(id, q).y <= cap) below.add(id);
       }
       let length = 0;
       for (const id of below)
-        length = Math.max(length, center.y - this.points.get(id)!.y);
+        length = Math.max(length, center.y - this.point(id, scratch).y);
       if (length < 0.012) return;
       const pinned = Math.min(0.004, length * 0.12);
       for (const id of below) {
-        const d = center.y - this.points.get(id)!.y;
+        const d = center.y - this.point(id, scratch).y;
         const f = T.MathUtils.clamp(
           (d - pinned) / ((length - pinned) * (cord ? 0.72 : 1)),
           0,
@@ -169,10 +196,10 @@ class Surface {
         // Match repin_above. Set iteration visits new points added uphill.
         for (const id of below) {
           if (!movement[id] || this.frozen.has(id)) continue;
-          for (const v of this.edges.get(id)!) {
+          for (const v of this.neighbors(id)) {
             if (
               !below.has(v) &&
-              this.points.get(v)!.y > cap &&
+              this.point(v, scratch).y > cap &&
               movement[v] > 0 &&
               movement[v] <= movement[id] &&
               !this.frozen.has(v)
@@ -186,13 +213,15 @@ class Surface {
       return;
     }
     if (reach.through) {
-      for (const [id, point] of this.points) {
-        const d2 = point.distanceToSquared(center);
+      const q = new T.Vector3();
+      for (const id of this.points) {
+        const d2 = this.point(id, q).distanceToSquared(center);
         if (d2 < radius * radius) mark(id, Math.sqrt(d2) / radius);
       }
       return;
     }
     const distance = new Map<number, number>();
+    const from = new T.Vector3();
     const queue: number[] = [];
     function visit(id: number, d: number) {
       if (d >= (distance.get(id) ?? radius)) return;
@@ -200,15 +229,15 @@ class Surface {
       distance.set(id, d);
     }
     for (const id of vertices)
-      visit(id, reach.island ? 0 : this.points.get(id)!.distanceTo(center));
+      visit(id, reach.island ? 0 : this.point(id).distanceTo(center));
     for (let i = 0; i < queue.length; i++) {
       const id = queue[i],
-        p = this.points.get(id)!;
+        p = this.point(id, from);
       const d = distance.get(id)!;
-      for (const next of this.edges.get(id)!)
+      for (const next of this.neighbors(id))
         visit(
           next,
-          reach.island ? 0 : d + p.distanceTo(this.points.get(next)!),
+          reach.island ? 0 : d + p.distanceTo(this.point(next, scratch)),
         );
     }
     for (const [id, d] of distance) mark(id, d / radius);
@@ -261,7 +290,7 @@ export function footprintOverlay(
   const geometry = new T.BufferGeometry();
   const attr = (name: string) => {
     const a = new T.BufferAttribute(
-      new Float32Array(3 * surface.points.size),
+      new Float32Array(3 * surface.points.length),
       3,
     );
     geometry.setAttribute(name, a.setUsage(T.DynamicDrawUsage));
@@ -282,10 +311,11 @@ export function footprintOverlay(
   dots.visible = false;
   mesh.add(dots);
   const tint = new T.Color();
+  const cursor = new T.Vector3();
   function show(delta: number[] = [0, 0, 0]) {
     let n = 0;
     for (const [id, weight] of values) {
-      const p = surface.points.get(id)!;
+      const p = surface.point(id, cursor);
       pos.setXYZ(
         n,
         p.x + weight * delta[0],
@@ -318,7 +348,7 @@ export function footprintOverlay(
     for (const [id, w] of values) {
       if (pin || w === 0) tint.set("#77b2ff");
       else tint.setHSL(0.46 - 0.29 * w, 0.91, 0.35 + 0.13 * w);
-      for (const i of surface.splits.get(id)!)
+      for (const i of surface.splits(id))
         colors.setXYZ(i, tint.r, tint.g, tint.b);
     }
     colors.needsUpdate = true;
@@ -384,6 +414,8 @@ export function liveSculpt(
   const original = mesh.geometry,
     surface = surfaceFor(original, true);
   let preview: T.BufferGeometry | undefined;
+  const base = new T.Vector3(),
+    neighbor = new T.Vector3();
   const next = new T.Vector3(),
     offset = new T.Vector3();
   function update(
@@ -400,16 +432,16 @@ export function liveSculpt(
     if (!preview) mesh.geometry = preview = original.clone();
     const pos = preview.getAttribute("position");
     for (const [id, w] of values) {
-      const p = surface.points.get(id)!;
+      const p = surface.point(id, base);
       if (tool === "move") offset.fromArray(delta);
       else if (tool === "smooth" || tool === "relax") {
-        const edges = surface.edges.get(id)!;
-        if (!edges.size) continue;
+        const edges = surface.neighbors(id);
+        if (!edges.length) continue;
         offset.setScalar(0);
-        for (const other of edges) offset.add(surface.points.get(other)!);
-        offset.divideScalar(edges.size).sub(p);
+        for (const other of edges) offset.add(surface.point(other, neighbor));
+        offset.divideScalar(edges.length).sub(p);
         if (tool === "relax") {
-          const normal = surface.normals.get(id)!;
+          const normal = surface.normal(id);
           if (!normal.lengthSq()) continue;
           offset
             .addScaledVector(normal, -normal.dot(offset))
@@ -418,11 +450,10 @@ export function liveSculpt(
         offset.multiplyScalar(strength);
       } else
         offset
-          .copy(surface.normals.get(id)!)
+          .copy(surface.normal(id))
           .multiplyScalar(amount * (tool === "inflate" ? 0.001 : -0.001));
       next.copy(p).addScaledVector(offset, w);
-      for (const i of surface.splits.get(id)!)
-        pos.setXYZ(i, next.x, next.y, next.z);
+      for (const i of surface.splits(id)) pos.setXYZ(i, next.x, next.y, next.z);
     }
     pos.needsUpdate = true;
     draw();

@@ -3,7 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
 import { decodeDistances, type Field } from "./live-fit";
 import { handles } from "./handles";
-import { placementMatrix, type Mode } from "./placement";
+import { placementMatrix, spacingInput, type Mode } from "./placement";
 import { identity, suggest } from "./zones";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, necklineView, type Issue } from "./findings";
@@ -246,20 +246,7 @@ export class Viewport {
     const mesh = this.layers.get(id)?.mesh;
     if (!mesh || !this.synced.some((p) => p.visible && p.id !== id && p.fit))
       return;
-    mesh.updateMatrix();
-    const inverse = new T.Matrix3().setFromMatrix4(mesh.matrix).invert();
-    const pos = mesh.geometry.getAttribute("position"),
-      ids = mesh.geometry.getAttribute("point");
-    let count = 0;
-    for (let i = 0; i < ids.count; i++)
-      count = Math.max(count, ids.getX(i) + 1);
-    const points = new Float32Array(count * 3),
-      q = new T.Vector3();
-    for (let i = 0; i < pos.count; i++) {
-      q.fromBufferAttribute(pos, i)
-        .applyMatrix4(mesh.matrix)
-        .toArray(points, ids.getX(i) * 3);
-    }
+    const { points, inverse } = spacingInput(mesh);
     this.setupLayer = {
       id,
       key: ++this.setupSequence,
@@ -423,6 +410,10 @@ export class Viewport {
     this.scene.add(this.ground, this.grid, this.light, sky, fill, rim);
     this.camera.position.set(0.45, 1.03, 4);
     this.controls.target.set(0, 0.9, 0);
+    // Start compilation alongside the first scene load. Reuse this program
+    // for weight, freeze and movement paint across strokes and garments.
+    const heat = new T.Mesh(new T.BufferGeometry(), this.brushMaterial);
+    void renderer.compileAsync(heat, this.camera, this.scene);
     this.observer = new ResizeObserver(() => this.resize());
     this.observer.observe(canvas);
     this.resize();
@@ -461,7 +452,7 @@ export class Viewport {
   }
   async sync(
     state: Session,
-    propertyEdit?: { id: string; revision: number },
+    propertyEdit?: { id: string; revision: number; fabric?: boolean },
     reopen = false,
   ) {
     this.clearMark();
@@ -532,7 +523,13 @@ export class Viewport {
         before.revision === propertyEdit.revision &&
         revision === before.revision + 1
       ) {
-        this.style(before, p.materials);
+        if (propertyEdit.fabric) {
+          const mask = p.movement
+            ? new Uint8Array(await buffer("movement:" + id))
+            : undefined;
+          if (gen !== this.generation || this.disposed) return;
+          before.repaint(mask);
+        } else this.style(before, p.materials);
         before.revision = revision;
       }
       if (before && before.revision === revision) {
@@ -624,7 +621,9 @@ export class Viewport {
         layer.mesh.visible =
           id === "body" ? this.visibility : !!items.get(id)?.visible;
     }
-    this.stack(state.pieces, ready);
+    // Brush editing shows unspaced sources. Resolve the accepted group
+    // once on exit instead of queuing an invisible solve on every stroke.
+    if (!state.brushing) this.stack(state.pieces, ready);
     if (changed || initial) this.frame();
     this.draw = true;
   }
@@ -970,6 +969,11 @@ export class Viewport {
       return n;
     }
   }
+  private readonly brushMaterial = new T.MeshStandardMaterial({
+    vertexColors: true,
+    side: T.DoubleSide,
+    roughness: 0.7,
+  });
   private exitBrush?: () => void;
   clearMark() {
     if (!this.removeMark) return;
@@ -1014,11 +1018,16 @@ export class Viewport {
     this.controls.update();
     this.draw = true;
   }
+  previewBrush() {
+    this.stack(this.synced);
+    this.draw = true;
+  }
   brush(
     item: Piece,
     opts: Options,
     run: (a: Action) => void,
     close: () => void,
+    preview: () => void,
     inspect: (rows: [number, number][]) => void,
     focus: boolean,
   ) {
@@ -1041,6 +1050,7 @@ export class Viewport {
       this.layers,
       item,
       opts,
+      this.brushMaterial,
       run,
       close,
       () => (this.draw = true),
@@ -1061,7 +1071,8 @@ export class Viewport {
     };
     this.exitBrush = () => {
       restore();
-      close();
+      this.previewBrush();
+      preview();
     };
     this.pose.separate.value = false;
     return restore;
@@ -1279,6 +1290,7 @@ export class Viewport {
     this.grid.dispose();
     this.light.shadow.dispose();
     this.pickTarget.dispose();
+    this.brushMaterial.dispose();
     this.renderer.dispose();
   }
 }

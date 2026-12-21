@@ -12,6 +12,7 @@ test("detail maps material corners and restores full topology during a brush ses
   assert.equal(preview.select(Uint32Array.of(3, 3, 2, 3, 5, 6, 7, 8)), 2);
   assert.deepEqual([...indices.slice(0, 6)], [1, 7, 5, 9, 10, 11]);
   assert.equal(geo.groups[1].start, 3);
+  assert.deepEqual(preview.originalIndices(), original);
   preview.edit(true);
   assert.deepEqual(indices, original);
   preview.edit(false);

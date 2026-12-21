@@ -473,6 +473,49 @@ export async function makeMesh(
     verts,
     boneNames,
     movement,
+    // Fabric paint is independent of positions and skin weights. Keep the
+    // renderer buffers and hit grid alive. Rebind the shader variant only
+    // when the first point is loosened or the last one is pinned.
+    repaint(mask?: Uint8Array) {
+      const current = this.movement;
+      const next = mask
+        ? fabricMotion(verts, table, mask, detail.originalIndices(), boneNames)
+        : null;
+      const offset = geometry.getAttribute("extraOffset") as
+        T.BufferAttribute | undefined;
+      if (next) {
+        if (offset) {
+          offset.array = next.result;
+          offset.needsUpdate = true;
+        } else {
+          geometry.setAttribute(
+            "extraOffset",
+            new T.BufferAttribute(next.result, 3).setUsage(T.DynamicDrawUsage),
+          );
+        }
+      } else if (offset) {
+        offset.array.fill(0);
+        offset.needsUpdate = true;
+      }
+      if (!!next !== !!current) {
+        for (const m of [...materials, depth, pick]) {
+          skin(
+            m,
+            pose,
+            weights,
+            false,
+            !!next,
+            m === depth || m === pick ? undefined : highlight,
+            live,
+          );
+          m.needsUpdate = true;
+        }
+      }
+      this.movement = next;
+      this.bytes +=
+        (next?.bytes ?? offset?.array.byteLength ?? 0) -
+        (current?.bytes ?? offset?.array.byteLength ?? 0);
+    },
     contacts,
     bytes,
     textures,

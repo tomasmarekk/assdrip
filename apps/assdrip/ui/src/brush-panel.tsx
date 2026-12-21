@@ -17,13 +17,31 @@ import {
   Snowflake,
   Sun,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
 import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
-import type { Options } from "./brush";
+import { paintScale, type Options } from "./brush";
 import { anchorTool, brushTool } from "./footprint";
+
+function WeightScale({ fabric = false }: { fabric?: boolean }) {
+  const draw = useCallback(
+    (canvas: HTMLCanvasElement | null) => {
+      if (canvas) paintScale(canvas, fabric);
+    },
+    [fabric],
+  );
+  return (
+    <canvas
+      aria-hidden="true"
+      ref={draw}
+      width={256}
+      height={1}
+      className="weightScale"
+    />
+  );
+}
 
 const sculptTools = [
   [
@@ -82,6 +100,10 @@ export function BrushPanel({
   enabled,
   run,
   close,
+  preview,
+  previewBrush,
+  spacing,
+  clip,
   focus,
   toggleFocus,
 }: {
@@ -91,6 +113,10 @@ export function BrushPanel({
   enabled: boolean;
   run: (a: Action) => void;
   close: (discard?: boolean) => void;
+  preview: boolean;
+  previewBrush: (show: boolean) => void;
+  spacing: boolean;
+  clip?: string;
   focus: boolean;
   toggleFocus?: () => void;
 }) {
@@ -134,6 +160,12 @@ export function BrushPanel({
         )
       )
         return;
+      if (event.code === "KeyV" || (preview && event.code === "Escape")) {
+        event.preventDefault();
+        if (!event.repeat) previewBrush(!preview);
+        return;
+      }
+      if (preview) return;
       if (event.code === "BracketLeft" || event.code === "BracketRight") {
         event.preventDefault();
         set((o) => ({
@@ -147,7 +179,7 @@ export function BrushPanel({
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [enabled]);
+  }, [enabled, preview, previewBrush]);
   function preset(automatic: boolean) {
     if (item.movement && confirm !== automatic) {
       ask(automatic);
@@ -164,8 +196,21 @@ export function BrushPanel({
     );
   useEffect(() => {
     if (!enabled || !view || !item.visible) return;
-    return view.brush(item, opts, run, close, inspect, focus);
-  }, [view, item, opts, enabled, focus]);
+    if (preview) {
+      view.previewBrush();
+      return;
+    }
+    // Playback is a reversible review, never an implicit Done.
+    return view.brush(
+      item,
+      opts,
+      run,
+      close,
+      () => previewBrush(true),
+      inspect,
+      focus,
+    );
+  }, [view, item, opts, enabled, focus, preview, previewBrush]);
   const buttons = (list: string[][]) => (
     <div className="row tabs">
       {list.map(([tool, label]) => (
@@ -189,11 +234,16 @@ export function BrushPanel({
       ))}
     </div>
   );
-  return (
-    <div className="section stack">
+  const actions = (
+    <>
       <div className="row between">
         <h3>{item.name}</h3>
-        <Button size="sm" variant="tertiary" onPress={() => close()}>
+        <Button
+          size="sm"
+          isDisabled={!enabled}
+          variant="tertiary"
+          onPress={() => close()}
+        >
           Done
         </Button>
       </div>
@@ -225,6 +275,50 @@ export function BrushPanel({
           Discard
         </Button>
       </div>
+      <div className="row tabs" role="group" aria-label="Brush view">
+        <Button
+          size="sm"
+          isDisabled={!enabled}
+          aria-pressed={!preview}
+          variant={!preview ? "primary" : "secondary"}
+          onPress={() => previewBrush(false)}
+        >
+          Edit
+        </Button>
+        <Button
+          size="sm"
+          isDisabled={!enabled}
+          aria-pressed={preview}
+          variant={preview ? "primary" : "secondary"}
+          onPress={() => previewBrush(true)}
+        >
+          Outfit preview · V
+        </Button>
+      </div>
+    </>
+  );
+  if (preview)
+    return (
+      <div className="section stack">
+        {actions}
+        <h3 role="status">
+          {spacing ? "Updating layer spacing…" : "Outfit preview"}
+        </h3>
+        <p>
+          Check your edits with the visible layers. Press V to keep brushing.
+          Done groups all strokes into one undo step.
+        </p>
+        {clip && (
+          <p>
+            Play {clip} or scrub the timeline to check the fit.
+            {!!item.movement && " Turn on Fabric to see the painted movement."}
+          </p>
+        )}
+      </div>
+    );
+  return (
+    <div className="section stack">
+      {actions}
       {toggleFocus && (
         <Button
           variant="tertiary"
@@ -338,7 +432,7 @@ export function BrushPanel({
           <small>
             Preview only · 100% = 9.81 m/s². Only loose areas respond.
           </small>
-          <div className="weightScale" />
+          <WeightScale fabric />
           <div className="row between">
             <small>Pinned</small>
             <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
@@ -580,7 +674,7 @@ export function BrushPanel({
           )}
           {painting && (
             <>
-              <div className="weightScale" />
+              <WeightScale />
               <div className="row between">
                 <small>0%</small>
                 <small>{names[opts.bone]}</small>

@@ -12,6 +12,27 @@ export function placementMatrix(p: Placement) {
   );
 }
 
+// Placement handles and the body-area preview write the local matrix
+// directly. Rebuilding it from the mesh's stale TRS would erase the edit.
+// Studio meshes are direct children of the identity scene. Offsets coming
+// back from the solver are vectors, so only invert the linear part.
+export function spacingInput(mesh: T.Mesh) {
+  if (mesh.matrixAutoUpdate) mesh.updateMatrix();
+  const inverse = new T.Matrix3().setFromMatrix4(mesh.matrix).invert();
+  const pos = mesh.geometry.getAttribute("position"),
+    ids = mesh.geometry.getAttribute("point");
+  let count = 0;
+  for (let i = 0; i < ids.count; i++) count = Math.max(count, ids.getX(i) + 1);
+  const points = new Float32Array(count * 3),
+    q = new T.Vector3();
+  for (let i = 0; i < pos.count; i++) {
+    q.fromBufferAttribute(pos, i)
+      .applyMatrix4(mesh.matrix)
+      .toArray(points, ids.getX(i) * 3);
+  }
+  return { points, inverse };
+}
+
 export function validPlacement(p: Placement) {
   return (
     p.scale >= 0.00001 &&

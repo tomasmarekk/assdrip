@@ -60,6 +60,10 @@ export function detailView(
       if (token !== generation || full) return;
       return show(p);
     },
+    // Simulation connects the full mesh, even under a reduced preview.
+    originalIndices() {
+      return saved ?? source;
+    },
     count() {
       return selected
         ? (selected.length - groups.length) / 3

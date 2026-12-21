@@ -31,7 +31,39 @@ type Drag = {
   delta: Triple;
 };
 
-function heat(layer: Layer, bone: number | null, fabric = false) {
+function weightColor(c: T.Color, w: number, fabric: boolean) {
+  return c.setHSL(
+    0.65 * (1 - w),
+    0.89,
+    fabric ? 0.27 + 0.25 * Math.sqrt(w) : 0.12 + 0.4 * Math.sqrt(w),
+  );
+}
+const fabricColors = Array.from({ length: 256 }, (_, i) =>
+  weightColor(new T.Color(), i / 255, true),
+);
+
+// Use the mesh's unlit ramp as a small bitmap. A multi-stop CSS gradient
+// can block the first switch to Fabric while the GPU compiles its shader.
+export function paintScale(canvas: HTMLCanvasElement, fabric: boolean) {
+  const context = canvas.getContext("2d");
+  if (!context) return;
+  const row = context.createImageData(256, 1);
+  const c = new T.Color();
+  for (let i = 0; i < 256; i++) {
+    const rgb = weightColor(c, i / 255, fabric).getHex();
+    row.data[i * 4] = rgb >> 16;
+    row.data[i * 4 + 1] = (rgb >> 8) & 255;
+    row.data[i * 4 + 2] = rgb & 255;
+    row.data[i * 4 + 3] = 255;
+  }
+  context.putImageData(row, 0, 0);
+}
+function heat(
+  layer: Layer,
+  mat: T.MeshStandardMaterial,
+  bone: number | null,
+  fabric = false,
+) {
   const mesh = layer.mesh;
   const geometry = mesh.geometry;
   const before = mesh.material;
@@ -44,8 +76,7 @@ function heat(layer: Layer, bone: number | null, fabric = false) {
   for (let i = 0; i < points.count; i++) {
     if (frozen.getX(i) > 0) c.set("#77ddff");
     else if (fabric) {
-      const w = (layer.movement?.mask[points.getX(i)] ?? 0) / 255;
-      c.setHSL(0.65 * (1 - w), 0.89, 0.27 + 0.25 * Math.sqrt(w));
+      c.copy(fabricColors[layer.movement?.mask[points.getX(i)] ?? 0]);
     } else if (bone !== null) {
       let w = 0;
       const start = spans.getX(i),
@@ -56,21 +87,15 @@ function heat(layer: Layer, bone: number | null, fabric = false) {
           break;
         }
       }
-      c.setHSL(0.65 * (1 - w), 0.89, 0.12 + 0.4 * Math.sqrt(w));
+      weightColor(c, w, false);
     } else c.set("#999ca8");
     c.toArray(cols, i * 3);
   }
   geometry.setAttribute("color", new T.BufferAttribute(cols, 3));
-  const mat = new T.MeshStandardMaterial({
-    vertexColors: true,
-    side: T.DoubleSide,
-    roughness: 0.7,
-  });
   mesh.material = before.map(() => mat);
   return () => {
     mesh.material = before;
     geometry.deleteAttribute("color");
-    mat.dispose();
   };
 }
 
@@ -80,6 +105,7 @@ export function paintSurface(
   layers: Map<string, Layer>,
   item: Piece,
   opts: Options,
+  heatMaterial: T.MeshStandardMaterial,
   run: (a: Action) => void,
   exit: () => void,
   draw: () => void,
@@ -96,7 +122,7 @@ export function paintSurface(
     item.frozen ||
     opts.tool === "freeze" ||
     opts.tool === "thaw"
-      ? heat(layer, weights ? opts.bone : null, fabric)
+      ? heat(layer, heatMaterial, weights ? opts.bone : null, fabric)
       : undefined;
   draw();
   const ring = document.createElement("div");

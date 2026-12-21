@@ -54,7 +54,7 @@ import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
 import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
-import { continuesBrush, quickAction } from "./session";
+import { continuesBrush, brushRefresh, quickAction } from "./session";
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
@@ -154,7 +154,9 @@ function App() {
     return run({ type: "endBrush", id, discard }, refs.current.view);
   }
   const [focusBrush, setFocusBrush] = useState(true);
+  const [brushPreview, previewBrush] = useState(false);
   function openBrush(id: string) {
+    previewBrush(false);
     setFocusBrush(true);
     void run({ type: "beginBrush", id });
   }
@@ -173,6 +175,7 @@ function App() {
       ? setup
       : null;
   const editing = !!item?.visible && brushing === item.id;
+  const painting = editing && !brushPreview;
   useEffect(() => {
     view?.clearMark();
   }, [selected, scan, view]);
@@ -186,6 +189,7 @@ function App() {
   useEffect(() => {
     if (
       !isolated ||
+      (editing && brushPreview) ||
       !view ||
       !data ||
       fitting ||
@@ -195,7 +199,17 @@ function App() {
     )
       return;
     return view.isolate(isolated, data.pieces);
-  }, [view, isolated, selected, data, fitting, busy, item]);
+  }, [
+    view,
+    isolated,
+    selected,
+    data,
+    fitting,
+    busy,
+    item,
+    editing,
+    brushPreview,
+  ]);
   useEffect(() => {
     if (fitting || selected !== isolated || !item?.visible) isolate("");
   }, [selected, fitting, item?.visible]);
@@ -405,7 +419,11 @@ function App() {
           action.type === "setLayering" ||
           action.type === "gravity"
           ? { id: String(action.id), revision: Number(action.revision) }
-          : undefined,
+          : brushRefresh(
+              action,
+              active,
+              before.data?.pieces.find((p) => p.id === active)?.revision,
+            ),
         action.type === "open",
       );
       if (
@@ -893,7 +911,7 @@ function App() {
                 <small>Outer layers first · Drag to reorder</small>
                 <Button
                   size="sm"
-                  isDisabled={editing}
+                  isDisabled={painting}
                   variant="secondary"
                   aria-pressed={separate}
                   aria-busy={separate && spacing}
@@ -902,7 +920,7 @@ function App() {
                     layering(!separate);
                   }}
                 >
-                  {spacing && separate && !editing ? (
+                  {spacing && separate && !painting ? (
                     <>
                       <Spinner size="sm" className="taskSpinner" />
                       Spacing layers…
@@ -910,7 +928,7 @@ function App() {
                   ) : (
                     <>
                       <Layers3 />
-                      {editing
+                      {painting
                         ? "Editing source"
                         : separate
                           ? "Spacing on · Preview"
@@ -1151,11 +1169,13 @@ function App() {
         <div className="viewLabel">
           {mask || fitting || (item && !item.fit && !editing && !isolated)
             ? "Alt + drag to orbit · Scroll to zoom · Right drag to pan"
-            : isolated
-              ? "Isolated · Esc to return"
-              : editing
-                ? "Alt + drag to orbit · Scroll to zoom · Esc to cancel"
-                : "Drag to orbit · Scroll to zoom · Right drag to pan"}
+            : editing && brushPreview
+              ? "Outfit preview · Drag to orbit · V to resume brushing"
+              : isolated
+                ? "Isolated · Esc to return"
+                : painting
+                  ? "Alt + drag to orbit · V to preview · Esc to cancel"
+                  : "Drag to orbit · Scroll to zoom · Right drag to pan"}
         </div>
       </section>
       {mask && view && item ? (
@@ -1326,6 +1346,10 @@ function App() {
                   item={item}
                   view={view}
                   enabled={!busy && !panel}
+                  preview={brushPreview}
+                  previewBrush={previewBrush}
+                  spacing={separate && spacing}
+                  clip={data?.clip?.name}
                   focus={focusBrush && !isolated}
                   toggleFocus={
                     !isolated &&

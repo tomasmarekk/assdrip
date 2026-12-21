@@ -641,16 +641,9 @@ small {
   background: #ffffff33;
 }
 .weightScale {
+  width: 100%;
   height: 6px;
   border-radius: var(--radius);
-  background: linear-gradient(
-    to right,
-    #07103d,
-    #1171ce,
-    #24d989,
-    #ecdd32,
-    #e42b24
-  );
 }
 .inspectorTitle h2 {
   flex: 1;

@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
+import { spacingInput } from "../src/placement.ts";
 import { handles } from "../src/handles.ts";
 
 function fixture(t, mode = "translate") {
@@ -113,6 +114,57 @@ test("orbit, other layers, pan and touch stay available; Escape reverts only the
   assert.equal(calls.length, 0);
   assert.ok(mesh.matrix.equals(new T.Matrix4()));
   assert.equal(canvas.hasPointerCapture(1), false);
+});
+
+test("spacing reads a released drag without snapping the garment back", (t) => {
+  const { mesh, fire, calls } = fixture(t);
+  const position = mesh.geometry.getAttribute("position");
+  mesh.geometry.setAttribute(
+    "point",
+    new T.Uint32BufferAttribute(
+      Array.from({ length: position.count }, (_, i) => i),
+      1,
+    ),
+  );
+  fire("pointerdown");
+  fire("pointermove", { clientX: 440, clientY: 430 });
+  fire("pointerup");
+  const matrix = mesh.matrix.clone();
+  const { points } = spacingInput(mesh);
+  assert.ok(mesh.matrix.equals(matrix));
+  for (let i = 0; i < position.count; i++) {
+    const expected = new T.Vector3()
+      .fromBufferAttribute(position, i)
+      .addScaledVector(new T.Vector3(...calls[0].translation_mm), 0.001);
+    assert.ok(
+      expected.distanceTo(new T.Vector3().fromArray(points, 3 * i)) < 1e-7,
+    );
+  }
+});
+
+test("rotated, non-uniform placements map world offsets back to split corners", () => {
+  const geo = new T.BufferGeometry();
+  geo.setAttribute("point", new T.Uint32BufferAttribute([1, 0, 1], 1));
+  geo.setAttribute(
+    "position",
+    new T.Float32BufferAttribute([1, 2, 3, 0, 0, 0, 1, 2, 3], 3),
+  );
+  const mesh = new T.Mesh(geo);
+  mesh.position.set(1, 2, 3);
+  mesh.rotation.y = Math.PI / 2;
+  mesh.scale.set(2, 1, 3);
+  const { points, inverse } = spacingInput(mesh);
+  assert.deepEqual([...points], [1, 2, 3, 10, 4, 1]);
+  mesh.matrixAutoUpdate = false;
+  mesh.position.set(0, 0, 0);
+  assert.deepEqual(spacingInput(mesh).points, points);
+  const offset = new T.Vector3(0.03, 0.01, -0.02);
+  const placed = offset
+    .clone()
+    .applyMatrix3(inverse)
+    .add(new T.Vector3(1, 2, 3))
+    .applyMatrix4(mesh.matrix);
+  assert.ok(placed.distanceTo(new T.Vector3(10, 4, 1).add(offset)) < 1e-10);
 });
 
 for (const mode of ["rotate", "scale"]) {

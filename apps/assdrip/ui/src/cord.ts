@@ -9,19 +9,19 @@ type Island = { bounds: T.Box3; faces: number[] };
 const cache = new WeakMap<T.BufferGeometry, ReturnType<typeof indexCords>>();
 
 function indexCords(geometry: T.BufferGeometry, surface: Surface) {
-  const { points, edges } = surface;
+  const point = new T.Vector3();
   const owners = new Map<number, Island>();
   const cords = new Set<Island>();
   const size = new T.Vector3();
-  for (const id of points.keys()) {
+  for (const id of surface.points) {
     if (owners.has(id)) continue;
     const island: Island = { bounds: new T.Box3(), faces: [] };
     const todo = [id];
     owners.set(id, island);
     while (todo.length) {
       const current = todo.pop()!;
-      island.bounds.expandByPoint(points.get(current)!);
-      for (const n of edges.get(current)!) {
+      island.bounds.expandByPoint(surface.point(current, point));
+      for (const n of surface.neighbors(current)) {
         if (owners.has(n)) continue;
         owners.set(n, island);
         todo.push(n);
