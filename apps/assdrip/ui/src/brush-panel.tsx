@@ -11,6 +11,7 @@ import {
   ArrowUpFromLine,
   ArrowDownToLine,
   Waves,
+  Grid2x2,
   Snowflake,
   Sun,
 } from "lucide-react";
@@ -44,7 +45,13 @@ const sculptTools = [
     "smooth",
     "Smooth",
     Waves,
-    "Relax uneven points towards their neighbours. Lower Strength to keep fine folds.",
+    "Soften ridges by averaging nearby points. Switch to Relax to keep raised folds.",
+  ],
+  [
+    "relax",
+    "Relax",
+    Grid2x2,
+    "Even out stretched areas along the fabric. Open edges and frozen points stay put.",
   ],
   [
     "freeze",
@@ -482,7 +489,10 @@ export function BrushPanel({
               />
             </>
           )}
-          {(painting || opts.tool === "smooth" || opts.tool === "loosen") && (
+          {(painting ||
+            opts.tool === "smooth" ||
+            opts.tool === "relax" ||
+            opts.tool === "loosen") && (
             <>
               <small>
                 {opts.tool === "target"

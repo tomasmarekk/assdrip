@@ -1016,10 +1016,11 @@ small {
 
 .sculptTools {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 5px;
 }
 .sculptTools button {
+  grid-column: span 2;
   height: 56px;
   width: 100%;
   border-radius: 11px;
@@ -1027,6 +1028,12 @@ small {
   gap: 4px;
   padding: 4px 1px;
   font-size: 12px;
+}
+.sculptTools button:nth-child(n + 4) {
+  grid-column: span 3;
+  height: 36px;
+  flex-direction: row;
+  gap: 7px;
 }
 .sculptTools svg.lucide {
   width: 20px;

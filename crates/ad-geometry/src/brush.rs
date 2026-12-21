@@ -89,6 +89,65 @@ pub fn mirror(faces: &[Face], points: &[DVec3], hit: Contact, tolerance: f64) ->
     found
 }
 
+/// Some importers give each side of a UV seam separate point IDs. Connect
+/// the brush across an exact shared edge only when the two triangles use it
+/// in opposite directions. A single contact point, nearby cloth, duplicate
+/// faces and edges with more than two incident faces are not a stitch.
+/// This mapping never replaces mesh indices, UVs, weights or material slots.
+pub fn sculpt_points(faces: &[Face], points: &[DVec3]) -> Vec<usize> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut parent: Vec<_> = (0..points.len()).collect();
+    let mut first = std::collections::HashMap::with_capacity(points.len());
+    let mut duplicate = vec![false; points.len()];
+    let mut position = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let key = p.to_array().map(|x| if x == 0. { 0 } else { x.to_bits() });
+        let id = *first.entry(key).or_insert(i);
+        position.push(id);
+        if id != i {
+            duplicate[id] = true;
+        }
+    }
+    if first.len() == points.len() {
+        return parent;
+    }
+    drop(first);
+    let mut edges = Vec::new();
+    for f in faces {
+        let [a, b, c] = f.vertices.map(|i| i.0 as usize);
+        for (p, q, r) in [(a, b, c), (b, c, a), (c, a, b)] {
+            let (x, y) = (position[p], position[q]);
+            if x != y && (duplicate[x] || duplicate[y]) {
+                edges.push(((x.min(y), x.max(y)), [p, q, position[r]]));
+            }
+        }
+    }
+    edges.sort_unstable_by_key(|row| row.0);
+    for group in edges.chunk_by(|a, b| a.0 == b.0) {
+        let [(_, [a, b, c]), (_, [x, y, z])] = group else {
+            continue;
+        };
+        if position[*a] != position[*y] || c == z {
+            continue;
+        }
+        for (p, q) in [(*a, *y), (*b, *x)] {
+            let p = root(&mut parent, p);
+            let q = root(&mut parent, q);
+            parent[p.max(q)] = p.min(q);
+        }
+    }
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    parent
+}
+
 pub struct Patch {
     adjacent: Vec<Vec<usize>>,
     pub normals: Vec<DVec3>,
@@ -158,6 +217,58 @@ impl Patch {
         out
     }
 
+    /// Redistribute vertices along the tangent plane without rounding over a
+    /// fold. Keep open borders and non-manifold joins in place. Bounding each
+    /// displacement by a fifth of the shortest incident altitude also protects
+    /// skinny triangles when all three corners move in the same stroke.
+    pub fn relax(
+        &self,
+        faces: &[Face],
+        points: &[DVec3],
+        samples: &BTreeMap<usize, (f64, bool)>,
+        frozen: &BTreeSet<usize>,
+        strength: f64,
+    ) -> Vec<DVec3> {
+        let mut limit = vec![f64::INFINITY; points.len()];
+        let mut counts = std::collections::HashMap::<(usize, usize), u32>::new();
+        for f in faces {
+            let [a, b, c] = f.vertices.map(|i| i.0 as usize);
+            let max_edge = points[a]
+                .distance_squared(points[b])
+                .max(points[b].distance_squared(points[c]))
+                .max(points[c].distance_squared(points[a]));
+            let area = area_vector([points[a], points[b], points[c]]).length();
+            let step = if max_edge > 0. {
+                0.2 * area / max_edge.sqrt()
+            } else {
+                0.
+            };
+            for (p, q) in [(a, b), (b, c), (c, a)] {
+                limit[p] = limit[p].min(step);
+                *counts.entry((p.min(q), p.max(q))).or_default() += 1;
+            }
+        }
+        for ((p, q), count) in counts {
+            if count != 2 {
+                limit[p] = 0.;
+                limit[q] = 0.;
+            }
+        }
+        let mut out = points.to_vec();
+        for (&i, &(falloff, _)) in samples {
+            let normal = self.normals[i];
+            let edges = &self.adjacent[i];
+            if frozen.contains(&i) || limit[i] == 0. || edges.is_empty() || normal == DVec3::ZERO {
+                continue;
+            }
+            let average = edges.iter().map(|&j| points[j]).sum::<DVec3>() / edges.len() as f64;
+            let shift = average - points[i];
+            let tangent = shift - normal * shift.dot(normal);
+            out[i] += tangent.clamp_length_max(limit[i]) * (strength * falloff).clamp(0., 1.);
+        }
+        out
+    }
+
     pub fn sculpt(
         &self,
         points: &[DVec3],
@@ -204,6 +315,77 @@ pub enum Shape {
 mod tests {
     use super::*;
     use ad_domain::VertexId;
+    #[test]
+    fn stitch_only_unambiguous_reverse_edges() {
+        let p = [
+            DVec3::ZERO,
+            DVec3::X,
+            DVec3::Y,
+            DVec3::Y,
+            DVec3::X,
+            DVec3::ONE,
+            DVec3::ZERO,
+        ];
+        let face = |v: [u32; 3]| Face {
+            vertices: v.map(VertexId),
+            slot: 0,
+        };
+        let a = face([0, 1, 2]);
+        let b = face([3, 4, 5]);
+        assert_eq!(
+            sculpt_points(&[a.clone(), b.clone()], &p),
+            [0, 1, 2, 2, 1, 5, 6]
+        );
+        for other in [[4, 3, 5], [3, 4, 6], [3, 5, 6]] {
+            let mut adjacent = p;
+            if other == [3, 5, 6] {
+                adjacent[6] = DVec3::Z;
+            }
+            assert_eq!(
+                sculpt_points(&[a.clone(), face(other)], &adjacent),
+                [0, 1, 2, 3, 4, 5, 6]
+            );
+        }
+        assert_eq!(
+            sculpt_points(&[a, b, face([3, 4, 6])], &p),
+            [0, 1, 2, 3, 4, 5, 6]
+        );
+    }
+
+    #[test]
+    fn relax_preserves_raised_fold_and_open_edges() {
+        let points = [
+            [0.24, 0., 0.45],
+            [-1., -1., 0.],
+            [1., -1., 0.],
+            [1., 1., 0.],
+            [-1., 1., 0.],
+        ]
+        .map(DVec3::from_array);
+        let faces = [[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 1]].map(|ids| Face {
+            vertices: ids.map(VertexId),
+            slot: 0,
+        });
+        let patch = Patch::new(&faces, &points);
+        let samples = (0..5).map(|id| (id, (1., false))).collect();
+        let out = patch.relax(&faces, &points, &samples, &BTreeSet::new(), 1.);
+        assert_eq!(points[1..], out[1..]);
+        assert!((0.05..0.08).contains(&out[0].x));
+        assert_eq!(out[0].z, points[0].z);
+        assert_eq!(
+            patch.relax(&faces, &points, &samples, &BTreeSet::from([0]), 1.),
+            points
+        );
+        let half = patch.relax(&faces, &points, &samples, &BTreeSet::new(), 0.5);
+        assert!(half[0].distance((points[0] + out[0]) * 0.5) < 1e-10);
+        let mut overlapping = faces.to_vec();
+        overlapping.push(faces[0].clone());
+        let joined = Patch::new(&overlapping, &points);
+        assert_eq!(
+            joined.relax(&overlapping, &points, &samples, &BTreeSet::new(), 1.),
+            points
+        );
+    }
     #[test]
     fn front_sheet_only_with_mirror_and_mask() {
         let front = [

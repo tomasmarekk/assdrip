@@ -110,14 +110,18 @@ export function paintSurface(
   const ray = new T.Raycaster();
   const ndc = new T.Vector2();
   const geo = layer.mesh.geometry;
+  const sculpting = !weights && !fabric && opts.tool !== "inspect";
   const overlay =
     opts.tool === "inspect"
       ? undefined
-      : footprintOverlay(layer.mesh, draw, layer.movement?.mask);
+      : footprintOverlay(layer.mesh, draw, layer.movement?.mask, sculpting);
   const targets = Array.from(layers.values())
     .filter((l) => l.mesh.visible)
     .map((l) => ({ object: l.mesh, geo: l.mesh.geometry }));
-  const sculpt = overlay && liveSculpt(layer.mesh, overlay.values, draw);
+  const sculpt =
+    overlay && sculpting
+      ? liveSculpt(layer.mesh, overlay.values, draw)
+      : undefined;
   let frame = 0,
     committing = false;
   const hint = document.createElement("div");
@@ -225,8 +229,12 @@ export function paintSurface(
     }
     const tool = drag?.tool ?? brushTool(opts.tool, ev.shiftKey);
     if (overlay) {
+      // Keep original IDs in the pick sent to Rust. The sculpt preview
+      // follows the matched edge groups from this exact revision.
       const count = overlay.stamp(
-        dab.vertices,
+        sculpting
+          ? [a, b, c].map((i) => surfaceFor(geo, true).ids.getX(i))
+          : dab.vertices,
         point,
         { ...opts, tool },
         !!drag,
@@ -244,6 +252,10 @@ export function paintSurface(
           : opts.island
             ? "No editable points"
             : "No editable points · Check radius and freeze");
+      if (tool === "relax" && !count) {
+        hint.textContent = "Relax · Move inside the fabric or increase Radius";
+        return;
+      }
       if (anchored) {
         const label = mate
           ? "Both straps"

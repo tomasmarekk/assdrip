@@ -930,6 +930,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             Paint::Target,
             Some(Shape::Smooth(request.weight)),
         ),
+        "relax" => (Tool::Smooth, Paint::Target, None),
         "freeze" => (Tool::Freeze, Paint::Target, None),
         "thaw" => (Tool::Thaw, Paint::Target, None),
         "target" => (Tool::Paint, Paint::Target, None),
@@ -944,7 +945,23 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
     }
     let faces = &mesh.faces;
     let base = s.garment_points.clone();
-    let patch = Patch::new(faces, &base);
+    // Pick against the immutable source IDs. Only the sculpt footprint and
+    // tangent calculation use the continuous surface, then copy changes back
+    // to each original corner. Painting and anchors retain their own topology.
+    let sculpt = shape.is_some() || matches!(tool, Tool::Freeze | Tool::Thaw | Tool::Smooth);
+    let groups = sculpt.then(|| ad_geometry::brush::sculpt_points(faces, &base));
+    let leader = |i: usize| groups.as_ref().map_or(i, |map| map[i]);
+    let joined = groups.as_ref().map(|_| {
+        faces
+            .iter()
+            .map(|f| ad_domain::Face {
+                vertices: f.vertices.map(|i| VertexId(leader(i.0 as usize) as u32)),
+                slot: f.slot,
+            })
+            .collect::<Vec<_>>()
+    });
+    let brush_faces = joined.as_deref().unwrap_or(faces);
+    let patch = Patch::new(brush_faces, &base);
     let lookup: std::collections::HashMap<_, _> = faces
         .iter()
         .enumerate()
@@ -1004,9 +1021,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         }
         let radius = request.radius * 0.001;
         if request.island {
-            // Use the original point IDs. Do not join touching panels or
-            // split connected pieces at render seams or material changes.
-            let mut queue = vec![hit.vertices[0] as usize];
+            let mut queue = vec![leader(hit.vertices[0] as usize)];
             while let Some(i) = queue.pop() {
                 if samples.insert(i, (1.0, false)).is_none() {
                     queue.extend_from_slice(patch.neighbors(i).unwrap_or_default());
@@ -1018,6 +1033,9 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             // Deliberately opt in. This can affect both sides of a fold or
             // coincident trim, but never changes connectivity or UVs.
             for (i, p) in base.iter().enumerate() {
+                if leader(i) != i {
+                    continue;
+                }
                 let d = p.distance_squared(point);
                 if d >= radius * radius {
                     continue;
@@ -1028,7 +1046,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             }
             continue;
         }
-        for (i, strength) in patch.footprint(&faces[face], point, &base, radius) {
+        for (i, strength) in patch.footprint(&brush_faces[face], point, &base, radius) {
             let sample = samples.entry(i).or_insert((0.0_f64, false));
             sample.0 = sample.0.max(strength);
         }
@@ -1087,8 +1105,38 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         set_movement(s, mask);
         return Ok(String::new());
     }
-    if let Some(action) = shape {
-        s.garment_points = patch.sculpt(&base, &samples, &g.history.current.frozen, action);
+    let frozen = g
+        .history
+        .current
+        .frozen
+        .iter()
+        .copied()
+        .map(leader)
+        .collect();
+    if request.tool == "relax" {
+        s.garment_points = patch.relax(brush_faces, &base, &samples, &frozen, request.weight);
+        if s.garment_points == base {
+            return Ok(
+                "No interior points moved. Brush farther from the edge or increase Strength."
+                    .into(),
+            );
+        }
+    } else if let Some(action) = shape {
+        s.garment_points = patch.sculpt(&base, &samples, &frozen, action);
+    }
+    if let Some(groups) = groups {
+        for (i, root) in groups.into_iter().enumerate() {
+            if i == root {
+                continue;
+            }
+            if matches!(tool, Tool::Freeze | Tool::Thaw) {
+                if let Some(&v) = samples.get(&root) {
+                    samples.insert(i, v);
+                }
+            } else {
+                s.garment_points[i] = s.garment_points[root];
+            }
+        }
     }
     let stroke = Stroke {
         patch,

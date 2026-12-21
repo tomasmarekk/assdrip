@@ -293,10 +293,11 @@ export async function makeMesh(
   const data = await buffer(id);
   const [version, n, count, total, slots] = new Uint32Array(data, 0, 5);
   if (
-    version !== 2 ||
+    (version !== 2 && version !== 3) ||
     !n ||
     !count ||
-    data.byteLength !== 4 * (5 + slots + n * 12 + count + total * 2)
+    data.byteLength !==
+      4 * (5 + slots + n * (version === 3 ? 13 : 12) + count + total * 2)
   )
     throw Error("Invalid geometry transfer.");
   const groups = new Uint32Array(data, 20, slots);
@@ -309,6 +310,7 @@ export async function makeMesh(
   const skinData = new Float32Array(
     data,
     indices.byteOffset + indices.byteLength,
+    total * 2,
   );
   const rows = Math.max(1, Math.ceil(total / 1024));
   const table = new Float32Array(2048 * rows);
@@ -342,6 +344,14 @@ export async function makeMesh(
   geometry.setAttribute("uv", new T.InterleavedBufferAttribute(attr, 2, 6));
   geometry.setAttribute("span", new T.InterleavedBufferAttribute(attr, 2, 8));
   geometry.setAttribute("point", new T.InterleavedBufferAttribute(attr, 1, 10));
+  if (version === 3) {
+    const groups = new Uint32Array(
+      data,
+      skinData.byteOffset + skinData.byteLength,
+      n,
+    );
+    geometry.setAttribute("sculptPoint", new T.BufferAttribute(groups, 1));
+  }
   geometry.setAttribute(
     "frozen",
     new T.InterleavedBufferAttribute(attr, 1, 11),

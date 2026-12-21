@@ -3,6 +3,7 @@ import * as T from "three";
 // Cache by immutable reference mesh. Vertex splits in the renderer must not
 // break a brush at a UV boundary, nor connect two coincident panels.
 const cache = new WeakMap<T.BufferGeometry, Surface>();
+const sculptCache = new WeakMap<T.BufferGeometry, Surface>();
 class Surface {
   points = new Map<number, T.Vector3>();
   frozen = new Set<number>();
@@ -10,13 +11,69 @@ class Surface {
   normals = new Map<number, T.Vector3>();
   edges = new Map<number, Set<number>>();
 
-  constructor(geometry: T.BufferGeometry) {
-    const ids = geometry.getAttribute("point");
+  private readonly source: T.BufferGeometry;
+  readonly ids: T.BufferAttribute | T.InterleavedBufferAttribute;
+  private limits?: Map<number, number>;
+
+  // Build once, only for Relax. Match Patch::relax using point IDs so a
+  // split UV corner is still an interior point of the physical surface.
+  relaxLimit(id: number) {
+    if (!this.limits) {
+      const ids = this.ids,
+        index = this.source.getIndex()!,
+        counts = new Map<number, number>(),
+        limits = new Map<number, number>();
+      const u = new T.Vector3(),
+        v = new T.Vector3();
+      let stride = 1;
+      for (const point of this.points.keys())
+        stride = Math.max(stride, point + 1);
+      const record = (a: number, b: number, step: number) => {
+        const key = Math.min(a, b) * stride + Math.max(a, b);
+        counts.set(key, (counts.get(key) ?? 0) + 1);
+        limits.set(a, Math.min(limits.get(a) ?? Infinity, step));
+      };
+      for (let i = 0; i < index.count; i += 3) {
+        const a = ids.getX(index.getX(i)),
+          b = ids.getX(index.getX(i + 1)),
+          c = ids.getX(index.getX(i + 2));
+        const p = this.points.get(a)!,
+          q = this.points.get(b)!,
+          r = this.points.get(c)!;
+        u.subVectors(q, p);
+        v.subVectors(r, p);
+        const longest = Math.max(
+          u.lengthSq(),
+          v.lengthSq(),
+          q.distanceToSquared(r),
+        );
+        const step =
+          longest > 0 ? (0.2 * u.cross(v).length()) / Math.sqrt(longest) : 0;
+        record(a, b, step);
+        record(b, c, step);
+        record(c, a, step);
+      }
+      for (const [edge, count] of counts)
+        if (count !== 2) {
+          limits.set(Math.floor(edge / stride), 0);
+          limits.set(edge % stride, 0);
+        }
+      this.limits = limits;
+    }
+    return this.limits.get(id) ?? 0;
+  }
+
+  constructor(geometry: T.BufferGeometry, sculpt: boolean) {
+    this.source = geometry;
+    const ids = (this.ids = geometry.getAttribute(
+      sculpt ? "sculptPoint" : "point",
+    ));
     const pos = geometry.getAttribute("position");
     const frozen = geometry.getAttribute("frozen");
     const index = geometry.getIndex()!;
     for (let i = 0; i < ids.count; i++) {
       const id = ids.getX(i);
+      if (frozen.getX(i)) this.frozen.add(id);
       const existing = this.splits.get(id);
       if (existing) {
         existing.push(i);
@@ -26,7 +83,6 @@ class Surface {
       this.normals.set(id, new T.Vector3());
       this.points.set(id, new T.Vector3().fromBufferAttribute(pos, i));
       this.edges.set(id, new Set());
-      if (frozen.getX(i)) this.frozen.add(id);
     }
     const normal = new T.Vector3(),
       edge = new T.Vector3();
@@ -60,6 +116,11 @@ class Surface {
     const radius = reach.radius * 0.001;
     const mark = (id: number, t: number) => {
       if (this.frozen.has(id) !== (reach.tool === "thaw")) return;
+      if (
+        reach.tool === "relax" &&
+        (!this.relaxLimit(id) || !this.normals.get(id)?.lengthSq())
+      )
+        return;
       const w = (1 - t) ** 2 * (1 + 2 * t);
       if (w > (values.get(id) ?? 0)) values.set(id, w);
     };
@@ -154,11 +215,13 @@ class Surface {
   }
 }
 
-export function surfaceFor(geometry: T.BufferGeometry) {
-  let surface = cache.get(geometry);
+export function surfaceFor(geometry: T.BufferGeometry, sculpt = false) {
+  const stitched = sculpt && geometry.hasAttribute("sculptPoint");
+  const map = stitched ? sculptCache : cache;
+  let surface = map.get(geometry);
   if (!surface) {
-    surface = new Surface(geometry);
-    cache.set(geometry, surface);
+    surface = new Surface(geometry, stitched);
+    map.set(geometry, surface);
   }
   return surface;
 }
@@ -191,8 +254,9 @@ export function footprintOverlay(
   mesh: T.Mesh,
   draw: () => void,
   movement?: Uint8Array,
+  sculpt = false,
 ) {
-  const surface = surfaceFor(mesh.geometry);
+  const surface = surfaceFor(mesh.geometry, sculpt);
   const values = new Map<number, number>();
   const geometry = new T.BufferGeometry();
   const attr = (name: string) => {
@@ -318,7 +382,7 @@ export function liveSculpt(
   draw: () => void,
 ) {
   const original = mesh.geometry,
-    surface = surfaceFor(original);
+    surface = surfaceFor(original, true);
   let preview: T.BufferGeometry | undefined;
   const next = new T.Vector3(),
     offset = new T.Vector3();
@@ -329,7 +393,7 @@ export function liveSculpt(
     delta: number[],
   ) {
     if (
-      !["move", "inflate", "deflate", "smooth"].includes(tool) ||
+      !["move", "inflate", "deflate", "smooth", "relax"].includes(tool) ||
       !values.size
     )
       return;
@@ -338,12 +402,20 @@ export function liveSculpt(
     for (const [id, w] of values) {
       const p = surface.points.get(id)!;
       if (tool === "move") offset.fromArray(delta);
-      else if (tool === "smooth") {
+      else if (tool === "smooth" || tool === "relax") {
         const edges = surface.edges.get(id)!;
         if (!edges.size) continue;
         offset.setScalar(0);
         for (const other of edges) offset.add(surface.points.get(other)!);
-        offset.divideScalar(edges.size).sub(p).multiplyScalar(strength);
+        offset.divideScalar(edges.size).sub(p);
+        if (tool === "relax") {
+          const normal = surface.normals.get(id)!;
+          if (!normal.lengthSq()) continue;
+          offset
+            .addScaledVector(normal, -normal.dot(offset))
+            .clampLength(0, surface.relaxLimit(id));
+        }
+        offset.multiplyScalar(strength);
       } else
         offset
           .copy(surface.normals.get(id)!)

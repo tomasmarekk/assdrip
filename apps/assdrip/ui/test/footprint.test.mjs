@@ -201,3 +201,86 @@ test("anchor hover previews a smooth region and restores the original heat map",
   overlay.dispose();
   assert.deepEqual(color.array, stored);
 });
+
+test("Relax preserves fold height, protects open edges and previews both UV corners as one point", () => {
+  const geo = new T.BufferGeometry();
+  const ids = [0, 1, 2, 3, 4, 0];
+  const points = [
+    [0.24, 0, 0.45],
+    [-1, -1, 0],
+    [1, -1, 0],
+    [1, 1, 0],
+    [-1, 1, 0],
+  ];
+  geo.setAttribute("point", new T.Float32BufferAttribute(ids, 1));
+  geo.setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      ids.flatMap((i) => points[i]),
+      3,
+    ),
+  );
+  geo.setAttribute(
+    "frozen",
+    new T.Float32BufferAttribute(
+      ids.map(() => 0),
+      1,
+    ),
+  );
+  geo.setIndex([0, 1, 2, 0, 2, 3, 5, 3, 4, 5, 4, 1]);
+  const surface = surfaceFor(geo);
+  const values = new Map();
+  surface.stamp(
+    [0, 1, 2],
+    new T.Vector3(),
+    { ...reach, tool: "relax", island: true },
+    values,
+  );
+  assert.deepEqual([...values], [[0, 1]]);
+  const mesh = new T.Mesh(geo),
+    live = liveSculpt(mesh, values, () => {});
+  live.update("relax", 1, 1, [0, 0, 0]);
+  const pos = mesh.geometry.getAttribute("position");
+  const x = pos.getX(0);
+  assert.ok(x > 0.05 && x < 0.08);
+  assert.equal(pos.getX(5), x);
+  assert.equal(pos.getZ(0), geo.getAttribute("position").getZ(0));
+  live.update("relax", 1, 0.5, [0, 0, 0]);
+  assert.ok(Math.abs(pos.getX(0) - (0.24 + x) * 0.5) < 1e-6);
+  live.restore();
+  assert.equal(mesh.geometry, geo);
+  assert.equal(geo.getAttribute("position").getX(0), Math.fround(0.24));
+});
+
+test("sculpt groups span imported splits without changing source picks or paint islands", () => {
+  const g = fixture();
+  // Treat the UV copies as split points in the source file too.
+  const ids = g.getAttribute("point");
+  g.setAttribute("sculptPoint", ids.clone());
+  g.setAttribute(
+    "point",
+    new T.Float32BufferAttribute([0, 1, 2, 7, 8, 3, 4, 5, 6], 1),
+  );
+  g.getAttribute("frozen").setX(2, 0);
+  const raw = surfaceFor(g),
+    sculpt = surfaceFor(g, true);
+  assert.equal(raw.frozen.has(2), false);
+  assert.equal(sculpt.frozen.has(2), true);
+  assert.equal(raw.ids.getX(3), 7);
+  assert.equal(sculpt.ids.getX(3), 2);
+  const pick = (s) => {
+    const values = new Map();
+    s.stamp([0, 1, 2], new T.Vector3(), { ...reach, island: true }, values);
+    return [...values.keys()].sort();
+  };
+  assert.deepEqual(pick(raw), [0, 1, 2]);
+  assert.deepEqual(pick(sculpt), [0, 1, 3]);
+  const mesh = new T.Mesh(g);
+  const live = liveSculpt(mesh, new Map([[1, 1]]), () => {});
+  live.update("inflate", 2, 0.5, [0, 0, 0]);
+  const p = mesh.geometry.getAttribute("position");
+  assert.ok(p.getZ(1) > 0);
+  assert.equal(p.getZ(1), p.getZ(4));
+  assert.equal(p.getZ(6), g.getAttribute("position").getZ(6));
+  live.restore();
+});

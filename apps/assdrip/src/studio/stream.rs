@@ -88,7 +88,9 @@ pub(super) fn surface(
     }
     let mut bytes = Vec::new();
     let header = [
-        2u32,
+        // Private v3 adds one sculpt point ID per render vertex after
+        // the skin table. Body streams and old captures retain v2.
+        if frozen.is_some() { 3u32 } else { 2u32 },
         vertices.len() as u32,
         indices.len() as u32,
         mesh.skin.influences.len() as u32,
@@ -103,6 +105,12 @@ pub(super) fn surface(
             influence.bone.0 as f32,
             influence.weight,
         ]));
+    }
+    if frozen.is_some() {
+        let sculpt = ad_geometry::brush::sculpt_points(&mesh.faces, points);
+        for vertex in vertices {
+            bytes.extend_from_slice(&(sculpt[vertex[10] as usize] as u32).to_le_bytes());
+        }
     }
     Ok(bytes)
 }
@@ -140,9 +148,20 @@ mod tests {
             let header: &[u32] = bytemuck::cast_slice(&stream[..20]);
             assert_eq!(header[2] as usize, mesh.faces.len() * 3);
             let start = (5 + header[4] as usize) * 4;
-            assert_eq!(header[0], 2);
+            assert_eq!(header[0], 3);
             let end = start + 48 * header[1] as usize;
-            let influence: &[f32] = bytemuck::cast_slice(&stream[end + header[2] as usize * 4..]);
+            let skin = end + header[2] as usize * 4;
+            let ids = skin + header[3] as usize * 8;
+            let influence: &[f32] = bytemuck::cast_slice(&stream[skin..ids]);
+            let groups: &[u32] = bytemuck::cast_slice(&stream[ids..]);
+            assert_eq!(groups.len(), header[1] as usize);
+            let expected = ad_geometry::brush::sculpt_points(&mesh.faces, &mesh.positions);
+            for (v, &group) in bytemuck::cast_slice::<u8, f32>(&stream[start..end])
+                .chunks_exact(12)
+                .zip(groups)
+            {
+                assert_eq!(group as usize, expected[v[10] as usize]);
+            }
             for frame in [0, samples.frames() / 2, samples.frames() - 1] {
                 let target = mesh.deform(rig, samples.frame(frame).unwrap()).unwrap();
                 for vertex in bytemuck::cast_slice::<u8, f32>(&stream[start..end]).chunks_exact(12)
