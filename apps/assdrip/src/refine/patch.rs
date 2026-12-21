@@ -7,12 +7,27 @@ use ad_geometry::{Surface, contact::crosses, triangle};
 use glam::DMat3;
 use std::collections::{BTreeMap, BTreeSet};
 
-const RADIUS: f64 = 0.005;
+const NEIGHBOR_BUDGET: usize = 128 * 1024 * 1024;
+type ClothFace = [u32; 3];
+
+// A large number of cuts in a small area is common on dense seams.
+// Halving the search radius bounds both the edit and the nearby panels
+// we must retain for each sampled pose.
+fn search_radius(vertices: usize, active: usize) -> Option<f64> {
+    if active == 0 || active > 384 || vertices > 150_000 {
+        return None;
+    }
+    Some(if active > 192 || vertices > 65_536 {
+        0.0025
+    } else {
+        0.005
+    })
+}
 type Tri = [DVec3; 3];
 struct Ring {
     face: [usize; 3],
     body: Vec<Tri>,
-    cloth: Vec<[usize; 3]>,
+    cloth: Vec<ClothFace>,
 }
 
 struct Frame {
@@ -44,7 +59,7 @@ impl Frame {
                 cuts.skin += usize::from(intersects(other));
             }
             for &other in &ring.cloth {
-                cuts.folds += usize::from(intersects(points(other)));
+                cuts.folds += usize::from(intersects(points(other.map(|i| i as usize))));
             }
         }
     }
@@ -68,10 +83,9 @@ pub(super) fn search(
             }
         }
     }
-    // Defer large or dense regions to the smoothed full-mesh solver.
-    if active.is_empty() || active.len() > 192 || mesh.positions.len() > 150_000 {
+    let Some(reach) = search_radius(mesh.positions.len(), active.len()) else {
         return Ok(trial);
-    }
+    };
     let active = active.into_iter().collect::<Vec<_>>();
     let mut incident = vec![vec![]; active.len()];
     for (id, face) in mesh.faces.iter().enumerate() {
@@ -136,7 +150,7 @@ pub(super) fn search(
                 j += DMat3::from_mat4(pose[b] * rig.0[b].inverse_bind) * f64::from(w.weight);
             }
             let hit = skin.nearest(points[v]);
-            if let Some(gap) = hit.gap(points[v]).filter(|x| *x < RADIUS) {
+            if let Some(gap) = hit.gap(points[v]).filter(|x| *x < reach) {
                 walls[jacobians.len()].push((gap, j.transpose() * hit.normal));
             }
             jacobians.push(j);
@@ -145,13 +159,16 @@ pub(super) fn search(
                 let f = &mesh.faces[id];
                 let t = triangle(f, &points);
                 let near_skin = skin
-                    .nearby_faces(t, RADIUS * 1.1, stop)
+                    .nearby_faces(t, reach * 1.1, stop)
                     .map_err(author::failure)?;
                 let near_cloth = cloth
-                    .nearby_faces(t, RADIUS * 2.2, stop)
+                    .nearby_faces(t, reach * 2.2, stop)
                     .map_err(author::failure)?;
-                size += near_skin.len() + near_cloth.len();
-                if size > 2_000_000 {
+                // Store 32-bit cloth indices. Charge the retained triangles
+                // against an explicit byte budget.
+                size +=
+                    near_skin.len() * size_of::<Tri>() + near_cloth.len() * size_of::<ClothFace>();
+                if size > NEIGHBOR_BUDGET {
                     return Ok(trial);
                 }
                 local.push(Ring {
@@ -165,7 +182,7 @@ pub(super) fn search(
                         .filter_map(|i| {
                             let g = &mesh.faces[i.0 as usize];
                             (!g.vertices.contains(&VertexId(v as u32)) || (i.0 as usize) > id)
-                                .then(|| g.vertices.map(|i| i.0 as usize))
+                                .then(|| g.vertices.map(|i| i.0))
                         })
                         .collect(),
                 });
@@ -217,7 +234,7 @@ pub(super) fn search(
             let mut best = original;
             let mut edit = DVec3::ZERO;
             let mut test = |mut d: DVec3| {
-                d = (trial[v] + d - origin).clamp_length_max(RADIUS) + origin - trial[v];
+                d = (trial[v] + d - origin).clamp_length_max(reach) + origin - trial[v];
                 let point = trial[v] + d;
                 if reference
                     .nearest(point)
@@ -282,6 +299,43 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dense_trim_stays_in_the_local_search_with_a_smaller_step() {
+        assert_eq!(search_radius(91_171, 239), Some(0.0025));
+        assert_eq!(search_radius(91_171, 85), Some(0.0025));
+        assert_eq!(search_radius(5000, 15), Some(0.005));
+        assert_eq!(search_radius(5000, 0), None);
+        assert_eq!(search_radius(90_000, 385), None);
+        assert_eq!(search_radius(150_001, 5), None);
+        assert_eq!(size_of::<ClothFace>(), 12);
+    }
+
+    #[test]
+    fn cloth_neighbors_still_reject_a_new_crossing() {
+        let f = Frame {
+            points: vec![
+                DVec3::new(-1., -1., 0.),
+                DVec3::new(1., -1., 0.),
+                DVec3::Y,
+                DVec3::new(-0.02, 0., -0.0005),
+                DVec3::new(0.02, 0., -0.0005),
+                DVec3::new(0., 0., 0.0005),
+            ],
+            jacobians: vec![DMat3::IDENTITY],
+            rings: vec![vec![Ring {
+                face: [0, 1, 2],
+                body: vec![],
+                cloth: vec![[3, 4, 5]],
+            }]],
+        };
+        let mut cuts = Cuts::default();
+        f.count(0, 2, DVec3::Z * 0.003, &mut cuts);
+        assert_eq!(cuts.folds, 0);
+        f.count(0, 2, DVec3::ZERO, &mut cuts);
+        assert_eq!(cuts.folds, 1);
+        assert_eq!(cuts.skin, 0);
+    }
     #[test]
     fn a_cut_between_vertices_uses_the_moving_endpoints_transform() {
         // This sliver crosses the middle of a large triangle. No garment

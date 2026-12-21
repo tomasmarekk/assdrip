@@ -269,7 +269,9 @@ fn backtrack(
                 .map(|g| g.min(gap))
         })
         .collect();
-    for pass in 0..=16 {
+    // After step reduction the remaining failures only restore points.
+    // On dense folds the boundary can propagate beyond the first rings.
+    for pass in 0..=64 {
         ad_geometry::check(stop).map_err(author::failure)?;
         let mut rejected = vec![false; min.len()];
         for (i, &p) in candidate.iter().enumerate() {
@@ -310,9 +312,11 @@ fn backtrack(
             }
         }
     }
-    Err(error(
-        "Cannot preserve the reference shape at a folded face.",
-    ))
+    // An unsettled proposal must never replace a previously verified
+    // pass. Return an unchanged candidate so the caller can keep it or
+    // try the other strategy.
+    candidate.copy_from_slice(&current.positions);
+    Ok((guard.initial(), guard.initial()))
 }
 
 pub fn propose(
@@ -375,6 +379,9 @@ pub fn propose(
     while steps < 2 && !contacts.is_empty() && score.bind_crossings == 0 {
         status(&format!("Adjusting local fit · pass {} of 2", steps + 1));
         let mut candidate = patch::search(&ctx, &trial, &reference, &contacts, &offsets)?;
+        if candidate == trial.positions {
+            break;
+        }
         let (before, after) = backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
         if candidate == trial.positions {
             break;
@@ -587,6 +594,68 @@ pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    #[test]
+    fn folding_a_dense_strip_does_not_discard_a_safe_edit_on_the_other_end() -> Result<()> {
+        use ad_domain::{Face, Skin, VertexId};
+        let stop = AtomicBool::new(false);
+        let face = |ids: [u32; 3]| Face {
+            vertices: ids.map(VertexId),
+            slot: 0,
+        };
+        let body = Mesh {
+            positions: vec![DVec3::new(-1., -1., 0.), DVec3::new(1., -1., 0.), DVec3::Y],
+            faces: vec![face([0, 1, 2])],
+            corners: vec![
+                ad_domain::Corner {
+                    normal: glam::Vec3::Z,
+                    tangent: glam::Vec3::X,
+                    sign: 1.,
+                    uv: [glam::Vec2::ZERO; 4],
+                };
+                3
+            ],
+            uv_sets: 0,
+            slots: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![],
+                influences: vec![],
+            },
+        };
+        let reference = ad_geometry::Surface::build(&body, &stop).map_err(author::failure)?;
+        let mut strip = body.clone();
+        strip.faces.clear();
+        strip.positions.clear();
+        for j in 0..=32 {
+            for y in [0., 0.001] {
+                strip
+                    .positions
+                    .push(DVec3::new(f64::from(j) * 0.0001, y, 0.006));
+            }
+            if j > 0 {
+                let k = 2 * j;
+                strip.faces.push(face([k - 2, k, k - 1]));
+                strip.faces.push(face([k - 1, k, k + 1]));
+            }
+        }
+        strip
+            .corners
+            .resize(strip.faces.len() * 3, body.corners[0].clone());
+        let mut points = strip.positions.clone();
+        for p in &mut points[2..64] {
+            p.x -= 0.003;
+        }
+        points[64].x += 0.0001;
+        points[65].x += 0.0001;
+        let counts = backtrack(&reference, &strip, &strip, &mut points, 0.003, &stop)?;
+        assert_eq!(counts, (0, 0));
+        assert!(points[64].x > strip.positions[64].x);
+        for f in &strip.faces {
+            assert!(ad_geometry::area_vector(ad_geometry::triangle(f, &points)).z > 0.);
+        }
+        Ok(())
+    }
+
     #[test]
     fn constrained_slide_opens_motion_gap_and_keeps_reference_clearance() {
         let contact = MotionContact {
