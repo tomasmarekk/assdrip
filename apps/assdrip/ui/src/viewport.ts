@@ -1,6 +1,7 @@
 import * as T from "three";
 import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
+import { decodeDistances, type Field } from "./live-fit";
 import { handles } from "./handles";
 import { placementMatrix, type Mode } from "./placement";
 import { identity, suggest } from "./zones";
@@ -34,6 +35,43 @@ export class Viewport {
   >();
   private pose = new Pose(0);
   private profile = "";
+  private bodyHash = "";
+  private distances?: Field;
+  private preparing?: Promise<boolean>;
+  private clearDistances() {
+    this.distances?.map.dispose();
+    this.distances = undefined;
+    this.preparing = undefined;
+  }
+  prepareContact() {
+    if (this.distances) return Promise.resolve(true);
+    if (this.preparing) return this.preparing;
+    const hash = this.bodyHash;
+    if (!hash) return Promise.resolve(false);
+    const task = invoke<ArrayBuffer>("body_distances", { hash })
+      .then((data) => {
+        if (this.disposed || this.preparing !== task) return false;
+        const field = decodeDistances(data);
+        this.distances = field;
+        return true;
+      })
+      .catch(() => {
+        if (this.preparing === task) this.preparing = undefined;
+        return false;
+      });
+    this.preparing = task;
+    return task;
+  }
+  liveContact(id: string) {
+    const live = this.layers.get(id)?.live;
+    if (!live || !this.distances) return;
+    live.use(this.distances);
+    this.draw = true;
+    return () => {
+      live.use();
+      this.draw = true;
+    };
+  }
   private motion = "";
   private floor = 0;
   private request = 0;
@@ -260,6 +298,8 @@ export class Viewport {
     const changed = this.profile !== identity;
     const initial = !this.layers.size;
     if (changed) {
+      this.clearDistances();
+      this.bodyHash = state.profile?.hash ?? "";
       this.layers.forEach((l) => l.dispose());
       this.layers.clear();
       this.pose.dispose();
@@ -528,7 +568,9 @@ export class Viewport {
     if (!geo || geo !== this.fitGeometry) return;
     const ids = geo.getAttribute("point"),
       pos = geo.getAttribute("position");
-    const inverse = placementMatrix(p).invert(),
+    const bind = placementMatrix(p);
+    this.layers.get(id)?.live?.uniforms.contactBind.value.copy(bind);
+    const inverse = bind.invert(),
       q = new T.Vector3();
     for (let i = 0; i < pos.count; i++) {
       const n = ids.getX(i) * 3;
@@ -576,6 +618,7 @@ export class Viewport {
     }
     layer.mesh.geometry = geo;
     this.fitGeometry = geo;
+    layer.live?.uniforms.contactBind.value.identity();
     this.draw = true;
     return () => {
       if (this.fitGeometry === geo) this.fitGeometry = undefined;
@@ -771,6 +814,7 @@ export class Viewport {
     cancelAnimationFrame(this.request);
     this.observer.disconnect();
     this.controls.dispose();
+    this.clearDistances();
     this.layers.forEach((l) => l.dispose());
     this.pose.dispose();
     this.ground.geometry.dispose();

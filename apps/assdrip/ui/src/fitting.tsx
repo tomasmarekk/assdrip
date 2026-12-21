@@ -171,6 +171,16 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
   const [ease, allow] = useState(3);
   const [automatic, setAutomatic] = useState(true);
   const [status, report] = useState("");
+  const [contact, prepared] = useState<boolean>();
+  useEffect(() => {
+    let current = true;
+    void view.prepareContact().then((ok) => {
+      if (current) prepared(ok);
+    });
+    return () => {
+      current = false;
+    };
+  }, [view, item.id]);
   const [pattern, received] = useState<{
     key: string;
     points?: Float32Array;
@@ -191,6 +201,10 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
     key !== null && pattern?.key === key ? pattern.points : undefined;
   const error =
     key !== null && pattern?.key === key ? pattern.error : undefined;
+  useLayoutEffect(() => {
+    if (contact && step === 2 && automatic && !busy && points)
+      return view.liveContact(item.id);
+  }, [contact, step, automatic, busy, view, item.id, points]);
   const pending = key !== null && !points && !error;
   const ready =
     !!selection.size &&
@@ -593,13 +607,18 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
               {points && (
                 <div className="autoFit">
                   <Option
-                    label="Refit after moving"
+                    label="Follow body while moving"
                     checked={automatic}
                     change={setAutomatic}
                   />
                   <small role="status">
                     {automatic
-                      ? status || "Release a handle to see the fitted shape."
+                      ? status ||
+                        (contact
+                          ? "Small moves follow the surface. Release to refine."
+                          : contact === false
+                            ? "Live surface unavailable. Release to refit."
+                            : "Preparing live surface…")
                       : "Preview placement only until Fit & wear."}
                   </small>
                 </div>

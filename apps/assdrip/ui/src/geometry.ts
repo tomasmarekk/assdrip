@@ -1,4 +1,5 @@
 import * as T from "three";
+import { LiveFit, contactShader } from "./live-fit";
 import { samplePose } from "./playback";
 import { fabricMotion } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
@@ -140,9 +141,11 @@ function skin(
   body: boolean,
   secondary = false,
   highlight?: { value: number },
+  live?: LiveFit,
 ) {
   m.customProgramCacheKey = () =>
-    body
+    (live ? "contact-" : "") +
+    (body
       ? m.userData.tiles
         ? "profile-skin-v1"
         : "profile-v1"
@@ -152,21 +155,26 @@ function skin(
           : "garment-highlight-v1"
         : secondary
           ? "fabric-v1"
-          : "garment-v1";
+          : "garment-v1");
   m.onBeforeCompile = (shader) => {
+    if (live) Object.assign(shader.uniforms, live.uniforms);
     shader.uniforms.influences = { value: weights };
     shader.uniforms.poses = { value: pose.matrix };
     shader.uniforms.posing = pose.enabled;
     shader.uniforms.separateLayers = pose.separate;
     shader.vertexShader =
       (secondary ? "attribute vec3 extraOffset;\n" : "") +
+      (live ? contactShader : "") +
       skinShader +
       shader.vertexShader
         .replace("void main() {", "void main() { mat4 blend = skinMatrix();")
         .replace(
           "#include <begin_vertex>",
           "vec3 transformed = (blend*vec4(position+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
-            (secondary ? "if (posing) transformed += extraOffset;" : ""),
+            (secondary ? "if (posing) transformed += extraOffset;" : "") +
+            (live
+              ? "if (contactActive && !posing) transformed=followBody(transformed);"
+              : ""),
         )
         .replace(
           "#include <beginnormal_vertex>",
@@ -337,6 +345,7 @@ export async function makeMesh(
   };
   const materials: T.MeshStandardMaterial[] = [];
   const highlight = { value: 0 };
+  const live = piece ? new LiveFit() : undefined;
   let start = 0;
   for (let i = 0; i < groups.length; i++) {
     const source = piece?.materials[i];
@@ -379,6 +388,7 @@ export async function makeMesh(
       !piece && i === 0,
       !!movement,
       piece ? highlight : undefined,
+      live,
     );
     if (!piece && slots === 9) faceMaterials(m, i);
     materials.push(m);
@@ -394,13 +404,13 @@ export async function makeMesh(
     depthPacking: T.RGBADepthPacking,
     side: T.DoubleSide,
   });
-  skin(depth, pose, weights, false, !!movement);
+  skin(depth, pose, weights, false, !!movement, undefined, live);
   mesh.customDepthMaterial = depth;
   const pick = new T.MeshBasicMaterial({
     side: T.DoubleSide,
     toneMapped: false,
   });
-  skin(pick, pose, weights, false, !!movement);
+  skin(pick, pose, weights, false, !!movement, undefined, live);
   let bytes =
     data.byteLength + 12 * n + table.byteLength + (movement?.bytes ?? 0);
   for (const t of textures.values())
@@ -408,6 +418,7 @@ export async function makeMesh(
   return {
     mesh,
     pick,
+    live,
     highlight,
     table,
     movement,

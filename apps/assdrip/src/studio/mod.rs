@@ -9,6 +9,7 @@ mod look;
 mod outfits;
 pub(crate) mod pattern;
 mod preview;
+mod proximity;
 mod publish;
 mod reconnect;
 mod reference;
@@ -83,6 +84,7 @@ struct Workspace {
 }
 #[derive(Default, Clone)]
 struct Studio {
+    proximity: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     fitting: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     preview: Arc<live::Preview>,
     current: Arc<Mutex<Workspace>>,
@@ -1103,6 +1105,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             dispatch,
             pick,
             scene_data,
+            proximity::body_distances,
             dress_preview,
             layering::layer_preview,
             stop_task,
