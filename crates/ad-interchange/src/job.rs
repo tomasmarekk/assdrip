@@ -293,7 +293,10 @@ impl Job {
         )?;
         require(
             self.meta.get("fabric").is_none()
-                || matches!(probe["adapter_version"].as_str(), Some("1.3.0" | "1.3.1")),
+                || matches!(
+                    probe["adapter_version"].as_str(),
+                    Some("1.3.0" | "1.3.1" | "1.3.2")
+                ),
             "AD_FABRIC",
             "Movement maps require the AssDripEditor 1.3 plugin",
         )?;

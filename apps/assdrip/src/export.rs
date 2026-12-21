@@ -325,7 +325,10 @@ fn stage_checked(
         }
     }
     if !s.layout.movement.is_empty()
-        && !matches!(probe["adapter_version"].as_str(), Some("1.3.0" | "1.3.1"))
+        && !matches!(
+            probe["adapter_version"].as_str(),
+            Some("1.3.0" | "1.3.1" | "1.3.2")
+        )
     {
         return Err(Error::new(
             "AD_FABRIC",
@@ -349,7 +352,7 @@ fn stage_checked(
     if sizes.len() > 1
         && !matches!(
             probe["adapter_version"].as_str(),
-            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0" | "1.3.1")
+            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0" | "1.3.1" | "1.3.2")
         )
     {
         return Err(Error::new(

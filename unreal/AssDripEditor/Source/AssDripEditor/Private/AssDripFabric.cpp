@@ -152,21 +152,41 @@ FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMes
         if (!Movement.IsValidIndex(Id.GetValue())) return TEXT("Noncompact source vertices");
         if (Movement[Id.GetValue()]) Moving.Add(FVector(Positions[Id]));
     }
+    const int32 Knee = Rig.FindBoneIndex(TEXT("calf_l"));
+    const bool bLongDrape = Pose.IsValidIndex(Knee) && Moving.ContainsByPredicate([&](const FVector& Point)
+    {
+        return Point.Z < Pose[Knee].GetLocation().Z;
+    });
     for (USkeletalBodySetup* Setup : Collider->SkeletalBodySetups)
     {
         const int32 Bone = Rig.FindBoneIndex(Setup->BoneName);
         if (!Pose.IsValidIndex(Bone)) return TEXT("Invalid collision bone");
+        // Twist bones own only part of each leg's skin. The default capsules
+        // leave gaps between their ends when the knee bends. Pad the adjacent
+        // segments for a long hem, keeping the kneecap itself unchanged so
+        // that it cannot catch and stretch a folded panel.
+        float Support = 1.f;
+        if (bLongDrape)
+        {
+            const FString NameOfBone = Setup->BoneName.ToString();
+            if (NameOfBone.StartsWith(TEXT("calf_twist_"))) Support = 1.26f;
+            else if (NameOfBone.StartsWith(TEXT("thigh_twistCor_02_"))) Support = 1.12f;
+        }
         for (FKSphylElem& Shape : Setup->AggGeom.SphylElems)
         {
             const FVector Half = Shape.Rotation.RotateVector(FVector::UpVector) * (0.5 * Shape.Length);
             const FVector A = Shape.Center - Half, B = Shape.Center + Half;
-            double DistanceSq = FMath::Square(double(Shape.Radius));
+            // The nearest loose point in the actual garment limits expansion,
+            // including the original contact allowance.
+            constexpr float Clearance = 0.45f;
+            const float Radius = Shape.Radius + FMath::Max(0.f, Shape.Radius - Clearance) * (Support - 1.f);
+            double DistanceSq = FMath::Square(double(Radius));
             for (const FVector& Point : Moving)
             {
                 const FVector Local = Pose[Bone].InverseTransformPosition(Point);
                 DistanceSq = FMath::Min(DistanceSq, FMath::PointDistToSegmentSquared(Local, A, B));
             }
-            Shape.Radius = FMath::Max(0.1f, float(FMath::Sqrt(DistanceSq)) - 0.45f);
+            Shape.Radius = FMath::Max(0.1f, float(FMath::Sqrt(DistanceSq)) - Clearance);
         }
         Setup->InvalidatePhysicsData();
     }
