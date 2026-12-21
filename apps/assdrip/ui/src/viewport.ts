@@ -446,6 +446,7 @@ export class Viewport {
         this.pose,
         state.profile?.skin,
         before?.textures,
+        state.profile?.boneNames,
       );
       if (gen !== this.generation || this.disposed) {
         next.dispose(before?.textures);
@@ -791,7 +792,8 @@ export class Viewport {
       !report.frames[index]
     )
       return;
-    this.seek(reference ? null : index);
+    // Motion findings are measured on the original skinned mesh.
+    this.seek(reference ? null : index, false);
     const info = locate(
       layer,
       report.frames[index],
@@ -837,12 +839,13 @@ export class Viewport {
       cleanup();
     };
   }
-  private animateFabric(dt: number) {
+  private animateFabric(dt: number, preview = true) {
     const body = this.layers.get("body")?.contacts;
     let prepared = false;
     for (const { mesh, movement } of this.layers.values()) {
       if (!movement || (!mesh.visible && dt > 0)) continue;
-      if (dt <= 0) movement.reset();
+      if (!preview || (dt <= 0 && (!movement.draped || !mesh.visible)))
+        movement.reset();
       else {
         if (!prepared) body?.poseBody(this.pose.values);
         prepared = true;
@@ -858,7 +861,7 @@ export class Viewport {
       mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
     }
   }
-  seek(n: number | null) {
+  seek(n: number | null, preview = true) {
     this.clearMark();
     if (n !== null) this.exitBrush?.();
     this.time.playing = false;
@@ -869,7 +872,7 @@ export class Viewport {
     this.time.reference = n === null;
     this.onReference?.(this.time.reference);
     this.pose.sample(n === null ? null : this.time.frame);
-    this.animateFabric(0);
+    this.animateFabric(0, preview && n !== null);
     this.draw = true;
     this.onTick({ ...this.time });
   }
@@ -882,7 +885,7 @@ export class Viewport {
       this.onTick({ ...this.time });
       return;
     }
-    if (this.time.frame >= this.pose.clip.frames - 1) this.time.frame = 0;
+    if (this.time.frame >= this.pose.clip.frames - 1) this.seek(0);
     this.time.playing = true;
     this.time.rate = 0;
     this.time.reference = false;
@@ -911,7 +914,10 @@ export class Viewport {
       this.time.frame += dt * 0.001 * this.speed * clip.fps;
       if (this.time.frame > end) {
         if (this.loop && end > 0) this.time.frame %= end;
-        else this.seek(end);
+        else {
+          this.time.frame = end;
+          this.time.playing = false;
+        }
       }
       this.pose.sample(this.time.frame);
       this.animateFabric((this.time.frame - before) / clip.fps);
@@ -924,7 +930,7 @@ export class Viewport {
         this.ticks = 0;
         this.statsStart = now;
       }
-      if (now - this.stamp >= 50) {
+      if (!this.time.playing || now - this.stamp >= 50) {
         this.onTick({ ...this.time });
         this.stamp = now;
       }

@@ -281,6 +281,7 @@ export async function makeMesh(
   pose: Pose,
   textured = false,
   previous?: ReadonlyMap<string, T.DataTexture>,
+  boneNames?: readonly string[],
 ) {
   const id = piece?.id ?? "body";
   const data = await buffer(id);
@@ -314,6 +315,7 @@ export async function makeMesh(
         table,
         new Uint8Array(await buffer("movement:" + id)),
         indices,
+        boneNames,
       )
     : null;
   if (movement)

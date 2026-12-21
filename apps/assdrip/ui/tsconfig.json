@@ -11,6 +11,7 @@
     "skipLibCheck": true,
     "moduleResolution": "bundler",
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "jsx": "react-jsx",
     "strict": true,
     "types": [

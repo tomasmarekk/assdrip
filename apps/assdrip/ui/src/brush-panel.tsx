@@ -266,7 +266,9 @@ export function BrushPanel({
           <div className="weightScale" />
           <div className="row between">
             <small>Pinned</small>
-            <small>Free · up to 105 mm</small>
+            <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
+              Free swing · 105 mm
+            </small>
           </div>
           <div className="row gap">
             <Button

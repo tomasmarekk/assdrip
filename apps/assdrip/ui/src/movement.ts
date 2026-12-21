@@ -1,3 +1,5 @@
+import { skirtContacts, skirtSupport } from "./drape.ts";
+
 // The same joint palette and vertex layout as the vertex shader. Skin only
 // moving particles, their fixed neighbours and the body's contact samples.
 function skinPoint(
@@ -58,7 +60,15 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     width = radius * 2;
   const buckets = new Map<number, number>();
   const next = new Int32Array(samples.length * 8);
+  const skirt = skirtContacts(verts, samples, centers);
+  let prepared = -1;
+  function envelope(pose: Float32Array, pelvis: number) {
+    if (prepared !== pelvis) skirt.build(pose, pelvis);
+    prepared = pelvis;
+    return skirt.drape;
+  }
   function poseBody(pose: Float32Array) {
+    prepared = -1;
     buckets.clear();
     for (let i = 0; i < samples.length; i++) {
       const p = 3 * i;
@@ -105,7 +115,9 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   return {
     poseBody,
     pushOut,
-    bytes: centers.byteLength + next.byteLength + samples.length * 8,
+    envelope,
+    bytes:
+      centers.byteLength + next.byteLength + samples.length * 8 + skirt.bytes,
   };
 }
 
@@ -200,7 +212,7 @@ function solveLinks(
     if (length < 1e-8) continue;
     const rest = pairs[i + 2];
     if (stretch && length <= stretch * rest) continue;
-    const relative = 1 - (stretch || 1) * rest / length;
+    const relative = 1 - ((stretch || 1) * rest) / length;
     const u = pairs[i + 3] * relative,
       v = pairs[i + 4] * relative;
     world[a] -= u * x;
@@ -290,6 +302,7 @@ export function fabricMotion(
   table: Float32Array,
   mask: Uint8Array,
   indices: Uint32Array = new Uint32Array(),
+  names: readonly string[] = [],
 ) {
   const count = verts.length / 12;
   const rep = new Int32Array(mask.length).fill(-1);
@@ -309,6 +322,28 @@ export function fabricMotion(
   }
   const particles = Int32Array.from(involved);
   const grid = pairs.length ? materialGrid(verts, rep, particles) : null;
+  const skirt = pairs.length
+    ? skirtSupport(verts, table, mask, rep, particles, names)
+    : undefined;
+  // Limit the added passes to the skirt. A garment can also contain
+  // unrelated moving details, such as a bow on the bodice.
+  function subset(match: (i: number) => boolean) {
+    const out: number[] = [];
+    for (let i = 0; i < pairs.length; i += 5)
+      if (match(i)) for (let j = i; j < i + 5; j++) out.push(pairs[j]);
+    return out.length === pairs.length ? pairs : new Float32Array(out);
+  }
+  const onSkirt = (i: number) =>
+    !!(skirt?.amount[pairs[i] / 3] || skirt?.amount[pairs[i + 1] / 3]);
+  const supported = skirt ? subset(onSkirt) : pairs;
+  const short = skirt
+    ? subset((i) => pairs[i + 2] < 0.012 && onSkirt(i))
+    : pairs;
+  // A contact can span many tiny triangles of folded trim. Resolve the
+  // shortest edges separately instead of iterating on the whole panel.
+  function settle(points: Float32Array) {
+    for (let i = 0; i < 8; i++) solveLinks(short, points, 1.3);
+  }
   const field = () => new Float32Array(mask.length * 3);
   const anchor = field(),
     target = field(),
@@ -333,9 +368,29 @@ export function fabricMotion(
     if (!(seconds > 0 && seconds <= 0.1)) reset();
     for (const p of particles)
       skinPoint(verts, table, pose, rep[p / 3], target, p, 0, stack);
+    const drape = skirt && body?.envelope(pose, skirt.pelvis);
+    if (skirt) {
+      skirt.support(target, pose, stack);
+      // On a direct seek there are no preceding substeps. Converge on
+      // the new pose without carrying inertia over from a distant frame.
+      const passes = initialized || !drape ? 1 : 3;
+      for (let it = 0; it < passes; it++) {
+        if (drape)
+          for (const p of particles) {
+            const f = skirt.amount[p / 3];
+            if (f) drape(target, p, f);
+          }
+        for (let i = 0; i < 3; i++) solveLinks(supported, target, 1.2);
+      }
+      settle(target);
+      for (const p of particles)
+        for (let j = p; j < p + 3; j++)
+          skirt.shift[j] = target[j] - skirt.shift[j];
+    }
     if (!initialized) {
       anchor.set(target);
       initialized = true;
+      if (skirt) publish(skirt.shift);
       return;
     }
     const steps = Math.max(1, Math.ceil(seconds * 90 - 1e-6));
@@ -398,9 +453,19 @@ export function fabricMotion(
       for (const p of particles) {
         for (let j = p; j < p + 3; j++)
           world[j] = target[j] + (mask[p / 3] ? spread[j] : 0);
-        if (body && mask[p / 3]) body.pushOut(world, p);
+        const f = skirt?.amount[p / 3];
+        if (drape && f) drape(world, p, f);
+        else if (body && mask[p / 3]) body.pushOut(world, p);
       }
       for (let it = 0; it < 3; ++it) solveLinks(pairs, world, 1.2);
+      if (drape && skirt) {
+        for (const p of particles) {
+          const f = skirt.amount[p / 3];
+          if (f) drape(world, p, f);
+        }
+        for (let it = 0; it < 4; it++) solveLinks(supported, world, 1.3);
+        settle(world);
+      }
       for (const p of particles) {
         for (let j = p; j < p + 3; j++) spread[j] = world[j] - target[j];
         const limit = (0.105 * mask[p / 3]) / 255;
@@ -410,21 +475,27 @@ export function fabricMotion(
         if (len > limit)
           for (let k = p; k < p + 3; k++) spread[k] *= limit / len;
       }
-      // A contact can move the two sides of a UV seam differently.
-      // Share the final offset only within equal-weight stitch groups.
-      for (let i = 0; i < joins.length; ) {
-        const count = joins[i++];
-        for (let axis = 0; axis < 3; axis++) {
-          let sum = 0;
-          for (let j = 0; j < count; j++) sum += spread[joins[i + j] + axis];
-          const value = sum / count;
-          for (let j = 0; j < count; j++) spread[joins[i + j] + axis] = value;
-        }
-        i += count;
-      }
     }
     const display = grid ? spread : local;
     anchor.set(target);
+    if (skirt)
+      for (const p of particles)
+        for (let j = p; j < p + 3; j++) display[j] += skirt.shift[j];
+    publish(display);
+  }
+  function publish(display: Float32Array) {
+    // A contact can move the two sides of a UV seam differently.
+    // Share the final offset only within equal-weight stitch groups.
+    for (let i = 0; i < joins.length;) {
+      const count = joins[i++];
+      for (let axis = 0; axis < 3; axis++) {
+        let sum = 0;
+        for (let j = 0; j < count; j++) sum += display[joins[i + j] + axis];
+        const value = sum / count;
+        for (let j = 0; j < count; j++) display[joins[i + j] + axis] = value;
+      }
+      i += count;
+    }
     for (const i of render) {
       const src = 3 * verts[12 * i + 10],
         dst = 3 * i;
@@ -438,7 +509,11 @@ export function fabricMotion(
     reset,
     result,
     mask,
+    draped: !!skirt,
     bytes:
+      (skirt ? skirt.amount.byteLength + skirt.shift.byteLength : 0) +
+      (supported === pairs ? 0 : supported.byteLength) +
+      (short === pairs ? 0 : short.byteLength) +
       (grid?.bytes ?? 0) +
       6 * anchor.byteLength +
       pairs.byteLength +

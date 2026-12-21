@@ -194,3 +194,131 @@ test("coincident independent cuts move together even on different triangulations
     for (let j = 6; j < 18; j++) assert.ok(Math.abs(v[j] - v[j + 12]) < 1e-6);
   }
 });
+
+function wideHem({ width = 0.5, shared = true, named = true } = {}) {
+  const vertices = new Float32Array(6 * 12);
+  const table = [];
+  const names = ["thigh_r", "Pelvis", "thigh_l"];
+  for (const [i, [x, y, z]] of [
+    [-width / 2, 0.6, 0],
+    [width / 2, 0.6, 0],
+    [0, 0.6, 0.18],
+    [0, 0.6, -0.18],
+    [0, 0.9, 0],
+    [-width / 2, 0.6, 0],
+  ].entries()) {
+    const weights =
+      x === 0 && shared
+        ? [1, 0.2, 0, 0.4, 2, 0.4]
+        : [1, 0.2, x < 0 ? 2 : 0, 0.8];
+    vertices.set(
+      [
+        x,
+        y,
+        z,
+        0,
+        0,
+        1,
+        0,
+        0,
+        table.length / 2,
+        weights.length / 2,
+        i === 5 ? 0 : i,
+        0,
+      ],
+      12 * i,
+    );
+    table.push(...weights);
+  }
+  const motion = fabricMotion(
+    vertices,
+    new Float32Array(table),
+    new Uint8Array([255, 255, 255, 255, 0]),
+    new Uint32Array([0, 2, 4, 2, 1, 4, 1, 3, 4, 3, 5, 4]),
+    named ? names : [],
+  );
+  const identity = setup().pose;
+  const pose = new Float32Array([...identity, ...identity, ...identity]);
+  pose[13] = -0.06;
+  pose[45] = 0.06;
+  return { motion, pose };
+}
+
+test("a loose skirt bridges a stride on seek, resets momentum and keeps the waist fixed", () => {
+  const { motion, pose } = wideHem();
+  assert.ok(motion.draped);
+  motion.advance(pose, 0);
+  const paused = motion.result.slice();
+  assert.ok(paused[1] < -0.03 && paused[4] > 0.03);
+  assert.deepEqual(paused.slice(0, 3), paused.slice(15, 18));
+  for (let i = 0; i < 12; i++) {
+    motion.advance(pose, 1 / 60);
+    assert.deepEqual([...motion.result.slice(12, 15)], [0, 0, 0]);
+    assert.deepEqual(motion.result.slice(0, 3), motion.result.slice(15, 18));
+  }
+  assert.notDeepEqual(motion.result, paused);
+  motion.advance(pose, 0);
+  assert.deepEqual(motion.result, paused);
+  motion.reset();
+  assert.ok(motion.result.every((n) => n === 0));
+  const offset = new Float32Array(18);
+  for (let i = 0; i < 6; i++) offset[3 * i + 2] = 0.08;
+  motion.advance(pose, 0, undefined, offset);
+  assert.ok(motion.result.every((x, i) => Math.abs(x - paused[i]) < 1e-6));
+});
+
+test("narrow strips, independent legs and unknown rigs keep the skinned pose on seek", () => {
+  for (const options of [
+    { width: 0.065 },
+    { shared: false },
+    { named: false },
+  ]) {
+    const { motion, pose } = wideHem(options);
+    assert.equal(motion.draped, false);
+    motion.advance(pose, 0);
+    assert.ok(motion.result.every((x) => x === 0));
+  }
+});
+
+test("knees support a hem from inside and hands press it from outside as the actor turns", () => {
+  const verts = new Float32Array(6 * 12);
+  for (const [i, [x, y, z, bone]] of [
+    [0, 0, 0, 0],
+    [0, 1.8, 0, 0],
+    [0.12, 0.702, 0.1, 0],
+    [-0.12, 0.702, 0.1, 0],
+    [0.45, 0.81, 0, 1],
+    [-0.45, 0.81, 0, 0],
+  ].entries())
+    verts.set([x, y, z, 0, 0, 0, 0, 0, bone, 1, i, 0], i * 12);
+  const body = bodyContacts(verts, new Float32Array([0, 1, 1, 1]));
+  const identity = setup().pose;
+  const pose = new Float32Array([...identity, ...identity]);
+  pose[28] = -0.2;
+  body.poseBody(pose);
+  const drape = body.envelope(pose, 0);
+  const knee = new Float32Array([0, 0.702, 0.11]);
+  const hand = new Float32Array([0.26, 0.81, 0]);
+  drape(knee, 0, 1);
+  drape(hand, 0, 1);
+  assert.ok(knee[2] > 0.12);
+  assert.ok(hand[0] < 0.22 && hand[0] > 0.2);
+
+  const turned = new Float32Array([
+    0, 0, 1, 0, 0, 1, 0, 0, -1, 0, 0, 0, 4, 0.2, 3, 1,
+  ]);
+  pose.set(turned);
+  pose.set(turned, 16);
+  pose[30] -= 0.2;
+  body.poseBody(pose);
+  const rotated = body.envelope(pose, 0);
+  const point = new Float32Array([4, 1.01, 3.26]);
+  rotated(point, 0, 1);
+  assert.ok(Math.abs(point[2] - 3 - hand[0]) < 1e-5);
+  assert.equal(point[0], 4);
+  pose[30] += 0.2;
+  body.poseBody(pose);
+  point[2] = 3.26;
+  body.envelope(pose, 0)(point, 0, 1);
+  assert.equal(point[2], Math.fround(3.26));
+});
