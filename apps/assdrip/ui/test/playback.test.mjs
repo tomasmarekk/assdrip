@@ -5,7 +5,27 @@ import {
   samplePose,
   trimPreviews,
   SpacingCache,
+  spacingKey,
 } from "../src/playback.ts";
+
+test("fabric changes share spacing only for the same surface, order and draft", () => {
+  const layers = new Map([
+    ["shirt", { revision: 1, spacingRevision: 1 }],
+    ["jacket", { revision: 2, spacingRevision: 2 }],
+  ]);
+  const key = (n, draft) =>
+    spacingKey([["shirt", 1], ["jacket", n]], layers, draft);
+  const original = key(2);
+  assert.notEqual(key(3), original);
+  layers.get("jacket").revision = 3;
+  assert.equal(key(3), original);
+  assert.notEqual(key(3, 5), original);
+  assert.notEqual(key(3, 5), key(3, 6));
+  assert.notEqual(spacingKey([["jacket", 3], ["shirt", 1]], layers), original);
+  assert.notEqual(spacingKey([["jacket", 3]], layers), original);
+  layers.get("jacket").spacingRevision = 3;
+  assert.notEqual(key(3), original);
+});
 
 test("fabric is opt-in even when another wardrobe reuses the same pose", () => {
   const fabric = new FabricPreview();

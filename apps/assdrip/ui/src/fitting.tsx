@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { shortcut } from "./session";
 import { MaterialEditor, useMaterials } from "./material-editor";
 import {
   Button,
@@ -525,16 +526,16 @@ export function Fitting({
       )
         return;
       if (e.ctrlKey) {
-        if (e.code === "KeyZ") {
+        if (shortcut(e, "z")) {
           e.preventDefault();
           history(e.shiftKey);
         }
         return;
       }
-      if (e.code === "KeyW") choose("translate");
-      if (e.code === "KeyE") choose("rotate");
-      if (e.code === "KeyR") choose("scale");
-      if (e.code === "Escape") change(base.current);
+      if (shortcut(e, "w")) choose("translate");
+      if (shortcut(e, "e")) choose("rotate");
+      if (shortcut(e, "r")) choose("scale");
+      if (e.key === "Escape") change(base.current);
     };
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);

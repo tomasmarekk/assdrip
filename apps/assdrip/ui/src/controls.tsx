@@ -10,6 +10,7 @@ import {
 } from "@heroui/react";
 import { DetailPanel } from "./detail-panel";
 import { LayerPanel } from "./layering";
+import { shortcut } from "./session";
 import { MaterialEditor, useMaterials } from "./material-editor";
 import { placementNumber, validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
@@ -392,10 +393,10 @@ export function Inspector({
         )
       )
         return;
-      if (e.code === "KeyW") setMode("translate");
-      if (e.code === "KeyE") setMode("rotate");
-      if (e.code === "KeyR") setMode("scale");
-      if (e.code === "Escape") setPlacement(item.placement);
+      if (shortcut(e, "w")) setMode("translate");
+      if (shortcut(e, "e")) setMode("rotate");
+      if (shortcut(e, "r")) setMode("scale");
+      if (e.key === "Escape") setPlacement(item.placement);
     };
     window.addEventListener("keydown", key);
     return () => {

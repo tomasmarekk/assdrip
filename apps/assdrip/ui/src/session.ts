@@ -1,5 +1,17 @@
 import type { Action } from "./api";
 
+// Some Windows input paths supply the letter without a physical key
+// code. Prefer the actual shortcut letter on a different keyboard layout.
+export function shortcut(
+  event: Pick<KeyboardEvent, "key" | "code" | "isComposing">,
+  letter: string,
+) {
+  if (event.isComposing) return false;
+  if (event.key.length === 1 && /^[a-z]$/i.test(event.key))
+    return event.key.toLowerCase() === letter;
+  return event.code === "Key" + letter.toUpperCase();
+}
+
 // Match Workspace::apply. Ending a brush group commits the edit and
 // changes the revision, so do not finish it before a local gesture.
 export function continuesBrush(active: string, action: Action) {

@@ -13,7 +13,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
-import { SpacingCache, trimPreviews } from "./playback";
+import { spacingKey, SpacingCache, trimPreviews } from "./playback";
 
 export type Time = {
   frame: number;
@@ -35,7 +35,7 @@ export class Viewport {
   private light = new T.DirectionalLight(0xfff3e7, 2.2);
   private layers = new Map<
     string,
-    Layer & { revision: number; lastShown: number }
+    Layer & { revision: number; spacingRevision: number; lastShown: number }
   >();
   private pose = new Pose(0);
   private profile = "";
@@ -266,7 +266,7 @@ export class Viewport {
     const order = pieces
       .filter((p) => p.visible && (p.fit || p.id === draft?.id))
       .map((p) => [p.id, p.revision] as const);
-    const key = JSON.stringify([order, draft?.key]);
+    const key = spacingKey(order, this.layers, draft?.key);
     if (this.stackKey === key) return;
     this.stackKey = key;
     this.barriers.clear();
@@ -452,7 +452,12 @@ export class Viewport {
   }
   async sync(
     state: Session,
-    propertyEdit?: { id: string; revision: number; fabric?: boolean },
+    propertyEdit?: {
+      id: string;
+      revision: number;
+      fabric?: boolean;
+      layering?: boolean;
+    },
     reopen = false,
   ) {
     this.clearMark();
@@ -530,6 +535,7 @@ export class Viewport {
           if (gen !== this.generation || this.disposed) return;
           before.repaint(mask);
         } else this.style(before, p.materials);
+        if (propertyEdit.layering) before.spacingRevision = revision;
         before.revision = revision;
       }
       if (before && before.revision === revision) {
@@ -572,7 +578,12 @@ export class Viewport {
       before?.dispose(next.textures);
       next.mesh.visible = opening ? false : (p?.visible ?? this.visibility);
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
-      this.layers.set(id, { ...next, revision, lastShown: gen });
+      this.layers.set(id, {
+        ...next,
+        revision,
+        spacingRevision: revision,
+        lastShown: gen,
+      });
       this.scene.add(next.mesh);
     }
     const geometry = this.layers.get("body")?.mesh.geometry;

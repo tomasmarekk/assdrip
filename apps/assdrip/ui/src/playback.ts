@@ -47,6 +47,26 @@ type Preview = {
   dispose: () => void;
 };
 
+// Only the fitted surface, frozen points, order and layer settings
+// affect spacing. Keep sending the real revision to the native solver.
+// A missed refresh must never borrow a different surface's offsets.
+export function spacingKey(
+  order: readonly (readonly [string, number])[],
+  layers: ReadonlyMap<string, { revision: number; spacingRevision: number }>,
+  draft?: number,
+) {
+  return JSON.stringify([
+    order.map(([id, revision]) => {
+      const layer = layers.get(id);
+      return [
+        id,
+        layer?.revision === revision ? layer.spacingRevision : revision,
+      ];
+    }),
+    draft,
+  ]);
+}
+
 // Spacing is independent of the current animation frame. Keep the latest
 // combinations in memory so switching back does not require another solve.
 export class SpacingCache {

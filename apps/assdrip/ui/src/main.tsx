@@ -54,7 +54,7 @@ import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
 import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
-import { continuesBrush, brushRefresh, quickAction } from "./session";
+import { continuesBrush, brushRefresh, quickAction, shortcut } from "./session";
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
@@ -418,7 +418,11 @@ function App() {
         action.type === "setMaterials" ||
           action.type === "setLayering" ||
           action.type === "gravity"
-          ? { id: String(action.id), revision: Number(action.revision) }
+          ? {
+              id: String(action.id),
+              revision: Number(action.revision),
+              layering: action.type === "setLayering",
+            }
           : brushRefresh(
               action,
               active,
@@ -533,7 +537,7 @@ function App() {
       if (e.key === "Escape" && !e.defaultPrevented) browse(false);
       if (e.code === "Home") viewport.frame();
       if (
-        e.code === "KeyG" &&
+        shortcut(e, "g") &&
         !e.ctrlKey &&
         !e.altKey &&
         !e.metaKey &&

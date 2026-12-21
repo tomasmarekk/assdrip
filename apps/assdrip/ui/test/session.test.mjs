@@ -1,6 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { continuesBrush, brushRefresh, quickAction } from "../src/session.ts";
+import { continuesBrush, brushRefresh, quickAction, shortcut } from "../src/session.ts";
+
+test("Windows letter shortcuts work without a scan code or during layout changes", () => {
+  const match = (key, code, isComposing = false) =>
+    shortcut({ key, code, isComposing }, "v");
+  assert.ok(match("v", ""));
+  assert.ok(match("V", "Unidentified"));
+  assert.ok(match("Unidentified", "KeyV"));
+  assert.ok(!match("v", "KeyV", true));
+  assert.ok(!match("x", "KeyV"));
+  assert.ok(!match("Dead", ""));
+});
 
 test("only active movement strokes can reuse a surface during painting", () => {
   for (const tool of [

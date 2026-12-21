@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
+import { shortcut } from "./session";
 import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
@@ -152,6 +153,7 @@ export function BrushPanel({
     if (!enabled) return;
     const keys = (event: KeyboardEvent) => {
       if (
+        event.defaultPrevented ||
         event.metaKey ||
         event.ctrlKey ||
         event.altKey ||
@@ -160,7 +162,7 @@ export function BrushPanel({
         )
       )
         return;
-      if (event.code === "KeyV" || (preview && event.code === "Escape")) {
+      if (shortcut(event, "v") || (preview && event.key === "Escape")) {
         event.preventDefault();
         if (!event.repeat) previewBrush(!preview);
         return;
