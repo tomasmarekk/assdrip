@@ -1,7 +1,7 @@
 mod codec;
 mod copy;
 use super::*;
-pub use copy::working_copy;
+pub use copy::{working_copy, working_copy_at};
 use glam::{DMat3, DMat4};
 use gltf::Semantic;
 use gltf::buffer::View;
@@ -190,10 +190,10 @@ fn legacy(
     Ok(())
 }
 
-pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
+pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8], original: bool) -> Result<()> {
     let asset = codec::load(files, bytes)?;
     ranges(&asset.doc, &asset.buffers)?;
-    copy::load_textures(&asset, files, d)?;
+    copy::load_textures(&asset, files, d, original)?;
     let codec::Asset {
         doc,
         buffers,
@@ -285,7 +285,11 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
                 count % 3 == 0 && n > 0 && p.attributes().all(|(_, a)| a.count() == n),
                 "Attribute count mismatch",
             )?;
-            d.check_room(n, count / 3)?;
+            checked(
+                d.mesh.positions.len() + n <= 2_000_000
+                    && d.mesh.faces.len() + count / 3 <= 2_000_000,
+                "Expanded GLB exceeds 2 million triangles or positions",
+            )?;
             let first = d.mesh.positions.len() as u32;
             d.mesh.positions.extend(
                 vectors::<3>(pos, &buffers, quantized, false)?
@@ -359,7 +363,7 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
                         }),
                     }
                 });
-                d.triangle(points, slot, polygon as u32)?;
+                d.push_triangle(points, slot, polygon as u32)?;
             }
         }
         d.finish_part(name, start);

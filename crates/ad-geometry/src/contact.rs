@@ -6,7 +6,11 @@ use ad_domain::{Skeleton, VertexId};
 use glam::DMat4;
 
 const TOUCH: f64 = 1e-8;
-const PAIR_LIMIT: usize = 4_000_000;
+// Bound pathological overlaps while allowing the same per-face work
+// on explicitly requested dense meshes as on 250k working meshes.
+fn pair_limit(faces: usize) -> usize {
+    faces.clamp(250_000, 2_000_000) * 16
+}
 type Tri = [DVec3; 3];
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
@@ -124,6 +128,7 @@ impl Surface<'_> {
     ) -> Result<()> {
         let mut stack = vec![(0, 0)];
         let mut visited = 0;
+        let limit = pair_limit(self.mesh.faces.len());
         let mut tests = 0;
         while let Some((l, r)) = stack.pop() {
             if visited % 512 == 0 {
@@ -162,7 +167,7 @@ impl Surface<'_> {
                         continue;
                     }
                     tests += 1;
-                    if tests > PAIR_LIMIT {
+                    if tests > limit {
                         return Err(Failure::PairLimit);
                     }
                     let crossing = crosses(t, u);
@@ -267,6 +272,7 @@ impl Surface<'_> {
         let mut found = Vec::new();
         let mut stack = Vec::new();
         let mut visited = 0;
+        let limit = pair_limit(other.faces.len());
         let mut tested = 0;
         for (i, face) in other.faces.iter().enumerate() {
             if face
@@ -288,7 +294,7 @@ impl Surface<'_> {
                     check(stop)?;
                 }
                 visited += 1;
-                if visited > PAIR_LIMIT * 4 {
+                if visited > limit * 4 {
                     return Err(Failure::PairLimit);
                 }
                 let n = &self.nodes[node];
@@ -305,7 +311,7 @@ impl Surface<'_> {
                         continue;
                     }
                     tested += 1;
-                    if tested > PAIR_LIMIT {
+                    if tested > limit {
                         return Err(Failure::PairLimit);
                     }
                     if crosses(tri, t) {
@@ -598,6 +604,7 @@ impl<'a> Scanner<'a> {
         let mut bad = vec![false; self.garment.mesh.faces.len()];
         let mut crossed = vec![false; bad.len()];
         let mut stack = vec![(0, 0)];
+        let limit = pair_limit(self.garment.mesh.faces.len());
         let mut tested = 0;
         let mut visited = 0;
         let gap_sq = self.gap.max(TOUCH).powi(2);
@@ -606,7 +613,7 @@ impl<'a> Scanner<'a> {
             if visited % 512 == 0 {
                 check(stop)?;
             }
-            if visited > PAIR_LIMIT * 4 {
+            if visited > limit * 4 {
                 return Err(Failure::PairLimit);
             }
             let a = &self.garment.nodes[ia];
@@ -630,7 +637,7 @@ impl<'a> Scanner<'a> {
                         continue;
                     }
                     tested += 1;
-                    if tested > PAIR_LIMIT {
+                    if tested > limit {
                         return Err(Failure::PairLimit);
                     }
                     let (kind, d) = pair(self.garment.tri(i), self.body.tri(j));

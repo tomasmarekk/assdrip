@@ -158,6 +158,7 @@ impl Plan {
         &self,
         asset: &codec::Asset,
         stop: &AtomicBool,
+        target: usize,
     ) -> Result<BTreeMap<(usize, usize), usize>> {
         let mut keys = Vec::new();
         let mut parts = Vec::new();
@@ -199,7 +200,7 @@ impl Plan {
                 }
             }
         }
-        Ok(keys.into_iter().zip(targets(&parts, TARGET)).collect())
+        Ok(keys.into_iter().zip(targets(&parts, target)).collect())
     }
 }
 
@@ -207,21 +208,34 @@ pub(super) fn load_textures(
     asset: &codec::Asset,
     files: &mut Resolver,
     d: &mut Draft,
+    original: bool,
 ) -> Result<()> {
     let images = images(asset, files)?;
     let plan = Plan::inspect(asset, &images)?;
     if asset.doc.as_json().asset.generator.as_deref() == Some(GENERATOR) {
         d.warn("Working copy. Check fine details, seams and textures before fitting.");
     }
-    if plan.needed() {
+    if plan.textures() || (!original && plan.geometry()) {
         let mut reason = Vec::new();
         if plan.geometry() {
-            reason.push(format!("This mesh has {} triangles and {} points. Studio will remove duplicate triangles and aim for about 150,000 triangles while preserving open edges.",plan.faces,plan.positions));
+            reason.push(format!(
+                "This mesh has {} triangles and {} points.",
+                plan.faces, plan.positions
+            ));
         }
         if plan.textures() {
             reason.push(format!("Textures need {} MiB when decoded. Studio will reduce large images to at most 2,048 px per side.",plan.pixels.div_ceil(1<<18)));
         }
-        return Err(Error::new("AD_COPY", reason.join(" ")));
+        return Err(Error::new(
+            if plan.textures() && plan.geometry() {
+                "AD_COPY_BOTH"
+            } else if plan.textures() {
+                "AD_COPY_TEXTURES"
+            } else {
+                "AD_COPY"
+            },
+            reason.join(" "),
+        ));
     }
     for img in images {
         d.texture(img.bytes())?;
@@ -455,6 +469,13 @@ fn pack_image(pack: &mut Pack, bytes: &[u8], max: u32) -> Result<Value> {
 }
 
 pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
+    working_copy_at(path, stop, TARGET)
+}
+pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<Draft> {
+    checked(
+        (25_000..=250_000).contains(&target),
+        "Choose a target between 25,000 and 250,000 triangles.",
+    )?;
     active(stop)?;
     let (mut files, main) = Resolver::open(path)?;
     let ext = main.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -486,7 +507,7 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
             scene.as_object_mut().unwrap().remove("extensionsUsed");
         }
     }
-    let budgets = plan.budgets(&asset, stop)?;
+    let budgets = plan.budgets(&asset, stop, target)?;
     let mut pack = Pack::default();
     let mut faces = 0;
     let mut vertices = 0;
@@ -549,9 +570,7 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
     drop(asset);
     drop(files);
     drop(data);
-    let draft=from_inputs(&main,inputs).map_err(|e|if e.code=="AD_COPY"{
-        bad("Preserving the borders leaves too many triangles. Separate the garment into smaller parts.")
-    } else {e})?;
+    let draft = from_inputs(&main, inputs)?;
     active(stop)?;
     Ok(draft)
 }

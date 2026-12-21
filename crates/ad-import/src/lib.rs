@@ -1,7 +1,7 @@
 //! CPU-side import of static garments. No implicit IO through third-party parsers.
 mod fbx;
 mod glb;
-pub use glb::working_copy;
+pub use glb::{working_copy, working_copy_at};
 mod obj;
 pub mod reference;
 mod resolver;
@@ -74,12 +74,19 @@ fn checked(test: bool, reason: &str) -> Result<()> {
 
 pub fn read(path: &Path) -> Result<Draft> {
     let (resolver, main) = Resolver::open(path)?;
-    decode(resolver, &main)
+    decode(resolver, &main, false)
+}
+/// Explicit opt-in for a dense GLB. Keep the original buffers, texture
+/// bytes and triangle order. The decoded scene still has hard limits.
+pub fn read_original(path: &Path) -> Result<Draft> {
+    let (resolver, main) = Resolver::open(path)?;
+    decode(resolver, &main, true)
 }
 pub fn from_inputs(main: &str, inputs: Inputs) -> Result<Draft> {
-    decode(Resolver::managed(inputs), main)
+    // A project stores the chosen source. Never simplify on reopen.
+    decode(Resolver::managed(inputs), main, true)
 }
-fn decode(mut files: Resolver, main: &str) -> Result<Draft> {
+fn decode(mut files: Resolver, main: &str, original: bool) -> Result<Draft> {
     let data = files.file(main)?;
     let mut draft = Draft::empty();
     match main
@@ -89,7 +96,7 @@ fn decode(mut files: Resolver, main: &str) -> Result<Draft> {
         .to_ascii_lowercase()
         .as_str()
     {
-        "glb" | "gltf" => glb::parse(&mut draft, &mut files, &data)?,
+        "glb" | "gltf" => glb::parse(&mut draft, &mut files, &data, original)?,
         "obj" => obj::parse(&mut draft, &mut files, &data)?,
         "fbx" => fbx::parse(&mut draft, &mut files, &data)?,
         _ => return Err(bad("Select OBJ, glTF, GLB or FBX")),
@@ -250,6 +257,10 @@ impl Draft {
     }
     fn triangle(&mut self, points: [Point; 3], slot: u32, polygon: u32) -> Result<()> {
         self.check_room(0, 1)?;
+        self.push_triangle(points, slot, polygon)
+    }
+    // glTF validates the expanded primitive budget before adding triangles.
+    fn push_triangle(&mut self, points: [Point; 3], slot: u32, polygon: u32) -> Result<()> {
         let vertices = points.map(|p| VertexId(p.id));
         let [a, b, c] = vertices.map(|id| self.mesh.positions[id.0 as usize]);
         let face = (b - a)
