@@ -70,6 +70,36 @@ impl Finish {
 }
 pub type Finishes = std::collections::BTreeMap<usize, Finish>;
 
+/// Per-garment spacing in a combined outfit. Participation, active pressure
+/// and the ability to yield to another garment are independent.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields, rename_all = "camelCase")]
+pub struct Layering {
+    pub enabled: bool,
+    pub thickness_mm: u8,
+    pub push_out: bool,
+    pub tuck_in: bool,
+    pub outward: u8,
+    pub inward: u8,
+}
+impl Default for Layering {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            thickness_mm: 3,
+            push_out: true,
+            tuck_in: false,
+            outward: 100,
+            inward: 100,
+        }
+    }
+}
+impl Layering {
+    pub fn valid(self) -> bool {
+        self.thickness_mm <= 12 && self.outward <= 100 && self.inward <= 100
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -90,6 +120,9 @@ pub struct Layout {
     /// Wardrobe /5 owns these. They are never baked into the original import.
     #[serde(skip)]
     pub finishes: Finishes,
+    /// Stored per layer in wardrobe /6, outside the single-item contract.
+    #[serde(skip)]
+    pub layering: Layering,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -113,6 +146,7 @@ impl Layout {
             frozen: Default::default(),
             movement: Default::default(),
             finishes: Default::default(),
+            layering: Layering::default(),
             weight_locks: vec![],
             lining: vec![],
             solved: None,
@@ -124,7 +158,8 @@ impl Layout {
         }
     }
     pub fn valid(&self, count: usize) -> bool {
-        self.finishes.values().all(|v| v.valid())
+        self.layering.valid()
+            && self.finishes.values().all(|v| v.valid())
             && self.reversed_faces.len() <= 250_000
             && self.reversed_faces.windows(2).all(|p| p[0] < p[1])
             && self.body_mask.len() <= 32768

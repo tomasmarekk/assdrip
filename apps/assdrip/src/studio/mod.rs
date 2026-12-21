@@ -136,6 +136,11 @@ enum Action {
     Add {
         path: PathBuf,
     },
+    SetLayering {
+        id: String,
+        revision: u64,
+        settings: ad_project::edit::Layering,
+    },
     SetMaterials {
         id: String,
         revision: u64,
@@ -359,6 +364,7 @@ impl Workspace {
                 | Solo { .. }
                 | Wear { .. }
                 | SaveOutfit { .. }
+                | SetLayering { .. }
                 | SetMaterials { .. }
                 | ReviewMask { .. }
                 | ApplyMask { .. }
@@ -505,6 +511,13 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            SetLayering {
+                id,
+                revision,
+                settings,
+            } => {
+                layering::apply(w, &id, revision, settings)?;
+            }
             SetMaterials {
                 id,
                 revision,
@@ -894,6 +907,7 @@ impl Workspace {
             let materials:Vec<_>=export::styled(&g.draft,&g.history.current).iter().enumerate().map(|(i,m)|json!({"original":g.history.current.finishes.contains_key(&i).then(||materials::original(&g.draft.materials[i])),"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
+                "layering":g.history.current.layering,
                 "masked":!g.history.current.body_mask.is_empty(),
                 "movement":g.history.current.movement.iter().filter(|&&b|b!=0).count(),
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,

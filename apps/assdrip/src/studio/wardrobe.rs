@@ -281,7 +281,8 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let styled = doc["format"] == "assdrip.wardrobe/5";
+        let layered = doc["format"] == "assdrip.wardrobe/6";
+        let styled = layered || doc["format"] == "assdrip.wardrobe/5";
         let fabric = styled || doc["format"] == "assdrip.wardrobe/4";
         let embedded =
             doc["format"] == "assdrip.wardrobe/3" || (fabric && doc.get("preview").is_some());
@@ -322,6 +323,14 @@ impl Wardrobe {
             }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
+            if let Some(settings) = row.get("layering") {
+                let value: ad_project::edit::Layering =
+                    serde_json::from_value(settings.clone()).map_err(invalid)?;
+                if !layered || !value.valid() {
+                    return Err(invalid("Invalid saved layer settings."));
+                }
+                last.scene.edit.as_mut().unwrap().history.current.layering = value;
+            }
             if let Some(hash) = row.get("finishes") {
                 if !styled {
                     return Err(invalid("Invalid material version."));
@@ -477,6 +486,9 @@ impl Wardrobe {
             let project = dir.save(&s, false)?;
             let mut row =
                 json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)});
+            if s.layout.layering != Default::default() {
+                row["layering"] = json!(s.layout.layering);
+            }
             if !s.layout.finishes.is_empty() {
                 row["finishes"] = materials::save(piece, &stage.path().join(i.to_string()))?;
             }
@@ -538,6 +550,13 @@ impl Wardrobe {
             .any(|p| !p.edit().history.current.finishes.is_empty())
         {
             doc["format"] = json!("assdrip.wardrobe/5");
+            doc["outfits"] = json!(outfits);
+        }
+        if pieces
+            .iter()
+            .any(|p| p.edit().history.current.layering != Default::default())
+        {
+            doc["format"] = json!("assdrip.wardrobe/6");
             doc["outfits"] = json!(outfits);
         }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;

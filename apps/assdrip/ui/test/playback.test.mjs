@@ -60,3 +60,30 @@ test("cycling 100 outfits releases stale and least recently used previews only",
   trimPreviews(layers, items, 0);
   assert.deepEqual([...layers.keys()], ["body", "1", "2"]);
 });
+
+test("spacing queues only the last slider request and recovers after failure", async () => {
+  const cache = new SpacingCache();
+  let selected = 0;
+  let release;
+  const calls = [];
+  const submit = (n) => cache.compute(
+    () => n === selected,
+    async () => {
+      calls.push(n);
+      if (n === 0) await new Promise((resolve) => { release = resolve; });
+      if (n === 3) throw new Error("cancelled");
+      return new ArrayBuffer(n);
+    },
+  );
+  const first = submit(0);
+  const old = submit(++selected);
+  const last = submit(++selected);
+  assert.deepEqual(calls, [0]);
+  release();
+  await first;
+  assert.equal(await old, undefined);
+  assert.equal((await last).byteLength, 2);
+  assert.deepEqual(calls, [0, 2]);
+  await assert.rejects(submit(++selected), /cancelled/);
+  assert.equal((await submit(++selected)).byteLength, 4);
+});

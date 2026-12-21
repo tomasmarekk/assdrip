@@ -55,7 +55,7 @@ fn stencil(p: DVec3, scale: f64, indices: &mut HashMap<glam::I64Vec3, usize>) ->
 
 // Read the immutable body tree concurrently. Apply constraints in input
 // order so the result is identical regardless of core count.
-fn sample_into<T: Send>(
+pub(super) fn sample_into<T: Send>(
     out: &mut [T],
     stop: &AtomicBool,
     at: impl Fn(usize) -> T + Sync,

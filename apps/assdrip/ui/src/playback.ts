@@ -31,6 +31,24 @@ export class SpacingCache {
   private entries = new Map<string, ArrayBuffer>();
   private bytes = 0;
   private budget: number;
+  private running?: Promise<void>;
+  // A slider can submit a new value while the prior layer pair is still
+  // being solved. Only launch the most recent request after it finishes.
+  async compute(current: () => boolean, solve: () => Promise<ArrayBuffer>) {
+    if (this.running) await this.running;
+    if (!current()) return;
+    const task = solve();
+    const pending = task.then(
+      () => {},
+      () => {},
+    );
+    this.running = pending;
+    try {
+      return await task;
+    } finally {
+      if (this.running === pending) this.running = undefined;
+    }
+  }
   constructor(budget = 16 * 1024 * 1024) {
     this.budget = budget;
   }

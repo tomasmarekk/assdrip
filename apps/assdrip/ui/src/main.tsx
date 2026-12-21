@@ -325,7 +325,7 @@ function App() {
         viewport?.seek(null);
       await viewport?.sync(
         current,
-        action.type === "setMaterials"
+        action.type === "setMaterials" || action.type === "setLayering"
           ? { id: String(action.id), revision: Number(action.revision) }
           : undefined,
       );
@@ -1141,6 +1141,8 @@ function App() {
               ) : item ? (
                 <Inspector
                   key={item.id}
+                  pieces={items}
+                  previewSpacing={separate}
                   view={view}
                   motion={!!data?.clip}
                   brush={() => setBrush(item.id)}

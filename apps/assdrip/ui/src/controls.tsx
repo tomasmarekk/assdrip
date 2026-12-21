@@ -8,6 +8,7 @@ import {
   Input,
   Label,
 } from "@heroui/react";
+import { LayerPanel } from "./layering";
 import { MaterialEditor, useMaterials } from "./material-editor";
 import { validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
@@ -284,6 +285,8 @@ export function Decimal({
   );
 }
 export function Inspector({
+  pieces,
+  previewSpacing,
   item,
   view,
   enabled,
@@ -293,6 +296,8 @@ export function Inspector({
   run,
   report,
 }: {
+  pieces: Piece[];
+  previewSpacing: boolean;
   item: Piece;
   view?: Viewport;
   enabled: boolean;
@@ -417,6 +422,13 @@ export function Inspector({
             )}
           </>
         )}
+        <LayerPanel
+          item={item}
+          pieces={pieces}
+          preview={previewSpacing}
+          disabled={blocked || finishes.dirty}
+          run={run}
+        />
         {item.warnings.map((x) => (
           <small key={x}>{x}</small>
         ))}

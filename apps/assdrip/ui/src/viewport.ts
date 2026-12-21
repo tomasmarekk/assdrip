@@ -229,7 +229,7 @@ export class Viewport {
     this.pose.separate.value = enabled && !this.exitBrush;
     this.draw = true;
   }
-  private stack(pieces: Piece[]) {
+  private stack(pieces: Piece[], retain = false) {
     const order = pieces
       .filter((p) => p.visible && p.fit)
       .map((p) => [p.id, p.revision] as const);
@@ -237,11 +237,14 @@ export class Viewport {
     if (this.stackKey === key) return;
     this.stackKey = key;
     const request = ++this.stackRequest;
-    for (const l of this.layers.values()) {
-      const a = l.mesh.geometry.getAttribute("stackOffset");
-      a.array.fill(0);
-      a.needsUpdate = true;
-    }
+    // A settings-only edit can retain the previous spacing while the
+    // worker computes the replacement on the same vertices.
+    if (!retain || order.length < 2)
+      for (const l of this.layers.values()) {
+        const a = l.mesh.geometry.getAttribute("stackOffset");
+        a.array.fill(0);
+        a.needsUpdate = true;
+      }
     if (!this.profile || order.length < 2) {
       this.onSpacing?.(false);
       return;
@@ -251,10 +254,12 @@ export class Viewport {
     const current = () => !this.disposed && request === this.stackRequest;
     const response = cached
       ? Promise.resolve(cached)
-      : invoke<ArrayBuffer>("layer_preview", { pieces: order });
+      : this.spacing.compute(current, () =>
+          invoke<ArrayBuffer>("layer_preview", { pieces: order }),
+        );
     void response
       .then((buf) => {
-        if (!current()) return;
+        if (!current() || !buf) return;
         const sizes = new Uint32Array(buf),
           values = new Float32Array(buf);
         let offset = 0;
@@ -273,6 +278,8 @@ export class Viewport {
           offset += 3 * n;
         }
         if (!cached) this.spacing.store(key, buf);
+        if (!this.time.reference && !this.time.playing && !this.removeMark)
+          this.animateFabric(0);
         this.draw = true;
       })
       .catch((e) => {
@@ -376,7 +383,7 @@ export class Viewport {
         this.style(layer, item.materials);
     };
   }
-  async sync(state: Session, materialEdit?: { id: string; revision: number }) {
+  async sync(state: Session, propertyEdit?: { id: string; revision: number }) {
     this.clearMark();
     const gen = ++this.generation;
     const identity = state.profile
@@ -419,12 +426,12 @@ export class Viewport {
       const id = p?.id ?? "body",
         revision = p?.revision ?? Number(!!state.profile?.skin);
       const before = this.layers.get(id);
-      // A color change never invalidates geometry, simulation or source images.
+      // Material and spacing settings keep the mesh and source textures.
       if (
         p &&
         before &&
-        materialEdit?.id === id &&
-        before.revision === materialEdit.revision &&
+        propertyEdit?.id === id &&
+        before.revision === propertyEdit.revision &&
         revision === before.revision + 1
       ) {
         this.style(before, p.materials);
@@ -486,7 +493,7 @@ export class Viewport {
         );
       });
     }
-    this.stack(state.pieces);
+    this.stack(state.pieces, !!propertyEdit && !changed);
     if (changed || initial) this.frame();
     this.draw = true;
   }

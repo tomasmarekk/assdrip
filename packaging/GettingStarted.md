@@ -63,6 +63,15 @@ Choose **Export** and **Skeletal meshes (.fbx)** to use your current fit and pai
 
 In the Content Browser, import as Skeletal Mesh and select a compatible skeleton with the same bone names, hierarchy and bind pose. If necessary, create a new skeleton with the first piece and select it for subsequent pieces. Check bone influence limits, normals, textures and material settings in the target engine. Refer to `meshes.json` for colors, texture names and roughness. These are fitted meshes for one reference body. For a character and resizable Wardrobe Items use **MetaHuman wardrobe**.
 
+## Layer spacing
+
+The first garment in **Layers** sits on the outside. Drag a grip to change the order. Select a fitted piece and open **Layer spacing** in its inspector. Release a slider to recalculate. The previous spacing stays visible during a settings change. **Spacing off · Preview** shows the individual fits for comparison.
+
+- **Fabric thickness** sets the space a piece occupies. Two garments at 3 mm aim for a 3 mm gap. A 3 mm shirt under a 9 mm coat aims for 6 mm.
+- **Push outer layers away** makes room for this piece inside a jacket or coat. **Tuck inner layers in** eases fabric underneath toward the body first. Frozen points stay fixed. A tight fit against the skin may leave little room for a tuck.
+- **Flexibility** controls how much this piece can expand or compress when another pushes it. At 0% that direction is locked. To keep an accessory in place and prevent it moving any other garment, uncheck **Include in spacing**.
+- **Reset** restores the original settings. Ctrl+Z undoes one change. Check for overlaps at openings and during motion. The combined Wardrobe Item uses spacing even when preview is off. Individual items retain their own fit. Custom spacing settings are saved with the garment and require Studio 0.2.43 or later.
+
 ## Save outfits
 
 Use the eye icons to choose what the character wears. **Show only** isolates one garment. The arrows beside it change layer order. With two or more visible garments, open **Outfits**, enter a name and choose **Save combination**. Click **Wear** to recall the selection. The outfit refers to the current garments, so edits carry through to every combination. Removing a garment also removes combinations that need it. Wardrobes with outfits but no embedded preview use format 2, readable since Studio 0.2.7.

@@ -15,7 +15,16 @@ export type Textures = Finish & {
   normal: number | null;
   orm: number | null;
 };
+export type Layering = {
+  enabled: boolean;
+  thicknessMm: number;
+  pushOut: boolean;
+  tuckIn: boolean;
+  outward: number;
+  inward: number;
+};
 export type Piece = {
+  layering?: Layering;
   id: string;
   name: string;
   visible: boolean;

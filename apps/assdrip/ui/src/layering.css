@@ -1,0 +1,52 @@
+.layerPanel .layerPanelToggle {
+  width: 100%;
+  justify-content: flex-start;
+}
+.layerPanelToggle span {
+  margin-left: auto;
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.layerPanel .layerOptions {
+  padding: 8px 11px 12px;
+  margin-top: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  gap: 10px;
+}
+.layerOptions .layerTuning {
+  gap: 11px;
+}
+.layerOptions .layerTuning small span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.layerOptions label,
+.layerOptions summary,
+.layerAmount {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.layerOptions summary {
+  cursor: pointer;
+  padding: 4px 0;
+}
+.layerOptions details {
+  border-block: 1px solid var(--border);
+  padding: 4px 0;
+}
+.layerOptions details p {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 4px 0 10px;
+}
+.layerOptions details .layerAmount {
+  margin-block: 10px;
+}
+.layerAmount output {
+  font-variant-numeric: tabular-nums;
+  color: var(--muted);
+}
+.layerAmount .range {
+  margin-top: 5px;
+}
