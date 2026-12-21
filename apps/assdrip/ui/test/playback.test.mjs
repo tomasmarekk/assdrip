@@ -1,6 +1,27 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { samplePose, trimPreviews, SpacingCache } from "../src/playback.ts";
+import {
+  FabricPreview,
+  samplePose,
+  trimPreviews,
+  SpacingCache,
+} from "../src/playback.ts";
+
+test("bone diagnostics respect fabric comparisons on the next pose", () => {
+  const fabric = new FabricPreview();
+  assert.equal(fabric.value, true);
+  assert.equal(fabric.showPose(true), false);
+  assert.equal(fabric.showPose(), true);
+  assert.equal(fabric.toggle(), false);
+  assert.equal(fabric.showPose(true), false);
+  assert.equal(fabric.showPose(), false);
+  // Switching directly from a diagnostic always reveals the fabric.
+  assert.equal(fabric.toggle(), true);
+  assert.equal(fabric.showPose(true), false);
+  assert.equal(fabric.toggle(), true);
+  assert.equal(fabric.value, true);
+  assert.equal(fabric.showPose(), true);
+});
 
 test("spacing retains recent layer orders within a byte budget", () => {
   const cache = new SpacingCache(12);

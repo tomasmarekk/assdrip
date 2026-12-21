@@ -1,6 +1,6 @@
 import * as T from "three";
 import { LiveFit, contactShader } from "./live-fit";
-import { samplePose } from "./playback";
+import { FabricPreview, samplePose } from "./playback";
 import { bodyContacts, fabricMotion } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
 
@@ -23,6 +23,7 @@ export class Pose {
   enabled = { value: false };
   covered = { value: false };
   separate = { value: true };
+  fabric = new FabricPreview();
   clip: Clip | null = null;
   constructor(bones: number) {
     this.values = new Float32Array(16 * Math.max(1, bones));
@@ -162,8 +163,11 @@ function skin(
     shader.uniforms.poses = { value: pose.matrix };
     shader.uniforms.posing = pose.enabled;
     shader.uniforms.separateLayers = pose.separate;
+    if (secondary) shader.uniforms.showFabric = pose.fabric;
     shader.vertexShader =
-      (secondary ? "attribute vec3 extraOffset;\n" : "") +
+      (secondary
+        ? "attribute vec3 extraOffset;\nuniform bool showFabric;\n"
+        : "") +
       (live ? contactShader : "") +
       skinShader +
       shader.vertexShader
@@ -171,7 +175,9 @@ function skin(
         .replace(
           "#include <begin_vertex>",
           "vec3 transformed = (blend*vec4(position+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
-            (secondary ? "if (posing) transformed += extraOffset;" : "") +
+            (secondary
+              ? "if (posing && showFabric) transformed += extraOffset;"
+              : "") +
             (live
               ? "if (contactActive && !posing) transformed=followBody(transformed);"
               : ""),

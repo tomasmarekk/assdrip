@@ -27,6 +27,8 @@ import {
   Repeat2,
   UserRound,
   Activity,
+  Bone,
+  Waves,
   Shirt,
 } from "lucide-react";
 import {
@@ -131,11 +133,13 @@ export function Range({
 export function Timeline({
   view,
   clip,
+  hasFabric,
   choose,
   disabled,
 }: {
   view?: Viewport;
   clip?: Clip | null;
+  hasFabric: boolean;
   choose: () => void;
   disabled: boolean;
 }) {
@@ -143,6 +147,7 @@ export function Timeline({
     frame: 0,
     playing: false,
     reference: true,
+    fabric: true,
     rate: 0,
   });
   const [speed, rate] = useState(1),
@@ -212,6 +217,27 @@ export function Timeline({
           <Repeat2 />
         </Tool>
       </div>
+      {clip && hasFabric && (
+        <Tooltip delay={400}>
+          <Button
+            size="sm"
+            className="fabric-toggle"
+            isDisabled={disabled}
+            aria-label="Fabric preview"
+            aria-pressed={time.fabric}
+            variant={time.fabric ? "secondary" : "tertiary"}
+            onPress={() => view?.toggleFabric()}
+          >
+            {time.fabric ? <Waves /> : <Bone />}
+            {time.fabric ? "Fabric" : "Bones"}
+          </Button>
+          <Tooltip.Content>
+            {time.fabric
+              ? "Show bone motion only. Pause to compare the same frame."
+              : "Show fabric motion again. Your painted areas stay the same."}
+          </Tooltip.Content>
+        </Tooltip>
+      )}
       <div className="track">
         {clip ? (
           <Range

@@ -18,6 +18,22 @@ export function samplePose(
     palette[j] = keys[a + j] * (1 - t) + keys[a + n + j] * t;
 }
 
+// A motion scan measures bone motion only. Its temporary view must not
+// change the user's choice for the next frame, or reset the fabric solver.
+// All three render passes keep a reference to this same uniform.
+export class FabricPreview {
+  private enabled = true;
+  value = true;
+  showPose(diagnostic = false) {
+    this.value = this.enabled && !diagnostic;
+    return this.value;
+  }
+  toggle() {
+    this.enabled = !this.value;
+    return this.showPose();
+  }
+}
+
 type Preview = {
   lastShown: number;
   bytes: number;

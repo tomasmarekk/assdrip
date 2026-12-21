@@ -436,6 +436,13 @@ small {
   overflow: hidden;
   justify-content: flex-start;
 }
+.timeline .fabric-toggle {
+  width: 90px;
+  flex-shrink: 0;
+}
+.timeline .fabric-toggle[aria-pressed="true"] svg {
+  color: #a2e3cb;
+}
 .track {
   flex: 1;
   min-width: 0;

@@ -18,6 +18,7 @@ export type Time = {
   frame: number;
   playing: boolean;
   reference: boolean;
+  fabric: boolean;
   rate: number;
 };
 export class Viewport {
@@ -294,7 +295,13 @@ export class Viewport {
   }
   private removeMark?: () => void;
   reviewFrame?: number;
-  time: Time = { frame: 0, playing: false, reference: true, rate: 0 };
+  time: Time = {
+    frame: 0,
+    playing: false,
+    reference: true,
+    fabric: true,
+    rate: 0,
+  };
   speed = 1;
   loop = true;
   onTick: (t: Time) => void = () => {};
@@ -846,6 +853,15 @@ export class Viewport {
       cleanup();
     };
   }
+  // Switch only the shared draw uniform, including shadows and picking.
+  // Keep the solver warm so a paused comparison is exactly reversible.
+  toggleFabric() {
+    if (!this.pose.clip) return;
+    if (!this.time.reference) this.clearMark();
+    this.time.fabric = this.pose.fabric.toggle();
+    this.draw = true;
+    this.onTick({ ...this.time });
+  }
   private animateFabric(dt: number, preview = true) {
     const body = this.layers.get("body")?.contacts;
     let prepared = false;
@@ -879,7 +895,10 @@ export class Viewport {
     this.time.reference = n === null;
     this.onReference?.(this.time.reference);
     this.pose.sample(n === null ? null : this.time.frame);
-    this.animateFabric(0, preview && n !== null);
+    // A diagnostic marker must refer to the unmodified bone pose. Resume
+    // the selected display on the next normal seek or playback.
+    this.time.fabric = this.pose.fabric.showPose(!preview && n !== null);
+    this.animateFabric(0, n !== null);
     this.draw = true;
     this.onTick({ ...this.time });
   }
@@ -893,6 +912,7 @@ export class Viewport {
       return;
     }
     if (this.time.frame >= this.pose.clip.frames - 1) this.seek(0);
+    this.time.fabric = this.pose.fabric.showPose();
     this.time.playing = true;
     this.time.rate = 0;
     this.time.reference = false;

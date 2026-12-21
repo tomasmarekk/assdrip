@@ -1197,6 +1197,9 @@ function App() {
           <Timeline
             view={view}
             clip={data?.clip}
+            hasFabric={
+              !!data?.pieces.some((piece) => piece.visible && piece.movement)
+            }
             choose={() => show("clips")}
             disabled={!!busy}
           />
