@@ -1,7 +1,7 @@
 import * as T from "three";
 import { LiveFit, contactShader } from "./live-fit";
 import { samplePose } from "./playback";
-import { fabricMotion } from "./movement";
+import { bodyContacts, fabricMotion } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
 
 function floats(
@@ -309,7 +309,12 @@ export async function makeMesh(
   const weights = floats(table, 1024, rows, T.RGFormat);
   const geometry = new T.BufferGeometry();
   const movement = piece?.movement
-    ? fabricMotion(verts, table, new Uint8Array(await buffer("movement:" + id)))
+    ? fabricMotion(
+        verts,
+        table,
+        new Uint8Array(await buffer("movement:" + id)),
+        indices,
+      )
     : null;
   if (movement)
     geometry.setAttribute(
@@ -411,8 +416,13 @@ export async function makeMesh(
     toneMapped: false,
   });
   skin(pick, pose, weights, false, !!movement, undefined, live);
+  const contacts = piece ? undefined : bodyContacts(verts, table);
   let bytes =
-    data.byteLength + 12 * n + table.byteLength + (movement?.bytes ?? 0);
+    (contacts?.bytes ?? 0) +
+    data.byteLength +
+    12 * n +
+    table.byteLength +
+    (movement?.bytes ?? 0);
   for (const t of textures.values())
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
@@ -422,6 +432,7 @@ export async function makeMesh(
     highlight,
     table,
     movement,
+    contacts,
     bytes,
     textures,
     dispose(keep?: ReadonlyMap<string, T.DataTexture>) {

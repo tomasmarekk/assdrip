@@ -799,6 +799,60 @@ pub(crate) fn fabric_preset(s: &mut Scene, automatic: bool) -> Result<()> {
     set_movement(s, mask);
     Ok(())
 }
+// Select the connected run below a picked eyelet. Restrict connectivity to
+// this side of the pin line: a strap sewn to a large panel at its top should
+// not free that panel. Hem mode intentionally includes disconnected flounces.
+fn from_anchor(
+    points: &[DVec3],
+    patch: &Patch,
+    face: [u32; 3],
+    height: f64,
+    cord: bool,
+) -> Result<Vec<(usize, f64)>> {
+    let edge = height + 0.001;
+    let ids = if cord {
+        let mut visited = vec![false; points.len()];
+        let mut stack = face.map(|v| v as usize).to_vec();
+        let mut ids = Vec::new();
+        while let Some(i) = stack.pop() {
+            if visited[i] || points[i].y > edge {
+                continue;
+            }
+            visited[i] = true;
+            ids.push(i);
+            stack.extend_from_slice(patch.neighbors(i).unwrap_or_default());
+        }
+        let (lo, hi) = ids
+            .iter()
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &i| {
+                (a.min(points[i]), b.max(points[i]))
+            });
+        let width = (hi.x - lo.x).max(hi.z - lo.z);
+        if width > 0.16 || width > (height - lo.y) * 0.85 + 0.012 {
+            return Err(error(
+                "This selection reaches a wide panel. Choose a lower point on the strap or use Loosen.",
+            ));
+        }
+        ids
+    } else {
+        (0..points.len()).filter(|&i| points[i].y <= edge).collect()
+    };
+    let length = ids.iter().map(|&i| height - points[i].y).fold(0., f64::max);
+    if length < 0.012 {
+        return Err(error("Choose a point at least 12 mm above the free end."));
+    }
+    let fixed = 0.004_f64.min(length * 0.12);
+    Ok(ids
+        .into_iter()
+        .map(|i| {
+            let t = ((height - points[i].y - fixed)
+                / ((length - fixed) * if cord { 0.72 } else { 1. }))
+            .clamp(0., 1.);
+            (i, t * t * (3. - 2. * t))
+        })
+        .collect())
+}
+
 pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<String> {
     let g = s.edit.as_ref().ok_or_else(|| error("Choose a garment."))?;
     let revision = g.history.revision;
@@ -816,7 +870,12 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
     {
         return Err(error("Invalid brush size or displacement."));
     }
+    let anchored = matches!(request.tool.as_str(), "cord" | "hem" | "fixCord" | "fixHem");
+    if anchored && (request.hits.len() != 1 || s.garment().is_none_or(|m| m.skin.bones == 0)) {
+        return Err(error("Choose one anchor on a weighted garment."));
+    }
     let (tool, mode, shape) = match request.tool.as_str() {
+        _ if anchored => (Tool::Orbit, Paint::Target, None),
         "loosen" | "pin" => (Tool::Orbit, Paint::Target, None),
         "move" => (Tool::Move, Paint::Target, Some(Shape::Move(delta))),
         "inflate" => (
@@ -874,6 +933,30 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             normal: ad_geometry::area_vector(tri).normalize_or_zero(),
             depth: 0.,
         });
+        if anchored {
+            let layout = &g.history.current;
+            let mut mask = layout.movement.to_vec();
+            mask.resize(base.len(), 0);
+            let cord = matches!(request.tool.as_str(), "cord" | "fixCord");
+            let release = if request.tool.starts_with("fix") {
+                0.
+            } else {
+                request.weight
+            };
+            let mut changed = 0;
+            for (i, strength) in from_anchor(&base, &patch, hit.vertices, point.y, cord)? {
+                let value = (strength * release * 255.).round() as u8;
+                if !layout.frozen.contains(&i) && mask[i] != value {
+                    mask[i] = value;
+                    changed += 1;
+                }
+            }
+            if changed == 0 {
+                return Ok("No change to the movement map.".into());
+            }
+            set_movement(s, mask);
+            return Ok(format!("Fabric movement updated on {changed} points."));
+        }
         let radius = request.radius * 0.001;
         if request.island {
             // Use the original point IDs. Do not join touching panels or
@@ -966,6 +1049,40 @@ mod tests {
     use super::*;
     use ad_project::storage::Directory;
     use egui::{Context, Event, RawInput};
+    #[test]
+    fn strap_follows_only_the_run_below_the_pin_and_hem_includes_back_panels() -> Result<()> {
+        let points = [
+            [0., 0.1, 0.],
+            [0.01, 0.1, 0.],
+            [0., 0.06, 0.],
+            [0.01, 0., 0.],
+            [-0.2, 0.1, -0.001],
+            [0.2, 0.1, -0.001],
+            [0., 0., -0.001],
+            [0., 0.11, 0.],
+            [0.01, 0.11, 0.],
+        ]
+        .map(DVec3::from_array);
+        let faces =
+            [[0, 1, 2], [2, 1, 3], [4, 5, 6], [0, 7, 8], [7, 4, 5]].map(|f| ad_domain::Face {
+                vertices: f.map(VertexId),
+                slot: 0,
+            });
+        let patch = Patch::new(&faces, &points);
+        let pick = |cord| from_anchor(&points, &patch, [0, 1, 2], 0.1, cord);
+        let strap: BTreeMap<_, _> = pick(true)?.into_iter().collect();
+        assert_eq!(strap.len(), 4);
+        assert_eq!(strap[&0], 0.);
+        assert!((0.4..0.6).contains(&strap[&2]));
+        assert_eq!(strap[&3], 1.);
+        assert!(from_anchor(&points, &patch, [4, 5, 6], 0.1, true).is_err());
+        assert!(from_anchor(&points, &patch, [2, 1, 3], 0.009, true).is_err());
+        let hem: BTreeMap<_, _> = pick(false)?.into_iter().collect();
+        assert_eq!(hem.len(), 7);
+        assert_eq!(hem[&6], 1.);
+        assert!(hem[&2] < strap[&2]);
+        Ok(())
+    }
     fn pointer(pos: Pos2, pressed: bool) -> Event {
         Event::PointerButton {
             pos,

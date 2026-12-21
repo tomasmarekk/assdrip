@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fabricMotion } from "../src/movement.ts";
+import { bodyContacts, fabricMotion } from "../src/movement.ts";
 
 function setup() {
   const values = new Float32Array(48);
@@ -45,5 +45,89 @@ test("resuming after a long pause drops old momentum at all preview rates", () =
     pose[12] = 123;
     motion.advance(pose, 1);
     assert.ok(motion.result.every((x) => x === 0));
+  }
+});
+
+function ribbon() {
+  const data = new Float32Array(6 * 12);
+  for (let i = 0; i < 6; i++)
+    data.set(
+      [
+        (i % 2) * 0.01,
+        -Math.floor(i / 2) * 0.05,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        i >= 4 ? 1 : 0,
+        1,
+        i,
+        0,
+      ],
+      12 * i,
+    );
+  const pose = new Float32Array([
+    1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1,
+  ]);
+  return {
+    data,
+    table: new Float32Array([0, 1, 1, 1]),
+    pose: new Float32Array([...pose, ...pose]),
+    mask: new Uint8Array([0, 0, 180, 180, 255, 255]),
+    indices: new Uint32Array([0, 2, 1, 1, 2, 3, 2, 4, 3, 3, 4, 5]),
+  };
+}
+test("a moving hem pulls the next row while attachment vertices remain pinned", () => {
+  const { data, table, mask, indices, pose } = ribbon();
+  const motion = fabricMotion(data, table, mask, indices);
+  motion.advance(pose, 1 / 60);
+  pose[29] = -0.02;
+  for (let i = 0; i < 12; i++) motion.advance(pose, 1 / 60);
+  const v = motion.result;
+  assert.deepEqual([...v.slice(0, 6)], new Array(6).fill(0));
+  assert.ok(v[13] > 0.008, "constrain the stretched bottom edge");
+  assert.ok(v[7] < 0 && Math.abs(v[7]) < 0.009);
+  assert.ok(Math.abs(v[13] - v[16]) < 0.001);
+  const length = 0.05 + v[7] + 0.02 - v[13];
+  assert.ok(length < 0.06);
+  motion.advance(pose, -0.01);
+  assert.ok(v.every((n) => n === 0));
+});
+
+test("contact follows the rig, pushes outward, and resets its spatial bins", () => {
+  const { data, table, pose } = ribbon();
+  const body = bodyContacts(data.slice(0, 12), table);
+  body.poseBody(pose);
+  const point = new Float32Array([0, 0, -0.004]);
+  body.pushOut(point, 0);
+  assert.ok(point[2] > 0.003);
+  pose[12] = 0.4;
+  body.poseBody(pose);
+  point[2] = -0.004;
+  body.pushOut(point, 0);
+  assert.ok(point[2] < 0);
+  point[0] = 0.4;
+  body.pushOut(point, 0);
+  assert.ok(point[2] > 0.003);
+});
+
+test("coincident independent cuts move together even on different triangulations", () => {
+  const { data, table, mask, indices, pose } = ribbon();
+  const cut = new Float32Array([...data, ...data.slice(24)]);
+  for (let i = 6; i < 10; i++) cut[i * 12 + 10] = i;
+  const motion = fabricMotion(
+    cut,
+    table,
+    new Uint8Array([...mask, 180, 180, 255, 255]),
+    new Uint32Array([...indices, 6, 7, 9, 6, 9, 8]),
+  );
+  motion.advance(pose, 1 / 60);
+  for (let i = 0; i < 100; i++) {
+    pose[28] = 0.03 * Math.sin(i / 8);
+    motion.advance(pose, 1 / 60);
+    const v = motion.result;
+    for (let j = 6; j < 18; j++) assert.ok(Math.abs(v[j] - v[j + 12]) < 1e-6);
   }
 });

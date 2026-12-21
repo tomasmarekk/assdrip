@@ -19,7 +19,7 @@ import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import type { Options } from "./brush";
-import { brushTool } from "./footprint";
+import { anchorTool, brushTool } from "./footprint";
 
 const sculptTools = [
   [
@@ -94,7 +94,8 @@ export function BrushPanel({
   const [query, filter] = useState("");
   const blend = opts.tool === "blend";
   const painting = paint.some(([id]) => id === opts.tool);
-  const fabric = opts.tool === "pin" || opts.tool === "loosen";
+  const anchored = anchorTool(opts.tool);
+  const fabric = anchored || opts.tool === "pin" || opts.tool === "loosen";
   const section = fabric
     ? "Fabric"
     : painting || opts.tool === "inspect"
@@ -159,7 +160,15 @@ export function BrushPanel({
           size="sm"
           isDisabled={!enabled}
           variant={tool === opts.tool ? "primary" : "secondary"}
-          onPress={() => set({ ...opts, tool })}
+          onPress={() =>
+            set({
+              ...opts,
+              tool,
+              ...(anchorTool(tool)
+                ? { through: false, island: false, weight: 1 }
+                : {}),
+            })
+          }
         >
           {label}
         </Button>
@@ -233,10 +242,22 @@ export function BrushPanel({
       {fabric && (
         <>
           <h3>Fabric movement</h3>
+          {buttons([
+            ["cord", "Strap"],
+            ["hem", "Hemline"],
+          ])}
           <p>
-            Paint loose areas or pin them to the rig. Play a clip to preview the
-            extra sway.
+            {opts.tool === "cord"
+              ? "Hover over a strap just below its attachment. Click to free the connected length below the green ring. The top stays pinned."
+              : opts.tool === "hem"
+                ? "Click where the skirt should start moving. All panels below that line become progressively looser, including the back."
+                : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
           </p>
+          {anchored && (
+            <small>
+              Shift + click pins that region again. Ctrl+Z undoes a click.
+            </small>
+          )}
           {buttons([
             ["loosen", "Loosen"],
             ["pin", "Pin"],
@@ -244,7 +265,7 @@ export function BrushPanel({
           <div className="weightScale" />
           <div className="row between">
             <small>Pinned</small>
-            <small>Free · up to 45 mm</small>
+            <small>Free · up to 105 mm</small>
           </div>
           <div className="row gap">
             <Button
@@ -292,8 +313,9 @@ export function BrushPanel({
             </small>
           )}
           <p>
-            Saved in the AssDrip wardrobe. This preview has no collision
-            detection. Unreal and FBX exports use bone motion only.
+            Play a clip to preview flex and approximate body contact. The
+            movement map stays in this wardrobe. Unreal and FBX use bone motion
+            only.
           </p>
         </>
       )}
@@ -397,7 +419,7 @@ export function BrushPanel({
           </Select>
         </>
       )}
-      {opts.tool !== "inspect" && (
+      {opts.tool !== "inspect" && !anchored && (
         <>
           <h3>Brush reach</h3>
           <div className="row tabs">

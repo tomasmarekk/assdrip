@@ -725,10 +725,23 @@ export class Viewport {
     };
   }
   private animateFabric(dt: number) {
+    const body = this.layers.get("body")?.contacts;
+    let prepared = false;
     for (const { mesh, movement } of this.layers.values()) {
       if (!movement || (!mesh.visible && dt > 0)) continue;
       if (dt <= 0) movement.reset();
-      else movement.advance(this.pose.values, dt);
+      else {
+        if (!prepared) body?.poseBody(this.pose.values);
+        prepared = true;
+        movement.advance(
+          this.pose.values,
+          dt,
+          body,
+          this.pose.separate.value
+            ? mesh.geometry.getAttribute("stackOffset").array
+            : undefined,
+        );
+      }
       mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
     }
   }

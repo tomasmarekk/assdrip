@@ -1,7 +1,12 @@
 import * as T from "three";
 import type { Layer } from "./geometry";
 import type { Action, Piece, Triple } from "./api";
-import { brushTool, footprintOverlay, liveSculpt } from "./footprint";
+import {
+  anchorTool,
+  brushTool,
+  footprintOverlay,
+  liveSculpt,
+} from "./footprint";
 import { closestHit } from "./hit-grid";
 
 export type Options = {
@@ -81,7 +86,8 @@ export function paintSurface(
   const layer = layers.get(item.id);
   if (!layer || !item.visible) return () => {};
   const weights = ["target", "add", "subtract", "blend"].includes(opts.tool);
-  const fabric = ["loosen", "pin"].includes(opts.tool);
+  const anchored = anchorTool(opts.tool);
+  const fabric = anchored || opts.tool === "loosen" || opts.tool === "pin";
   const clear =
     weights ||
     fabric ||
@@ -93,6 +99,10 @@ export function paintSurface(
   draw();
   const ring = document.createElement("div");
   ring.className = "brushCursor";
+  if (anchored) {
+    ring.style.borderColor = "#66f0a8";
+    ring.style.boxShadow = "0 0 0 1px #09291c,0 0 10px #26de8266";
+  }
   ring.hidden = true;
   canvas.parentElement!.appendChild(ring);
   const ray = new T.Raycaster();
@@ -137,7 +147,7 @@ export function paintSurface(
       ring.style.top = y + "px";
       return;
     }
-    if (drag && opts.island) return;
+    if (drag && (opts.island || anchored)) return;
     const hit = closestHit(ray.ray, targets);
     if (!hit?.face || hit.object !== layer!.mesh) {
       if (!drag) {
@@ -147,8 +157,9 @@ export function paintSurface(
       return;
     }
     const point = hit.point;
-    const px =
-      opts.island || opts.tool === "inspect"
+    const px = anchored
+      ? 18
+      : opts.island || opts.tool === "inspect"
         ? 11
         : (box.height * opts.radius * 0.001) /
           (Math.tan(T.MathUtils.degToRad(camera.fov * 0.5)) *
@@ -197,6 +208,16 @@ export function paintSurface(
           : opts.island
             ? "No editable points"
             : "No editable points · Check radius and freeze");
+      if (anchored) {
+        const label = opts.tool === "cord" ? "Strap" : "Hemline";
+        const action = tool.startsWith("fix") ? "Pin" : "Release";
+        hint.textContent = count
+          ? `${action} · ${label} · ${count.toLocaleString()} points`
+          : opts.tool === "cord"
+            ? "Pick a narrow strap just below its anchor"
+            : "Choose a higher point on the garment";
+        if (!count) return;
+      }
     }
     if (drag) {
       drag.hits.push(dab);
@@ -252,7 +273,7 @@ export function paintSurface(
     ring.classList.add("active");
   }
   function path(ev: PointerEvent) {
-    if (drag && !opts.island && drag.tool !== "move") {
+    if (drag && !opts.island && !anchored && drag.tool !== "move") {
       const box = canvas.getBoundingClientRect();
       const x = drag.lastX + box.left,
         y = drag.lastY + box.top;

@@ -62,6 +62,48 @@ class Surface {
       const w = (1 - t) ** 2 * (1 + 2 * t);
       if (w > (values.get(id) ?? 0)) values.set(id, w);
     };
+    if (anchorTool(reach.tool)) {
+      const cord = reach.tool === "cord" || reach.tool === "fixCord";
+      const cap = center.y + 0.001;
+      const below = new Set<number>();
+      if (cord) {
+        const ids = vertices.slice();
+        const bounds = new T.Box3();
+        while (ids.length) {
+          const id = ids.pop()!;
+          const p = this.points.get(id)!;
+          if (below.has(id) || p.y > cap) continue;
+          below.add(id);
+          bounds.expandByPoint(p);
+          const width = Math.max(
+            bounds.max.x - bounds.min.x,
+            bounds.max.z - bounds.min.z,
+          );
+          if (width > 0.16) return;
+          for (const n of this.edges.get(id)!) ids.push(n);
+        }
+        const size = bounds.getSize(new T.Vector3());
+        if (Math.max(size.x, size.z) > (center.y - bounds.min.y) * 0.85 + 0.012)
+          return;
+      } else {
+        for (const [id, p] of this.points) if (p.y <= cap) below.add(id);
+      }
+      let length = 0;
+      for (const id of below)
+        length = Math.max(length, center.y - this.points.get(id)!.y);
+      if (length < 0.012) return;
+      const pinned = Math.min(0.004, length * 0.12);
+      for (const id of below) {
+        const d = center.y - this.points.get(id)!.y;
+        const f = T.MathUtils.clamp(
+          (d - pinned) / ((length - pinned) * (cord ? 0.72 : 1)),
+          0,
+          1,
+        );
+        mark(id, 1 - f);
+      }
+      return;
+    }
     if (reach.through) {
       for (const [id, point] of this.points) {
         const d2 = point.distanceToSquared(center);
@@ -108,9 +150,15 @@ const reverse: Record<string, string> = {
   thaw: "freeze",
   add: "subtract",
   subtract: "add",
+  cord: "fixCord",
+  hem: "fixHem",
   pin: "loosen",
   loosen: "pin",
 };
+
+export function anchorTool(tool: string) {
+  return ["cord", "hem", "fixCord", "fixHem"].includes(tool);
+}
 
 export function brushTool(tool: string, shift: boolean) {
   return shift ? (reverse[tool] ?? tool) : tool;

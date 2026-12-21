@@ -129,3 +129,41 @@ test("stroke picking respects occlusion, hidden slots, and the original face dur
   object.visible = false;
   assert.equal(hit(), undefined);
 });
+
+test("strap preview stops at the eyelet, excludes nearby cloth and matches the pin ramp", () => {
+  const geometry = new T.BufferGeometry();
+  const positions = [
+    0, 0.1, 0, 0.01, 0.1, 0, 0, 0.06, 0, 0.01, 0, 0, -0.2, 0.1, -0.001, 0.2,
+    0.1, -0.001, 0, 0, -0.001, 0, 0.11, 0, 0.01, 0.11, 0,
+  ];
+  geometry.setAttribute("position", new T.Float32BufferAttribute(positions, 3));
+  geometry.setAttribute(
+    "point",
+    new T.Float32BufferAttribute([0, 1, 2, 3, 4, 5, 6, 7, 8], 1),
+  );
+  geometry.setAttribute(
+    "frozen",
+    new T.Float32BufferAttribute([0, 0, 0, 0, 0, 0, 0, 0, 0], 1),
+  );
+  geometry.setIndex([0, 1, 2, 2, 1, 3, 4, 5, 6, 0, 7, 8, 7, 4, 5]);
+  const pick = (tool, face = [0, 1, 2]) => {
+    const values = new Map();
+    surfaceFor(geometry).stamp(
+      face,
+      new T.Vector3(0, 0.1, 0),
+      { ...reach, tool },
+      values,
+    );
+    return values;
+  };
+  const strap = pick("cord");
+  assert.deepEqual([...strap.keys()].sort(), [2, 3]);
+  assert.ok(strap.get(2) > 0.4 && strap.get(2) < 0.6);
+  assert.equal(strap.get(3), 1);
+  assert.equal(pick("cord", [4, 5, 6]).size, 0);
+  assert.equal(pick("hem").get(6), 1);
+  assert.ok(pick("hem").get(2) < strap.get(2));
+  assert.equal(brushTool("cord", true), "fixCord");
+  assert.equal(brushTool("hem", true), "fixHem");
+  assert.deepEqual(pick("fixCord"), strap);
+});

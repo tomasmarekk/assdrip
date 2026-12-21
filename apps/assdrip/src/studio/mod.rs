@@ -1386,6 +1386,146 @@ pub(super) fn export_wardrobe(
 mod interaction_tests {
     use super::*;
     #[test]
+    #[ignore = "Requires the local sample dress, sweater and a Full Body profile with motion"]
+    fn fabric_workflow() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let models = PathBuf::from(var("ASSDRIP_QA_MODELS")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        for skirt in [true, false] {
+            let mut ws = Workspace::default();
+            let dir = output.join(if skirt { "skirt" } else { "straps" });
+            std::fs::create_dir_all(&dir)?;
+            ws.apply(
+                Action::New {
+                    hash: var("ASSDRIP_QA_HASH")?,
+                    name: "Jelena".into(),
+                },
+                &stop,
+                &task,
+            )?;
+            ws.apply(
+                Action::Add {
+                    path: if skirt {
+                        PathBuf::from(var("ASSDRIP_QA_GARMENT")?)
+                    } else {
+                        models.join("oversized_sweater.glb")
+                    },
+                },
+                &stop,
+                &task,
+            )?;
+            let id = ws.wardrobe.pieces[0].id.clone();
+            ws.apply(
+                Action::Rename {
+                    id: id.clone(),
+                    name: if skirt {
+                        "Gothic dress"
+                    } else {
+                        "Oversized sweater"
+                    }
+                    .into(),
+                },
+                &stop,
+                &task,
+            )?;
+            ws.apply(
+                Action::Tailor {
+                    id: id.clone(),
+                    revision: 0,
+                    placement: Placement::default(),
+                    dress: skirt,
+                    hem: skirt.then_some(0.226),
+                    distance: 85.,
+                    ease: Some(3.),
+                    pattern: (!skirt).then_some(pattern::Pattern {
+                        cut: pattern::Cut::Sleeves,
+                        low: 0.465,
+                        high: 0.852,
+                        cuff: 0.58,
+                    }),
+                },
+                &stop,
+                &task,
+            )?;
+            let mut previous = 0;
+            let anchors = if skirt {
+                vec![[0., 0.93, 0.12]]
+            } else {
+                vec![[0.108, 1.07, 0.113], [-0.091, 1.07, 0.122]]
+            };
+            for target in anchors {
+                let piece = &ws.wardrobe.pieces[0];
+                let m = piece.scene.garment().unwrap();
+                let p = glam::DVec3::from_array(target);
+                let face = m
+                    .faces
+                    .iter()
+                    .min_by(|a, b| {
+                        let d = |f: &ad_domain::Face| {
+                            m.positions[f.vertices[0].0 as usize].distance_squared(p)
+                        };
+                        d(a).total_cmp(&d(b))
+                    })
+                    .unwrap();
+                let hit = face.vertices.map(|id| id.0);
+                let stroke = serde_json::from_value(serde_json::json!({
+                    "revision":piece.edit().history.revision.0,"tool":if skirt{"hem"}else{"cord"},
+                    "radius":10.,"amount":1.,"weight":1.,"bone":0,"delta":[0.,0.,0.],
+                    "hits":[{"vertices":hit,"bary":[1.,0.,0.]}]
+                }))
+                .map_err(invalid)?;
+                let state = ws.apply(
+                    Action::Brush {
+                        id: id.clone(),
+                        stroke,
+                    },
+                    &stop,
+                    &task,
+                )?;
+                let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+                let n = mask.iter().filter(|&&w| w > 0).count();
+                println!(
+                    "{target:?} {hit:?} · {n} movable points · {}",
+                    state["message"]
+                );
+                assert_eq!(mask[hit[0] as usize], 0);
+                assert!(mask.contains(&255));
+                if skirt {
+                    assert!(n > 1000);
+                } else {
+                    assert!((40..450).contains(&(n - previous)));
+                }
+                previous = n;
+            }
+            let saved = ws.apply(
+                Action::Save {
+                    folder: Some(dir.join("Wardrobe")),
+                },
+                &stop,
+                &task,
+            )?;
+            let w = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+            let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+            assert_eq!(
+                mask,
+                payload(&w, &format!("movement:{}", w.pieces[0].id), None)?
+            );
+            for (file, data) in [
+                ("fitted.bin", payload(&ws.wardrobe, &id, None)?),
+                ("fitted.json", serde_json::to_vec(&saved).unwrap()),
+                ("movement.bin", mask),
+                ("body.bin", payload(&w, "body", None)?),
+                ("animation.bin", payload(&w, "animation", None)?),
+                ("cloth-0.bin", payload(&w, &w.pieces[0].id, Some(0))?),
+            ] {
+                std::fs::write(dir.join(file), data)?;
+            }
+        }
+        Ok(())
+    }
+    #[test]
     #[ignore = "Requires local wardrobe samples and the reference library"]
     fn pattern_workflow() -> Result<()> {
         let stop = AtomicBool::new(false);
