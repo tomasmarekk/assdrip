@@ -11,6 +11,48 @@ export function mostCrossings(report: Report) {
   );
 }
 
+export type Metric = "depth" | "crossings" | "stretch" | "self";
+export const metrics: Record<
+  Metric,
+  { issue: Issue; label: string; format: (value: number) => string }
+> = {
+  depth: {
+    issue: "contact",
+    label: "Penetration depth",
+    format: (n) => n.toFixed(2) + " mm",
+  },
+  crossings: { issue: "contact", label: "Crossing pairs", format: String },
+  stretch: {
+    issue: "stretch",
+    label: "Edge stretch",
+    format: (n) => n.toFixed(2) + "×",
+  },
+  self: { issue: "fold", label: "Self-intersections", format: String },
+};
+
+// A point may be completely inside the body without a crossing at its face.
+// Match the repair solver's definition and skip clear poses in either direction.
+export function clippingFrames({ frames }: Report, index: number) {
+  let first = -1,
+    last = -1,
+    previous = -1,
+    next = -1,
+    affected = 0;
+  frames.forEach(({ crossings, depth }, i) => {
+    if (!(crossings > 0 || depth > 0)) return;
+    affected++;
+    if (first < 0) first = i;
+    if (i < index) previous = i;
+    if (i > index && next < 0) next = i;
+    last = i;
+  });
+  return {
+    affected,
+    previous: previous < 0 ? last : previous,
+    next: next < 0 ? first : next,
+  };
+}
+
 // Compute positions only for the marked points, using the same palette as
 // the GPU. A null pose selects the original editable surface.
 export function locate(

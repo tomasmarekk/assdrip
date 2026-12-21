@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
-import { locate, marker, mostCrossings } from "../src/findings.ts";
+import {
+  clippingFrames,
+  locate,
+  marker,
+  metrics,
+  mostCrossings,
+} from "../src/findings.ts";
 
 function fixture() {
   const g = new T.BufferGeometry();
@@ -71,4 +77,55 @@ test("peak count can differ from peak depth and marks are disposable", () => {
   dispose();
   assert.equal(scene.children.length, 0);
   assert.equal(freed, 3);
+});
+
+test("review skips clear frames, keeps fully embedded points and wraps both ways", () => {
+  const clean = { crossings: 0, depth: 0, self: 5, unknown: 2 };
+  const report = {
+    frames: [
+      clean,
+      { ...clean, depth: 0.002 },
+      clean,
+      clean,
+      { ...clean, crossings: 4 },
+      clean,
+      { ...clean, depth: 0.1, crossings: 1 },
+    ],
+  };
+  assert.deepEqual(clippingFrames(report, 1), {
+    affected: 3,
+    previous: 6,
+    next: 4,
+  });
+  assert.deepEqual(clippingFrames(report, 3), {
+    affected: 3,
+    previous: 1,
+    next: 4,
+  });
+  assert.deepEqual(clippingFrames(report, 6), {
+    affected: 3,
+    previous: 4,
+    next: 1,
+  });
+  assert.deepEqual(clippingFrames({ frames: [clean] }, 0), {
+    affected: 0,
+    previous: -1,
+    next: -1,
+  });
+  assert.deepEqual(
+    clippingFrames({ frames: [clean, report.frames[1], clean] }, 1),
+    { affected: 1, previous: 1, next: 1 },
+  );
+});
+
+test("chart units and viewport markers follow the selected measure", () => {
+  assert.deepEqual(
+    Object.values(metrics).map((m) => [m.issue, m.format(3)]),
+    [
+      ["contact", "3.00 mm"],
+      ["contact", "3"],
+      ["stretch", "3.00×"],
+      ["fold", "3"],
+    ],
+  );
 });

@@ -39,7 +39,12 @@ import {
   type Action,
 } from "./api";
 import type { Time, Viewport } from "./viewport";
-import { mostCrossings, type Issue } from "./findings";
+import {
+  clippingFrames,
+  metrics,
+  mostCrossings,
+  type Metric,
+} from "./findings";
 
 export function Tool({
   label,
@@ -909,26 +914,30 @@ function Findings({
 }) {
   const { frames, worst, peak, fold } = report;
   const panel = useRef<HTMLDivElement>(null);
-  const [sample, choose] = useState<{ index: number; issue: Issue }>({
+  const [sample, choose] = useState<{ index: number; metric: Metric }>({
     index: worst,
-    issue: "contact",
+    metric: frames[worst].depth > 0 ? "depth" : "crossings",
   });
   useEffect(() => {
-    choose({ index: report.worst, issue: "contact" });
+    choose({
+      index: report.worst,
+      metric: report.frames[report.worst].depth > 0 ? "depth" : "crossings",
+    });
     panel.current?.scrollIntoView({ block: "nearest" });
   }, [report]);
-  const { issue, index } = frames[sample.index]
+  const { metric, index } = frames[sample.index]
     ? sample
-    : { index: worst, issue: "contact" as const };
+    : { index: worst, metric: "crossings" as const };
   const f = frames[index];
   const most = mostCrossings(report);
   const last = frames.length - 1;
-  const crossed = frames.filter((x) => x.crossings > 0).length;
+  const { affected, previous, next } = clippingFrames(report, index);
   const active = enabled && item.visible;
-  const jump = (n: number, kind: Issue, reference = false) => {
+  const issue = metrics[metric].issue;
+  const jump = (n: number, key: Metric, reference = false) => {
     if (!active) return;
-    choose({ index: n, issue: kind });
-    view.locateIssue(item, report, n, kind, reference);
+    choose({ index: n, metric: key });
+    view.locateIssue(item, report, n, metrics[key].issue, reference);
   };
   const marked =
     issue === "contact"
@@ -936,50 +945,37 @@ function Findings({
       : issue === "stretch"
         ? f.edge
         : f.fold;
-  const max = Math.max(1, frames[most].crossings);
+  const max = frames.reduce((top, frame) => Math.max(top, frame[metric]), 1e-8);
   const x = (i: number) => (100 * i) / Math.max(1, last);
   return (
     <div className="stack findings" ref={panel}>
       <h3>
-        {crossed} of {frames.length} frames with crossings
+        {affected} of {frames.length} frames with body clipping
       </h3>
       {!item.visible && <p>Show this garment to locate a finding.</p>}
       <div className="row tabs">
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active || !frames[worst].depth}
-          onPress={() => jump(worst, "contact")}
-        >
-          Deepest · {frames[worst].depth.toFixed(2)} mm
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active || !crossed}
-          onPress={() => jump(most, "contact")}
-        >
-          Most crossings · {frames[most].crossings}
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active || !frames[peak].edge}
-          onPress={() => jump(peak, "stretch")}
-        >
-          Stretch · {frames[peak].stretch.toFixed(2)}×
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active || !frames[fold].fold}
-          onPress={() => jump(fold, "fold")}
-        >
-          Folds · {frames[fold].self}
-        </Button>
+        {(
+          [
+            ["depth", worst, frames[worst].depth, "Deepest"],
+            ["crossings", most, frames[most].crossings, "Most crossings"],
+            ["stretch", peak, frames[peak].edge, "Stretch"],
+            ["self", fold, frames[fold].fold, "Folds"],
+          ] as const
+        ).map(([key, target, available, label]) => (
+          <Button
+            key={key}
+            size="sm"
+            variant={key === metric ? "primary" : "secondary"}
+            aria-pressed={key === metric}
+            isDisabled={!active || !available}
+            onPress={() => jump(target, key)}
+          >
+            {label} · {metrics[key].format(frames[target][key])}
+          </Button>
+        ))}
       </div>
       <div className="row between">
-        <small>Body crossings</small>
+        <small>{metrics[metric].label}</small>
         <strong>Frame {index}</strong>
       </div>
       {last > 0 && (
@@ -991,7 +987,7 @@ function Findings({
           >
             <polyline
               points={frames
-                .map((r, i) => x(i) + "," + (28 - (r.crossings * 26) / max))
+                .map((r, i) => x(i) + "," + (28 - (r[metric] * 26) / max))
                 .join(" ")}
               fill="none"
               stroke="#fd9674"
@@ -1012,23 +1008,51 @@ function Findings({
             min={0}
             max={last}
             label="Review frame"
-            change={(n) => jump(n, "contact")}
+            change={(n) => jump(n, metric)}
           />
         </>
       )}
+      {affected > 0 && last > 0 && (
+        <div className="row between">
+          <Tool
+            label="Previous frame with body clipping"
+            disabled={!active || (previous === index && issue === "contact")}
+            onPress={() =>
+              jump(previous, issue === "contact" ? metric : "crossings")
+            }
+          >
+            <ChevronLeft />
+          </Tool>
+          <small>Skip clear frames</small>
+          <Tool
+            label="Next frame with body clipping"
+            disabled={!active || (next === index && issue === "contact")}
+            onPress={() =>
+              jump(next, issue === "contact" ? metric : "crossings")
+            }
+          >
+            <ChevronRight />
+          </Tool>
+        </div>
+      )}
       <p>
         {f.crossings.toLocaleString()} crossing pairs · {f.depth.toFixed(2)} mm
-        depth · {f.self.toLocaleString()} self-intersections
+        depth · {f.stretch.toFixed(2)}× stretch · {f.self.toLocaleString()}{" "}
+        self-intersections
       </p>
       <small>
         {issue === "stretch"
-          ? "The highlighted edge stretches most in this frame."
+          ? f.edge
+            ? "The highlighted edge stretches most in this frame."
+            : "No stretched edge was marked here."
           : issue === "fold"
-            ? "The two marked faces intersect each other."
+            ? f.fold
+              ? "The two marked faces intersect each other."
+              : "No intersecting faces were marked here."
             : f.partial
               ? "Only a sample of crossing faces is marked."
               : marked
-                ? "Red marks show crossing faces, even beneath the skin."
+                ? "Red marks show where the body clips through the garment."
                 : "No body crossing found here."}{" "}
         {f.unknown > 0 && f.unknown + " uncertain samples."} Bone motion only.
       </small>
@@ -1037,7 +1061,7 @@ function Findings({
           size="sm"
           variant="secondary"
           isDisabled={!active}
-          onPress={() => jump(index, issue)}
+          onPress={() => jump(index, metric)}
         >
           Show pose
         </Button>
@@ -1045,7 +1069,7 @@ function Findings({
           size="sm"
           variant="secondary"
           isDisabled={!active || !marked}
-          onPress={() => jump(index, issue, true)}
+          onPress={() => jump(index, metric, true)}
         >
           Find in reference
         </Button>
@@ -1055,7 +1079,7 @@ function Findings({
         variant="primary"
         isDisabled={!active || !marked}
         onPress={() => {
-          jump(index, issue, true);
+          jump(index, metric, true);
           brush();
         }}
       >
