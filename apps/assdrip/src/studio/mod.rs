@@ -207,6 +207,8 @@ enum Action {
     ReviewMask {
         id: String,
         automatic: bool,
+        #[serde(default)]
+        fitted: bool,
     },
     ApplyMask {
         id: String,
@@ -713,8 +715,12 @@ impl Workspace {
                 materials::apply(w, &id, revision, finishes)?;
                 message = "Materials updated.".into();
             }
-            ReviewMask { id, automatic } => {
-                result = visibility::review(w, &id, automatic, stop, task)?;
+            ReviewMask {
+                id,
+                automatic,
+                fitted,
+            } => {
+                result = visibility::review(w, &id, automatic, fitted, stop, task)?;
             }
             ApplyMask {
                 id,
@@ -2247,6 +2253,109 @@ mod interaction_tests {
         }
         Ok(())
     }
+    // Load only the fitted geometry between cases. A collection of full
+    // portable wardrobes would duplicate the body, motion and textures.
+    #[test]
+    #[ignore = "Requires local fitted wardrobes for the same body and its motion library"]
+    fn motion_library_contacts() -> Result<()> {
+        let cases: Vec<(String, PathBuf)> =
+            serde_json::from_str(&std::env::var("ASSDRIP_QA_WARDROBES").map_err(invalid)?)
+                .map_err(invalid)?;
+        let stop = AtomicBool::new(false);
+        let mut profile: Option<Arc<Profile>> = None;
+        let mut models = Vec::new();
+        let masked = std::env::var_os("ASSDRIP_QA_VISIBLE_BODY").is_some();
+        let mut display = None;
+        if masked {
+            assert_eq!(cases.len(), 1);
+        }
+        for (name, path) in cases {
+            let w = Wardrobe::open(&path)?;
+            let p = w.profile.as_ref().unwrap();
+            assert_eq!(profile.get_or_insert_with(|| p.clone()).hash, p.hash);
+            let order = w.visible_layers();
+            assert!(!order.is_empty());
+            if masked {
+                assert_eq!(order.len(), 1);
+                let spans = &w.pieces[order[0]].edit().history.current.body_mask;
+                assert!(!spans.is_empty());
+                let visible = crate::mask::visible_body(p, spans)?;
+                println!(
+                    "Hidden body faces {}",
+                    p.body.faces.len() - visible.faces.len()
+                );
+                display = Some(visible);
+            }
+            for (&idx, fitted) in order.iter().zip(layering::outfit(&w, &order, &stop)?) {
+                let mut mesh = (*fitted).clone();
+                mesh.corners = Vec::new();
+                assert!(mesh.skin.bones > 0);
+                let label = if order.len() == 1 {
+                    name.clone()
+                } else {
+                    format!("{}-{idx}", name)
+                };
+                models.push((label, mesh));
+            }
+        }
+        let p = profile.unwrap();
+        let obstacle = display.as_ref().unwrap_or(&p.body);
+        let limit = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(12);
+        let entries = motion::list(&library::for_profile(&p)?, &p)?;
+        assert!(!entries.is_empty());
+        for entry in entries {
+            let clip = load_clip(&entry.path, &p)?;
+            let count = clip.samples.frames();
+            assert!(count > 0);
+            let mut hits = vec![vec![0usize; models.len()]; count];
+            std::thread::scope(|scope| {
+                for (i, chunk) in hits.chunks_mut(count.div_ceil(limit)).enumerate() {
+                    let (p, stop, models, clip) = (&p, &stop, &models, &clip);
+                    scope.spawn(move || {
+                        let mut surface = ad_geometry::Surface::unsigned(obstacle, stop).unwrap();
+                        let start = i * count.div_ceil(limit);
+                        for (offset, row) in chunk.iter_mut().enumerate() {
+                            let pose = clip.samples.frame(start + offset).unwrap();
+                            let body = p.body.deform(&p.rig, pose).unwrap();
+                            surface.set_pose(body, stop).unwrap();
+                            for ((_, mesh), value) in models.iter().zip(row) {
+                                let points = mesh.deform(&p.rig, pose).unwrap();
+                                *value = match surface.crossed_faces_at(mesh, &points, stop) {
+                                    Ok(faces) => faces.len(),
+                                    Err(ad_geometry::Failure::PairLimit) => {
+                                        // A fully bent pose can make the refitted bind BVH
+                                        // too broad. Count each face once in smaller batches.
+                                        let mut part = mesh.clone();
+                                        mesh.faces
+                                            .chunks(32_768)
+                                            .map(|slice| {
+                                                part.faces.clear();
+                                                part.faces.extend_from_slice(slice);
+                                                surface
+                                                    .crossed_faces_at(&part, &points, stop)
+                                                    .unwrap()
+                                                    .len()
+                                            })
+                                            .sum()
+                                    }
+                                    Err(e) => panic!("Frame {} failed: {e:?}", start + offset),
+                                };
+                            }
+                        }
+                    });
+                }
+            });
+            for (i, (name, mesh)) in models.iter().enumerate() {
+                let frames = hits.iter().map(|row| row[i]).collect::<Vec<_>>();
+                let row = json!({"case":name,"clip":entry.name,"faces":mesh.faces.len(),"contacts":frames});
+                println!("MOTION {row}");
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Needs a saved local wardrobe and Walk or Run for its body"]
     fn garment_motion_contacts() -> Result<()> {
@@ -2470,6 +2579,10 @@ mod interaction_tests {
                     }
                 };
                 let state = ws.apply(action, &stop, &task)?;
+                let save_all = std::env::var_os("ASSDRIP_QA_SAVE_ALL").is_some();
+                if save_all {
+                    ws.wardrobe.save(Some(&path.join("Fitted")), &stop)?;
+                }
                 let actual = ws.wardrobe.get(&id)?.scene.garment().unwrap();
                 write("fit.bin", encode_points(&actual.positions))?;
                 write("fit.surf", payload(&ws.wardrobe, &id, None)?)?;
@@ -2558,6 +2671,22 @@ mod interaction_tests {
                                     profile.rig.0[influence.bone.0 as usize].name.as_str()
                                 })
                                 .collect::<std::collections::BTreeSet<_>>();
+                            if name == "tactical_combat_gloves_3d_model.glb" {
+                                for side in ["l", "r"] {
+                                    for joint in [
+                                        "index_metacarpal",
+                                        "middle_02",
+                                        "lowerarm_twist_01",
+                                        "lowerarm_twist_02",
+                                        "wrist_inner",
+                                    ] {
+                                        assert!(
+                                            bones.contains(format!("{joint}_{side}").as_str()),
+                                            "Gloves do not follow {joint}_{side}"
+                                        );
+                                    }
+                                }
+                            }
                             println!("Glove joints {bones:?}");
                         }
                         write("open.bin", encode_points(&opened.positions))?;
@@ -2571,7 +2700,9 @@ mod interaction_tests {
                                 .collect(),
                         )?;
                         test.wardrobe.attach_clip(ws.wardrobe.clip.clone());
-                        if std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str()) {
+                        if save_all
+                            || std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str())
+                        {
                             let path = test.wardrobe.save(Some(&path.join("Opened")), &stop)?;
                             let again = Wardrobe::open(&path)?;
                             assert_eq!(again.visible_layers().len(), 1);
@@ -2663,7 +2794,9 @@ mod interaction_tests {
                                 .flat_map(u32::to_le_bytes)
                                 .collect(),
                         )?;
-                        if std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str()) {
+                        if save_all
+                            || std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str())
+                        {
                             let path = original.wardrobe.save(Some(&path.join("Opened")), &stop)?;
                             let mut again = Wardrobe::open(&path)?;
                             let folder = path.parent().unwrap().join("VisibleFBX");

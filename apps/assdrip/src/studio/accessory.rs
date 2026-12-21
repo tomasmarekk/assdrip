@@ -719,6 +719,7 @@ fn register(
     let (mut out, binding) = layout(profile, source, spec, stop)?;
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
+        gloves::ease_palms(profile, source, &mut out, stop)?;
         return Ok((out, binding));
     }
     if !spec.keep && matches!(kind, Kind::Hat | Kind::Glasses) && spec.turns == 0 {
@@ -1061,6 +1062,9 @@ pub(super) fn wear(
     }
     let source = &edit.draft.mesh;
     let (mut points, binding) = register(&profile, source, spec, stop)?;
+    let binding = binding
+        .map(|skin| gloves::surface_binding(&profile, source, &points, skin, stop))
+        .transpose()?;
     let m = placement.matrix(DVec3::ZERO);
     for p in &mut points {
         *p = m.transform_point3(*p);

@@ -50,23 +50,32 @@ export function MaskEditor({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [busy, finish]);
-  const needsReview = !!item.opacityReview && !stats.empty;
+  const needsReview =
+    (!!item.opacityReview || !!proposal.fitted) && !stats.empty;
   return (
     <>
       <aside className="right fitting">
         <div className="section">
           <small className="eyebrow">
-            {proposal.frames ? "AUTO VISIBILITY" : "BODY MASK"}
+            {proposal.fitted
+              ? "FITTED AREAS"
+              : proposal.frames
+                ? "AUTO VISIBILITY"
+                : "BODY MASK"}
           </small>
           <h2>
-            {proposal.frames ? "Review covered skin" : "Edit covered skin"}
+            {proposal.frames || proposal.fitted
+              ? "Review covered skin"
+              : "Edit covered skin"}
           </h2>
           <p>
-            {proposal.frames
-              ? "Checked the reference pose and " +
-                proposal.frames +
-                " frames of bone motion. Free fabric was excluded. Check openings and edges before applying."
-              : "Paint only where this garment always covers the body. The mask stays with the layer when saved or exported."}
+            {proposal.fitted
+              ? "Reference pose only. Free fabric is excluded. Restore skin at cutouts and cuffs, then check the result in motion."
+              : proposal.frames
+                ? "Checked the reference pose and " +
+                  proposal.frames +
+                  " frames of bone motion. Free fabric was excluded. Check openings and edges before applying."
+                : "Paint only where this garment always covers the body. The mask stays with the layer when saved or exported."}
           </p>
           <div className="row gap">
             <Button
@@ -152,15 +161,20 @@ export function MaskEditor({
           {needsReview && (
             <>
               <p>
-                Transparent materials look opaque here. Restore skin under lace
-                and translucent panels.
+                {item.opacityReview
+                  ? "Transparent materials look opaque here. Restore skin under lace and translucent panels."
+                  : "Rotate the view to check both sides of each opening."}
               </p>
               <Checkbox isSelected={checked} onChange={check}>
                 <Checkbox.Content>
                   <Checkbox.Control>
                     <Checkbox.Indicator />
                   </Checkbox.Control>
-                  <Label>I checked transparent areas</Label>
+                  <Label>
+                    {proposal.fitted
+                      ? "I checked openings and transparency"
+                      : "I checked transparent areas"}
+                  </Label>
                 </Checkbox.Content>
               </Checkbox>
             </>

@@ -136,9 +136,16 @@ impl Chain {
     }
 }
 type Binding = [(BoneId, f32); 3];
-impl Glove {
-    fn place(self, profile: &Profile, out: &mut [DVec3], weights: &mut [Binding]) -> Option<()> {
-        let side = if self.left { "l" } else { "r" };
+struct HandFrame {
+    hand: BoneId,
+    root: DVec3,
+    length: f64,
+    frame: DMat3,
+}
+
+impl HandFrame {
+    fn new(profile: &Profile, left: bool) -> Option<Self> {
+        let side = if left { "l" } else { "r" };
         let joint = |name: &str| bone(profile, &format!("{name}_{side}")).ok();
         let (hand, root) = joint("hand")?;
         let y = root - joint("middle_03")?.1;
@@ -146,7 +153,82 @@ impl Glove {
         let y = y.try_normalize()?;
         let across = joint("index_01")?.1 - joint("pinky_01")?.1;
         let z = across.cross(y).try_normalize()?;
-        let frame = DMat3::from_cols(y.cross(z), y, if self.left { z } else { -z });
+        let frame = DMat3::from_cols(y.cross(z), y, if left { z } else { -z });
+        Some(Self {
+            hand,
+            root,
+            length,
+            frame,
+        })
+    }
+
+    // Allow the ball of the palm to cup without bulking up the back,
+    // inflating the cuff or separating the fingertips.
+    fn ease(&self, point: DVec3, surface: &ad_geometry::Surface) -> DVec3 {
+        if point.distance_squared(self.root) > (self.length * 1.35).powi(2) {
+            return point;
+        }
+        let t = (self.root - point).dot(self.frame.y_axis) / self.length;
+        let palm = smooth((t - 0.28) / 0.18) * smooth((0.79 - t) / 0.17);
+        if palm == 0. {
+            return point;
+        }
+        let hit = surface.nearest(point);
+        let normal = (point - hit.point).normalize_or_zero();
+        let facing = normal.dot(self.frame.z_axis).max(0.);
+        let allowance =
+            (self.length * 0.016).min(0.0025) * palm * smooth((0.012 - hit.distance) / 0.006);
+        point + self.frame.z_axis * (facing * allowance)
+    }
+}
+
+pub(super) fn ease_palms(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let (Some(left), Some(right)) = (
+        HandFrame::new(profile, true),
+        HandFrame::new(profile, false),
+    ) else {
+        return Ok(());
+    };
+    let surface = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let mut candidate = points.to_vec();
+    for (i, p) in candidate.iter_mut().enumerate() {
+        if i % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let hand = if p.distance_squared(left.root) < p.distance_squared(right.root) {
+            &left
+        } else {
+            &right
+        };
+        *p = hand.ease(*p, &surface);
+    }
+    let count = |p: &[DVec3]| {
+        surface
+            .crossed_faces_at(mesh, p, stop)
+            .map(|hits| hits.len())
+            .map_err(author::failure)
+    };
+    if count(&candidate)? <= count(points)? {
+        points.copy_from_slice(&candidate);
+    }
+    Ok(())
+}
+
+impl Glove {
+    fn place(self, profile: &Profile, out: &mut [DVec3], weights: &mut [Binding]) -> Option<()> {
+        let side = if self.left { "l" } else { "r" };
+        let joint = |name: &str| bone(profile, &format!("{name}_{side}")).ok();
+        let HandFrame {
+            hand,
+            root,
+            length,
+            frame,
+        } = HandFrame::new(profile, self.left)?;
         let mut chains = vec![];
         for name in DIGITS {
             let at = |n| {
@@ -333,6 +415,104 @@ pub(super) fn fit(
         append_binding(&mut skin, w);
     }
     Ok(Some((points, skin)))
+}
+
+// The registration chains locate the fingers but cannot reproduce palm
+// cupping, metacarpal spread or the correctives of a captured MetaHuman.
+// Sample the fitted hand before any manual placement offset. Blend on
+// sewn neighbours, never by proximity across the gap between fingers.
+pub(super) fn surface_binding(
+    profile: &Profile,
+    source: &Mesh,
+    points: &[DVec3],
+    binding: Skin,
+    stop: &AtomicBool,
+) -> Result<Skin> {
+    let body = &profile.body;
+    let surface = ad_geometry::Surface::build(body, stop).map_err(author::failure)?;
+    let limit = profile.meta["max_garment_influences"]
+        .as_u64()
+        .unwrap_or(8)
+        .min(8) as usize;
+    let mut samples = Vec::with_capacity(points.len());
+    let mut seams = std::collections::HashMap::new();
+    let mut root = Vec::with_capacity(points.len());
+    for (i, &point) in points.iter().enumerate() {
+        if i % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let key = point.to_array().map(|x| (x * 1e6).round() as i64);
+        root.push(*seams.entry(key).or_insert(i));
+        let hit = surface.nearest(point);
+        let mut sample = ad_motion::sample(body, hit).map_err(author::failure)?;
+        // Keep some of the registered chain even at the web where the
+        // nearest body face can belong to the neighbouring finger.
+        let original = binding
+            .at(ad_domain::VertexId(i as u32))
+            .ok_or_else(|| invalid("Incomplete hand weights."))?;
+        let palm = original
+            .iter()
+            .any(|a| profile.rig.0[a.bone.0 as usize].name.starts_with("hand_"));
+        let blend = (if palm { 0.95 } else { 0.75 }) * smooth((0.040 - hit.distance) / 0.022);
+        for weight in sample.values_mut() {
+            *weight *= blend;
+        }
+        for influence in original {
+            *sample.entry(influence.bone).or_default() +=
+                (1. - blend) * f64::from(influence.weight);
+        }
+        samples.push(sample);
+    }
+    let mut graph = vec![vec![]; points.len()];
+    for (i, face) in source.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let [a, b, c] = face.vertices.map(|v| root[v.0 as usize]);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let w = 1. / (1. + points[u].distance_squared(points[v]) / 0.004_f64.powi(2));
+            graph[u].push((v, w));
+            graph[v].push((u, w));
+        }
+    }
+    let mut next = vec![ad_motion::Weights::new(); points.len()];
+    for _ in 0..2 {
+        for (i, neighbours) in graph.iter().enumerate() {
+            if i % 512 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if root[i] != i {
+                continue;
+            }
+            let w = &mut next[i];
+            w.clear();
+            let total = neighbours.iter().map(|&(_, a)| a).sum::<f64>();
+            for &(j, a) in neighbours {
+                for (&bone, &weight) in &samples[j] {
+                    *w.entry(bone).or_default() += 0.57 * weight * a / total;
+                }
+            }
+            for (&bone, &weight) in &samples[i] {
+                *w.entry(bone).or_default() += 0.43 * weight;
+            }
+        }
+        std::mem::swap(&mut samples, &mut next);
+    }
+    let mut skin = Skin {
+        bones: binding.bones,
+        offsets: vec![0],
+        influences: Vec::with_capacity(binding.influences.len()),
+    };
+    for (i, j) in root.into_iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let (weights, _) =
+            ad_motion::reduce(&samples[j], &Default::default(), limit).map_err(author::failure)?;
+        skin.influences.extend(weights);
+        skin.offsets.push(skin.influences.len() as u32);
+    }
+    Ok(skin)
 }
 
 // The portable mesh contract requires strictly increasing bone IDs.

@@ -7,6 +7,7 @@ export type Proposal = {
   revision: number;
   spans: Span[];
   frames: number;
+  fitted?: boolean;
 };
 
 export function pixels(spans: Span[]) {

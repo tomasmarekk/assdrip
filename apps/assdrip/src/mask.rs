@@ -162,6 +162,20 @@ pub(crate) fn proposed(profile: &Profile, covered: &[bool]) -> Result<Runs> {
     runs(&pixels)
 }
 
+#[cfg(test)]
+pub(crate) fn visible_body(profile: &Profile, spans: &[[u16; 3]]) -> Result<ad_domain::Mesh> {
+    let pixels = gray(spans);
+    let mut body = profile.body.clone();
+    let mut visible = vec![true; body.faces.len()];
+    for f in body_tile(profile)? {
+        visible[f.id] = !f.hidden(&pixels);
+    }
+    let mut keep = visible.into_iter();
+    body.faces.retain(|_| keep.next().unwrap());
+    body.corners.clear();
+    Ok(body)
+}
+
 pub(crate) fn check_tile(profile: &Profile) -> Result<()> {
     body_tile(profile).map(|_| ())
 }

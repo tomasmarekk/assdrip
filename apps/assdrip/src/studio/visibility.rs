@@ -6,6 +6,7 @@ pub(super) fn review(
     w: &Wardrobe,
     id: &str,
     automatic: bool,
+    fitted: bool,
     stop: &AtomicBool,
     task: &TaskProgress,
 ) -> Result<Value> {
@@ -21,16 +22,29 @@ pub(super) fn review(
         .ok_or_else(|| invalid("Choose a body."))?;
     crate::mask::check_tile(profile)?;
     let mut frames = 0;
-    let spans = if automatic {
-        let clip = w.clip.as_ref().ok_or_else(|| {
-            invalid("Choose a motion to check coverage across the clip, or paint manually.")
-        })?;
-        let mesh = &layout
+    let fitted_mesh = || {
+        layout
             .solved
             .as_ref()
             .filter(|s| s.0.skin.bones > 0)
-            .ok_or_else(|| invalid("Fit and weight this garment first."))?
-            .0;
+            .map(|s| &s.0)
+            .ok_or_else(|| invalid("Fit and weight this garment first."))
+    };
+    let spans = if fitted {
+        task.begin("Checking fitted panels and openings");
+        let covered = ad_geometry::coverage::fitted_faces(
+            &profile.body,
+            fitted_mesh()?,
+            &layout.movement,
+            stop,
+        )
+        .map_err(author::failure)?;
+        crate::mask::proposed(profile, &covered)?
+    } else if automatic {
+        let clip = w.clip.as_ref().ok_or_else(|| {
+            invalid("Choose a motion to check coverage across the clip, or paint manually.")
+        })?;
+        let mesh = fitted_mesh()?;
         // This proposal describes surface coverage only. Imported alpha
         // does not establish opacity. Studio requires a material review
         // before accepting a proposal for a layer with that warning.
@@ -68,7 +82,9 @@ pub(super) fn review(
         layout.body_mask.clone()
     };
     ad_geometry::check(stop).map_err(author::failure)?;
-    Ok(json!({"id":id,"revision":edit.history.revision.0,"spans":spans,"frames":frames}))
+    Ok(
+        json!({"id":id,"revision":edit.history.revision.0,"spans":spans,"frames":frames,"fitted":fitted}),
+    )
 }
 
 pub(super) fn apply(w: &mut Wardrobe, id: &str, revision: u64, spans: Vec<[u16; 3]>) -> Result<()> {
@@ -104,6 +120,42 @@ pub(super) fn apply(w: &mut Wardrobe, id: &str, revision: u64, spans: Vec<[u16; 
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "Needs one close-fitting piece on a Full Body profile"]
+    fn fitted_mask_round_trip() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let mut w = Wardrobe::open(&path)?;
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let indices = w.visible_layers();
+        assert_eq!(indices.len(), 1);
+        let index = indices[0];
+        let piece = &w.pieces[index];
+        let id = piece.id.clone();
+        let revision = piece.edit().history.revision.0;
+        let before = piece.edit().history.current.clone();
+        let draft = review(&w, &id, true, true, &stop, &task)?;
+        assert_eq!(draft["frames"], 0);
+        assert_eq!(draft["fitted"], true);
+        assert_eq!(w.pieces[index].edit().history.current, before);
+        let spans: Vec<[u16; 3]> = serde_json::from_value(draft["spans"].clone()).unwrap();
+        assert!(!spans.is_empty());
+        apply(&mut w, &id, revision, spans.clone())?;
+        let temp = tempfile::tempdir()?;
+        let dest = std::env::var_os("ASSDRIP_QA_VISIBILITY")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| temp.path().join("mask"));
+        let saved = w.save(Some(&dest), &stop)?;
+        let again = Wardrobe::open(&saved)?;
+        let after = &again.pieces[index].edit().history.current;
+        assert_eq!(after.body_mask, spans);
+        assert_eq!(
+            again.pieces[index].scene.garment().unwrap().skin,
+            w.pieces[index].scene.garment().unwrap().skin
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Needs a fitted local wardrobe with a captured motion"]
     fn propose_confirm_undo_and_reopen_coverage() -> Result<()> {
         let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
@@ -119,7 +171,7 @@ mod tests {
             let id = p.id.clone();
             let original = p.edit().history.current.clone();
             let started = std::time::Instant::now();
-            let review = review(&w, &id, true, &stop, &task)?;
+            let review = review(&w, &id, true, false, &stop, &task)?;
             let spans: Vec<[u16; 3]> = serde_json::from_value(review["spans"].clone()).unwrap();
             if let Some(dir) = std::env::var_os("ASSDRIP_QA_VISIBILITY") {
                 use std::io::Write;

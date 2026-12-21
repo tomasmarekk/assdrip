@@ -909,11 +909,24 @@ export function Inspector({
           <p>
             {item.masked
               ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
-              : motion
-                ? "Review the skin covered throughout the current motion before hiding it."
-                : "Choose a motion to check coverage across its frames, or mark covered skin by hand."}
+              : "For close-fitting, opaque clothing, review the covered skin in the reference pose. Check cutouts before applying."}
           </p>
-          <div className="row gap">
+          <div className="row gap" style={{ flexWrap: "wrap" }}>
+            <Button
+              size="sm"
+              isDisabled={blocked || !item.weighted}
+              variant="secondary"
+              onPress={() =>
+                run({
+                  type: "reviewMask",
+                  id: item.id,
+                  automatic: true,
+                  fitted: true,
+                })
+              }
+            >
+              Fitted areas
+            </Button>
             <Button
               size="sm"
               isDisabled={blocked || !motion || !item.weighted}
@@ -922,7 +935,7 @@ export function Inspector({
                 run({ type: "reviewMask", id: item.id, automatic: true })
               }
             >
-              Auto visibility
+              Check clip
             </Button>
             <Button
               size="sm"
@@ -935,6 +948,13 @@ export function Inspector({
               {item.masked ? "Edit mask" : "Paint mask"}
             </Button>
           </div>
+          <small>
+            {motion
+              ? "Check clip keeps only areas covered in every frame."
+              : "Choose a motion to check coverage across a clip."}{" "}
+            Masks affect the preview and Unreal export. The source body stays
+            intact.
+          </small>
         </div>
       )}
       <div className="section">
