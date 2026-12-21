@@ -1,4 +1,8 @@
-use std::process::Command;
+use std::{
+    env,
+    hash::{DefaultHasher, Hash, Hasher},
+    process::Command,
+};
 
 fn npm(args: &[&str]) {
     let status = Command::new("npm.cmd")
@@ -27,6 +31,17 @@ fn main() {
         npm(&["ci", "--no-fund", "--no-audit"]);
         std::fs::write(marker, lock).expect("Could not track the UI lock file");
     }
-    npm(&["run", "build"]);
+    // Vite empties its destination before writing. A concurrent check, test or
+    // standalone UI build must never clear the files being embedded by rustc.
+    // Keep the frontendDist stored inside the executable relative and portable.
+    let mut hash = DefaultHasher::new();
+    env::var_os("OUT_DIR").unwrap().hash(&mut hash);
+    let dist = format!(".studio-build/{:016x}", hash.finish());
+    npm(&["run", "build", "--", "--outDir", &dist]);
+    let mut config = env::var("TAURI_CONFIG")
+        .map(|s| serde_json::from_str::<serde_json::Value>(&s).expect("Invalid TAURI_CONFIG"))
+        .unwrap_or_default();
+    config["build"]["frontendDist"] = format!("ui/{dist}").into();
+    println!("cargo:rustc-env=TAURI_CONFIG={config}");
     tauri_build::build()
 }

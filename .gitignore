@@ -22,5 +22,6 @@ AGENTS.md
 .assdrip.lock
 **/node_modules/
 /apps/assdrip/ui/dist/
+/apps/assdrip/ui/.studio-build/
 /apps/assdrip/gen/
 *.tsbuildinfo

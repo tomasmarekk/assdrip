@@ -327,6 +327,7 @@ pub fn summary() -> Result<String> {
 }
 pub fn cli(args: Vec<std::ffi::OsString>) -> Result<()> {
     let package = Package::verify(&location()?)?;
+    studio::check_interface()?;
     match args.as_slice() {
         [flag] if flag == "--check-bundle" => println!(
             "AssDrip {} with AssDripEditor for UE {} build {}. All files match.",

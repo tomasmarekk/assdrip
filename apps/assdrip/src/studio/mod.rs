@@ -1120,6 +1120,41 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
     .await
     .map_err(|e| e.to_string())
 }
+fn context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
+/// Read through the very same asset provider that serves the desktop window.
+/// Hashing the executable alone cannot catch an incomplete embedded frontend.
+pub(super) fn check_interface() -> Result<()> {
+    let app = context();
+    let read = |key: &str| {
+        app.assets()
+            .get(&key.into())
+            .filter(|data| !data.is_empty())
+            .ok_or_else(|| Error::new("AD_BUNDLE", format!("Missing Studio asset {key}")))
+    };
+    let html = read("index.html")?;
+    let html =
+        std::str::from_utf8(&html).map_err(|_| Error::new("AD_BUNDLE", "Invalid Studio index"))?;
+    let mut script = false;
+    let mut style = false;
+    for path in html.split('"').filter(|s| s.starts_with("/assets/")) {
+        read(path)?;
+        script |= path.ends_with(".js");
+        style |= path.ends_with(".css");
+    }
+    if !script || !style || !html.contains("id=\"root\"") {
+        return Err(Error::new("AD_BUNDLE", "Incomplete Studio entry point"));
+    }
+    Ok(())
+}
+
+#[test]
+fn desktop_embeds_the_studio_entry_point_and_its_dependencies() {
+    check_interface().unwrap();
+}
+
 pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
     let state = Studio::default();
     state.current.lock().unwrap().initial = initial;
@@ -1138,7 +1173,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             live::preview_preset,
             live::close_preview
         ])
-        .run(tauri::generate_context!())
+        .run(context())
         .expect("Could not start the AssDrip workspace");
 }
 
