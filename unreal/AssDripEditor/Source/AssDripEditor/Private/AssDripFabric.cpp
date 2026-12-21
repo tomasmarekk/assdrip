@@ -110,6 +110,104 @@ namespace
 
     constexpr float ContactClearance = 0.45f;
 
+    // Chaos builds capsules from skin weights. On a Full Body the end
+    // of a finger may have no body of its own. Leave at least the same
+    // allowance to the user's moving cloth as for the generated shapes.
+    bool AddSupport(USkeletalBodySetup& Setup, const FTransform& Bone, const TArray<FVector>& Moving,
+        const FVector& A, const FVector& B, double Radius)
+    {
+        if ((A - B).IsNearlyZero() || Radius < 0.1) return false;
+        double DistanceSq = FMath::Square(Radius + ContactClearance);
+        for (const FVector& Point : Moving)
+            DistanceSq = FMath::Min(DistanceSq, FMath::PointDistToSegmentSquared(Point, A, B));
+        Radius = FMath::Sqrt(DistanceSq) - ContactClearance;
+        if (Radius < 0.1) return false;
+        const FVector LocalA = Bone.InverseTransformPosition(A);
+        const FVector LocalB = Bone.InverseTransformPosition(B);
+        FKSphylElem& Shape = Setup.AggGeom.SphylElems.AddDefaulted_GetRef();
+        Shape.Center = (LocalA + LocalB) * 0.5;
+        Shape.Rotation = FRotationMatrix::MakeFromZ(LocalB - LocalA).Rotator();
+        Shape.Length = float((LocalB - LocalA).Size());
+        Shape.Radius = float(Radius);
+        return true;
+    }
+
+    // Only add contact shapes for a hem spanning the legs. Fitted trouser
+    // legs, sleeve trim and hanging straps keep their original colliders.
+    bool HasWideHem(const TArray<FVector>& Moving, double KneeHeight, double CenterX, double Span)
+    {
+        if (Span < 1.) return false;
+        bool Left = false, Right = false;
+        for (const FVector& Point : Moving)
+        {
+            if (Point.Z >= KneeHeight) continue;
+            Left |= Point.X > CenterX + 0.55 * Span;
+            Right |= Point.X < CenterX - 0.55 * Span;
+            if (Left && Right) return true;
+        }
+        return false;
+    }
+
+    void SupportHem(USkeletalBodySetup& Setup, const FReferenceSkeleton& Rig, const TArray<FTransform>& Pose,
+        int32 Index, const TArray<FVector>& Moving, double ThighLength)
+    {
+        const FTransform& Bone = Pose[Index];
+        const FString Name = Setup.BoneName.ToString();
+        if (Name == TEXT("pelvis"))
+        {
+            // The automatic capsule can follow the skirt down to the
+            // shins. It then catches the cloth while both legs swing.
+            const FVector P = Bone.GetLocation();
+            const int32 Count = Setup.AggGeom.SphylElems.Num();
+            if (Count == 1 && Setup.AggGeom.SphylElems[0].Length > ThighLength &&
+                AddSupport(Setup, Bone, Moving, P - FVector::UpVector * (0.25 * ThighLength),
+                    P - FVector::UpVector * (0.02 * ThighLength), 0.23 * ThighLength))
+            {
+                Setup.AggGeom.SphylElems.RemoveAt(0);
+            }
+            return;
+        }
+        const FString Side = Name.Right(2);
+        if (Side != TEXT("_l") && Side != TEXT("_r")) return;
+        const auto Joint = [&](const FString& Stem)
+        {
+            return Rig.FindBoneIndex(FName(*(Stem + Side)));
+        };
+        if (Name.StartsWith(TEXT("index_01_")) || Name.StartsWith(TEXT("middle_01_")) ||
+            Name.StartsWith(TEXT("ring_01_")))
+        {
+            const FString Digit = Name.LeftChop(4);
+            const int32 Second = Joint(Digit + TEXT("02"));
+            const int32 Third = Joint(Digit + TEXT("03"));
+            if (!Pose.IsValidIndex(Second) || !Pose.IsValidIndex(Third)) return;
+            const FVector A = Bone.GetLocation();
+            const FVector B = Pose[Second].GetLocation(), C = Pose[Third].GetLocation();
+            const double Length = FVector::Dist(A, B);
+            // Overlapping finger supports form a smooth palm for the
+            // cloth to slide over instead of catching on individual tips.
+            AddSupport(Setup, Bone, Moving, A, C + (C - B).GetSafeNormal() * (0.51 * Length), 0.57 * Length);
+        }
+        if (!Name.StartsWith(TEXT("thigh_twistCor_"))) return;
+        const int32 Knee = Joint(TEXT("calf_correctiveRoot"));
+        const int32 Hip = Joint(TEXT("thigh_correctiveRoot"));
+        if (!Pose.IsValidIndex(Knee) || !Pose.IsValidIndex(Hip)) return;
+        const FVector K = Pose[Knee].GetLocation(), H = Pose[Hip].GetLocation();
+        const FVector Leg = K - H;
+        if (Name.StartsWith(TEXT("thigh_twistCor_01_")))
+        {
+            AddSupport(Setup, Bone, Moving, H + Leg * 0.17, H + Leg * 0.34, 0.20 * Leg.Size());
+        }
+        else if (Name.StartsWith(TEXT("thigh_twistCor_02_")) && Setup.AggGeom.SphylElems.Num() == 1)
+        {
+            const FVector T = Bone.GetLocation();
+            // Bridge the front of the knee (+Y on the Full Body), leaving
+            // the hollow behind it open. A concentric support can trap a
+            // panel on the first frame if a walk starts mid-stride.
+            const FVector Front = K + (T - K) * 0.32 + FVector(0., 0.08 * Leg.Size(), 0.);
+            AddSupport(Setup, Bone, Moving, Front, T, 0.92 * Setup.AggGeom.SphylElems[0].Radius);
+        }
+    }
+
     // The automatic pelvis capsule can end below the waist. Cover the gap
     // for hanging details that end near the hips. Work in the Full Body
     // reference pose (cm, Z up) and never expand through loose cloth at rest.
@@ -132,19 +230,7 @@ namespace
         for (const double Height : {0.0, 0.7 * Span})
         {
             const FVector Center = Origin + FVector(0, 0, Height);
-            const FVector A = Center - Half, B = Center + Half;
-            double DistanceSq = FMath::Square(1.22 * Span + ContactClearance);
-            for (const FVector& Point : Moving)
-                DistanceSq = FMath::Min(DistanceSq, FMath::PointDistToSegmentSquared(Point, A, B));
-            const double Radius = FMath::Sqrt(DistanceSq) - ContactClearance;
-            if (Radius < 0.1) continue;
-            const FVector LocalA = Pelvis.InverseTransformPosition(A);
-            const FVector LocalB = Pelvis.InverseTransformPosition(B);
-            FKSphylElem& Shape = Setup.AggGeom.SphylElems.AddDefaulted_GetRef();
-            Shape.Center = (LocalA + LocalB) * 0.5;
-            Shape.Rotation = FRotationMatrix::MakeFromZ(LocalB - LocalA).Rotator();
-            Shape.Length = float((LocalB - LocalA).Size());
-            Shape.Radius = float(Radius);
+            AddSupport(Setup, Pelvis, Moving, Center - Half, Center + Half, 1.22 * Span);
         }
     }
 }
@@ -198,6 +284,11 @@ FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMes
     {
         return Point.Z < Pose[Knee].GetLocation().Z;
     });
+    const int32 Hip = Rig.FindBoneIndex(TEXT("thigh_l"));
+    const double ThighLength = bLongDrape && Pose.IsValidIndex(Hip)
+        ? FVector::Dist(Pose[Knee].GetLocation(), Pose[Hip].GetLocation()) : 0.;
+    const bool bWideHem = ThighLength > 0. && Pose.IsValidIndex(Thigh) && HasWideHem(Moving,
+        Pose[Knee].GetLocation().Z, (Pose[Hip].GetLocation().X + Pose[Thigh].GetLocation().X) * 0.5, ThighLength);
     for (USkeletalBodySetup* Setup : Collider->SkeletalBodySetups)
     {
         const int32 Bone = Rig.FindBoneIndex(Setup->BoneName);
@@ -228,6 +319,8 @@ FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMes
             }
             Shape.Radius = FMath::Max(0.1f, float(FMath::Sqrt(DistanceSq)) - ContactClearance);
         }
+        if (bWideHem)
+            SupportHem(*Setup, Rig, Pose, Bone, Moving, ThighLength);
         if (!bLongDrape && Setup->BoneName == TEXT("pelvis") && Pose.IsValidIndex(Thigh))
             SupportWaist(*Setup, Pose[Bone], Pose[Thigh].GetLocation(), Moving);
         Setup->InvalidatePhysicsData();
