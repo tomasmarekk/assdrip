@@ -292,6 +292,8 @@ fn additional(report: &Value, active: &str, selected: &[String]) -> Result<Vec<V
 #[derive(Deserialize, Default)]
 pub(super) struct Selection {
     #[serde(default)]
+    pub visible_only: bool,
+    #[serde(default)]
     pub editable: bool,
     #[serde(default)]
     pub opaque: bool,
@@ -307,6 +309,7 @@ fn sizes(
     w: &Wardrobe,
     files: &[PathBuf],
     combined: bool,
+    visible_only: bool,
     stop: &AtomicBool,
 ) -> Result<Vec<Wardrobe>> {
     if files.len() > 7 || (!files.is_empty() && w.pieces.is_empty()) {
@@ -331,7 +334,10 @@ fn sizes(
                 "Choose a saved wardrobe file for each fitted size.",
             ));
         }
-        let extra = Wardrobe::open(file)?;
+        let mut extra = Wardrobe::open(file)?;
+        if visible_only {
+            extra.retain_visible();
+        }
         let index = i + 2;
         if extra
             .profile
@@ -463,7 +469,13 @@ pub(super) fn build(
         return Err(invalid("Choose an installed second preset."));
     }
     let (groups, choice) = combinations(w, active)?;
-    let sizes = sizes(w, &selection.sizes, active == Some("combined"), stop)?;
+    let sizes = sizes(
+        w,
+        &selection.sizes,
+        active == Some("combined"),
+        selection.visible_only,
+        stop,
+    )?;
     let mut jobs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut slugs = Vec::new();
@@ -643,8 +655,8 @@ mod tests {
         assert!(!selection.opaque);
         let w = Wardrobe::default();
         let stop = AtomicBool::new(false);
-        assert!(sizes(&w, &selection.sizes, true, &stop).is_err());
-        assert!(sizes(&w, &[], false, &stop)?.is_empty());
+        assert!(sizes(&w, &selection.sizes, true, false, &stop).is_err());
+        assert!(sizes(&w, &[], false, false, &stop)?.is_empty());
         Ok(())
     }
 
@@ -667,8 +679,8 @@ mod tests {
             files.push(size.save(Some(&dir.join(i.to_string())), &stop)?);
             println!("{} · {}", card.name, files.last().unwrap().display());
         }
-        assert_eq!(sizes(&w, &files, false, &stop)?.len(), 3);
-        assert!(sizes(&w, &[original], false, &stop).is_err());
+        assert_eq!(sizes(&w, &files, false, false, &stop)?.len(), 3);
+        assert!(sizes(&w, &[original], false, false, &stop).is_err());
         Ok(())
     }
     #[test]

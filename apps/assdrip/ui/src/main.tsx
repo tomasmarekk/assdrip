@@ -897,17 +897,21 @@ function App() {
             {!fitting &&
               data?.profile &&
               items.length > 1 &&
-              items.some((p) => !p.weighted) && (
+              items.some((p) => p.visible && !p.weighted) && (
                 <Button
                   size="sm"
                   variant="tertiary"
                   isDisabled={!!busy}
                   onPress={() =>
-                    void run({ type: "transferMissing", distance: 85 })
+                    void run({
+                      type: "transferMissing",
+                      distance: 85,
+                      visible_only: true,
+                    })
                   }
                 >
                   Transfer missing weights (
-                  {items.filter((p) => !p.weighted).length})
+                  {items.filter((p) => p.visible && !p.weighted).length})
                 </Button>
               )}
             {items.length > 4 && (

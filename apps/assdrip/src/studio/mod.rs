@@ -323,6 +323,8 @@ enum Action {
     },
     TransferMissing {
         distance: f64,
+        #[serde(default)]
+        visible_only: bool,
     },
     Save {
         folder: Option<PathBuf>,
@@ -352,6 +354,8 @@ enum Action {
     },
     Exchange {
         folder: PathBuf,
+        #[serde(default)]
+        visible_only: bool,
     },
     Garments {
         paths: Vec<String>,
@@ -1101,9 +1105,15 @@ impl Workspace {
                 message = author::apply(&mut w.get_mut(&id)?.scene, op, stop, &|s| task.begin(s))?;
                 w.dirty = true;
             }
-            TransferMissing { distance } => {
+            TransferMissing {
+                distance,
+                visible_only,
+            } => {
                 message = author::transfer_missing(
-                    w.pieces.iter_mut().map(|p| (p.name.as_str(), &mut p.scene)),
+                    w.pieces
+                        .iter_mut()
+                        .filter(|p| !visible_only || p.visible)
+                        .map(|p| (p.name.as_str(), &mut p.scene)),
                     distance,
                     stop,
                     progress,
@@ -1155,8 +1165,13 @@ impl Workspace {
                     selection.characters.len()
                 );
             }
-            Exchange { folder } => {
-                result = fbx::write(w, &folder, stop, progress)?;
+            Exchange {
+                folder,
+                visible_only,
+            } => {
+                result = w.export_scope(visible_only, |view| {
+                    fbx::write(view, &folder, stop, progress)
+                })?;
                 self.exported = Some(folder.join("meshes.json"));
             }
             Reconnect {
@@ -1169,7 +1184,9 @@ impl Workspace {
                 message = reconnect::from_project(w, &project, &engine, stop, task)?;
             }
             Publish { folder, selection } => {
-                result = publish::build(w, &folder, &selection, stop, progress)?;
+                result = w.export_scope(selection.visible_only, |view| {
+                    publish::build(view, &folder, &selection, stop, progress)
+                })?;
                 self.exported = Some(folder.join("Wardrobe.uproject"));
                 message = format!(
                     "Saved an independent Unreal project with {} wardrobe items. Open Wardrobe.uproject to review the fit.",
@@ -1897,8 +1914,15 @@ pub(super) fn export_wardrobe(
     sizes: Vec<PathBuf>,
     editable: bool,
     opaque: bool,
+    visible_only: bool,
 ) -> Result<()> {
-    let w = Wardrobe::open(file)?;
+    let mut w = Wardrobe::open(file)?;
+    if visible_only {
+        w.retain_visible();
+        if w.pieces.is_empty() {
+            return Err(invalid("Show a layer before exporting."));
+        }
+    }
     let active = if second == Some("--visible") {
         Some("combined")
     } else {
@@ -1920,6 +1944,7 @@ pub(super) fn export_wardrobe(
         &w,
         folder,
         &publish::Selection {
+            visible_only,
             active: active.map(str::to_owned),
             second: second.map(str::to_owned),
             wearers,
@@ -2463,7 +2488,13 @@ mod interaction_tests {
                         )?;
                         if std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str()) {
                             let path = original.wardrobe.save(Some(&path.join("Opened")), &stop)?;
-                            let again = Wardrobe::open(&path)?;
+                            let mut again = Wardrobe::open(&path)?;
+                            let folder = path.parent().unwrap().join("VisibleFBX");
+                            let report = again.export_scope(true, |view| {
+                                fbx::write(view, &folder, &stop, &task.count)
+                            })?;
+                            assert_eq!(report["meshes"].as_array().unwrap().len(), 1);
+                            assert_eq!(again.pieces.len(), 2);
                             assert_eq!(again.visible_layers().len(), 1);
                             assert!(!again.pieces[0].visible && again.pieces[1].visible);
                             assert_eq!(

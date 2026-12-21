@@ -106,10 +106,12 @@ fn main() -> eframe::Result {
     {
         let opaque = rest.first().is_some_and(|s| s == "--opaque");
         let rest = &rest[usize::from(opaque)..];
+        let visible_only = rest.first().is_some_and(|s| s == "--visible-only");
+        let rest = &rest[usize::from(visible_only)..];
         let sized = rest.first().is_some_and(|s| s == "--sizes");
         if !sized && rest.len() > 1 {
             eprintln!(
-                "Specify one preset, --visible, --all-imported or --sizes after the optional --opaque"
+                "Specify one preset, --visible, --all-imported or --sizes after the optional --opaque and --visible-only"
             );
             std::process::exit(1)
         }
@@ -128,6 +130,7 @@ fn main() -> eframe::Result {
             rest.iter().skip(1).map(PathBuf::from).collect(),
             flag == "--export-team",
             opaque,
+            visible_only,
         ) {
             eprintln!("{e}");
             std::process::exit(1)

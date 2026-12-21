@@ -1,5 +1,5 @@
 import { AssetCheckbox } from "./asset-checkbox";
-import { countLabel } from "./selection";
+import { countLabel, exportLayers } from "./selection";
 import { Button, Label, Select, ListBox, Chip } from "@heroui/react";
 import { useState } from "react";
 import { FolderOutput } from "lucide-react";
@@ -45,22 +45,24 @@ export function Publish({
   result?: Collection;
   create: () => void;
 }) {
-  const layers = session.pieces;
+  const [scope, setScope] = useState<boolean>();
+  const { layers, visible, outfits, visibleOnly, canChoose } = exportLayers(
+    session,
+    scope,
+  );
   const fabricCount = layers.filter((p) => p.movement).length;
   const missing = layers.filter((p) => !p.weighted);
   const transparent = layers.filter((p) => p.opacityReview);
   const review = JSON.stringify(transparent.map((p) => [p.id, p.revision]));
   const [approval, approve] = useState("");
   const opaque = transparent.length > 0 && approval === review;
-  const visible = layers.filter((p) => p.visible);
   const current = session.outfits[worn(session)];
-  const [active, wear] = useState(
-    current
-      ? "outfit:" + current.name
-      : visible.length > 1
-        ? "combined"
-        : (visible[0]?.id ?? "none"),
-  );
+  const initial = current
+    ? "outfit:" + current.name
+    : visible.length > 1
+      ? "combined"
+      : (visible[0]?.id ?? "none");
+  const [active, wear] = useState(initial);
   const [second, choose] = useState("none");
   const [wearers, share] = useState<string[]>([]);
   const [sizes, setSizes] = useState<string[]>([]);
@@ -78,32 +80,57 @@ export function Publish({
         size="sm"
         variant="secondary"
         isDisabled={busy}
-        onPress={() => run({ type: "transferMissing", distance: 85 })}
+        onPress={() =>
+          run({
+            type: "transferMissing",
+            distance: 85,
+            visible_only: visibleOnly,
+          })
+        }
       >
         Transfer missing weights · 85 mm
       </Button>
     </>
   );
   const selector = layers.length > 0 && (
-    <Select fullWidth value={format} onChange={(v) => setFormat(String(v))}>
-      <Label>Export format</Label>
-      <Select.Trigger>
-        <Select.Value />
-        <Select.Indicator />
-      </Select.Trigger>
-      <Select.Popover>
-        <ListBox>
-          <ListBox.Item id="native" textValue="MetaHuman wardrobe">
-            MetaHuman wardrobe
-            <ListBox.ItemIndicator />
-          </ListBox.Item>
-          <ListBox.Item id="fbx" textValue="Skeletal meshes (.fbx)">
-            Skeletal meshes (.fbx)
-            <ListBox.ItemIndicator />
-          </ListBox.Item>
-        </ListBox>
-      </Select.Popover>
-    </Select>
+    <>
+      <Select fullWidth value={format} onChange={(v) => setFormat(String(v))}>
+        <Label>Export format</Label>
+        <Select.Trigger>
+          <Select.Value />
+          <Select.Indicator />
+        </Select.Trigger>
+        <Select.Popover>
+          <ListBox>
+            <ListBox.Item id="native" textValue="MetaHuman wardrobe">
+              MetaHuman wardrobe
+              <ListBox.ItemIndicator />
+            </ListBox.Item>
+            <ListBox.Item id="fbx" textValue="Skeletal meshes (.fbx)">
+              Skeletal meshes (.fbx)
+              <ListBox.ItemIndicator />
+            </ListBox.Item>
+          </ListBox>
+        </Select.Popover>
+      </Select>
+      {canChoose && (
+        <AssetCheckbox
+          name={`Visible layers only (${visible.length} of ${session.pieces.length})`}
+          detail={
+            visibleOnly
+              ? "Skip hidden originals and outfits that use them. The same selection applies to each fitted size."
+              : "Export the full wardrobe, including hidden layers."
+          }
+          disabled={busy}
+          selected={visibleOnly}
+          onChange={(v) => {
+            setScope(v);
+            wear(initial);
+            approve("");
+          }}
+        />
+      )}
+    </>
   );
   if (result?.status === "skeletal")
     return (
@@ -205,9 +232,9 @@ export function Publish({
         {selector}
         <h3>{session.name}</h3>
         <p>
-          Save one skinned FBX per piece, including hidden layers. Each uses the
-          current fit, your painted weights and the selected body’s skeleton. No
-          motion clip is required.
+          Save one skinned FBX per selected piece. Each uses the current fit,
+          your painted weights and the selected body’s skeleton. No motion clip
+          is required.
         </p>
         <small>
           For projects without MetaHuman Creator or teams using a shared
@@ -225,7 +252,8 @@ export function Publish({
           isDisabled={busy || !!missing.length}
           onPress={async () => {
             const folder = await pick("exchange");
-            if (folder) run({ type: "exchange", folder });
+            if (folder)
+              run({ type: "exchange", folder, visible_only: visibleOnly });
           }}
         >
           <FolderOutput />
@@ -304,8 +332,8 @@ export function Publish({
         </Chip>
       </div>
       <p>
-        Build a separate Unreal project with the character and every wardrobe
-        item, including hidden layers. Your game stays unchanged.
+        Build a separate Unreal project with the character and selected items.
+        Your game stays unchanged.
       </p>
       {layers.length > 0 && (
         <Select fullWidth value={active} onChange={(v) => wear(String(v))}>
@@ -325,7 +353,7 @@ export function Publish({
                   <ListBox.ItemIndicator />
                 </ListBox.Item>
               )}
-              {session.outfits.map((o) => (
+              {outfits.map((o) => (
                 <ListBox.Item
                   key={"outfit:" + o.name}
                   id={"outfit:" + o.name}
@@ -447,7 +475,7 @@ export function Publish({
         </Select>
       )}
       {transfer}
-      {session.outfits.length > 0 && (
+      {outfits.length > 0 && (
         <p>
           Saved outfits are included as additional Wardrobe Items. Each
           combination uses the latest version of its pieces.
@@ -489,8 +517,8 @@ export function Publish({
       />
       {fabricCount > 0 && (
         <small>
-          Chaos Cloth · {fabricCount} {fabricCount === 1 ? "piece" : "pieces"} with
-          movement. Check the loose areas on a rigged character. MetaHuman
+          Chaos Cloth · {fabricCount} {fabricCount === 1 ? "piece" : "pieces"}{" "}
+          with movement. Check the loose areas on a rigged character. MetaHuman
           Creator skips cloth simulation in previews without Face DNA.
         </small>
       )}
@@ -517,6 +545,7 @@ export function Publish({
             approve("");
             run({
               type: "publish",
+              visible_only: visibleOnly,
               folder,
               editable,
               opaque,

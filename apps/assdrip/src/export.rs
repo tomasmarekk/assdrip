@@ -38,6 +38,7 @@ pub(super) fn check_materials(d: &ad_import::Draft, opaque: bool) -> Result<()> 
         .iter()
         .filter(|w| {
             !(w.starts_with("OBJ has no units")
+                || w.as_str() == ad_import::WORKING_COPY_NOTICE
                 || (opaque && w.as_str() == ad_import::ALPHA_WARNING))
         })
         .cloned()
@@ -919,6 +920,22 @@ mod tests {
         assert!(compatible(&sizes[0], &sizes[2]).is_err());
         Ok(())
     }
+    #[test]
+    fn working_copy_notice_does_not_block_staging_or_excuse_other_warnings() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let mut d = ad_import::read(&root.join("panel.glb"))?;
+        d.warnings.push(ad_import::WORKING_COPY_NOTICE.to_owned());
+        check_materials(&d, false)?;
+        d.warnings.push(ad_import::ALPHA_WARNING.to_owned());
+        assert!(check_materials(&d, false).is_err());
+        check_materials(&d, true)?;
+        d.warnings
+            .push("Missing UV0. Geometry preview only.".into());
+        assert!(check_materials(&d, true).is_err());
+        Ok(())
+    }
+
     #[test]
     fn opaque_export_requires_explicit_review_and_preserves_input_alpha() -> Result<()> {
         let root =

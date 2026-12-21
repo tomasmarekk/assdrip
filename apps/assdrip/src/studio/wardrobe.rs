@@ -117,6 +117,76 @@ impl Wardrobe {
             .find(|p| p.id == id)
             .ok_or_else(|| invalid("Select a garment."))
     }
+    // Keep source backups out of the selected export without cloning meshes,
+    // undo histories or textures. Visible combinations keep their layer order.
+    fn isolate_visible(&mut self) -> (Vec<(usize, Piece)>, Vec<outfits::Outfit>) {
+        let mut next = Vec::with_capacity(self.pieces.len());
+        let mut hidden = Vec::new();
+        let mut indices = Vec::with_capacity(self.pieces.len());
+        for (i, p) in std::mem::take(&mut self.pieces).into_iter().enumerate() {
+            indices.push(p.visible.then_some(next.len()));
+            if p.visible {
+                next.push(p);
+            } else {
+                hidden.push((i, p));
+            }
+        }
+        self.pieces = next;
+        let outfits = std::mem::take(&mut self.outfits);
+        self.outfits = outfits
+            .iter()
+            .filter_map(|o| {
+                let layers = o
+                    .layers
+                    .iter()
+                    .map(|&i| indices[i])
+                    .collect::<Option<Vec<_>>>()?;
+                Some(outfits::Outfit {
+                    name: o.name.clone(),
+                    layers,
+                })
+            })
+            .collect();
+        (hidden, outfits)
+    }
+
+    pub(super) fn retain_visible(&mut self) {
+        self.isolate_visible();
+    }
+
+    pub(super) fn export_scope<T>(
+        &mut self,
+        visible_only: bool,
+        export: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        if !visible_only {
+            return export(self);
+        }
+        if !self.pieces.iter().any(|p| p.visible) {
+            return Err(invalid("Show a layer before exporting."));
+        }
+        struct Restore<'a> {
+            wardrobe: &'a mut Wardrobe,
+            hidden: Vec<(usize, Piece)>,
+            outfits: Vec<outfits::Outfit>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                for (i, p) in self.hidden.drain(..) {
+                    self.wardrobe.pieces.insert(i, p);
+                }
+                self.wardrobe.outfits = std::mem::take(&mut self.outfits);
+            }
+        }
+        let (hidden, outfits) = self.isolate_visible();
+        let guard = Restore {
+            wardrobe: self,
+            hidden,
+            outfits,
+        };
+        export(guard.wardrobe)
+    }
+
     pub fn from_profile(p: Profile, name: String) -> Self {
         Self {
             profile: Some(Arc::new(p)),
@@ -884,6 +954,41 @@ mod tests {
     }
 
     #[test]
+    fn scoped_export_restores_layers_and_remaps_complete_outfits_even_on_error() -> Result<()> {
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut w = Wardrobe::from_profile(body, "Base".into());
+        for _ in 0..5 {
+            w.add(Scene::import(&vest(), w.profile.clone())?)?;
+        }
+        w.save_outfit("Everything")?;
+        for i in [0, 2, 4] {
+            w.pieces[i].visible = false;
+        }
+        w.save_outfit("Jacket and shirt")?;
+        let outfits = w.outfits.clone();
+        let ids = w.pieces.iter().map(|p| p.id.clone()).collect::<Vec<_>>();
+        let result: Result<()> = w.export_scope(true, |view| {
+            assert_eq!(view.pieces.len(), 2);
+            assert_eq!(view.pieces[0].id, ids[1]);
+            assert_eq!(view.pieces[1].id, ids[3]);
+            assert_eq!(view.outfits.len(), 1);
+            assert_eq!(view.outfits[0].layers, [0, 1]);
+            assert_eq!(view.outfits[0].name, "Jacket and shirt");
+            Err(invalid("Cancelled"))
+        });
+        assert!(result.is_err());
+        assert_eq!(w.outfits, outfits);
+        assert!(w.pieces.iter().map(|p| &p.id).eq(ids.iter()));
+        assert_eq!(w.visible_layers(), [1, 3]);
+        assert_eq!(w.export_scope(false, |view| Ok(view.pieces.len()))?, 5);
+        for p in &mut w.pieces {
+            p.visible = false;
+        }
+        assert!(w.export_scope(true, |_| Ok(())).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn missing_weights_apply_together_and_leave_existing_skin_intact() -> Result<()> {
         let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
         let mut w = Wardrobe::from_profile(body, "Base".into());
@@ -951,7 +1056,10 @@ mod tests {
                 path: path.into(),
             })?;
         }
-        let done = run(Action::TransferMissing { distance: 85. })?;
+        let done = run(Action::TransferMissing {
+            distance: 85.,
+            visible_only: false,
+        })?;
         assert!(
             done["pieces"]
                 .as_array()

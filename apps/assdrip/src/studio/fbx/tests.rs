@@ -36,6 +36,30 @@ fn matrix(m: ufbx::Matrix) -> DMat4 {
     ])
 }
 #[test]
+fn export_visible_leaves_the_unweighted_source_untouched() -> Result<()> {
+    let mut w = wardrobe()?;
+    let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../internal_docs/examples/fixed/data/vest.obj");
+    w.add(Scene::import(&vest, w.profile.clone())?)?;
+    w.pieces[1].visible = false;
+    let temp = tempfile::tempdir()?;
+    let stop = AtomicBool::new(false);
+    let count = AtomicUsize::new(0);
+    let result = w.export_scope(true, |v| {
+        write(v, &temp.path().join("visible"), &stop, &count)
+    })?;
+    assert_eq!(result["meshes"].as_array().unwrap().len(), 1);
+    assert_eq!(w.pieces.len(), 2);
+    assert!(!w.pieces[1].visible);
+    assert_eq!(w.pieces[1].scene.garment().unwrap().skin.bones, 0);
+    assert!(
+        w.export_scope(false, |v| write(v, &temp.path().join("all"), &stop, &count))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn binary_round_trip_preserves_bind_pose_weights_and_corners() -> Result<()> {
     let mut w = wardrobe()?;
     let blue = ad_project::edit::Finish {

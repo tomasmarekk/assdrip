@@ -1,4 +1,20 @@
-import type { Asset } from "./api";
+import type { Asset, Session } from "./api";
+
+export function exportLayers(
+  session: Pick<Session, "pieces" | "outfits">,
+  requested?: boolean,
+) {
+  const all = session.pieces;
+  const visible = all.filter((p) => p.visible);
+  const canChoose = visible.length > 0 && visible.length < all.length;
+  const visibleOnly =
+    canChoose && (requested ?? all.some((p) => !p.visible && !p.weighted));
+  const layers = visibleOnly ? visible : all;
+  const outfits = visibleOnly
+    ? session.outfits.filter((o) => o.layers.every((i) => all[i]?.visible))
+    : session.outfits;
+  return { canChoose, visibleOnly, layers, outfits, visible };
+}
 
 export function countLabel(count: number, label: string) {
   return `${count} ${label}${count === 1 ? "" : "s"}`;

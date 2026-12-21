@@ -213,7 +213,7 @@ pub(super) fn load_textures(
     let images = images(asset, files)?;
     let plan = Plan::inspect(asset, &images)?;
     if asset.doc.as_json().asset.generator.as_deref() == Some(GENERATOR) {
-        d.warn("Working copy. Check fine details, seams and textures before fitting.");
+        d.warn(crate::WORKING_COPY_NOTICE);
     }
     if plan.textures() || (!original && plan.geometry()) {
         let mut reason = Vec::new();

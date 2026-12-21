@@ -1,6 +1,34 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { countLabel, visibleSelection } from "../src/selection.ts";
+import {
+  countLabel,
+  visibleSelection,
+  exportLayers,
+} from "../src/selection.ts";
+
+test("skip hidden unweighted originals and incomplete combinations by default", () => {
+  const pieces = [
+    { visible: false, weighted: false },
+    { visible: true, weighted: true },
+    { visible: true, weighted: true },
+  ];
+  const outfits = [
+    { name: "All", layers: [0, 1, 2] },
+    { name: "Worn", layers: [1, 2] },
+  ];
+  const s = { pieces, outfits };
+  const visible = exportLayers(s);
+  assert.equal(visible.visibleOnly, true);
+  assert.deepEqual(visible.layers, pieces.slice(1));
+  assert.deepEqual(visible.outfits, [outfits[1]]);
+  assert.equal(exportLayers(s, false).layers.length, 3);
+  pieces[0].weighted = true;
+  assert.equal(exportLayers(s).visibleOnly, false);
+  assert.equal(exportLayers(s, true).visibleOnly, true);
+  pieces.forEach((p) => (p.visible = false));
+  assert.equal(exportLayers(s, true).canChoose, false);
+  assert.equal(exportLayers(s, true).visibleOnly, false);
+});
 
 const item = (path, kind = "MetaHumanWardrobeItem") => ({
   path,
