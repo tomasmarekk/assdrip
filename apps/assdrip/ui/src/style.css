@@ -463,6 +463,24 @@ small {
   color: var(--foreground);
   text-align: right;
 }
+.timeline button.counter,
+.timeline input.counter {
+  width: 90px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  font-size: 13px;
+  white-space: nowrap;
+}
+.timeline button.counter:enabled {
+  cursor: pointer;
+}
+.timeline button.counter:hover,
+.timeline input.counter {
+  background: var(--surface);
+}
+.timeline input.counter[aria-invalid="true"] {
+  outline: 1px solid var(--danger);
+}
 .timeline > small:last-child {
   min-width: 68px;
 }

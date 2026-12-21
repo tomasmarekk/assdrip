@@ -10,7 +10,7 @@ import {
 } from "@heroui/react";
 import { DetailPanel } from "./detail-panel";
 import { LayerPanel } from "./layering";
-import { shortcut } from "./session";
+import { shortcut, clipFrame } from "./session";
 import { MaterialEditor, useMaterials } from "./material-editor";
 import { placementNumber, validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
@@ -170,6 +170,64 @@ export function FabricSwitch({
     </Tooltip>
   );
 }
+function FrameCounter({
+  view,
+  value,
+  last,
+  disabled,
+}: {
+  view?: Viewport;
+  value: number | null;
+  last: number;
+  disabled: boolean;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  if (draft === null || disabled)
+    return (
+      <button
+        type="button"
+        className="counter"
+        disabled={disabled}
+        title="Go to frame"
+        aria-label={
+          value === null
+            ? "Go to frame from reference pose"
+            : "Go to frame, current frame " + value + " of " + last
+        }
+        onClick={() => setDraft(String(value ?? 0))}
+      >
+        {value === null ? "Reference" : value + " / " + last}
+      </button>
+    );
+  const target = clipFrame(draft, last);
+  return (
+    <input
+      className="counter"
+      autoFocus
+      inputMode="numeric"
+      aria-label={"Frame number, 0 to " + last}
+      aria-invalid={target === null}
+      title={"0 to " + last + " · Enter to jump · Esc to cancel"}
+      value={draft}
+      onFocus={(event) => event.currentTarget.select()}
+      onChange={(event) => setDraft(event.currentTarget.value)}
+      onBlur={() => setDraft(null)}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return;
+        if (event.key === "Escape" || event.key === "Enter") {
+          event.preventDefault();
+          event.stopPropagation();
+          if (event.key === "Enter") {
+            if (target === null) return;
+            view?.seek(target);
+          }
+          setDraft(null);
+        }
+      }}
+    />
+  );
+}
+
 export function Timeline({
   view,
   clip,
@@ -270,9 +328,17 @@ export function Timeline({
           </span>
         )}
       </div>
-      <small className="counter">
-        {time.reference ? "Reference" : frame + " / " + last}
-      </small>
+      {clip ? (
+        <FrameCounter
+          key={clip.identity}
+          view={view}
+          value={time.reference ? null : frame}
+          last={last}
+          disabled={disabled}
+        />
+      ) : (
+        <small className="counter">Reference</small>
+      )}
       <Button
         variant="ghost"
         size="sm"

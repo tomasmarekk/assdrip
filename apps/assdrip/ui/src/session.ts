@@ -12,6 +12,27 @@ export function shortcut(
   return event.code === "Key" + letter.toUpperCase();
 }
 
+// HeroUI keeps focus on a range input after scrubbing. Preserve its own
+// cursor keys while routing explicit document commands to Studio.
+export function sliderCommand(
+  e: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "key" | "code" | "isComposing">,
+  target: EventTarget | null,
+) {
+  return (
+    e.ctrlKey &&
+    !e.altKey &&
+    (target as HTMLInputElement | null)?.type === "range" &&
+    ["s", "o", "z", "y"].some((letter) => shortcut(e, letter))
+  );
+}
+
+export function clipFrame(text: string, last: number) {
+  const value = Number(text);
+  return /^\d+$/.test(text) && Number.isSafeInteger(value) && value <= last
+    ? value
+    : null;
+}
+
 // Match Workspace::apply. Ending a brush group commits the edit and
 // changes the revision, so do not finish it before a local gesture.
 export function continuesBrush(active: string, action: Action) {

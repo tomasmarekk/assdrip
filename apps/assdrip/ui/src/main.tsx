@@ -54,7 +54,13 @@ import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
 import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
-import { continuesBrush, brushRefresh, quickAction, shortcut } from "./session";
+import {
+  continuesBrush,
+  brushRefresh,
+  quickAction,
+  shortcut,
+  sliderCommand,
+} from "./session";
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
@@ -538,9 +544,11 @@ function App() {
         refs.current.fitting ||
         refs.current.panel ||
         running.current ||
-        (e.target as HTMLElement)?.closest(
+        e.isComposing ||
+        ((e.target as HTMLElement)?.closest(
           "input,textarea,select,[contenteditable=true]",
-        )
+        ) &&
+          !sliderCommand(e, e.target))
       )
         return;
       if (e.code === "Space" && !(e.target as HTMLElement)?.closest("button")) {
@@ -561,15 +569,15 @@ function App() {
       }
       if (e.key.toLowerCase() === "f") viewport.frame(refs.current.selected);
       if (e.ctrlKey) {
-        if (e.key.toLowerCase() === "s") {
+        if (shortcut(e, "s")) {
           e.preventDefault();
           void save(e.shiftKey);
         }
-        if (["z", "y"].includes(e.key.toLowerCase())) {
+        if (shortcut(e, "z") || shortcut(e, "y")) {
           e.preventDefault();
-          history(e.shiftKey || e.key.toLowerCase() === "y");
+          history(e.shiftKey || shortcut(e, "y"));
         }
-        if (e.key.toLowerCase() === "o") {
+        if (shortcut(e, "o")) {
           e.preventDefault();
           void choose("open");
         }

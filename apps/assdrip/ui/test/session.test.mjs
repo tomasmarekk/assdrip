@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { continuesBrush, brushRefresh, quickAction, shortcut } from "../src/session.ts";
+import { continuesBrush, brushRefresh, quickAction, shortcut, sliderCommand, clipFrame } from "../src/session.ts";
 
 test("Windows letter shortcuts work without a scan code or during layout changes", () => {
   const match = (key, code, isComposing = false) =>
@@ -11,6 +11,25 @@ test("Windows letter shortcuts work without a scan code or during layout changes
   assert.ok(!match("v", "KeyV", true));
   assert.ok(!match("x", "KeyV"));
   assert.ok(!match("Dead", ""));
+});
+
+test("scrubbing keeps document shortcuts without stealing text edits or slider keys", () => {
+  const key = { ctrlKey: true, altKey: false, key: "s", code: "", isComposing: false };
+  const range = { type: "range" };
+  for (const letter of ["s", "S", "O", "z", "y"])
+    assert.equal(sliderCommand({ ...key, key: letter }, range), true);
+  assert.equal(sliderCommand({ ...key, key: "Unidentified", code: "KeyZ" }, range), true);
+  for (const type of ["number", "text", "search", "textarea"])
+    assert.equal(sliderCommand(key, { type }), false);
+  for (const changes of [{ key: "Home" }, { key: "ArrowLeft" }, { ctrlKey: false }, { altKey: true }, { isComposing: true }])
+    assert.equal(sliderCommand({ ...key, ...changes }, range), false);
+});
+
+test("frame entry accepts exact indices only and never wraps to a different pose", () => {
+  for (const n of [0, 170, 202, 847]) assert.equal(clipFrame(String(n), 847), n);
+  assert.equal(clipFrame("0", 0), 0);
+  for (const text of ["", " ", "-1", "3e2", "1.5", "848", "0x12"])
+    assert.equal(clipFrame(text, 847), null);
 });
 
 test("only active movement strokes can reuse a surface during painting", () => {
