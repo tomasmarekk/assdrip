@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import * as T from "three";
 import {
   placementMatrix,
+  placementNumber,
   readPivot,
   validPlacement,
 } from "../src/placement.ts";
@@ -32,6 +33,50 @@ test("a drag preserves the off-axis source pivot and converts metres to millimet
     ) < 1e-8,
   );
   assert.deepEqual(next.degrees, initial.degrees);
+});
+test("a released surface drag reproduces the visible millimetres and preserves precise unedited values", () => {
+  const original = {
+    ...initial,
+    translation_mm: [0, 0, 0],
+    scale: 0.0000123456789,
+  };
+  const p = new T.Object3D();
+  p.position.copy(anchor).applyMatrix4(placementMatrix(original));
+  p.position.add(
+    new T.Vector3(
+      5.933101121409436,
+      11.82356648113705,
+      -1.0050031508984603,
+    ).multiplyScalar(0.001),
+  );
+  const result = readPivot(original, p, anchor, "translate", false, true);
+  assert.deepEqual(result.translation_mm, [5.9331, 11.82357, -1.005]);
+  assert.equal(result.scale, original.scale);
+  assert.equal(placementNumber(-0.0000001), 0);
+});
+test("rounding a scale or rotation on release keeps even a distant pivot in place", () => {
+  for (const [mode, uniform] of [
+    ["rotate", false],
+    ["scale", true],
+    ["scale", false],
+  ]) {
+    const far = new T.Vector3(3425, -1450, 5600);
+    const p = makePivot();
+    p.position.copy(far).applyMatrix4(world);
+    if (mode === "rotate") p.rotateX(0.1528469);
+    else if (uniform) p.scale.multiplyScalar(0.00001234567891);
+    else p.scale.y *= 1.143219678987;
+    const result = readPivot(initial, p, far, mode, uniform, true);
+    assert.ok(validPlacement(result));
+    assert.ok(
+      far.clone().applyMatrix4(placementMatrix(result)).distanceTo(p.position) <
+        1e-8,
+    );
+    for (const n of [...result.translation_mm, ...result.degrees])
+      assert.equal(n, placementNumber(n));
+    for (const n of [result.scale, ...result.factors])
+      assert.equal(n, placementNumber(n, true));
+  }
 });
 test("rotation and axis scale retain the garment centre with mixed XYZ angles", () => {
   for (const mode of ["scale", "rotate"]) {

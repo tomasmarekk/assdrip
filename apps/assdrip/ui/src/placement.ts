@@ -21,6 +21,13 @@ export function validPlacement(p: Placement) {
   );
 }
 
+// The value shown in Exact values must reproduce the accepted fit. Keep
+// relative precision for tiny unit conversions, e.g. a model in millimetres.
+export function placementNumber(n: number, scale = false) {
+  const value = Number(scale ? n.toPrecision(8) : n.toFixed(5));
+  return value === 0 ? 0 : value;
+}
+
 // Rust places original points about the world origin. Drag handles instead
 // operate about a point in the garment, even for an off-centre source file.
 export function readPivot(
@@ -29,6 +36,7 @@ export function readPivot(
   anchor: T.Vector3,
   mode: Mode,
   uniform: boolean,
+  release = false,
 ) {
   const next = structuredClone(start);
   if (mode === "rotate") {
@@ -42,6 +50,19 @@ export function readPivot(
     if (uniform) next.scale = pivot.scale.x / (start.factors?.[0] ?? 1);
     else next.factors = pivot.scale.clone().divideScalar(start.scale).toArray();
   }
+  // Resolve the centre offset *after* rounding the edited rotation or
+  // scale. This preserves the pivot on large off-centre imports.
+  if (release && mode === "rotate")
+    next.degrees = next.degrees.map((n) => placementNumber(n)) as Triple;
+  if (release && mode === "scale") {
+    if (uniform) next.scale = placementNumber(next.scale, true);
+    else if (next.factors)
+      next.factors = next.factors.map((n, i) =>
+        Math.abs(n - (start.factors?.[i] ?? 1)) < 1e-12
+          ? (start.factors?.[i] ?? 1)
+          : placementNumber(n, true),
+      ) as Triple;
+  }
   next.translation_mm = [0, 0, 0];
   const offset = anchor.clone().applyMatrix4(placementMatrix(next));
   next.translation_mm = pivot.position
@@ -49,5 +70,11 @@ export function readPivot(
     .sub(offset)
     .multiplyScalar(1000)
     .toArray();
+  if (release)
+    next.translation_mm = next.translation_mm.map((n, i) =>
+      Math.abs(n - start.translation_mm[i]) < 1e-9
+        ? start.translation_mm[i]
+        : placementNumber(n),
+    ) as Triple;
   return next;
 }

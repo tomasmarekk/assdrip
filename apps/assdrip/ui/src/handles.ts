@@ -152,17 +152,28 @@ export function handles(
     cancelAnimationFrame(pending);
     pending = 0;
     const id = active;
+    const released =
+      cancel || !changed
+        ? start
+        : readPivot(
+            start,
+            pivot,
+            anchor,
+            mode,
+            !!control.axis?.includes("XYZ"),
+            true,
+          );
     active = undefined;
     control.pointerUp(null);
     canvas.style.removeProperty("cursor");
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
-    if (cancel || !changed) {
+    if (cancel || !changed || !validPlacement(released)) {
       update(start);
       preview(start);
     } else {
-      update(value);
-      preview(value);
-      commit(value);
+      update(released);
+      preview(released);
+      commit(released);
     }
   }
   function up(e: PointerEvent) {

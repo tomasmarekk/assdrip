@@ -819,6 +819,7 @@ export function Fitting({
                             >
                               <Label>{axis}</Label>
                               <Decimal
+                                scale={field === "factors"}
                                 value={shown[field]?.[i] ?? 1}
                                 change={(v) => {
                                   const p = structuredClone(placement);
@@ -836,6 +837,7 @@ export function Fitting({
                     <small>Uniform scale</small>
                     <TextField className="mini" aria-label="Scale">
                       <Decimal
+                        scale
                         value={shown.scale}
                         change={(scale) => change({ ...placement, scale })}
                       />

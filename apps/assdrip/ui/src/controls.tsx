@@ -10,7 +10,7 @@ import {
 } from "@heroui/react";
 import { LayerPanel } from "./layering";
 import { MaterialEditor, useMaterials } from "./material-editor";
-import { validPlacement, type Mode } from "./placement";
+import { placementNumber, validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
 import {
   Move3D,
@@ -282,24 +282,24 @@ export function Timeline({
     </footer>
   );
 }
-function displayValue(value: number) {
-  return String(Number(value.toFixed(5)));
-}
 export function Decimal({
   value,
   change,
+  scale = false,
 }: {
   value: number;
   change: (n: number) => void;
+  scale?: boolean;
 }) {
-  const [text, set] = useState(displayValue(value));
+  const displayed = String(placementNumber(value, scale));
+  const [text, set] = useState(displayed);
   useEffect(() => {
     set((previous) =>
       previous.trim() && Number(previous.replace(",", ".")) === value
         ? previous
-        : displayValue(value),
+        : displayed,
     );
-  }, [value]);
+  }, [displayed, value]);
   return (
     <Input
       inputMode="decimal"
@@ -311,7 +311,7 @@ export function Decimal({
         if (v.trim() && Number.isFinite(Number(v.replace(",", "."))))
           change(Number(v.replace(",", ".")));
       }}
-      onBlur={() => set(displayValue(value))}
+      onBlur={() => set(displayed)}
     />
   );
 }
@@ -592,6 +592,7 @@ export function Inspector({
                           >
                             <Label>{axis}</Label>
                             <Decimal
+                              scale={field === "factors"}
                               value={placement[field]?.[i] ?? 1}
                               change={(v) => {
                                 const next = structuredClone(placement);
@@ -609,6 +610,7 @@ export function Inspector({
                   <small>Uniform scale</small>
                   <TextField className="mini" aria-label="Scale">
                     <Decimal
+                      scale
                       value={placement.scale}
                       change={(scale) => setPlacement({ ...placement, scale })}
                     />

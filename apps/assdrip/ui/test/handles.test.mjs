@@ -81,10 +81,16 @@ test("grabbing visible cloth moves in the view plane and commits only on release
   fire("pointermove", { clientX: 440, clientY: 430 });
   assert.equal(calls.length, 0);
   assert.ok(mesh.matrix.elements[12] > 0);
+  const [x, y, z] = mesh.matrix.elements.slice(12, 15).map((n) => n * 1000);
+  assert.ok(Math.abs(x - 2 * y) < 1e-8 && y > 0 && Math.abs(z) < 1e-8);
   fire("pointerup");
   assert.equal(calls.length, 1);
-  const [x, y, z] = calls[0].translation_mm;
-  assert.ok(Math.abs(x - 2 * y) < 1e-8 && y > 0 && Math.abs(z) < 1e-8);
+  const visible = [x, y, z].map((n) => Number(n.toFixed(5)) || 0);
+  assert.deepEqual(calls[0].translation_mm, visible);
+  for (let i = 0; i < 3; i++)
+    assert.ok(
+      Math.abs(mesh.matrix.elements[12 + i] * 1000 - visible[i]) < 1e-8,
+    );
   assert.equal(canvas.hasPointerCapture(1), false);
   assert.equal(tool.dragging(), false);
 });
