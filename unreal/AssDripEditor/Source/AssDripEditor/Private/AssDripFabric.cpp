@@ -84,7 +84,7 @@ namespace
         const auto Collection = MakeShared<FManagedArrayCollection>(Input->GetValue(Context, FManagedArrayCollection()));
         FCollectionClothConstFacade Cloth(Collection);
         if (!Cloth.IsValid()) return false;
-    const auto Positions = bRender ? Cloth.GetRenderPosition() : Cloth.GetSimPosition3D();
+        const auto Positions = bRender ? Cloth.GetRenderPosition() : Cloth.GetSimPosition3D();
         TArray<float> Weights;
         Weights.Reserve(Positions.Num());
         int32 Free = 0;
@@ -252,6 +252,119 @@ FString UAssDripCapture::BindFabric(USkinnedAsset* Asset, UStaticMesh* Garment, 
     if (!PaintNode(Graph->FindBaseNode(TEXT("Attachment")).Get(), Cloth, Paint, true))
         return TEXT("Could not map garment weights to the render mesh");
     return FString();
+}
+
+// Obtain indices after the native importer has welded corners and removed
+// degenerate faces. A dangling panel can have no fixed points of its own
+// even though it overlaps a second panel that is attached to the rig.
+FString UAssDripCapture::FabricSeams(USkinnedAsset* Asset)
+{
+    UChaosClothAsset* Cloth = Cast<UChaosClothAsset>(Asset);
+    if (!IsInGameThread() || !Cloth || !Cloth->GetDataflow() ||
+        !Cloth->GetPathName().StartsWith(TEXT("/Game/AssDrip/Builds/")) ||
+        FPackageName::DoesPackageExist(Cloth->GetPackage()->GetName())) return TEXT("Expected a new cloth asset");
+    const auto Graph = Cloth->GetDataflow()->GetDataflow();
+    if (!Graph) return TEXT("Missing cloth dataflow");
+    const auto Mapping = Graph->FindBaseNode(TEXT("Mapping"));
+    FDataflowInput* Input = Mapping ? Mapping->FindInput(FName(TEXT("Collection"))) : nullptr;
+    if (!Input) return TEXT("Missing garment mapping");
+    FEngineContext Context(Cloth);
+    const auto Collection = MakeShared<FManagedArrayCollection>(Input->GetValue(Context, FManagedArrayCollection()));
+    FCollectionClothConstFacade Surface(Collection);
+    if (!Surface.IsValid()) return TEXT("Invalid cloth collection");
+    const auto Points = Surface.GetSimPosition3D();
+    const auto Travel = Surface.GetWeightMap(TEXT("MaxDistance"));
+    const int32 Count = Points.Num();
+    if (!Count || Count > 65536 || Travel.Num() != Count) return TEXT("Missing simulation weights");
+
+    TArray<int32> Parent;
+    Parent.Reserve(Count);
+    for (int32 I = 0; I < Count; ++I) Parent.Add(I);
+    auto Root = [&Parent](int32 I)
+    {
+        while (Parent[I] != I)
+        {
+            Parent[I] = Parent[Parent[I]];
+            I = Parent[I];
+        }
+        return I;
+    };
+    for (const FIntVector3& Face : Surface.GetSimIndices3D())
+    {
+        if (!Points.IsValidIndex(Face.X) || !Points.IsValidIndex(Face.Y) || !Points.IsValidIndex(Face.Z))
+            return TEXT("Invalid simulation face");
+        const int32 A = Root(Face.X);
+        Parent[Root(Face.Y)] = A;
+        Parent[Root(Face.Z)] = A;
+    }
+    TArray<float> Low, High;
+    Low.Init(1.f, Count);
+    High.Init(0.f, Count);
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const int32 Part = Root(I);
+        Parent[I] = Part;
+        Low[Part] = FMath::Min(Low[Part], Travel[I]);
+        High[Part] = FMath::Max(High[Part], Travel[I]);
+    }
+
+    // Work in cm. Look for an overlap only at the supported end of a
+    // gradient. Skip isolated hardware, straps that already have a pin,
+    // unrelated solid surfaces and fully released uniform selections.
+    constexpr float Reach = 2.8f;
+    auto Cell = [](const FVector3f& P)
+    {
+        return FIntVector(FMath::FloorToInt(P.X / Reach), FMath::FloorToInt(P.Y / Reach),
+                          FMath::FloorToInt(P.Z / Reach));
+    };
+    TMultiMap<FIntVector, int32> Cells;
+    for (int32 I = 0; I < Count; ++I)
+        if (Low[Parent[I]] == 0.f && Travel[I] > 0.f && Travel[I] < 0.63f)
+            Cells.Add(Cell(Points[I]), I);
+
+    FString Result(TEXT("["));
+    int32 NumLinks = 0;
+    int32 Comparisons = 0;
+    for (int32 I = 0; I < Count; ++I)
+    {
+        const int32 Part = Parent[I];
+        if (Low[Part] <= 0.f || High[Part] < 0.5f || Travel[I] > 0.48f) continue;
+        const FIntVector Base = Cell(Points[I]);
+        float Best = Reach * Reach;
+        int32 Match = INDEX_NONE;
+        for (int32 X = -1; X <= 1; ++X)
+        for (int32 Y = -1; Y <= 1; ++Y)
+        for (int32 Z = -1; Z <= 1; ++Z)
+        {
+            const FIntVector Key = Base + FIntVector(X, Y, Z);
+            for (auto It = Cells.CreateConstKeyIterator(Key); It; ++It)
+            {
+                if (++Comparisons > 16000000) return TEXT("Too many coincident panels. Simplify the garment.");
+                const int32 J = It.Value();
+                const float Sq = FVector3f::DistSquared(Points[I], Points[J]);
+                if (Sq < Best && FMath::Abs(Travel[I] - Travel[J]) < 0.15f)
+                {
+                    Best = Sq;
+                    Match = J;
+                }
+            }
+        }
+        if (Match == INDEX_NONE) continue;
+        if (NumLinks++) Result += TEXT(",");
+        Result += FString::Printf(TEXT("[%d,%d,%.8f]"), I, Match, FMath::Sqrt(Best));
+    }
+    Result += TEXT("]");
+    if (NumLinks)
+    {
+        const auto Defaults = Graph->FindBaseNode(TEXT("FabricConfig"));
+        if (!Defaults || Defaults->GetType() != TEXT("FChaosClothAssetSimulationDefaultConfigNode"))
+            return TEXT("Missing cloth defaults");
+        auto* Config = static_cast<FChaosClothAssetSimulationDefaultConfigNode*>(Defaults.Get());
+        if (!Config->SimulationConfig) return TEXT("Missing collision properties");
+        Config->SimulationConfig->FrictionCoefficient = 0.2f;
+        Config->Invalidate();
+    }
+    return Result;
 }
 
 FString UAssDripCapture::InspectFabric(USkinnedAsset* Asset)

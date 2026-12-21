@@ -324,7 +324,9 @@ fn stage_checked(
             return Err(Error::new("AD_CAPABILITY", capability));
         }
     }
-    if !s.layout.movement.is_empty() && probe["adapter_version"] != "1.3.0" {
+    if !s.layout.movement.is_empty()
+        && !matches!(probe["adapter_version"].as_str(), Some("1.3.0" | "1.3.1"))
+    {
         return Err(Error::new(
             "AD_FABRIC",
             "Fabric needs AssDripEditor 1.3. Install the bundled plugin and check the project again.",
@@ -347,7 +349,7 @@ fn stage_checked(
     if sizes.len() > 1
         && !matches!(
             probe["adapter_version"].as_str(),
-            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0")
+            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0" | "1.3.1")
         )
     {
         return Err(Error::new(

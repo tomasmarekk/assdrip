@@ -292,7 +292,8 @@ impl Job {
             "Each size needs a clip",
         )?;
         require(
-            self.meta.get("fabric").is_none() || probe["adapter_version"] == "1.3.0",
+            self.meta.get("fabric").is_none()
+                || matches!(probe["adapter_version"].as_str(), Some("1.3.0" | "1.3.1")),
             "AD_FABRIC",
             "Movement maps require the AssDripEditor 1.3 plugin",
         )?;

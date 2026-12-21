@@ -423,6 +423,31 @@ def cloth_graph(trial, size):
     if fabric:
         reason = unreal.AssDripCapture.bind_fabric(asset, size["static"], size["movement"])
         require(not reason, reason)
+        links = unreal.AssDripCapture.fabric_seams(asset)
+        require(links.startswith("["), links)
+        pairs = json.loads(links)
+        if pairs:
+            # Use UE constraints rather than stitching triangles into the
+            # source mesh. Extra faces can break the native weight transfer.
+            spring = df.add_node(graph, "", "FChaosClothAssetSimulationClothVertexSpringConfigNode",
+                                 "PanelSeams", unreal.Vector2D(-840, 350)).path
+            df.remove_link(graph, "Drape.Collection", "Mapping.Collection")
+            df.add_link(graph, "Drape.Collection", spring + ".Collection")
+            df.add_link(graph, spring + ".Collection", "Mapping.Collection")
+            df.set_node_properties(graph, spring, {
+                "ConstraintVertices":"(" + ",".join(f"(X={a},Y={b})" for a,b,_ in pairs) + ")",
+                "RestLengths":"(" + ",".join(str(d) for _,_,d in pairs) + ")",
+                "VertexSpringExtensionStiffness":"(X=5000,Y=5000)",
+                "VertexSpringCompressionStiffness":"(X=250,Y=250)",
+                "VertexSpringDamping":"(X=5,Y=5)"})
+            # Let the hem travel across the stride while the springs keep
+            # its top attached. Independently pinned cords retain their limits.
+            df.set_node_properties(graph, "Constraint", {
+                "MaxDistance":'(Low=0,High=35,WeightMap="MaxDistance")'})
+            df.set_node_properties(graph, "Drape", {
+                "AnimDriveStiffness":'(Low=0.54,High=0.32,WeightMap="MaxDistance")',
+                "AnimDriveDamping":'(Low=0.53,High=0.53,WeightMap="MaxDistance")'})
+            unreal.log(f"AssDrip created {len(pairs)} panel springs for {asset.get_name()}")
     return graph
 
 
@@ -580,7 +605,7 @@ def _result(trial, state, summary, code, message):
     result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
     checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
     checks.update(profile_match="pass",mask="not_run" if "mask" in job else "not_applicable",lod="not_applicable")
-    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.3.0",
+    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.3.1",
                   status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
                   issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])
     bridge._write(output,result)

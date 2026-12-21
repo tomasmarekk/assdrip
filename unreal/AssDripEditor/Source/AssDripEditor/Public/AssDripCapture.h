@@ -48,6 +48,10 @@ public:
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString BindFabric(USkinnedAsset* Asset, UStaticMesh* Garment, const TArray<uint8>& Movement);
 
+    /** Pairs of native simulation indices and their undeformed separation in cm. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString FabricSeams(USkinnedAsset* Asset);
+
     /** Report simulation and render captures for a generated cloth asset. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString InspectFabric(USkinnedAsset* Asset);
