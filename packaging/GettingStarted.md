@@ -15,6 +15,14 @@ This local preview includes the native desktop app and its matching Unreal Edito
 
 For a large collection, position each piece first. **Transfer missing weights** uses an 85 mm search distance for every unweighted layer. If one transfer fails, none of the new weights are applied. Previously weighted pieces stay unchanged. Adjust individual layers in the Inspector if a piece needs a different range.
 
+## Reuse a garment
+
+Select a visible layer. Open **My garments** with **G**, choose **Save copy**, enter a name and category, then press **Save to library**. The local library stores a separate copy with the original mesh and materials, plus the fit, weights and cloth selections for weighted garments. The project file and other layers stay unchanged. Each saved fit includes its reference body, so allow space for that data on this PC.
+
+Search by name or character and filter by category. The heart adds a favorite. Archive hides a card on this device. Choose **Archive** and click **Restore** to show it again. Archiving keeps the files on disk.
+
+Click **Wear** to add a separate outer layer. On a different Full Body character **Fit & wear** reshapes a saved fit when the surface topology and skeleton order match. Review areas around the shoulders, hips and trim on your target character in motion. For a different cut or an incompatible character use the sliders on the card to start again from the original mesh. Unweighted meshes open in guided setup. Press **G** again to return to the inspector.
+
 ## Brush edits
 
 Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.

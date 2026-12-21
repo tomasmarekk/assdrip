@@ -15,11 +15,16 @@ export function LayerThumb({
   const [image, set] = useState<string>();
   useEffect(() => {
     if (!ready || !view || !piece.visible) return;
+    let active = true;
     const frame = requestAnimationFrame(() => {
-      const next = view.thumbnail(piece.id);
-      if (next) set(next);
+      void view.thumbnail(piece.id)?.then((next) => {
+        if (active && next) set(next);
+      });
     });
-    return () => cancelAnimationFrame(frame);
+    return () => {
+      active = false;
+      cancelAnimationFrame(frame);
+    };
   }, [view, piece.id, piece.revision, piece.visible, ready]);
   return image ? <img src={image} alt="" className="thumb" /> : <Shirt />;
 }

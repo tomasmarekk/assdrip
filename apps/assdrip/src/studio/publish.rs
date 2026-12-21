@@ -663,7 +663,7 @@ mod tests {
         for (i, t) in targets.iter().enumerate() {
             let (lib, card) = library::lookup(&t.hash)?;
             let mut size = Wardrobe::open(&original)?;
-            size.switch(catalog::reopen(&lib, &card)?, card.name.clone(), 85., &stop)?;
+            size.switch(catalog::reopen(&lib, &card)?, card.name.clone(), &stop)?;
             files.push(size.save(Some(&dir.join(i.to_string())), &stop)?);
             println!("{} · {}", card.name, files.last().unwrap().display());
         }

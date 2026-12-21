@@ -345,7 +345,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
       })
         .then((data) => show(new Float32Array(data)))
         .catch((e) => show(points, String(e)));
-    }, 260);
+    }, 90);
     return () => {
       active = false;
       clearTimeout(timer);

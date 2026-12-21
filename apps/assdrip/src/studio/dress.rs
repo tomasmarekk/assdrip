@@ -679,6 +679,30 @@ pub(super) fn resize(
         if check.crossings == 0 {
             break;
         }
+        if step == 0 {
+            // Different shoulder slope or neck height cannot be corrected
+            // by widening the whole dress. Project the upper fabric locally
+            // and keep the original affine drape below the waist.
+            let mut projected = next.clone();
+            let target = contour::Target {
+                cut: None,
+                torso: Some(&b.torso),
+                locked: &[],
+                gap: 0.003,
+                pull: 0.,
+            };
+            contour::conform(to, mesh, &mut projected, target, stop)?;
+            if contour::preserve_trim(mesh, &mut projected, stop)?
+                && scan
+                    .measure(to.body.positions.clone(), projected.clone(), stop)
+                    .map_err(author::failure)?
+                    .crossings
+                    == 0
+            {
+                next = projected;
+                break;
+            }
+        }
         if step == 3 {
             return Err(invalid(format!(
                 "{} body crossings after resizing. Kept the original wardrobe.",

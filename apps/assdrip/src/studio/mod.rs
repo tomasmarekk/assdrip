@@ -1,3 +1,4 @@
+mod closet;
 pub(crate) mod contour;
 mod creator;
 pub(crate) mod dress;
@@ -133,13 +134,19 @@ enum Action {
     Add {
         path: PathBuf,
     },
+    SaveToLibrary {
+        layer: closet::CopyLayer,
+    },
+    TryOn {
+        key: String,
+        source: bool,
+    },
     New {
         hash: String,
         name: String,
     },
     Switch {
         hash: String,
-        distance: f64,
     },
     Motion {
         path: PathBuf,
@@ -335,6 +342,8 @@ impl Workspace {
                 | Solo { .. }
                 | Wear { .. }
                 | SaveOutfit { .. }
+                | SaveToLibrary { .. }
+                | TryOn { .. }
                 | ForgetOutfit { .. }
                 | Remove { .. }
         ) {
@@ -378,7 +387,6 @@ impl Workspace {
                             .ok_or_else(|| invalid("Missing character profile."))?,
                         next.clip,
                         next.name,
-                        85.,
                         stop,
                     )?;
                 } else {
@@ -464,12 +472,7 @@ impl Workspace {
                             c.name != "Ada",
                         )
                     }) {
-                        w.switch(
-                            catalog::reopen(library, card)?,
-                            card.name.clone(),
-                            60.,
-                            stop,
-                        )?;
+                        w.switch(catalog::reopen(library, card)?, card.name.clone(), stop)?;
                         w.dirty = false;
                     } else if let Some(installation) = creator::find_engine("5.9")
                         && bundle::compatible(&installation)
@@ -482,6 +485,24 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            SaveToLibrary { layer } => {
+                task.begin("Saving a copy to My garments");
+                result = json!(closet::save(
+                    &library.with_file_name("Garments"),
+                    w,
+                    layer,
+                    stop
+                )?);
+                message = "Saved to My garments.".into();
+            }
+            TryOn { key, source } => {
+                task.begin(if source {
+                    "Opening the original garment"
+                } else {
+                    "Dressing your character"
+                });
+                closet::wear(&library.with_file_name("Garments"), w, &key, source, stop)?;
+            }
             Add { path } => {
                 let scene = if Scene::is_garment(&path) {
                     Scene::import(&path, w.profile.clone())?
@@ -502,11 +523,8 @@ impl Workspace {
                 next.dirty = true;
                 *w = next;
             }
-            Switch { hash, distance } => {
+            Switch { hash } => {
                 let (library, card) = library::lookup(&hash)?;
-                if !(1.0..=300.0).contains(&distance) {
-                    return Err(invalid("Choose a transfer range from 1 to 300 mm."));
-                }
                 let label =
                     ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json"))
                         .ok()
@@ -514,7 +532,6 @@ impl Workspace {
                 w.switch(
                     catalog::reopen(&library, &card)?,
                     label.unwrap_or(card.name),
-                    distance,
                     stop,
                 )?;
             }
@@ -1165,6 +1182,8 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             dispatch,
             pick,
             scene_data,
+            closet::garment_library,
+            closet::garment_thumbnail,
             proximity::body_distances,
             dress_preview,
             layering::layer_preview,

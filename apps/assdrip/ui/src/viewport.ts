@@ -85,14 +85,28 @@ export class Viewport {
   private visibility = true;
   private wire = false;
   private generation = 0;
-  private thumbnails = new WeakMap<T.BufferGeometry, string>();
+  private thumbnails = new WeakMap<
+    T.BufferGeometry,
+    Promise<string | undefined>
+  >();
   thumbnail(id: string) {
     const layer = this.layers.get(id);
     if (!layer) return;
     const geo = layer.mesh.geometry;
     const cached = this.thumbnails.get(geo);
     if (cached) return cached;
-    const size = 96,
+    const pending = this.captureThumbnail(id).catch(() => {
+      this.thumbnails.delete(geo);
+      return undefined;
+    });
+    this.thumbnails.set(geo, pending);
+    return pending;
+  }
+  private async captureThumbnail(id: string) {
+    const layer = this.layers.get(id);
+    if (!layer) return;
+    const geo = layer.mesh.geometry;
+    const size = 192,
       canvas = document.createElement("canvas");
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
@@ -134,22 +148,35 @@ export class Viewport {
     );
     const old = this.renderer.getRenderTarget();
     try {
-      this.renderer.setRenderTarget(target);
-      this.renderer.render(scene, camera);
       const pixels = new Uint8Array(size * size * 4),
         img = ctx.createImageData(size, size);
-      this.renderer.readRenderTargetPixels(target, 0, 0, size, size, pixels);
+      // Issue the copy now, then release the canvas immediately. A later
+      // frame can render while the GPU finishes copying this small texture.
+      let copy;
+      try {
+        this.renderer.setRenderTarget(target);
+        this.renderer.render(scene, camera);
+        copy = this.renderer.readRenderTargetPixelsAsync(
+          target,
+          0,
+          0,
+          size,
+          size,
+          pixels,
+        );
+      } finally {
+        this.renderer.setRenderTarget(old);
+      }
+      await copy;
+      if (this.disposed) return;
       for (let i = 0; i < size; i++)
         img.data.set(
           pixels.subarray(i * size * 4, (i + 1) * size * 4),
           (size - 1 - i) * size * 4,
         );
       ctx.putImageData(img, 0, 0);
-      const src = canvas.toDataURL();
-      this.thumbnails.set(geo, src);
-      return src;
+      return canvas.toDataURL();
     } finally {
-      this.renderer.setRenderTarget(old);
       target.dispose();
       materials.forEach((m) => m.dispose());
     }

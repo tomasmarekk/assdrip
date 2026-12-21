@@ -155,13 +155,7 @@ impl Wardrobe {
         self.dirty = true;
         Ok(())
     }
-    pub fn switch(
-        &mut self,
-        p: Profile,
-        name: String,
-        distance: f64,
-        stop: &AtomicBool,
-    ) -> Result<()> {
+    pub fn switch(&mut self, p: Profile, name: String, stop: &AtomicBool) -> Result<()> {
         if self.profile.as_ref().is_some_and(|old| old.hash == p.hash) {
             return Ok(());
         }
@@ -174,7 +168,7 @@ impl Wardrobe {
             .or(entries.first())
             .map(|e| load_clip(&e.path, &p).map(Arc::new))
             .transpose()?;
-        self.refit_to(Arc::new(p), clip, name, distance, stop)
+        self.refit_to(Arc::new(p), clip, name, stop)
     }
 
     pub fn refit_to(
@@ -182,7 +176,6 @@ impl Wardrobe {
         profile: Arc<Profile>,
         clip: Option<Arc<Clip>>,
         name: String,
-        distance: f64,
         stop: &AtomicBool,
     ) -> Result<()> {
         let mut layouts = Vec::new();
@@ -210,8 +203,6 @@ impl Wardrobe {
                             "Different body topology or bone order. The current wardrobe is unchanged.",
                         ));
                     }
-                    snap.profile = Some(profile.clone());
-                    snap.clip = clip.clone();
                     let fitted = snap.layout.solved.as_mut().unwrap();
                     if dress::flared(&piece.edit().draft.mesh.positions)
                         && dress::flared(&fitted.0.positions)
@@ -224,14 +215,13 @@ impl Wardrobe {
                             stop,
                         )
                     } else {
-                        author::fit_size(
-                            piece.edit().draft.clone(),
+                        contour::resize(
                             &surface,
-                            &mut snap,
-                            distance,
+                            &profile,
+                            Arc::make_mut(&mut fitted.0),
+                            &piece.edit().draft.mesh,
                             stop,
                         )
-                        .map(|_| ())
                     }
                     .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
                 } else {
@@ -408,6 +398,32 @@ impl Wardrobe {
         folder: Option<&Path>,
         stop: &AtomicBool,
     ) -> Result<(PathBuf, String)> {
+        self.write_selection(folder, stop, None)
+    }
+
+    // A library entry is a normal one-layer wardrobe. Keep the source profile
+    // for resizing, but never carry another project's clip, skin or outfits.
+    pub(super) fn write_layer(
+        &self,
+        folder: &Path,
+        stop: &AtomicBool,
+        piece: &Piece,
+    ) -> Result<(PathBuf, String)> {
+        self.write_selection(Some(folder), stop, Some(piece))
+    }
+
+    fn write_selection(
+        &self,
+        folder: Option<&Path>,
+        stop: &AtomicBool,
+        only: Option<&Piece>,
+    ) -> Result<(PathBuf, String)> {
+        let pieces = only.map_or(self.pieces.as_slice(), std::slice::from_ref);
+        let outfits = if only.is_some() {
+            &[][..]
+        } else {
+            self.outfits.as_slice()
+        };
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Save cancelled."));
         }
@@ -429,7 +445,7 @@ impl Wardrobe {
             .prefix("writing-")
             .tempdir_in(root)?;
         let mut rows = vec![];
-        for (i, piece) in self.pieces.iter().enumerate() {
+        for (i, piece) in pieces.iter().enumerate() {
             if stop.load(Ordering::Relaxed) {
                 return Err(invalid("Save cancelled."));
             }
@@ -437,7 +453,11 @@ impl Wardrobe {
                 .scene
                 .snapshot()
                 .ok_or_else(|| invalid("Finish edits before saving."))?;
-            s.visible = piece.visible;
+            s.visible = only.is_some() || piece.visible;
+            if only.is_some() {
+                s.clip = None;
+                s.item_id = new_item_id();
+            }
             let dir = Directory::create(&stage.path().join(i.to_string()))?;
             if i > 0 {
                 if let Some(p) = &s.profile {
@@ -472,13 +492,16 @@ impl Wardrobe {
                 load_clip(&stage.path().join("motion.json"), &check)?;
             }
         }
-        let mut doc = json!({"portable":rows.is_empty(),"motion":self.clip.as_ref().map(|c|ad_interchange::sha256(&c.original.json)),"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
+        let clip = self.clip.as_ref().filter(|_| only.is_none());
+        let mut doc = json!({"portable":rows.is_empty(),"motion":clip.map(|c|ad_interchange::sha256(&c.original.json)),"format":"assdrip.wardrobe/1","revision":rev,"name":self.name,
             "profile":self.profile.as_ref().map(|p|&p.hash),"pieces":rows});
-        if !self.outfits.is_empty() {
+        if !outfits.is_empty() {
             doc["format"] = json!("assdrip.wardrobe/2");
-            doc["outfits"] = json!(self.outfits);
+            doc["outfits"] = json!(outfits);
         }
-        if let Some(p) = self.profile.as_deref() {
+        if only.is_none()
+            && let Some(p) = self.profile.as_deref()
+        {
             let local = if self.preview.is_none() {
                 creator::skin_dir(p)
                     .map(|dir| preview::Preview::from_local(&dir))
@@ -488,18 +511,17 @@ impl Wardrobe {
             };
             if let Some(skin) = self.preview.as_ref().or(local.as_ref()) {
                 doc["format"] = json!("assdrip.wardrobe/3");
-                doc["outfits"] = json!(self.outfits);
+                doc["outfits"] = json!(outfits);
                 doc["portable"] = json!(true);
                 doc["preview"] = skin.write(stage.path(), p)?;
             }
         }
-        if self
-            .pieces
+        if pieces
             .iter()
             .any(|p| !p.edit().history.current.movement.is_empty())
         {
             doc["format"] = json!("assdrip.wardrobe/4");
-            doc["outfits"] = json!(self.outfits);
+            doc["outfits"] = json!(outfits);
         }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
         let mut manifest = tempfile::NamedTempFile::new_in(root)?;
@@ -555,7 +577,7 @@ mod tests {
         }
         assert_ne!(w.profile.as_ref().unwrap().hash, new_body);
         let (library, card) = library::lookup(&new_body)?;
-        w.switch(catalog::reopen(&library, &card)?, card.name, 60., &stop)?;
+        w.switch(catalog::reopen(&library, &card)?, card.name, &stop)?;
         let p = w.profile.as_ref().unwrap();
         assert_eq!(p.hash, new_body);
         assert!(w.dirty && w.file.is_none());
@@ -742,14 +764,13 @@ mod tests {
                 target.clone(),
                 None,
                 "Cancelled".into(),
-                85.,
                 &AtomicBool::new(true)
             )
             .is_err()
         );
         assert_eq!(w.file.as_ref(), Some(&saved));
         assert_eq!(w.name, "First");
-        w.refit_to(target, None, "Second".into(), 85., &stop)?;
+        w.refit_to(target, None, "Second".into(), &stop)?;
         assert!(w.file.is_none() && w.dirty);
         assert_eq!(w.name, "Second");
         assert_eq!(w.visible_layers(), [0, 2]);

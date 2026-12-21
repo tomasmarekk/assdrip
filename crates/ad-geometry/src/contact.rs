@@ -383,6 +383,32 @@ impl<'a> SelfGuard<'a> {
         })
     }
 
+    /// On a size change a missing contact can mean trim pulled apart.
+    /// Visit the symmetric difference, including separated pairs.
+    pub fn visit_changed_pairs(
+        &mut self,
+        points: &[DVec3],
+        stop: &AtomicBool,
+        mut visit: impl FnMut(FaceId, FaceId),
+    ) -> Result<usize> {
+        self.surface.refit(points.to_vec(), stop)?;
+        let mut present = vec![false; self.allowed.len()];
+        let mut count = 0;
+        self.surface.self_intersections(stop, |a, b, _| {
+            count += 1;
+            match self.allowed.binary_search(&(a, b)) {
+                Ok(i) => present[i] = true,
+                Err(_) => visit(a, b),
+            }
+        })?;
+        for (&(a, b), seen) in self.allowed.iter().zip(present) {
+            if !seen {
+                visit(a, b);
+            }
+        }
+        Ok(count)
+    }
+
     /// Visit each new intersecting face pair exactly once. Existing overlaps
     /// still contribute to the total, but need no displacement constraint.
     pub fn visit_new_pairs(
@@ -739,6 +765,18 @@ mod tests {
             .unwrap();
         assert_eq!(count, 1);
         assert_eq!(pairs, [(FaceId(0), FaceId(2))]);
+        pairs.clear();
+        let count = guard
+            .visit_changed_pairs(&p, &stop, |a, b| pairs.push((a, b)))
+            .unwrap();
+        pairs.sort_unstable();
+        assert_eq!(count, 1);
+        assert_eq!(pairs, [(FaceId(0), FaceId(1)), (FaceId(0), FaceId(2))]);
+        guard
+            .visit_changed_pairs(&m.positions, &stop, |_, _| {
+                panic!("Original contact changed")
+            })
+            .unwrap();
     }
     #[test]
     fn cloth_folds_and_stretch_follow_each_pose_independently_of_body_hits() {

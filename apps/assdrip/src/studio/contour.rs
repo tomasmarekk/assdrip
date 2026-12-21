@@ -53,6 +53,45 @@ fn stencil(p: DVec3, scale: f64, indices: &mut HashMap<glam::I64Vec3, usize>) ->
     })
 }
 
+// Read the immutable body tree concurrently. Apply constraints in input
+// order so the result is identical regardless of core count.
+fn sample_into<T: Send>(
+    out: &mut [T],
+    stop: &AtomicBool,
+    at: impl Fn(usize) -> T + Sync,
+) -> Result<()> {
+    let fill = |offset: usize, slice: &mut [T]| -> Result<()> {
+        for (i, dst) in slice.iter_mut().enumerate() {
+            if i % 128 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            *dst = at(offset + i);
+        }
+        Ok(())
+    };
+    let cores = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(8);
+    if out.len() < 2048 || cores == 1 {
+        return fill(0, out);
+    }
+    let stride = out.len().div_ceil(cores);
+    std::thread::scope(|scope| {
+        let mut jobs = vec![];
+        for (i, slice) in out.chunks_mut(stride).enumerate() {
+            let fill = &fill;
+            jobs.push(
+                std::thread::Builder::new().spawn_scoped(scope, move || fill(i * stride, slice))?,
+            );
+        }
+        for job in jobs {
+            job.join()
+                .map_err(|_| super::invalid("Body sampling failed."))??;
+        }
+        Ok(())
+    })
+}
+
 /// Slide a solved shape over the body. Rotating or scaling the raw sleeves
 /// before registration can put the inner wall on the opposite side of the
 /// arm, at which point nearest-surface attraction folds the cuff in half.
@@ -92,24 +131,21 @@ pub(super) fn reposition(
         .map(|&p| p.distance(matrix.transform_point3(p)))
         .fold(0., f64::max);
     let steps = ((max / 0.009).ceil() as usize).clamp(1, 12);
-    let rest = points.to_vec();
-    let mut anchor = Vec::with_capacity(points.len());
-    for (i, &p) in rest.iter().enumerate() {
-        if i % 512 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
+    let mut anchors = vec![(0., DVec3::ZERO, DVec3::ZERO); points.len()];
+    sample_into(&mut anchors, stop, |i| {
+        let p = points[i];
         let hit = skin.nearest(p);
-        anchor.push((hit.distance, hit.normal));
-    }
+        (
+            hit.distance,
+            hit.normal,
+            (matrix.transform_point3(p) - p) / steps as f64,
+        )
+    })?;
+    let mut corrections = vec![DVec3::ZERO; points.len()];
     for _ in 0..steps {
         field.fill(DVec3::ZERO);
-        for s in &samples {
-            let i = s.index;
-            if i % 512 == 0 {
-                ad_geometry::check(stop).map_err(author::failure)?;
-            }
-            let delta = (matrix.transform_point3(rest[i]) - rest[i]) / steps as f64;
-            let (goal, normal) = anchor[i];
+        sample_into(&mut corrections, stop, |i| {
+            let (goal, normal, delta) = anchors[i];
             let pull = smooth((0.064 - goal) / 0.043);
             let mut shift = delta;
             if pull > 0. {
@@ -124,20 +160,71 @@ pub(super) fn reposition(
                 let lift = n * needed.clamp(-0.012, 0.014);
                 shift = delta.lerp((delta + lift) * around, pull);
             }
-            s.distribute(&mut field, shift - delta);
+            shift - delta
+        })?;
+        for (s, &correction) in samples.iter().zip(&corrections) {
+            s.distribute(&mut field, correction);
         }
         for (f, w) in field.iter_mut().zip(&weights) {
             *f /= w.max(1e-6);
         }
         for s in &samples {
             let i = s.index;
-            let delta = (matrix.transform_point3(rest[i]) - rest[i]) / steps as f64;
-            points[i] += delta + s.delta(&field);
+            points[i] += anchors[i].2 + s.delta(&field);
         }
     }
     field.fill(DVec3::ZERO);
     guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
     clear_faces(mesh, points, &skin, &samples, &mut field, stop)
+}
+
+/// Same topology and same ordered skeleton. Move the fitted surface without
+/// re-sampling skin weights across armholes, separate trim or the user's pins.
+pub(super) fn resize(
+    base: &Surface,
+    target: &Profile,
+    mesh: &mut Mesh,
+    source: &Mesh,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let mapped =
+        ad_geometry::resize::resize(base, &target.body, mesh, stop).map_err(author::failure)?;
+    let mut points = mapped.points;
+    let mut locked = vec![];
+    if !mapped.rigid.is_empty() {
+        locked.resize(points.len(), false);
+        for (_, group) in mapped.rigid {
+            for i in group {
+                locked[i] = true;
+            }
+        }
+    }
+    conform(
+        target,
+        mesh,
+        &mut points,
+        Target {
+            cut: None,
+            torso: None,
+            locked: &locked,
+            gap: 0.003,
+            pull: 0.,
+        },
+        stop,
+    )?;
+    mesh.positions = points;
+    let crossings = Surface::build(&target.body, stop)
+        .and_then(|surface| surface.crossed_faces(mesh, stop))
+        .map_err(author::failure)?
+        .len();
+    if crossings > 0 {
+        return Err(super::invalid(format!(
+            "{crossings} faces still intersect the new body. Use the original mesh to adjust the fit. Your wardrobe is unchanged."
+        )));
+    }
+    ad_import::refresh_basis(source, mesh)?;
+    ad_interchange::validate_mesh(mesh)?;
+    Ok(())
 }
 
 pub(crate) fn conform(
@@ -571,39 +658,45 @@ fn guard_spans(
     for sample in samples {
         selected[sample.index] = Some(sample);
     }
-    for (idx, tri) in mesh.faces.iter().enumerate() {
-        if idx % 256 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
-        let [a, b, c] = tri.vertices.map(|v| v.0 as usize);
-        let Some(sa) = selected[a] else { continue };
-        let Some(sb) = selected[b] else { continue };
-        let Some(sc) = selected[c] else { continue };
-        let coords = [points[a], points[b], points[c]];
-        let long = (0..3)
-            .map(|i| coords[i].distance(coords[(i + 1) % 3]))
-            .fold(0., f64::max);
-        if long < 0.014 {
-            continue;
-        }
-        for weights in [[0.5, 0.5, 0.], [0., 0.5, 0.5], [0.5, 0., 0.5], [1. / 3.; 3]] {
-            let mut center = DVec3::ZERO;
-            let mut delta = DVec3::ZERO;
-            let mut norm = 0.;
-            for (s, k) in [sa, sb, sc].iter().zip(weights) {
-                center += points[s.index] * k;
-                for &(node, w) in &s.nodes {
-                    delta += displacements[node] * (k * w);
-                    norm += (k * w).powi(2);
-                }
+    const WEIGHTS: [[f64; 3]; 4] = [[0.5, 0.5, 0.], [0., 0.5, 0.5], [0.5, 0., 0.5], [1. / 3.; 3]];
+    let mut selected_faces = vec![];
+    let mut hits = vec![];
+    for batch in mesh.faces.chunks(32768) {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        selected_faces.clear();
+        for tri in batch {
+            let [a, b, c] = tri.vertices.map(|v| v.0 as usize);
+            let (Some(sa), Some(sb), Some(sc)) = (selected[a], selected[b], selected[c]) else {
+                continue;
+            };
+            let coords = [points[a], points[b], points[c]];
+            if (0..3).any(|i| coords[i].distance(coords[(i + 1) % 3]) >= 0.014) {
+                selected_faces.push([sa, sb, sc]);
             }
-            let hit = skin.nearest(center);
-            let n = hit.normal;
-            let need = 0.0016 - (center + delta - hit.point).dot(n);
-            if need > 0. && need < 0.015 {
-                for (s, k) in [sa, sb, sc].iter().zip(weights) {
+        }
+        hits.resize(selected_faces.len(), [(DVec3::ZERO, DVec3::ZERO); 4]);
+        sample_into(&mut hits, stop, |i| {
+            let [a, b, c] = selected_faces[i].map(|s| points[s.index]);
+            WEIGHTS.map(|[wa, wb, wc]| {
+                let center = a * wa + b * wb + c * wc;
+                let hit = skin.nearest(center);
+                (center - hit.point, hit.normal)
+            })
+        })?;
+        for (face, samples) in selected_faces.iter().zip(&hits) {
+            for (weights, &(offset, n)) in WEIGHTS.into_iter().zip(samples) {
+                let mut delta = DVec3::ZERO;
+                let mut norm = 0.;
+                for (s, k) in face.iter().zip(weights) {
                     for &(node, w) in &s.nodes {
-                        displacements[node] += n * (need * k * w / norm);
+                        delta += displacements[node] * (k * w);
+                        norm += (k * w).powi(2);
+                    }
+                }
+                let need = 0.0016 - (offset + delta).dot(n);
+                if need > 0. && need < 0.015 {
+                    for (s, k) in face.iter().zip(weights) {
+                        s.distribute(displacements, n * (need * k / norm));
                     }
                 }
             }
@@ -737,6 +830,82 @@ fn patch(
     }
 }
 
+fn seam_parents(source: &[DVec3]) -> Vec<usize> {
+    let key = |p: DVec3| p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
+    let mut duplicates = HashMap::<_, usize>::new();
+    let mut shared = (0..source.len()).collect::<Vec<_>>();
+    for (i, p) in source.iter().enumerate() {
+        shared[i] = *duplicates.entry(key(*p)).or_insert(i);
+    }
+    shared
+}
+
+pub(super) fn preserve_trim(
+    mesh: &Mesh,
+    positions: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<bool> {
+    let desired = positions.to_vec();
+    let mut guard = SelfGuard::new(mesh, stop).map_err(author::failure)?;
+    fit_patches(
+        mesh,
+        &mesh.positions,
+        &desired,
+        positions,
+        &[],
+        &seam_parents(&mesh.positions),
+        |points, visit| {
+            guard
+                .visit_changed_pairs(points, stop, visit)
+                .map_err(author::failure)
+        },
+    )
+}
+
+fn fit_patches(
+    mesh: &Mesh,
+    source: &[DVec3],
+    desired: &[DVec3],
+    points: &mut [DVec3],
+    locked: &[bool],
+    shared: &[usize],
+    mut inspect: impl FnMut(
+        &[DVec3],
+        &mut dyn FnMut(ad_domain::FaceId, ad_domain::FaceId),
+    ) -> Result<usize>,
+) -> Result<bool> {
+    let mut parent = shared.to_vec();
+    for _ in 0..12 {
+        let mut collision = false;
+        inspect(points, &mut |a, b| {
+            collision = true;
+            let mut ids = mesh.faces[a.0 as usize]
+                .vertices
+                .into_iter()
+                .chain(mesh.faces[b.0 as usize].vertices);
+            let r = root(&mut parent, ids.next().unwrap().0 as usize);
+            for id in ids {
+                let node = root(&mut parent, id.0 as usize);
+                parent[node] = r;
+            }
+        })?;
+        if !collision {
+            return Ok(true);
+        }
+        let mut groups = HashMap::<usize, Vec<usize>>::new();
+        for i in 0..points.len() {
+            let r = root(&mut parent, i);
+            if r != i {
+                groups.entry(r).or_insert_with(|| vec![r]).push(i);
+            }
+        }
+        for ids in groups.values() {
+            patch(ids, source, desired, points, locked);
+        }
+    }
+    Ok(false)
+}
+
 fn repair(
     body: &Mesh,
     mesh: &Mesh,
@@ -749,12 +918,7 @@ fn repair(
     work.positions.clone_from_slice(source);
     let mut guard = SelfGuard::new(&work, stop).map_err(author::failure)?;
     let mut scanner = Scanner::new(body, &work, target.gap, stop).map_err(author::failure)?;
-    let key = |p: DVec3| p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
-    let mut duplicates = HashMap::<_, usize>::new();
-    let mut shared = (0..points.len()).collect::<Vec<_>>();
-    for (i, p) in source.iter().enumerate() {
-        shared[i] = *duplicates.entry(key(*p)).or_insert(i);
-    }
+    let shared = seam_parents(source);
     let mut best = None;
     let full = points.to_vec();
     for factor in [1., 0.88, 0.7] {
@@ -766,37 +930,19 @@ fn repair(
             };
         }
         let desired = points.to_vec();
-        let mut parent = shared.clone();
-        for _ in 0..12 {
-            let mut collision = false;
-            guard
-                .visit_new_pairs(points, stop, |a, b| {
-                    collision = true;
-                    let mut ids = mesh.faces[a.0 as usize]
-                        .vertices
-                        .into_iter()
-                        .chain(mesh.faces[b.0 as usize].vertices);
-                    let r = root(&mut parent, ids.next().unwrap().0 as usize);
-                    for id in ids {
-                        let node = root(&mut parent, id.0 as usize);
-                        parent[node] = r;
-                    }
-                })
-                .map_err(author::failure)?;
-            if !collision {
-                break;
-            }
-            let mut groups = HashMap::<usize, Vec<usize>>::new();
-            for i in 0..points.len() {
-                let r = root(&mut parent, i);
-                if r != i {
-                    groups.entry(r).or_insert_with(|| vec![r]).push(i);
-                }
-            }
-            for ids in groups.values() {
-                patch(ids, source, &desired, points, target.locked);
-            }
-        }
+        fit_patches(
+            mesh,
+            source,
+            &desired,
+            points,
+            target.locked,
+            &shared,
+            |points, visit| {
+                guard
+                    .visit_new_pairs(points, stop, visit)
+                    .map_err(author::failure)
+            },
+        )?;
         let result = scanner
             .measure(body.positions.clone(), points.to_vec(), stop)
             .map_err(author::failure)?;
@@ -827,6 +973,59 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sampling_is_ordered_and_cancellable_across_uneven_chunks() -> Result<()> {
+        for n in [19, 8237] {
+            let mut out = vec![0; n];
+            sample_into(&mut out, &AtomicBool::new(false), |i| i * 17)?;
+            assert!(out.iter().enumerate().all(|(i, &v)| v == i * 17));
+            assert!(sample_into(&mut out, &AtomicBool::new(true), |_| 0).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a saved wardrobe with fitted pieces"]
+    fn measure_placement() -> Result<()> {
+        use super::super::{Placement, Wardrobe, invalid};
+        let path = std::path::PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let w = Wardrobe::open(&path)?;
+        let stop = AtomicBool::new(false);
+        let profile = w.profile.as_ref().unwrap();
+        let body = ad_geometry::Surface::build(&profile.body, &stop).map_err(author::failure)?;
+        for p in &w.pieces {
+            let garment = p.scene.garment().unwrap();
+            let original = garment.positions.clone();
+            let mut shifted = garment.clone();
+            for y in [4., 12., 24., 38.] {
+                shifted.positions.clone_from(&original);
+                let instant = std::time::Instant::now();
+                reposition(
+                    profile,
+                    &p.edit().draft.mesh,
+                    &mut shifted.positions,
+                    &Placement {
+                        translation_mm: [0., y, 0.],
+                        ..Default::default()
+                    },
+                    &stop,
+                )?;
+                let time = instant.elapsed();
+                let cross = body
+                    .crossed_faces(&shifted, &stop)
+                    .map_err(author::failure)?
+                    .len();
+                println!(
+                    "Move {} points {y} mm: {time:?}, {cross} crossing faces",
+                    original.len()
+                );
+                assert_ne!(shifted.positions, original);
+                assert!(shifted.positions.iter().all(|v| v.is_finite()));
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn ease_follows_the_shoulders_without_moving_the_neck_or_cuff() {
         let h = 1.68;

@@ -105,6 +105,7 @@ pub fn resize(
     let mut delta = vec![DVec3::ZERO; rest.len()];
     let mut rigid = vec![];
     let mut fixed = vec![false; rest.len()];
+    let mut missing = vec![false; rest.len()];
     for group in graph.components {
         check(stop)?;
         if let Some(bone) = island_bone(garment, &group) {
@@ -116,18 +117,51 @@ pub fn resize(
             }
             rigid.push((bone, group));
         } else {
+            let mut anchors = 0;
             for (j, &i) in group.iter().enumerate() {
                 if j % 256 == 0 {
                     check(stop)?;
                 }
-                delta[i] = map(rest[i], i)?.0 - rest[i];
+                match map(rest[i], i) {
+                    Ok((mapped, _)) => {
+                        delta[i] = mapped - rest[i];
+                        anchors += 1;
+                    }
+                    Err(Failure::Unassigned(_)) => missing[i] = true,
+                    Err(e) => return Err(e),
+                }
+            }
+            if anchors == 0 {
+                return Err(Failure::Unassigned(group));
             }
         }
     }
     // Reduce jumps across adjacent anchors while preserving each rigid island.
-    let mut points = relax_offsets(garment, &graph.adjacent, &delta, &fixed, stop)?;
+    let mut points = smooth_offsets(garment, &graph.adjacent, &delta, &fixed, &missing, stop)?;
     let before = points.clone();
-    protect_faces(garment, &mut points, &fixed, stop)?;
+    match protect_faces(garment, &mut points, &fixed, stop) {
+        Err(Failure::NoConvergence) => {
+            // Thin, overlapping folds can jump between two body surfaces.
+            // Before attempting another local repair, spread the *motion*
+            // of adjacent anchors in bind space. Never smooth the garment
+            // positions themselves, which would erase stitching and pleats.
+            let (lo, hi) = source
+                .positions
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.y), b.max(p.y))
+                });
+            for width in [0.014, 0.028, 0.056] {
+                points = sample_motion(garment, &before, &fixed, width * (hi - lo), stop)?;
+                match protect_faces(garment, &mut points, &fixed, stop) {
+                    Ok(()) => break,
+                    Err(Failure::NoConvergence) if width < 0.056 => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        result => result?,
+    }
     let corrections = points
         .iter()
         .zip(&before)
@@ -142,12 +176,76 @@ pub fn resize(
     })
 }
 
+fn sample_motion(
+    mesh: &Mesh,
+    proposed: &[DVec3],
+    rigid: &[bool],
+    width: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    if !width.is_finite() || width < 1e-8 {
+        return Err(Failure::InvalidInput);
+    }
+    let mut grid = HashMap::<glam::I64Vec3, (DVec3, f64)>::new();
+    let corners = |point: DVec3| {
+        let pos = point / width;
+        let cell = pos.floor().as_i64vec3();
+        let t = pos - pos.floor();
+        (0..8).map(move |i| {
+            let d = glam::I64Vec3::new(i & 1, (i >> 1) & 1, i >> 2);
+            let w = DVec3::ONE - (t - d.as_dvec3()).abs();
+            (cell + d, w.x * w.y * w.z)
+        })
+    };
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        if i % 1024 == 0 {
+            check(stop)?;
+        }
+        if rigid[i] {
+            continue;
+        }
+        for (key, w) in corners(p) {
+            let (sum, total) = grid.entry(key).or_default();
+            *sum += (proposed[i] - p) * w;
+            *total += w;
+        }
+    }
+    let mut moved = proposed.to_vec();
+    for (i, &p) in mesh.positions.iter().enumerate() {
+        if i % 1024 == 0 {
+            check(stop)?;
+        }
+        if rigid[i] {
+            continue;
+        }
+        moved[i] = p + corners(p)
+            .filter(|(_, w)| *w > 0.)
+            .map(|(key, w)| {
+                let (sum, total) = grid[&key];
+                sum * (w / total)
+            })
+            .sum::<DVec3>();
+    }
+    Ok(moved)
+}
+
 /// Smooth neighbours' proposed offsets on each island. Pinned offsets stay exact.
 pub fn relax_offsets(
     mesh: &Mesh,
     graph: &[Vec<usize>],
     delta: &[DVec3],
     fixed: &[bool],
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    smooth_offsets(mesh, graph, delta, fixed, &[], stop)
+}
+
+fn smooth_offsets(
+    mesh: &Mesh,
+    graph: &[Vec<usize>],
+    delta: &[DVec3],
+    fixed: &[bool],
+    missing: &[bool],
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
     let n = mesh.positions.len();
@@ -161,7 +259,18 @@ pub fn relax_offsets(
     let diagonal = graph
         .iter()
         .enumerate()
-        .map(|(i, row)| if fixed[i] { 0. } else { row.len() as f64 + 1. })
+        // Ambiguous hits have no positional target. Solve their displacements
+        // harmonically from this cloth island, without pulling them toward
+        // zero or choosing one of two equally close body surfaces.
+        .map(|(i, row)| {
+            if fixed[i] {
+                0.
+            } else if missing.get(i) == Some(&true) {
+                row.len() as f64
+            } else {
+                row.len() as f64 + 1.
+            }
+        })
         .collect::<Vec<_>>();
     let mut points = mesh.positions.clone();
     for axis in 0..3 {
@@ -271,6 +380,58 @@ mod tests {
                 influences: vec![],
             },
         }
+    }
+    #[test]
+    fn ambiguous_edge_uses_nearby_cloth_anchors_but_not_an_unanchored_island() {
+        let src = body();
+        let stop = AtomicBool::new(false);
+        let surface = Surface::build(&src, &stop).unwrap();
+        let mut dst = body();
+        let offset = DVec3::new(0.1, 0.03, -0.02);
+        for p in &mut dst.positions {
+            *p += offset;
+        }
+        let mut cloth = body();
+        cloth.positions = vec![
+            DVec3::new(-0.02, 0.2, 0.01),
+            DVec3::new(0.2, 0.2, 0.01),
+            DVec3::new(0.1, 0.3, 0.01),
+        ];
+        assert!(surface.nearest(cloth.positions[0]).ambiguous);
+        let resized = resize(&surface, &dst, &cloth, &stop).unwrap();
+        for (i, p) in resized.points.iter().enumerate() {
+            assert!(p.distance(cloth.positions[i] + offset) < 1e-8);
+        }
+        for p in &mut cloth.positions {
+            p.x -= 0.5;
+        }
+        assert!(matches!(
+            resize(&surface, &dst, &cloth, &stop),
+            Err(Failure::Unassigned(_))
+        ));
+    }
+
+    #[test]
+    fn neighboring_panels_share_motion_without_moving_pinned_trim() {
+        let stop = AtomicBool::new(false);
+        let mut mesh = body();
+        let p = DVec3::new(-0.02, 0.015, 0.);
+        mesh.positions = vec![p, p, p, p + DVec3::X];
+        let proposal = vec![
+            p + DVec3::Y,
+            p - DVec3::Y,
+            p + DVec3::Z,
+            p + DVec3::X + DVec3::Y,
+        ];
+        let rigid = [false, false, true, false];
+        let next = sample_motion(&mesh, &proposal, &rigid, 0.03, &stop).unwrap();
+        // Coincident seams must be bit-identical. The opposite input
+        // offsets have rounded independently on either side of p.
+        assert_eq!(next[0], next[1]);
+        assert!(next[0].distance(p) <= f64::EPSILON);
+        assert_eq!(next[2], proposal[2]);
+        assert!(next[3].distance(proposal[3]) < 1e-10);
+        assert!(sample_motion(&mesh, &proposal, &rigid, 0.03, &AtomicBool::new(true)).is_err());
     }
     #[test]
     fn frame_preserves_millimetres_and_scales_tangents() {
