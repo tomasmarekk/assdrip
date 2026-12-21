@@ -16,7 +16,7 @@ pub(crate) enum Cut {
     Skirt,
 }
 
-#[derive(Clone, Copy, Debug, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Deserialize)]
 pub(crate) struct Pattern {
     pub cut: Cut,
     pub low: f64,
@@ -247,7 +247,8 @@ impl Sleeve {
     }
     fn amount(&self, p: DVec2, t: f64) -> f64 {
         let sleeve = lookup(&self.rows, t);
-        let c = sleeve.mid.x - sleeve.radius.x;
+        let edge = lookup(&self.rows, (self.end + 0.07).min(self.pit));
+        let c = (sleeve.mid.x - sleeve.radius.x).min(edge.mid.x - edge.radius.x + 0.008);
         ramp(c - 0.018, c + 0.004, p.x.abs()) * ramp(self.pit + 0.20, self.pit - 0.01, t)
     }
 }
@@ -348,7 +349,7 @@ fn lower_sleeves(mesh: &Mesh) -> Option<Mesh> {
     let h = high.y - low.y;
     let center = (high + low) * 0.5;
     let width = (high.x - low.x) / (2. * h);
-    if width < 0.665 || h < 1e-8 {
+    if width < 0.4 || h < 1e-8 {
         return None;
     }
     let mut out = mesh.clone();
@@ -367,21 +368,164 @@ fn lower_sleeves(mesh: &Mesh) -> Option<Mesh> {
             continue;
         }
         cuff /= count;
-        let shoulder = DVec2::new(0.225, 0.795);
+        let shoulder = DVec2::new(width * 0.34, 0.79_f64.max(cuff.y + 0.4 * width).min(0.86));
         let arm = cuff - shoulder;
-        let angle = (arm.x.atan2(-arm.y) - 0.414).clamp(0., 1.15);
+        let angle = (arm.x.atan2(-arm.y) - 0.407).clamp(0., 1.15);
         for v in &mut out.positions {
             let p = DVec2::new(sign * (v.x - center.x), v.y - low.y) / h;
-            let blend = ramp(0.302, 0.46, p.x);
+            let blend = ramp(0.415, 0.69, p.x / width);
             if blend <= 0. {
                 continue;
             }
             let r = DVec2::from_angle(-blend * angle).rotate(p - shoulder) + shoulder;
-            v.x = center.x + sign * (r.x + blend * angle * 0.215) * h;
+            v.x = center.x + sign * (r.x + blend * angle * width * 0.29) * h;
             v.y = low.y + r.y * h;
         }
     }
     Some(out)
+}
+
+// A cuff is generally cut across the forearm, not parallel to the floor.
+// Trace it in an oblique frame so that its opening survives a change of pose.
+struct Forearm {
+    source: DVec3,
+    target: DVec3,
+    frame: glam::DMat3,
+    limb: glam::DMat3,
+    span: f64,
+    reach: f64,
+    rows: Vec<Oval>,
+}
+
+fn frame(axis: DVec3) -> glam::DMat3 {
+    let z = axis.cross(DVec3::NEG_X).normalize();
+    glam::DMat3::from_cols(axis.cross(z), axis, z)
+}
+impl Forearm {
+    fn new(
+        profile: &Profile,
+        mesh: &Mesh,
+        src: &Sections,
+        body: &Sections,
+        arm: &Sleeve,
+        sign: f64,
+        cuff: f64,
+    ) -> Option<Self> {
+        if cuff > 0.64 {
+            return None;
+        }
+        let reflect = DVec3::new(sign, 1., 1.);
+        let joint = |name: &str| {
+            let suffix = if sign > 0. { "_l" } else { "_r" };
+            let bone = profile
+                .rig
+                .0
+                .iter()
+                .find(|b| b.name.strip_suffix(suffix) == Some(name))?;
+            Some((bone.bind.w_axis.truncate() - body.origin) * reflect / body.height)
+        };
+        let target = joint("lowerarm")?;
+        let wrist = joint("hand")?;
+        if wrist.x <= target.x || wrist.y >= target.y || (wrist - target).length() < 0.03 {
+            return None;
+        }
+        let reach = (wrist - target).length();
+        let limb = frame((wrist - target) / reach);
+        let point = |s: f64| {
+            let y = arm.end + (arm.pit - arm.end) * s;
+            let o = lookup(&arm.rows, y);
+            DVec3::new(o.mid.x, y, o.mid.y)
+        };
+        let source = point(0.52);
+        let axis = (point(0.15) - point(0.58)).try_normalize()?;
+        if axis.y > -0.3 {
+            return None;
+        }
+        let frame = frame(axis);
+        let p: Vec<_> = mesh
+            .positions
+            .iter()
+            .map(|&v| {
+                let q = (v - src.origin) * reflect / src.height;
+                if q.x > 0. && arm.amount(DVec2::new(q.x, q.z), q.y) > 0.65 {
+                    Some(frame.transpose() * (q - source))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let span = p.iter().flatten().map(|q| q.y).fold(0., f64::max);
+        if span < 0.035 {
+            return None;
+        }
+        let mut cuts = [(DVec2::splat(f64::INFINITY), DVec2::splat(f64::NEG_INFINITY)); STEPS + 1];
+        for f in &mesh.faces {
+            let v = f.vertices.map(|i| p[i.0 as usize]);
+            for i in 0..3 {
+                let (Some(mut a), Some(mut b)) = (v[i], v[(i + 1) % 3]) else {
+                    continue;
+                };
+                if a.y > b.y {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if b.y - a.y < 1e-8 || b.y < 0. {
+                    continue;
+                }
+                let n = STEPS as f64 / span;
+                let from = (n * a.y).ceil() as usize;
+                let to = ((n * b.y).floor() as usize).min(STEPS);
+                if from > to {
+                    continue;
+                }
+                for (offset, cut) in cuts[from..=to].iter_mut().enumerate() {
+                    let k = offset + from;
+                    let r = a.lerp(b, (k as f64 / n - a.y) / (b.y - a.y));
+                    let q = DVec2::new(r.x, r.z);
+                    cut.0 = cut.0.min(q);
+                    cut.1 = cut.1.max(q);
+                }
+            }
+        }
+        let rows = table(
+            cuts.into_iter()
+                .map(|(lo, hi)| {
+                    if lo.is_finite() {
+                        Oval::new([lo, hi].into_iter())
+                    } else {
+                        None
+                    }
+                })
+                .collect(),
+        )
+        .ok()?;
+        Some(Self {
+            source,
+            target,
+            frame,
+            limb,
+            span,
+            reach,
+            rows,
+        })
+    }
+
+    fn bend(&self, p: DVec3, mut result: DVec3, mix: f64) -> DVec3 {
+        if mix <= 0. {
+            return result;
+        }
+        let local = self.frame.transpose() * (p - self.source);
+        let t = local.y / self.span;
+        let strength = mix * ramp(-0.15, 0.42, t);
+        if strength > 0. {
+            let row = lookup(&self.rows, t.clamp(0.03, 0.845));
+            let size = DVec2::new(0.035, 0.032).lerp(DVec2::new(0.023, 0.021), ramp(0.18, 0.91, t));
+            let radial = (DVec2::new(local.x, local.z) - row.mid) * size
+                / row.radius.max(DVec2::splat(0.01));
+            let dst = self.target + self.limb * DVec3::new(radial.x, t * self.reach, radial.y);
+            result = result.lerp(dst, strength);
+        }
+        result
+    }
 }
 
 impl Pattern {
@@ -407,6 +551,20 @@ impl Pattern {
         let body = Sections::new(&profile.body, stop)?;
         let a = Shape::new(&src, self.cut, false)?;
         let b = Shape::new(&body, self.cut, true)?;
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let bent = a.sleeves.as_ref().map(|arms| {
+            std::array::from_fn::<_, 2, _>(|i| {
+                Forearm::new(
+                    profile,
+                    mesh,
+                    &src,
+                    &body,
+                    &arms[i],
+                    2. * i as f64 - 1.,
+                    self.cuff,
+                )
+            })
+        });
         let mut points = Vec::with_capacity(mesh.positions.len());
         for (index, &v) in mesh.positions.iter().enumerate() {
             if index % 1024 == 0 {
@@ -448,7 +606,7 @@ impl Pattern {
                 let arm = &left[side];
                 let mix = arm.amount(p, t);
                 let s = (t - arm.end) / (arm.pit - arm.end);
-                let cuff = self.cuff + (0.674 - self.cuff) * ramp(0.355, 0.165, arm.pit - arm.end);
+                let cuff = self.cuff;
                 let arm_y = if s > 1. {
                     y
                 } else {
@@ -456,11 +614,22 @@ impl Pattern {
                 };
                 let arm_y = arm_y.max(cuff - 0.019);
                 let tr = DVec2::new(sign, 1.);
-                let src_arm = lookup(&arm.rows, t.clamp(arm.end + 0.015, arm.pit));
+                let mut src_arm = lookup(&arm.rows, t.clamp(arm.end + 0.015, arm.pit));
+                let tip = lookup(&arm.rows, (arm.end + 0.055).min(arm.pit));
+                src_arm.radius = src_arm.radius.max(tip.radius * 0.85);
                 let dst_arm = lookup(&right[side].rows, arm_y);
                 let sleeve = place(src_arm, dst_arm, p * tr, 0.009) * tr;
                 next = next.lerp(sleeve, mix);
                 y += (arm_y - y) * mix;
+                if let Some(bend) = bent.as_ref().and_then(|b| b[side].as_ref()) {
+                    let r = bend.bend(
+                        DVec3::new(p.x * sign, t, p.y),
+                        DVec3::new(next.x * sign, y, next.y),
+                        mix,
+                    );
+                    next = DVec2::new(r.x * sign, r.z);
+                    y = r.y;
+                }
             }
             if self.cut == Cut::Skirt {
                 let mut top = lookup(&a.trunk, 0.87);
@@ -518,6 +687,36 @@ mod tests {
     use super::*;
     use crate::scene::Scene;
     use std::path::Path;
+
+    #[test]
+    fn oblique_cuffs_preserve_the_opening_when_the_forearm_turns() {
+        let axis = DVec3::new(0.25, -0.5, 0.3).normalize();
+        let limb = frame(axis);
+        assert!((limb.determinant() - 1.).abs() < 1e-10);
+        let tube = Forearm {
+            source: DVec3::ZERO,
+            target: DVec3::Y,
+            frame: frame(DVec3::NEG_Y),
+            limb,
+            span: 0.4,
+            reach: 0.18,
+            rows: vec![
+                Oval {
+                    mid: DVec2::ZERO,
+                    radius: DVec2::splat(0.05)
+                };
+                STEPS + 1
+            ],
+        };
+        let center = tube.target + axis * tube.reach;
+        for i in 0..32 {
+            let r = DVec2::from_angle(std::f64::consts::TAU * i as f64 / 32.) * 0.05;
+            let p = tube.frame * DVec3::new(r.x, 0.4, r.y);
+            let q = tube.bend(p, p, 1.) - center;
+            assert!(q.dot(axis).abs() < 1e-10 && (0.020..0.024).contains(&q.length()));
+            assert_eq!(tube.bend(p, p, 0.), p);
+        }
+    }
 
     #[test]
     fn separate_mirrored_sleeves_and_align_landmarks() {

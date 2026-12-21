@@ -662,6 +662,7 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
     Ok(())
 }
 pub(super) struct Tailoring {
+    pub cached: Option<Vec<glam::DVec3>>,
     pub dress: bool,
     pub hem: Option<f64>,
     pub distance: f64,
@@ -690,6 +691,7 @@ pub(super) fn tailor(
     stop: &AtomicBool,
 ) -> Result<String> {
     let Tailoring {
+        cached,
         dress,
         hem,
         distance,
@@ -735,7 +737,10 @@ pub(super) fn tailor(
             ));
         }
         let source = &edit.draft.mesh;
-        let points = pattern.preview(&profile, source, gap, &placement, stop)?;
+        let points = match cached {
+            Some(p) => p,
+            None => pattern.preview(&profile, source, gap, &placement, stop)?,
+        };
         let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, source, gap, stop)
             .map_err(failure)?;
         let after = scanner
@@ -792,14 +797,18 @@ pub(super) fn tailor(
             ));
         }
         let mut mesh = edit.draft.mesh.clone();
-        let summary = crate::studio::dress::finish(
-            &profile,
-            &mut mesh,
-            true,
-            request.layout.gap_mm / 1000.,
-            Some((hem, &placement)),
-            stop,
-        )?;
+        let summary = if let Some(points) = cached {
+            crate::studio::dress::bind(&profile, &mut mesh, gap, points, stop)?
+        } else {
+            crate::studio::dress::finish(
+                &profile,
+                &mut mesh,
+                true,
+                request.layout.gap_mm / 1000.,
+                Some((hem, &placement)),
+                stop,
+            )?
+        };
         ad_import::refresh_basis(&edit.draft.mesh, &mut mesh)?;
         validate_mesh(&mesh)?;
         (Arc::new(mesh), summary, None)

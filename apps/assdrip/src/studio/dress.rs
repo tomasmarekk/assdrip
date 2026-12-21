@@ -441,26 +441,14 @@ pub(super) fn preview(
     mesh: &Mesh,
     gap: f64,
     hem: f64,
+    placement: &Placement,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
     if !(0.02..=0.46).contains(&hem) {
         return Err(invalid("Choose a hem between the ankles and upper thighs."));
     }
     let env = Envelope::new(profile, stop)?;
-    let mut points = shape(&env, mesh, gap.max(0.012), true, hem, stop)?;
-    contour::conform(
-        profile,
-        mesh,
-        &mut points,
-        contour::Target {
-            torso: Some(&env.torso),
-            locked: &[],
-            gap,
-            pull: 1.,
-        },
-        stop,
-    )?;
-    Ok(points)
+    solve(&env, profile, mesh, true, gap, Some((hem, placement)), stop)
 }
 
 pub(crate) fn fit(
@@ -482,6 +470,19 @@ pub(crate) fn finish(
     stop: &AtomicBool,
 ) -> Result<String> {
     let env = Envelope::new(profile, stop)?;
+    let points = solve(&env, profile, mesh, align, gap, draft, stop)?;
+    bind_with_envelope(profile, mesh, gap, points, align, &env, stop)
+}
+
+fn solve(
+    env: &Envelope,
+    profile: &Profile,
+    mesh: &Mesh,
+    align: bool,
+    gap: f64,
+    draft: Option<(f64, &Placement)>,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
     let gap_fit = gap.max(0.012);
     if !align && bounds(mesh.positions.iter().copied()).1.y < env.floor + env.height * 0.68 {
         return Err(invalid(
@@ -489,7 +490,7 @@ pub(crate) fn finish(
         ));
     }
     let mut points = shape(
-        &env,
+        env,
         mesh,
         gap_fit,
         align,
@@ -505,7 +506,7 @@ pub(crate) fn finish(
         }
         let mut placed = mesh.clone();
         placed.positions = points;
-        points = shape(&env, &placed, gap_fit, false, 0.226, stop)?;
+        points = shape(env, &placed, gap_fit, false, 0.226, stop)?;
     }
     contour::conform(
         profile,
@@ -519,6 +520,30 @@ pub(crate) fn finish(
         },
         stop,
     )?;
+
+    Ok(points)
+}
+
+pub(crate) fn bind(
+    profile: &Profile,
+    mesh: &mut Mesh,
+    gap: f64,
+    points: Vec<DVec3>,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let env = Envelope::new(profile, stop)?;
+    bind_with_envelope(profile, mesh, gap, points, true, &env, stop)
+}
+
+fn bind_with_envelope(
+    profile: &Profile,
+    mesh: &mut Mesh,
+    gap: f64,
+    points: Vec<DVec3>,
+    align: bool,
+    env: &Envelope,
+    stop: &AtomicBool,
+) -> Result<String> {
     let mut scan = Scanner::new(&profile.body, mesh, gap, stop).map_err(author::failure)?;
     let before = scan
         .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
@@ -532,7 +557,7 @@ pub(crate) fn finish(
         ));
     }
     mesh.positions = points;
-    mesh.skin = weight(profile, &env, mesh, stop)?;
+    mesh.skin = weight(profile, env, mesh, stop)?;
     Ok(format!(
         "Dress fitted and weighted. {} body crossings remain. Check the hem in motion.\nBody crossings {} to {} · sample depth {:.2} to {:.2} mm · self-intersections {} to {}.",
         after.crossings,

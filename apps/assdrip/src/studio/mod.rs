@@ -30,8 +30,46 @@ use wardrobe::Wardrobe;
 fn invalid(message: impl ToString) -> Error {
     Error::new("AD_STUDIO", message)
 }
+// Keep the full precision solution inside Rust. A preview from a different
+// project, source mesh, body, revision or placement must never be accepted.
+struct CachedFit {
+    placement: Placement,
+    source: std::sync::Weak<ad_import::Draft>,
+    body: std::sync::Weak<Profile>,
+    revision: u64,
+    hem: Option<f64>,
+    pattern: Option<pattern::Pattern>,
+    gap: f64,
+    points: Vec<glam::DVec3>,
+}
+
+impl CachedFit {
+    fn matches(
+        &self,
+        piece: &wardrobe::Piece,
+        hem: Option<f64>,
+        cut: Option<pattern::Pattern>,
+        gap: f64,
+        placement: &Placement,
+    ) -> bool {
+        let edit = piece.edit();
+        self.revision == edit.history.revision.0
+            && self.gap == gap
+            && self.hem == hem
+            && self.pattern == cut
+            && *placement == self.placement
+            && self.source.ptr_eq(&Arc::downgrade(&edit.draft))
+            && piece
+                .scene
+                .profile
+                .as_ref()
+                .is_some_and(|p| self.body.ptr_eq(&Arc::downgrade(p)))
+    }
+}
+
 #[derive(Default)]
 struct Workspace {
+    fitted: Option<CachedFit>,
     metadata: Option<Value>,
     wardrobe: Wardrobe,
     initial: Option<PathBuf>,
@@ -505,12 +543,23 @@ impl Workspace {
                 if !piece.visible {
                     return Err(invalid("Show this garment first."));
                 }
-                task.begin("Fitting fabric and binding to the skeleton");
+                let gap = author::clearance(ease, piece.edit().history.current.gap_mm / 1000.)?;
+                let cached = self
+                    .fitted
+                    .take()
+                    .filter(|fit| fit.matches(piece, hem, pattern, gap, &placement))
+                    .map(|fit| fit.points);
+                task.begin(if cached.is_some() {
+                    "Checking the fit and binding to the skeleton"
+                } else {
+                    "Fitting fabric and binding to the skeleton"
+                });
                 message = author::tailor(
                     &mut piece.scene,
                     revision,
                     placement,
                     author::Tailoring {
+                        cached,
                         dress,
                         hem,
                         distance,
@@ -818,6 +867,14 @@ async fn dispatch(
     action: Action,
 ) -> std::result::Result<Value, String> {
     let state = state.inner().clone();
+    if let Some(old) = state
+        .fitting
+        .lock()
+        .map_err(|_| "Restart the editor.")?
+        .take()
+    {
+        old.store(true, Ordering::Relaxed);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let mut ws = state
             .current
@@ -896,7 +953,9 @@ async fn dress_preview(
     hem: Option<f64>,
     pattern: Option<pattern::Pattern>,
     ease: Option<f64>,
+    placement: Option<Placement>,
 ) -> std::result::Result<tauri::ipc::Response, String> {
+    let placement = placement.unwrap_or_default();
     let current = state.current.clone();
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(old) = state
@@ -912,7 +971,12 @@ async fn dress_preview(
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
             let piece = ws.wardrobe.get(&id).map_err(|e| e.detail)?;
             let g = piece.edit();
-            if g.history.revision.0 != revision || g.history.current.solved.is_some() {
+            let mut layout = g.history.current.clone();
+            layout.placement = placement;
+            if g.history.revision.0 != revision
+                || layout.solved.is_some()
+                || !layout.valid(g.draft.parts.len())
+            {
                 return Err("Garment changed during placement.".to_owned());
             }
             (
@@ -923,14 +987,35 @@ async fn dress_preview(
         };
         let gap = author::clearance(ease, gap).map_err(|e| e.detail)?;
         let points = match (hem, pattern) {
-            (Some(hem), None) => dress::preview(&profile, &source.mesh, gap, hem, &stop),
-            (None, Some(cut)) => {
-                cut.preview(&profile, &source.mesh, gap, &Placement::default(), &stop)
+            (Some(hem), None) => {
+                dress::preview(&profile, &source.mesh, gap, hem, &placement, &stop)
             }
+            (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &placement, &stop),
             _ => Err(invalid("Choose one garment style.")),
         }
         .map_err(|e| e.detail)?;
-        Ok(tauri::ipc::Response::new(encode_points(&points)))
+        let response = tauri::ipc::Response::new(encode_points(&points));
+        let mut ws = current.lock().map_err(|_| "Restart the editor.")?;
+        let cache = CachedFit {
+            placement,
+            source: Arc::downgrade(&source),
+            body: Arc::downgrade(&profile),
+            revision,
+            hem,
+            pattern,
+            gap,
+            points,
+        };
+        if stop.load(Ordering::Relaxed)
+            || !ws
+                .wardrobe
+                .get(&id)
+                .is_ok_and(|p| cache.matches(p, hem, pattern, gap, &placement))
+        {
+            return Err("Garment changed during placement.".into());
+        }
+        ws.fitted = Some(cache);
+        Ok(response)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1280,6 +1365,8 @@ mod interaction_tests {
         let hash = var("ASSDRIP_QA_HASH")?;
         for (name, cut, low, high) in [
             ("jacket", pattern::Cut::Sleeves, 0.465, 0.852),
+            ("long_hoodie", pattern::Cut::Sleeves, 0.465, 0.852),
+            ("oversized_sweater", pattern::Cut::Sleeves, 0.465, 0.852),
             ("revice_camo_jeans", pattern::Cut::Legs, 0.052, 0.57),
         ] {
             let mut workspace = Workspace::default();
@@ -1329,6 +1416,40 @@ mod interaction_tests {
                     payload(&workspace.wardrobe, &id, Some(i))?,
                 )?;
             }
+            let cache = CachedFit {
+                placement: Placement::default(),
+                revision: 0,
+                body: Arc::downgrade(&profile),
+                source: Arc::downgrade(&source),
+                points: preview.clone(),
+                pattern: Some(pattern),
+                hem: None,
+                gap: 0.003,
+            };
+            assert!(cache.matches(piece, None, Some(pattern), 0.003, &Placement::default()));
+            assert!(!cache.matches(piece, None, Some(pattern), 0.016, &Placement::default()));
+            assert!(!cache.matches(
+                piece,
+                None,
+                Some(pattern::Pattern {
+                    cuff: 0.66,
+                    ..pattern
+                }),
+                0.003,
+                &Placement::default()
+            ));
+            assert!(!cache.matches(
+                piece,
+                None,
+                Some(pattern),
+                0.003,
+                &Placement {
+                    scale: 1.04,
+                    ..Default::default()
+                }
+            ));
+            workspace.fitted = Some(cache);
+            let start = std::time::Instant::now();
             let state = workspace.apply(
                 Action::Tailor {
                     id: id.clone(),
@@ -1343,7 +1464,12 @@ mod interaction_tests {
                 &stop,
                 &task,
             )?;
-            println!("{name} {}", state["message"]);
+            println!(
+                "{name} {} · accepted in {:?}",
+                state["message"],
+                start.elapsed()
+            );
+            assert!(workspace.fitted.is_none());
             let w = &workspace.wardrobe;
             let m = w.pieces[0].scene.garment().unwrap();
             assert_eq!(m.positions, preview);
@@ -1375,7 +1501,28 @@ mod interaction_tests {
                 1000. * gaps[gaps.len() / 2],
                 1000. * gaps[gaps.len() * 9 / 10]
             );
-            assert!(gaps[gaps.len() / 2] < 0.012 && gaps[gaps.len() * 9 / 10] < 0.020);
+            if matches!(name, "long_hoodie" | "oversized_sweater") {
+                assert!(gaps[gaps.len() / 2] < 0.013 && gaps[gaps.len() * 9 / 10] < 0.021);
+                let peak = m
+                    .faces
+                    .iter()
+                    .map(|f| {
+                        let [a, b, c] = f.vertices.map(|i| m.positions[i.0 as usize]);
+                        a.distance(b).max(b.distance(c)).max(c.distance(a))
+                    })
+                    .fold(0., f64::max);
+                println!("{name} longest edge {:.2} mm", 1000. * peak);
+                assert!(peak < 0.08);
+                for sign in [-1., 1.] {
+                    assert!(
+                        m.positions
+                            .iter()
+                            .any(|v| sign * v.x > 0.4 && v.y < 1.035 && v.z > 0.095)
+                    );
+                }
+            } else {
+                assert!(gaps[gaps.len() / 2] < 0.012 && gaps[gaps.len() * 9 / 10] < 0.020);
+            }
             if let Some(clip) = &w.clip {
                 for frame in [0, 20, 40, 60, 91] {
                     if let Some(pose) = clip.samples.frame(frame) {
@@ -1423,7 +1570,7 @@ mod interaction_tests {
         let id = p.id.clone();
         let profile = p.scene.profile.as_deref().unwrap();
         let draft = &p.edit().draft.mesh;
-        let points = dress::preview(profile, draft, 0.003, 0.226, &stop)?;
+        let points = dress::preview(profile, draft, 0.003, 0.226, &Placement::default(), &stop)?;
         // A small nearest-skin distance alone can mean that the collar has
         // attached to the chin. Measure its front edge against the neck too.
         let surface = ad_geometry::Surface::build(&profile.body, &stop).map_err(author::failure)?;
@@ -1460,7 +1607,7 @@ mod interaction_tests {
         );
         assert!(neck.clone().any(|p| p.z > 0.02 * h));
         assert!(neck.clone().any(|p| p.z < -0.02 * h));
-        let longer = dress::preview(profile, draft, 0.003, 0.052, &stop)?;
+        let longer = dress::preview(profile, draft, 0.003, 0.052, &Placement::default(), &stop)?;
         let min_y = |v: &[glam::DVec3]| v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         assert!(min_y(&points) - min_y(&longer) > 0.20);
         for (file, data) in [
@@ -1504,6 +1651,29 @@ mod interaction_tests {
             &task,
         )?;
         assert_eq!(undo["pieces"][0]["fit"], false);
+        let piece = &ws.wardrobe.pieces[0];
+        let delta = Placement {
+            translation_mm: [1., 2., 0.],
+            ..Default::default()
+        };
+        let profile = piece.scene.profile.as_ref().unwrap();
+        let source = &piece.edit().draft;
+        let preview = dress::preview(profile, &source.mesh, 0.003, 0.226, &delta, &stop)?;
+        std::fs::write(output.join("adjusted.bin"), encode_points(&preview))?;
+        let cache = CachedFit {
+            body: Arc::downgrade(profile),
+            source: Arc::downgrade(source),
+            revision: piece.edit().history.revision.0,
+            placement: delta,
+            hem: Some(0.226),
+            pattern: None,
+            gap: 0.003,
+            points: preview.clone(),
+        };
+        assert!(cache.matches(piece, Some(0.226), None, 0.003, &delta));
+        assert!(!cache.matches(piece, Some(0.052), None, 0.003, &delta));
+        assert!(!cache.matches(piece, Some(0.226), None, 0.003, &Placement::default()));
+        ws.fitted = Some(cache);
         let placed = ws.apply(
             tailor(
                 undo["pieces"][0]["revision"].as_u64().unwrap(),
@@ -1516,6 +1686,8 @@ mod interaction_tests {
             &task,
         )?;
         println!("manual {}", placed["message"]);
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment_points, preview);
+        assert!(ws.fitted.is_none());
         assert!(
             (ws.wardrobe.pieces[0].scene.garment_points[0].y - points[0].y - 0.002).abs() < 1e-10
         );

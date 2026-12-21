@@ -1057,3 +1057,12 @@ small {
   background: transparent;
   color: #b8bcc5;
 }
+
+.autoFit {
+  display:grid;
+  gap:4px;
+  padding:10px 12px;
+  border-radius:10px;
+  background:#202226;
+}
+.autoFit small{font-size:12px;line-height:18px;color:#b1bbca;overflow-wrap:anywhere}

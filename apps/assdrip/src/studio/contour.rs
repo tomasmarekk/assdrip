@@ -69,6 +69,19 @@ pub(crate) fn conform(
     let scale = height * 0.016;
     let start = points.to_vec();
     let mut indices = HashMap::new();
+    let bind = |p: DVec3, indices: &mut HashMap<glam::I64Vec3, usize>| {
+        let pos = p / scale;
+        let lo = pos.floor();
+        let f = pos - lo;
+        std::array::from_fn(|i| {
+            let offset = glam::IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, (i as i32 >> 2) & 1);
+            let key = lo.as_ivec3().as_i64vec3() + offset.as_i64vec3();
+            let n = indices.len();
+            let node = *indices.entry(key).or_insert(n);
+            let w = DVec3::ONE - (offset.as_dvec3() - f).abs();
+            (node, w.x * w.y * w.z)
+        })
+    };
     let mut samples = Vec::new();
     for (index, &p) in points.iter().enumerate() {
         if index % 1024 == 0 {
@@ -86,17 +99,7 @@ pub(crate) fn conform(
         } else {
             1.
         };
-        let pos = p / scale;
-        let lo = pos.floor();
-        let f = pos - lo;
-        let nodes = std::array::from_fn(|i| {
-            let offset = glam::IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, (i as i32 >> 2) & 1);
-            let key = lo.as_ivec3().as_i64vec3() + offset.as_i64vec3();
-            let n = indices.len();
-            let node = *indices.entry(key).or_insert(n);
-            let w = DVec3::ONE - (offset.as_dvec3() - f).abs();
-            (node, w.x * w.y * w.z)
-        });
+        let nodes = bind(p, &mut indices);
         samples.push(Sample {
             index,
             strength,
@@ -117,7 +120,26 @@ pub(crate) fn conform(
     let desired = target
         .gap
         .max(if torso.is_some() { 0.0033 } else { 0.0045 });
-    for _ in 0..if torso.is_none() { 10 } else { 5 } {
+    for pass in 0..if torso.is_none() { 13 } else { 5 } {
+        if pass > 0 && torso.is_none() {
+            indices.clear();
+            // Re-sample the field in the current pose. Reusing the initial
+            // stencil after a large move can fold a cuff onto itself.
+            for (i, s) in samples.iter_mut().enumerate() {
+                if i % 1024 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                s.nodes = bind(points[s.index], &mut indices);
+            }
+            field.resize(indices.len(), DVec3::ZERO);
+            weights.resize(indices.len(), 0.);
+            weights.fill(0.);
+            for s in &samples {
+                for &(node, w) in &s.nodes {
+                    weights[node] += w;
+                }
+            }
+        }
         constraints.clear();
         field.fill(DVec3::ZERO);
         for (i, s) in samples.iter().enumerate() {
@@ -175,6 +197,11 @@ pub(crate) fn conform(
                 for ((d, w), sum) in field.iter_mut().zip(&weights).zip(&next) {
                     *d = d.lerp(*sum / w.max(0.001), 0.80);
                 }
+            }
+        }
+        if torso.is_none() {
+            for d in &mut field {
+                *d = d.clamp_length_max(scale * 0.36);
             }
         }
         for s in &samples {

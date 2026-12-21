@@ -1,6 +1,6 @@
 {
   "productName": "AssDrip",
-  "version": "0.2.21",
+  "version": "0.2.22",
   "identifier": "com.assdrip.studio",
   "build": {
     "frontendDist": "ui/dist"

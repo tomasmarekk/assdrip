@@ -166,6 +166,8 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
   const [distance, range] = useState(85);
   const [placement, set] = useState(item.placement);
   const [ease, allow] = useState(3);
+  const [automatic, setAutomatic] = useState(true);
+  const [status, report] = useState("");
   const [pattern, received] = useState<{
     key: string;
     points?: Float32Array;
@@ -289,6 +291,60 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
   useLayoutEffect(() => {
     tool.current?.update(placement);
   }, [placement]);
+  useEffect(() => {
+    report("");
+    if (!key || !points || busy || isolated) return;
+    if (step !== 2 || !automatic || placement === identity) {
+      view.refitted(item.id, points, identity);
+      return;
+    }
+    if (!validPlacement(placement)) return;
+    const p = placement;
+    let active = true,
+      frame = 0;
+    const current = () => active && p === prev.current;
+    // Never rebind the handles or replace geometry underneath a new drag.
+    function show(data: Float32Array) {
+      if (!current()) return;
+      if (tool.current?.dragging()) {
+        frame = requestAnimationFrame(() => show(data));
+        return;
+      }
+      view.refitted(item.id, data, p);
+      report("Fit updated");
+    }
+    const timer = setTimeout(() => {
+      if (!current() || tool.current?.dragging()) return;
+      report("Updating fit…");
+      void invoke<ArrayBuffer>("dress_preview", {
+        id: item.id,
+        revision: item.revision,
+        ...JSON.parse(key),
+        placement: p,
+      })
+        .then((data) => show(new Float32Array(data)))
+        .catch((e) => {
+          if (!current()) return;
+          report(String(e));
+        });
+    }, 260);
+    return () => {
+      active = false;
+      clearTimeout(timer);
+      cancelAnimationFrame(frame);
+    };
+  }, [
+    key,
+    points,
+    placement,
+    automatic,
+    step,
+    isolated,
+    busy,
+    view,
+    item.id,
+    item.revision,
+  ]);
   useEffect(() => {
     if (step !== 2 || busy) return;
     const key = (e: KeyboardEvent) => {
@@ -530,6 +586,20 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
                     ? "E · Drag a ring. Hold Shift for 15° steps."
                     : "R · Drag the centre to resize evenly, or a box for one axis."}
               </p>
+              {points && (
+                <div className="autoFit">
+                  <Option
+                    label="Refit after moving"
+                    checked={automatic}
+                    change={setAutomatic}
+                  />
+                  <small role="status">
+                    {automatic
+                      ? status || "Release a handle to see the fitted shape."
+                      : "Preview placement only until Fit & wear."}
+                  </small>
+                </div>
+              )}
               <div className="row between">
                 <Button
                   size="sm"

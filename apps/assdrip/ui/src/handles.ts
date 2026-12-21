@@ -173,6 +173,7 @@ export function handles(
   window.addEventListener("blur", blur, opts);
   return {
     update,
+    dragging: () => active !== undefined,
     dispose() {
       listeners.abort();
       end(true);

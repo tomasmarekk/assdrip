@@ -459,6 +459,30 @@ export class Viewport {
       if (isolated) this.frame();
     };
   }
+  // Update only the disposable fitting geometry. The handles already apply
+  // the placement as a mesh transform, so convert the fitted world positions
+  // back to the handle's local frame without moving its pivot.
+  refitted(id: string, positions: Float32Array, p: Placement) {
+    const geo = this.layers.get(id)?.mesh.geometry;
+    if (!geo || geo !== this.fitGeometry) return;
+    const ids = geo.getAttribute("point"),
+      pos = geo.getAttribute("position");
+    const inverse = placementMatrix(p).invert(),
+      q = new T.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      const n = ids.getX(i) * 3;
+      if (n < 0 || n + 2 >= positions.length)
+        throw Error("Fitting preview does not match the garment.");
+      q.fromArray(positions, n).applyMatrix4(inverse);
+      pos.setXYZ(i, q.x, q.y, q.z);
+    }
+    pos.needsUpdate = true;
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    this.draw = true;
+  }
+  private fitGeometry?: T.BufferGeometry;
   pattern(id: string, positions: Float32Array) {
     const layer = this.layers.get(id);
     if (!layer) return;
@@ -490,8 +514,10 @@ export class Viewport {
           box.max.x > 0.04 * h);
     }
     layer.mesh.geometry = geo;
+    this.fitGeometry = geo;
     this.draw = true;
     return () => {
+      if (this.fitGeometry === geo) this.fitGeometry = undefined;
       if (this.layers.get(id) === layer) this.pose.covered.value = covered;
       layer.mesh.geometry = original;
       geo.dispose();
