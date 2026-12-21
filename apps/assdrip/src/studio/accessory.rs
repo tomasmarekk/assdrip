@@ -9,6 +9,8 @@ use glam::{DMat3, DVec3};
 pub(super) enum Kind {
     Left,
     Right,
+    Pair,
+    Gloves,
     Hat,
     Tie,
 }
@@ -23,6 +25,7 @@ pub(super) struct Accessory {
 impl Kind {
     fn joint(self) -> &'static str {
         match self {
+            Self::Pair | Self::Gloves => unreachable!("a pair has two attachment bones"),
             Self::Left => "foot_l",
             Self::Right => "foot_r",
             Self::Hat => "head",
@@ -38,6 +41,8 @@ impl Kind {
     }
     fn label(self) -> &'static str {
         match self {
+            Self::Pair => "Both shoes",
+            Self::Gloves => "Both gloves",
             Self::Left => "Left",
             Self::Right => "Right",
             Self::Hat => "Head",
@@ -109,6 +114,34 @@ fn forward(points: &[DVec3], kind: Kind, mid: DVec3, size: DVec3) -> u8 {
             _ => {}
         }
     }
+    // A dense row of laces can outweigh the whole ankle. The highest
+    // horizontal band of a shoe is at its heel regardless of tessellation.
+    if matches!(kind, Kind::Left | Kind::Right) {
+        let (a, b) = bounds(
+            points
+                .iter()
+                .copied()
+                .filter(|p| p.y > mid.y + size.y * 0.27),
+        );
+        let heel = mid - (a + b) * 0.5;
+        if heel.is_finite() && heel.x.abs().max(heel.z.abs()) > size.x.max(size.z) * 0.08 {
+            d = heel;
+        }
+    } else if kind == Kind::Hat
+        && size.y < 0.7 * size.x.max(size.z)
+        && size.x.max(size.z) > 1.18 * size.x.min(size.z)
+    {
+        let (a, b) = bounds(
+            points
+                .iter()
+                .copied()
+                .filter(|p| p.y > mid.y + size.y * 0.27),
+        );
+        let crown = (a + b) * 0.5 - mid;
+        if crown.z.abs() > 0.07 * size.z || crown.x.abs() > 0.07 * size.x {
+            d = crown;
+        }
+    }
     let along_x = match kind {
         Kind::Tie => d.x.abs() > d.z.abs(),
         _ => size.x > size.z,
@@ -120,13 +153,13 @@ fn forward(points: &[DVec3], kind: Kind, mid: DVec3, size: DVec3) -> u8 {
         _ => 0,
     }
 }
-fn register(
+fn align(
     profile: &Profile,
-    source: &Mesh,
+    points: &[DVec3],
     spec: Accessory,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
-    let points = &source.positions;
+    ad_geometry::check(stop).map_err(author::failure)?;
     let kind = spec.kind;
     let (_, joint) = bone(profile, kind.joint())?;
     let (low, high) = bounds(points.iter().copied());
@@ -138,9 +171,38 @@ fn register(
     let center = (high + low) * 0.5;
     let turn = yaw((forward(points, kind, center, high - low) + spec.turns) % 4);
     let mut out: Vec<_> = points.iter().map(|p| turn * (*p - center)).collect();
+    if matches!(kind, Kind::Left | Kind::Right) && spec.turns == 0 {
+        // Find the actual sole axis when a boot was exported diagonally.
+        let mut m = DVec3::ZERO;
+        let mut cov = DVec3::ZERO;
+        let mut count = 0.;
+        let threshold = (high.y - low.y) * (-0.3);
+        for p in out.iter().filter(|p| p.y < threshold) {
+            count += 1.;
+            let d = *p - m;
+            m += d / count;
+            let q = *p - m;
+            cov += DVec3::new(d.x * q.x, d.x * q.z, d.z * q.z);
+        }
+        let angle = 0.5 * (2. * cov.y).atan2(cov.z - cov.x);
+        if count > 6.
+            && (0.18..0.74).contains(&angle.abs())
+            && (cov.z - cov.x).hypot(2. * cov.y) > (cov.x + cov.z) * 0.45
+        {
+            let turn = DMat3::from_rotation_y(-angle);
+            for p in &mut out {
+                *p = turn * *p;
+            }
+            let (a, b) = bounds(out.iter().copied());
+            for p in &mut out {
+                *p -= (a + b) * 0.5;
+            }
+        }
+    }
     let (lo, hi) = bounds(out.iter().copied());
     let size = (hi - lo).max(DVec3::splat(1e-6));
     match kind {
+        Kind::Pair | Kind::Gloves => return Err(invalid("Select an individual foot.")),
         Kind::Left | Kind::Right => {
             let left = kind == Kind::Left;
             let ball = bone(profile, if left { "ball_l" } else { "ball_r" })?.1;
@@ -197,6 +259,49 @@ fn register(
             };
             let mut dst = (a + b) * 0.5;
             dst.y = brim - (lo.y + size.y * 0.20) * scale;
+            // A deep shell with ear guards or a chin strap has no brim at
+            // the bottom. Reference the crown instead of lifting the helmet.
+            let mut scale = scale;
+            if size.z > size.x * 1.18 && size.y < size.z * 0.7 {
+                // A peaked cap extends forward of its headband. Center the
+                // band itself, leaving the visor above the eyebrows.
+                if !spec.keep {
+                    scale *= 1.11;
+                }
+                dst.y = brim - (lo.y + size.y * 0.165) * scale;
+                dst.z += size.z * scale * 0.062;
+            } else if size.y > size.x.max(size.z) * 0.84 {
+                let (min, max) = bounds(out.iter().copied().filter(|p| p.x.abs() > size.x * 0.42));
+                if max.y - min.y < size.y * 0.62 && hi.y - max.y > size.y * 0.35 {
+                    // Tall decoration above a tilted, narrow brim. Seat
+                    // the band at the head instead of aligning its tip.
+                    if !spec.keep {
+                        scale = ((b.x - a.x) * 1.95 / size.x).min(scale * 2.);
+                    }
+                    let center = (min + max) * 0.5;
+                    // Level a pitched brim using its outer band, excluding
+                    // ornaments that rise above the crown.
+                    let mut zz = 0.;
+                    let mut yz = 0.;
+                    for p in out.iter().filter(|p| p.x.abs() > size.x * 0.42) {
+                        let r = *p - center;
+                        zz += r.z * r.z;
+                        yz += r.y * r.z;
+                    }
+                    let tilt = (yz / zz.max(1e-10)).atan().clamp(-0.65, 0.65) * 0.82;
+                    let level = DMat3::from_rotation_x(tilt);
+                    for p in &mut out {
+                        *p = level * (*p - center);
+                    }
+                    dst.y = brim + height * 0.029;
+                } else {
+                    if !spec.keep {
+                        scale *= 1.24;
+                    }
+                    dst.y = top.y + height * 0.024 - hi.y * scale;
+                    dst.z -= height * 0.007;
+                }
+            }
             for v in &mut out {
                 *v = dst + *v * scale;
             }
@@ -279,7 +384,111 @@ fn register(
             }
         }
     }
-    if !spec.keep && kind != Kind::Hat {
+    Ok(out)
+}
+
+// Split only across a clear lateral gap. No triangle may stretch between
+// the two feet. Keep the original vertex, UV and material indices throughout.
+fn pair_sides(source: &Mesh, gloves: bool) -> Result<Vec<bool>> {
+    let points = &source.positions;
+    let (a, b) = bounds(points.iter().copied());
+    let axis = if gloves && b.z - a.z > b.x - a.x {
+        2
+    } else {
+        0
+    };
+    let mid = (a[axis] + b[axis]) * 0.5;
+    let gap = (b[axis] - a[axis]) * 0.025;
+    let positive = points.iter().map(|p| p[axis] > mid).collect::<Vec<_>>();
+    if gap <= 0.
+        || points.iter().any(|p| (p[axis] - mid).abs() <= gap)
+        || source.faces.iter().any(|f| {
+            let [i, j, k] = f.vertices.map(|v| positive[v.0 as usize]);
+            i != j || i != k
+        })
+    {
+        return Err(invalid(
+            "Choose Both for two separate pieces. For one piece, select a side or use Position first.",
+        ));
+    }
+    if gloves {
+        return Ok(positive);
+    }
+    let half = points
+        .iter()
+        .copied()
+        .filter(|p| p.x > mid)
+        .collect::<Vec<_>>();
+    let (low, high) = bounds(half.iter().copied());
+    let reversed = forward(&half, Kind::Left, (low + high) * 0.5, high - low) == 2;
+    Ok(positive.into_iter().map(|side| side != reversed).collect())
+}
+
+fn glove(profile: &Profile, points: &[DVec3], left: bool, spec: Accessory) -> Result<Vec<DVec3>> {
+    let side = if left { "l" } else { "r" };
+    let joint = |name: &str| bone(profile, &format!("{name}_{side}")).map(|(_, x)| x);
+    let root = joint("hand")?;
+    let finger = joint("middle_03")? - root;
+    let across = joint("index_01")? - joint("pinky_01")?;
+    let invalid_hand = || invalid("Check hand landmarks or use Position first.");
+    let forward = finger.try_normalize().ok_or_else(invalid_hand)?;
+    let normal = forward
+        .cross(across)
+        .try_normalize()
+        .ok_or_else(invalid_hand)?;
+    let frame = DMat3::from_cols(normal.cross(forward), -forward, normal);
+    let (a, b) = bounds(points.iter().copied());
+    let size = b - a;
+    if size.y < 1e-8 {
+        return Err(invalid_hand());
+    }
+    let center = ((a + b) * 0.5).with_y(b.y - size.y * 0.24);
+    let turn = yaw((u8::from(size.z > size.x) + spec.turns) % 4);
+    let scale = if spec.keep {
+        1.
+    } else {
+        finger.length() * 1.60 / size.y
+    };
+    Ok(points
+        .iter()
+        .map(|p| root + frame * turn * (*p - center) * scale)
+        .collect())
+}
+
+fn register(
+    profile: &Profile,
+    source: &Mesh,
+    spec: Accessory,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let kind = spec.kind;
+    let gloves = kind == Kind::Gloves;
+    let mut out = if kind == Kind::Pair || gloves {
+        let left = pair_sides(source, gloves)?;
+        let mut out = source.positions.clone();
+        for (side, kind) in [(true, Kind::Left), (false, Kind::Right)] {
+            let indices = left
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &s)| (s == side).then_some(i))
+                .collect::<Vec<_>>();
+            let points = indices.iter().map(|&i| out[i]).collect::<Vec<_>>();
+            let placed = if gloves {
+                glove(profile, &points, side, spec)?
+            } else {
+                align(profile, &points, Accessory { kind, ..spec }, stop)?
+            };
+            for (i, p) in indices.into_iter().zip(placed) {
+                out[i] = p;
+            }
+        }
+        out
+    } else {
+        align(profile, &source.positions, spec, stop)?
+    };
+    if !spec.keep && !matches!(kind, Kind::Hat | Kind::Gloves) {
+        let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
+        let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
         // Enforce a minimum clearance without drawing the loose blade or
         // detached laces back to the body.
         contour::conform(
@@ -295,6 +504,13 @@ fn register(
             },
             stop,
         )?;
+        // An insole that spans the toe box cannot clear the foot on
+        // both sides. Contain any push below the registered outsole.
+        if let Some(floor) = sole {
+            for p in &mut out {
+                p.y = p.y.max(floor - 0.004);
+            }
+        }
     }
     Ok(out)
 }
@@ -405,7 +621,7 @@ impl Accessory {
         }
     }
 }
-fn validate(piece: &wardrobe::Piece, rev: u64) -> Result<()> {
+pub(super) fn validate(piece: &wardrobe::Piece, rev: u64) -> Result<()> {
     let h = &piece.edit().history;
     if !piece.visible
         || h.revision.0 != rev
@@ -463,7 +679,39 @@ fn finish(
 ) -> Result<Mesh> {
     let mut mesh = source.clone();
     mesh.positions = points;
-    mesh.skin = if kind == Kind::Tie {
+    mesh.skin = if kind == Kind::Gloves {
+        let sides = pair_sides(source, true)?;
+        let l = bone(profile, "hand_l")?.0;
+        let r = bone(profile, "hand_r")?.0;
+        Skin {
+            bones: profile.rig.0.len() as u32,
+            offsets: (0..=sides.len() as u32).collect(),
+            influences: sides
+                .into_iter()
+                .map(|side| Influence {
+                    bone: if side { l } else { r },
+                    weight: 1.,
+                })
+                .collect(),
+        }
+    } else if kind == Kind::Pair {
+        let sides = pair_sides(source, false)?;
+        let left = skin(profile, &mesh.positions, Kind::Left)?;
+        let right = skin(profile, &mesh.positions, Kind::Right)?;
+        let mut output = Skin {
+            bones: left.bones,
+            offsets: vec![0],
+            influences: Vec::with_capacity(sides.len()),
+        };
+        for (i, side) in sides.into_iter().enumerate() {
+            let s = if side { &left } else { &right };
+            output
+                .influences
+                .extend_from_slice(&s.influences[s.offsets[i] as usize..s.offsets[i + 1] as usize]);
+            output.offsets.push(output.influences.len() as u32);
+        }
+        output
+    } else if kind == Kind::Tie {
         // Use the same spatial binding as the shirt and lapels. A very
         // long loose end may still be outside the transfer radius.
         let opts = ad_motion::Options {
@@ -487,6 +735,61 @@ fn finish(
     ad_interchange::validate_mesh(&mesh)?;
     Ok(mesh)
 }
+/// User-placed props can extend far beyond the skin. A single chosen joint
+/// preserves all distances, even on disconnected straps, buckles and lenses.
+pub(super) fn rigid(
+    w: &mut Wardrobe,
+    id: &str,
+    revision: u64,
+    joint: &str,
+    placement: Placement,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let profile = w.profile.clone().ok_or_else(|| invalid("Select a body."))?;
+    let piece = w.get_mut(id)?;
+    validate(piece, revision)?;
+    let edit = piece.edit();
+    let mut layout = edit.history.current.clone();
+    layout.placement = placement;
+    if !layout.valid(edit.draft.parts.len()) {
+        return Err(invalid("Check the placement."));
+    }
+    let (anchor, _) = bone(&profile, joint)?;
+    let source = &edit.draft.mesh;
+    let mut mesh = source.clone();
+    let transform = placement.matrix(DVec3::ZERO);
+    for (i, p) in mesh.positions.iter_mut().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        *p = transform.transform_point3(*p);
+    }
+    mesh.skin = Skin {
+        bones: profile.rig.0.len() as u32,
+        offsets: (0..=mesh.positions.len() as u32).collect(),
+        influences: vec![
+            Influence {
+                bone: anchor,
+                weight: 1.
+            };
+            mesh.positions.len()
+        ],
+    };
+    ad_import::refresh_basis(source, &mut mesh)?;
+    ad_interchange::validate_mesh(&mesh)?;
+    ad_geometry::check(stop).map_err(author::failure)?;
+    let settings = Layering {
+        outward: 0,
+        inward: 0,
+        ..layout.layering
+    };
+    bind(&mut piece.scene, mesh, settings);
+    w.dirty = true;
+    Ok(format!(
+        "Attached to {joint}. Check the placement in motion."
+    ))
+}
+
 pub(super) fn wear(
     w: &mut Wardrobe,
     id: &str,

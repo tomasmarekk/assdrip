@@ -89,3 +89,102 @@ test("outfit pieces select the appropriate fitter, including side-facing formal 
     "sleeves",
   );
 });
+
+import { setupHint, defaultAnchor } from "../src/zones.ts";
+test("separate shoes, a pair, and a combined outfit get different starting areas", () => {
+  const geometry = (xs, height = 1) => {
+    const m = new T.BufferGeometry();
+    m.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(
+        xs.flatMap((x) => [x, 0, 0, x, height, 0.1]),
+        3,
+      ),
+    );
+    m.computeBoundingBox();
+    return m;
+  };
+  assert.equal(
+    setupHint("sneakers", false, geometry([-1, -0.2, 0.2, 1])).side,
+    "pair",
+  );
+  assert.equal(setupHint("boot", false, geometry([-1, 0, 1])).side, "right");
+  assert.equal(
+    setupHint("jeans_w_tank", false, geometry([-1, 0, 1], 4)).kind,
+    "Full body",
+  );
+  assert.equal(initialStyle("cyberpunk_hood"), "Hood");
+  assert.equal(defaultAnchor("Backpack", new Set()), "spine_05");
+  assert.equal(defaultAnchor("Glasses", new Set()), "head");
+  assert.equal(defaultAnchor("Gloves", new Set([-7])), "hand_r");
+  assert.equal(defaultAnchor("Gloves", new Set([-7, 7])), "");
+});
+test("manual placement preserves source proportions across units and offsets", () => {
+  const m = new T.BufferGeometry();
+  m.setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      [0, 0, 0, 0.06, 1.13, 0.08, -0.06, 1.3, -0.08, 0, 1.7, 0],
+      3,
+    ),
+  );
+  m.computeBoundingBox();
+  const center = new T.Vector3(1, 2, 3);
+  const box = new T.Box3().setFromCenterAndSize(
+    center,
+    new T.Vector3(0.8, 0.5, 0.3),
+  );
+  const a = suggest(m, box, selectionFor("Jacket"), false, "Jacket");
+  const b = suggest(
+    m,
+    new T.Box3(
+      box.min.clone().multiplyScalar(1000),
+      box.max.clone().multiplyScalar(1000),
+    ),
+    selectionFor("Jacket"),
+    false,
+    "Jacket",
+  );
+  assert.ok(Math.abs(b.scale * 1000 - a.scale) < 1e-10);
+  assert.ok(
+    new T.Vector3(...a.translation_mm).distanceTo(
+      new T.Vector3(...b.translation_mm),
+    ) < 1e-8,
+  );
+});
+
+test("separated gloves along depth and a sleeved outfit use their own setup", () => {
+  const m = new T.BufferGeometry();
+  m.setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      [-0.3, 0, -1, 0.3, 1, -0.3, -0.3, 1, 0.3, 0.3, 0, 1],
+      3,
+    ),
+  );
+  m.computeBoundingBox();
+  assert.deepEqual(setupHint("combat_gloves", false, m), {
+    kind: "Gloves",
+    side: "pair",
+  });
+  const set = selectionFor("Full body");
+  assert.equal(patternFor(set, "Full body", false).cut, "outfit");
+  assert.equal(patternFor(switchZone(set, 5, false), "Full body", false), null);
+});
+
+test("offer separated variants with a clear gap, keep connected hats whole", () => {
+  const m = new T.BufferGeometry();
+  function hint(depth) {
+    m.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(
+        [-1, 0, -2, 1, 1, -depth, -1, 0, depth, 1, 1, 2, 0, 0, 2],
+        3,
+      ),
+    );
+    m.computeBoundingBox();
+    return setupHint("military_hat", false, m);
+  }
+  assert.equal(hint(1).split, 2);
+  assert.equal(hint(0.06).split, undefined);
+});

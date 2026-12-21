@@ -1,10 +1,11 @@
 import * as T from "three";
+import { armEditor, type ArmPose, type ArmRig } from "./bind-pose";
 import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
 import { decodeDistances, type Field } from "./live-fit";
 import { handles } from "./handles";
 import { placementMatrix, spacingInput, type Mode } from "./placement";
-import { identity, suggest } from "./zones";
+import { identity, suggest, setupHint } from "./zones";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, necklineView, type Issue } from "./findings";
 import { Coverage, readMask, type Proposal } from "./coverage";
@@ -816,11 +817,49 @@ export class Viewport {
       this.draw = true;
     };
   }
-  placementFor(id: string, selection: Set<number>, keep: boolean) {
+  setupHint(item: Piece) {
+    return setupHint(
+      item.name,
+      item.dress,
+      this.layers.get(item.id)?.mesh.geometry,
+    );
+  }
+  placementFor(
+    id: string,
+    selection: Set<number>,
+    keep: boolean,
+    kind: string,
+    initial: Placement,
+  ) {
     const mesh = this.layers.get(id)?.mesh,
       body = this.layers.get("body")?.mesh.geometry;
     if (!mesh || !body) return identity;
-    return suggest(body, mesh.geometry.boundingBox!, selection, keep);
+    let bounds = mesh.geometry.boundingBox!;
+    if (
+      initial.scale !== 1 ||
+      initial.translation_mm.some(Boolean) ||
+      initial.degrees.some(Boolean) ||
+      initial.factors?.some((f) => f !== 1)
+    ) {
+      // A reopened placement is already in world space. Recover the exact
+      // source bounds, including after a rotation or a nonuniform scale.
+      const inverse = placementMatrix(initial).invert(),
+        q = new T.Vector3();
+      const positions = mesh.geometry.getAttribute("position");
+      bounds = new T.Box3();
+      for (let i = 0; i < positions.count; i++)
+        bounds.expandByPoint(
+          q.fromBufferAttribute(positions, i).applyMatrix4(inverse),
+        );
+    }
+    return suggest(
+      body,
+      bounds,
+      selection,
+      keep,
+      kind,
+      initial.degrees.some(Boolean) ? undefined : mesh.geometry,
+    );
   }
   isolate(id: string, pieces: Piece[]) {
     const visible = new Set(pieces.filter((p) => p.visible).map((p) => p.id));
@@ -832,6 +871,35 @@ export class Viewport {
       this.layers.forEach(({ mesh }, key) => {
         mesh.visible = key === "body" ? this.visibility : visible.has(key);
       });
+      this.draw = true;
+    };
+  }
+  fittingPose(
+    rig: ArmRig,
+    pose: ArmPose,
+    mirror: boolean,
+    commit?: (q: ArmPose) => void,
+  ) {
+    const view = this.pose;
+    if (view.values.length !== rig.groups.length * 16) return;
+    const dispose = armEditor(
+      this.canvas,
+      this.scene,
+      this.camera,
+      rig,
+      pose,
+      mirror,
+      (palette) => {
+        rig.groups.forEach((g, i) => palette[g].toArray(view.values, i * 16));
+        view.enabled.value = true;
+        view.matrix.needsUpdate = true;
+        this.draw = true;
+      },
+      commit,
+    );
+    return () => {
+      dispose?.();
+      view.sample(null);
       this.draw = true;
     };
   }
@@ -1135,7 +1203,9 @@ export class Viewport {
       if (!layer) continue;
       const { mesh } = layer;
       const movement =
-        preview && mesh.visible ? layer.prepareFabric() : layer.movement?.current;
+        preview && mesh.visible
+          ? layer.prepareFabric()
+          : layer.movement?.current;
       const contacts =
         preview &&
         this.pose.separate.value &&

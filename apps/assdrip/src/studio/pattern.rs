@@ -4,12 +4,17 @@ use super::{AtomicBool, Profile, Result, author, contour, invalid};
 use ad_domain::Mesh;
 use glam::{DVec2, DVec3};
 
+mod arms;
+
 const STEPS: usize = 120;
 type Row = Vec<DVec2>;
 
 #[derive(Clone, Copy, PartialEq, Debug, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) enum Cut {
+    Placed,
+    Exact,
+    Outfit,
     Upper,
     Sleeves,
     Legs,
@@ -28,6 +33,8 @@ pub(crate) struct Pattern {
     pub turns: u8,
     #[serde(default)]
     pub straighten: f64,
+    #[serde(default)]
+    pub pose: Option<super::bind_pose::Rotations>,
 }
 
 // The depth axis can separate the two legs on side-facing exports.
@@ -736,12 +743,25 @@ impl UpperArm {
 }
 
 impl Pattern {
+    #[cfg(test)]
     pub(crate) fn register(
         self,
         profile: &Profile,
         mesh: &Mesh,
         stop: &AtomicBool,
     ) -> Result<Vec<DVec3>> {
+        Ok(self.registration(profile, mesh, stop)?.0)
+    }
+
+    fn registration(
+        self,
+        profile: &Profile,
+        mesh: &Mesh,
+        stop: &AtomicBool,
+    ) -> Result<(Vec<DVec3>, Option<f64>)> {
+        if matches!(self.cut, Cut::Placed | Cut::Exact) {
+            return Ok((mesh.positions.clone(), None));
+        }
         if !(0.0..0.9).contains(&self.low)
             || !(self.low + 0.02..=0.95).contains(&self.high)
             || !(0.4..=0.73).contains(&self.cuff)
@@ -777,6 +797,14 @@ impl Pattern {
             work
         });
         let mesh = turned.as_ref().unwrap_or(mesh);
+        if self.cut == Cut::Outfit {
+            return Ok((arms::outfit(profile, mesh, self, stop)?, Some(0.08)));
+        }
+        if self.cut == Cut::Sleeves
+            && let Some((points, pull)) = arms::register(profile, mesh, self, stop)?
+        {
+            return Ok((points, Some(pull)));
+        }
         let aligned = if self.cut == Cut::Sleeves {
             lower_sleeves(mesh)
         } else {
@@ -935,7 +963,7 @@ impl Pattern {
             }
             points.push(body.origin + DVec3::new(next.x, y, next.y) * body.height);
         }
-        Ok(points)
+        Ok((points, None))
     }
 }
 
@@ -948,18 +976,53 @@ impl Pattern {
         placement: &ad_project::edit::Placement,
         stop: &AtomicBool,
     ) -> Result<Vec<DVec3>> {
-        let mut points = self.register(profile, mesh, stop)?;
+        let (mut points, sleeve_pull) = self.registration(profile, mesh, stop)?;
+        if matches!(self.cut, Cut::Placed | Cut::Exact) {
+            let transform = placement.matrix(DVec3::ZERO);
+            for (index, p) in points.iter_mut().enumerate() {
+                if index % 1024 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                *p = transform.transform_point3(*p);
+            }
+            if let Some(pose) = self.pose {
+                super::bind_pose::restore(profile, &mut points, pose, stop)?;
+            }
+            if self.cut == Cut::Exact {
+                return Ok(points);
+            }
+            // Placement is absolute in the source space. Resolve contact at the
+            // chosen location without snapping free parts to the nearest limb.
+            contour::conform(
+                profile,
+                mesh,
+                &mut points,
+                contour::Target {
+                    cut: Some(self.cut),
+                    torso: None,
+                    locked: &[],
+                    gap,
+                    pull: 0.,
+                },
+                stop,
+            )?;
+            return Ok(points);
+        }
         if self.cut == Cut::Skirt {
             points = super::dress::skirt(profile, mesh, points, gap, stop)?;
             contour::reposition(profile, mesh, &mut points, placement, stop)?;
             return Ok(points);
         }
         let target = contour::Target {
-            cut: Some(self.cut),
+            cut: Some(if sleeve_pull.is_some() {
+                Cut::Placed
+            } else {
+                self.cut
+            }),
             torso: None,
             locked: &[],
             gap,
-            pull: 1.,
+            pull: sleeve_pull.unwrap_or(1.),
         };
         contour::conform(profile, mesh, &mut points, target, stop)?;
         contour::reposition(profile, mesh, &mut points, placement, stop)?;
@@ -1161,6 +1224,37 @@ mod tests {
     }
 
     #[test]
+    fn exact_manual_transfer_preserves_placement_and_skips_clearance() -> Result<()> {
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let body = ad_interchange::load_profile(&base.join("profile.json"))?;
+        let source = Scene::import(&base.join("vest.obj"), None)?;
+        let vest = source.garment().unwrap();
+        let style: Pattern = serde_json::from_value(
+            serde_json::json!({"cut":"exact","low":0.0,"high":0.9,"cuff":0.58}),
+        )
+        .unwrap();
+        let placement = ad_project::edit::Placement {
+            translation_mm: [-7., 53., 10.],
+            degrees: [12., 88., -30.],
+            scale: 0.73,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let expected = placement.matrix(DVec3::ZERO);
+        let points = style.preview(&body, vest, 0.008, &placement, &stop)?;
+        for (&p, &q) in points.iter().zip(&vest.positions) {
+            assert_eq!(p, expected.transform_point3(q));
+        }
+        assert!(
+            style
+                .preview(&body, vest, 0.003, &placement, &AtomicBool::new(true))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn section_fit_ignores_source_units_and_origin_and_obeys_ease() -> Result<()> {
         let base =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
@@ -1174,6 +1268,7 @@ mod tests {
             cuff: 0.58,
             match_rise: false,
             straighten: 0.,
+            pose: None,
             turns: 0,
         };
         let stop = AtomicBool::new(false);

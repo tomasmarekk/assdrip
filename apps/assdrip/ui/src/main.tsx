@@ -80,6 +80,9 @@ type Panel =
 const jobs: Record<string, string> = {
   add: "Reading garment",
   tailor: "Fitting and applying weights",
+  openCopy: "Fitting a copy with openings",
+  extractItem: "Separating the selected item",
+  attachRigid: "Attaching accessory",
   exchange: "Writing skeletal meshes and their materials",
   publish: "Building native wardrobe items and collecting dependencies",
   reconnect: "Connecting the shared wardrobe to a private Unreal project",
@@ -338,6 +341,8 @@ function App() {
       const next =
         current.pieces.some((p) => p.id === before.selected) &&
         action.type !== "add" &&
+        action.type !== "openCopy" &&
+        action.type !== "extractItem" &&
         action.type !== "tryOn"
           ? before.selected
           : (current.pieces.at(-1)?.id ?? "");
@@ -359,6 +364,8 @@ function App() {
           "new",
           "open",
           "add",
+          "openCopy",
+          "extractItem",
           "tryOn",
           "remove",
           "wear",
@@ -394,6 +401,8 @@ function App() {
         [
           "place",
           "add",
+          "openCopy",
+          "extractItem",
           "tryOn",
           "solve",
           "history",
@@ -431,7 +440,7 @@ function App() {
         action.type === "open",
       );
       if (
-        (action.type === "add" || action.type === "tryOn") &&
+        ["add", "tryOn", "extractItem"].includes(action.type) &&
         current.profile &&
         next &&
         !current.pieces.at(-1)?.fit
@@ -1203,6 +1212,8 @@ function App() {
           pieces={items}
           busy={!!busy}
           added={fitting.added}
+          arms={data?.profile?.arms}
+          bones={data?.profile?.boneNames ?? []}
           clipName={item.weighted ? data?.clip?.name : undefined}
           run={run}
           finish={async (a) => {

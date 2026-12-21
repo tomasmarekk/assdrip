@@ -3,7 +3,7 @@ mod detail;
 pub use detail::Reduction;
 mod fbx;
 mod glb;
-pub use glb::{working_copy, working_copy_at};
+pub use glb::{open_copy, working_copy, working_copy_at};
 mod obj;
 pub mod reference;
 mod resolver;

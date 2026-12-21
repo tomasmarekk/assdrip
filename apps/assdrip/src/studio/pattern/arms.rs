@@ -1,0 +1,529 @@
+//! An open jacket or a rolled cuff may have no continuous horizontal
+//! underarm section. Map the source tube directly to the reference arm.
+//! A single continuous field carries the sleeve, its lining and its trim.
+use super::{AtomicBool, DVec3, Mesh, Pattern, Profile, Result, author, ramp};
+use glam::DMat3;
+
+fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
+    let first = points.next()?;
+    Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
+}
+
+fn middle(points: impl Iterator<Item = DVec3>) -> Option<DVec3> {
+    bounds(points).map(|(a, b)| (a + b) * 0.5)
+}
+
+fn frame(axis: DVec3) -> Option<DMat3> {
+    let across = DVec3::Z.cross(axis).try_normalize()?;
+    Some(DMat3::from_cols(across, axis, across.cross(axis)))
+}
+
+struct Tube {
+    shoulder: DVec3,
+    direction: DVec3,
+    length: f64,
+    bow: DVec3,
+}
+
+impl Tube {
+    fn measure(points: &[DVec3], sign: f64) -> Option<Self> {
+        let arm = || {
+            points
+                .iter()
+                .filter(|p| p.x * sign > 0.)
+                .map(|p| p.with_x(p.x.abs()))
+        };
+        let z = middle(arm().filter(|p| (p.x - 0.38).abs() < 0.05 && p.y > -0.34))?.z;
+        let shoulder = DVec3::new(0.365, -0.18, z);
+        let end = middle(arm().filter(|p| p.x > 0.82))?;
+        let along = (end - shoulder).with_z(0.).try_normalize()?;
+        let outer = || arm().filter(|p| p.x > 0.59);
+        let reach = outer()
+            .map(|p| (p - shoulder).dot(along))
+            .reduce(f64::max)?;
+        // A small band at the distal end is much less sensitive to an
+        // angled cuff than the single lowest or widest vertex.
+        let mut delta =
+            middle(outer().filter(|p| (p - shoulder).dot(along) > reach - 0.085))? - shoulder;
+        delta += along * (reach - delta.dot(along) - 0.016);
+        let length = delta.length();
+        if !(0.45..1.55).contains(&length) || delta.x < 0.35 {
+            return None;
+        }
+        let direction = delta / length;
+        let center = middle(arm().filter(|p| {
+            p.x > 0.52 && ((p - shoulder).dot(direction) - length * 0.53).abs() < 0.06
+        }))? - shoulder;
+        let bow = center - direction * center.dot(direction);
+        Some(Self {
+            shoulder,
+            direction,
+            length,
+            bow: bow.clamp_length_max(0.16),
+        })
+    }
+}
+struct Arm {
+    tube: Tube,
+    root: DVec3,
+    span: DVec3,
+    rotation: DMat3,
+    curve: DVec3,
+}
+
+impl Arm {
+    fn new(tube: Tube, joints: [DVec3; 3], scale: f64, height: f64, cuff: f64) -> Option<Self> {
+        let [root, elbow, wrist] = joints;
+        let reach = (wrist - elbow).length();
+        if reach < height * 0.05 || wrist.x <= elbow.x || elbow.x <= root.x {
+            return None;
+        }
+        let full = (elbow - root).length() + reach;
+        let ratio = (tube.length * scale / full).clamp(0.5, 1.);
+        let portion = if cuff > 0.64 {
+            0.06
+        } else {
+            ((ratio - 0.5) * 2.).max(0.12)
+        };
+        let span = elbow.lerp(wrist, portion) - root;
+        let rotation = frame(span.try_normalize()?)? * frame(tube.direction)?.transpose();
+        let curve = (elbow - root - span * 0.5) * portion - rotation * tube.bow * scale;
+        Some(Self {
+            tube,
+            root,
+            span,
+            rotation,
+            curve,
+        })
+    }
+    fn map(&self, p: DVec3, scale: f64) -> DVec3 {
+        let v = p - self.tube.shoulder;
+        let along = v.dot(self.tube.direction);
+        let u = along / self.tube.length;
+        let radial = v - self.tube.direction * along;
+        self.root
+            + self.span * u
+            + self.rotation * radial * scale
+            + self.curve * (4. * u * (1. - u)).clamp(0., 1.).powi(2)
+    }
+}
+
+fn joints(profile: &Profile, sign: f64) -> Option<[DVec3; 3]> {
+    let suffix = if sign > 0. { "_l" } else { "_r" };
+    let joint = |name: &str| {
+        let bone = profile
+            .rig
+            .0
+            .iter()
+            .find(|b| b.name.strip_suffix(suffix) == Some(name))?;
+        Some(bone.bind.w_axis.truncate() * DVec3::new(sign, 1., 1.))
+    };
+    Some([joint("upperarm")?, joint("lowerarm")?, joint("hand")?])
+}
+
+pub(super) fn register(
+    profile: &Profile,
+    mesh: &Mesh,
+    pattern: Pattern,
+    stop: &AtomicBool,
+) -> Result<Option<(Vec<DVec3>, f64)>> {
+    let Some((lo, hi)) = bounds(mesh.positions.iter().copied()) else {
+        return Ok(None);
+    };
+    let size = hi - lo;
+    let half = size.x * 0.5;
+    if half < 1e-8 || size.y > half * 2.18 || size.z > half * 1.1 {
+        return Ok(None);
+    }
+    let mut origin = (lo + hi) * 0.5;
+    let mut cap = mesh
+        .positions
+        .iter()
+        .filter(|p| (0.36..0.47).contains(&((p.x - origin.x).abs() / half)))
+        .map(|p| p.y)
+        .collect::<Vec<_>>();
+    if cap.len() < 8 {
+        return Ok(None);
+    }
+    let index = cap.len() * 99 / 100;
+    origin.y = *cap.select_nth_unstable_by(index, f64::total_cmp).1;
+    // Keep the full-length, thin sleeves on the existing section solver.
+    let hood = (hi.y - origin.y) / half > 0.42;
+    if !hood
+        && (size.y > half * 1.95
+            || ((0.52..0.70).contains(&(size.z / half)) && size.y > half * 1.08))
+    {
+        return Ok(None);
+    }
+    let mut points = mesh
+        .positions
+        .iter()
+        .map(|&p| (p - origin) / half)
+        .collect::<Vec<_>>();
+    ad_geometry::check(stop).map_err(author::failure)?;
+    let measure = |side| Some((Tube::measure(&points, side)?, joints(profile, side)?));
+    let (Some((a, left)), Some((b, right))) = (measure(-1.), measure(1.)) else {
+        return Ok(None);
+    };
+    if (a.length - b.length).abs() > 0.24 {
+        return Ok(None);
+    }
+    let Some((bottom, top)) = bounds(profile.body.positions.iter().copied()) else {
+        return Ok(None);
+    };
+    let height = top.y - bottom.y;
+    if height < 1e-8 {
+        return Ok(None);
+    }
+    let scale = (height * 0.315 / (0.5 * (a.length + b.length)))
+        .clamp(height * 0.24, height * if hood { 0.35 } else { 0.29 });
+    // A slim, extended sleeve can span the full arm despite a narrow torso.
+    // Infer its reach separately from the width used for fitting the body.
+    let reach_scale = if size.z < half * 0.52 && !hood {
+        scale.max(height * 0.315 / (0.5 * (a.length + b.length)))
+    } else {
+        scale
+    };
+    let (Some(left), Some(right)) = (
+        Arm::new(a, left, reach_scale, height, pattern.cuff),
+        Arm::new(b, right, reach_scale, height, pattern.cuff),
+    ) else {
+        return Ok(None);
+    };
+    let shoulders = (left.root + right.root) * 0.5;
+    let shoulder_z = (left.tube.shoulder.z + right.tube.shoulder.z) * 0.5;
+    let high = bottom.y + height * (pattern.high - 0.012);
+    let pivot = DVec3::new(0., high, shoulders.z - shoulder_z * scale);
+    for (index, p) in points.iter_mut().enumerate() {
+        if index % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let sign = if p.x > 0. { 1. } else { -1. };
+        let arm = if sign > 0. { &right } else { &left };
+        let q = p.with_x(p.x.abs());
+        let mut core = pivot + q * scale;
+
+        core.x *= 1. + 0.08 * ramp(-0.65, -1.05, q.y);
+        let diagonal = pattern.straighten.to_radians().tan()
+            * (core.y - bottom.y - 0.706 * height)
+            * ramp(0.106, 0.036, core.x / height)
+            * ramp(-0.02, 0.035, (core.z - pivot.z) / height);
+        core.x += sign * diagonal;
+        // Never classify adjacent vertices as either torso or sleeve by
+        // a hard slice boundary. In particular keep armpit triangles short.
+        let axis = arm.tube.direction;
+        let delta = q - arm.tube.shoulder;
+        let inner = delta.y * axis.x - delta.x * axis.y;
+        let mix = ramp(0.36, 0.64, q.x) * ramp(-0.46, -0.24, inner);
+        *p = core.lerp(arm.map(q, scale), mix) * DVec3::new(sign, 1., 1.);
+    }
+    // A wide, short sleeve and a hood need more room than a close-cut
+    // full sleeve. Avoid collapsing loose fabric against the upper arm.
+    let length = 0.5 * (left.tube.length + right.tube.length);
+    let pull = 0.21 + 0.21 * ramp(1.16, 1.3, length) + 0.26 * ramp(1.32, 1.41, length);
+    Ok(Some((points, pull)))
+}
+
+// A long outfit may have both a skirt and sleeves in the same primitive.
+// Find the cuffs only in the upper half, so a wide hem cannot pull the
+// sleeves sideways. Work in units of source height, with Y=0 at the neck.
+pub(super) fn outfit(
+    profile: &Profile,
+    mesh: &Mesh,
+    pattern: Pattern,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let (a, b) = bounds(mesh.positions.iter().copied())
+        .ok_or_else(|| super::invalid("Check outfit dimensions."))?;
+    let (ground, top) = bounds(profile.body.positions.iter().copied())
+        .ok_or_else(|| super::invalid("Check the character."))?;
+    let unit = b.y - a.y;
+    if unit < 1e-8 {
+        return Err(super::invalid(
+            "Rotate the outfit upright in Position first.",
+        ));
+    }
+    let mut origin = (a + b) * 0.5;
+    origin.y = b.y;
+    let mut points = mesh
+        .positions
+        .iter()
+        .map(|p| (*p - origin) / unit)
+        .collect::<Vec<_>>();
+    let height = top.y - ground.y;
+    if let Some(aligned) = hanging(profile, mesh, &points, pattern, height, stop)? {
+        return Ok(aligned);
+    }
+    let foot = bounds(points.iter().copied().filter(|p| p.y < -0.95));
+    let ankle = bounds(
+        points
+            .iter()
+            .copied()
+            .filter(|p| p.y < -0.845 && p.y > -0.905),
+    );
+    let boots = pattern.low < 0.08
+        && foot.zip(ankle).is_some_and(|((a, b), (c, d))| {
+            b.z - a.z > 0.115 && b.z - a.z > (d.z - c.z) * 1.48 && c.x < -0.01 && d.x > 0.01
+        });
+    let detached_hem =
+        points.iter().any(|p| p.y < -0.9) && !points.iter().any(|p| (-0.86..-0.81).contains(&p.y));
+    let scale = (pattern.high
+        - if detached_hem && pattern.low < 0.2 {
+            0.31
+        } else if boots {
+            -0.004
+        } else {
+            pattern.low
+        })
+        * height;
+    let chest = middle(
+        points
+            .iter()
+            .copied()
+            .filter(|p| p.y > -0.145 && (0.065..0.12).contains(&p.x.abs())),
+    )
+    .unwrap_or_default();
+    let shoulder = DVec3::new(0.103, -0.082, chest.z);
+    let pivot = DVec3::new(
+        0.,
+        ground.y + pattern.high * height,
+        -0.01 - scale * chest.z,
+    );
+    // Follow two legs only where the source has a persistent centre gap.
+    // Sample both sides together to avoid introducing an artificial lean.
+    let mut offsets = [DVec3::ZERO; 13];
+    for (i, d) in offsets.iter_mut().enumerate() {
+        let t = 0.52 + i as f64 * 0.04;
+        let y = pivot.y - t * scale;
+        let row = points
+            .iter()
+            .filter(|p| (p.y + t).abs() < 0.025)
+            .map(|p| p.with_x(p.x.abs()));
+        let target = profile
+            .body
+            .positions
+            .iter()
+            .filter(|p| (p.y - y).abs() < 0.02 * height)
+            .map(|p| p.with_x(p.x.abs()));
+        if let (Some((a, b)), Some(center)) = (bounds(row), middle(target))
+            && a.x > 0.004
+            && b.x - a.x < 0.13
+        {
+            *d = (center - pivot - (a + b) * (0.5 * scale))
+                .with_y(0.)
+                .clamp_length_max(0.135);
+        }
+    }
+    for _ in 0..2 {
+        let old = offsets;
+        for i in 1..12 {
+            offsets[i] = (old[i - 1] + 2. * old[i] + old[i + 1]) * 0.25;
+        }
+    }
+    let measure = |sign: f64| -> Option<(Arm, f64)> {
+        let side = || {
+            points
+                .iter()
+                .filter(|p| p.x * sign > 0. && p.y > -0.46)
+                .map(|p| p.with_x(p.x.abs()))
+        };
+        let x = side().map(|v| v.x).reduce(f64::max)?;
+        if !(0.205..0.53).contains(&x) {
+            return None;
+        }
+        let end = middle(side().filter(|p| p.x > x - 0.058))?;
+        if end.y > -0.18 {
+            return None;
+        }
+        let axis = (end - shoulder).try_normalize()?;
+        let section = || side().filter(|p| p.x > x - 0.068 && p.x > 0.15);
+        let reach = section()
+            .map(|p| (p - shoulder).dot(axis))
+            .reduce(f64::max)?;
+        let tip = middle(section().filter(|p| (p - shoulder).dot(axis) > reach - 0.044))?;
+        let delta = tip - shoulder;
+        let length = delta.length();
+        if !(0.18..0.52).contains(&length) {
+            return None;
+        }
+        let direction = delta / length;
+        let mid = middle(side().filter(|p| {
+            let v = p - shoulder;
+            p.x > 0.14
+                && (v.dot(direction) - length * 0.50).abs() < 0.025
+                && (v - direction * v.dot(direction)).length() < 0.088
+        }))?;
+        let bow = mid - shoulder;
+        let tube = Tube {
+            direction,
+            length,
+            shoulder,
+            bow: (bow - direction * bow.dot(direction)).clamp_length_max(0.065),
+        };
+        let mut target = joints(profile, sign)?;
+        if length > 0.42 || tip.x > 0.415 {
+            let suffix = if sign > 0. {
+                "middle_03_l"
+            } else {
+                "middle_03_r"
+            };
+            if let Some(b) = profile.rig.0.iter().find(|b| b.name == suffix) {
+                target[2] = b.bind.w_axis.truncate() * DVec3::new(sign, 1., 1.);
+            }
+        }
+        let arm = Arm::new(tube, target, scale, height, pattern.cuff)?;
+        Some((arm, tip.y))
+    };
+    let pair = measure(-1.)
+        .zip(measure(1.))
+        .filter(|((a, _), (b, _))| (a.tube.length - b.tube.length).abs() < 0.075);
+    for (i, p) in points.iter_mut().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let mut core = pivot + *p * scale;
+        if p.y < -0.49 {
+            let t = ((-p.y - 0.52) / 0.04).clamp(0., 12.);
+            let j = (t as usize).min(11);
+            let d = offsets[j].lerp(offsets[j + 1], t - j as f64) * ramp(0.49, 0.625, -p.y);
+            core += d * DVec3::new(p.x.signum() * ramp(0., 0.018, p.x.abs()), 1., 1.);
+        }
+        if let Some((right, left)) = &pair {
+            let sign = if p.x > 0. { 1. } else { -1. };
+            let (arm, y) = if sign > 0. { left } else { right };
+            let q = p.with_x(p.x.abs());
+            // Fade toward the centre line and below the cuff rather than
+            // rotating the skirt, belt or lower sleeves into each other.
+            let weight = ramp(0.098, 0.158, q.x)
+                * ramp(*y - 0.085, *y - 0.019, q.y)
+                * ramp(
+                    0.16,
+                    0.085,
+                    q.distance(
+                        shoulder + arm.tube.direction * (q - shoulder).dot(arm.tube.direction),
+                    ),
+                );
+            let dst = arm.map(q, scale) * DVec3::new(sign, 1., 1.);
+            core = core.lerp(dst, weight);
+        }
+        *p = core;
+    }
+    Ok(points)
+}
+
+// Some sets are exported in an unposed stance, with loose sleeves lying
+// next to the skirt. A side view can overlap the two completely. Use the
+// actual panel connectivity and only accept a left/right pair.
+fn hanging(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &[DVec3],
+    pattern: Pattern,
+    height: f64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let topology = ad_geometry::Topology::build(mesh);
+    let mut sleeves = [None, None];
+    for (index, ids) in topology.components.iter().enumerate() {
+        let Some((a, b)) = bounds(ids.iter().map(|&i| points[i])) else {
+            continue;
+        };
+        let center = (a + b) * 0.5;
+        let size = b - a;
+        if b.y > -0.19
+            && a.y < -0.56
+            && a.y > -0.86
+            && center.x.abs() > 0.125
+            && size.x.max(size.z) < 0.36
+        {
+            let slot = &mut sleeves[usize::from(center.x > 0.)];
+            if slot.is_some() {
+                return Ok(None);
+            }
+            *slot = Some((index, center, a.y, b.y));
+        }
+    }
+    let [Some(right), Some(left)] = sleeves else {
+        return Ok(None);
+    };
+    let axis = left.1 - right.1;
+    let turn = DMat3::from_rotation_y(axis.z.atan2(axis.x));
+    let center = (right.1 + left.1).with_y(0.) * 0.5;
+    let mut aligned = points
+        .iter()
+        .map(|p| turn * (*p - center))
+        .collect::<Vec<_>>();
+    let mut slot = vec![None; points.len()];
+    let mut frames = Vec::new();
+    for (s, (idx, _, low, high)) in [right, left].into_iter().enumerate() {
+        let sign = if s == 0 { -1. } else { 1. };
+        let Some([root, elbow, wrist]) = joints(profile, sign) else {
+            return Ok(None);
+        };
+        let side = || {
+            topology.components[idx]
+                .iter()
+                .map(|&i| aligned[i].with_x(aligned[i].x.abs()))
+        };
+        let Some(end) = middle(side().filter(|p| p.y < low + 0.048)) else {
+            return Ok(None);
+        };
+        let Some(start) = middle(side().filter(|p| p.y > high - 0.09)) else {
+            return Ok(None);
+        };
+        let span = wrist - root;
+        let cuff = end - DVec3::Y * 0.040;
+        let delta = cuff - start;
+        if delta.length() < 0.28 || delta.x.abs() > 0.26 {
+            return Ok(None);
+        }
+        let Some(r) = frame(span.normalize()).zip(frame(delta.normalize())) else {
+            return Ok(None);
+        };
+        let scale = (span.length() / delta.length()).clamp(height * 0.40, height * 0.66);
+        frames.push((
+            root,
+            elbow,
+            wrist,
+            start,
+            delta,
+            r.0 * r.1.transpose(),
+            scale,
+            sign,
+        ));
+        for (i, ids) in topology.components.iter().enumerate() {
+            let Some((a, b)) = bounds(ids.iter().map(|&i| aligned[i])) else {
+                continue;
+            };
+            let mid = (a + b) * 0.5;
+            if i == idx
+                || (mid.x * sign > 0.
+                    && mid.with_x(mid.x.abs()).distance(cuff) < 0.11
+                    && (b - a).max_element() < 0.20)
+            {
+                for &j in ids {
+                    slot[j] = Some(s);
+                }
+            }
+        }
+    }
+    let scale = (frames[0].6 + frames[1].6) * 0.5;
+    let pivot = DVec3::new(0., height * pattern.high, -0.01);
+    for (i, p) in aligned.iter_mut().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let mut core = pivot + *p * scale;
+        if let Some(s) = slot[i] {
+            let (root, elbow, wrist, start, delta, rotation, scale, sign) = frames[s];
+            let diff = p.with_x(p.x.abs()) - start;
+            let u = diff.dot(delta) / delta.length_squared();
+            let axis = root.lerp(wrist, u)
+                + (elbow - root.lerp(wrist, 0.5)) * (4. * u * (1. - u)).clamp(0., 1.).powi(2);
+            let dst = axis + rotation * (diff - delta * u) * scale;
+            core = core.lerp(dst * DVec3::new(sign, 1., 1.), ramp(-0.02, 0.27, u));
+        }
+        *p = core;
+    }
+    Ok(Some(aligned))
+}

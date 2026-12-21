@@ -359,6 +359,31 @@ impl Inseam {
     }
 }
 
+// A tiny trim island can land entirely over a split edge at a neck or
+// shoulder. Probe just inside the same skin patch. Do not join cloth
+// islands, accept ambiguous samples, or increase the requested range.
+fn patch_sample(surface: &Surface<'_>, point: glam::DVec3, hit: Hit, limit: f64) -> Option<Hit> {
+    if !hit.ambiguous || hit.distance > limit {
+        return None;
+    }
+    let mut best = None;
+    for axis in [glam::DVec3::X, glam::DVec3::Y, glam::DVec3::Z] {
+        for offset in [-0.003, 0.003] {
+            let mut probe = surface.nearest(hit.point + axis * offset);
+            probe.distance = point.distance(probe.point);
+            if !probe.ambiguous
+                && probe.distance <= limit
+                && hit.point.distance_squared(probe.point) < 0.004f64.powi(2)
+                && probe.normal.dot(hit.normal) > 0.75
+                && best.is_none_or(|b: Hit| b.distance > probe.distance)
+            {
+                best = Some(probe);
+            }
+        }
+    }
+    best
+}
+
 fn transfer_impl(
     body: &Mesh,
     garment: &Mesh,
@@ -473,7 +498,26 @@ fn transfer_impl(
             }
         }
     }
-    interpolate(&graph.adjacent, &mut weights, stop)?;
+    match interpolate(&graph.adjacent, &mut weights, stop) {
+        Err(Failure::Unassigned(ids)) if registered && options.lining.is_empty() => {
+            for i in ids {
+                if i % 256 == 0 {
+                    check(stop)?;
+                }
+                if let Some(h) = patch_sample(
+                    &surface,
+                    garment.positions[i],
+                    samples[i],
+                    options.distance_m,
+                ) {
+                    weights[i] = sample(body, h)?;
+                    samples[i] = h;
+                }
+            }
+            interpolate(&graph.adjacent, &mut weights, stop)?;
+        }
+        other => other?,
+    }
     if let Registration::Sleeves(rig) = registration
         && options.lining.is_empty()
     {

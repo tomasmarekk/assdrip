@@ -243,13 +243,27 @@ fn shape(
             .filter(|p| p.y >= hi.y - h * 0.035),
     );
     let narrow = b.x - a.x < (max.x - min.x) * 0.65 && (b.z - a.z) > (b.x - a.x) * 0.58;
-    let top = if narrow { 0.876 } else { 0.842 };
+    // A single strap at the nape runs behind the bodice. A bodice
+    // scaled as a long skirt would put its cups below the chest.
+    let halter =
+        align && !narrow && b.z < centre.y - h * 0.055 && b.x - a.x < (max.x - min.x) * 0.66;
+    let top = if narrow {
+        0.876
+    } else if halter {
+        0.864
+    } else {
+        0.842
+    };
     let short = if narrow {
         0.
     } else {
         ((hem - 0.226) / 0.17).clamp(0., 1.)
     };
-    let length = 0.65 - (0.876 - top) - short * (hem - 0.226);
+    let length = if halter {
+        0.445
+    } else {
+        0.65 - (0.876 - top) - short * (hem - 0.226)
+    };
     let scale = if align { env.height * length / h } else { 1. };
     let mut preliminary = Vec::with_capacity(mesh.positions.len());
     let mut required = vec![[0.0f64; SIDES]; RINGS + 1];
@@ -278,7 +292,18 @@ fn shape(
             blend * blend * (3. - 2. * blend) * f64::from(narrow) * 0.78,
         );
         let off = if align {
-            (flat(p) - collar) * scale
+            let mut off = (flat(p) - collar) * scale;
+            if halter {
+                let ramp = |v: f64| {
+                    let v = v.clamp(0., 1.);
+                    v * v * (3. - 2. * v)
+                };
+                let front = ramp((t - 0.73) / 0.11) * ramp((1. - t) / 0.09);
+                off.y += front * env.height * 0.079;
+                off.x *= 1. - 0.42 * ramp((t - 0.78) / 0.12);
+                off.y *= 1. - 0.52 * ramp((t - 0.91) / 0.08);
+            }
+            off
         } else {
             flat(p) - env.centre - env.section(y).1
         };

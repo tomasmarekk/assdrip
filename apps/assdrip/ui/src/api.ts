@@ -26,6 +26,7 @@ export type Layering = {
   inward: number;
 };
 export type Piece = {
+  canSeparate?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
   layering?: Layering;
@@ -61,6 +62,7 @@ export type Profile = {
   hash: string;
   name: string;
   bones: number;
+  arms?: import("./bind-pose").ArmRig | null;
   boneNames: string[];
   faces: number;
 };

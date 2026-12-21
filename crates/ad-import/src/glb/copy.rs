@@ -309,6 +309,7 @@ impl Pack {
         p: gltf::Primitive<'_>,
         asset: &codec::Asset,
         budget: Option<usize>,
+        omit: Option<&[bool]>,
     ) -> Result<Value> {
         checked(
             p.mode() == gltf::mesh::Mode::Triangles && p.morph_targets().next().is_none(),
@@ -352,6 +353,19 @@ impl Pack {
             !ids.is_empty() && ids.len().is_multiple_of(3),
             "Invalid triangles",
         )?;
+        if let Some(mask) = omit {
+            checked(mask.len() * 3 == ids.len(), "The source triangles changed")?;
+            ids = ids
+                .chunks_exact(3)
+                .zip(mask)
+                .filter(|(_, skip)| !**skip)
+                .flat_map(|(triangle, _)| triangle.iter().copied())
+                .collect();
+            checked(
+                !ids.is_empty(),
+                "Opening a whole material group needs a mesh editor.",
+            )?;
+        }
         if let Some(budget) = budget {
             let goal = budget.max(32) * 3;
             unique_triangles(&mut ids);
@@ -394,7 +408,7 @@ impl Pack {
         }
         let mut used = Vec::new();
         let mut remap = vec![u32::MAX; n];
-        if budget.is_none() {
+        if budget.is_none() && omit.is_none() {
             used.extend(0..n);
         } else {
             for id in &mut ids {
@@ -477,7 +491,119 @@ pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<
         "Choose a target between 25,000 and 250,000 triangles.",
     )?;
     active(stop)?;
-    let (mut files, main) = Resolver::open(path)?;
+    let (files, main) = Resolver::open(path)?;
+    repack(files, main, stop, target, None)
+}
+
+/// Build a new project source entirely from the already imported bytes.
+/// Keep texture resolution and the original face order of every retained
+/// triangle. Reopening the copy never depends on detection or the original.
+pub fn open_copy(main: &str, draft: &Draft, omit: &[bool], stop: &AtomicBool) -> Result<Draft> {
+    checked(
+        omit.len() == draft.mesh.faces.len() && omit.iter().any(|&v| v),
+        "No blocked openings found.",
+    )?;
+    let result = repack(
+        Resolver::managed(draft.inputs.clone()),
+        main.to_owned(),
+        stop,
+        0,
+        Some(omit),
+    )?;
+    checked(
+        result.mesh.faces.len() == omit.iter().filter(|&&b| !b).count(),
+        "The source layout changed.",
+    )?;
+    Ok(result)
+}
+
+type PrimitiveRanges = std::collections::HashMap<(usize, usize), std::ops::Range<usize>>;
+
+// The importer visits scene nodes in depth-first order. Mesh IDs in the
+// file can be in an entirely different order. Do not edit shared instances.
+fn face_ranges(doc: &gltf::Document, count: usize) -> Result<PrimitiveRanges> {
+    let scene = doc
+        .default_scene()
+        .or_else(|| doc.scenes().next())
+        .ok_or_else(|| bad("No scene"))?;
+    let mut stack: Vec<_> = scene.nodes().collect();
+    stack.reverse();
+    let mut seen = std::collections::HashSet::new();
+    let mut ranges = PrimitiveRanges::new();
+    let mut cursor = 0;
+    while let Some(node) = stack.pop() {
+        checked(seen.insert(node.index()), "Repeated garment node")?;
+        let children: Vec<_> = node.children().collect();
+        stack.extend(children.into_iter().rev());
+        let Some(mesh) = node.mesh() else { continue };
+        for p in mesh.primitives() {
+            let n = p
+                .indices()
+                .or_else(|| p.get(&Semantic::Positions))
+                .ok_or_else(|| bad("No positions"))?
+                .count();
+            let end = cursor + n / 3;
+            checked(
+                n.is_multiple_of(3)
+                    && end <= count
+                    && ranges
+                        .insert((mesh.index(), p.index()), cursor..end)
+                        .is_none(),
+                "Opening shared mesh instances needs a separate source.",
+            )?;
+            cursor = end;
+        }
+    }
+    checked(cursor == count, "The source triangles changed")?;
+    Ok(ranges)
+}
+
+// A separated variant may occupy whole glTF primitives or meshes. Keep
+// transforms and material indices stable, including children of empty nodes.
+fn compact_meshes(scene: &mut Value) -> Result<()> {
+    let meshes = scene["meshes"]
+        .as_array_mut()
+        .ok_or_else(|| bad("Missing meshes"))?;
+    let mut ids = Vec::with_capacity(meshes.len());
+    let mut kept = Vec::new();
+    for mut mesh in std::mem::take(meshes) {
+        let prims = mesh["primitives"]
+            .as_array_mut()
+            .ok_or_else(|| bad("Missing primitives"))?;
+        prims.retain(|p| !p.is_null());
+        ids.push((!prims.is_empty()).then_some(kept.len()));
+        if !prims.is_empty() {
+            kept.push(mesh);
+        }
+    }
+    checked(!kept.is_empty(), "Choose at least one piece.")?;
+    *meshes = kept;
+    for node in scene["nodes"]
+        .as_array_mut()
+        .ok_or_else(|| bad("Missing nodes"))?
+    {
+        if let Some(i) = node.get("mesh").and_then(Value::as_u64) {
+            match ids.get(i as usize).ok_or_else(|| bad("Invalid mesh"))? {
+                Some(index) => node["mesh"] = json!(index),
+                None => {
+                    node.as_object_mut()
+                        .ok_or_else(|| bad("Invalid node"))?
+                        .remove("mesh");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn repack(
+    mut files: Resolver,
+    main: String,
+    stop: &AtomicBool,
+    target: usize,
+    omit: Option<&[bool]>,
+) -> Result<Draft> {
+    active(stop)?;
     let ext = main.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
     checked(
         matches!(ext.as_str(), "glb" | "gltf"),
@@ -488,7 +614,10 @@ pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<
     ranges(&asset.doc, &asset.buffers)?;
     let images = images(&asset, &mut files)?;
     let plan = Plan::inspect(&asset, &images)?;
-    checked(plan.needed(), "The source changed. Add the garment again.")?;
+    checked(
+        omit.is_some() || plan.needed(),
+        "The source changed. Add the garment again.",
+    )?;
     let doc = &asset.doc;
     checked(
         doc.skins().len() == 0
@@ -507,7 +636,13 @@ pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<
             scene.as_object_mut().unwrap().remove("extensionsUsed");
         }
     }
-    let budgets = plan.budgets(&asset, stop, target)?;
+    let mut ranges = PrimitiveRanges::new();
+    let budgets = if let Some(mask) = omit {
+        ranges = face_ranges(doc, mask.len())?;
+        Default::default()
+    } else {
+        plan.budgets(&asset, stop, target)?
+    };
     let mut pack = Pack::default();
     let mut faces = 0;
     let mut vertices = 0;
@@ -525,12 +660,23 @@ pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<
                 "Too much source geometry for a working copy",
             )?;
             let i = p.index();
+            let part = omit
+                .and_then(|mask| ranges.get(&(mesh.index(), i)).map(|r| &mask[r.clone()]))
+                .filter(|part| part.iter().any(|&v| v));
             scene["meshes"][mesh.index()]["primitives"][i] =
-                pack.primitive(p, &asset, budgets.get(&(mesh.index(), i)).copied())?;
+                if part.is_some_and(|mask| mask.iter().all(|&b| b)) {
+                    Value::Null
+                } else {
+                    pack.primitive(p, &asset, budgets.get(&(mesh.index(), i)).copied(), part)?
+                };
         }
     }
-    let mut max = if plan.textures() { TEXTURE_MAX } else { 8192 };
-    while plan.textures() && (max as usize).pow(2) * doc.images().len() * 4 > 384 << 20 {
+    if omit.is_some() {
+        compact_meshes(&mut scene)?;
+    }
+    let shrink = omit.is_none() && plan.textures();
+    let mut max = if shrink { TEXTURE_MAX } else { u32::MAX };
+    while shrink && (max as usize).pow(2) * doc.images().len() * 4 > 384 << 20 {
         max /= 2;
     }
     for (i, img) in images.into_iter().enumerate() {
@@ -578,6 +724,18 @@ pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removing_variants_retains_parent_transforms_and_primitive_slots() {
+        let mut scene = json!({"meshes":[{"primitives":[null]},{"primitives":[null,{"material":4}]}],
+            "nodes":[{"mesh":0,"children":[1],"translation":[1,2,3]},{"mesh":1}]});
+        compact_meshes(&mut scene).unwrap();
+        assert_eq!(scene["meshes"], json!([{"primitives":[{"material":4}]}]));
+        assert_eq!(
+            scene["nodes"],
+            json!([{"children":[1],"translation":[1,2,3]},{"mesh":0}])
+        );
+    }
+
     #[test]
     fn dense_trim_cannot_starve_the_main_panel_and_patches() {
         let part = |faces, area, instances| PartSize {

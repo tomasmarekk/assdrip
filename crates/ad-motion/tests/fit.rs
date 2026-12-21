@@ -523,3 +523,35 @@ fn loose_sleeve_blends_across_the_armhole_without_overriding_pins_or_range() {
     assert_eq!(arm_share(&close, 0), 0.);
     assert_eq!(arm_share(&close, 1), 1.);
 }
+
+#[test]
+fn registered_trim_at_split_skin_edge_uses_nearby_interior_within_range_only() {
+    let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
+    let garment = plane([
+        DVec3::new(0.35, -0.0001, 0.008),
+        DVec3::new(0.36, -0.0001, 0.008),
+        DVec3::new(0.35, -0.001, 0.008),
+    ]);
+    let stop = AtomicBool::new(false);
+    let pinned = Default::default();
+    let options = |distance_m| Options {
+        lining: &[],
+        limit: 3,
+        distance_m,
+        pinned: &pinned,
+    };
+    assert!(matches!(
+        transfer(&body, &garment, options(0.02), &stop),
+        Err(Failure::Unassigned(_))
+    ));
+    assert!(matches!(
+        ad_motion::transfer_registered(&body, &garment, options(0.007), &stop),
+        Err(Failure::Unassigned(_))
+    ));
+    let result = ad_motion::transfer_registered(&body, &garment, options(0.02), &stop).unwrap();
+    assert_eq!(result.interpolated, [0, 1, 2]);
+    for (p, h) in garment.positions.iter().zip(result.samples) {
+        assert!(!h.ambiguous && h.distance <= 0.02 && h.point.y > 0.);
+        assert!((h.distance - p.distance(h.point)).abs() < 1e-9);
+    }
+}

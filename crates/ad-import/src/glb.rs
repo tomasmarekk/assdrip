@@ -1,7 +1,7 @@
 mod codec;
 mod copy;
 use super::*;
-pub use copy::{working_copy, working_copy_at};
+pub use copy::{open_copy, working_copy, working_copy_at};
 use glam::{DMat3, DMat4};
 use gltf::Semantic;
 use gltf::buffer::View;

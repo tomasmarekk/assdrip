@@ -39,7 +39,11 @@ impl Sample {
     }
 }
 
-fn stencil(p: DVec3, scale: f64, indices: &mut HashMap<glam::I64Vec3, usize>) -> [(usize, f64); 8] {
+pub(super) fn stencil(
+    p: DVec3,
+    scale: f64,
+    indices: &mut HashMap<glam::I64Vec3, usize>,
+) -> [(usize, f64); 8] {
     let pos = p / scale;
     let lo = pos.floor();
     let f = pos - lo;
@@ -485,7 +489,13 @@ pub(crate) fn conform(
         })
         .transpose()
         .map_err(author::failure)?;
-    let scale = height * 0.016;
+    let preserve = target.cut == Some(super::pattern::Cut::Placed);
+    let scale = height
+        * if preserve && target.pull < 0.5 {
+            0.022
+        } else {
+            0.016
+        };
     let start = points.to_vec();
     let mut indices = HashMap::new();
     let mut samples = Vec::new();
@@ -527,7 +537,7 @@ pub(crate) fn conform(
         .gap
         .max(if torso.is_some() { 0.0033 } else { 0.0045 });
     for pass in 0..if torso.is_none() { 13 } else { 5 } {
-        if pass > 0 && torso.is_none() {
+        if pass > 0 && torso.is_none() && !preserve {
             indices.clear();
             // Re-sample the field in the current pose. Reusing the initial
             // stencil after a large move can fold a cuff onto itself.
@@ -613,6 +623,44 @@ pub(crate) fn conform(
         for s in &samples {
             points[s.index] += s.delta(&field) * s.strength;
         }
+    }
+    if preserve {
+        let placed = points.to_vec();
+        field.fill(DVec3::ZERO);
+        guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
+        clear_faces(mesh, points, &skin, &samples, &mut field, stop)?;
+        // Do not pull a capped opening apart trying to clear the body
+        // inside it. Bound local change relative to the registered mesh.
+        for (p, &prior) in points.iter_mut().zip(&placed) {
+            *p = prior + (*p - prior).clamp_length_max(0.008);
+        }
+        for _ in 0..5 {
+            for (i, f) in mesh.faces.iter().enumerate() {
+                if i % 2048 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                let tri = f.vertices.map(|v| v.0 as usize);
+                for edge in 0..3 {
+                    let a = tri[edge];
+                    let b = tri[(edge + 1) % 3];
+                    let change = (points[a] - start[a]) - (points[b] - start[b]);
+                    let cap = start[a].distance(start[b]) * 0.55 + 0.0005;
+                    if change.length_squared() > cap * cap {
+                        let shift = (change - change.normalize() * cap) * 0.5;
+                        points[a] -= shift;
+                        points[b] += shift;
+                    }
+                }
+            }
+        }
+        let limited = points.to_vec();
+        // Clear shallow contacts reintroduced by the strain limiter. Do
+        // not let an impossible correction spoil an otherwise usable fit.
+        clear_faces(mesh, points, &skin, &samples, &mut field, stop)?;
+        for (p, prev) in points.iter_mut().zip(limited) {
+            *p = prev + (*p - prev).clamp_length_max(0.005);
+        }
+        return Ok(());
     }
     if target.cut == Some(super::pattern::Cut::Sleeves) && target.locked.is_empty() {
         let (lo, hi) = body

@@ -863,33 +863,48 @@ pub(super) fn tailor(
             Some(p) => p,
             None => pattern.preview(&profile, source, gap, &placement, stop)?,
         };
-        let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, source, gap, stop)
-            .map_err(failure)?;
-        let after = scanner
-            .measure(profile.body.positions.clone(), points.clone(), stop)
-            .map_err(failure)?;
-        let initial = ad_geometry::contact::SelfGuard::new(source, stop)
-            .map_err(failure)?
-            .initial();
+        // Diagnostics may exceed the self-pair budget on dense mail or
+        // stacked lining. Preserve the limit, still check actual body faces,
+        // and never turn an incomplete check into a clean report.
+        let inspect = || -> std::result::Result<_, Failure> {
+            let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, source, gap, stop)?;
+            let after = scanner.measure(profile.body.positions.clone(), points.clone(), stop)?;
+            let initial = ad_geometry::contact::SelfGuard::new(source, stop)?.initial();
+            Ok((after, initial))
+        };
+        let summary = match inspect() {
+            Ok((after, initial)) => {
+                let lead = if after.crossings > 0 {
+                    format!(
+                        "Partial fit · {} body crossings. Check seams and closed openings before export.",
+                        after.crossings
+                    )
+                } else {
+                    "No body crossings in the reference pose. Check motion next.".into()
+                };
+                let note = if after.cloth_pairs > initial {
+                    " Some panels overlap. Inspect folds."
+                } else {
+                    ""
+                };
+                format!(
+                    "{lead}\nSelf-intersections {initial} to {}.{note}",
+                    after.cloth_pairs
+                )
+            }
+            Err(Failure::PairLimit) => {
+                let crossed = Surface::build(&profile.body, stop)
+                    .and_then(|surface| surface.crossed_faces_at(source, &points, stop))
+                    .map_err(failure)?;
+                format!(
+                    "Partial check · {} triangles cross the body. Too many overlapping faces to verify self-intersections. Inspect folds before export.",
+                    crossed.len()
+                )
+            }
+            Err(e) => return Err(failure(e)),
+        };
         let mut mesh = source.clone();
         mesh.positions = points;
-        let lead = if after.crossings > 0 {
-            format!(
-                "Partial fit · {} body crossings. Check seams and closed openings before export.",
-                after.crossings
-            )
-        } else {
-            "No body crossings in the reference pose. Check motion next.".into()
-        };
-        let note = if after.cloth_pairs > initial {
-            " Some panels overlap. Inspect folds."
-        } else {
-            ""
-        };
-        let summary = format!(
-            "{lead}\nSelf-intersections {initial} to {}.{note}",
-            after.cloth_pairs
-        );
         if pattern.cut == crate::studio::pattern::Cut::Skirt {
             mesh.skin = crate::studio::dress::skirt_weights(&profile, &mesh, stop)?;
             ad_import::refresh_basis(source, &mut mesh)?;
