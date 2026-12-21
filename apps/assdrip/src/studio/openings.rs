@@ -210,7 +210,11 @@ pub(super) fn extract(
     copy_scene(piece, &mask, stop)
 }
 
-fn copy_scene(piece: &Piece, mask: &[bool], stop: &AtomicBool) -> Result<crate::scene::Scene> {
+pub(super) fn copy_scene(
+    piece: &Piece,
+    mask: &[bool],
+    stop: &AtomicBool,
+) -> Result<crate::scene::Scene> {
     let edit = piece.edit();
     let draft = ad_import::open_copy(&edit.filename, &edit.draft, mask, stop)?;
     let mut scene = crate::scene::Scene::from_draft(

@@ -4,6 +4,8 @@ use super::*;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_project::edit::{Layering, Solved};
 use glam::{DMat3, DVec3};
+pub(super) mod caps;
+mod gloves;
 mod harness;
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -665,18 +667,25 @@ fn seat_headwear(
     Ok(())
 }
 
-fn register(
+fn layout(
     profile: &Profile,
     source: &Mesh,
     spec: Accessory,
     stop: &AtomicBool,
-) -> Result<Vec<DVec3>> {
+) -> Result<(Vec<DVec3>, Option<Skin>)> {
     let kind = spec.kind;
     let gloves = kind == Kind::Gloves;
-    let mut out = if kind == Kind::Backpack {
+    let out = if kind == Kind::Backpack {
         harness::place(profile, source, spec, stop)?
     } else if kind == Kind::Pair || gloves {
         let left = pair_sides(source, gloves)?;
+        if gloves
+            && !spec.keep
+            && spec.turns == 0
+            && let Some((points, skin)) = gloves::fit(profile, source, &left, stop)?
+        {
+            return Ok((points, Some(skin)));
+        }
         let mut out = source.positions.clone();
         for (side, kind) in [(true, Kind::Left), (false, Kind::Right)] {
             let indices = left
@@ -698,12 +707,27 @@ fn register(
     } else {
         align(profile, &source.positions, spec, stop)?
     };
+    Ok((out, None))
+}
+fn register(
+    profile: &Profile,
+    source: &Mesh,
+    spec: Accessory,
+    stop: &AtomicBool,
+) -> Result<(Vec<DVec3>, Option<Skin>)> {
+    let kind = spec.kind;
+    let (mut out, binding) = layout(profile, source, spec, stop)?;
+    if binding.is_some() {
+        contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
+        return Ok((out, binding));
+    }
     if !spec.keep && matches!(kind, Kind::Hat | Kind::Glasses) && spec.turns == 0 {
         seat_headwear(profile, source, &mut out, kind, stop)?;
     }
     if !spec.keep && !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Gloves) {
         let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
         let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
+        let before = shoe.then(|| out.clone());
         // Enforce a minimum clearance without drawing the loose blade or
         // detached laces back to the body.
         contour::conform(
@@ -721,13 +745,18 @@ fn register(
         )?;
         // An insole that spans the toe box cannot clear the foot on
         // both sides. Contain any push below the registered outsole.
-        if let Some(floor) = sole {
+        if let (Some(floor), Some(before)) = (sole, before) {
+            for (p, start) in out.iter_mut().zip(before) {
+                *p = start + (*p - start).clamp_length_max(0.025);
+                p.y = p.y.max(floor - 0.004);
+            }
+            contour::refine_accessory(profile, source, &mut out, 0.013, stop)?;
             for p in &mut out {
                 p.y = p.y.max(floor - 0.004);
             }
         }
     }
-    Ok(out)
+    Ok((out, None))
 }
 
 // Support a single shoe across its whole width. Give the toe box the
@@ -872,7 +901,7 @@ pub(super) async fn accessory_preview(
                 p.edit().draft.clone(),
             )
         };
-        let points = register(&profile, &source.mesh, accessory, &AtomicBool::new(false))
+        let (points, _) = register(&profile, &source.mesh, accessory, &AtomicBool::new(false))
             .map_err(|e| e.detail)?;
         Ok(tauri::ipc::Response::new(encode_points(&points)))
     })
@@ -893,12 +922,15 @@ fn finish(
     profile: &Profile,
     source: &Mesh,
     points: Vec<DVec3>,
+    binding: Option<Skin>,
     kind: Kind,
     stop: &AtomicBool,
 ) -> Result<Mesh> {
     let mut mesh = source.clone();
     mesh.positions = points;
-    mesh.skin = if kind == Kind::Gloves {
+    mesh.skin = if let Some(binding) = binding {
+        binding
+    } else if kind == Kind::Gloves {
         let sides = pair_sides(source, true)?;
         let l = bone(profile, "hand_l")?.0;
         let r = bone(profile, "hand_r")?.0;
@@ -1028,12 +1060,13 @@ pub(super) fn wear(
         return Err(invalid("Check accessory position."));
     }
     let source = &edit.draft.mesh;
-    let mut points = register(&profile, source, spec, stop)?;
+    let (mut points, binding) = register(&profile, source, spec, stop)?;
     let m = placement.matrix(DVec3::ZERO);
     for p in &mut points {
         *p = m.transform_point3(*p);
     }
-    let mesh = finish(&profile, source, points, spec.kind, stop)?;
+    let articulated = binding.is_some();
+    let mesh = finish(&profile, source, points, binding, spec.kind, stop)?;
     let name = piece.name.clone();
     let pair = if duplicate {
         let other = spec
@@ -1058,7 +1091,7 @@ pub(super) fn wear(
             })
             .collect();
         draft.reverse_faces(&reverse)?;
-        let mirrored = finish(&profile, &draft.mesh, points, other, stop)?;
+        let mirrored = finish(&profile, &draft.mesh, points, None, other, stop)?;
         let mut scene = Scene::from_draft(Path::new(&edit.filename), Some(profile.clone()), draft)?;
         let e = scene.edit.as_mut().unwrap();
         e.history.current.reversed_faces = reverse;
@@ -1088,6 +1121,10 @@ pub(super) fn wear(
     w.dirty = true;
     Ok(if duplicate {
         "Both shoes are ready. Each foot has its own layer.".into()
+    } else if articulated {
+        "Both gloves follow the fingers. Check the thumbs and cuffs in motion.".into()
+    } else if spec.kind == Kind::Gloves {
+        "Each glove follows one hand. Individual fingers were not matched.".into()
     } else {
         format!("{} attached. Check the fit in motion.", spec.kind.label())
     })

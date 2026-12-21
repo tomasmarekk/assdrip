@@ -1018,6 +1018,50 @@ fn guard_spans(
     Ok(())
 }
 
+// A field large enough for a torso can move both sides of a shoe
+// seam or two adjacent fingers together. Resolve residual contacts
+// on a finer grid, accepting only bounded improvements to the fit.
+pub(crate) fn refine_accessory(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    scale: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let count = |p: &[DVec3]| {
+        skin.crossed_faces_at(mesh, p, stop)
+            .map(|v| v.len())
+            .map_err(author::failure)
+    };
+    let initial = count(points)?;
+    if initial == 0 {
+        return Ok(());
+    }
+    let mut indices = HashMap::new();
+    let mut samples = Vec::with_capacity(points.len());
+    for (index, &p) in points.iter().enumerate() {
+        if index % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        samples.push(Sample {
+            index,
+            strength: 1.,
+            nodes: stencil(p, scale, &mut indices),
+        });
+    }
+    let mut field = vec![DVec3::ZERO; indices.len()];
+    let mut candidate = points.to_vec();
+    clear_faces(mesh, &mut candidate, &skin, &samples, &mut field, stop)?;
+    for (p, &prior) in candidate.iter_mut().zip(points.iter()) {
+        *p = prior + (*p - prior).clamp_length_max(scale * 0.68);
+    }
+    if count(&candidate)? < initial {
+        points.copy_from_slice(&candidate);
+    }
+    Ok(())
+}
+
 // A long triangle may span a shoulder or knee even with clear endpoints.
 // Refine only intersecting triangles with a denser barycentric stencil.
 fn clear_faces(

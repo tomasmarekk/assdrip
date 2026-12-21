@@ -81,6 +81,7 @@ const jobs: Record<string, string> = {
   add: "Reading garment",
   tailor: "Fitting and applying weights",
   openCopy: "Fitting a copy with openings",
+  openAccessory: "Fitting an accessory copy",
   extractItem: "Separating the selected item",
   attachRigid: "Attaching accessory",
   exchange: "Writing skeletal meshes and their materials",
@@ -341,6 +342,7 @@ function App() {
       const next =
         current.pieces.some((p) => p.id === before.selected) &&
         action.type !== "add" &&
+        action.type !== "openAccessory" &&
         action.type !== "openCopy" &&
         action.type !== "extractItem" &&
         action.type !== "tryOn"
@@ -365,6 +367,7 @@ function App() {
           "open",
           "add",
           "openCopy",
+          "openAccessory",
           "extractItem",
           "tryOn",
           "remove",
@@ -402,6 +405,7 @@ function App() {
           "place",
           "add",
           "openCopy",
+          "openAccessory",
           "extractItem",
           "tryOn",
           "solve",

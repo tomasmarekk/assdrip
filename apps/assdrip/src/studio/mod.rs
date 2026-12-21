@@ -251,6 +251,11 @@ enum Action {
         id: String,
         target: String,
     },
+    OpenAccessory {
+        request: accessory::caps::Request,
+        expected: usize,
+        duplicate: bool,
+    },
     OpenCopy {
         request: openings::Request,
         expected: usize,
@@ -871,6 +876,16 @@ impl Workspace {
             } => {
                 task.begin("Attaching accessory to the skeleton");
                 message = accessory::wear(w, &id, revision, accessory, placement, duplicate, stop)?;
+                self.registered = None;
+                self.fitted = None;
+            }
+            OpenAccessory {
+                request,
+                expected,
+                duplicate,
+            } => {
+                task.begin("Opening and fitting an accessory copy");
+                message = accessory::caps::open(w, request, expected, duplicate, stop)?;
                 self.registered = None;
                 self.fitted = None;
             }
@@ -1702,6 +1717,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             layering::layer_preview,
             layering::setup_spacing,
             accessory::accessory_preview,
+            accessory::caps::blocked_accessory,
             stop_task,
             progress,
             live::preview_preset,
@@ -2488,6 +2504,84 @@ mod interaction_tests {
                     crossed.iter().flat_map(|f| f.0.to_le_bytes()).collect(),
                 )?;
                 let count = crossed.len();
+                if let Some(kind) = anchors.get(&name).and_then(|s| s.strip_prefix('@'))
+                    && matches!(kind, "gloves" | "left" | "right" | "pair")
+                {
+                    let mut request = accessory::caps::Request {
+                        id: id.clone(),
+                        revision: 0,
+                        accessory: accessory::Accessory {
+                            kind: serde_json::from_value(json!(kind)).unwrap(),
+                            turns: 0,
+                            keep: false,
+                            under_collar: false,
+                        },
+                    };
+                    let mask = request.mask(&profile, &source.mesh, &stop)?;
+                    let expected = openings::count(&mask);
+                    if expected > 0 {
+                        let mut test = Workspace::default();
+                        test.wardrobe.add(crate::scene::Scene::from_draft(
+                            Path::new(&name),
+                            Some(profile.clone()),
+                            ad_import::from_inputs(&name, source.inputs.clone())?,
+                        )?)?;
+                        request.id = test.wardrobe.pieces[0].id.clone();
+                        let result = test.apply(
+                            Action::OpenAccessory {
+                                request,
+                                expected,
+                                duplicate: false,
+                            },
+                            &stop,
+                            &task,
+                        )?;
+                        let pieces = &test.wardrobe.pieces;
+                        assert_eq!(pieces.len(), 2);
+                        assert!(!pieces[0].visible && pieces[1].visible);
+                        assert_eq!(pieces[0].edit().draft.mesh.positions, source.mesh.positions);
+                        assert_eq!(result["pieces"][1]["weighted"], true);
+                        assert_eq!(result["pieces"][1]["movement"], 0);
+                        let opened = pieces[1].scene.garment().unwrap();
+                        assert_eq!(opened.faces.len() + expected, source.mesh.faces.len());
+                        let remaining = surface
+                            .crossed_faces(opened, &stop)
+                            .map_err(author::failure)?
+                            .len();
+                        println!("ACCESSORY {index} omit {expected} remaining {remaining}");
+                        if kind == "gloves" {
+                            let bones = opened
+                                .skin
+                                .influences
+                                .iter()
+                                .map(|influence| {
+                                    profile.rig.0[influence.bone.0 as usize].name.as_str()
+                                })
+                                .collect::<std::collections::BTreeSet<_>>();
+                            println!("Glove joints {bones:?}");
+                        }
+                        write("open.bin", encode_points(&opened.positions))?;
+                        write(
+                            "open.idx",
+                            opened
+                                .faces
+                                .iter()
+                                .flat_map(|f| f.vertices.map(|i| i.0))
+                                .flat_map(u32::to_le_bytes)
+                                .collect(),
+                        )?;
+                        test.wardrobe.attach_clip(ws.wardrobe.clip.clone());
+                        if std::env::var("ASSDRIP_QA_SAVE").as_deref() == Ok(name.as_str()) {
+                            let path = test.wardrobe.save(Some(&path.join("Opened")), &stop)?;
+                            let again = Wardrobe::open(&path)?;
+                            assert_eq!(again.visible_layers().len(), 1);
+                            assert_eq!(
+                                again.pieces[1].scene.garment().unwrap().skin,
+                                test.wardrobe.pieces[1].scene.garment().unwrap().skin
+                            );
+                        }
+                    }
+                }
                 if let Some(pattern) = pattern
                     && !anchors.contains_key(&name)
                     && count > 0

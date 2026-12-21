@@ -690,6 +690,12 @@ export function Fitting({
   );
   // Inspect the exact preview only after the user stops moving. The normal
   // Fit & wear path never edits topology, even if an opening looks sealed.
+  const scanAccessory =
+    !!accessory &&
+    (gloves || shoe) &&
+    !keep &&
+    turns === 0 &&
+    placement === identity;
   const scanKey =
     step === 2 &&
     !busy &&
@@ -697,15 +703,16 @@ export function Fitting({
     !error &&
     points &&
     ready &&
-    ((reviewing && correct) ||
+    (scanAccessory ||
+      (reviewing && correct) ||
       (cut?.cut === "sleeves" &&
         (placement === identity || status === "Fit updated")))
       ? JSON.stringify({
           id: item.id,
           revision: item.revision,
-          placement,
-          pattern: cut,
-          ease,
+          ...(scanAccessory
+            ? { accessory }
+            : { placement, pattern: cut, ease }),
         })
       : null;
   const [blocked, found] = useState<{ key: string; count: number }>();
@@ -713,7 +720,10 @@ export function Fitting({
     if (!scanKey) return;
     let active = true;
     const timer = setTimeout(() => {
-      void invoke<number>("blocked_openings", { request: JSON.parse(scanKey) })
+      void invoke<number>(
+        scanAccessory ? "blocked_accessory" : "blocked_openings",
+        { request: JSON.parse(scanKey) },
+      )
         .then((count) => {
           if (active) found({ key: scanKey, count });
         })
@@ -725,7 +735,7 @@ export function Fitting({
       active = false;
       clearTimeout(timer);
     };
-  }, [scanKey]);
+  }, [scanKey, scanAccessory]);
   const openings = scanKey && blocked?.key === scanKey ? blocked.count : 0;
   const shown = hover ?? placement;
   async function next() {
@@ -981,9 +991,12 @@ export function Fitting({
                 <div className="armMatch">
                   <h3>Possible blocked openings</h3>
                   <small>
-                    Detached panels cross the body. An open copy skips{" "}
-                    {openings.toLocaleString("en")} triangles and hides the
-                    original layer. Check the lining and trim before export.
+                    {scanAccessory
+                      ? "An interior panel blocks the opening."
+                      : "Detached panels cross the body."}{" "}
+                    An open copy skips {openings.toLocaleString("en")} triangles
+                    and hides the original layer. Check the lining and trim
+                    before export.
                   </small>
                   <Button
                     size="sm"
@@ -991,10 +1004,12 @@ export function Fitting({
                     isDisabled={!ready}
                     onPress={() =>
                       finish({
-                        type: "openCopy",
+                        type: scanAccessory ? "openAccessory" : "openCopy",
                         request: JSON.parse(scanKey),
                         expected: openings,
-                        distance,
+                        ...(scanAccessory
+                          ? { duplicate: shoe && side !== "pair" && duplicate }
+                          : { distance }),
                       })
                     }
                   >
@@ -1516,7 +1531,7 @@ export function Fitting({
                           : "Fit & wear keeps your alignment and adds weights. Use Keep placement only to skip contact correction and weighting."
                       : accessory
                         ? gloves
-                          ? "Each glove follows its own hand as one piece. Use Weights to adjust finger movement."
+                          ? "Auto fit follows individual fingers when it can identify both gloves. Otherwise each glove moves with its hand. Check the thumbs in motion."
                           : shoe
                             ? side === "pair"
                               ? "Both shoes stay on one layer. Each follows its own foot."
