@@ -39,6 +39,7 @@ mod patch;
 struct Review {
     contacts: std::collections::BTreeMap<ad_domain::FaceId, usize>,
     score: Score,
+    peak_frame: Option<usize>,
     offsets: Vec<DVec3>,
     constraints: Vec<MotionContact>,
     bind_crossing_faces: Vec<ad_domain::FaceId>,
@@ -134,7 +135,10 @@ impl Context<'_> {
                 full.score.affected += part.score.affected;
                 full.score.cloth_pairs += part.score.cloth_pairs;
                 full.score.unknown += part.score.unknown;
-                full.score.depth = full.score.depth.max(part.score.depth);
+                if part.score.depth > full.score.depth {
+                    full.score.depth = part.score.depth;
+                    full.peak_frame = part.peak_frame;
+                }
                 full.score.stretch = full.score.stretch.max(part.score.stretch);
                 for (i, peak) in part.peak_deficit.into_iter().enumerate() {
                     if peak > full.peak_deficit[i] {
@@ -163,6 +167,7 @@ impl Context<'_> {
         let rig = &self.profile.rig;
         let mut score = Score::default();
         let mut bind_crossing_faces = vec![];
+        let mut peak_frame = None;
         for index in frames {
             ad_geometry::check(self.stop).map_err(author::failure)?;
             let pose = index
@@ -199,7 +204,10 @@ impl Context<'_> {
                 score.crossings += r.crossings;
                 score.affected += usize::from(r.crossings > 0 || r.depth_mm > 0.);
                 score.cloth_pairs += r.cloth_pairs;
-                score.depth = score.depth.max(r.depth_mm);
+                if r.depth_mm > score.depth {
+                    score.depth = r.depth_mm;
+                    peak_frame = Some(index - 1);
+                }
                 score.stretch = score.stretch.max(r.stretch);
             } else {
                 score.bind_crossings = r.crossings;
@@ -240,6 +248,7 @@ impl Context<'_> {
         Ok(Review {
             contacts,
             score,
+            peak_frame,
             offsets,
             constraints,
             bind_crossing_faces,
@@ -339,18 +348,17 @@ fn without_deeper_points(
     (reduced != previous && reduced != candidate).then_some(reduced)
 }
 
-pub fn propose(
-    profile: &Profile,
-    clip: &Clip,
-    mesh: &mut Mesh,
+fn context<'a>(
+    topology: &Topology,
+    profile: &'a Profile,
+    clip: &'a Clip,
+    mesh: &Mesh,
     layout: &ad_project::edit::Layout,
-    stop: &AtomicBool,
-    status: &dyn Fn(&str),
-) -> Result<String> {
+    stop: &'a AtomicBool,
+) -> Result<Context<'a>> {
     if profile.hash != clip.profile_hash || clip.samples.frames() == 0 || mesh.skin.bones == 0 {
         return Err(error("Use a weighted garment with its own captured clip."));
     }
-    let topology = Topology::build(mesh);
     let mut fixed = (0..mesh.positions.len())
         .map(|i| layout.frozen.contains(&i))
         .collect::<Vec<_>>();
@@ -361,13 +369,129 @@ pub fn propose(
             }
         }
     }
-    let mut ctx = Context {
+    Ok(Context {
         profile,
         clip,
         gap: layout.gap_mm / 1000.,
         fixed,
         stop,
-    };
+    })
+}
+
+pub fn adapt_weights(
+    profile: &Profile,
+    clip: &Clip,
+    mesh: &mut Mesh,
+    layout: &ad_project::edit::Layout,
+    stop: &AtomicBool,
+    status: &dyn Fn(&str),
+) -> Result<String> {
+    let mut ctx = context(&Topology::build(mesh), profile, clip, mesh, layout, stop)?;
+    ctx.protect_weights(mesh, layout);
+    let frames = clip.samples.frames();
+    status(&format!("Finding moving contacts in {frames} frames"));
+    let first = ctx.scan(mesh)?;
+    if first.contacts.is_empty() {
+        return Err(error(
+            "No crossing faces to reweight. Check the fit and try another clip.",
+        ));
+    }
+    for face in &first.bind_crossing_faces {
+        for v in mesh.faces[face.0 as usize].vertices {
+            ctx.fixed[v.0 as usize] = true;
+        }
+    }
+    status("Testing nearby bone weights on the moving garment");
+    let mut trial = mesh.clone();
+    let changed = patch::rebalance(&ctx, &mut trial, &first.contacts, first.peak_frame)?;
+    if changed == 0 {
+        return Err(error(
+            "No safe local weight adjustment found. Try Reduce clipping or paint the affected area.",
+        ));
+    }
+    status(&format!("Verifying weights across {frames} frames"));
+    let before = first.score;
+    let after = ctx.scan(&trial)?.score;
+    if !after.improves(&before) || after.stretch > before.stretch + 1e-6 {
+        return Err(error(format!(
+            "Weights unchanged. The trial failed the full clip check. Try Reduce clipping or paint weights locally.\nFrames {} to {} · crossings {} to {} · peak depth {:.3} to {:.3} mm · self-pairs {} to {} · stretch {:.3}× to {:.3}× · uncertain samples {} to {}.",
+            before.affected,
+            after.affected,
+            before.crossings,
+            after.crossings,
+            before.depth,
+            after.depth,
+            before.cloth_pairs,
+            after.cloth_pairs,
+            before.stretch,
+            after.stretch,
+            before.unknown,
+            after.unknown
+        )));
+    }
+    ad_geometry::check(stop).map_err(author::failure)?;
+    mesh.skin = trial.skin;
+    Ok(format!(
+        "{} · Body contacts in {} → {} of {frames} frames · {:.2} → {:.2} mm peak depth\nWeights changed at {changed} points. Reference shape unchanged.\nCrossing pairs {} to {}\nClip self-pairs {} to {}\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nSelected garment · LBS only. Check other clips and UE.",
+        clip.id.0,
+        before.affected,
+        after.affected,
+        before.depth,
+        after.depth,
+        before.crossings,
+        after.crossings,
+        before.cloth_pairs,
+        after.cloth_pairs,
+        before.unknown,
+        after.unknown,
+        before.stretch,
+        after.stretch
+    ))
+}
+
+impl Context<'_> {
+    fn protect_weights(&mut self, mesh: &Mesh, layout: &ad_project::edit::Layout) {
+        // Keep both copies of a split UV edge together. Only vertices with
+        // multiple influences can be adjusted without adding a new bone.
+        for (i, parent) in ad_geometry::brush::sculpt_points(&mesh.faces, &mesh.positions)
+            .into_iter()
+            .enumerate()
+        {
+            if i != parent {
+                self.fixed[parent] = true;
+            }
+            self.fixed[i] |= i != parent
+                || mesh
+                    .skin
+                    .at(ad_domain::VertexId(i as u32))
+                    .is_none_or(|row| !(2..=8).contains(&row.len()))
+                || layout.movement.get(i).is_some_and(|x| *x != 0);
+        }
+        for &(i, _, _) in &layout.weight_locks {
+            if let Some(fixed) = self.fixed.get_mut(i) {
+                *fixed = true;
+            }
+        }
+        for &(i, j) in &layout.lining {
+            for v in [i, j] {
+                if let Some(fixed) = self.fixed.get_mut(v) {
+                    *fixed = true;
+                }
+            }
+        }
+    }
+}
+
+pub fn propose(
+    profile: &Profile,
+    clip: &Clip,
+    mesh: &mut Mesh,
+    layout: &ad_project::edit::Layout,
+    stop: &AtomicBool,
+    status: &dyn Fn(&str),
+) -> Result<String> {
+    let topology = Topology::build(mesh);
+    let mut ctx = context(&topology, profile, clip, mesh, layout, stop)?;
     let frames = clip.samples.frames();
     status(&format!("Checking skin and fabric across {frames} frames"));
     let first = ctx.scan(mesh)?;
@@ -609,8 +733,13 @@ pub fn propose(
     ))
 }
 
-pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
-    let usage = || error("Expected --refine-motion <saved project> <new directory>");
+pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>, weights: bool) -> Result<()> {
+    let flag = if weights {
+        "--adapt-weights"
+    } else {
+        "--refine-motion"
+    };
+    let usage = || error(format!("Expected {flag} <saved project> <new directory>"));
     let file = PathBuf::from(args.next().ok_or_else(usage)?);
     let out = PathBuf::from(args.next().ok_or_else(usage)?);
     if args.next().is_some() || out.try_exists()? {
@@ -622,7 +751,12 @@ pub fn cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<()> {
         .as_ref()
         .and_then(|e| e.linked_clip.clone())
         .ok_or_else(|| error("Attach motion first."))?;
-    author::batch(&mut scene, author::Operation::Refine(clip))?;
+    let op = if weights {
+        author::Operation::AdaptWeights(clip)
+    } else {
+        author::Operation::Refine(clip)
+    };
+    author::batch(&mut scene, op)?;
     let mut data = scene.snapshot().ok_or_else(usage)?;
     data.item_id = ad_project::storage::new_item_id();
     let result = ad_project::storage::Directory::create(&out)?.save(&data, false)?;
@@ -826,6 +960,8 @@ mod tests {
         g.history.current.frozen.insert(0);
         let mut test = original.clone();
         let stop = AtomicBool::new(true);
+        assert!(adapt_weights(&p, &clip, &mut test, &g.history.current, &stop, &|_| {}).is_err());
+        assert_eq!(test, original);
         assert!(propose(&p, &clip, &mut test, &g.history.current, &stop, &|_| {}).is_err());
         assert_eq!(test, original);
         let ctx = Context {
@@ -835,12 +971,42 @@ mod tests {
             fixed: vec![false; test.positions.len()],
             stop: &AtomicBool::new(false),
         };
+        // Even when every point has two influences, explicit edits and
+        // both sides of a lining pair are excluded from weight adaptation.
+        let mut editable = original.clone();
+        let n = editable.positions.len();
+        assert!(n > 5);
+        editable.skin.offsets = (0..=n as u32).map(|k| k * 2).collect();
+        editable.skin.influences = [0, 1]
+            .map(|b| ad_domain::Influence {
+                bone: ad_domain::BoneId(b),
+                weight: 0.5,
+            })
+            .repeat(n);
+        let mut layout = g.history.current.clone();
+        layout.weight_locks = vec![(1, 0, 0.5)];
+        layout.lining = vec![(2, 3)];
+        let mut mask = vec![0; n];
+        mask[4] = 1;
+        layout.movement = mask.into();
+        let mut protected = context(
+            &Topology::build(&editable),
+            &p,
+            &clip,
+            &editable,
+            &layout,
+            ctx.stop,
+        )?;
+        protected.protect_weights(&editable, &layout);
+        assert!(protected.fixed[..5].iter().all(|&fixed| fixed));
+        assert!(protected.fixed[5..].contains(&false));
         let full = ctx.scan(&original)?;
         let serial = ctx.scan_range(&original, 0..clip.samples.frames() + 1)?;
         assert_eq!(full.score.crossings, serial.score.crossings);
         assert_eq!(full.score.affected, serial.score.affected);
         assert_eq!(full.score.cloth_pairs, serial.score.cloth_pairs);
         assert_eq!(full.contacts, serial.contacts);
+        assert_eq!(full.peak_frame, serial.peak_frame);
         assert_eq!(full.offsets, serial.offsets);
         let before = full.score;
         author::batch(&mut scene, author::Operation::Refine(clip.clone()))?;

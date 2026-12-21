@@ -5,6 +5,9 @@ use ad_domain::{BoneId, Mesh, Skin, VertexId};
 use ad_geometry::{Surface, contact::Scanner};
 use glam::{DVec2, DVec3};
 
+mod neckline;
+pub(crate) use neckline::{available as has_neckline, refit as refit_neckline};
+
 const RINGS: usize = 160;
 const SIDES: usize = 48;
 
@@ -365,6 +368,14 @@ fn shape(
 }
 
 fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> Result<Skin> {
+    sample_weights(profile, env, &mesh.positions, stop)
+}
+fn sample_weights(
+    profile: &Profile,
+    env: &Envelope,
+    samples: &[DVec3],
+    stop: &AtomicBool,
+) -> Result<Skin> {
     let pelvis = profile
         .rig
         .0
@@ -391,7 +402,7 @@ fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> 
         offsets: vec![0],
         influences: vec![],
     };
-    for (i, &p) in mesh.positions.iter().enumerate() {
+    for (i, &p) in samples.iter().enumerate() {
         if i % 512 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
         }
@@ -535,20 +546,54 @@ fn solve(
     draft: Option<(f64, &Placement)>,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
+    let mut points = base_fit(
+        env,
+        profile,
+        mesh,
+        align,
+        gap,
+        draft.map_or(0.226, |v| v.0),
+        stop,
+    )?;
+    if align && let Some(guides) = neckline::Guides::find(mesh) {
+        guides.apply(env, mesh, &mut points, profile, 0., stop)?;
+    }
+    if let Some((_, delta)) = draft {
+        contour::reposition(profile, mesh, &mut points, delta, stop)?;
+    }
+    Ok(points)
+}
+
+#[cfg(test)]
+pub(super) fn check_dress_contour(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &[DVec3],
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let env = Envelope::new(profile, stop)?;
+    let surface = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let guides = neckline::Guides::find(mesh).unwrap();
+    guides.check_details(&mesh.positions, points, &surface);
+    base_fit(&env, profile, mesh, true, 0.003, 0.226, stop)
+}
+
+fn base_fit(
+    env: &Envelope,
+    profile: &Profile,
+    mesh: &Mesh,
+    align: bool,
+    gap: f64,
+    hem: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
     let gap_fit = gap.max(0.012);
     if !align && bounds(mesh.positions.iter().copied()).1.y < env.floor + env.height * 0.68 {
         return Err(invalid(
             "Line up the neckline with the shoulders or enable auto-placement.",
         ));
     }
-    let mut points = shape(
-        env,
-        mesh,
-        gap_fit,
-        align,
-        draft.map_or(0.226, |v| v.0),
-        stop,
-    )?;
+    let mut points = shape(env, mesh, gap_fit, align, hem, stop)?;
     contour::conform(
         profile,
         mesh,
@@ -562,9 +607,6 @@ fn solve(
         },
         stop,
     )?;
-    if let Some((_, delta)) = draft {
-        contour::reposition(profile, mesh, &mut points, delta, stop)?;
-    }
     Ok(points)
 }
 
@@ -600,8 +642,17 @@ fn bind_with_envelope(
             "This fit would add crossings. Adjust placement first.",
         ));
     }
+    mesh.skin = if align && let Some(guides) = neckline::Guides::find(mesh) {
+        sample_weights(
+            profile,
+            env,
+            &guides.samples(&mesh.positions, &points, stop)?,
+            stop,
+        )?
+    } else {
+        sample_weights(profile, env, &points, stop)?
+    };
     mesh.positions = points;
-    mesh.skin = weight(profile, env, mesh, stop)?;
     Ok(format!(
         "Dress fitted and weighted. {} body crossings remain. Check the hem in motion.\nBody crossings {} to {} · sample depth {:.2} to {:.2} mm · self-intersections {} to {}.",
         after.crossings,

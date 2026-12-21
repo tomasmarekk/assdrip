@@ -31,6 +31,7 @@ export type Piece = {
   revision: number;
   fit: boolean;
   dress?: boolean;
+  neckline?: boolean;
   weighted: boolean;
   frozen: number;
   movement?: number;

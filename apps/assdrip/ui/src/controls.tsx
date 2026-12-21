@@ -339,6 +339,8 @@ export function Inspector({
   report?: Report;
 }) {
   const [range, setRange] = useState(60);
+  const [spacing, setSpacing] = useState(0);
+  useEffect(() => setSpacing(0), [item.id]);
   const [placement, setPlacement] = useState<Placement>(item.placement);
   const [name, setName] = useState(item.name);
   useEffect(() => {
@@ -644,6 +646,56 @@ export function Inspector({
           </>
         )}
       </div>
+      {item.neckline && item.fit && item.weighted && (
+        <div className="section">
+          <h3>
+            <Shirt /> Collar &amp; straps
+          </h3>
+          <div className="row between">
+            <Label>Strap spacing</Label>
+            <small>
+              {spacing === 0
+                ? "Auto"
+                : Math.abs(spacing) +
+                  " mm " +
+                  (spacing < 0 ? "in" : "out") +
+                  " per side"}
+            </small>
+          </div>
+          <Range
+            label="Strap spacing"
+            value={spacing}
+            min={-8}
+            max={12}
+            change={setSpacing}
+          />
+          <p>
+            Rebuild the collar, straps and jewelry from the original dress.
+            Replaces their shape and weights. Keeps your bodice and skirt.
+          </p>
+          <div className="row gap">
+            <Button
+              className="grow"
+              size="sm"
+              variant="secondary"
+              isDisabled={blocked || finishes.dirty}
+              onPress={() =>
+                run({ type: "neckline", id: item.id, offset: spacing })
+              }
+            >
+              Refit neckline
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={spacing === 0}
+              onPress={() => setSpacing(0)}
+            >
+              Auto
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="section">
         <h3>
           <Shirt />
@@ -747,7 +799,7 @@ export function Inspector({
           </h3>
           <p>
             {motion
-              ? "Check this garment against the full body. Repairs adjust the reference shape and keep your weights."
+              ? "Reduce clipping adjusts the shape. Adapt weights keeps the shape and changes how the garment moves."
               : "Choose a clip in the timeline to check the garment in motion."}
           </p>
           <div className="row tabs">
@@ -775,6 +827,21 @@ export function Inspector({
               </Tooltip.Content>
             </Tooltip>
           </div>
+          <Tooltip delay={250}>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={blocked || !motion || finishes.dirty}
+              onPress={() => solve("adaptWeights", range)}
+            >
+              <Bone /> Adapt weights
+            </Button>
+            <Tooltip.Content className="tip">
+              Adjust existing bone weights near moving contact points. Locked,
+              frozen and fabric-painted points stay fixed. Only applies if the
+              full clip check improves. Undo restores the previous weights.
+            </Tooltip.Content>
+          </Tooltip>
           {report && view && (
             <Findings
               report={report}

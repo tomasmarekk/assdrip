@@ -845,6 +845,17 @@ pub(super) fn preserve_trim(
     positions: &mut [DVec3],
     stop: &AtomicBool,
 ) -> Result<bool> {
+    guard_trim(mesh, positions, None, stop)
+}
+
+// For a partial refit, allow old folds to open but keep the surrounding
+// fabric fixed. Full trim preservation also keeps contacts that went away.
+pub(super) fn guard_trim(
+    mesh: &Mesh,
+    positions: &mut [DVec3],
+    fixed: Option<&[bool]>,
+    stop: &AtomicBool,
+) -> Result<bool> {
     let desired = positions.to_vec();
     let mut guard = SelfGuard::new(mesh, stop).map_err(author::failure)?;
     fit_patches(
@@ -852,12 +863,15 @@ pub(super) fn preserve_trim(
         &mesh.positions,
         &desired,
         positions,
-        &[],
+        fixed.unwrap_or_default(),
         &seam_parents(&mesh.positions),
         |points, visit| {
-            guard
-                .visit_changed_pairs(points, stop, visit)
-                .map_err(author::failure)
+            if fixed.is_some() {
+                guard.visit_new_pairs(points, stop, visit)
+            } else {
+                guard.visit_changed_pairs(points, stop, visit)
+            }
+            .map_err(author::failure)
         },
     )
 }

@@ -90,6 +90,7 @@ const jobs: Record<string, string> = {
   start: "Opening your workspace",
   scan: "Checking motion",
   solve: "Processing the garment",
+  neckline: "Fitting the collar and straps",
   switch: "Fitting the wardrobe to another body",
   fabric: "Updating fabric movement",
   importCaptures: "Importing bodies and motion",
@@ -194,7 +195,9 @@ function App() {
     warn("");
     notify("");
     resultLayer.current =
-      action.type === "solve" ? String(action.id) : undefined;
+      action.type === "solve" || action.type === "neckline"
+        ? String(action.id)
+        : undefined;
     setBusy(action.type);
     setTask({ stage: "", count: 0 });
     running.current = true;

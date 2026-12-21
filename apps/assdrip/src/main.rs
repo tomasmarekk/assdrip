@@ -179,8 +179,8 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    if args.next_if(|s| s == "--refine-motion").is_some() {
-        if let Err(e) = refine::cli(args) {
+    if let Some(flag) = args.next_if(|s| s == "--refine-motion" || s == "--adapt-weights") {
+        if let Err(e) = refine::cli(args, flag == "--adapt-weights") {
             eprintln!("{e}");
             std::process::exit(1);
         }

@@ -234,6 +234,10 @@ enum Action {
         id: String,
         automatic: bool,
     },
+    Neckline {
+        id: String,
+        offset: f64,
+    },
     Solve {
         id: String,
         mode: String,
@@ -360,6 +364,7 @@ impl Workspace {
                 | Brush { .. }
                 | Fabric { .. }
                 | History { .. }
+                | Neckline { .. }
                 | Solve { .. }
                 | Scan { .. }
                 | Rename { .. }
@@ -739,6 +744,16 @@ impl Workspace {
                     w.dirty = true;
                 }
             }
+            Neckline { id, offset } => {
+                task.begin("Fitting the collar and shoulder straps");
+                message = author::apply(
+                    &mut w.get_mut(&id)?.scene,
+                    author::Operation::Neckline(offset),
+                    stop,
+                    &|_| {},
+                )?;
+                w.dirty = true;
+            }
             Solve {
                 id,
                 mode,
@@ -759,6 +774,9 @@ impl Workspace {
                         distance_mm: distance,
                         pin: vec![],
                     },
+                    "adaptWeights" => Operation::AdaptWeights(
+                        w.clip.clone().ok_or_else(|| invalid("Choose a clip."))?,
+                    ),
                     "refine" => {
                         Operation::Refine(w.clip.clone().ok_or_else(|| invalid("Choose a clip."))?)
                     }
@@ -923,6 +941,7 @@ impl Workspace {
             let m = p.scene.garment().unwrap();
             let materials:Vec<_>=export::styled(&g.draft,&g.history.current).iter().enumerate().map(|(i,m)|json!({"original":g.history.current.finishes.contains_key(&i).then(||materials::original(&g.draft.materials[i])),"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
+                "neckline":p.neckline,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,
                 "masked":!g.history.current.body_mask.is_empty(),
@@ -2176,6 +2195,63 @@ mod interaction_tests {
     }
 
     #[test]
+    #[ignore = "Requires a local saved dress with a skirt mask and an older neckline"]
+    fn refit_saved_neckline() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let output = PathBuf::from(std::env::var("ASSDRIP_QA_OUTPUT").map_err(invalid)?);
+        assert!(!output.exists());
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut ws = Workspace::default();
+        ws.apply(Action::Open { path }, &stop, &task)?;
+        let p = &ws.wardrobe.pieces[0];
+        let id = p.id.clone();
+        let old = p.scene.garment().unwrap().clone();
+        let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+        assert!(mask.contains(&255));
+        let refit = |offset| Action::Neckline {
+            id: id.clone(),
+            offset,
+        };
+        assert!(ws.apply(refit(13.), &stop, &task).is_err());
+        let result = ws.apply(refit(0.), &stop, &task)?;
+        println!("{}", result["message"]);
+        let next = ws.wardrobe.pieces[0].scene.garment().unwrap().clone();
+        assert_ne!(old.positions, next.positions);
+        assert_eq!(old.faces, next.faces);
+        for (i, &w) in mask.iter().enumerate() {
+            if w > 0 || old.positions[i].y < 1.20 {
+                assert_eq!(old.positions[i], next.positions[i]);
+                let v = ad_domain::VertexId(i as u32);
+                assert_eq!(old.skin.at(v), next.skin.at(v));
+            }
+        }
+        let history = |redo| Action::History {
+            id: id.clone(),
+            redo,
+        };
+        ws.apply(history(false), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
+        ws.apply(history(true), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &next);
+        assert!(ws.apply(refit(0.), &stop, &task).is_err());
+        let saved = ws.apply(
+            Action::Save {
+                folder: Some(output),
+            },
+            &stop,
+            &task,
+        )?;
+        let w = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+        assert_eq!(w.pieces[0].scene.garment().unwrap(), &next);
+        assert_eq!(
+            mask,
+            payload(&w, &format!("movement:{}", w.pieces[0].id), None)?
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires a local library profile and a textured garment"]
     fn draft_workflow() -> Result<()> {
         let stop = AtomicBool::new(false);
@@ -2221,8 +2297,12 @@ mod interaction_tests {
             .map(|p| p.y)
             .fold(f64::NEG_INFINITY, f64::max)
             - bottom;
+        // Check the close contour separately from the free-standing frill,
+        // whose tips must intentionally extend beyond the neck.
+        let contour = dress::check_dress_contour(profile, draft, &points, &stop)?;
         for (lo, hi) in [(0.85, 0.89), (0.78, 0.85), (0.68, 0.78), (0.575, 0.68)] {
-            let mut distances = points
+            let region = if lo >= 0.78 { &contour } else { &points };
+            let mut distances = region
                 .iter()
                 .filter(|p| (lo..hi).contains(&((p.y - bottom) / h)))
                 .map(|&p| surface.nearest(p).distance * 1000.)
@@ -2244,7 +2324,42 @@ mod interaction_tests {
                 .fold(0., f64::max)
         };
         assert!(width(0.812, 0.855) < width(0.75, 0.80) * 1.12);
-        let neck = points.iter().filter(|p| p.y > bottom + h * 0.85);
+        let source_low = draft
+            .positions
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::INFINITY, f64::min);
+        let source_high = draft
+            .positions
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max);
+        let spread = points
+            .iter()
+            .zip(&draft.positions)
+            .filter(|(_, p)| p.y > source_low + (source_high - source_low) * 0.90)
+            .map(|(p, _)| p.x.abs())
+            .fold(0., f64::max);
+        assert!(
+            (0.06..0.08).contains(&(spread / h)),
+            "Shoulder span {spread} on body {h}"
+        );
+        let rim = points.iter().filter(|p| p.y > bottom + h * 0.85);
+        assert!(rim.clone().any(|p| p.y > bottom + 0.88 * h && p.z < 0.));
+        assert!(rim.clone().any(|p| p.z > 0.046 * h));
+        assert!(
+            rim.clone()
+                .all(|p| p.z < 0.056 * h && p.y < bottom + 0.892 * h)
+        );
+        let mut probe = draft.clone();
+        probe.positions.clone_from(&points);
+        assert!(
+            surface
+                .crossed_faces(&probe, &stop)
+                .map_err(author::failure)?
+                .is_empty()
+        );
+        let neck = contour.iter().filter(|p| p.y > bottom + h * 0.85);
         assert!(
             neck.clone()
                 .all(|p| p.z < 0.043 * h && p.y < bottom + h * 0.872)
@@ -2292,6 +2407,7 @@ mod interaction_tests {
         let result = ws.apply(tailor(0, Placement::default()), &stop, &task)?;
         println!("{}", result["message"]);
         assert_eq!(result["pieces"][0]["weighted"], true);
+        assert_eq!(result["pieces"][0]["neckline"], true);
         assert_eq!(ws.wardrobe.pieces[0].scene.garment_points, points);
         std::fs::write(output.join("fitted.bin"), payload(&ws.wardrobe, &id, None)?)?;
         std::fs::write(

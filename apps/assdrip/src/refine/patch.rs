@@ -31,6 +31,8 @@ struct Ring {
 }
 
 struct Frame {
+    sample: usize,
+    planes: Vec<Option<(f64, DVec3)>>,
     points: Vec<DVec3>,
     jacobians: Vec<DMat3>,
     rings: Vec<Vec<Ring>>,
@@ -72,7 +74,10 @@ impl Choice {
 
 impl Frame {
     fn count(&self, k: usize, v: usize, d: DVec3, cuts: &mut Cuts) {
-        let shifted = self.points[v] + self.jacobians[k] * d;
+        self.count_at(k, v, self.points[v] + self.jacobians[k] * d, cuts);
+    }
+
+    fn count_at(&self, k: usize, v: usize, shifted: DVec3, cuts: &mut Cuts) {
         let points = |face: [usize; 3]| face.map(|i| if i == v { shifted } else { self.points[i] });
         for ring in &self.rings[k] {
             let t = points(ring.face);
@@ -93,15 +98,24 @@ impl Frame {
     }
 }
 
-pub(super) fn search(
+mod weights;
+pub(super) use weights::rebalance;
+
+struct Neighborhood {
+    active: Vec<usize>,
+    incident: Vec<Vec<usize>>,
+    reach: f64,
+    walls: Vec<Vec<(f64, DVec3)>>,
+    frames: Vec<Frame>,
+}
+
+fn collect(
     ctx: &Context<'_>,
     mesh: &Mesh,
-    reference: &Surface<'_>,
     contacts: &BTreeMap<FaceId, usize>,
-    offsets: &[DVec3],
-) -> Result<Vec<DVec3>> {
+    worst: Option<usize>,
+) -> Result<Option<Neighborhood>> {
     let stop = ctx.stop;
-    let mut trial = mesh.positions.clone();
     let mut active = BTreeSet::new();
     for &id in contacts.keys() {
         for v in mesh.faces[id.0 as usize].vertices {
@@ -112,7 +126,7 @@ pub(super) fn search(
         }
     }
     let Some(reach) = search_radius(mesh.positions.len(), active.len()) else {
-        return Ok(trial);
+        return Ok(None);
     };
     let active = active.into_iter().collect::<Vec<_>>();
     let mut incident = vec![vec![]; active.len()];
@@ -127,6 +141,7 @@ pub(super) fn search(
     // Include poses where a face first crossed the skin, interleaved
     // with regular samples to cover times when those faces were clear.
     let mut samples = BTreeSet::new();
+    samples.extend(worst);
     for i in 0..=12 {
         samples.insert(i * (len - 1) / 12);
     }
@@ -164,6 +179,7 @@ pub(super) fn search(
         cloth
             .set_pose(points.clone(), stop)
             .map_err(author::failure)?;
+        let mut planes = Vec::new();
         let mut jacobians = Vec::new();
         let mut rings = Vec::new();
         for (&v, faces) in active.iter().zip(&incident) {
@@ -178,7 +194,9 @@ pub(super) fn search(
                 j += DMat3::from_mat4(pose[b] * rig.0[b].inverse_bind) * f64::from(w.weight);
             }
             let hit = skin.nearest(points[v]);
-            if let Some(gap) = hit.gap(points[v]).filter(|x| *x < reach) {
+            let gap = hit.gap(points[v]);
+            planes.push(gap.map(|d| (d, hit.normal)));
+            if let Some(gap) = gap.filter(|x| *x < reach) {
                 walls[jacobians.len()].push((gap, j.transpose() * hit.normal));
             }
             jacobians.push(j);
@@ -197,7 +215,7 @@ pub(super) fn search(
                 size +=
                     near_skin.len() * size_of::<Tri>() + near_cloth.len() * size_of::<ClothFace>();
                 if size > NEIGHBOR_BUDGET {
-                    return Ok(trial);
+                    return Ok(None);
                 }
                 local.push(Ring {
                     face: f.vertices.map(|i| i.0 as usize),
@@ -218,12 +236,42 @@ pub(super) fn search(
             rings.push(local);
         }
         frames.push(Frame {
+            sample: frame,
+            planes,
             points,
             jacobians,
             rings,
         });
     }
 
+    Ok(Some(Neighborhood {
+        active,
+        incident,
+        reach,
+        walls,
+        frames,
+    }))
+}
+
+pub(super) fn search(
+    ctx: &Context<'_>,
+    mesh: &Mesh,
+    reference: &Surface<'_>,
+    contacts: &BTreeMap<FaceId, usize>,
+    offsets: &[DVec3],
+) -> Result<Vec<DVec3>> {
+    let stop = ctx.stop;
+    let mut trial = mesh.positions.clone();
+    let Some(Neighborhood {
+        active,
+        incident,
+        reach,
+        walls,
+        mut frames,
+    }) = collect(ctx, mesh, contacts, None)?
+    else {
+        return Ok(trial);
+    };
     for radius in [0.003, 0.0015, 0.0006, 0.00025, 0.0001] {
         for (k, &v) in active.iter().enumerate() {
             ad_geometry::check(stop).map_err(author::failure)?;
@@ -410,6 +458,8 @@ mod tests {
     #[test]
     fn cloth_neighbors_still_reject_a_new_crossing() {
         let f = Frame {
+            sample: 0,
+            planes: vec![],
             points: vec![
                 DVec3::new(-1., -1., 0.),
                 DVec3::new(1., -1., 0.),
@@ -438,6 +488,8 @@ mod tests {
         // vertex is close to the skin, and a Z shift in the reference
         // pose does nothing for a point rotated 90 degrees about Y.
         let frame = Frame {
+            sample: 0,
+            planes: vec![],
             points: vec![DVec3::new(-1., -1., 0.), DVec3::new(1., -1., 0.), DVec3::Y],
             jacobians: vec![DMat3::from_rotation_y(std::f64::consts::FRAC_PI_2)],
             rings: vec![vec![Ring {

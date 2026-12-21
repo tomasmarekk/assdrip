@@ -19,6 +19,8 @@ pub enum Operation {
     Conform,
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
+    AdaptWeights(Arc<ad_interchange::Clip>),
+    Neckline(f64),
     Smooth {
         passes: u8,
         part: Option<usize>,
@@ -225,6 +227,21 @@ impl Request {
                     stop,
                 )?
             }
+            Operation::Neckline(offset) => (
+                crate::studio::dress::refit_neckline(
+                    &profile,
+                    &self.source.mesh,
+                    &mut mesh,
+                    &self.layout,
+                    offset,
+                    stop,
+                )?,
+                None,
+            ),
+            Operation::AdaptWeights(clip) => (
+                refine::adapt_weights(&profile, &clip, &mut mesh, &self.layout, stop, status)?,
+                None,
+            ),
             Operation::Refine(clip) => (
                 refine::propose(&profile, &clip, &mut mesh, &self.layout, stop, status)?,
                 None,
