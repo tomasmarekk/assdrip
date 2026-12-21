@@ -210,6 +210,7 @@ export function patternFor(
   kind: string,
   keep: boolean,
   matchRise = true,
+  turns = 0,
 ) {
   if (keep || !selection.size) return null;
   const { low, high } = limits(selection);
@@ -217,13 +218,14 @@ export function patternFor(
   if (kind === "Pants" && selection.has(4) && both(8) && low <= 0.33)
     return {
       cut: "legs",
+      turns,
       low: Math.max(low, 0.045),
       high,
       cuff: 0.58,
       matchRise: matchRise && high <= 0.62,
     };
   if (kind === "Skirt" && selection.has(4) && low < 0.45)
-    return { cut: "skirt", low: Math.max(low, 0.03), high, cuff: 0.58 };
+    return { cut: "skirt", turns, low: Math.max(low, 0.03), high, cuff: 0.58 };
   if (
     ["Top", "Jacket", "Vest"].includes(kind) &&
     selection.has(2) &&
@@ -232,6 +234,7 @@ export function patternFor(
     if ([5, 6].some((i) => selection.has(i) !== selection.has(-i))) return null;
     return {
       cut: both(5) ? "sleeves" : "upper",
+      turns,
       low: selection.has(4) ? 0.465 : 0.57,
       high: selection.has(1) ? 0.868 : both(5) ? 0.852 : 0.837,
       cuff: both(6) ? 0.58 : 0.677,

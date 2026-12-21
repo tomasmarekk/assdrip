@@ -24,6 +24,48 @@ pub(crate) struct Pattern {
     pub cuff: f64,
     #[serde(rename = "matchRise", default)]
     pub match_rise: bool,
+    #[serde(default)]
+    pub turns: u8,
+}
+
+// The depth axis can separate the two legs on side-facing exports.
+// Require two broad lobes with a clear central gap on several horizontal
+// slices. Do not infer the front from the bounding box alone.
+fn sideways_legs(sections: &Sections) -> bool {
+    let mut votes = 0;
+    for t in [0.08, 0.14, 0.2, 0.26, 0.32] {
+        let row = sections.at(t);
+        if row.len() < 4 {
+            continue;
+        }
+        let width = row.last().unwrap().x - row[0].x;
+        let mut depth = row.iter().map(|p| p.y).collect::<Vec<_>>();
+        depth.sort_unstable_by(f64::total_cmp);
+        let lo = depth[0];
+        let hi = depth[depth.len() - 1];
+        let span = hi - lo;
+        if span > width * 1.25
+            && depth.windows(2).any(|p| {
+                let gap = p[1] - p[0];
+                gap > (span * 0.05).max(0.012)
+                    && p[0] - lo > 0.18 * span
+                    && hi - p[1] > 0.18 * span
+                    && (p[0] + p[1] - lo - hi).abs() < 0.34 * span
+            })
+        {
+            votes += 1;
+        }
+    }
+    votes >= 3
+}
+
+fn turn(p: DVec3, turns: u8) -> DVec3 {
+    match turns % 4 {
+        1 => DVec3::new(-p.z, p.y, p.x),
+        2 => DVec3::new(-p.x, p.y, -p.z),
+        3 => DVec3::new(p.z, p.y, -p.x),
+        _ => p,
+    }
 }
 
 fn smooth(t: f64) -> f64 {
@@ -603,16 +645,35 @@ impl Pattern {
         if !(0.0..0.9).contains(&self.low)
             || !(self.low + 0.02..=0.95).contains(&self.high)
             || !(0.4..=0.73).contains(&self.cuff)
+            || self.turns > 3
         {
             return Err(invalid("Select the body area again."));
         }
+        // Work in garment space before mapping the pattern. Rotating the
+        // fitted result would put a sleeve or trouser leg on the wrong side.
+        let mut original = (self.cut == Cut::Legs)
+            .then(|| Sections::new(mesh, stop))
+            .transpose()?;
+        let turns = (self.turns + u8::from(original.as_ref().is_some_and(sideways_legs))) % 4;
+        let turned = (turns != 0).then(|| {
+            original = None;
+            let mut work = mesh.clone();
+            for p in &mut work.positions {
+                *p = turn(*p, turns);
+            }
+            work
+        });
+        let mesh = turned.as_ref().unwrap_or(mesh);
         let aligned = if self.cut == Cut::Sleeves {
             lower_sleeves(mesh)
         } else {
             None
         };
         let mesh = aligned.as_ref().unwrap_or(mesh);
-        let src = Sections::new(mesh, stop)?;
+        let src = match original {
+            Some(sections) => sections,
+            None => Sections::new(mesh, stop)?,
+        };
         let body = Sections::new(&profile.body, stop)?;
         let mut a = Shape::new(&src, self.cut, false)?;
         let mut b = Shape::new(&body, self.cut, true)?;
@@ -793,6 +854,36 @@ mod tests {
     }
 
     #[test]
+    fn only_a_consistent_gap_between_the_legs_triggers_a_side_turn() {
+        let aligned = Row::from([
+            DVec2::new(-0.2, -0.07),
+            DVec2::new(-0.04, 0.07),
+            DVec2::new(0.04, -0.07),
+            DVec2::new(0.2, 0.07),
+        ]);
+        let sideways = aligned
+            .iter()
+            .map(|p| DVec2::new(p.y, p.x))
+            .collect::<Row>();
+        let mut sections = Sections {
+            origin: DVec3::ZERO,
+            height: 1.,
+            rows: vec![aligned; STEPS + 1],
+        };
+        assert!(!sideways_legs(&sections));
+        sections.rows.fill(sideways);
+        assert!(sideways_legs(&sections));
+        let p = DVec3::new(1.0, 2.0, 3.0);
+        assert_eq!(turn(p, 1), DVec3::new(-3.0, 2.0, 1.0));
+        assert_eq!(turn(turn(p, 1), 3), p);
+        assert_eq!(turn(p, 2), DVec3::new(-1.0, 2.0, -3.0));
+        for row in &mut sections.rows {
+            row.extend((-40..=40).map(|i| DVec2::new(0., f64::from(i) * 0.001)));
+        }
+        assert!(!sideways_legs(&sections));
+    }
+
+    #[test]
     fn touching_thighs_join_at_the_inseam_not_the_first_narrow_gap() -> Result<()> {
         use ad_domain::{Face, Skin, VertexId};
         let positions = [
@@ -886,6 +977,7 @@ mod tests {
             high: 0.82,
             cuff: 0.58,
             match_rise: false,
+            turns: 0,
         };
         let stop = AtomicBool::new(false);
         let aligned = style.register(&body, vest, &stop)?;

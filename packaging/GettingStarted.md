@@ -23,6 +23,10 @@ If the mesh or decoded textures exceed the working limits, **Create working copy
 
 Inspect the result, especially trim, thin straps and printed designs. Save the wardrobe to keep this version. Reopening or exporting uses that same copy. For sources above two million triangles or positions, separate parts first.
 
+## Garment direction
+
+In **Fit to character**, use **Garment direction** to turn a top, jacket, vest, skirt or trousers before the fit. **Auto** checks for sideways trouser legs and keeps the original direction for the other styles. If the back pockets face forward, choose **180°**. The two quarter turns handle side views. The source file stays unchanged. Use the handles in the next step for small adjustments.
+
 ## Trouser fit
 
 In **Fit to character**, choose **Pants**. **Preserve trouser rise** uses the join between the legs and the width of the seat to help keep back pockets and labels in proportion. The waistband can move up slightly. Turn this off to keep the top of the selected area as the waistband height. For an older working copy that has already lost detail, import the original again as a new layer.

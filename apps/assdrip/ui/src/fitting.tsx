@@ -181,6 +181,7 @@ export function Fitting({
   const [placement, set] = useState(item.placement);
   const [ease, allow] = useState(3);
   const [matchRise, setMatchRise] = useState(true);
+  const [turns, setTurns] = useState(0);
   const [automatic, setAutomatic] = useState(true);
   const [status, report] = useState("");
   const [contact, prepared] = useState<boolean>();
@@ -199,7 +200,7 @@ export function Fitting({
     error?: string;
   }>();
   const hem = dressHem(selection, kind, keep);
-  const cut = patternFor(selection, kind, keep, matchRise);
+  const cut = patternFor(selection, kind, keep, matchRise, turns);
   const key =
     hem === null && !cut ? null : JSON.stringify({ hem, pattern: cut, ease });
   const isolated = step === 0;
@@ -533,6 +534,38 @@ export function Fitting({
               label="Mirror selection"
               change={reflect}
             />
+            {cut && (
+              <div>
+                <Label>Garment direction</Label>
+                <div
+                  className="fitEase fitTurns"
+                  role="group"
+                  aria-label="Garment direction"
+                >
+                  {["Auto", "90°", "180°", "−90°"].map((label, index) => (
+                    <Tooltip key={index} delay={250}>
+                      <Button
+                        size="sm"
+                        aria-pressed={turns === index}
+                        onPress={() => setTurns(index)}
+                        variant={turns === index ? "primary" : "secondary"}
+                      >
+                        {label}
+                      </Button>
+                      <Tooltip.Content className="tip">
+                        {index === 0
+                          ? cut.cut === "legs"
+                            ? "Align the legs automatically. If the pockets face forward, try 180°."
+                            : "Use the direction of the original mesh."
+                          : index === 2
+                            ? "Swap front and back before fitting."
+                            : "Turn the source a quarter turn before fitting."}
+                      </Tooltip.Content>
+                    </Tooltip>
+                  ))}
+                </div>
+              </div>
+            )}
             {cut?.cut === "legs" && cut.high <= 0.62 && (
               <Option
                 checked={matchRise}

@@ -1075,6 +1075,10 @@ small {
   border: 1px solid #ffffff0f;
   border-radius: 12px;
 }
+.fitTurns {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  margin-top: 6px;
+}
 .fitEase button {
   width: 100%;
   border-radius: 8px;

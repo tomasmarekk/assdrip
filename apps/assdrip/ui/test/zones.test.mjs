@@ -48,6 +48,13 @@ test("fit uses the chosen cut, sleeve length and trouser legs", () => {
   assert.equal(patternFor(pants, "Pants", false).matchRise, true);
   assert.equal(patternFor(pants, "Pants", false, false).matchRise, false);
   assert.equal(patternFor(pants, "Pants", true), null);
+  assert.equal(patternFor(pants, "Pants", false).turns, 0);
+  assert.equal(initialStyle("04_Trousers"), "Pants");
+  for (const style of ["Pants", "Jacket", "Top", "Skirt"]) {
+    const areas = selectionFor(style);
+    assert.equal(patternFor(areas, style, false, true, 2).turns, 2);
+    assert.equal(patternFor(areas, style, true, true, 2), null);
+  }
   const high = patternFor(switchZone(pants, 3, true), "Pants", false);
   assert.equal(high.matchRise, false);
   assert.equal(high.high, 0.693);

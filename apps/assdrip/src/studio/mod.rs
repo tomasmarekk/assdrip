@@ -1669,6 +1669,7 @@ mod interaction_tests {
                         high: 0.852,
                         cuff: 0.58,
                         match_rise: true,
+                        turns: 0,
                     }),
                 },
                 &stop,
@@ -1801,6 +1802,7 @@ mod interaction_tests {
                 high: 0.57,
                 cuff: 0.58,
                 match_rise: true,
+                turns: 0,
             }),
         })?;
         println!("{} · {:?}", fitted["message"], start.elapsed());
@@ -1867,6 +1869,7 @@ mod interaction_tests {
                 high,
                 cuff: 0.58,
                 match_rise: true,
+                turns: 0,
             };
             let source = piece.edit().draft.clone();
             let profile = piece.scene.profile.clone().unwrap();
@@ -1900,6 +1903,16 @@ mod interaction_tests {
                 gap: 0.003,
             };
             assert!(cache.matches(piece, None, Some(pattern), 0.003, &Placement::default()));
+            assert!(!cache.matches(
+                piece,
+                None,
+                Some(pattern::Pattern {
+                    turns: 1,
+                    ..pattern
+                }),
+                0.003,
+                &Placement::default()
+            ));
             assert!(!cache.matches(piece, None, Some(pattern), 0.016, &Placement::default()));
             assert!(!cache.matches(
                 piece,
@@ -2108,6 +2121,7 @@ mod interaction_tests {
                     high,
                     cuff: 0.58,
                     match_rise: true,
+                    turns: 0,
                 }),
             })?;
             println!("{file} {}", state["message"]);
