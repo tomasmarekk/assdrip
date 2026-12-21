@@ -70,7 +70,9 @@ fn slice(t: Tri, origin: DVec3, n: DVec3, line: DVec3) -> Option<(f64, f64)> {
     }
     Some((lo, hi))
 }
-fn crosses(a: Tri, b: Tri) -> bool {
+/// Transverse crossing only. Coincident surfaces and touching edges are
+/// handled separately by the complete contact scan.
+pub fn crosses(a: Tri, b: Tri) -> bool {
     let na = area_vector(a).normalize();
     let nb = area_vector(b).normalize();
     let Some(line) = na.cross(nb).try_normalize() else {
@@ -304,7 +306,42 @@ impl Surface<'_> {
         Ok(found)
     }
 
-    pub(super) fn set_pose(&mut self, positions: Vec<DVec3>, stop: &AtomicBool) -> Result<()> {
+    /// Candidate face IDs for repeated local edits within a bounded distance
+    /// of the supplied triangle. As in crossed_faces, the narrow phase must
+    /// still test the individual triangles.
+    pub fn nearby_faces(&self, tri: Tri, radius: f64, stop: &AtomicBool) -> Result<Vec<FaceId>> {
+        if tri.iter().any(|p| !p.is_finite()) || !(0.0..=1.).contains(&radius) {
+            return Err(Failure::InvalidInput);
+        }
+        let bounds = Bounds::new(tri);
+        let mut stack = vec![0];
+        let mut found = Vec::new();
+        let limit = radius * radius;
+        let mut visited = 0;
+        while let Some(node) = stack.pop() {
+            if visited % 512 == 0 {
+                check(stop)?;
+            }
+            visited += 1;
+            let n = &self.nodes[node];
+            if bounds.gap_sq(Bounds(n.low, n.high)) > limit {
+                continue;
+            }
+            if let Some((l, r)) = n.children {
+                stack.extend([l, r]);
+            } else {
+                for &i in &self.order[n.range.clone()] {
+                    if bounds.gap_sq(Bounds::new(self.tri(i))) <= limit {
+                        found.push(FaceId(i as u32));
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Refit the existing partition, preserving face and vertex identities.
+    pub fn set_pose(&mut self, positions: Vec<DVec3>, stop: &AtomicBool) -> Result<()> {
         self.refit(positions, stop).map(|_| ())
     }
 
@@ -716,6 +753,32 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn nearby_candidates_follow_the_refitted_pose_and_query_radius() {
+        let stop = AtomicBool::new(false);
+        let mesh = mesh([ZERO, X, Y]);
+        let mut surface = Surface::build(&mesh, &stop).unwrap();
+        let other = [ZERO, X, Y].map(|p| p + 0.004 * Z);
+        assert!(
+            surface
+                .nearby_faces(other, 0.003, &stop)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            surface.nearby_faces(other, 0.005, &stop).unwrap(),
+            [FaceId(0)]
+        );
+        surface.set_pose(other.to_vec(), &stop).unwrap();
+        assert_eq!(surface.nearby_faces(other, 0., &stop).unwrap(), [FaceId(0)]);
+        assert!(
+            surface
+                .nearby_faces(other, 0., &AtomicBool::new(true))
+                .is_err()
+        );
+        assert!(surface.nearby_faces(other, f64::NAN, &stop).is_err());
+    }
+
     #[test]
     fn crossed_faces_matches_full_scan_and_skips_coplanar_contact() {
         let stop = AtomicBool::new(false);

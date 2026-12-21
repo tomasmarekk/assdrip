@@ -79,6 +79,9 @@ impl Request {
         }
     }
     fn run(self, stop: &AtomicBool) -> Result<Outcome> {
+        self.run_tracked(stop, &|_| {})
+    }
+    fn run_tracked(self, stop: &AtomicBool, status: &dyn Fn(&str)) -> Result<Outcome> {
         let mut mesh = if let Some(current) = &self.layout.solved {
             current.0.as_ref().clone()
         } else {
@@ -223,7 +226,7 @@ impl Request {
                 )?
             }
             Operation::Refine(clip) => (
-                refine::propose(&profile, &clip, &mut mesh, &self.layout, stop)?,
+                refine::propose(&profile, &clip, &mut mesh, &self.layout, stop, status)?,
                 None,
             ),
             op @ (Operation::Fit | Operation::FitRegion(_) | Operation::Correct) => {
@@ -671,7 +674,7 @@ pub(super) fn transfer_missing<'a>(
 }
 
 pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
-    let message = apply(scene, op, &AtomicBool::new(false))?;
+    let message = apply(scene, op, &AtomicBool::new(false), &|_| {})?;
     if !message.is_empty() {
         eprintln!("{message}");
     }
@@ -862,12 +865,17 @@ pub(super) fn tailor(
     );
     Ok(summary)
 }
-pub fn apply(scene: &mut Scene, op: Operation, stop: &AtomicBool) -> Result<String> {
+pub fn apply(
+    scene: &mut Scene,
+    op: Operation,
+    stop: &AtomicBool,
+    status: &dyn Fn(&str),
+) -> Result<String> {
     let edit = scene
         .edit
         .as_ref()
         .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
-    let result = Request::new(edit, scene.profile.clone(), op).run(stop)?;
+    let result = Request::new(edit, scene.profile.clone(), op).run_tracked(stop, status)?;
     if let Some(report) = result.findings {
         scene.work.inspection = Some(crate::diagnostics::Panel::new(
             edit.history.revision,

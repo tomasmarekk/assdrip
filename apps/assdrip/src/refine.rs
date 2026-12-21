@@ -14,6 +14,7 @@ fn error(msg: impl ToString) -> Error {
 #[derive(Default, Debug, Clone, Copy)]
 struct Score {
     crossings: usize,
+    affected: usize,
     cloth_pairs: usize,
     unknown: usize,
     depth: f64,
@@ -25,6 +26,7 @@ impl Score {
     fn improves(&self, old: &Self) -> bool {
         self.unknown <= old.unknown
             && self.crossings <= old.crossings
+            && self.affected <= old.affected
             && self.cloth_pairs <= old.cloth_pairs
             && self.depth <= old.depth + 1e-6
             && self.bind_crossings <= old.bind_crossings
@@ -33,7 +35,9 @@ impl Score {
             && (self.crossings < old.crossings || self.depth + 0.001 < old.depth)
     }
 }
+mod patch;
 struct Review {
+    contacts: std::collections::BTreeMap<ad_domain::FaceId, usize>,
     score: Score,
     offsets: Vec<DVec3>,
     constraints: Vec<MotionContact>,
@@ -100,6 +104,55 @@ struct Context<'a> {
 }
 impl Context<'_> {
     fn scan(&self, mesh: &Mesh) -> Result<Review> {
+        // Each worker owns a refittable BVH. Bound both the worker count
+        // and the total size of replicated geometry on large imports.
+        let frames = self.clip.samples.frames() + 1;
+        let size = self.profile.body.faces.len() + mesh.faces.len() + mesh.positions.len();
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+            .min((1_200_000 / size.max(1)).max(1))
+            .min((frames / 4).max(1));
+        if workers == 1 {
+            return self.scan_range(mesh, 0..frames);
+        }
+        let stride = frames.div_ceil(workers);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for start in (0..frames).step_by(stride) {
+                jobs.push(std::thread::Builder::new().spawn_scoped(scope, move || {
+                    self.scan_range(mesh, start..(start + stride).min(frames))
+                })?);
+            }
+            let mut results = jobs
+                .into_iter()
+                .map(|job| job.join().map_err(|_| error("Motion scan failed."))?);
+            let mut full = results.next().unwrap()?;
+            for other in results {
+                let part = other?;
+                full.score.crossings += part.score.crossings;
+                full.score.affected += part.score.affected;
+                full.score.cloth_pairs += part.score.cloth_pairs;
+                full.score.unknown += part.score.unknown;
+                full.score.depth = full.score.depth.max(part.score.depth);
+                full.score.stretch = full.score.stretch.max(part.score.stretch);
+                for (i, peak) in part.peak_deficit.into_iter().enumerate() {
+                    if peak > full.peak_deficit[i] {
+                        full.peak_deficit[i] = peak;
+                        full.offsets[i] = part.offsets[i];
+                        full.constraints[i] = part.constraints[i];
+                    }
+                }
+                for (id, contact) in part.contacts {
+                    full.contacts.entry(id).or_insert(contact);
+                }
+            }
+            Ok(full)
+        })
+    }
+
+    fn scan_range(&self, mesh: &Mesh, frames: std::ops::Range<usize>) -> Result<Review> {
+        let mut contacts = std::collections::BTreeMap::<ad_domain::FaceId, usize>::new();
         let mut scanner =
             Scanner::new(&self.profile.body, mesh, self.gap, self.stop).map_err(author::failure)?;
         let n = mesh.positions.len();
@@ -110,7 +163,7 @@ impl Context<'_> {
         let rig = &self.profile.rig;
         let mut score = Score::default();
         let mut bind_crossing_faces = vec![];
-        for index in 0..=self.clip.samples.frames() {
+        for index in frames {
             ad_geometry::check(self.stop).map_err(author::failure)?;
             let pose = index
                 .checked_sub(1)
@@ -140,7 +193,11 @@ impl Context<'_> {
                 .map_err(author::failure)?;
             score.unknown += r.unknown;
             if pose.is_some() {
+                for &id in scanner.crossing_faces() {
+                    contacts.entry(id).or_insert(index - 1);
+                }
                 score.crossings += r.crossings;
+                score.affected += usize::from(r.crossings > 0 || r.depth_mm > 0.);
                 score.cloth_pairs += r.cloth_pairs;
                 score.depth = score.depth.max(r.depth_mm);
                 score.stretch = score.stretch.max(r.stretch);
@@ -157,7 +214,7 @@ impl Context<'_> {
                     continue;
                 }
                 let distance = request.length();
-                if distance > deficit[i] + 1e-7 {
+                if distance > deficit[i] {
                     after[i] += request.clamp_length_max(0.005);
                     deficit[i] = distance;
                     active.push(i);
@@ -181,6 +238,7 @@ impl Context<'_> {
             }
         }
         Ok(Review {
+            contacts,
             score,
             offsets,
             constraints,
@@ -263,6 +321,7 @@ pub fn propose(
     mesh: &mut Mesh,
     layout: &ad_project::edit::Layout,
     stop: &AtomicBool,
+    status: &dyn Fn(&str),
 ) -> Result<String> {
     if profile.hash != clip.profile_hash || clip.samples.frames() == 0 || mesh.skin.bones == 0 {
         return Err(error("Use a weighted garment with its own captured clip."));
@@ -285,7 +344,14 @@ pub fn propose(
         fixed,
         stop,
     };
+    let frames = clip.samples.frames();
+    status(&format!("Checking skin and fabric across {frames} frames"));
     let first = ctx.scan(mesh)?;
+    if first.score.affected == 0 {
+        return Err(error(format!(
+            "No body crossings or measured penetration in {frames} frames. The garment is unchanged."
+        )));
+    }
     // Keep existing intersecting bind triangles for manual repair. A direction
     // from a moving frame is unsafe in a folded or trapped region.
     for face in &first.bind_crossing_faces {
@@ -295,6 +361,7 @@ pub fn propose(
     }
     let reference = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
     let mut score = first.score;
+    let mut contacts = first.contacts;
     let mut offsets = first.offsets;
     let mut constraints = first.constraints;
     let mut trial = mesh.clone();
@@ -302,7 +369,38 @@ pub fn propose(
     let mut retries = 0;
     let mut self_pairs = (0, 0);
     let mut reason = "No eligible sample needs a correction.".to_owned();
-    while steps <= 3 {
+    // A small number of localized cuts can usually be repaired without
+    // changing the fit of any other panel. A full before/after scan is
+    // still required. Keep the broad correction for deeper intersections.
+    while steps < 2 && !contacts.is_empty() && score.bind_crossings == 0 {
+        status(&format!("Adjusting local fit · pass {} of 2", steps + 1));
+        let mut candidate = patch::search(&ctx, &trial, &reference, &contacts, &offsets)?;
+        let (before, after) = backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
+        if candidate == trial.positions {
+            break;
+        }
+        let previous = std::mem::replace(&mut trial.positions, candidate);
+        status(&format!("Verifying edits across {frames} frames"));
+        let result = ctx.scan(&trial)?;
+        if !result.score.improves(&score) || !result.score.improves(&first.score) {
+            trial.positions = previous;
+            break;
+        }
+        if steps == 0 {
+            self_pairs.0 = before;
+        }
+        self_pairs.1 = after;
+        score = result.score;
+        contacts = result.contacts;
+        offsets = result.offsets;
+        constraints = result.constraints;
+        steps += 1;
+    }
+    // Never follow a successful local edit with a change to the whole
+    // garment. Use the original smoothed proposal only as a fallback.
+    let localized = steps > 0;
+    while !localized && steps <= 3 {
+        status("Checking a smoother fit across the clip");
         // Keep the first three smoothed passes unchanged. If a collision
         // remains, try a single local step at opposing body surfaces.
         let slide = steps == 3;
@@ -368,6 +466,7 @@ pub fn propose(
             break;
         }
         let previous = std::mem::replace(&mut trial.positions, candidate);
+        status(&format!("Verifying edits across {frames} frames"));
         let result = ctx.scan(&trial)?;
         if !result.score.improves(&score) || !result.score.improves(&first.score) {
             let r = &result.score;
@@ -427,7 +526,7 @@ pub fn propose(
     }
     if steps == 0 {
         return Err(error(format!(
-            "{reason} Use Edit paused pose or adjust weights."
+            "No safe improvement. The garment is unchanged. Use Scan motion to find the affected area, then sculpt or adjust weights.\n{reason}"
         )));
     }
     ad_geometry::check(stop).map_err(author::failure)?;
@@ -439,9 +538,12 @@ pub fn propose(
         .fold(0., f64::max);
     mesh.positions = trial.positions;
     Ok(format!(
-        "{} · {} LBS frames · accepted passes {steps}\nCrossing pairs {} to {}\nClip self-pairs {} to {}\nPeak depth {:.3} to {:.3} mm\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nBind crossings {} to {}\nBind self-intersections {} to {}\nLargest edit {:.2} mm. Check other clips and UE.",
+        "{} · Body contacts in {} → {} of {frames} frames · {:.2} → {:.2} mm peak depth\nSelected garment · LBS only · accepted passes {steps}\nCrossing pairs {} to {}\nClip self-pairs {} to {}\nPeak depth {:.3} to {:.3} mm\nUnknown samples {} to {}\nPeak edge stretch {:.2}× to {:.2}×\nBind crossings {} to {}\nBind self-intersections {} to {}\nLargest edit {:.2} mm. Check other clips and UE.",
         clip.id.0,
-        clip.samples.frames(),
+        first.score.affected,
+        score.affected,
+        first.score.depth,
+        score.depth,
         first.score.crossings,
         score.crossings,
         first.score.cloth_pairs,
@@ -547,6 +649,10 @@ mod tests {
         assert!(better.improves(&before));
         for worse in [
             Score {
+                affected: 1,
+                ..better
+            },
+            Score {
                 crossings: 101,
                 ..better
             },
@@ -598,7 +704,7 @@ mod tests {
         g.history.current.frozen.insert(0);
         let mut test = original.clone();
         let stop = AtomicBool::new(true);
-        assert!(propose(&p, &clip, &mut test, &g.history.current, &stop).is_err());
+        assert!(propose(&p, &clip, &mut test, &g.history.current, &stop, &|_| {}).is_err());
         assert_eq!(test, original);
         let ctx = Context {
             profile: &p,
@@ -607,7 +713,14 @@ mod tests {
             fixed: vec![false; test.positions.len()],
             stop: &AtomicBool::new(false),
         };
-        let before = ctx.scan(&original)?.score;
+        let full = ctx.scan(&original)?;
+        let serial = ctx.scan_range(&original, 0..clip.samples.frames() + 1)?;
+        assert_eq!(full.score.crossings, serial.score.crossings);
+        assert_eq!(full.score.affected, serial.score.affected);
+        assert_eq!(full.score.cloth_pairs, serial.score.cloth_pairs);
+        assert_eq!(full.contacts, serial.contacts);
+        assert_eq!(full.offsets, serial.offsets);
+        let before = full.score;
         author::batch(&mut scene, author::Operation::Refine(clip.clone()))?;
         let accepted = scene.garment().unwrap();
         assert_eq!(accepted.positions[0], original.positions[0]);

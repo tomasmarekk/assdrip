@@ -752,7 +752,7 @@ impl Workspace {
                     },
                     _ => return Err(invalid("Unknown tool.")),
                 };
-                message = author::apply(&mut w.get_mut(&id)?.scene, op, stop)?;
+                message = author::apply(&mut w.get_mut(&id)?.scene, op, stop, &|s| task.begin(s))?;
                 w.dirty = true;
             }
             TransferMissing { distance } => {

@@ -709,6 +709,56 @@ export function Inspector({
           Sculpt, weights &amp; fabric
         </Button>
       </div>
+      {item.weighted && (
+        <div className="section">
+          <h3>
+            <Activity /> Clipping in motion
+          </h3>
+          <p>
+            {motion
+              ? "Check this garment against the full body. Repairs adjust the reference shape and keep your weights."
+              : "Choose a clip in the timeline to check the garment in motion."}
+          </p>
+          <div className="row tabs">
+            <Button
+              variant="secondary"
+              size="sm"
+              isDisabled={blocked || !motion || finishes.dirty}
+              onPress={() => run({ type: "scan", id: item.id })}
+            >
+              Scan motion
+            </Button>
+            <Tooltip delay={250}>
+              <Button
+                variant="primary"
+                size="sm"
+                isDisabled={blocked || !motion || finishes.dirty}
+                onPress={() => solve("refine", range)}
+              >
+                Reduce clipping
+              </Button>
+              <Tooltip.Content className="tip">
+                Look for small local edits, then check every frame of the clip.
+                Frozen points and rigid parts stay fixed. Undo restores the
+                previous shape.
+              </Tooltip.Content>
+            </Tooltip>
+          </div>
+          {report && view && (
+            <Findings
+              report={report}
+              item={item}
+              view={view}
+              enabled={enabled}
+              brush={brush}
+            />
+          )}
+          <small>
+            Bone motion only. Check fabric simulation and other layers
+            separately.
+          </small>
+        </div>
+      )}
       {(item.weighted || item.masked) && (
         <div className="section">
           <h3>
@@ -803,19 +853,6 @@ export function Inspector({
                 isDisabled={blocked}
                 variant="tertiary"
                 size="sm"
-                onPress={() => solve("refine", range)}
-              >
-                Refine motion
-              </Button>
-              <Tooltip.Content className="tip">
-                Use the current clip to reduce clipping during movement.
-              </Tooltip.Content>
-            </Tooltip>
-            <Tooltip>
-              <Button
-                isDisabled={blocked}
-                variant="tertiary"
-                size="sm"
                 onPress={() => solve("smooth", range)}
               >
                 Smooth
@@ -827,28 +864,6 @@ export function Inspector({
           </div>
         )}
       </div>
-      {item.weighted && (
-        <div className="section">
-          <h3>Motion check</h3>
-          <Button
-            variant="secondary"
-            size="sm"
-            onPress={() => run({ type: "scan", id: item.id })}
-          >
-            <Activity />
-            Scan motion
-          </Button>
-          {report && view && (
-            <Findings
-              report={report}
-              item={item}
-              view={view}
-              enabled={enabled}
-              brush={brush}
-            />
-          )}
-        </div>
-      )}
     </>
   );
 }
