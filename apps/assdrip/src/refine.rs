@@ -319,6 +319,26 @@ fn backtrack(
     Ok((guard.initial(), guard.initial()))
 }
 
+// Keep independent edits when a pose missed by the local search exposes
+// deeper penetration. Deficits include the target gap and use metres.
+// The reduced set still needs both the reference guard and a full clip scan.
+fn without_deeper_points(
+    previous: &[DVec3],
+    candidate: &[DVec3],
+    peak_deficit: &[f64],
+    gap: f64,
+    prior_depth_mm: f64,
+) -> Option<Vec<DVec3>> {
+    let bound = gap + prior_depth_mm * 0.001 + 1e-9;
+    let mut reduced = candidate.to_vec();
+    for ((p, &old), &peak) in reduced.iter_mut().zip(previous).zip(peak_deficit) {
+        if peak > bound {
+            *p = old;
+        }
+    }
+    (reduced != previous && reduced != candidate).then_some(reduced)
+}
+
 pub fn propose(
     profile: &Profile,
     clip: &Clip,
@@ -382,13 +402,33 @@ pub fn propose(
         if candidate == trial.positions {
             break;
         }
-        let (before, after) = backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
+        let (before, mut after) =
+            backtrack(&reference, mesh, &trial, &mut candidate, ctx.gap, stop)?;
         if candidate == trial.positions {
             break;
         }
         let previous = std::mem::replace(&mut trial.positions, candidate);
         status(&format!("Verifying edits across {frames} frames"));
-        let result = ctx.scan(&trial)?;
+        let mut result = ctx.scan(&trial)?;
+        if result.score.depth > score.depth + 1e-6
+            && result.score.crossings < score.crossings
+            && let Some(mut reduced) = without_deeper_points(
+                &previous,
+                &trial.positions,
+                &result.peak_deficit,
+                ctx.gap,
+                score.depth,
+            )
+        {
+            trial.positions.clone_from(&previous);
+            (_, after) = backtrack(&reference, mesh, &trial, &mut reduced, ctx.gap, stop)?;
+            if reduced == previous {
+                break;
+            }
+            trial.positions = reduced;
+            status("Verifying a smaller correction across the clip");
+            result = ctx.scan(&trial)?;
+        }
         if !result.score.improves(&score) || !result.score.improves(&first.score) {
             trial.positions = previous;
             break;
@@ -654,6 +694,19 @@ mod tests {
             assert!(ad_geometry::area_vector(ad_geometry::triangle(f, &points)).z > 0.);
         }
         Ok(())
+    }
+
+    #[test]
+    fn smaller_retry_only_reverts_points_above_the_old_depth_in_mm() {
+        let start = [DVec3::ZERO, DVec3::Y, DVec3::X];
+        let candidate = start.map(|p| p + DVec3::Z * 0.002);
+        let retry = |peaks: [f64; 3]| without_deeper_points(&start, &candidate, &peaks, 0.003, 2.);
+        assert_eq!(
+            retry([0.005, 0.0052, 0.0035]),
+            Some(vec![candidate[0], start[1], candidate[2]])
+        );
+        assert_eq!(retry([0.005; 3]), None);
+        assert_eq!(retry([0.0052; 3]), None);
     }
 
     #[test]
