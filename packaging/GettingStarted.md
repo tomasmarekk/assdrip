@@ -23,6 +23,10 @@ If the mesh or decoded textures exceed the working limits, **Create working copy
 
 Inspect the result, especially trim, thin straps and printed designs. Save the wardrobe to keep this version. Reopening or exporting uses that same copy. For sources above two million triangles or positions, separate parts first.
 
+## Trouser fit
+
+In **Fit to character**, choose **Pants**. **Preserve trouser rise** uses the join between the legs and the width of the seat to help keep back pockets and labels in proportion. The waistband can move up slightly. Turn this off to keep the top of the selected area as the waistband height. For an older working copy that has already lost detail, import the original again as a new layer.
+
 ## Reuse a garment
 
 Select a visible layer. Open **My garments** with **G**, choose **Save copy**, enter a name and category, then press **Save to library**. The local library stores a separate copy with the original mesh and materials, plus the fit, weights and cloth selections for weighted garments. The project file and other layers stay unchanged. Each saved fit includes its reference body, so allow space for that data on this PC.

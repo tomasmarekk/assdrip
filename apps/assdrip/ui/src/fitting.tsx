@@ -180,6 +180,7 @@ export function Fitting({
   const [advanced, expand] = useState(false);
   const [placement, set] = useState(item.placement);
   const [ease, allow] = useState(3);
+  const [matchRise, setMatchRise] = useState(true);
   const [automatic, setAutomatic] = useState(true);
   const [status, report] = useState("");
   const [contact, prepared] = useState<boolean>();
@@ -198,7 +199,7 @@ export function Fitting({
     error?: string;
   }>();
   const hem = dressHem(selection, kind, keep);
-  const cut = patternFor(selection, kind, keep);
+  const cut = patternFor(selection, kind, keep, matchRise);
   const key =
     hem === null && !cut ? null : JSON.stringify({ hem, pattern: cut, ease });
   const isolated = step === 0;
@@ -532,6 +533,13 @@ export function Fitting({
               label="Mirror selection"
               change={reflect}
             />
+            {cut?.cut === "legs" && cut.high <= 0.62 && (
+              <Option
+                checked={matchRise}
+                label="Preserve trouser rise"
+                change={setMatchRise}
+              />
+            )}
             <Option checked={keep} label="Keep source size" change={preserve} />
             {!selection.size && <p>Select at least one body area.</p>}
             {cut && (
@@ -539,7 +547,9 @@ export function Fitting({
                 {cut.cut === "sleeves"
                   ? "Shoulders, elbows and cuffs follow the reference pose."
                   : cut.cut === "legs"
-                    ? "Each trouser leg follows its own thigh and calf."
+                    ? cut.matchRise
+                      ? "The waistband can move up to keep the seat and pockets in proportion."
+                      : "Each leg follows its own thigh and calf. The waistband follows the selected area."
                     : cut.cut === "skirt"
                       ? "The waistband follows the hips. The hem stays loose."
                       : "Follows chest and waist. Select Jacket for long sleeves."}

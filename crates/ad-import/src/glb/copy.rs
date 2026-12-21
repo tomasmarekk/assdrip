@@ -56,6 +56,7 @@ struct Plan {
     faces: usize,
     positions: usize,
     pixels: usize,
+    instances: BTreeMap<usize, Vec<DMat3>>,
 }
 impl Plan {
     fn geometry(&self) -> bool {
@@ -73,17 +74,22 @@ impl Plan {
             faces: 0,
             positions: 0,
             pixels: 0,
+            instances: BTreeMap::new(),
         };
         let scene = doc
             .default_scene()
             .or_else(|| doc.scenes().next())
             .ok_or_else(|| bad("No scene"))?;
-        let mut stack: Vec<_> = scene.nodes().collect();
+        let mut stack: Vec<_> = scene.nodes().map(|n| (n, DMat3::IDENTITY)).collect();
         let mut seen = std::collections::HashSet::new();
-        while let Some(node) = stack.pop() {
+        while let Some((node, parent)) = stack.pop() {
             checked(seen.insert(node.index()), "Cyclic or repeated scene node")?;
-            stack.extend(node.children());
+            let local =
+                DMat4::from_cols_array_2d(&node.transform().matrix().map(|r| r.map(f64::from)));
+            let frame = parent * DMat3::from_mat4(local);
+            stack.extend(node.children().map(|n| (n, frame)));
             if let Some(mesh) = node.mesh() {
+                plan.instances.entry(mesh.index()).or_default().push(frame);
                 for p in mesh.primitives() {
                     let n = p
                         .get(&Semantic::Positions)
@@ -103,6 +109,97 @@ impl Plan {
             plan.pixels += w as usize * h as usize;
         }
         Ok(plan)
+    }
+}
+
+// A decorative thread can have more faces than the entire garment. Mix
+// surface area in the selected scene with original sampling density. Reserve
+// small patches first, then redistribute unused capacity from whole panels.
+#[derive(Clone, Copy)]
+struct PartSize {
+    faces: usize,
+    area: f64,
+    instances: usize,
+}
+
+fn targets(parts: &[PartSize], limit: usize) -> Vec<usize> {
+    let total: usize = parts.iter().map(|p| p.faces * p.instances).sum();
+    let area: f64 = parts.iter().map(|p| p.area).sum();
+    if total <= limit {
+        return parts.iter().map(|p| p.faces).collect();
+    }
+    let copies: usize = parts.iter().map(|p| p.instances).sum();
+    let reserve = (limit / 5 / copies.max(1)).min(2048);
+    let mut goals: Vec<_> = parts.iter().map(|p| p.faces.min(reserve)).collect();
+    let mut left = limit
+        - parts
+            .iter()
+            .zip(&goals)
+            .map(|(p, g)| p.instances * g)
+            .sum::<usize>();
+    let by_area = left * 2 / 5;
+    if area > 0. {
+        for (p, g) in parts.iter().zip(&mut goals) {
+            let take = (by_area as f64 * (p.area / area) / p.instances as f64).floor() as usize;
+            let share = take.min(p.faces - *g).min(left / p.instances);
+            *g += share;
+            left -= share * p.instances;
+        }
+    }
+    let rest = total - (limit - left);
+    for (p, g) in parts.iter().zip(&mut goals) {
+        *g += (p.faces - *g) * left / rest;
+    }
+    goals
+}
+
+impl Plan {
+    fn budgets(
+        &self,
+        asset: &codec::Asset,
+        stop: &AtomicBool,
+    ) -> Result<BTreeMap<(usize, usize), usize>> {
+        let mut keys = Vec::new();
+        let mut parts = Vec::new();
+        if self.geometry() {
+            for mesh in asset.doc.meshes() {
+                let Some(instances) = self.instances.get(&mesh.index()) else {
+                    continue;
+                };
+                for p in mesh.primitives() {
+                    active(stop)?;
+                    let positions = vectors::<3>(
+                        p.get(&Semantic::Positions)
+                            .ok_or_else(|| bad("No positions"))?,
+                        &asset.buffers,
+                        asset.quantized,
+                        false,
+                    )?;
+                    let ids = read_indices(&p, &asset.buffers, positions.len())?;
+                    let mut area = 0.;
+                    for tri in ids.chunks_exact(3) {
+                        let point =
+                            |i: usize| Vec3::from_array(positions[tri[i] as usize]).as_dvec3();
+                        let u = point(1) - point(0);
+                        let v = point(2) - point(0);
+                        for &frame in instances {
+                            area += (frame * u).cross(frame * v).length();
+                        }
+                    }
+                    checked(
+                        area.is_finite() && !ids.is_empty() && ids.len().is_multiple_of(3),
+                        "Invalid surface area",
+                    )?;
+                    parts.push(PartSize {
+                        faces: ids.len() / 3,
+                        area,
+                        instances: instances.len(),
+                    });
+                    keys.push((mesh.index(), p.index()));
+                }
+            }
+        }
+        Ok(keys.into_iter().zip(targets(&parts, TARGET)).collect())
     }
 }
 
@@ -197,7 +294,7 @@ impl Pack {
         &mut self,
         p: gltf::Primitive<'_>,
         asset: &codec::Asset,
-        plan: &Plan,
+        budget: Option<usize>,
     ) -> Result<Value> {
         checked(
             p.mode() == gltf::mesh::Mode::Triangles && p.morph_targets().next().is_none(),
@@ -241,8 +338,8 @@ impl Pack {
             !ids.is_empty() && ids.len().is_multiple_of(3),
             "Invalid triangles",
         )?;
-        if plan.geometry() {
-            let goal = (ids.len() / 3 * TARGET / plan.faces.max(1)).max(32) * 3;
+        if let Some(budget) = budget {
+            let goal = budget.max(32) * 3;
             unique_triangles(&mut ids);
             if ids.len() > goal {
                 let mut out = vec![0u32; ids.len()];
@@ -283,7 +380,7 @@ impl Pack {
         }
         let mut used = Vec::new();
         let mut remap = vec![u32::MAX; n];
-        if !plan.geometry() {
+        if budget.is_none() {
             used.extend(0..n);
         } else {
             for id in &mut ids {
@@ -389,6 +486,7 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
             scene.as_object_mut().unwrap().remove("extensionsUsed");
         }
     }
+    let budgets = plan.budgets(&asset, stop)?;
     let mut pack = Pack::default();
     let mut faces = 0;
     let mut vertices = 0;
@@ -406,7 +504,8 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
                 "Too much source geometry for a working copy",
             )?;
             let i = p.index();
-            scene["meshes"][mesh.index()]["primitives"][i] = pack.primitive(p, &asset, &plan)?;
+            scene["meshes"][mesh.index()]["primitives"][i] =
+                pack.primitive(p, &asset, budgets.get(&(mesh.index(), i)).copied())?;
         }
     }
     let mut max = if plan.textures() { TEXTURE_MAX } else { 8192 };
@@ -460,6 +559,25 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dense_trim_cannot_starve_the_main_panel_and_patches() {
+        let part = |faces, area, instances| PartSize {
+            faces,
+            area,
+            instances,
+        };
+        let pieces = [
+            part(450_000, 0.01, 2),
+            part(40_000, 1., 1),
+            part(150, 0.004, 1),
+        ];
+        let goals = targets(&pieces, TARGET);
+        assert_eq!(&goals[1..], &[40_000, 150]);
+        assert!(goals[0] > 0 && goals[0] * 2 + goals[1] + goals[2] <= TARGET);
+        assert_eq!(targets(&[part(850, 1., 100)], TARGET), [850]);
+        assert_eq!(targets(&[part(1_000, 5., 300)], TARGET), [500]);
+    }
+
     #[test]
     fn remove_only_repeated_oriented_triangles() {
         let mut ids = vec![2, 0, 1, 1, 2, 0, 0, 1, 2, 0, 2, 1, 1, 2, 3];

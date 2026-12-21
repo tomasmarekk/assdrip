@@ -22,6 +22,8 @@ pub(crate) struct Pattern {
     pub low: f64,
     pub high: f64,
     pub cuff: f64,
+    #[serde(rename = "matchRise", default)]
+    pub match_rise: bool,
 }
 
 fn smooth(t: f64) -> f64 {
@@ -328,6 +330,69 @@ impl Shape {
     }
 }
 
+// Close-set legs can touch in projection for much of the thigh. Find
+// where the two lower legs actually join by sweeping edges bottom to top.
+// Use the continuous surface only to identify the rise. No indices change.
+fn leg_join(mesh: &Mesh, section: &Sections, body: bool, stop: &AtomicBool) -> Result<Option<f64>> {
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let (low, high) = if body { (0.435, 0.493) } else { (0.53, 0.88) };
+    let mut parent = ad_geometry::brush::sculpt_points(&mesh.faces, &mesh.positions);
+    let mut sides = vec![0u8; parent.len()];
+    let mut height = Vec::with_capacity(parent.len());
+    for (i, p) in mesh.positions.iter().enumerate() {
+        let q = (*p - section.origin) / section.height;
+        height.push(q.y);
+        if (0.12..0.36).contains(&q.y) && q.x.abs() > 0.035 {
+            sides[parent[i]] |= if q.x < 0. { 1 } else { 2 };
+        }
+    }
+    let mut edges = Vec::new();
+    for (i, f) in mesh.faces.iter().enumerate() {
+        if i % 4096 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let [a, b, c] = f.vertices.map(|v| v.0 as usize);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let y = height[u].max(height[v]);
+            if y <= high {
+                edges.push((y, u, v));
+            }
+        }
+    }
+    edges.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    for (y, u, v) in edges {
+        let a = root(&mut parent, u);
+        let b = root(&mut parent, v);
+        if a == b {
+            continue;
+        }
+        parent[a.max(b)] = a.min(b);
+        let both = sides[a] | sides[b];
+        if both == 3 {
+            return Ok((y >= low).then_some(y));
+        }
+        sides[a.min(b)] = both;
+    }
+    Ok(None)
+}
+
+// Treat the hip selection as a lower bound. If a high-rise pattern
+// would crush the pockets, move the waistband up by at most 4.5% of
+// the body height. Lower legs stay anchored to the same inseam.
+fn waistline(source: &Shape, body: &Shape, requested: f64) -> f64 {
+    let seat = lookup(&source.trunk, source.split + 0.22 * (1. - source.split));
+    let hips = lookup(&body.trunk, body.split + 0.06);
+    let pitch = (hips.radius.x + 0.003) / seat.radius.x.max(0.02);
+    let natural = body.split + (1. - source.split) * pitch;
+    natural.min(requested + 0.045).min(0.62).max(requested)
+}
+
 fn map_row(t: f64, split: f64, low: f64, pit: f64, high: f64) -> f64 {
     if t <= split {
         low + (pit - low) * t / split
@@ -549,8 +614,19 @@ impl Pattern {
         let mesh = aligned.as_ref().unwrap_or(mesh);
         let src = Sections::new(mesh, stop)?;
         let body = Sections::new(&profile.body, stop)?;
-        let a = Shape::new(&src, self.cut, false)?;
-        let b = Shape::new(&body, self.cut, true)?;
+        let mut a = Shape::new(&src, self.cut, false)?;
+        let mut b = Shape::new(&body, self.cut, true)?;
+        let mut high = self.high;
+        if self.cut == Cut::Legs
+            && let Some(join) = leg_join(mesh, &src, false, stop)?
+        {
+            a.split = join;
+            let rise = leg_join(&profile.body, &body, true, stop)?.unwrap_or(b.split);
+            b.split = rise - 0.012;
+            if self.match_rise && self.low < b.split && high > b.split {
+                high = waistline(&a, &b, high);
+            }
+        }
         ad_geometry::check(stop).map_err(author::failure)?;
         let bent = a.sleeves.as_ref().map(|arms| {
             std::array::from_fn::<_, 2, _>(|i| {
@@ -577,9 +653,9 @@ impl Pattern {
             let sign = if side == 1 { 1. } else { -1. };
             let mut y = if matches!(self.cut, Cut::Legs | Cut::Sleeves)
                 && self.low < b.split
-                && b.split < self.high
+                && b.split < high
             {
-                map_row(t, a.split, self.low, b.split, self.high)
+                map_row(t, a.split, self.low, b.split, high)
             } else {
                 self.low + (self.high - self.low) * t
             };
@@ -600,7 +676,7 @@ impl Pattern {
                     .x
                     .max(((dst_leg.mid.x - dst_leg.radius.x) * 0.45).max(0.001));
                 leg *= tr;
-                next = next.lerp(leg, ramp(a.split + 0.03, a.split - 0.045, t));
+                next = next.lerp(leg, ramp(a.split, a.split - 0.075, t));
             }
             if let (Some(left), Some(right)) = (&a.sleeves, &b.sleeves) {
                 let arm = &left[side];
@@ -717,6 +793,69 @@ mod tests {
     }
 
     #[test]
+    fn touching_thighs_join_at_the_inseam_not_the_first_narrow_gap() -> Result<()> {
+        use ad_domain::{Face, Skin, VertexId};
+        let positions = [
+            [-0.12, 0., 0.],
+            [-0.09, 0.2, 0.],
+            [-0.001, 0.49, 0.02],
+            [-0.05, 0.74, 0.],
+            [0.12, 0., 0.],
+            [0.09, 0.2, 0.],
+            [0.001, 0.49, 0.02],
+            [0.05, 0.74, 0.],
+            [0., 1., 0.1],
+        ]
+        .map(DVec3::from_array)
+        .to_vec();
+        let mut mesh = Mesh {
+            positions,
+            faces: [[0, 1, 2], [1, 3, 2], [4, 6, 5], [5, 6, 7], [3, 7, 8]]
+                .map(|v| Face {
+                    vertices: v.map(VertexId),
+                    slot: 0,
+                })
+                .to_vec(),
+            corners: vec![],
+            uv_sets: 0,
+            slots: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![],
+                influences: vec![],
+            },
+        };
+        let stop = AtomicBool::new(false);
+        let s = Sections::new(&mesh, &stop)?;
+        assert_eq!(leg_join(&mesh, &s, false, &stop)?, Some(0.74));
+        mesh.faces.pop();
+        assert_eq!(leg_join(&mesh, &s, false, &stop)?, None);
+        Ok(())
+    }
+
+    #[test]
+    fn preserve_pocket_height_without_stretching_a_low_rise_or_moving_the_ankles() {
+        let shape = |split, radius| Shape {
+            split,
+            trunk: vec![
+                Oval {
+                    mid: DVec2::ZERO,
+                    radius: DVec2::splat(radius)
+                };
+                STEPS + 1
+            ],
+            sides: [vec![], vec![]],
+            sleeves: None,
+        };
+        let body = shape(0.455, 0.101);
+        let high = waistline(&shape(0.75, 0.17), &body, 0.57);
+        assert!((0.60..=0.615).contains(&high));
+        assert_eq!(waistline(&shape(0.86, 0.17), &body, 0.57), 0.57);
+        assert_eq!(waistline(&shape(0.75, 0.17), &body, 0.69), 0.69);
+        assert_eq!(map_row(0., 0.75, 0.052, body.split, high), 0.052);
+    }
+
+    #[test]
     fn separate_mirrored_sleeves_and_align_landmarks() {
         let row: Row = [-0.31, -0.26, -0.18, -0.16, 0., 0.16, 0.18, 0.26, 0.31]
             .map(|x| DVec2::new(x, 0.))
@@ -746,6 +885,7 @@ mod tests {
             low: 0.57,
             high: 0.82,
             cuff: 0.58,
+            match_rise: false,
         };
         let stop = AtomicBool::new(false);
         let aligned = style.register(&body, vest, &stop)?;

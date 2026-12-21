@@ -209,12 +209,19 @@ export function patternFor(
   selection: Set<number>,
   kind: string,
   keep: boolean,
+  matchRise = true,
 ) {
   if (keep || !selection.size) return null;
   const { low, high } = limits(selection);
   const both = (i: number) => selection.has(i) && selection.has(-i);
   if (kind === "Pants" && selection.has(4) && both(8) && low <= 0.33)
-    return { cut: "legs", low: Math.max(low, 0.045), high, cuff: 0.58 };
+    return {
+      cut: "legs",
+      low: Math.max(low, 0.045),
+      high,
+      cuff: 0.58,
+      matchRise: matchRise && high <= 0.62,
+    };
   if (kind === "Skirt" && selection.has(4) && low < 0.45)
     return { cut: "skirt", low: Math.max(low, 0.03), high, cuff: 0.58 };
   if (

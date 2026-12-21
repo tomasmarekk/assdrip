@@ -1668,6 +1668,7 @@ mod interaction_tests {
                         low: 0.465,
                         high: 0.852,
                         cuff: 0.58,
+                        match_rise: true,
                     }),
                 },
                 &stop,
@@ -1799,6 +1800,7 @@ mod interaction_tests {
                 low: 0.052,
                 high: 0.57,
                 cuff: 0.58,
+                match_rise: true,
             }),
         })?;
         println!("{} · {:?}", fitted["message"], start.elapsed());
@@ -1864,6 +1866,7 @@ mod interaction_tests {
                 low,
                 high,
                 cuff: 0.58,
+                match_rise: true,
             };
             let source = piece.edit().draft.clone();
             let profile = piece.scene.profile.clone().unwrap();
@@ -2104,6 +2107,7 @@ mod interaction_tests {
                     low,
                     high,
                     cuff: 0.58,
+                    match_rise: true,
                 }),
             })?;
             println!("{file} {}", state["message"]);
