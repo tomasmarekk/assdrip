@@ -8,6 +8,7 @@ import {
   Input,
   Label,
 } from "@heroui/react";
+import { DetailPanel } from "./detail-panel";
 import { LayerPanel } from "./layering";
 import { MaterialEditor, useMaterials } from "./material-editor";
 import { placementNumber, validPlacement, type Mode } from "./placement";
@@ -454,6 +455,15 @@ export function Inspector({
               />
             )}
           </>
+        )}
+        {item.visible && (
+          <DetailPanel
+            key={item.id + "@" + item.revision}
+            item={item}
+            view={view}
+            disabled={blocked || finishes.dirty}
+            run={run}
+          />
         )}
         <LayerPanel
           item={item}

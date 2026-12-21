@@ -428,3 +428,77 @@ test("posed thigh sections protect a loose hem beyond the nearest rest point and
   protect(skin);
   assert.ok(result.every((v) => v === 0));
 });
+
+test("world gravity separates a painted tie from a leaning torso, never the pinned knot", () => {
+  const { pose } = setup();
+  const c = Math.cos(0.35),
+    s = Math.sin(0.35);
+  pose[5] = pose[10] = c;
+  pose[6] = s;
+  pose[9] = -s;
+  const verts = [],
+    ids = [],
+    values = [];
+  for (let i = 0; i < 18; i++) {
+    for (const x of [-0.01, 0.01]) {
+      const id = values.length;
+      verts.push(x, -i * 0.02, 0, 0, 0, 1, 0, 0, 0, 1, id, 0);
+      values.push(Math.round((255 * i) / 17));
+    }
+    const j = i * 2;
+    if (i) ids.push(j - 2, j - 1, j, j, j - 1, j + 1);
+  }
+  const v = Float32Array.from(verts),
+    t = Float32Array.of(0, 1),
+    mask = Uint8Array.from(values);
+  const motion = fabricMotion(v, t, mask, Uint32Array.from(ids));
+  const trial = (gravity) => {
+    motion.reset();
+    for (let i = 0; i < 150; i++)
+      motion.advance(pose, 1 / 60, undefined, undefined, gravity);
+    assert.deepEqual([...motion.result.subarray(0, 6)], [0, 0, 0, 0, 0, 0]);
+    return motion.result.at(-1);
+  };
+  assert.ok(Math.abs(trial(0)) < 0.00001);
+  const mild = trial(0.3);
+  const full = trial(1);
+  assert.ok(full > 0.04 && full > mild && mild > 0.003, [mild, full].join());
+  const jacket = v.slice();
+  for (let i = 2; i < v.length; i += 12) jacket[i] = 0.012;
+  const protect = fabricBarrier(
+    { verts: v, table: t, movement: motion, thickness: 3 },
+    { verts: jacket, table: t, thickness: 3 },
+    true,
+  );
+  protect(pose);
+  assert.ok(Math.abs(motion.result.at(-1)) < 0.009);
+});
+test("dense fabric keeps the full draw mesh and hard pins under sampled contacts", () => {
+  const size = 110;
+  const data = [],
+    idx = [],
+    weights = [];
+  for (let i = 0; i < size * size; i++) {
+    const x = i % size,
+      y = Math.floor(i / size);
+    data.push(x * 0.001, y * 0.001, 0, 0, 0, 1, 0, 0, 0, 1, i, 0);
+    weights.push(y < size - 1 ? 255 : 0);
+    if (x && y) idx.push(i - size - 1, i - size, i, i - size - 1, i, i - 1);
+  }
+  const { pose } = setup();
+  const a = fabricMotion(
+    Float32Array.from(data),
+    Float32Array.of(0, 1),
+    Uint8Array.from(weights),
+    Uint32Array.from(idx),
+  );
+  assert.equal(a.result.length, data.length / 4);
+  assert.ok(a.contacts.filter(Boolean).length < weights.length / 5);
+  for (let i = 0; i < 12; i++) {
+    a.advance(pose, 1 / 30);
+    a.settleContacts();
+  }
+  assert.ok(a.result.every(Number.isFinite));
+  assert.ok(a.result.subarray(-size * 3).every((v) => v === 0));
+  assert.ok(a.result[1] < 0);
+});

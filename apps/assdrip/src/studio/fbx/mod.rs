@@ -490,6 +490,16 @@ pub(super) fn write(
             )));
         }
         ad_interchange::validate_mesh(m)?;
+        let detail = piece.edit().history.current.detail;
+        let reduced;
+        let m = if detail < 100 {
+            reduced = ad_import::Reduction::new(&draft.mesh, detail)?
+                .compact(m, &[])?
+                .0;
+            &reduced
+        } else {
+            m
+        };
         let name = format!("SK_{:03}_{}", i + 1, publish::slug(&piece.name, "Garment"));
         let file = format!("{name}.fbx");
         let mut b = Binary::new();

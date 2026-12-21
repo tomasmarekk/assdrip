@@ -6,6 +6,7 @@ import {
   ArrowUp,
   ArrowDown,
   Box,
+  Bone,
   Check,
   ChevronDown,
   ChevronRight,
@@ -53,6 +54,7 @@ import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
 import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
+import { continuesBrush, quickAction } from "./session";
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
@@ -226,13 +228,7 @@ function App() {
     const before = refs.current;
     try {
       const active = before.data?.brushing;
-      if (
-        active &&
-        !(
-          action.id === active &&
-          ["brush", "fabric", "history", "endBrush"].includes(action.type)
-        )
-      ) {
+      if (active && !continuesBrush(active, action)) {
         const closed = await send({
           type: "endBrush",
           id: active,
@@ -405,7 +401,9 @@ function App() {
         viewport?.resetFabric();
       await viewport?.sync(
         current,
-        action.type === "setMaterials" || action.type === "setLayering"
+        action.type === "setMaterials" ||
+          action.type === "setLayering" ||
+          action.type === "gravity"
           ? { id: String(action.id), revision: Number(action.revision) }
           : undefined,
         action.type === "open",
@@ -554,19 +552,7 @@ function App() {
     view?.settings(body, grid, wire, light);
   }, [body, grid, wire, light, view]);
   useEffect(() => {
-    if (
-      !busy ||
-      [
-        "brush",
-        "beginBrush",
-        "endBrush",
-        "reorder",
-        "show",
-        "moveLayer",
-        "history",
-      ].includes(busy)
-    )
-      return;
+    if (!busy || quickAction(busy)) return;
     let alive = true;
     const interval = setInterval(
       () =>
@@ -588,51 +574,38 @@ function App() {
   useEffect(() => expand(false), [note]);
   const status = (
     <>
-      {busy &&
-        ![
-          "brush",
-          "beginBrush",
-          "endBrush",
-          "reorder",
-          "show",
-          "moveLayer",
-          "history",
-        ].includes(busy) && (
-          <div className="notice row" role="status" aria-live="polite">
-            <Spinner size="sm" className="taskSpinner" />
-            <span className="noticeText">
-              {task.stage || jobs[busy] || "Working"}
-              {task.count > 0 ? " · " + task.count : ""}
-            </span>
-            {[
-              "index",
-              "reconnect",
-              "scan",
-              "solve",
-              "tailor",
-              "transferMissing",
-              "switch",
-              "publish",
-              "garments",
-              "capture",
-              "importProject",
-              "importCaptures",
-              "reviewMask",
-              "add",
-              "saveToLibrary",
-              "tryOn",
-              "save",
-            ].includes(busy) && (
-              <Button
-                size="sm"
-                variant="tertiary"
-                onPress={() => void cancel()}
-              >
-                Cancel
-              </Button>
-            )}
-          </div>
-        )}
+      {busy && !quickAction(busy) && (
+        <div className="notice row" role="status" aria-live="polite">
+          <Spinner size="sm" className="taskSpinner" />
+          <span className="noticeText">
+            {task.stage || jobs[busy] || "Working"}
+            {task.count > 0 ? " · " + task.count : ""}
+          </span>
+          {[
+            "index",
+            "reconnect",
+            "scan",
+            "solve",
+            "tailor",
+            "transferMissing",
+            "switch",
+            "publish",
+            "garments",
+            "capture",
+            "importProject",
+            "importCaptures",
+            "reviewMask",
+            "add",
+            "saveToLibrary",
+            "tryOn",
+            "save",
+          ].includes(busy) && (
+            <Button size="sm" variant="tertiary" onPress={() => void cancel()}>
+              Cancel
+            </Button>
+          )}
+        </div>
+      )}
       {(error || note) && (
         <div
           ref={notice}
@@ -974,14 +947,44 @@ function App() {
                       <strong title={p.name}>
                         {p.name.replace(/^(.+) · (Left|Right)$/, "$2 · $1")}
                       </strong>
-                      <small>
-                        {fitting && selected === p.id
-                          ? "In setup"
-                          : p.weighted
-                            ? "Weighted"
-                            : p.fit
-                              ? "Fitted"
-                              : "Imported"}
+                      <small
+                        title={
+                          (p.detail ?? 100) < 100
+                            ? "Triangle target · " +
+                              p.detail +
+                              "% of " +
+                              p.faces.toLocaleString("en")
+                            : p.faces.toLocaleString("en") + " triangles"
+                        }
+                      >
+                        <span
+                          className="layerState"
+                          title={
+                            fitting && selected === p.id
+                              ? "In setup"
+                              : p.weighted
+                                ? "Weighted"
+                                : p.fit
+                                  ? "Fitted"
+                                  : "Imported"
+                          }
+                        >
+                          {fitting && selected === p.id ? (
+                            <Move3D aria-label="In setup" />
+                          ) : p.weighted ? (
+                            <Bone aria-label="Weighted" />
+                          ) : p.fit ? (
+                            <Check aria-label="Fitted" />
+                          ) : (
+                            <Box aria-label="Imported" />
+                          )}
+                        </span>
+                        {(p.detail ?? 100) < 100 && !p.visible
+                          ? p.detail + "%"
+                          : new Intl.NumberFormat("en", {
+                              notation: "compact",
+                              maximumFractionDigits: 1,
+                            }).format(view?.detailCount(p.id) ?? p.faces)}
                       </small>
                     </span>
                   </button>

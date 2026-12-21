@@ -79,10 +79,20 @@ pub struct Layering {
     pub thickness_mm: u8,
     pub push_out: bool,
     pub tuck_in: bool,
+    /// Legacy tucked garments apply full pressure. Untucked garments
+    /// follow the layer below them without compressing it.
+    #[serde(default = "full_pressure", skip_serializing_if = "is_full")]
+    pub tuck_strength: u8,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub under_collar: bool,
     pub outward: u8,
     pub inward: u8,
+}
+fn full_pressure() -> u8 {
+    100
+}
+fn is_full(v: &u8) -> bool {
+    *v == full_pressure()
 }
 impl Default for Layering {
     fn default() -> Self {
@@ -91,6 +101,7 @@ impl Default for Layering {
             thickness_mm: 3,
             push_out: true,
             tuck_in: false,
+            tuck_strength: full_pressure(),
             under_collar: false,
             outward: 100,
             inward: 100,
@@ -99,7 +110,10 @@ impl Default for Layering {
 }
 impl Layering {
     pub fn valid(self) -> bool {
-        self.thickness_mm <= 12 && self.outward <= 100 && self.inward <= 100
+        self.thickness_mm <= 12
+            && self.tuck_strength <= 100
+            && self.outward <= 100
+            && self.inward <= 100
     }
 }
 
@@ -126,6 +140,11 @@ pub struct Layout {
     /// Stored per layer in wardrobe /6, outside the single-item contract.
     #[serde(skip)]
     pub layering: Layering,
+    /// Wardrobe /7. Both use percentages. Always keep the editing mesh intact.
+    #[serde(skip, default = "full_pressure")]
+    pub gravity: u8,
+    #[serde(skip, default = "full_pressure")]
+    pub detail: u8,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -150,6 +169,8 @@ impl Layout {
             movement: Default::default(),
             finishes: Default::default(),
             layering: Layering::default(),
+            gravity: 100,
+            detail: 100,
             weight_locks: vec![],
             lining: vec![],
             solved: None,
@@ -162,6 +183,8 @@ impl Layout {
     }
     pub fn valid(&self, count: usize) -> bool {
         self.layering.valid()
+            && self.gravity <= 200
+            && (1..=100).contains(&self.detail)
             && self.finishes.values().all(|v| v.valid())
             && self.reversed_faces.len() <= 2_000_000
             && self.reversed_faces.windows(2).all(|p| p[0] < p[1])

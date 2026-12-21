@@ -83,7 +83,11 @@ fn seat_knot(points: &mut [DVec3], neck: DVec3, height: f64) {
         let rise = smooth((q.y + 0.145) / 0.085);
         let side = smooth((q.x.abs() - 0.010) / 0.018);
         p.y += height * lift * front * rise * (1. - 0.48 * side);
-        p.z -= height * 0.009 * front * side * rise;
+        // Taper both tails of the band into the collar stand. Lifting
+        // the knot must not drag the sides out through the lapels.
+        let turn = smooth((q.y + 0.036) / 0.028);
+        p.z -= height * (0.009 + 0.008 * turn) * front * side * rise;
+        p.y -= height * 0.006 * turn * side * front;
     }
 }
 
@@ -154,12 +158,12 @@ fn register(
             if !span.is_finite() || span.z < 0.01 {
                 return Err(invalid("Cannot locate the selected foot."));
             }
-            let length = span.z * 1.235;
+            let length = span.z * 1.165;
             let scale = if spec.keep {
                 DVec3::ONE
             } else {
                 DVec3::new(
-                    (span.x * 1.23 / size.x).max(length / size.z),
+                    (span.x * 1.17 / size.x).max(length / size.z),
                     length / size.z,
                     length / size.z,
                 )
@@ -167,7 +171,7 @@ fn register(
             let offset = DVec3::new(
                 (a.x + b.x) * 0.35,
                 a.y - lo.y * scale.y - span.z * 0.082,
-                a.z - lo.z * scale.z - span.z * 0.062,
+                a.z - lo.z * scale.z - span.z * 0.033,
             );
             for v in &mut out {
                 *v = joint + rotation * (*v * scale + offset);
@@ -175,7 +179,7 @@ fn register(
         }
         Kind::Hat => {
             // Measure the crown above the ears instead of sizing the brim to the skull.
-            let brim = joint.y + (top.y - joint.y) * 0.615;
+            let brim = joint.y + (top.y - joint.y) * 0.532;
             let (a, b) = bounds(
                 profile
                     .body
@@ -189,7 +193,7 @@ fn register(
             let scale = if spec.keep {
                 1.
             } else {
-                ((b.x - a.x) / width.x).max((b.z - a.z) / width.z) * 1.15
+                ((b.x - a.x) / width.x).max((b.z - a.z) / width.z) * 1.035
             };
             let mut dst = (a + b) * 0.5;
             dst.y = brim - (lo.y + size.y * 0.20) * scale;
@@ -264,9 +268,9 @@ fn register(
                 // down and in, preserving the width and position of the knot.
                 if !spec.keep {
                     let rear = mix * smooth((neck.z + height * 0.041 - point.z) / (height * 0.042));
-                    point.x += (neck.x - point.x) * (0.25 * rear);
-                    point.z += (neck.z - point.z) * (0.32 * rear);
-                    point.y -= height * 0.010 * rear;
+                    point.x += (neck.x - point.x) * (0.355 * rear);
+                    point.z += (neck.z - point.z) * (0.415 * rear);
+                    point.y -= height * 0.013 * rear;
                 }
                 *v = point;
             }
@@ -450,10 +454,35 @@ fn bind(scene: &mut Scene, mesh: Mesh, settings: Layering) {
     h.commit();
     scene.dirty = true;
 }
-fn finish(profile: &Profile, source: &Mesh, points: Vec<DVec3>, kind: Kind) -> Result<Mesh> {
+fn finish(
+    profile: &Profile,
+    source: &Mesh,
+    points: Vec<DVec3>,
+    kind: Kind,
+    stop: &AtomicBool,
+) -> Result<Mesh> {
     let mut mesh = source.clone();
-    mesh.skin = skin(profile, &points, kind)?;
     mesh.positions = points;
+    mesh.skin = if kind == Kind::Tie {
+        // Use the same spatial binding as the shirt and lapels. A very
+        // long loose end may still be outside the transfer radius.
+        let opts = ad_motion::Options {
+            lining: &[],
+            pinned: &Default::default(),
+            distance_m: 0.085,
+            limit: profile.meta["max_garment_influences"]
+                .as_u64()
+                .unwrap_or(8)
+                .min(8) as usize,
+        };
+        match ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, opts, stop) {
+            Ok(t) => t.skin,
+            Err(ad_geometry::Failure::Unassigned(_)) => skin(profile, &mesh.positions, kind)?,
+            Err(e) => return Err(author::failure(e)),
+        }
+    } else {
+        skin(profile, &mesh.positions, kind)?
+    };
     ad_import::refresh_basis(source, &mut mesh)?;
     ad_interchange::validate_mesh(&mesh)?;
     Ok(mesh)
@@ -482,7 +511,7 @@ pub(super) fn wear(
     for p in &mut points {
         *p = m.transform_point3(*p);
     }
-    let mesh = finish(&profile, source, points, spec.kind)?;
+    let mesh = finish(&profile, source, points, spec.kind, stop)?;
     let name = piece.name.clone();
     let pair = if duplicate {
         let other = spec
@@ -507,7 +536,7 @@ pub(super) fn wear(
             })
             .collect();
         draft.reverse_faces(&reverse)?;
-        let mirrored = finish(&profile, &draft.mesh, points, other)?;
+        let mirrored = finish(&profile, &draft.mesh, points, other, stop)?;
         let mut scene = Scene::from_draft(Path::new(&edit.filename), Some(profile.clone()), draft)?;
         let e = scene.edit.as_mut().unwrap();
         e.history.current.reversed_faces = reverse;

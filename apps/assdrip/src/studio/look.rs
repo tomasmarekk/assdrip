@@ -120,11 +120,19 @@ pub(super) fn assemble(
             )));
         }
         let start = mesh.faces.len();
-        append(&mut mesh, &outer)?;
-        if snap.layout.movement.is_empty() {
+        let reduced;
+        let (surface, map) = if snap.layout.detail < 100 {
+            reduced = ad_import::Reduction::new(&source.mesh, snap.layout.detail)?
+                .compact(&outer, &snap.layout.movement)?;
+            (&reduced.0, reduced.1.as_slice())
+        } else {
+            (outer.as_ref(), snap.layout.movement.as_ref())
+        };
+        append(&mut mesh, surface)?;
+        if map.is_empty() {
             movement.resize(mesh.positions.len(), 0);
-        } else if snap.layout.movement.len() == outer.positions.len() {
-            movement.extend_from_slice(&snap.layout.movement);
+        } else if map.len() == surface.positions.len() {
+            movement.extend_from_slice(map);
         } else {
             return Err(invalid(format!("Check the fabric map on {}.", piece.name)));
         }

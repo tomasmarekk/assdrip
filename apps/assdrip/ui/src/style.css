@@ -1034,8 +1034,19 @@ small {
   border-radius: 6px;
 }
 .layer .layer-main {
-  padding: 7px;
-  gap: 7px;
+  padding: 7px 3px;
+  gap: 6px;
+}
+.layer .layer-main small {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-variant-numeric: tabular-nums;
+}
+.layerState svg.lucide {
+  width: 13px;
+  height: 13px;
+  stroke-width: 1.65;
 }
 .removalSummary {
   overflow-wrap: anywhere;

@@ -584,7 +584,7 @@ fn resolve(
                     mesh,
                     layer,
                     gap(base, top),
-                    -f64::from(base.inward) / 100.,
+                    -f64::from(base.inward) * f64::from(top.tuck_strength) / 10_000.,
                     stop,
                 )?;
             }
@@ -992,6 +992,174 @@ mod tests {
     }
 
     #[test]
+    fn following_the_underlayer_is_reversible_and_respects_the_skin() -> Result<()> {
+        let mut w = pair()?;
+        let stop = AtomicBool::new(false);
+        let source = w.pieces[0].scene.garment().unwrap().positions.clone();
+        let body = w.profile.clone().unwrap();
+        let skin = Surface::build(&body.body, &stop).unwrap();
+        let mut prev = f64::INFINITY;
+        let mut compression = 0.;
+        for strength in [0, 25, 60, 100] {
+            set(
+                &mut w,
+                1,
+                Layering {
+                    tuck_in: strength > 0,
+                    tuck_strength: strength,
+                    ..Default::default()
+                },
+            )?;
+            let result = outfit(&w, &[0, 1], &stop)?;
+            let gap = result[1].positions[0].distance(source[0]);
+            let squeezed = result[0].positions[0].distance(source[0]);
+            assert!(gap < prev && squeezed >= compression);
+            assert!(skin.crossed_faces(&result[0], &stop).unwrap().is_empty());
+            prev = gap;
+            compression = squeezed;
+        }
+        assert!(compression > 0.001);
+        assert_eq!(w.pieces[0].scene.garment().unwrap().positions, source);
+        Ok(())
+    }
+
+    #[test]
+    fn detail_and_gravity_are_local_and_preserve_brush_history() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let mut ws = Workspace {
+            wardrobe: pair()?,
+            ..Default::default()
+        };
+        let task = TaskProgress::default();
+        let stop = AtomicBool::new(false);
+        let id = ws.wardrobe.pieces[0].id.clone();
+        let revision = ws.wardrobe.pieces[0].edit().history.revision.0;
+        let gravity = |value| Action::Gravity {
+            id: id.clone(),
+            revision,
+            value,
+        };
+        ws.apply(Action::BeginBrush { id: id.clone() }, &stop, &task)?;
+        assert!(ws.apply(gravity(201), &stop, &task).is_err());
+        ws.apply(gravity(55), &stop, &task)?;
+        assert!(ws.apply(gravity(65), &stop, &task).is_err());
+        let reverted = ws.apply(
+            Action::EndBrush {
+                id: id.clone(),
+                discard: true,
+            },
+            &stop,
+            &task,
+        )?;
+        assert_eq!(reverted["pieces"][0]["gravity"], 100);
+        let revision = ws.wardrobe.pieces[0].edit().history.revision.0;
+        ws.apply(
+            Action::Gravity {
+                id: id.clone(),
+                revision,
+                value: 65,
+            },
+            &stop,
+            &task,
+        )?;
+        let revision = ws.wardrobe.pieces[0].edit().history.revision.0;
+        assert!(
+            ws.apply(
+                Action::Detail {
+                    id: id.clone(),
+                    revision,
+                    value: 0
+                },
+                &stop,
+                &task
+            )
+            .is_err()
+        );
+        ws.apply(
+            Action::Detail {
+                id: id.clone(),
+                revision,
+                value: 58,
+            },
+            &stop,
+            &task,
+        )?;
+        let file = ws.wardrobe.save(Some(&root.path().join("Tuning")), &stop)?;
+        let copy = Wardrobe::open(&file)?;
+        let tuned = &copy.pieces[0].edit().history.current;
+        let normal = &copy.pieces[1].edit().history.current;
+        assert_eq!((tuned.gravity, tuned.detail), (65, 58));
+        assert_eq!((normal.gravity, normal.detail), (100, 100));
+        assert!(tuned.movement.is_empty());
+        let (snapshot, _) = look::assemble(&copy, &[0, 1], &stop)?;
+        let draft = &copy.pieces[0].edit().draft;
+        let preview = ad_import::Reduction::new(&draft.mesh, tuned.detail)?;
+        assert_eq!(
+            snapshot.layout.solved.unwrap().0.faces.len(),
+            draft.mesh.faces.len() + preview.draw_indices().1.len() / 3
+        );
+        let mut doc = ad_interchange::read_metadata(&file)?;
+        doc["pieces"][0]["tuning"] = json!([201, 25]);
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap())?;
+        assert!(Wardrobe::open(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a fitted wardrobe"]
+    fn measure_detail() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stop = AtomicBool::new(false);
+        let file = std::env::var_os("ASSDRIP_QA_WARDROBE").ok_or_else(|| invalid("wardrobe"))?;
+        let mut w = Wardrobe::open(Path::new(&file))?;
+        let indices = w.visible_layers();
+        let mut total = 0;
+        for piece in &mut w.pieces {
+            let time = std::time::Instant::now();
+            let current = piece.scene.garment().unwrap();
+            let original = current.faces.len();
+            let reduced = ad_import::Reduction::new(&piece.edit().draft.mesh, 50)?;
+            let took = time.elapsed();
+            let (m, _) = reduced.compact(current, &[])?;
+            let n = m.faces.len();
+            total += n;
+            assert_eq!(n * 3, reduced.draw_indices().1.len());
+            assert!(n <= original && n > 0);
+            println!("{} {original} -> {n} in {took:?}", piece.name);
+            piece.scene.edit.as_mut().unwrap().history.current.detail = 50;
+        }
+        let (snapshot, _) = look::assemble(&w, &indices, &stop)?;
+        assert_eq!(snapshot.layout.solved.unwrap().0.faces.len(), total);
+        fbx::write(&w, &dir.path().join("FBX"), &stop, &AtomicUsize::new(0))?;
+        Ok(())
+    }
+
+    #[test]
+    fn untuned_outfits_keep_the_legacy_layer_format() -> Result<()> {
+        let mut w = pair()?;
+        let root = tempfile::tempdir()?;
+        let layer = Layering {
+            tuck_in: true,
+            ..Default::default()
+        };
+        set(&mut w, 0, layer)?;
+        let file = w.save(Some(&root.path().join("Legacy")), &AtomicBool::new(false))?;
+        let mut doc = ad_interchange::read_metadata(&file)?;
+        assert_eq!(doc["format"], "assdrip.wardrobe/6");
+        let row = &doc["pieces"][0];
+        assert!(row.get("tuning").is_none());
+        assert!(row["layering"].get("tuckStrength").is_none());
+        let copy = Wardrobe::open(&file)?;
+        let loaded = &copy.pieces[0].edit().history.current;
+        assert_eq!(loaded.layering, layer);
+        assert_eq!((loaded.gravity, loaded.detail), (100, 100));
+        doc["pieces"][0]["layering"]["tuckStrength"] = json!(35);
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap())?;
+        assert!(Wardrobe::open(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn settings_are_revision_checked_undoable_and_follow_the_garment() -> Result<()> {
         let mut w = pair()?;
         let stop = AtomicBool::new(false);
@@ -1001,6 +1169,7 @@ mod tests {
         let rev = w.pieces[0].edit().history.revision.0;
         let settings = Layering {
             tuck_in: true,
+            tuck_strength: 42,
             inward: 30,
             thickness_mm: 5,
             ..Default::default()
@@ -1039,7 +1208,7 @@ mod tests {
             Layering::default()
         );
         let mut doc = ad_interchange::read_metadata(&path)?;
-        assert_eq!(doc["format"], "assdrip.wardrobe/6");
+        assert_eq!(doc["format"], "assdrip.wardrobe/7");
         doc["pieces"][1]["layering"]["thicknessMm"] = json!(13);
         std::fs::write(&path, serde_json::to_vec(&doc).unwrap())?;
         assert!(Wardrobe::open(&path).is_err());

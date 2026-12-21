@@ -232,6 +232,8 @@ pub(super) fn wear(
         let mut clean = ad_project::edit::Layout::new(edit.draft.parts.len());
         clean.finishes.clone_from(&edit.history.current.finishes);
         clean.layering = edit.history.current.layering;
+        clean.gravity = edit.history.current.gravity;
+        clean.detail = edit.history.current.detail;
         clean
             .reversed_faces
             .clone_from(&edit.history.current.reversed_faces);

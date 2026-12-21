@@ -14,7 +14,7 @@ const standard: Layering = {
   inward: 100,
 };
 
-function Amount({
+export function Amount({
   label,
   value,
   max,
@@ -30,7 +30,7 @@ function Amount({
   commit: (n: number) => void;
 }) {
   const [draft, setDraft] = useState<number>();
-  const unit = max === 100 ? "%" : " mm";
+  const unit = max === 12 ? " mm" : "%";
   return (
     <div title={hint} className="layerAmount">
       <div className="row between">
@@ -96,7 +96,7 @@ export function LayerPanel({
       settings: { ...settings, ...patch },
     });
   function flag(
-    key: "enabled" | "pushOut" | "tuckIn" | "underCollar",
+    key: "enabled" | "pushOut" | "underCollar",
     label: string,
     hint: string,
   ) {
@@ -176,6 +176,35 @@ export function LayerPanel({
                   )}
                 </small>
               )}
+              {(below.length > 0 || settings.tuckIn) && (
+                <div>
+                  <Amount
+                    label="Follow inner layers"
+                    value={
+                      settings.tuckIn
+                        ? 100 - (settings.tuckStrength ?? 100)
+                        : 100
+                    }
+                    max={100}
+                    disabled={disabled}
+                    hint="Reduce the bulk of a shirt under a jacket. Frozen points and rigid layers stay in place."
+                    commit={(follow) =>
+                      change({
+                        tuckIn: follow < 100,
+                        tuckStrength: follow < 100 ? 100 - follow : 100,
+                      })
+                    }
+                  />
+                  <div className="row between">
+                    <small>Closer to body</small>
+                    <small>Keep volume</small>
+                  </div>
+                  <small>
+                    Lower this to compress the clothes underneath where there is
+                    room.
+                  </small>
+                </div>
+              )}
               <Amount
                 label="Fabric thickness"
                 value={settings.thicknessMm}
@@ -189,11 +218,7 @@ export function LayerPanel({
                 "Push outer layers away",
                 "Create space for this garment under pieces higher in the Layers list.",
               )}
-              {flag(
-                "tuckIn",
-                "Tuck inner layers in",
-                "Ease clothing underneath toward the body first. Frozen points stay in place.",
-              )}
+
               {flag(
                 "underCollar",
                 "Under shirt collar",

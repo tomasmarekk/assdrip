@@ -11,7 +11,75 @@ fn fade(x: f64) -> f64 {
     x.clamp(0., 1.)
 }
 
+// The same body-space field drives a shirt, a tie and a coat. A quadratic
+// B-spline keeps both the weights and their first derivative continuous
+// across cells, including on disconnected buckles, folds and button rows.
+struct Field<'a> {
+    nodes: std::collections::HashMap<glam::IVec3, (DVec3, Weights)>,
+    surface: &'a Surface<'a>,
+    origin: DVec3,
+    cell: f64,
+}
+
+impl Field<'_> {
+    fn blend(
+        &mut self,
+        body: &Mesh,
+        p: DVec3,
+        probe: DVec3,
+        range: f64,
+        amount: f64,
+        row: &mut Weights,
+    ) -> Result<()> {
+        if amount <= 0. || range < self.cell {
+            return Ok(());
+        }
+        let q = (probe - self.origin) / self.cell;
+        let base = q.round().as_ivec3();
+        let basis = |x: f64| {
+            [
+                0.5 * (0.5 - x).powi(2),
+                0.75 - x * x,
+                0.5 * (0.5 + x).powi(2),
+            ]
+        };
+        let [x, y, z] = (q - base.as_dvec3()).to_array().map(basis);
+        let mut field = Weights::new();
+        let mut sum = 0.;
+        for (i, u) in x.into_iter().enumerate() {
+            for (j, v) in y.into_iter().enumerate() {
+                for (k, w) in z.into_iter().enumerate() {
+                    let key = base + glam::IVec3::new(i as i32 - 1, j as i32 - 1, k as i32 - 1);
+                    let (point, weights) = match self.nodes.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let h = self
+                                .surface
+                                .nearest(self.origin + key.as_dvec3() * self.cell);
+                            e.insert((h.point, sample(body, h)?))
+                        }
+                    };
+                    let share = u * v * w * fade((range - p.distance(*point)) / (0.4 * self.cell));
+                    sum += share;
+                    for (&b, &s) in weights.iter() {
+                        *field.entry(b).or_default() += share * s;
+                    }
+                }
+            }
+        }
+        for a in row.values_mut() {
+            *a *= 1. - amount * sum.min(1.);
+        }
+        for (b, w) in field {
+            *row.entry(b).or_default() += amount * w;
+        }
+        row.retain(|_, v| *v > 0.);
+        Ok(())
+    }
+}
+
 pub(super) fn blend(
+    surface: &Surface<'_>,
     body: &Mesh,
     rig: &Skeleton,
     garment: &Mesh,
@@ -62,9 +130,31 @@ pub(super) fn blend(
     {
         return Ok(());
     }
+    let shoulder = |side: &str| {
+        rig.0
+            .iter()
+            .find(|b| b.name.eq_ignore_ascii_case(side))
+            .map(|b| b.bind.w_axis.truncate())
+    };
+    let neck = shoulder("neck_01");
+    let mut field = shoulder("upperarm_l")
+        .zip(shoulder("upperarm_r"))
+        .and_then(|(a, b)| {
+            let span = (a.x - b.x).abs();
+            (span > h * 0.07 && span < h * 0.32).then_some((
+                Field {
+                    surface,
+                    nodes: Default::default(),
+                    cell: h * 0.019,
+                    origin: DVec3::new(mid, lo.y, 0.),
+                },
+                (a + b) * 0.5,
+                span,
+            ))
+        });
     let sleeve = Surface::filtered(body, stop, |f| region(f, true))?;
     let trunk = Surface::filtered(body, stop, |f| region(f, false))?;
-    for (i, (&p, row)) in garment.positions.iter().zip(rows).enumerate() {
+    for (i, (&p, row)) in garment.positions.iter().zip(rows.iter_mut()).enumerate() {
         if i % 512 == 0 {
             check(stop)?;
         }
@@ -73,6 +163,31 @@ pub(super) fn blend(
         }
         let y = (p.y - lo.y) / h;
         let x = (p.x - mid).abs() / h;
+        if let Some((field, center, span)) = &mut field {
+            let side = (p.x - center.x).abs() / *span;
+            let down = (center.y - p.y) / *span;
+            // Keep the original contact blend at the inner arm crease
+            // and taper off at the wrist, pelvis and lower hem.
+            let core = fade((0.49 - side) / 0.20);
+            let arm = fade((side - 0.64) / 0.22) * fade((1.32 - side) / 0.26);
+            let across = core.max(arm).max(fade((0.25 - down) / 0.21));
+            let amount = across * fade((1.64 - down) / 0.26) * fade((down + 0.65) / 0.20);
+            // Several layers of collars may differ by centimetres in
+            // height. Bind their fronts about the base of the neck,
+            // without sampling the chin as the head tips down.
+            let probe = if let Some(neck) = neck {
+                let v = (p - neck) / *span;
+                let anchor = fade((0.39 - v.x.abs()) / 0.125)
+                    * fade((v.z - 0.01) / 0.10)
+                    * fade((v.y + 0.28) / 0.16)
+                    * fade((0.23 - v.y) / 0.09);
+                let centre = neck + DVec3::new(v.x * 0.55, 0., 0.163) * *span;
+                p.lerp(centre, 0.60 * anchor)
+            } else {
+                p
+            };
+            field.blend(body, p, probe, options.distance_m, amount, row)?;
+        }
         // A cuff near a hip must still follow the wrist. Restrict the
         // transition to the upper torso of the standing reference pose.
         let mask = fade((y - 0.62) / 0.04)
@@ -111,6 +226,36 @@ pub(super) fn blend(
             }
         }
         row.retain(|_, w| *w > 0.);
+    }
+    // A bend at the shoulder can close the gap between the inside
+    // sleeve and the ribs. Average the transition on the scale of the
+    // crease, retaining the majority of the local arm and rib weights.
+    if let Some((mut field, center, span)) = field {
+        field.nodes.clear();
+        field.cell = h * 0.0385;
+        for (i, (&p, row)) in garment.positions.iter().zip(rows.iter_mut()).enumerate() {
+            if i % 512 == 0 {
+                check(stop)?;
+            }
+            if options.pinned.contains_key(&i) {
+                continue;
+            }
+            let delta = (p - center) / span;
+            let r = DVec3::new(
+                (delta.x.abs() - 0.56) / 0.35,
+                (delta.y + 0.44) / 0.46,
+                (delta.z - 0.07) / 0.46,
+            );
+            let f = fade((1. - r.length_squared()) * 1.6);
+            field.blend(
+                body,
+                p,
+                p,
+                options.distance_m,
+                0.42 * f * f * (3. - 2. * f),
+                row,
+            )?;
+        }
     }
     Ok(())
 }

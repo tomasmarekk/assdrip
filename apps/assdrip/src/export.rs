@@ -184,6 +184,9 @@ pub(super) fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
             "Choose sizes from the same working skeleton and engine build.",
         ));
     }
+    if first.layout.detail != other.layout.detail {
+        return Err(error("Use the same triangle detail on every size."));
+    }
     if first.layout.finishes != other.layout.finishes {
         return Err(error("Use matching material settings for each size."));
     }
@@ -323,6 +326,23 @@ fn stage_checked(
         return Err(error(
             "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
         ));
+    }
+    // Source identity and complete fitted surfaces were checked before
+    // this point. Only the derived payloads use the selected draw list.
+    let mut sizes = sizes;
+    let detail = sizes[0].layout.detail;
+    if detail < 100 {
+        let reduction = ad_import::Reduction::new(&d.mesh, detail)?;
+        for size in &mut sizes {
+            let fitted = size
+                .layout
+                .solved
+                .as_mut()
+                .ok_or_else(|| error("Missing fit"))?;
+            let (mesh, movement) = reduction.compact(&fitted.0, &size.layout.movement)?;
+            fitted.0 = std::sync::Arc::new(mesh);
+            size.layout.movement = movement.into();
+        }
     }
     let s = &sizes[0];
     let p = s.profile.as_ref().unwrap();

@@ -20,6 +20,7 @@ export type Layering = {
   thicknessMm: number;
   pushOut: boolean;
   tuckIn: boolean;
+  tuckStrength?: number;
   underCollar?: boolean;
   outward: number;
   inward: number;
@@ -39,6 +40,8 @@ export type Piece = {
   frozen: number;
   movement?: number;
   faces: number;
+  gravity?: number;
+  detail?: number;
   placement: Placement;
   warnings: string[];
   opacityReview?: boolean;

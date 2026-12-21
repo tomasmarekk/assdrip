@@ -477,7 +477,7 @@ fn transfer_impl(
     if let Registration::Sleeves(rig) = registration
         && options.lining.is_empty()
     {
-        sleeves::blend(body, rig, garment, &options, &mut weights, stop)?;
+        sleeves::blend(&surface, body, rig, garment, &options, &mut weights, stop)?;
     }
     let mut loss = vec![];
     let mut skin = Skin {
@@ -486,7 +486,9 @@ fn transfer_impl(
         influences: vec![],
     };
     for (i, w) in weights.iter().enumerate() {
-        let taper = seam.is_some() && !options.pinned.contains_key(&i);
+        let taper = (seam.is_some()
+            || matches!(registration, Registration::Sleeves(_)) && options.lining.is_empty())
+            && !options.pinned.contains_key(&i);
         let (influences, lost) = reduce_impl(w, &Weights::new(), options.limit, taper)?;
         if lost > 1e-12 {
             loss.push((i, lost));

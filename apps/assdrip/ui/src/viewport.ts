@@ -11,7 +11,7 @@ import { Coverage, readMask, type Proposal } from "./coverage";
 import { paintMask, type PaintStats } from "./visibility";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
-import { type Layer, makeMesh, Pose } from "./geometry";
+import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
 import { SpacingCache, trimPreviews } from "./playback";
 
@@ -950,6 +950,26 @@ export class Viewport {
       (e) => this.atPixel(e) === item.id,
     );
   }
+  detailCount(id: string) {
+    return this.layers.get(id)?.detail.count();
+  }
+  cancelDetail(item: Piece) {
+    const l = this.layers.get(item.id);
+    if (l?.revision === item.revision) {
+      l.detail.cancel();
+      this.draw = true;
+    }
+  }
+  async previewDetail(item: Piece, value: number) {
+    const l = this.layers.get(item.id);
+    if (!l || l.revision !== item.revision)
+      throw Error("Select the garment again.");
+    const n = await l.detail.preview(() => detailPlan(item, value));
+    if (!this.disposed && l === this.layers.get(item.id)) {
+      this.draw = true;
+      return n;
+    }
+  }
   private exitBrush?: () => void;
   clearMark() {
     if (!this.removeMark) return;
@@ -1013,6 +1033,8 @@ export class Viewport {
         this.layers.get(p.id)?.mesh.visible,
     );
     for (const p of hidden) this.layers.get(p.id)!.mesh.visible = false;
+    const detail = this.layers.get(item.id)?.detail;
+    detail?.edit(true);
     const cleanup = paintSurface(
       this.canvas,
       this.camera,
@@ -1034,6 +1056,8 @@ export class Viewport {
       }
       this.pose.separate.value = this.separate;
       cleanup();
+      detail?.edit(false);
+      this.draw = true;
     };
     this.exitBrush = () => {
       restore();
@@ -1109,14 +1133,41 @@ export class Viewport {
           this.pose.separate.value
             ? mesh.geometry.getAttribute("stackOffset").array
             : undefined,
+          (piece.gravity ?? 100) / 100,
         );
       }
-      if (contacts && below.length && piece.layering?.outward !== 0) {
+      if (contacts && piece.layering?.outward !== 0) {
         let barriers = this.barriers.get(piece.id);
         if (!barriers) {
           barriers = [];
           for (const base of below) {
             const protect = fabricBarrier(obstacle, base);
+            if (protect) barriers.push(protect);
+          }
+          // A moving inner panel (tie or shirt) can meet an outer
+          // shell, even when the shell itself has no fabric map.
+          for (const next of this.synced.slice(
+            this.synced.indexOf(piece) + 1,
+          )) {
+            const upper = this.layers.get(next.id);
+            if (
+              !upper?.mesh.visible ||
+              !next.visible ||
+              !next.fit ||
+              next.layering?.enabled === false
+            )
+              continue;
+            const protect = fabricBarrier(
+              obstacle,
+              {
+                verts: upper.verts,
+                table: upper.table,
+                stack: upper.mesh.geometry.getAttribute("stackOffset").array,
+                movement: upper.movement ?? undefined,
+                thickness: next.layering?.thicknessMm ?? 3,
+              },
+              true,
+            );
             if (protect) barriers.push(protect);
           }
           this.barriers.set(piece.id, barriers);

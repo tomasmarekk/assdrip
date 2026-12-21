@@ -284,7 +284,8 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let layered = doc["format"] == "assdrip.wardrobe/6";
+        let tuned = doc["format"] == "assdrip.wardrobe/7";
+        let layered = tuned || doc["format"] == "assdrip.wardrobe/6";
         let styled = layered || doc["format"] == "assdrip.wardrobe/5";
         let fabric = styled || doc["format"] == "assdrip.wardrobe/4";
         let embedded =
@@ -326,10 +327,20 @@ impl Wardrobe {
             }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
+            if let Some(tuning) = row.get("tuning") {
+                let [gravity, detail]: [u8; 2] =
+                    serde_json::from_value(tuning.clone()).map_err(invalid)?;
+                if !tuned || gravity > 200 || !(1..=100).contains(&detail) {
+                    return Err(invalid("Invalid garment settings."));
+                }
+                let layout = &mut last.scene.edit.as_mut().unwrap().history.current;
+                layout.gravity = gravity;
+                layout.detail = detail;
+            }
             if let Some(settings) = row.get("layering") {
                 let value: ad_project::edit::Layering =
                     serde_json::from_value(settings.clone()).map_err(invalid)?;
-                if !layered || !value.valid() {
+                if !layered || !value.valid() || (!tuned && value.tuck_strength != 100) {
                     return Err(invalid("Invalid saved layer settings."));
                 }
                 last.scene.edit.as_mut().unwrap().history.current.layering = value;
@@ -489,6 +500,9 @@ impl Wardrobe {
             let project = dir.save(&s, false)?;
             let mut row =
                 json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)});
+            if s.layout.gravity != 100 || s.layout.detail != 100 {
+                row["tuning"] = json!([s.layout.gravity, s.layout.detail]);
+            }
             if s.layout.layering != Default::default() {
                 row["layering"] = json!(s.layout.layering);
             }
@@ -560,6 +574,13 @@ impl Wardrobe {
             .any(|p| p.edit().history.current.layering != Default::default())
         {
             doc["format"] = json!("assdrip.wardrobe/6");
+            doc["outfits"] = json!(outfits);
+        }
+        if pieces.iter().any(|p| {
+            let v = &p.edit().history.current;
+            v.gravity != 100 || v.detail != 100 || v.layering.tuck_strength != 100
+        }) {
+            doc["format"] = json!("assdrip.wardrobe/7");
             doc["outfits"] = json!(outfits);
         }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;

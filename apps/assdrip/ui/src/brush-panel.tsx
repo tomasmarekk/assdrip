@@ -18,6 +18,7 @@ import {
   Sun,
 } from "lucide-react";
 import { useEffect, useState } from "react";
+import { Amount } from "./layering";
 import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
@@ -296,7 +297,7 @@ export function BrushPanel({
           {buttons([
             ["cord", "Strap"],
             ["pair", "Pair"],
-            ["hem", "Hemline"],
+            ["hem", item.layering?.underCollar ? "Tie tail" : "Hemline"],
           ])}
           <p>
             {opts.tool === "pair"
@@ -304,7 +305,9 @@ export function BrushPanel({
               : opts.tool === "cord"
                 ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
                 : opts.tool === "hem"
-                  ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
+                  ? item.layering?.underCollar
+                    ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
+                    : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
                   : "Paint where the cloth can move. Pin restores bone motion only."}
           </p>
           {anchored && (
@@ -317,6 +320,24 @@ export function BrushPanel({
             ["loosen", "Loosen"],
             ["pin", "Pin"],
           ])}
+          <Amount
+            label="Gravity"
+            max={200}
+            disabled={!enabled}
+            value={item.gravity ?? 100}
+            hint="Downward force in the Studio preview. 100% is Earth gravity. Pinned points stay attached at every setting."
+            commit={(value) =>
+              run({
+                type: "gravity",
+                id: item.id,
+                revision: item.revision,
+                value,
+              })
+            }
+          />
+          <small>
+            Preview only · 100% = 9.81 m/s². Only loose areas respond.
+          </small>
           <div className="weightScale" />
           <div className="row between">
             <small>Pinned</small>

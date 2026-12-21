@@ -169,6 +169,16 @@ enum Action {
         placement: Placement,
         duplicate: bool,
     },
+    Gravity {
+        id: String,
+        revision: u64,
+        value: u8,
+    },
+    Detail {
+        id: String,
+        revision: u64,
+        value: u8,
+    },
     SetLayering {
         id: String,
         revision: u64,
@@ -418,6 +428,8 @@ impl Workspace {
                 | Solo { .. }
                 | Wear { .. }
                 | SaveOutfit { .. }
+                | Gravity { .. }
+                | Detail { .. }
                 | SetLayering { .. }
                 | SetMaterials { .. }
                 | ReviewMask { .. }
@@ -438,11 +450,16 @@ impl Workspace {
         let mut message = String::new();
         if let Some((active, _, _)) = &self.brush_session {
             match &action {
-                Brush { id, .. } | Fabric { id, .. } | History { id, .. } | EndBrush { id, .. }
+                Brush { id, .. }
+                | Fabric { id, .. }
+                | Gravity { id, .. }
+                | History { id, .. }
+                | EndBrush { id, .. }
                     if id == active => {}
                 _ => return Err(invalid("Finish or discard the brush session first.")),
             }
         }
+        let gravity = matches!(&action, Gravity { .. });
         match action {
             BeginBrush { id } => {
                 let dirty = w.dirty;
@@ -613,6 +630,46 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            Gravity {
+                id,
+                revision,
+                value,
+            }
+            | Detail {
+                id,
+                revision,
+                value,
+            } => {
+                let piece = w.get_mut(&id)?;
+                let h = &mut piece.scene.edit.as_mut().unwrap().history;
+                if !piece.visible
+                    || h.revision.0 != revision
+                    || h.preview()
+                    || if gravity {
+                        value > 200
+                    } else {
+                        !(1..=100).contains(&value)
+                    }
+                {
+                    return Err(invalid("Choose an editable layer and check the value."));
+                }
+                if value
+                    != if gravity {
+                        h.current.gravity
+                    } else {
+                        h.current.detail
+                    }
+                {
+                    h.begin();
+                    if gravity {
+                        h.current.gravity = value;
+                    } else {
+                        h.current.detail = value;
+                    }
+                    h.commit();
+                    w.dirty = true;
+                }
+            }
             SetLayering {
                 id,
                 revision,
@@ -1119,7 +1176,7 @@ impl Workspace {
             let materials:Vec<_>=export::styled(&g.draft,&g.history.current).iter().enumerate().map(|(i,m)|json!({"original":g.history.current.finishes.contains_key(&i).then(||materials::original(&g.draft.materials[i])),"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "canUndo":g.history.can_step(false),"canRedo":g.history.can_step(true),
-                "neckline":p.neckline,
+                "neckline":p.neckline, "gravity":g.history.current.gravity,"detail":g.history.current.detail,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,
                 "masked":!g.history.current.body_mask.is_empty(),
@@ -1393,6 +1450,34 @@ fn encode_points(points: &[glam::DVec3]) -> Vec<u8> {
         .flat_map(f32::to_le_bytes)
         .collect()
 }
+// Simplify the immutable source without holding the editor lock.
+#[tauri::command]
+async fn detail_preview(
+    state: tauri::State<'_, Studio>,
+    id: String,
+    revision: u64,
+    value: u8,
+) -> std::result::Result<tauri::ipc::Response, String> {
+    let current = state.current.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let source = {
+            let ws = current.lock().map_err(|_| "Please restart the editor.")?;
+            let edit = ws.wardrobe.get(&id).map_err(|e| e.detail)?.edit();
+            if edit.history.revision.0 != revision {
+                return Err("This garment changed during optimization.".to_string());
+            }
+            edit.draft.clone()
+        };
+        let plan = ad_import::Reduction::new(&source.mesh, value).map_err(|e| e.detail)?;
+        let (groups, indices) = plan.draw_indices();
+        let mut bytes = Vec::with_capacity((groups.len() + indices.len()) * 4);
+        bytes.extend_from_slice(bytemuck::cast_slice(groups));
+        bytes.extend_from_slice(bytemuck::cast_slice(indices));
+        Ok(tauri::ipc::Response::new(bytes))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
 #[tauri::command]
 async fn scene_data(
     state: tauri::State<'_, Studio>,
@@ -1503,6 +1588,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             dispatch,
             pick,
             scene_data,
+            detail_preview,
             closet::garment_library,
             closet::garment_thumbnail,
             proximity::body_distances,
@@ -2202,7 +2288,7 @@ mod interaction_tests {
                 ws.wardrobe.pieces[index].scene.garment().unwrap(),
             )?;
         }
-        let w = &ws.wardrobe;
+        let w = &mut ws.wardrobe;
         let order = w
             .visible_layers()
             .into_iter()
@@ -2241,6 +2327,29 @@ mod interaction_tests {
         check_coat(&pair[1], &pair[..1])?;
         let jacket = order.iter().position(|&i| i == 3).unwrap();
         check_coat(&meshes[jacket], &meshes[..jacket])?;
+        if std::env::var_os("ASSDRIP_QA_COMPRESS").is_some() {
+            let saved = w.pieces[3].edit().history.current.layering;
+            for strength in [50, 100] {
+                let piece = &mut w.pieces[3];
+                let layout = &mut piece.scene.edit.as_mut().unwrap().history.current;
+                layout.layering.tuck_in = true;
+                layout.layering.tuck_strength = strength;
+                let compact = layering::outfit(w, &order, &stop)?;
+                for (mesh, &id) in compact.iter().zip(&order) {
+                    dump(&format!("{}-snug{strength}", w.pieces[id].name), mesh)?;
+                }
+                println!("Tuck strength {strength}%");
+                check_coat(&compact[jacket], &compact[..jacket])?;
+            }
+            w.pieces[3]
+                .scene
+                .edit
+                .as_mut()
+                .unwrap()
+                .history
+                .current
+                .layering = saved;
+        }
         for (mesh, i) in meshes.iter().zip(order) {
             let label = &w.pieces[i].name;
             dump(&format!("{label}-stack"), mesh)?;

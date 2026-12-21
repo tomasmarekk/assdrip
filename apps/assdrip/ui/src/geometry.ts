@@ -1,4 +1,6 @@
 import * as T from "three";
+import { detailView } from "./detail";
+import { invoke } from "@tauri-apps/api/core";
 import { LiveFit, contactShader } from "./live-fit";
 import { FabricPreview, samplePose } from "./playback";
 import { bodyContacts, fabricMotion } from "./movement";
@@ -282,6 +284,16 @@ async function colorMap(id: string, index: number, srgb: boolean) {
   t.needsUpdate = true;
   return t;
 }
+export async function detailPlan(piece: Piece, value: number) {
+  if (value === 100) return;
+  return new Uint32Array(
+    await invoke<ArrayBuffer>("detail_preview", {
+      id: piece.id,
+      revision: piece.revision,
+      value,
+    }),
+  );
+}
 export async function makeMesh(
   piece: Piece | null,
   pose: Pose,
@@ -357,6 +369,11 @@ export async function makeMesh(
     new T.InterleavedBufferAttribute(attr, 1, 11),
   );
   geometry.setIndex(new T.BufferAttribute(indices, 1));
+  const detail = detailView(geometry, indices, groups);
+  const plan =
+    piece && piece.detail && piece.detail < 100
+      ? await detailPlan(piece, piece.detail)
+      : undefined;
   geometry.computeBoundingBox();
   const bounds = geometry.boundingBox!;
   const textures = new Map<string, T.DataTexture>();
@@ -418,6 +435,7 @@ export async function makeMesh(
     geometry.addGroup(start, groups[i], i);
     start += groups[i];
   }
+  if (plan) detail.select(plan);
   const mesh = new T.Mesh(geometry, materials);
   mesh.name = id;
   mesh.castShadow = true;
@@ -438,6 +456,7 @@ export async function makeMesh(
   let bytes =
     (contacts?.bytes ?? 0) +
     data.byteLength +
+    (plan ? plan.byteLength + indices.byteLength : 0) +
     12 * n +
     table.byteLength +
     (movement?.bytes ?? 0);
@@ -445,6 +464,7 @@ export async function makeMesh(
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
+    detail,
     sourceMaterials: materials,
     pick,
     live,
