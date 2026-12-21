@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.3.2"
+                && desc["VersionName"] == "1.3.3"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -281,12 +281,13 @@ fn check_plugin_files(plugins: &Path, package: &Package) -> Result<bool> {
     // Keep studios created by the original 5.9.0 distribution exportable.
     // Pin complete, ordered previous file sets, including DLL and Python code.
     // Mixing files between distributions is never a supported configuration.
-    const PREVIOUS: [&str; 5] = [
+    const PREVIOUS: [&str; 6] = [
         "66b0fe9e2395d284448dde6be4dc2e70a942f8cc84106d38712d7810df2ff6a9",
         "ca5614238efc13a4db396815026eb54fa27fd7be7919417352b3bbdbb5ebebd7",
         "f489ad9f00efd7caa2310288c7280dbb0013241285ff2d22ab7e09e1d764cab7",
         "c2f53b55dbdf70ae2ad08219842243b326f755355095eec6545cc987b4de5af3",
         "c2815d5a6f6af02389774365bafcca208b67d95ee8b532caac4fc1914cc8e955",
+        "506a30cd574e00cb98675134490c07675b30eed519e4154f19d289733e17ed0b",
     ];
     let mut same = true;
     let mut signatures = Vec::new();
@@ -388,7 +389,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.2","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.3","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))

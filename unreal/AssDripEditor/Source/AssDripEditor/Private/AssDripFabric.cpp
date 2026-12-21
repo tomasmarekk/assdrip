@@ -107,6 +107,46 @@ namespace
         Editable->GetVertexAttributeValues(Context, Stored);
         return Stored == Weights;
     }
+
+    constexpr float ContactClearance = 0.45f;
+
+    // The automatic pelvis capsule can end below the waist. Cover the gap
+    // for hanging details that end near the hips. Work in the Full Body
+    // reference pose (cm, Z up) and never expand through loose cloth at rest.
+    void SupportWaist(USkeletalBodySetup& Setup, const FTransform& Pelvis,
+        const FVector& Thigh, const TArray<FVector>& Moving)
+    {
+        const FVector Origin = Pelvis.GetLocation();
+        const double Span = FMath::Abs(Thigh.X - Origin.X);
+        if (Span < 1.0) return;
+        bool bNearWaist = false;
+        for (const FVector& Point : Moving)
+        {
+            const FVector Offset = Point - Origin;
+            if (Offset.Z < -Span) return;
+            if (Offset.Z < 2.0 * Span && Offset.SizeSquared2D() < FMath::Square(2.5 * Span))
+                bNearWaist = true;
+        }
+        if (!bNearWaist) return;
+        const FVector Half(0.8 * Span, 0, 0);
+        for (const double Height : {0.0, 0.7 * Span})
+        {
+            const FVector Center = Origin + FVector(0, 0, Height);
+            const FVector A = Center - Half, B = Center + Half;
+            double DistanceSq = FMath::Square(1.22 * Span + ContactClearance);
+            for (const FVector& Point : Moving)
+                DistanceSq = FMath::Min(DistanceSq, FMath::PointDistToSegmentSquared(Point, A, B));
+            const double Radius = FMath::Sqrt(DistanceSq) - ContactClearance;
+            if (Radius < 0.1) continue;
+            const FVector LocalA = Pelvis.InverseTransformPosition(A);
+            const FVector LocalB = Pelvis.InverseTransformPosition(B);
+            FKSphylElem& Shape = Setup.AggGeom.SphylElems.AddDefaulted_GetRef();
+            Shape.Center = (LocalA + LocalB) * 0.5;
+            Shape.Rotation = FRotationMatrix::MakeFromZ(LocalB - LocalA).Rotator();
+            Shape.Length = float((LocalB - LocalA).Size());
+            Shape.Radius = float(Radius);
+        }
+    }
 }
 
 FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMesh* Body,
@@ -153,6 +193,7 @@ FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMes
         if (Movement[Id.GetValue()]) Moving.Add(FVector(Positions[Id]));
     }
     const int32 Knee = Rig.FindBoneIndex(TEXT("calf_l"));
+    const int32 Thigh = Rig.FindBoneIndex(TEXT("thigh_r"));
     const bool bLongDrape = Pose.IsValidIndex(Knee) && Moving.ContainsByPredicate([&](const FVector& Point)
     {
         return Point.Z < Pose[Knee].GetLocation().Z;
@@ -178,16 +219,17 @@ FString UAssDripCapture::CreateFabricCollider(USkinnedAsset* Asset, USkeletalMes
             const FVector A = Shape.Center - Half, B = Shape.Center + Half;
             // The nearest loose point in the actual garment limits expansion,
             // including the original contact allowance.
-            constexpr float Clearance = 0.45f;
-            const float Radius = Shape.Radius + FMath::Max(0.f, Shape.Radius - Clearance) * (Support - 1.f);
+            const float Radius = Shape.Radius + FMath::Max(0.f, Shape.Radius - ContactClearance) * (Support - 1.f);
             double DistanceSq = FMath::Square(double(Radius));
             for (const FVector& Point : Moving)
             {
                 const FVector Local = Pose[Bone].InverseTransformPosition(Point);
                 DistanceSq = FMath::Min(DistanceSq, FMath::PointDistToSegmentSquared(Local, A, B));
             }
-            Shape.Radius = FMath::Max(0.1f, float(FMath::Sqrt(DistanceSq)) - Clearance);
+            Shape.Radius = FMath::Max(0.1f, float(FMath::Sqrt(DistanceSq)) - ContactClearance);
         }
+        if (!bLongDrape && Setup->BoneName == TEXT("pelvis") && Pose.IsValidIndex(Thigh))
+            SupportWaist(*Setup, Pose[Bone], Pose[Thigh].GetLocation(), Moving);
         Setup->InvalidatePhysicsData();
     }
     FAssetRegistryModule::AssetCreated(Collider);
