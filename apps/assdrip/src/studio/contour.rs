@@ -38,6 +38,107 @@ impl Sample {
     }
 }
 
+fn stencil(p: DVec3, scale: f64, indices: &mut HashMap<glam::I64Vec3, usize>) -> [(usize, f64); 8] {
+    let pos = p / scale;
+    let lo = pos.floor();
+    let f = pos - lo;
+    std::array::from_fn(|i| {
+        let offset = glam::IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, (i as i32 >> 2) & 1);
+        let key = lo.as_ivec3().as_i64vec3() + offset.as_i64vec3();
+        let n = indices.len();
+        let node = *indices.entry(key).or_insert(n);
+        let w = DVec3::ONE - (offset.as_dvec3() - f).abs();
+        (node, w.x * w.y * w.z)
+    })
+}
+
+/// Slide a solved shape over the body. Rotating or scaling the raw sleeves
+/// before registration can put the inner wall on the opposite side of the
+/// arm, at which point nearest-surface attraction folds the cuff in half.
+pub(super) fn reposition(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    placement: &ad_project::edit::Placement,
+    stop: &AtomicBool,
+) -> Result<()> {
+    if *placement == ad_project::edit::Placement::default() {
+        return Ok(());
+    }
+    let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let matrix = placement.matrix(DVec3::ZERO);
+    let mut nodes = HashMap::new();
+    let mut samples = Vec::with_capacity(points.len());
+    for (index, &p) in points.iter().enumerate() {
+        if index % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        samples.push(Sample {
+            index,
+            strength: 1.,
+            nodes: stencil(p, 0.023, &mut nodes),
+        });
+    }
+    let mut field = vec![DVec3::ZERO; nodes.len()];
+    let mut weights = vec![0.; field.len()];
+    for s in &samples {
+        for &(i, w) in &s.nodes {
+            weights[i] += w;
+        }
+    }
+    let max = points
+        .iter()
+        .map(|&p| p.distance(matrix.transform_point3(p)))
+        .fold(0., f64::max);
+    let steps = ((max / 0.009).ceil() as usize).clamp(1, 12);
+    let rest = points.to_vec();
+    let mut anchor = Vec::with_capacity(points.len());
+    for (i, &p) in rest.iter().enumerate() {
+        if i % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let hit = skin.nearest(p);
+        anchor.push((hit.distance, hit.normal));
+    }
+    for _ in 0..steps {
+        field.fill(DVec3::ZERO);
+        for s in &samples {
+            let i = s.index;
+            if i % 512 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let delta = (matrix.transform_point3(rest[i]) - rest[i]) / steps as f64;
+            let (goal, normal) = anchor[i];
+            let pull = smooth((0.064 - goal) / 0.043);
+            let mut shift = delta;
+            if pull > 0. {
+                let q = points[i] + delta;
+                let hit = skin.nearest(q);
+                let mut n = (q - hit.point).try_normalize().unwrap_or(hit.normal);
+                if n.dot(hit.normal) < 0. {
+                    n = -n;
+                }
+                let around = smooth((normal.dot(n) - 0.25) / 0.65);
+                let needed = goal - n.dot(q - hit.point);
+                let lift = n * needed.clamp(-0.012, 0.014);
+                shift = delta.lerp((delta + lift) * around, pull);
+            }
+            s.distribute(&mut field, shift - delta);
+        }
+        for (f, w) in field.iter_mut().zip(&weights) {
+            *f /= w.max(1e-6);
+        }
+        for s in &samples {
+            let i = s.index;
+            let delta = (matrix.transform_point3(rest[i]) - rest[i]) / steps as f64;
+            points[i] += delta + s.delta(&field);
+        }
+    }
+    field.fill(DVec3::ZERO);
+    guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
+    clear_faces(mesh, points, &skin, &samples, &mut field, stop)
+}
+
 pub(crate) fn conform(
     profile: &Profile,
     mesh: &Mesh,
@@ -69,19 +170,6 @@ pub(crate) fn conform(
     let scale = height * 0.016;
     let start = points.to_vec();
     let mut indices = HashMap::new();
-    let bind = |p: DVec3, indices: &mut HashMap<glam::I64Vec3, usize>| {
-        let pos = p / scale;
-        let lo = pos.floor();
-        let f = pos - lo;
-        std::array::from_fn(|i| {
-            let offset = glam::IVec3::new(i as i32 & 1, (i as i32 >> 1) & 1, (i as i32 >> 2) & 1);
-            let key = lo.as_ivec3().as_i64vec3() + offset.as_i64vec3();
-            let n = indices.len();
-            let node = *indices.entry(key).or_insert(n);
-            let w = DVec3::ONE - (offset.as_dvec3() - f).abs();
-            (node, w.x * w.y * w.z)
-        })
-    };
     let mut samples = Vec::new();
     for (index, &p) in points.iter().enumerate() {
         if index % 1024 == 0 {
@@ -99,7 +187,7 @@ pub(crate) fn conform(
         } else {
             1.
         };
-        let nodes = bind(p, &mut indices);
+        let nodes = stencil(p, scale, &mut indices);
         samples.push(Sample {
             index,
             strength,
@@ -129,7 +217,7 @@ pub(crate) fn conform(
                 if i % 1024 == 0 {
                     ad_geometry::check(stop).map_err(author::failure)?;
                 }
-                s.nodes = bind(points[s.index], &mut indices);
+                s.nodes = stencil(points[s.index], scale, &mut indices);
             }
             field.resize(indices.len(), DVec3::ZERO);
             weights.resize(indices.len(), 0.);
@@ -211,14 +299,14 @@ pub(crate) fn conform(
     field.fill(DVec3::ZERO);
     guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
     if target.torso.is_none() && target.locked.is_empty() {
-        return clear_faces(body, mesh, points, &skin, &samples, &mut field, stop);
+        return clear_faces(mesh, points, &skin, &samples, &mut field, stop);
     }
     let full = points.to_vec();
     if repair(body, mesh, &start, points, &target, stop)? || !target.locked.is_empty() {
         return Ok(());
     }
     points.clone_from_slice(&full);
-    clear_faces(body, mesh, points, &skin, &samples, &mut field, stop)
+    clear_faces(mesh, points, &skin, &samples, &mut field, stop)
 }
 
 // Long edges can cut through a convex body even if both endpoints are clear.
@@ -281,7 +369,6 @@ fn guard_spans(
 // A long triangle may span a shoulder or knee even with clear endpoints.
 // Refine only intersecting triangles with a denser barycentric stencil.
 fn clear_faces(
-    body: &Mesh,
     mesh: &Mesh,
     points: &mut [DVec3],
     skin: &Surface,
@@ -289,7 +376,9 @@ fn clear_faces(
     field: &mut [DVec3],
     stop: &AtomicBool,
 ) -> Result<()> {
-    let mut scan = Scanner::new(body, mesh, 0.003, stop).map_err(author::failure)?;
+    // Only the crossed triangles are needed here. Reuse the body BVH.
+    // The full contact scan still runs when the user accepts a fit.
+    let mut probe = mesh.clone();
     let mut lookup = vec![None; points.len()];
     for sample in samples {
         lookup[sample.index] = Some(sample);
@@ -297,21 +386,20 @@ fn clear_faces(
     let mut best = usize::MAX;
     let mut accepted = points.to_vec();
     for step in 0..=4 {
-        let report = scan
-            .measure(body.positions.clone(), points.to_vec(), stop)
-            .map_err(author::failure)?;
-        if report.crossings == 0 {
+        probe.positions.clone_from_slice(points);
+        let faces = skin.crossed_faces(&probe, stop).map_err(author::failure)?;
+        if faces.is_empty() {
             return Ok(());
         }
-        if report.crossings < best {
-            best = report.crossings;
+        if faces.len() < best {
+            best = faces.len();
             accepted.clone_from_slice(points);
         }
         if step == 4 {
             break;
         }
         field.fill(DVec3::ZERO);
-        for (n, face) in scan.crossing_faces().iter().enumerate() {
+        for (n, face) in faces.iter().enumerate() {
             if n % 128 == 0 {
                 ad_geometry::check(stop).map_err(author::failure)?;
             }

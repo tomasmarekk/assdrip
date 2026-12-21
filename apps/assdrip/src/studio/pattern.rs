@@ -662,14 +662,10 @@ impl Pattern {
         stop: &AtomicBool,
     ) -> Result<Vec<DVec3>> {
         let mut points = self.register(profile, mesh, stop)?;
-        if *placement != ad_project::edit::Placement::default() {
-            let m = placement.matrix(DVec3::ZERO);
-            for p in &mut points {
-                *p = m.transform_point3(*p);
-            }
-        }
         if self.cut == Cut::Skirt {
-            return super::dress::skirt(profile, mesh, points, gap, stop);
+            points = super::dress::skirt(profile, mesh, points, gap, stop)?;
+            contour::reposition(profile, mesh, &mut points, placement, stop)?;
+            return Ok(points);
         }
         let target = contour::Target {
             torso: None,
@@ -678,6 +674,7 @@ impl Pattern {
             pull: 1.,
         };
         contour::conform(profile, mesh, &mut points, target, stop)?;
+        contour::reposition(profile, mesh, &mut points, placement, stop)?;
         Ok(points)
     }
 }

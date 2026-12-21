@@ -142,6 +142,39 @@ impl Envelope {
         let centre = DVec2::new(0., (h[SIDES / 4] - h[SIDES * 3 / 4]) * 0.5);
         (h, centre)
     }
+    // For narrow collars the straps cross the shoulder from front to back.
+    // Finding space by increasing the horizontal radius would pull both
+    // straps out towards the tips of the shoulders. Keep their source
+    // spacing and find clearance in the vertical (sagittal) section.
+    fn shoulder(&self, x: f64, y: f64, z: f64, gap: f64) -> DVec3 {
+        let start = self.floor + self.height * 0.728;
+        let origin = self.centre.y + self.section(start).1.y;
+        let dy = (y - start).max(0.);
+        let dz = z - origin;
+        let at = |s: f64| DVec3::new(x, start + dy * s, origin + dz * s);
+        let inside = |p: DVec3| {
+            let (support, _) = self.section(p.y);
+            let d = flat(p) - self.centre;
+            self.directions
+                .iter()
+                .zip(support)
+                .all(|(dir, h)| dir.dot(d) < h + gap)
+        };
+        let mut a = 1.;
+        let mut b = 1.65;
+        if !inside(at(a)) {
+            return at(a);
+        }
+        for _ in 0..12 {
+            let m = (a + b) * 0.5;
+            if inside(at(m)) {
+                a = m;
+            } else {
+                b = m;
+            }
+        }
+        at(b)
+    }
     fn project(&self, y: f64, offset: DVec2, gap: f64) -> Result<DVec3> {
         let (h, mid) = self.section(y);
         let r = offset.length();
@@ -308,6 +341,23 @@ fn shape(
                     out = out.lerp(goal, amount);
                     y += (env.floor + env.height * (tip + (t - 1.) * 0.11) - y) * amount;
                 }
+            }
+            if narrow && align && t > 0.81 {
+                let ramp = |x: f64| {
+                    let a = x.clamp(0., 1.);
+                    a * a * (3. - 2. * a)
+                };
+                let influence = ramp((t - 0.81) / 0.08);
+                let x = out.x - base.x;
+                let width = x.abs();
+                let excess = (width - env.height * 0.027).max(0.);
+                let mut next = base.x + x - x.signum() * excess * 0.47 * influence;
+                let keep =
+                    ramp((off.x.abs() / env.height - 0.053) / 0.014) * ramp((0.933 - t) / 0.018);
+                next += (base.x + off.x * 0.94 - next) * keep;
+                let p = env.shoulder(next, y, out.y, gap * 0.38);
+                out = out.lerp(flat(p), influence);
+                y += (p.y - y) * influence;
             }
             DVec3::new(out.x, y, out.y)
         })
@@ -497,17 +547,6 @@ fn solve(
         draft.map_or(0.226, |v| v.0),
         stop,
     )?;
-    if let Some((_, delta)) = draft.filter(|(_, p)| **p != Placement::default()) {
-        // The handles work in the space of the fitted dress. Reproject only
-        // after a manual edit, with no second scale or neckline alignment.
-        let matrix = delta.matrix(DVec3::ZERO);
-        for p in &mut points {
-            *p = matrix.transform_point3(*p);
-        }
-        let mut placed = mesh.clone();
-        placed.positions = points;
-        points = shape(env, &placed, gap_fit, false, 0.226, stop)?;
-    }
     contour::conform(
         profile,
         mesh,
@@ -520,7 +559,9 @@ fn solve(
         },
         stop,
     )?;
-
+    if let Some((_, delta)) = draft {
+        contour::reposition(profile, mesh, &mut points, delta, stop)?;
+    }
     Ok(points)
 }
 

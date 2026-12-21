@@ -70,6 +70,9 @@ impl CachedFit {
 
 #[derive(Default)]
 struct Workspace {
+    // Keep the registered solution for the next placement. Never integrate
+    // successive edits from the last drag, which would accumulate drift.
+    registered: Option<CachedFit>,
     fitted: Option<CachedFit>,
     metadata: Option<Value>,
     wardrobe: Wardrobe,
@@ -546,11 +549,17 @@ impl Workspace {
                     return Err(invalid("Show this garment first."));
                 }
                 let gap = author::clearance(ease, piece.edit().history.current.gap_mm / 1000.)?;
-                let cached = self
-                    .fitted
+                let fit = if placement == Placement::default() {
+                    &mut self.registered
+                } else {
+                    &mut self.fitted
+                };
+                let cached = fit
                     .take()
                     .filter(|fit| fit.matches(piece, hem, pattern, gap, &placement))
                     .map(|fit| fit.points);
+                self.registered = None;
+                self.fitted = None;
                 task.begin(if cached.is_some() {
                     "Checking the fit and binding to the skeleton"
                 } else {
@@ -970,7 +979,7 @@ async fn dress_preview(
         old.store(true, Ordering::Relaxed);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (profile, source, gap) = {
+        let (profile, source, gap, registered) = {
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
             let piece = ws.wardrobe.get(&id).map_err(|e| e.detail)?;
             let g = piece.edit();
@@ -982,19 +991,31 @@ async fn dress_preview(
             {
                 return Err("Garment changed during placement.".to_owned());
             }
+            let gap =
+                author::clearance(ease, g.history.current.gap_mm / 1000.).map_err(|e| e.detail)?;
+            let registered = ws
+                .registered
+                .as_ref()
+                .filter(|fit| fit.matches(piece, hem, pattern, gap, &Placement::default()))
+                .map(|fit| fit.points.clone());
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
                 g.draft.clone(),
-                g.history.current.gap_mm / 1000.,
+                gap,
+                registered,
             )
         };
-        let gap = author::clearance(ease, gap).map_err(|e| e.detail)?;
-        let points = match (hem, pattern) {
-            (Some(hem), None) => {
-                dress::preview(&profile, &source.mesh, gap, hem, &placement, &stop)
+        let points = if let Some(mut points) = registered {
+            contour::reposition(&profile, &source.mesh, &mut points, &placement, &stop)
+                .map(|()| points)
+        } else {
+            match (hem, pattern) {
+                (Some(hem), None) => {
+                    dress::preview(&profile, &source.mesh, gap, hem, &placement, &stop)
+                }
+                (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &placement, &stop),
+                _ => Err(invalid("Choose one garment style.")),
             }
-            (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &placement, &stop),
-            _ => Err(invalid("Choose one garment style.")),
         }
         .map_err(|e| e.detail)?;
         let response = tauri::ipc::Response::new(encode_points(&points));
@@ -1017,7 +1038,11 @@ async fn dress_preview(
         {
             return Err("Garment changed during placement.".into());
         }
-        ws.fitted = Some(cache);
+        if placement == Placement::default() {
+            ws.registered = Some(cache);
+        } else {
+            ws.fitted = Some(cache);
+        }
         Ok(response)
     })
     .await
@@ -1454,7 +1479,35 @@ mod interaction_tests {
                     ..Default::default()
                 }
             ));
-            workspace.fitted = Some(cache);
+            let scaled = Placement {
+                factors: [0.9, 1., 0.9],
+                ..Default::default()
+            };
+            let mut narrower = source.mesh.clone();
+            narrower.positions = preview.clone();
+            contour::reposition(
+                &profile,
+                &source.mesh,
+                &mut narrower.positions,
+                &scaled,
+                &stop,
+            )?;
+            let skin =
+                ad_geometry::Surface::build(&profile.body, &stop).map_err(author::failure)?;
+            assert!(
+                skin.crossed_faces(&narrower, &stop)
+                    .map_err(author::failure)?
+                    .is_empty(),
+                "{name} scaled"
+            );
+            assert!(
+                narrower
+                    .positions
+                    .iter()
+                    .zip(&preview)
+                    .any(|(a, b)| a.distance(*b) > 0.001)
+            );
+            workspace.registered = Some(cache);
             let start = std::time::Instant::now();
             let state = workspace.apply(
                 Action::Tailor {
@@ -1475,6 +1528,7 @@ mod interaction_tests {
                 state["message"],
                 start.elapsed()
             );
+            assert!(workspace.registered.is_none());
             assert!(workspace.fitted.is_none());
             let w = &workspace.wardrobe;
             let m = w.pieces[0].scene.garment().unwrap();
@@ -1709,6 +1763,16 @@ mod interaction_tests {
             println!("Height {lo}–{hi} · median {median:.2} mm · p90 {p90:.2} mm");
             assert!(median < 9.0 && p90 < 14.0);
         }
+        // The narrow straps must pass over the shoulder without growing
+        // into a cape even if a wider horizontal section is available.
+        let width = |low: f64, high: f64| {
+            points
+                .iter()
+                .filter(|p| (low..high).contains(&((p.y - bottom) / h)))
+                .map(|p| p.x.abs())
+                .fold(0., f64::max)
+        };
+        assert!(width(0.812, 0.855) < width(0.75, 0.80) * 1.12);
         let neck = points.iter().filter(|p| p.y > bottom + h * 0.85);
         assert!(
             neck.clone()
@@ -1716,6 +1780,18 @@ mod interaction_tests {
         );
         assert!(neck.clone().any(|p| p.z > 0.02 * h));
         assert!(neck.clone().any(|p| p.z < -0.02 * h));
+        let mut lifted = draft.clone();
+        let lift = Placement {
+            translation_mm: [0., 24., 0.],
+            ..Default::default()
+        };
+        lifted.positions = dress::preview(profile, draft, 0.003, 0.226, &lift, &stop)?;
+        assert!(
+            surface
+                .crossed_faces(&lifted, &stop)
+                .map_err(author::failure)?
+                .is_empty()
+        );
         let longer = dress::preview(profile, draft, 0.003, 0.052, &Placement::default(), &stop)?;
         let min_y = |v: &[glam::DVec3]| v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         assert!(min_y(&points) - min_y(&longer) > 0.20);
