@@ -74,3 +74,78 @@ test("direct straps, big panels, distant trim, ambiguous cords and frozen target
   assert.equal(strapUnderTrim(straps(false, 0), 0, p), undefined);
   assert.equal(strapUnderTrim(straps(false, 4), 0, p), undefined);
 });
+
+import { oppositeStrap } from "../src/cord.ts";
+import { anchorTool, brushTool } from "../src/footprint.ts";
+
+function pairGeometry(offsets, locked = -1) {
+  const g = new T.BufferGeometry();
+  const vertices = [];
+  const tris = [];
+  for (const [x, y, z] of offsets) {
+    const i = vertices.length;
+    vertices.push(
+      [x - 0.006, y, z],
+      [x + 0.006, y, z],
+      [x, y - 0.08, z],
+      [x - 0.006, y - 0.22, z],
+      [x + 0.006, y - 0.22, z],
+    );
+    tris.push(i, i + 1, i + 2, i + 1, i + 3, i + 2, i + 2, i + 3, i + 4);
+  }
+  g.setAttribute("position", new T.Float32BufferAttribute(vertices.flat(), 3));
+  for (const attr of ["point", "frozen"])
+    g.setAttribute(
+      attr,
+      new T.Float32BufferAttribute(
+        vertices.map((_, i) => (attr === "point" ? i : Number(i === locked))),
+        1,
+      ),
+    );
+  g.setIndex(tris);
+  return g;
+}
+
+test("a pair follows unequal buckle heights and pins or releases both tails", () => {
+  const g = pairGeometry([
+    [-0.1, 1.15, 0.1],
+    [0.11, 1.17, 0.094],
+    [0.1, 1.18, -0.1],
+  ]);
+  const surface = surfaceFor(g);
+  const p = new T.Vector3(-0.1, 1.13, 0.1);
+  const other = oppositeStrap(g, surface, 0, p);
+  assert.ok(other);
+  assert.ok(other.a >= 5 && other.a < 10);
+  assert.ok(Math.abs(other.point.y - 1.15) < 0.003);
+  for (const shift of [false, true]) {
+    const tool = brushTool("pair", shift);
+    assert.equal(tool, shift ? "fixPair" : "pair");
+    assert.ok(anchorTool(tool));
+    const values = new Map();
+    surface.stamp([0, 1, 2], p, { tool }, values);
+    surface.stamp([other.a, other.b, other.c], other.point, { tool }, values);
+    assert.equal(values.get(4), 1);
+    assert.equal(values.get(9), 1);
+    assert.ok(values.get(2) > 0 && values.get(2) < 1);
+    assert.ok(values.get(7) > 0 && values.get(7) < 1);
+    for (const i of [0, 1, 5, 6, 12, 13, 14]) assert.ok(!values.has(i));
+  }
+});
+
+test("no paired stroke on a missing, ambiguous, same-side or frozen match", () => {
+  const left = [-0.1, 1.15, 0.1],
+    right = [0.1, 1.15, 0.1];
+  for (const g of [
+    pairGeometry([left]),
+    pairGeometry([left, right, [0.1, 1.15, 0.102]]),
+    pairGeometry([left, [-0.11, 1.15, 0.1]]),
+    pairGeometry([left, right], 5),
+    pairGeometry([left, right], 0),
+  ]) {
+    assert.equal(
+      oppositeStrap(g, surfaceFor(g), 0, new T.Vector3(-0.1, 1.13, 0.1)),
+      undefined,
+    );
+  }
+});

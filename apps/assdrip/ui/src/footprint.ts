@@ -64,7 +64,7 @@ class Surface {
       if (w > (values.get(id) ?? 0)) values.set(id, w);
     };
     if (anchorTool(reach.tool)) {
-      const cord = reach.tool === "cord" || reach.tool === "fixCord";
+      const cord = ["cord", "fixCord", "pair", "fixPair"].includes(reach.tool);
       const cap = center.y + 0.001;
       const below = new Set<number>();
       if (cord) {
@@ -171,13 +171,14 @@ const reverse: Record<string, string> = {
   add: "subtract",
   subtract: "add",
   cord: "fixCord",
+  pair: "fixPair",
   hem: "fixHem",
   pin: "loosen",
   loosen: "pin",
 };
 
 export function anchorTool(tool: string) {
-  return ["cord", "hem", "fixCord", "fixHem"].includes(tool);
+  return ["cord", "pair", "hem", "fixCord", "fixPair", "fixHem"].includes(tool);
 }
 
 export function brushTool(tool: string, shift: boolean) {
@@ -279,9 +280,19 @@ export function footprintOverlay(
       point: T.Vector3,
       reach: Parameters<Surface["stamp"]>[2],
       accumulate: boolean,
+      mate?: { vertices: number[]; point: T.Vector3 },
     ) {
       if (!accumulate) values.clear();
       surface.stamp(vertices, point, reach, values, movement);
+      if (reach.tool === "pair" || reach.tool === "fixPair") {
+        const n = values.size;
+        if (mate && n)
+          surface.stamp(mate.vertices, mate.point, reach, values, movement);
+        if (values.size === n) {
+          hide();
+          return 0;
+        }
+      }
       if (anchorTool(reach.tool))
         return previewRegion(reach.tool.startsWith("fix"));
       restoreRegion();

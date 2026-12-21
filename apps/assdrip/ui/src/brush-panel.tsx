@@ -244,14 +244,17 @@ export function BrushPanel({
           <h3>Fabric movement</h3>
           {buttons([
             ["cord", "Strap"],
+            ["pair", "Pair"],
             ["hem", "Hemline"],
           ])}
           <p>
-            {opts.tool === "cord"
-              ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
-              : opts.tool === "hem"
-                ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
-                : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
+            {opts.tool === "pair"
+              ? "Hover over one strap near its buckle. Click when both lengths light up. Use Strap for a single or sewn-in tie."
+              : opts.tool === "cord"
+                ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
+                : opts.tool === "hem"
+                  ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
+                  : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
           </p>
           {anchored && (
             <small>

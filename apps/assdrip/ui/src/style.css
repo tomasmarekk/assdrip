@@ -325,6 +325,11 @@ small {
   max-height: 210px;
   overflow: auto;
 }
+.notice.row:has(.noticeText button) {
+  max-height: min(42vh, 360px);
+  align-items: flex-start;
+  overflow-anchor: none;
+}
 .notice.error {
   border-color: color-mix(in srgb, var(--danger) 50%, transparent);
 }

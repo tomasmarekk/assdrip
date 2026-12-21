@@ -171,6 +171,13 @@ function App() {
   useEffect(() => {
     if (fitting || selected !== isolated || !item?.visible) isolate("");
   }, [selected, fitting, item?.visible]);
+  const resultLayer = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    if (resultLayer.current && selected !== resultLayer.current) {
+      notify("");
+      resultLayer.current = undefined;
+    }
+  }, [selected]);
   const refs = useRef({
     data,
     selected,
@@ -183,6 +190,8 @@ function App() {
     if (running.current) return;
     warn("");
     notify("");
+    resultLayer.current =
+      action.type === "solve" ? String(action.id) : undefined;
     setBusy(action.type);
     setTask({ stage: "", count: 0 });
     running.current = true;
@@ -491,6 +500,10 @@ function App() {
     };
   }, [busy]);
   const [details, expand] = useState(false);
+  const notice = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (notice.current) notice.current.scrollTop = 0;
+  }, [note, details, error]);
   useEffect(() => expand(false), [note]);
   const status = (
     <>
@@ -533,7 +546,11 @@ function App() {
           </div>
         )}
       {(error || note) && (
-        <div className={"notice row " + (error ? "error" : "")} role="status">
+        <div
+          ref={notice}
+          className={"notice row " + (error ? "error" : "")}
+          role="status"
+        >
           <span className="noticeText">
             {error || (details ? note : note.split("\n")[0])}
             {!error && note.includes("\n") && (

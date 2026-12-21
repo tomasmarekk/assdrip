@@ -8,7 +8,7 @@ import {
   liveSculpt,
   surfaceFor,
 } from "./footprint";
-import { strapUnderTrim } from "./cord";
+import { oppositeStrap, strapUnderTrim } from "./cord";
 import { closestHit } from "./hit-grid";
 
 export type Options = {
@@ -161,7 +161,7 @@ export function paintSurface(
       return;
     }
     const cord =
-      opts.tool === "cord"
+      opts.tool === "cord" || opts.tool === "pair"
         ? strapUnderTrim(
             geo,
             surfaceFor(geo),
@@ -203,6 +203,26 @@ export function paintSurface(
       vertices: [a, b, c].map((i) => geo.getAttribute("point").getX(i)),
       bary: bary.toArray(),
     };
+    const other =
+      opts.tool === "pair"
+        ? oppositeStrap(geo, surfaceFor(geo), dab.vertices[0], point)
+        : undefined;
+    let mate: Hit | undefined;
+    if (other) {
+      const { a, b, c, point } = other;
+      const coords = T.Triangle.getBarycoord(
+        point,
+        read(a),
+        read(b),
+        read(c),
+        new T.Vector3(),
+      );
+      if (coords)
+        mate = {
+          vertices: [a, b, c].map((i) => geo.getAttribute("point").getX(i)),
+          bary: coords.toArray(),
+        };
+    }
     const tool = drag?.tool ?? brushTool(opts.tool, ev.shiftKey);
     if (overlay) {
       const count = overlay.stamp(
@@ -210,6 +230,9 @@ export function paintSurface(
         point,
         { ...opts, tool },
         !!drag,
+        mate && other
+          ? { vertices: mate.vertices, point: other.point }
+          : undefined,
       );
       if (drag) sculpt?.update(tool, opts.amount, opts.weight, drag.delta);
       hint.hidden = false;
@@ -222,20 +245,24 @@ export function paintSurface(
             ? "No editable points"
             : "No editable points · Check radius and freeze");
       if (anchored) {
-        const label = cord
-          ? "Strap under trim"
-          : opts.tool === "cord"
-            ? "Strap"
-            : "Hemline";
+        const label = mate
+          ? "Both straps"
+          : cord
+            ? "Strap under trim"
+            : opts.tool === "cord"
+              ? "Strap"
+              : "Hemline";
         const pin = tool.startsWith("fix");
         let pinned = 0;
         if (!pin) for (const w of overlay.values.values()) if (!w) pinned++;
         const restored = pinned ? ` · Repin ${pinned.toLocaleString()}` : "";
         hint.textContent = count
           ? `${pin ? "Pin" : "Release"} · ${label} · ${(count - pinned).toLocaleString()} points${restored}`
-          : opts.tool === "cord"
-            ? "Pick a narrow strap just below its anchor"
-            : "Choose a higher point on the garment";
+          : opts.tool === "pair"
+            ? "No clear pair · Try Strap for one side"
+            : opts.tool === "cord"
+              ? "Pick a narrow strap just below its anchor"
+              : "Choose a higher point on the garment";
         if (!count) return;
       }
     }
@@ -244,7 +271,7 @@ export function paintSurface(
       drag.lastX = x;
       drag.lastY = y;
     }
-    return { point, dab, x, y, tool };
+    return { point, dab, mate, x, y, tool };
   }
   function down(ev: PointerEvent) {
     if (ev.button !== 0 || ev.altKey || drag) return;
@@ -283,7 +310,7 @@ export function paintSurface(
     drag = {
       tool: hit.tool,
       pointer: ev.pointerId,
-      hits: [hit.dab],
+      hits: hit.mate ? [hit.dab, hit.mate] : [hit.dab],
       origin: hit.point,
       lastX: hit.x,
       lastY: hit.y,

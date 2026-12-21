@@ -903,9 +903,13 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
     {
         return Err(error("Invalid brush size or displacement."));
     }
-    let anchored = matches!(request.tool.as_str(), "cord" | "hem" | "fixCord" | "fixHem");
-    if anchored && (request.hits.len() != 1 || s.garment().is_none_or(|m| m.skin.bones == 0)) {
-        return Err(error("Choose one anchor on a weighted garment."));
+    let paired = matches!(request.tool.as_str(), "pair" | "fixPair");
+    let anchored = paired || matches!(request.tool.as_str(), "cord" | "hem" | "fixCord" | "fixHem");
+    if anchored
+        && (request.hits.len() != if paired { 2 } else { 1 }
+            || s.garment().is_none_or(|m| m.skin.bones == 0))
+    {
+        return Err(error("Select the anchors on a weighted garment again."));
     }
     let (tool, mode, shape) = match request.tool.as_str() {
         _ if anchored => (Tool::Orbit, Paint::Target, None),
@@ -968,31 +972,35 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         });
         if anchored {
             let layout = &g.history.current;
-            let mut mask = layout.movement.to_vec();
-            mask.resize(base.len(), 0);
-            let cord = matches!(request.tool.as_str(), "cord" | "fixCord");
-            let release = if request.tool.starts_with("fix") {
-                0.
-            } else {
-                request.weight
-            };
-            let mut changed = 0;
+            let cord = paired || matches!(request.tool.as_str(), "cord" | "fixCord");
             let mut selected = from_anchor(&base, &patch, hit.vertices, point.y, cord)?;
-            if release > 0. && !layout.movement.is_empty() {
-                repin_above(&mut selected, &base, &patch, point.y, &mask, &layout.frozen);
+            if !request.tool.starts_with("fix")
+                && request.weight > 0.
+                && !layout.movement.is_empty()
+            {
+                repin_above(
+                    &mut selected,
+                    &base,
+                    &patch,
+                    point.y,
+                    &layout.movement,
+                    &layout.frozen,
+                );
             }
+            if paired
+                && !selected
+                    .iter()
+                    .any(|(i, strength)| *strength > 0. && !layout.frozen.contains(i))
+            {
+                return Err(error("One strap is locked. Choose a different pair."));
+            }
+            // Validate both picks before committing a single undoable map.
             for (i, strength) in selected {
-                let value = (strength * release * 255.).round() as u8;
-                if !layout.frozen.contains(&i) && mask[i] != value {
-                    mask[i] = value;
-                    changed += 1;
+                if samples.insert(i, (strength, false)).is_some() {
+                    return Err(error("The selections overlap. Choose separate straps."));
                 }
             }
-            if changed == 0 {
-                return Ok("No change to the movement map.".into());
-            }
-            set_movement(s, mask);
-            return Ok(format!("Fabric movement updated on {changed} points."));
+            continue;
         }
         let radius = request.radius * 0.001;
         if request.island {
@@ -1029,6 +1037,29 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
         return Ok(
             "No points in reach. Increase the brush radius or choose Connected part.".into(),
         );
+    }
+    if anchored {
+        let layout = &g.history.current;
+        let mut mask = layout.movement.to_vec();
+        mask.resize(base.len(), 0);
+        let release = if request.tool.starts_with("fix") {
+            0.
+        } else {
+            request.weight
+        };
+        let mut changed = 0;
+        for (i, (strength, _)) in samples {
+            let value = (strength * release * 255.).round() as u8;
+            if !layout.frozen.contains(&i) && mask[i] != value {
+                mask[i] = value;
+                changed += 1;
+            }
+        }
+        if changed == 0 {
+            return Ok("No change to the movement map.".into());
+        }
+        set_movement(s, mask);
+        return Ok(format!("Fabric movement updated on {changed} points."));
     }
     if matches!(request.tool.as_str(), "loosen" | "pin") {
         if mesh.skin.bones == 0 {
@@ -1312,6 +1343,94 @@ mod tests {
             apply_stroke(&mut scene, request(r, tool))?;
         }
         assert_eq!(scene.garment_points, current);
+        Ok(())
+    }
+    #[test]
+    fn strap_pair_is_one_atomic_undoable_stroke() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("two.obj");
+        std::fs::write(
+            &path,
+            "v -0.07 1.15 0.20\nv -0.07 0.93 0.20\nv -0.06 1.15 0.20\nv 0.06 1.13 0.20\nv 0.06 0.92 0.20\nv 0.07 1.13 0.20\nf 1 2 3\nf 4 5 6\n",
+        )?;
+        let mut scene = Scene::import(&path, Some(p))?;
+        author::batch(
+            &mut scene,
+            author::Operation::Transfer {
+                distance_mm: 100.,
+                pin: vec![],
+            },
+        )?;
+        let current = |s: &Scene| s.edit.as_ref().unwrap().history.revision.0;
+        let rev = current(&scene);
+        let hits = scene
+            .garment()
+            .unwrap()
+            .faces
+            .iter()
+            .map(|f| Dab {
+                vertices: f.vertices.map(|v| v.0),
+                bary: [0.5, 0., 0.5],
+            })
+            .collect::<Vec<_>>();
+        let mut stroke = StudioStroke {
+            through: false,
+            island: false,
+            revision: rev,
+            tool: "pair".into(),
+            radius: 20.,
+            amount: 2.,
+            weight: 1.,
+            bone: 0,
+            delta: [0.; 3],
+            hits,
+        };
+        let mut bad = stroke.clone();
+        bad.hits[1] = bad.hits[0].clone();
+        assert!(apply_stroke(&mut scene, bad).is_err());
+        assert_eq!(current(&scene), rev);
+        assert!(
+            scene
+                .edit
+                .as_ref()
+                .unwrap()
+                .history
+                .current
+                .movement
+                .is_empty()
+        );
+        apply_stroke(&mut scene, stroke.clone())?;
+        assert_eq!(current(&scene), rev + 1);
+        let lower = scene
+            .garment_points
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.y < 1.)
+            .map(|(i, _)| i)
+            .collect::<Vec<_>>();
+        let released = scene
+            .edit
+            .as_ref()
+            .unwrap()
+            .history
+            .current
+            .movement
+            .clone();
+        assert_eq!(lower.len(), 2);
+        assert_eq!(released.iter().filter(|&&w| w != 0).count(), 2);
+        assert!(lower.iter().all(|&i| released[i] == 255));
+        stroke.tool = "fixPair".into();
+        stroke.revision = current(&scene);
+        apply_stroke(&mut scene, stroke)?;
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        assert!(h.current.movement.is_empty());
+        h.undo();
+        assert_eq!(h.current.movement, released);
+        h.undo();
+        assert!(h.current.movement.is_empty());
         Ok(())
     }
     #[test]
