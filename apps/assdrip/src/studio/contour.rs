@@ -305,6 +305,7 @@ pub(crate) fn conform(
                 (a.min(p.x), b.max(p.x))
             });
         regularize_sleeves((lo + hi) * 0.5, height, mesh, points, stop)?;
+        ease_sleeves(profile, points, height, stop)?;
     }
     field.fill(DVec3::ZERO);
     guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
@@ -456,6 +457,55 @@ fn sleeve_strain(
     let index = stretch.len() * 99 / 100;
     let (_, high, _) = stretch.select_nth_unstable_by(index, f64::total_cmp);
     Ok(*high * source / target)
+}
+
+// Leave room for the sleeve to fold when the arm closes on the torso.
+// Lower the underarm seam in one continuous field across joined panels,
+// with a slight expansion towards the chest and back. The two sides use
+// their own shoulder pivots so the ease follows the wearer's proportions.
+fn armhole_ease(point: DVec3, shoulder: DVec3, height: f64) -> DVec3 {
+    let relative = (point - shoulder) / height;
+    let u = (relative.x - shoulder.x.signum() * 0.007) / 0.055;
+    let v = (relative.y + 0.066) / 0.092;
+    let w = (relative.z + 0.007) / 0.078;
+    let blend = (1. - u * u - v * v - w * w).max(0.).powi(2);
+    let ease = DVec3::new(0., -0.019, 0.004 * (2.8 * w).clamp(-1., 1.));
+    point + ease * (height * blend)
+}
+
+fn ease_sleeves(
+    profile: &Profile,
+    points: &mut [DVec3],
+    height: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let pivot = |name: &str| {
+        profile
+            .rig
+            .0
+            .iter()
+            .find(|bone| bone.name.eq_ignore_ascii_case(name))
+            .map(|bone| bone.bind.w_axis.truncate())
+    };
+    let (Some(a), Some(b)) = (pivot("upperarm_l"), pivot("upperarm_r")) else {
+        return Ok(());
+    };
+    if height <= 0. || (a.x - b.x).abs() < 0.12 * height {
+        return Ok(());
+    }
+    let center = DVec3::X * (0.5 * (a.x + b.x));
+    for (i, p) in points.iter_mut().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let arm = if (p.x - a.x).abs() < (p.x - b.x).abs() {
+            a
+        } else {
+            b
+        };
+        *p = center + armhole_ease(*p - center, arm - center, height);
+    }
+    Ok(())
 }
 
 // A long triangle spanning a bending knee cuts across the curved skin.
@@ -777,6 +827,29 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ease_follows_the_shoulders_without_moving_the_neck_or_cuff() {
+        let h = 1.68;
+        let arm = DVec3::new(0.142, 1.35, -0.01);
+        let point = arm + DVec3::new(0.01, -0.11, 0.02);
+        let mirror = DVec3::new(-1., 1., 1.);
+        let result = armhole_ease(point, arm, h);
+        assert!(result.y < point.y - 0.02 && result.y > point.y - 0.035);
+        assert!(result.z > point.z && result.x == point.x);
+        assert_eq!(
+            armhole_ease(point * mirror, arm * mirror, h),
+            result * mirror
+        );
+        assert!((armhole_ease(point * 1.2, arm * 1.2, h * 1.2) - result * 1.2).length() < 1e-10);
+        for p in [
+            DVec3::Y * 1.4,
+            DVec3::new(0.47, 1.0, 0.05),
+            DVec3::new(0.15, 0.87, 0.),
+        ] {
+            assert_eq!(armhole_ease(p, arm, h), p);
+        }
+    }
+
     #[test]
     fn sleeve_registration_relaxes_abrupt_sections_but_preserves_even_sleeves() -> Result<()> {
         let stop = AtomicBool::new(false);
