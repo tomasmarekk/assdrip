@@ -30,6 +30,7 @@ export type Piece = {
   placement: Placement;
   warnings: string[];
   opacityReview?: boolean;
+  masked?: boolean;
   materials: Textures[];
 };
 export type Clip = {

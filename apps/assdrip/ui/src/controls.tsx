@@ -287,6 +287,7 @@ export function Inspector({
   view,
   enabled,
   brush,
+  motion,
   solve,
   run,
   report,
@@ -295,6 +296,7 @@ export function Inspector({
   view?: Viewport;
   enabled: boolean;
   brush: () => void;
+  motion: boolean;
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => void;
   report?: Report;
@@ -415,8 +417,8 @@ export function Inspector({
               >
                 <p>
                   Reposition starts from the imported garment at its last
-                  placement. It clears sculpting, fitting, weights and fabric
-                  maps. Undo restores those edits.
+                  placement. It clears sculpting, fitting, weights, fabric maps
+                  and the body mask. Undo restores those edits.
                 </p>
                 <Button
                   onPress={() => {
@@ -661,6 +663,43 @@ export function Inspector({
           Sculpt, weights &amp; fabric
         </Button>
       </div>
+      {(item.weighted || item.masked) && (
+        <div className="section">
+          <h3>
+            <UserRound />
+            Body visibility {item.masked && " · Masked"}
+          </h3>
+          <p>
+            {item.masked
+              ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
+              : motion
+                ? "Review the skin covered throughout the current motion before hiding it."
+                : "Choose a motion to check coverage across its frames, or mark covered skin by hand."}
+          </p>
+          <div className="row gap">
+            <Button
+              size="sm"
+              isDisabled={blocked || !motion || !item.weighted}
+              variant="secondary"
+              onPress={() =>
+                run({ type: "reviewMask", id: item.id, automatic: true })
+              }
+            >
+              Auto visibility
+            </Button>
+            <Button
+              size="sm"
+              isDisabled={blocked}
+              variant="tertiary"
+              onPress={() =>
+                run({ type: "reviewMask", id: item.id, automatic: false })
+              }
+            >
+              {item.masked ? "Edit mask" : "Paint mask"}
+            </Button>
+          </div>
+        </div>
+      )}
       <div className="section">
         <h3>
           <Activity />

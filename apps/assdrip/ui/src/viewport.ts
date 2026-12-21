@@ -7,6 +7,8 @@ import { placementMatrix, type Mode } from "./placement";
 import { identity, suggest } from "./zones";
 import type { Action, Piece, Placement, Report } from "./api";
 import { locate, marker, type Issue } from "./findings";
+import { Coverage, readMask, type Proposal } from "./coverage";
+import { paintMask, type PaintStats } from "./visibility";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
@@ -36,6 +38,41 @@ export class Viewport {
   private pose = new Pose(0);
   private profile = "";
   private bodyHash = "";
+  private coverage?: Coverage;
+  private coverageKey = "";
+  private masks: Uint8Array[] = [];
+  reviewMask(proposal: Proposal, stats: (s: PaintStats) => void) {
+    const body = this.layers.get("body");
+    if (!body) throw Error("Select a body first.");
+    this.seek(null);
+    const surface = (this.coverage ??= new Coverage(body.mesh.geometry));
+    const covered = this.pose.covered.value;
+    const edit = paintMask(
+      this.canvas,
+      this.camera,
+      this.layers,
+      body,
+      surface,
+      proposal,
+      () => {
+        this.draw = true;
+      },
+      stats,
+    );
+    return {
+      ...edit,
+      mode: (mode: Parameters<typeof edit.mode>[0], radius: number) => {
+        this.pose.covered.value = mode === "preview" && covered;
+        edit.mode(mode, radius);
+      },
+      dispose: () => {
+        this.pose.covered.value = covered;
+        edit.dispose();
+        if (this.coverage === surface) surface.display(this.masks);
+        this.draw = true;
+      },
+    };
+  }
   private distances?: Field;
   private preparing?: Promise<boolean>;
   private clearDistances() {
@@ -328,6 +365,9 @@ export class Viewport {
     if (changed) {
       this.clearDistances();
       this.bodyHash = state.profile?.hash ?? "";
+      this.coverage = undefined;
+      this.coverageKey = "";
+      this.masks = [];
       this.layers.forEach((l) => l.dispose());
       this.layers.clear();
       this.pose.dispose();
@@ -384,7 +424,19 @@ export class Viewport {
       this.layers.set(id, { ...next, revision, lastShown: gen });
       this.scene.add(next.mesh);
     }
-    const body = this.layers.get("body")?.mesh.geometry.boundingBox;
+    const geometry = this.layers.get("body")?.mesh.geometry;
+    const masked = state.pieces.filter((p) => p.visible && p.masked);
+    const key = masked.map((p) => p.id + "@" + p.revision).join("/");
+    if (geometry && this.coverageKey !== key) {
+      const layers = await Promise.all(
+        masked.map(async (p) => readMask(await buffer("mask:" + p.id))),
+      );
+      if (gen !== this.generation || this.disposed) return;
+      this.masks = layers;
+      this.coverageKey = key;
+      (this.coverage ??= new Coverage(geometry)).display(layers);
+    }
+    const body = geometry?.boundingBox;
     if (body) {
       const h = body.max.y - body.min.y;
       const chest = body.min.y + h * 0.705;

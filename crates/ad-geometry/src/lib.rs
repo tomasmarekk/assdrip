@@ -2,6 +2,7 @@
 pub mod align;
 pub mod brush;
 pub mod contact;
+pub mod coverage;
 pub mod diagnosis;
 pub mod resize;
 mod solve;

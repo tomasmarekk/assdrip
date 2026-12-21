@@ -23,6 +23,14 @@ Search by name or character and filter by category. The heart adds a favorite. A
 
 Click **Wear** to add a separate outer layer. On a different Full Body character **Fit & wear** reshapes a saved fit when the surface topology and skeleton order match. Review areas around the shoulders, hips and trim on your target character in motion. For a different cut or an incompatible character use the sliders on the card to start again from the original mesh. Unweighted meshes open in guided setup. Press **G** again to return to the inspector.
 
+## Body visibility
+
+Select a visible fitted layer and choose **Auto visibility** under **Body visibility**. With a motion loaded, Studio checks which skin stays under the garment in Reference and every frame of the selected clip. It checks up to 35 mm outward, skips free fabric and leaves a margin at openings. This uses bone motion. It cannot predict every cloth pose or see through lace. Check openings and transparent materials before accepting.
+
+Mint marks skin to hide. Drag **Restore** to keep more skin or **Hide** to mask it. Hold Shift to reverse the stroke and Alt to orbit. Ctrl+Z and Ctrl+Shift+Z undo and redo strokes. Choose **Preview with garment**, then **Apply mask**. For manual editing use **Paint mask** or **Edit mask**. To remove an existing mask, clear it and confirm **Remove mask**.
+
+The mask stays with the layer when saved. Hiding that layer turns its mask off. The exporter combines masks from the included layers. Recheck coverage after changing the body, motion or fit. Reposition clears the mask along with the fit. A mask changes skin visibility only. Motion diagnostics still check the entire body.
+
 ## Brush edits
 
 Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.

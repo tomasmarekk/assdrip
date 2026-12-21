@@ -304,6 +304,10 @@ impl Surface<'_> {
         Ok(found)
     }
 
+    pub(super) fn set_pose(&mut self, positions: Vec<DVec3>, stop: &AtomicBool) -> Result<()> {
+        self.refit(positions, stop).map(|_| ())
+    }
+
     // Preserve the topology, face IDs and partition across the entire clip.
     fn refit(&mut self, points: Vec<DVec3>, stop: &AtomicBool) -> Result<Vec<Bounds>> {
         if points.len() != self.mesh.positions.len() || points.iter().any(|p| !p.is_finite()) {

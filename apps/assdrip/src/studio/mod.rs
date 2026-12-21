@@ -16,6 +16,7 @@ mod reconnect;
 mod reference;
 mod share;
 mod stream;
+mod visibility;
 mod wardrobe;
 use crate::{author, bundle, export, scan, scene::Scene};
 use ad_interchange::{Clip, Error, Profile, Result, load_clip};
@@ -133,6 +134,15 @@ enum Action {
     },
     Add {
         path: PathBuf,
+    },
+    ReviewMask {
+        id: String,
+        automatic: bool,
+    },
+    ApplyMask {
+        id: String,
+        revision: u64,
+        spans: Vec<[u16; 3]>,
     },
     SaveToLibrary {
         layer: closet::CopyLayer,
@@ -342,6 +352,8 @@ impl Workspace {
                 | Solo { .. }
                 | Wear { .. }
                 | SaveOutfit { .. }
+                | ReviewMask { .. }
+                | ApplyMask { .. }
                 | SaveToLibrary { .. }
                 | TryOn { .. }
                 | ForgetOutfit { .. }
@@ -485,6 +497,17 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            ReviewMask { id, automatic } => {
+                result = visibility::review(w, &id, automatic, stop, task)?;
+            }
+            ApplyMask {
+                id,
+                revision,
+                spans,
+            } => {
+                visibility::apply(w, &id, revision, spans)?;
+                message = "Body visibility updated. Contact checks still use the full body.".into();
+            }
             SaveToLibrary { layer } => {
                 task.begin("Saving a copy to My garments");
                 result = json!(closet::save(
@@ -631,6 +654,7 @@ impl Workspace {
                     g.history.begin();
                     layout.solved = None;
                     layout.movement = Default::default();
+                    layout.body_mask.clear();
                     g.history.current = layout;
                     g.history.commit();
                     scene.seek(0)?;
@@ -854,6 +878,7 @@ impl Workspace {
             let materials:Vec<_>=g.draft.materials.iter().map(|m|json!({"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
+                "masked":!g.history.current.body_mask.is_empty(),
                 "movement":g.history.current.movement.iter().filter(|&&b|b!=0).count(),
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,
                 "opacityReview":g.draft.warnings.iter().any(|w|w==ad_import::ALPHA_WARNING),
@@ -950,6 +975,9 @@ fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
                 &p.rig,
             )
         };
+    }
+    if let Some(key) = id.strip_prefix("mask:") {
+        return Ok(bytemuck::cast_slice(&w.get(key)?.edit().history.current.body_mask).to_vec());
     }
     if let Some(key) = id.strip_prefix("movement:") {
         return Ok(w.get(key)?.edit().history.current.movement.to_vec());

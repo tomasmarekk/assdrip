@@ -54,6 +54,8 @@ import { BrushPanel } from "./brush-panel";
 import { Grip, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
+import { MaskEditor } from "./mask-editor";
+import type { Proposal } from "./coverage";
 import "./style.css";
 import "./garment-library.css";
 
@@ -124,6 +126,7 @@ function App() {
   const [separate, layering] = useState(true);
   const [browsing, browse] = useState(false);
   const [spacing, setSpacing] = useState(false);
+  const [mask, review] = useState<Proposal>();
   const [setup, arrange] = useState<{ id: string; added: boolean }>();
   const [brushing, setBrush] = useState("");
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -149,9 +152,9 @@ function App() {
     else notify("");
   }, [editing, selected]);
   useEffect(() => {
-    if (view && !busy && !editing && !panel && !fitting)
+    if (view && !busy && !editing && !panel && !fitting && !mask)
       return view.pickGarment(select);
-  }, [busy, editing, panel, view, fitting]);
+  }, [busy, editing, panel, view, fitting, mask]);
   useEffect(() => {
     if (
       !isolated ||
@@ -168,8 +171,14 @@ function App() {
   useEffect(() => {
     if (fitting || selected !== isolated || !item?.visible) isolate("");
   }, [selected, fitting, item?.visible]);
-  const refs = useRef({ data, selected, view, panel, fitting });
-  refs.current = { data, selected, view, panel, fitting };
+  const refs = useRef({
+    data,
+    selected,
+    view,
+    panel,
+    fitting: fitting || mask,
+  });
+  refs.current = { data, selected, view, panel, fitting: fitting || mask };
   async function run(action: Action, viewport = view) {
     if (running.current) return;
     warn("");
@@ -180,6 +189,14 @@ function App() {
     const before = refs.current;
     try {
       let current = await send(action);
+      if (action.type === "reviewMask") {
+        isolate("");
+        reveal(true);
+        setScan(undefined);
+        select(String(action.id));
+        review(current.result as Proposal);
+        return true;
+      }
       if (action.type === "saveToLibrary") {
         notify(current.message);
         return true;
@@ -495,6 +512,7 @@ function App() {
               "capture",
               "importProject",
               "importCaptures",
+              "reviewMask",
               "saveToLibrary",
               "tryOn",
               "save",
@@ -554,7 +572,9 @@ function App() {
   const title = data?.name || "Untitled";
   return (
     <main
-      className={"editor" + (fitting ? " setup" : browsing ? " browsing" : "")}
+      className={
+        "editor" + (fitting || mask ? " setup" : browsing ? " browsing" : "")
+      }
     >
       <header>
         <div className="brand">
@@ -567,7 +587,13 @@ function App() {
           </svg>
           AssDrip
         </div>
-        {fitting ? (
+        {mask ? (
+          <>
+            <span className="subtle">Body visibility</span>
+            <ChevronRight />
+            <strong>{item?.name}</strong>
+          </>
+        ) : fitting ? (
           <>
             <span className="subtle">Garment setup</span>
             <ChevronRight />
@@ -653,7 +679,7 @@ function App() {
           </>
         )}
       </header>
-      {!fitting && (
+      {!fitting && !mask && (
         <aside className="left">
           <div className="section">
             <div className="row between">
@@ -873,7 +899,7 @@ function App() {
           >
             <Focus />
           </Tool>
-          {item?.visible && !fitting && (
+          {item?.visible && !fitting && !mask && (
             <Tool
               active={!!isolated}
               label={isolated ? "Exit isolation (Esc)" : "Isolate garment"}
@@ -959,14 +985,29 @@ function App() {
         )}
         {!panel && <div className="overlay">{status}</div>}
         <div className="viewLabel">
-          {isolated
-            ? "Isolated · Esc to return"
-            : editing
-              ? "Alt + drag to orbit · Scroll to zoom · Esc to cancel"
-              : "Drag to orbit · Scroll to zoom · Right drag to pan"}
+          {mask
+            ? "Alt + drag to orbit · Scroll to zoom · Right drag to pan"
+            : isolated
+              ? "Isolated · Esc to return"
+              : editing
+                ? "Alt + drag to orbit · Scroll to zoom · Esc to cancel"
+                : "Drag to orbit · Scroll to zoom · Right drag to pan"}
         </div>
       </section>
-      {fitting && item && view ? (
+      {mask && view && item ? (
+        <MaskEditor
+          view={view}
+          item={item}
+          proposal={mask}
+          busy={!!busy}
+          finish={async (a) => {
+            if (!a || (await run(a))) {
+              warn("");
+              review(undefined);
+            }
+          }}
+        />
+      ) : fitting && item && view ? (
         <Fitting
           key={item.id}
           item={item}
@@ -1095,6 +1136,7 @@ function App() {
                 <Inspector
                   key={item.id}
                   view={view}
+                  motion={!!data?.clip}
                   brush={() => setBrush(item.id)}
                   enabled={!busy && !panel}
                   item={item}

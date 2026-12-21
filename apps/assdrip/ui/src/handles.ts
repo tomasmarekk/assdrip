@@ -170,7 +170,7 @@ export function handles(
   canvas.addEventListener("pointercancel", up, opts);
   canvas.addEventListener("lostpointercapture", up, opts);
   window.addEventListener("keydown", key, opts);
-  window.addEventListener("blur", blur, opts);
+  window.addEventListener("blur", blur, { signal: listeners.signal });
   return {
     update,
     dragging: () => active !== undefined,

@@ -371,7 +371,7 @@ export function paintSurface(
   canvas.addEventListener("wheel", leave, bind);
   canvas.addEventListener("pointercancel", cancel, bind);
   canvas.addEventListener("lostpointercapture", cancel, bind);
-  window.addEventListener("blur", cancel, bind);
+  window.addEventListener("blur", cancel, { signal: ac.signal });
   window.addEventListener("keydown", key, bind);
   return () => {
     ac.abort();

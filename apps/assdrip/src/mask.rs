@@ -129,6 +129,43 @@ fn body_tile(profile: &Profile) -> Result<Vec<TileFace>> {
     }
     Ok(out)
 }
+/// Protect the UV rectangles of exposed faces, including overlapping
+/// islands. The editor uses the same conservative pixel bounds as hidden().
+pub(crate) fn proposed(profile: &Profile, covered: &[bool]) -> Result<Runs> {
+    if covered.len() != profile.body.faces.len() {
+        return Err(error("Body changed."));
+    }
+    let tris = body_tile(profile)?;
+    let mut pixels = vec![255; SIZE * SIZE];
+    for hide in [true, false] {
+        let pad = if hide { 0 } else { 2 };
+        for face in &tris {
+            if covered[face.id] != hide {
+                continue;
+            }
+            let bounds = |i: usize| {
+                let p = face.pixel.map(|c| c[i]);
+                let lo = p[0].min(p[1]).min(p[2]).saturating_sub(pad);
+                let hi = (p[0].max(p[1]).max(p[2]) + pad).min(SIZE - 1);
+                lo..=hi
+            };
+            for y in bounds(1) {
+                pixels[y * SIZE..(y + 1) * SIZE][bounds(0)].fill(if hide { 0 } else { 255 });
+            }
+        }
+    }
+    if !tris.iter().any(|t| t.hidden(&pixels)) {
+        return Err(error(
+            "No consistently covered skin found. Try painting the mask manually.",
+        ));
+    }
+    runs(&pixels)
+}
+
+pub(crate) fn check_tile(profile: &Profile) -> Result<()> {
+    body_tile(profile).map(|_| ())
+}
+
 fn update(h: &mut History, spans: Runs) {
     if h.current.body_mask != spans {
         h.begin();
