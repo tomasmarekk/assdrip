@@ -218,3 +218,90 @@ fn smoothing_and_retention_control_displacement_without_changing_locks() {
     assert!(matches!(apply(101, 50), Err(Failure::InvalidInput)));
     assert!(matches!(apply(50, 255), Err(Failure::InvalidInput)));
 }
+
+#[test]
+fn armhole_weights_are_continuous_across_the_nearest_surface_change() {
+    use ad_domain::{Bone, Skeleton};
+    use ad_motion::transfer_sleeves;
+    let rig = Skeleton(
+        ["spine_04", "upperarm_l"]
+            .into_iter()
+            .map(|name| Bone {
+                name: name.into(),
+                parent: None,
+                bind: glam::DMat4::IDENTITY,
+                inverse_bind: glam::DMat4::IDENTITY,
+            })
+            .collect(),
+    );
+    let mut body = plane([
+        DVec3::new(-0.5, 0., 0.),
+        DVec3::new(0.5, 0., 0.),
+        DVec3::new(0.18, 1., 0.),
+    ]);
+    for i in 0..3 {
+        body.positions.push(body.positions[i] + DVec3::Z * 0.04);
+    }
+    body.faces.push(Face {
+        vertices: [VertexId(3), VertexId(5), VertexId(4)],
+        slot: 0,
+    });
+    body.corners.extend_from_within(..3);
+    body.skin = Skin {
+        bones: 2,
+        offsets: (0..=6).collect(),
+        influences: (0..6)
+            .map(|i| Influence {
+                bone: BoneId(i / 3),
+                weight: 1.,
+            })
+            .collect(),
+    };
+    let sleeve = plane([
+        DVec3::new(0.10, 0.73, 0.0199),
+        DVec3::new(0.12, 0.73, 0.0201),
+        DVec3::new(0.11, 0.75, 0.008),
+    ]);
+    let stop = AtomicBool::new(false);
+    let bind = |distance_m, pinned: &std::collections::BTreeMap<usize, ad_motion::Weights>| {
+        transfer_sleeves(
+            &body,
+            &rig,
+            &sleeve,
+            Options {
+                distance_m,
+                limit: 2,
+                pinned,
+                lining: &[],
+            },
+            &stop,
+        )
+        .unwrap()
+        .skin
+    };
+    let pins = [(2, [(BoneId(1), 1.)].into())].into();
+    let skin = bind(0.085, &pins);
+    for i in 0..2 {
+        let w = skin.at(VertexId(i)).unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|v| (v.weight - 0.5).abs() < 0.01));
+        assert!((w[0].weight + w[1].weight - 1.).abs() < 1e-6);
+    }
+    assert_eq!(
+        skin.at(VertexId(2)).unwrap(),
+        [Influence {
+            bone: BoneId(1),
+            weight: 1.
+        }]
+    );
+    let tight = bind(0.020, &pins);
+    for i in 0..2 {
+        assert_eq!(
+            tight.at(VertexId(i)).unwrap(),
+            [Influence {
+                bone: BoneId(i),
+                weight: 1.
+            }]
+        );
+    }
+}

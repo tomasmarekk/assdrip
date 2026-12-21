@@ -20,6 +20,8 @@ import {
   ScanLine,
   Box,
   Shirt,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import { Decimal, Tool, Range } from "./controls";
@@ -164,6 +166,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
   const [mode, choose] = useState<Mode>("translate"),
     [exact, precision] = useState(false);
   const [distance, range] = useState(85);
+  const [advanced, expand] = useState(false);
   const [placement, set] = useState(item.placement);
   const [ease, allow] = useState(3);
   const [automatic, setAutomatic] = useState(true);
@@ -304,17 +307,21 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
       frame = 0;
     const current = () => active && p === prev.current;
     // Never rebind the handles or replace geometry underneath a new drag.
-    function show(data: Float32Array) {
+    function show(data: Float32Array, failure?: string) {
       if (!current()) return;
       if (tool.current?.dragging()) {
-        frame = requestAnimationFrame(() => show(data));
+        frame = requestAnimationFrame(() => show(data, failure));
         return;
       }
-      view.refitted(item.id, data, p);
-      report("Fit updated");
+      view.refitted(item.id, data, failure === undefined ? p : identity);
+      report(failure ?? "Fit updated");
     }
-    const timer = setTimeout(() => {
-      if (!current() || tool.current?.dragging()) return;
+    const timer = setTimeout(function recalc() {
+      if (!current()) return;
+      if (tool.current?.dragging()) {
+        frame = requestAnimationFrame(recalc);
+        return;
+      }
       report("Updating fit…");
       void invoke<ArrayBuffer>("dress_preview", {
         id: item.id,
@@ -323,10 +330,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
         placement: p,
       })
         .then((data) => show(new Float32Array(data)))
-        .catch((e) => {
-          if (!current()) return;
-          report(String(e));
-        });
+        .catch((e) => show(points, String(e)));
     }, 260);
     return () => {
       active = false;
@@ -693,24 +697,45 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
               <p>
                 {kind === "Dress"
                   ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
-                  : cut
-                    ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
-                    : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
+                  : cut?.cut === "sleeves"
+                    ? "Fit & wear blends arm and torso weights at the armholes so the sleeves move with the shoulders."
+                    : cut
+                      ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
+                      : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
               </p>
               {kind !== "Dress" && cut?.cut !== "skirt" && (
                 <>
-                  <Range
-                    label="Weight search (mm)"
-                    min={1}
-                    max={300}
-                    step={1}
-                    value={distance}
-                    change={range}
-                  />
-                  <small>
-                    Increase the search distance for loose panels. A large range
-                    can attach fabric to nearby limbs.
-                  </small>
+                  <Tooltip delay={300}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-expanded={advanced}
+                      onPress={() => expand(!advanced)}
+                    >
+                      Weight search · {distance} mm
+                      {advanced ? <ChevronUp /> : <ChevronDown />}
+                    </Button>
+                    <Tooltip.Content className="tip">
+                      Maximum distance for copying movement from the body. This
+                      leaves the fitted shape in place.
+                    </Tooltip.Content>
+                  </Tooltip>
+                  {advanced && (
+                    <>
+                      <Range
+                        label="Weight search (mm)"
+                        min={1}
+                        max={300}
+                        step={1}
+                        value={distance}
+                        change={range}
+                      />
+                      <small>
+                        Increase the search distance for loose panels. A large
+                        range can attach fabric to nearby limbs.
+                      </small>
+                    </>
+                  )}
                 </>
               )}
               {key === null && (

@@ -1533,11 +1533,105 @@ mod interaction_tests {
                             "{name} walk {frame} · {} crossings · {:.2} mm depth",
                             r.crossings, r.depth_mm
                         );
+                        if cut == pattern::Cut::Sleeves {
+                            assert!(r.depth_mm < 9., "{name} frame {frame}");
+                        }
                     }
                 }
             }
             let undo = workspace.apply(Action::History { id, redo: false }, &stop, &task)?;
             assert_eq!(undo["pieces"][0]["fit"], false);
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a local profile with motion and four textured garments"]
+    fn outfit_workflow() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let models = PathBuf::from(var("ASSDRIP_QA_MODELS")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        let mut ws = Workspace::default();
+        let mut run = |a| ws.apply(a, &stop, &task);
+        run(Action::New {
+            hash: var("ASSDRIP_QA_HASH")?,
+            name: "Jelena".into(),
+        })?;
+        let looks = [
+            ("revice_camo_jeans", "Camo jeans"),
+            ("jacket", "Jacket"),
+            ("long_hoodie", "Long hoodie"),
+            ("oversized_sweater", "Oversized sweater"),
+        ];
+        for (index, (file, label)) in looks.into_iter().enumerate() {
+            let state = run(Action::Add {
+                path: models.join(format!("{file}.glb")),
+            })?;
+            let id = state["pieces"][index]["id"].as_str().unwrap().to_string();
+            run(Action::Rename {
+                id: id.clone(),
+                name: label.into(),
+            })?;
+            let (cut, low, high) = if index == 0 {
+                (pattern::Cut::Legs, 0.052, 0.57)
+            } else {
+                (pattern::Cut::Sleeves, 0.465, 0.852)
+            };
+            let state = run(Action::Tailor {
+                id: id.clone(),
+                revision: 0,
+                placement: Placement::default(),
+                dress: false,
+                hem: None,
+                distance: 85.,
+                ease: Some(3.),
+                pattern: Some(pattern::Pattern {
+                    cut,
+                    low,
+                    high,
+                    cuff: 0.58,
+                }),
+            })?;
+            println!("{file} {}", state["message"]);
+            assert_eq!(state["pieces"][index]["weighted"], true);
+            if index != 0 {
+                run(Action::SaveOutfit { name: label.into() })?;
+                run(Action::Show { id, visible: false })?;
+            }
+        }
+        let worn = run(Action::Wear {
+            name: looks[1].1.into(),
+        })?;
+        let saved = run(Action::Save {
+            folder: Some(output),
+        })?;
+        let mut w = Wardrobe::open(Path::new(saved["saved"].as_str().unwrap()))?;
+        assert_eq!(w.visible_layers(), [0, 1]);
+        assert_eq!(w.outfits.len(), 3);
+        assert!(w.clip.is_some());
+        assert_eq!(saved["clip"], worn["clip"]);
+        for (i, (_, name)) in looks.into_iter().enumerate().skip(1) {
+            w.wear(name)?;
+            let layers = w.visible_layers();
+            assert_eq!(layers, [0, i]);
+            let meshes = layering::outfit(&w, &layers, &stop)?;
+            assert_eq!(meshes.len(), 2);
+            for m in &meshes {
+                ad_interchange::validate_mesh(m)?;
+            }
+            let mut scanner =
+                ad_geometry::contact::Scanner::new(&meshes[0], &meshes[1], 0.003, &stop)
+                    .map_err(author::failure)?;
+            let report = scanner
+                .measure(
+                    meshes[0].positions.clone(),
+                    meshes[1].positions.clone(),
+                    &stop,
+                )
+                .map_err(author::failure)?;
+            println!("{name} · {} crossings with jeans", report.crossings);
         }
         Ok(())
     }

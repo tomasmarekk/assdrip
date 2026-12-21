@@ -33,6 +33,7 @@ pub enum Operation {
     },
     Registered {
         distance_mm: f64,
+        sleeves: bool,
     },
 }
 struct Request {
@@ -343,9 +344,12 @@ impl Request {
                 crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?
             }
             op @ (Operation::Transfer { .. } | Operation::Registered { .. }) => {
-                let (distance_mm, pin, registered) = match op {
-                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, false),
-                    Operation::Registered { distance_mm } => (distance_mm, vec![], true),
+                let (distance_mm, pin, registered, sleeves) = match op {
+                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, false, false),
+                    Operation::Registered {
+                        distance_mm,
+                        sleeves,
+                    } => (distance_mm, vec![], true, sleeves),
                     _ => unreachable!(),
                 };
                 let mut pinned = std::collections::BTreeMap::new();
@@ -364,12 +368,14 @@ impl Request {
                     pinned: &pinned,
                 };
                 let limit = options.limit;
-                let transfer = if registered {
-                    ad_motion::transfer_registered
+                let tx = if sleeves {
+                    ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, options, stop)
+                } else if registered {
+                    ad_motion::transfer_registered(&profile.body, &mesh, options, stop)
                 } else {
-                    ad_motion::transfer
-                };
-                let tx = transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
+                    ad_motion::transfer(&profile.body, &mesh, options, stop)
+                }
+                .map_err(failure)?;
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
                 let summary = format!(
                     "{} vertices · {} interpolated · {} linked · {} pinned · {} lost over 2% weight. Check motion before export.",
@@ -779,6 +785,7 @@ pub(super) fn tailor(
                 Some(profile),
                 Operation::Registered {
                     distance_mm: distance,
+                    sleeves: pattern.cut == crate::studio::pattern::Cut::Sleeves,
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));

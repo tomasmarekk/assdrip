@@ -2,6 +2,7 @@
 //! islands. Coincident points on separate panels never create graph edges.
 pub mod paint;
 pub mod pose;
+mod sleeves;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_geometry::{Failure, Hit, Result, Surface, Topology, check, components, normals, solve};
 use std::{
@@ -170,7 +171,7 @@ pub fn transfer(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, false, stop)
+    transfer_impl(body, garment, options, false, None, stop)
 }
 
 /// A registered garment may contain isolated, reversed lining and trim.
@@ -182,7 +183,19 @@ pub fn transfer_registered(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, true, stop)
+    transfer_impl(body, garment, options, true, None, stop)
+}
+
+/// Bind an aligned sleeved garment to both surfaces of the armhole. Falls
+/// back to registered transfer on rigs without identifiable arm influences.
+pub fn transfer_sleeves(
+    body: &Mesh,
+    rig: &ad_domain::Skeleton,
+    garment: &Mesh,
+    options: Options<'_>,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
+    transfer_impl(body, garment, options, true, Some(rig), stop)
 }
 
 fn transfer_impl(
@@ -190,6 +203,7 @@ fn transfer_impl(
     garment: &Mesh,
     options: Options<'_>,
     registered: bool,
+    sleeves: Option<&ad_domain::Skeleton>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
     let surface = Surface::build(body, stop)?;
@@ -279,6 +293,11 @@ fn transfer_impl(
         }
     }
     interpolate(&graph.adjacent, &mut weights, stop)?;
+    if let Some(rig) = sleeves
+        && options.lining.is_empty()
+    {
+        sleeves::blend(body, rig, garment, &options, &mut weights, stop)?;
+    }
     let mut loss = vec![];
     let mut skin = Skin {
         bones: body.skin.bones,
