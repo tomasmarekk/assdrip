@@ -160,20 +160,36 @@ function fabricLinks(
   // Also couple coincident cuts from source meshes that duplicate points
   // at UV seams. A deliberately painted boundary must remain independent.
   const weld = new Map<string, number>();
+  const seams = new Map<number, number[]>();
   for (let id = 0; id < rep.length; id++) {
     if (!mask[id] || rep[id] < 0) continue;
     const i = rep[id] * 12;
     const key = [verts[i], verts[i + 1], verts[i + 2]]
       .map((u) => Math.round(u * 10000))
       .join("/");
-    const other = weld.get(key);
-    if (other === undefined) weld.set(key, id);
-    else if (mask[other] === mask[id]) link(other, id, 1);
+    const group = key + "/" + mask[id];
+    const other = weld.get(group);
+    if (other === undefined) weld.set(group, id);
+    else {
+      link(other, id, 1);
+      const points = seams.get(other) ?? [other * 3];
+      points.push(id * 3);
+      seams.set(other, points);
+    }
   }
-  return new Float32Array(pairs);
+  const joins: number[] = [];
+  for (const points of seams.values()) {
+    joins.push(points.length);
+    for (const p of points) joins.push(p);
+  }
+  return { pairs: new Float32Array(pairs), joins: new Uint32Array(joins) };
 }
 
-function solveLinks(pairs: Float32Array, world: Float32Array) {
+function solveLinks(
+  pairs: Float32Array,
+  world: Float32Array,
+  stretch = 0,
+) {
   for (let i = 0; i < pairs.length; i += 5) {
     const a = pairs[i],
       b = pairs[i + 1];
@@ -182,7 +198,9 @@ function solveLinks(pairs: Float32Array, world: Float32Array) {
       z = world[a + 2] - world[b + 2];
     const length = Math.sqrt(x * x + y * y + z * z);
     if (length < 1e-8) continue;
-    const relative = 1 - pairs[i + 2] / length;
+    const rest = pairs[i + 2];
+    if (stretch && length <= stretch * rest) continue;
+    const relative = 1 - (stretch || 1) * rest / length;
     const u = pairs[i + 3] * relative,
       v = pairs[i + 4] * relative;
     world[a] -= u * x;
@@ -283,7 +301,7 @@ export function fabricMotion(
     if (mask[id]) render.push(i);
     rep[id] = i;
   }
-  const pairs = fabricLinks(verts, indices, mask, rep);
+  const { pairs, joins } = fabricLinks(verts, indices, mask, rep);
   const involved = new Set<number>(render.map((i) => verts[12 * i + 10] * 3));
   for (let i = 0; i < pairs.length; i += 5) {
     involved.add(pairs[i]);
@@ -374,21 +392,35 @@ export function fabricMotion(
     }
     if (grid) {
       grid.smooth(local, spread);
+      // Smoothing can push a fold back into the body. Project again in
+      // world space, then distribute local pulls over the panel. Only
+      // taut edges need this second solve. Leave slack folds untouched.
       for (const p of particles) {
-        // Interpolating a moving fold with its neighbours can put it
-        // inside the body again. Project the displayed point before
-        // limiting travel. Keep the integrated velocity and pins intact.
-        if (body && mask[p / 3]) {
-          for (let j = p; j < p + 3; j++) world[j] = target[j] + spread[j];
-          body.pushOut(world, p);
-          for (let j = p; j < p + 3; j++) spread[j] = world[j] - target[j];
-        }
+        for (let j = p; j < p + 3; j++)
+          world[j] = target[j] + (mask[p / 3] ? spread[j] : 0);
+        if (body && mask[p / 3]) body.pushOut(world, p);
+      }
+      for (let it = 0; it < 3; ++it) solveLinks(pairs, world, 1.2);
+      for (const p of particles) {
+        for (let j = p; j < p + 3; j++) spread[j] = world[j] - target[j];
         const limit = (0.105 * mask[p / 3]) / 255;
         const len = Math.sqrt(
           spread[p] ** 2 + spread[p + 1] ** 2 + spread[p + 2] ** 2,
         );
         if (len > limit)
           for (let k = p; k < p + 3; k++) spread[k] *= limit / len;
+      }
+      // A contact can move the two sides of a UV seam differently.
+      // Share the final offset only within equal-weight stitch groups.
+      for (let i = 0; i < joins.length; ) {
+        const count = joins[i++];
+        for (let axis = 0; axis < 3; axis++) {
+          let sum = 0;
+          for (let j = 0; j < count; j++) sum += spread[joins[i + j] + axis];
+          const value = sum / count;
+          for (let j = 0; j < count; j++) spread[joins[i + j] + axis] = value;
+        }
+        i += count;
       }
     }
     const display = grid ? spread : local;
@@ -410,6 +442,7 @@ export function fabricMotion(
       (grid?.bytes ?? 0) +
       6 * anchor.byteLength +
       pairs.byteLength +
+      joins.byteLength +
       particles.byteLength +
       rep.byteLength +
       result.byteLength +

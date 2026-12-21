@@ -133,6 +133,32 @@ test("an isolated contact survives smoothing across a loose panel", () => {
   assert.deepEqual([...motion.result.slice(0, 6)], new Array(6).fill(0));
 });
 
+test("a local contact lifts the adjacent hem without splitting a short edge", () => {
+  const { data, table, pose } = ribbon();
+  for (let i = 0; i < 4; i++) {
+    data[12 * i] = (i % 2) * 0.004;
+    data[12 * i + 1] = -Math.floor(i / 2) * 0.03;
+  }
+  const motion = fabricMotion(
+    data.slice(0, 48),
+    table,
+    new Uint8Array([0, 0, 255, 255]),
+    new Uint32Array([0, 2, 1, 1, 2, 3]),
+  );
+  const contact = {
+    pushOut(world, p) {
+      if (p === 6) world[8] = 0.018;
+    },
+  };
+  motion.advance(pose, 1 / 60, contact);
+  motion.advance(pose, 1 / 60, contact);
+  const a = motion.result;
+  assert.ok(a[8] > 0.014 && a[11] > 0.009);
+  const width = Math.hypot(a[6] - a[9] - 0.004, a[7] - a[10], a[8] - a[11]);
+  assert.ok(width < 0.005);
+  assert.deepEqual([...a.slice(0, 6)], new Array(6).fill(0));
+});
+
 test("coincident independent cuts move together even on different triangulations", () => {
   const { data, table, mask, indices, pose } = ribbon();
   const cut = new Float32Array([...data, ...data.slice(24)]);
