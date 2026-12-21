@@ -1037,6 +1037,12 @@ small {
   padding: 7px;
   gap: 7px;
 }
+.removalSummary {
+  overflow-wrap: anywhere;
+}
+.removalSummary .row {
+  justify-content: flex-end;
+}
 .layer .grow strong {
   font-size: 12px;
 }

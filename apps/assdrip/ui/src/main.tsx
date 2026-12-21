@@ -151,7 +151,9 @@ function App() {
     if (!id) return true;
     return run({ type: "endBrush", id, discard }, refs.current.view);
   }
+  const [focusBrush, setFocusBrush] = useState(true);
   function openBrush(id: string) {
+    setFocusBrush(true);
     void run({ type: "beginBrush", id });
   }
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -673,6 +675,17 @@ function App() {
   const victim = items[removeIndex];
   const affected =
     data?.outfits.filter((o) => o.layers.includes(removeIndex)) ?? [];
+  const dropped = affected.filter(({ layers }) => {
+    const rest = layers.filter((i) => i !== removeIndex);
+    return (
+      rest.length < 2 ||
+      data?.outfits.some(
+        (o) =>
+          o.layers.length === rest.length &&
+          o.layers.every((v, i) => v === rest[i]),
+      )
+    );
+  });
   const currentOutfit = data?.outfits[worn(data)];
   const shown = items
     .slice()
@@ -957,7 +970,9 @@ function App() {
                   >
                     <LayerThumb piece={p} view={view} ready={!busy} />
                     <span className="grow">
-                      <strong title={p.name}>{p.name}</strong>
+                      <strong title={p.name}>
+                        {p.name.replace(/^(.+) · (Left|Right)$/, "$2 · $1")}
+                      </strong>
                       <small>
                         {fitting && selected === p.id
                           ? "In setup"
@@ -1307,6 +1322,13 @@ function App() {
                   item={item}
                   view={view}
                   enabled={!busy && !panel}
+                  focus={focusBrush && !isolated}
+                  toggleFocus={
+                    !isolated &&
+                    items.some((p) => p.visible && p.id !== item.id)
+                      ? () => setFocusBrush(!focusBrush)
+                      : undefined
+                  }
                   close={(discard) => void closeBrush(discard)}
                   run={run}
                   profile={data?.profile}
@@ -1566,25 +1588,42 @@ function App() {
           )}
           {panel === "remove" && victim && (
             <>
-              <p>
-                Remove {victim.name} from this wardrobe? The original file stays
-                in place.
-              </p>
-              {affected.length > 0 && (
+              <div className="stack removalSummary">
                 <p>
-                  This also removes the following combinations from this
-                  wardrobe. The other garments stay available.
+                  Remove <strong>{victim.name}</strong> from this wardrobe? The
+                  original file stays in place.
                 </p>
-              )}
-              {affected.map((o) => (
-                <strong key={o.name}>{o.name}</strong>
-              ))}
-              <Button
-                variant="danger"
-                onPress={() => void run({ type: "remove", id: victim.id })}
-              >
-                Remove
-              </Button>
+                {affected.length > dropped.length && (
+                  <p>
+                    These outfits will still be available without this layer.{" "}
+                    <strong>
+                      {affected
+                        .filter((o) => !dropped.includes(o))
+                        .map((o) => o.name)
+                        .join(", ")}
+                    </strong>
+                  </p>
+                )}
+                {dropped.length > 0 && (
+                  <p>
+                    These combinations would have fewer than two garments or
+                    duplicate another outfit and will be removed.{" "}
+                    <strong>{dropped.map((o) => o.name).join(", ")}</strong>
+                  </p>
+                )}
+                <div className="row end">
+                  <Button variant="ghost" onPress={() => show(null)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    variant="danger"
+                    isDisabled={!!busy}
+                    onPress={() => void run({ type: "remove", id: victim.id })}
+                  >
+                    Remove garment
+                  </Button>
+                </div>
+              </div>
             </>
           )}
           {(panel === "creator" || panel === "fitPreset") && (

@@ -58,6 +58,8 @@ The mask stays with the layer when saved. Hiding that layer turns its mask off. 
 
 ## Brush edits
 
+The brush starts with the selected garment and the body so you can reach every fold. **Show other layers** brings back the surrounding garments in their individual fits. Layer spacing returns on exit.
+
 **Undo** and **Redo** in the brush panel are local to the current session. **Discard** restores the garment and the previous history. **Done** groups all changes into one step for the main Undo and Redo controls. Finish or discard before switching layers.
 
 Click the brush beside **Inspector** to work on the visible surface of the selected garment in Reference. Use **F** to frame the garment and Alt + drag to orbit. Move pulls a patch along the view plane. Inflate and Deflate use millimetres along the surface normal. Smooth evens out the shape. Freeze protects points from further strokes and shows them in cyan. Unfreeze removes that protection.
@@ -99,7 +101,7 @@ The first garment in **Layers** sits on the outside. New imports appear first. D
 
 ## Save outfits
 
-Use the eye icons to choose what the character wears. **Show only** isolates one garment. The arrows beside it change layer order. With two or more visible garments, open **Outfits**, enter a name and choose **Save combination**. Click **Wear** to recall the selection. The outfit refers to the current garments, so edits carry through to every combination. Removing a garment also removes combinations that need it. Wardrobes with outfits but no embedded preview use format 2, readable since Studio 0.2.7.
+Use the eye icons to choose what the character wears. **Show only** isolates one garment. The arrows beside it change layer order. With two or more visible garments, open **Outfits**, enter a name and choose **Save combination**. Click **Wear** to recall the selection. The outfit refers to the current garments, so edits carry through to every combination. Removing a garment keeps every outfit that still has at least two distinct pieces. If the remaining selection matches an existing outfit, Studio keeps that outfit’s original name. Review the affected names before confirming. Wardrobes with outfits but no embedded preview use format 2, readable since Studio 0.2.7.
 
 Use **Change body** to try the wardrobe on another imported body or a new preset. **Save & continue** keeps the original fit. Save the new version in a different folder. **New character** starts with an empty wardrobe.
 

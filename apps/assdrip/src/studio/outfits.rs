@@ -79,9 +79,20 @@ impl Wardrobe {
             .position(|p| p.id == id)
             .ok_or_else(|| invalid("Select a garment."))?;
         self.pieces.remove(i);
+        // Keep usable combinations and prefer the existing name if the
+        // shortened outfit would duplicate one that was not edited.
+        let unaffected = self
+            .outfits
+            .iter()
+            .filter(|o| !o.layers.contains(&i))
+            .map(|o| o.layers.clone())
+            .collect::<std::collections::BTreeSet<_>>();
         self.outfits.retain_mut(|outfit| {
             if outfit.layers.contains(&i) {
-                return false;
+                outfit.layers.retain(|&j| j != i);
+                if outfit.layers.len() < 2 || unaffected.contains(&outfit.layers) {
+                    return false;
+                }
             }
             for index in &mut outfit.layers {
                 if *index > i {
@@ -141,6 +152,34 @@ impl Wardrobe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removal_keeps_valid_combinations_and_preserves_existing_names() -> Result<()> {
+        let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/fixed/data/vest.obj");
+        let mut w = Wardrobe::default();
+        for _ in 0..4 {
+            w.add(Scene::import(&vest, None)?)?;
+        }
+        for (name, layers) in [
+            ("Full", vec![0, 1, 2, 3]),
+            ("With belt", vec![0, 1, 2]),
+            ("Original", vec![0, 2]),
+            ("Pair", vec![1, 2]),
+        ] {
+            w.insert_outfit(Outfit {
+                name: name.into(),
+                layers,
+            })?;
+        }
+        w.remove_layer(&w.pieces[1].id.clone())?;
+        assert_eq!(w.outfits.len(), 2);
+        w.wear("Full")?;
+        assert_eq!(w.visible_layers(), [0, 1, 2]);
+        w.wear("Original")?;
+        assert_eq!(w.visible_layers(), [0, 1]);
+        Ok(())
+    }
+
     #[test]
     fn named_outfits_track_layer_identity_across_reorder_removal_and_save() -> Result<()> {
         let vest = Path::new(env!("CARGO_MANIFEST_DIR"))

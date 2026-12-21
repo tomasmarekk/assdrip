@@ -81,6 +81,8 @@ export function BrushPanel({
   enabled,
   run,
   close,
+  focus,
+  toggleFocus,
 }: {
   item: Piece;
   profile?: Profile | null;
@@ -88,6 +90,8 @@ export function BrushPanel({
   enabled: boolean;
   run: (a: Action) => void;
   close: (discard?: boolean) => void;
+  focus: boolean;
+  toggleFocus?: () => void;
 }) {
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
@@ -159,8 +163,8 @@ export function BrushPanel({
     );
   useEffect(() => {
     if (!enabled || !view || !item.visible) return;
-    return view.brush(item, opts, run, close, inspect);
-  }, [view, item, opts, enabled]);
+    return view.brush(item, opts, run, close, inspect, focus);
+  }, [view, item, opts, enabled, focus]);
   const buttons = (list: string[][]) => (
     <div className="row tabs">
       {list.map(([tool, label]) => (
@@ -220,6 +224,16 @@ export function BrushPanel({
           Discard
         </Button>
       </div>
+      {toggleFocus && (
+        <Button
+          variant="tertiary"
+          size="sm"
+          isDisabled={!enabled}
+          onPress={toggleFocus}
+        >
+          {focus ? "Show other layers" : "Hide other layers"}
+        </Button>
+      )}
       <div className="row gap">
         {["Sculpt", "Weights", "Fabric"].map((tab) => (
           <Button

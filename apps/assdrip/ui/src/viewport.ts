@@ -267,14 +267,14 @@ export class Viewport {
       points,
       accessory,
     };
-    this.stack(this.synced, true);
+    this.stack(this.synced);
   }
   endSetup() {
     if (!this.setupLayer) return;
     this.setupLayer = undefined;
     this.stack(this.synced);
   }
-  private stack(pieces: Piece[], retain = false) {
+  private stack(pieces: Piece[]) {
     const draft = this.setupLayer;
     const order = pieces
       .filter((p) => p.visible && (p.fit || p.id === draft?.id))
@@ -284,14 +284,16 @@ export class Viewport {
     this.stackKey = key;
     this.barriers.clear();
     const request = ++this.stackRequest;
-    // A settings-only edit can retain the previous spacing while the
-    // worker computes the replacement on the same vertices.
-    if (!retain || order.length < 2)
-      for (const l of this.layers.values()) {
-        const a = l.mesh.geometry.getAttribute("stackOffset");
-        a.array.fill(0);
-        a.needsUpdate = true;
-      }
+    // Offsets belong to the geometry, not its index in the layer list.
+    // Keep that surface on screen until the fresh solve arrives. Removed,
+    // unfitted and solo pieces must not inherit an old stack.
+    const active = new Set(order.map(([id]) => id));
+    for (const [id, l] of this.layers) {
+      if (id === "body" || (active.size >= 2 && active.has(id))) continue;
+      const a = l.mesh.geometry.getAttribute("stackOffset");
+      a.array.fill(0);
+      a.needsUpdate = true;
+    }
     if (!this.profile || order.length < 2) {
       this.onSpacing?.(false);
       return;
@@ -533,6 +535,21 @@ export class Viewport {
         next.dispose(before?.textures);
         return;
       }
+      // A new revision after a brush stroke rebuilds the vertex buffer.
+      // Carry spacing only when the rendered point mapping is identical.
+      if (before && p?.fit) {
+        const old = before.mesh.geometry,
+          fresh = next.mesh.geometry;
+        const ids = old.getAttribute("point").array,
+          incoming = fresh.getAttribute("point").array;
+        if (
+          ids.length === incoming.length &&
+          ids.every((id, i) => id === incoming[i])
+        )
+          fresh
+            .getAttribute("stackOffset")
+            .array.set(old.getAttribute("stackOffset").array);
+      }
       before?.dispose(next.textures);
       next.mesh.visible = p?.visible ?? this.visibility;
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
@@ -578,7 +595,7 @@ export class Viewport {
             this.fitGeometry))
     )
       this.setupLayer = undefined;
-    this.stack(state.pieces, !!propertyEdit && !changed);
+    this.stack(state.pieces);
     if (changed || initial) this.frame();
     this.draw = true;
   }
@@ -954,8 +971,19 @@ export class Viewport {
     run: (a: Action) => void,
     close: () => void,
     inspect: (rows: [number, number][]) => void,
+    focus: boolean,
   ) {
     if (!this.time.reference) this.seek(null);
+    // Paint on the underlying surface without the unspaced shirt blocking
+    // the jacket. Restrict picking to exactly the layers shown while editing.
+    const hidden = this.synced.filter(
+      (p) =>
+        focus &&
+        p.id !== item.id &&
+        p.visible &&
+        this.layers.get(p.id)?.mesh.visible,
+    );
+    for (const p of hidden) this.layers.get(p.id)!.mesh.visible = false;
     const cleanup = paintSurface(
       this.canvas,
       this.camera,
@@ -967,13 +995,23 @@ export class Viewport {
       () => (this.draw = true),
       inspect,
     );
-    this.exitBrush = close;
-    this.pose.separate.value = false;
-    return () => {
+    const restore = () => {
+      if (!this.exitBrush) return;
       this.exitBrush = undefined;
+      for (const p of hidden) {
+        const mesh = this.layers.get(p.id)?.mesh;
+        if (mesh)
+          mesh.visible = this.synced.some((v) => v.id === p.id && v.visible);
+      }
       this.pose.separate.value = this.separate;
       cleanup();
     };
+    this.exitBrush = () => {
+      restore();
+      close();
+    };
+    this.pose.separate.value = false;
+    return restore;
   }
   private fabricCurrent = false;
   resetFabric() {

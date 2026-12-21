@@ -332,15 +332,118 @@ fn fit_collar(
     Ok(())
 }
 
+// Only immutable layers below the first edit can be reused. Tucking and
+// collar bands act in the reverse direction, so a change to either side
+// of one of these interactions invalidates the entire prefix.
+#[derive(Default)]
+pub(super) struct StackPreview {
+    profile: std::sync::Weak<Profile>,
+    prefix: Vec<Previous>,
+    reverse_above: bool,
+}
+struct Previous {
+    source: std::sync::Weak<Mesh>,
+    settings: Layering,
+    frozen: BTreeSet<usize>,
+    positions: Option<Vec<DVec3>>,
+}
+fn reverse(settings: Layering) -> bool {
+    settings.enabled && (settings.tuck_in || settings.under_collar)
+}
+impl StackPreview {
+    fn reusable(&self, profile: &Arc<Profile>, layers: &[Layer]) -> usize {
+        if self.reverse_above || !self.profile.ptr_eq(&Arc::downgrade(profile)) {
+            return 0;
+        }
+        let count = self
+            .prefix
+            .iter()
+            .zip(layers)
+            .take_while(|(old, layer)| {
+                old.source.ptr_eq(&Arc::downgrade(&layer.source))
+                    && old.settings == layer.settings
+                    && old.frozen == layer.frozen
+            })
+            .count();
+        if self.prefix[count..].iter().any(|l| reverse(l.settings))
+            || layers[count..].iter().any(|l| reverse(l.settings))
+        {
+            return 0;
+        }
+        count
+    }
+    fn compute(
+        &mut self,
+        profile: &Arc<Profile>,
+        layers: &[Layer],
+        stop: &AtomicBool,
+    ) -> Result<Vec<Arc<Mesh>>> {
+        let n = self.reusable(profile, layers);
+        let meshes = resolve(profile, layers, stop, &self.prefix[..n])?;
+        // Never retain full garments, textures or a previous character.
+        let mut budget = 64 * 1024 * 1024;
+        let mut next = Vec::new();
+        for (layer, mesh) in layers.iter().zip(&meshes) {
+            let changed = !Arc::ptr_eq(mesh, &layer.source);
+            let bytes = if changed {
+                std::mem::size_of_val(mesh.positions.as_slice())
+            } else {
+                0
+            } + layer.frozen.len() * 32;
+            if bytes > budget {
+                break;
+            }
+            budget -= bytes;
+            next.push(Previous {
+                source: Arc::downgrade(&layer.source),
+                settings: layer.settings,
+                frozen: layer.frozen.clone(),
+                positions: changed.then(|| mesh.positions.clone()),
+            });
+        }
+        self.profile = Arc::downgrade(profile);
+        self.reverse_above = layers[next.len()..].iter().any(|l| reverse(l.settings));
+        self.prefix = next;
+        Ok(meshes)
+    }
+}
+
 fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<Arc<Mesh>>> {
+    let mut meshes = resolve(profile, layers, stop, &[])?;
+    // Only the export path needs tangent space. The IPC preview consumes
+    // positions only and renders the original material attributes.
+    for (layer, mesh) in layers.iter().zip(&mut meshes) {
+        if let Some(changed) = Arc::get_mut(mesh) {
+            ad_import::refresh_basis(&layer.source, changed)?;
+            ad_interchange::validate_mesh(changed)?;
+        }
+    }
+    Ok(meshes)
+}
+
+fn resolve(
+    profile: &Profile,
+    layers: &[Layer],
+    stop: &AtomicBool,
+    prefix: &[Previous],
+) -> Result<Vec<Arc<Mesh>>> {
+    ad_geometry::check(stop).map_err(author::failure)?;
     let mut meshes = layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>();
+    for (mesh, previous) in meshes.iter_mut().zip(prefix) {
+        if let Some(positions) = &previous.positions {
+            Arc::make_mut(mesh).positions.clone_from(positions);
+        }
+    }
+    if prefix.len() == layers.len() {
+        return Ok(meshes);
+    }
     if layers.iter().filter(|l| l.settings.enabled).count() < 2 {
         return Ok(meshes);
     }
     let body = Surface::build(&profile.body, stop).map_err(author::failure)?;
     // A close-fitting outer layer can tuck the cloth below it first.
     // The usual inside-out pass then resolves residual overlap in order.
-    for outer in (1..meshes.len()).rev() {
+    for outer in (prefix.len().max(1)..meshes.len()).rev() {
         let top = layers[outer].settings;
         if !(top.enabled && top.tuck_in) {
             continue;
@@ -361,16 +464,25 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
             }
         }
     }
-    fit_collar(profile, layers, &mut meshes, stop)?;
+    if prefix.is_empty() {
+        fit_collar(profile, layers, &mut meshes, stop)?;
+    }
     for inner in 0..meshes.len() - 1 {
         let base = layers[inner].settings;
         if !(base.enabled && base.push_out) {
             continue;
         }
-        let (below, above) = meshes.split_at_mut(inner + 1);
+        let first = prefix.len().max(inner + 1);
+        if !layers[first..]
+            .iter()
+            .any(|l| l.settings.enabled && l.settings.outward > 0)
+        {
+            continue;
+        }
+        let (below, above) = meshes.split_at_mut(first);
         let obstacle = Obstacle::new(&below[inner], stop)?;
         let surface = &obstacle.surface;
-        for (layer, mesh) in layers[inner + 1..].iter().zip(above) {
+        for (layer, mesh) in layers[first..].iter().zip(above) {
             let top = layer.settings;
             if !top.enabled || top.outward == 0 {
                 continue;
@@ -437,12 +549,6 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
                 }
             }
             *mesh = best;
-        }
-    }
-    for (layer, mesh) in layers.iter().zip(&mut meshes) {
-        if let Some(changed) = Arc::get_mut(mesh) {
-            ad_import::refresh_basis(&layer.source, changed)?;
-            ad_interchange::validate_mesh(changed)?;
         }
     }
     Ok(meshes)
@@ -564,7 +670,12 @@ async fn preview(
             }
             (profile, layers)
         };
-        let solved = solve(&profile, &layers, &state.stop).map_err(|e| e.detail)?;
+        let solved = state
+            .stack
+            .lock()
+            .map_err(|_| "Please restart the editor.")?
+            .compute(&profile, &layers, &state.stop)
+            .map_err(|e| e.detail)?;
         let mut bytes = Vec::new();
         for (l, mesh) in layers.iter().zip(solved) {
             bytes.extend_from_slice(&(mesh.positions.len() as u32).to_le_bytes());
@@ -859,6 +970,130 @@ mod tests {
                     }
                 }
                 assert_eq!(crosses, [0, 0]);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cached_spacing_tracks_lower_edits_and_reverse_pressure() -> Result<()> {
+        let w = pair()?;
+        let profile = w.profile.as_ref().unwrap();
+        let mut layers = w
+            .pieces
+            .iter()
+            .map(Layer::new)
+            .collect::<Result<Vec<_>>>()?;
+        let stop = AtomicBool::new(false);
+        let mut preview = StackPreview::default();
+        let check = |preview: &mut StackPreview, layers: &[Layer], n| -> Result<()> {
+            assert_eq!(preview.reusable(profile, layers), n);
+            let fresh = solve(profile, layers, &stop)?;
+            let cached = preview.compute(profile, layers, &stop)?;
+            for (p, q) in fresh.iter().zip(&cached) {
+                assert_eq!(p.positions, q.positions);
+            }
+            Ok(())
+        };
+        check(&mut preview, &layers, 0)?;
+        check(&mut preview, &layers, 2)?;
+        layers[1].frozen.insert(0);
+        check(&mut preview, &layers, 1)?;
+        layers[1].settings.tuck_in = true;
+        check(&mut preview, &layers, 0)?;
+        check(&mut preview, &layers, 2)?;
+        layers[1].settings.tuck_in = false;
+        check(&mut preview, &layers, 0)?;
+        layers[1].settings.under_collar = true;
+        check(&mut preview, &layers, 0)?;
+        check(&mut preview, &layers[..1], 0)?;
+        layers[1].settings.under_collar = false;
+        check(&mut preview, &layers, 1)?;
+        layers.swap(0, 1);
+        check(&mut preview, &layers, 0)?;
+        layers[0].settings.thickness_mm = 12;
+        check(&mut preview, &layers, 0)?;
+        layers[1].source = Arc::new((*layers[1].source).clone());
+        check(&mut preview, &layers, 1)?;
+        let other = pair()?;
+        assert_eq!(
+            preview.reusable(other.profile.as_ref().unwrap(), &layers),
+            0
+        );
+        assert!(
+            preview
+                .compute(profile, &layers, &AtomicBool::new(true))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "needs a private fitted wardrobe with at least two garments"]
+    fn measure_stack_preview() -> Result<()> {
+        let path = std::env::var_os("ASSDRIP_QA_WARDROBE")
+            .ok_or_else(|| invalid("ASSDRIP_QA_WARDROBE"))?;
+        let read = std::time::Instant::now();
+        let w = Wardrobe::open(Path::new(&path))?;
+        println!("Open wardrobe {:?}", read.elapsed());
+        let profile = w.profile.as_ref().unwrap();
+        let layers = w
+            .pieces
+            .iter()
+            .filter(|p| p.visible)
+            .map(Layer::new)
+            .collect::<Result<Vec<_>>>()?;
+        assert!(layers.len() >= 2);
+        let stop = AtomicBool::new(false);
+        let start = std::time::Instant::now();
+        let expected = solve(profile, &layers, &stop)?;
+        println!("Full outfit with tangents {:?}", start.elapsed());
+        let mut cache = StackPreview::default();
+        for scenario in ["cold", "unchanged", "last layer"] {
+            if scenario == "last layer" {
+                cache.prefix.pop();
+            }
+            let start = std::time::Instant::now();
+            let preview = cache.compute(profile, &layers, &stop)?;
+            println!("Preview {scenario} {:?}", start.elapsed());
+            for (p, q) in preview.iter().zip(&expected) {
+                assert_eq!(p.positions, q.positions);
+            }
+        }
+        for (l, mesh) in layers.iter().zip(&expected) {
+            let max = l
+                .source
+                .positions
+                .iter()
+                .zip(&mesh.positions)
+                .map(|(p, q)| p.distance(*q))
+                .fold(0., f64::max);
+            println!("{} vertices, max {max:.6}m", mesh.positions.len());
+        }
+        if let Some(dir) = std::env::var_os("ASSDRIP_QA_PACKETS") {
+            let dir = PathBuf::from(dir);
+            std::fs::create_dir(&dir)?;
+            let mut wardrobe = w;
+            let ids = wardrobe.visible_layers();
+            for (i, ((layer, mesh), index)) in layers.iter().zip(&expected).zip(ids).enumerate() {
+                let piece = &mut wardrobe.pieces[index];
+                let id = piece.id.clone();
+                if std::env::var("ASSDRIP_QA_HEM").ok().as_deref() == Some(&piece.name) {
+                    crate::brushes::fabric_preset(&mut piece.scene, true)?;
+                    std::fs::write(
+                        dir.join(format!("{i}.mask")),
+                        payload(&wardrobe, &format!("movement:{id}"), None)?,
+                    )?;
+                }
+                std::fs::write(
+                    dir.join(format!("{i}.surf")),
+                    payload(&wardrobe, &id, None)?,
+                )?;
+                let mut offsets = vec![];
+                for (p, q) in mesh.positions.iter().zip(&layer.source.positions) {
+                    offsets.extend_from_slice(bytemuck::bytes_of(&(*p - *q).as_vec3().to_array()));
+                }
+                std::fs::write(dir.join(format!("{i}.stack")), offsets)?;
             }
         }
         Ok(())

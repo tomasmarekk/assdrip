@@ -676,6 +676,57 @@ pub(super) fn motions(
 mod tests {
     use super::*;
     #[test]
+    #[ignore = "Needs a fresh capture and compatible /Game AnimSequence in an isolated studio"]
+    fn import_project_motion() -> Result<()> {
+        let get = |key| std::env::var(key).map_err(invalid);
+        let home = PathBuf::from(get("ASSDRIP_HOME")?);
+        let profile_path = PathBuf::from(get("ASSDRIP_QA_PROFILE")?);
+        let engine = PathBuf::from(get("ASSDRIP_QA_ENGINE")?);
+        let sequence = get("ASSDRIP_QA_SEQUENCE")?;
+        let root = profile_path.ancestors().nth(5).unwrap();
+        assert_eq!(root.parent(), Some(home.join("Studios").as_path()));
+        let library = catalog::library()?;
+        let card = catalog::register(&library, &profile_path, catalog::Origin::Custom)?;
+        let link = library.join(&card.hash).join("studio.json");
+        if !link.try_exists()? {
+            write_json(
+                &link,
+                &json!({
+                    "studio":root.file_name().unwrap().to_string_lossy(),
+                    "installation":engine,"body":card.body_hash,"label":card.name
+                }),
+            )?;
+        }
+        let profile = catalog::reopen(&library, &card)?;
+        let stop = AtomicBool::new(false);
+        let list = motions(&profile, false, &[], &stop)?;
+        assert!(
+            list["available"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(sequence))
+        );
+        assert!(list["imported"].as_array().unwrap().is_empty());
+        let result = motions(&profile, false, &[sequence], &stop)?;
+        assert_eq!(result["failed"], json!([]));
+        assert_eq!(result["imported"].as_array().unwrap().len(), 1);
+        let reopened = catalog::reopen(&library, &card)?;
+        let entries = motion::list(&library, &reopened)?;
+        let entry = entries
+            .iter()
+            .find(|e| e.name.starts_with("Game_"))
+            .unwrap();
+        let clip = ad_interchange::load_clip(&entry.path, &reopened)?;
+        assert!(clip.samples.frames() > 0);
+        println!(
+            "{} reloaded with {} frames",
+            entry.name,
+            clip.samples.frames()
+        );
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Uses a local UE inventory containing standalone Wardrobe Items and an imported character"]
     fn editor_imports_all_wardrobe_items() -> Result<()> {
         let get = |key: &str| {

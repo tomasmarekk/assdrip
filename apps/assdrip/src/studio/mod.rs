@@ -100,6 +100,7 @@ struct Workspace {
 }
 #[derive(Default, Clone)]
 struct Studio {
+    stack: Arc<Mutex<layering::StackPreview>>,
     proximity: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     fitting: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     preview: Arc<live::Preview>,
