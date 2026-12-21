@@ -437,16 +437,17 @@ def cloth_graph(trial, size):
             df.set_node_properties(graph, spring, {
                 "ConstraintVertices":"(" + ",".join(f"(X={a},Y={b})" for a,b,_ in pairs) + ")",
                 "RestLengths":"(" + ",".join(str(d) for _,_,d in pairs) + ")",
-                "VertexSpringExtensionStiffness":"(X=5000,Y=5000)",
-                "VertexSpringCompressionStiffness":"(X=250,Y=250)",
-                "VertexSpringDamping":"(X=5,Y=5)"})
-            # Let the hem travel across the stride while the springs keep
+                "VertexSpringExtensionStiffness":"(X=55,Y=55)",
+                "VertexSpringCompressionStiffness":"(X=1,Y=1)",
+                "VertexSpringDamping":"(X=0.5,Y=0.5)"})
+            # With more links per fold, use soft tension and little resistance
+            # to compression. The hem can travel across the stride while the springs keep
             # its top attached. Independently pinned cords retain their limits.
             df.set_node_properties(graph, "Constraint", {
-                "MaxDistance":'(Low=0,High=35,WeightMap="MaxDistance")'})
+                "MaxDistance":'(Low=0,High=55,WeightMap="MaxDistance")'})
             df.set_node_properties(graph, "Drape", {
-                "AnimDriveStiffness":'(Low=0.54,High=0.32,WeightMap="MaxDistance")',
-                "AnimDriveDamping":'(Low=0.53,High=0.53,WeightMap="MaxDistance")'})
+                "AnimDriveStiffness":'(Low=0.49,High=0.30,WeightMap="MaxDistance")',
+                "AnimDriveDamping":'(Low=0.50,High=0.50,WeightMap="MaxDistance")'})
             unreal.log(f"AssDrip created {len(pairs)} panel springs for {asset.get_name()}")
     return graph
 
@@ -605,7 +606,7 @@ def _result(trial, state, summary, code, message):
     result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
     checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
     checks.update(profile_match="pass",mask="not_run" if "mask" in job else "not_applicable",lod="not_applicable")
-    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.3.4",
+    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.3.5",
                   status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
                   issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])
     bridge._write(output,result)

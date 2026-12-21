@@ -295,7 +295,7 @@ impl Job {
             self.meta.get("fabric").is_none()
                 || matches!(
                     probe["adapter_version"].as_str(),
-                    Some("1.3.0" | "1.3.1" | "1.3.2" | "1.3.3" | "1.3.4")
+                    Some("1.3.0" | "1.3.1" | "1.3.2" | "1.3.3" | "1.3.4" | "1.3.5")
                 ),
             "AD_FABRIC",
             "Movement maps require the AssDripEditor 1.3 plugin",

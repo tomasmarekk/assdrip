@@ -350,7 +350,7 @@ fn stage_checked(
     if !s.layout.movement.is_empty()
         && !matches!(
             probe["adapter_version"].as_str(),
-            Some("1.3.0" | "1.3.1" | "1.3.2" | "1.3.3" | "1.3.4")
+            Some("1.3.0" | "1.3.1" | "1.3.2" | "1.3.3" | "1.3.4" | "1.3.5")
         )
     {
         return Err(Error::new(
@@ -375,7 +375,17 @@ fn stage_checked(
     if sizes.len() > 1
         && !matches!(
             probe["adapter_version"].as_str(),
-            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0" | "1.3.1" | "1.3.2" | "1.3.3" | "1.3.4")
+            Some(
+                "1.1.0"
+                    | "1.1.1"
+                    | "1.2.0"
+                    | "1.3.0"
+                    | "1.3.1"
+                    | "1.3.2"
+                    | "1.3.3"
+                    | "1.3.4"
+                    | "1.3.5"
+            )
         )
     {
         return Err(Error::new(

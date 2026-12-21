@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.3.4"
+                && desc["VersionName"] == "1.3.5"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -281,7 +281,7 @@ fn check_plugin_files(plugins: &Path, package: &Package) -> Result<bool> {
     // Keep studios created by the original 5.9.0 distribution exportable.
     // Pin complete, ordered previous file sets, including DLL and Python code.
     // Mixing files between distributions is never a supported configuration.
-    const PREVIOUS: [&str; 7] = [
+    const PREVIOUS: [&str; 8] = [
         "66b0fe9e2395d284448dde6be4dc2e70a942f8cc84106d38712d7810df2ff6a9",
         "ca5614238efc13a4db396815026eb54fa27fd7be7919417352b3bbdbb5ebebd7",
         "f489ad9f00efd7caa2310288c7280dbb0013241285ff2d22ab7e09e1d764cab7",
@@ -289,6 +289,7 @@ fn check_plugin_files(plugins: &Path, package: &Package) -> Result<bool> {
         "c2815d5a6f6af02389774365bafcca208b67d95ee8b532caac4fc1914cc8e955",
         "506a30cd574e00cb98675134490c07675b30eed519e4154f19d289733e17ed0b",
         "c8deea986cedbf495195028775a9eef3adc00b74a21de486fc112c3566294c1d",
+        "773abc467c435ca664748974608de1f713b29059d852f191a9a7e3e31d989430",
     ];
     let mut same = true;
     let mut signatures = Vec::new();
@@ -390,7 +391,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.4","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.5","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))
