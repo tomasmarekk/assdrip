@@ -103,19 +103,38 @@ impl Wardrobe {
         if i == j || j >= self.pieces.len() {
             return Ok(());
         }
-        self.pieces.swap(i, j);
+        self.shift(i, j);
+        Ok(())
+    }
+    pub fn reorder(&mut self, id: &str, target: &str) -> Result<()> {
+        let position = |key: &str| {
+            self.pieces
+                .iter()
+                .position(|p| p.id == key)
+                .ok_or_else(|| invalid("This layer is no longer available."))
+        };
+        let (i, j) = (position(id)?, position(target)?);
+        if i != j {
+            self.shift(i, j);
+        }
+        Ok(())
+    }
+    fn shift(&mut self, i: usize, j: usize) {
+        let piece = self.pieces.remove(i);
+        self.pieces.insert(j, piece);
         for outfit in &mut self.outfits {
             for index in &mut outfit.layers {
                 if *index == i {
                     *index = j;
-                } else if *index == j {
-                    *index = i;
+                } else if i < *index && *index <= j {
+                    *index -= 1;
+                } else if j <= *index && *index < i {
+                    *index += 1;
                 }
             }
             outfit.layers.sort_unstable();
         }
         self.dirty = true;
-        Ok(())
     }
 }
 
@@ -139,6 +158,17 @@ mod tests {
         w.pieces[3].visible = true;
         assert!(w.save_outfit("cold DAY").is_err());
         w.save_outfit("V létě")?;
+        let coat = w.pieces[0].id.clone();
+        let shoes = w.pieces[3].id.clone();
+        let belt = w.pieces[1].id.clone();
+        assert!(w.reorder(&coat, "missing").is_err());
+        w.reorder(&coat, &shoes)?;
+        w.wear("Cold day")?;
+        assert_eq!(w.visible_layers(), [1, 3]);
+        assert_eq!(w.pieces[3].name, "Coat");
+        w.reorder(&coat, &belt)?;
+        w.wear("V létě")?;
+        assert_eq!(w.visible_layers(), [2, 3]);
         let id = w.pieces[2].id.clone();
         w.move_layer(&id, false)?;
         w.wear("Cold day")?;

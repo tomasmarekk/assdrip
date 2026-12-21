@@ -6,6 +6,14 @@ import {
   TextField,
   Input,
 } from "@heroui/react";
+import {
+  Move,
+  ArrowUpFromLine,
+  ArrowDownToLine,
+  Waves,
+  Snowflake,
+  Sun,
+} from "lucide-react";
 import { useEffect, useState } from "react";
 import { Range } from "./controls";
 import type { Piece, Action, Profile } from "./api";
@@ -13,14 +21,44 @@ import type { Viewport } from "./viewport";
 import type { Options } from "./brush";
 import { brushTool } from "./footprint";
 
-const tools = [
-  ["move", "Move"],
-  ["inflate", "Inflate"],
-  ["deflate", "Deflate"],
-  ["smooth", "Smooth"],
-  ["freeze", "Freeze"],
-  ["thaw", "Unfreeze"],
-];
+const sculptTools = [
+  [
+    "move",
+    "Move",
+    Move,
+    "Pull the fabric sideways. Drag across the garment to move it in the camera plane.",
+  ],
+  [
+    "inflate",
+    "Inflate",
+    ArrowUpFromLine,
+    "Push fabric out along its surface normals. Hold Shift to push in.",
+  ],
+  [
+    "deflate",
+    "Deflate",
+    ArrowDownToLine,
+    "Pull fabric inward. Hold Shift to push out.",
+  ],
+  [
+    "smooth",
+    "Smooth",
+    Waves,
+    "Relax uneven points towards their neighbours. Lower Strength to keep fine folds.",
+  ],
+  [
+    "freeze",
+    "Freeze",
+    Snowflake,
+    "Protect a region from your next strokes. Hold Shift to release it.",
+  ],
+  [
+    "thaw",
+    "Unfreeze",
+    Sun,
+    "Make frozen points editable again. Hold Shift to protect points.",
+  ],
+] as const;
 const paint = [
   ["target", "Set"],
   ["add", "Add"],
@@ -47,7 +85,7 @@ export function BrushPanel({
     tool: view?.reviewFrame !== undefined ? "move" : "inflate",
     through: false,
     island: false,
-    radius: 28,
+    radius: 52,
     amount: 2,
     weight: 0.5,
     bone: Math.max(0, names.indexOf("spine_03")),
@@ -69,6 +107,32 @@ export function BrushPanel({
     if (!item.weighted && section !== "Sculpt")
       set((current) => ({ ...current, tool: "inflate" }));
   }, [item.revision, item.weighted]);
+  useEffect(() => {
+    if (!enabled) return;
+    const keys = (event: KeyboardEvent) => {
+      if (
+        event.metaKey ||
+        event.ctrlKey ||
+        event.altKey ||
+        (event.target as HTMLElement)?.closest(
+          "input,textarea,[contenteditable=true]",
+        )
+      )
+        return;
+      if (event.code === "BracketLeft" || event.code === "BracketRight") {
+        event.preventDefault();
+        set((o) => ({
+          ...o,
+          radius: Math.min(
+            150,
+            Math.max(2, o.radius + (event.code === "BracketLeft" ? -3 : 3)),
+          ),
+        }));
+      }
+    };
+    window.addEventListener("keydown", keys);
+    return () => window.removeEventListener("keydown", keys);
+  }, [enabled]);
   function preset(automatic: boolean) {
     if (item.movement && confirm !== automatic) {
       ask(automatic);
@@ -145,11 +209,22 @@ export function BrushPanel({
               the body to reach covered fabric. Scan again after editing.
             </p>
           )}
-          <p>
-            Move or smooth the surface. Freeze protects points from further
-            strokes.
-          </p>
-          {buttons(tools)}
+          <div className="sculptTools">
+            {sculptTools.map(([tool, title, Icon]) => (
+              <Button
+                key={tool}
+                size="sm"
+                isDisabled={!enabled}
+                aria-pressed={tool === opts.tool}
+                variant={tool === opts.tool ? "primary" : "secondary"}
+                onPress={() => set({ ...opts, tool })}
+              >
+                <Icon />
+                {title}
+              </Button>
+            ))}
+          </div>
+          <p>{sculptTools.find(([id]) => id === opts.tool)?.[3]}</p>
           {!item.weighted && (
             <p>Transfer weights to enable bone and fabric painting.</p>
           )}
@@ -357,7 +432,7 @@ export function BrushPanel({
           </p>
           {!opts.island && (
             <>
-              <small>Radius · {opts.radius} mm</small>
+              <small>Radius · {opts.radius} mm　[ / ]</small>
               <Range
                 label="Brush radius"
                 value={opts.radius}

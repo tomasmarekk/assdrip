@@ -21,6 +21,7 @@ export class Pose {
   keys: Float32Array | null = null;
   enabled = { value: false };
   covered = { value: false };
+  separate = { value: true };
   clip: Clip | null = null;
   constructor(bones: number) {
     this.values = new Float32Array(16 * Math.max(1, bones));
@@ -46,6 +47,8 @@ export class Pose {
 
 const skinShader = `
   attribute vec2 span;
+  attribute vec3 stackOffset;
+  uniform bool separateLayers;
   uniform highp sampler2D influences;
   uniform highp sampler2D poses;
   uniform bool posing;
@@ -149,6 +152,7 @@ function skin(
     shader.uniforms.influences = { value: weights };
     shader.uniforms.poses = { value: pose.matrix };
     shader.uniforms.posing = pose.enabled;
+    shader.uniforms.separateLayers = pose.separate;
     shader.vertexShader =
       (secondary ? "attribute vec3 extraOffset;\n" : "") +
       skinShader +
@@ -156,7 +160,7 @@ function skin(
         .replace("void main() {", "void main() { mat4 blend = skinMatrix();")
         .replace(
           "#include <begin_vertex>",
-          "vec3 transformed = (blend*vec4(position,1.)).xyz;" +
+          "vec3 transformed = (blend*vec4(position+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
             (secondary ? "if (posing) transformed += extraOffset;" : ""),
         )
         .replace(
@@ -252,6 +256,7 @@ export async function makeMesh(
   piece: Piece | null,
   pose: Pose,
   textured = false,
+  previous?: ReadonlyMap<string, T.DataTexture>,
 ) {
   const id = piece?.id ?? "body";
   const data = await buffer(id);
@@ -287,6 +292,10 @@ export async function makeMesh(
       "extraOffset",
       new T.BufferAttribute(movement.result, 3).setUsage(T.DynamicDrawUsage),
     );
+  geometry.setAttribute(
+    "stackOffset",
+    new T.BufferAttribute(new Float32Array(3 * n), 3),
+  );
   const attr = new T.InterleavedBuffer(verts, 12);
   geometry.setAttribute(
     "position",
@@ -306,7 +315,8 @@ export async function makeMesh(
   const textures = new Map<string, T.DataTexture>();
   const load = async (i: number, srgb = false) => {
     const key = i + ":" + srgb;
-    if (!textures.has(key)) textures.set(key, await colorMap(id, i, srgb));
+    if (!textures.has(key))
+      textures.set(key, previous?.get(key) ?? (await colorMap(id, i, srgb)));
     return textures.get(key)!;
   };
   const materials: T.MeshStandardMaterial[] = [];
@@ -362,7 +372,8 @@ export async function makeMesh(
   });
   skin(depth, pose, weights, false, !!movement);
   mesh.customDepthMaterial = depth;
-  let bytes = data.byteLength + table.byteLength + (movement?.bytes ?? 0);
+  let bytes =
+    data.byteLength + 12 * n + table.byteLength + (movement?.bytes ?? 0);
   for (const t of textures.values())
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
@@ -370,12 +381,13 @@ export async function makeMesh(
     table,
     movement,
     bytes,
-    dispose() {
+    textures,
+    dispose(keep?: ReadonlyMap<string, T.DataTexture>) {
       mesh.removeFromParent();
       geometry.dispose();
       weights.dispose();
       depth.dispose();
-      for (const t of textures.values()) t.dispose();
+      for (const [key, t] of textures) if (keep?.get(key) !== t) t.dispose();
       for (const m of materials) m.dispose();
     },
   };

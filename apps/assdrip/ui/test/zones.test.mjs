@@ -1,0 +1,32 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import * as T from "three";
+import { selectionFor, switchZone, dressHem, suggest } from "../src/zones.ts";
+test("hem follows lowest selected area and mirror is optional", () => {
+  const initial = selectionFor("Dress");
+  assert.equal(dressHem(initial, "Dress", false), 0.226);
+  const longer = switchZone(initial, 11, true);
+  assert.equal(dressHem(longer, "Dress", false), 0.052);
+  assert.ok(longer.has(-11));
+  assert.equal(dressHem(switchZone(longer, 11, false), "Dress", false), 0.052);
+  assert.equal(dressHem(switchZone(longer, 11, true), "Dress", false), 0.226);
+  assert.equal(dressHem(longer, "Dress", true), null);
+  assert.equal(dressHem(longer, "Top", false), null);
+  assert.equal(dressHem(new Set(), "Dress", false), null);
+});
+test("keep size preserves off-centre source dimensions and targets the selected side", () => {
+  const geo = new T.BufferGeometry();
+  geo.setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      [0, 0, 0, 0, 2, 0, 0.5, 0.9, 0, -0.5, 0.9, 0],
+      3,
+    ),
+  );
+  geo.computeBoundingBox();
+  const box = new T.Box3(new T.Vector3(-1, 0, -1), new T.Vector3(1, 1, 1));
+  const p = suggest(geo, box, new Set([7]), true);
+  assert.equal(p.scale, 1);
+  assert.equal(p.translation_mm[0], 500);
+  assert.equal(suggest(geo, box, new Set([-7]), false).translation_mm[0], -500);
+});

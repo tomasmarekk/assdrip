@@ -1,7 +1,8 @@
 import * as T from "three";
 import type { Layer } from "./geometry";
 import type { Action, Piece, Triple } from "./api";
-import { brushTool, footprintOverlay } from "./footprint";
+import { brushTool, footprintOverlay, liveSculpt } from "./footprint";
+import { closestHit } from "./hit-grid";
 
 export type Options = {
   tool: string;
@@ -99,6 +100,12 @@ export function paintSurface(
   const geo = layer.mesh.geometry;
   const overlay =
     opts.tool === "inspect" ? undefined : footprintOverlay(layer.mesh, draw);
+  const targets = Array.from(layers.values())
+    .filter((l) => l.mesh.visible)
+    .map((l) => ({ object: l.mesh, geo: l.mesh.geometry }));
+  const sculpt = overlay && liveSculpt(layer.mesh, overlay.values, draw);
+  let frame = 0,
+    committing = false;
   const hint = document.createElement("div");
   hint.className = "brushHint";
   hint.hidden = true;
@@ -110,7 +117,8 @@ export function paintSurface(
   const read = (i: number) =>
     new T.Vector3().fromBufferAttribute(geo.getAttribute("position"), i);
   let drag: Drag | undefined;
-  function sample(ev: PointerEvent) {
+  type Cursor = Pick<PointerEvent, "clientX" | "clientY" | "shiftKey">;
+  function sample(ev: Cursor) {
     const box = canvas.getBoundingClientRect();
     const x = ev.clientX - box.left,
       y = ev.clientY - box.top;
@@ -124,24 +132,18 @@ export function paintSurface(
       const p = ray.ray.intersectPlane(plane, new T.Vector3());
       if (p) drag.delta = p.sub(drag.origin).toArray();
       overlay?.show(drag.delta);
+      sculpt?.update(drag.tool, opts.amount, opts.weight, drag.delta);
       ring.style.left = x + "px";
       ring.style.top = y + "px";
       return;
     }
     if (drag && opts.island) return;
-    const hit = ray
-      .intersectObjects(
-        [...layers.values()].filter((l) => l.mesh.visible).map((l) => l.mesh),
-        false,
-      )
-      .find(
-        (h) =>
-          h.face &&
-          (h.object as Layer["mesh"]).material[h.face.materialIndex]?.visible,
-      );
+    const hit = closestHit(ray.ray, targets);
     if (!hit?.face || hit.object !== layer!.mesh) {
-      if (!drag) hide();
-      else ring.hidden = true;
+      if (!drag) {
+        cancelAnimationFrame(frame);
+        hide();
+      } else ring.hidden = true;
       return;
     }
     const point = hit.point;
@@ -185,6 +187,7 @@ export function paintSurface(
         { ...opts, tool },
         !!drag,
       );
+      if (drag) sculpt?.update(tool, opts.amount, opts.weight, drag.delta);
       hint.hidden = false;
       hint.textContent =
         (tool === "thaw" ? "Unfreeze" : tool[0].toUpperCase() + tool.slice(1)) +
@@ -204,6 +207,7 @@ export function paintSurface(
   }
   function down(ev: PointerEvent) {
     if (ev.button !== 0 || ev.altKey || drag) return;
+    cancelAnimationFrame(frame);
     const hit = sample(ev);
     if (!hit) return;
     if (opts.tool === "inspect") {
@@ -244,7 +248,28 @@ export function paintSurface(
       lastY: hit.y,
       delta: [0, 0, 0],
     };
+    sculpt?.update(drag.tool, opts.amount, opts.weight, drag.delta);
     ring.classList.add("active");
+  }
+  function path(ev: PointerEvent) {
+    if (drag && !opts.island && drag.tool !== "move") {
+      const box = canvas.getBoundingClientRect();
+      const x = drag.lastX + box.left,
+        y = drag.lastY + box.top;
+      const dx = ev.clientX - x,
+        dy = ev.clientY - y;
+      const count = Math.min(
+        8,
+        Math.ceil(Math.hypot(dx, dy) / Math.max(3, ring.offsetWidth * 0.28)),
+      );
+      for (let i = 1; i < count; i++)
+        sample({
+          clientX: x + (dx * i) / count,
+          clientY: y + (dy * i) / count,
+          shiftKey: ev.shiftKey,
+        });
+    }
+    sample(ev);
   }
   function move(ev: PointerEvent) {
     if (!drag && ev.buttons !== 0) {
@@ -253,9 +278,12 @@ export function paintSurface(
     }
     if (drag && drag.pointer !== ev.pointerId) return;
     if (drag) ev.stopImmediatePropagation();
-    sample(ev);
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(() => path(ev));
   }
   function cancel() {
+    cancelAnimationFrame(frame);
+    if (!committing) sculpt?.restore();
     const id = drag?.pointer;
     drag = undefined;
     hide();
@@ -266,13 +294,19 @@ export function paintSurface(
   function up(ev: PointerEvent) {
     if (!drag || drag.pointer !== ev.pointerId) return;
     ev.stopImmediatePropagation();
-    sample(ev);
+    path(ev);
     const { hits, delta, tool } = drag;
+    committing = true;
     cancel();
-    run({
-      type: "brush",
-      id: item.id,
-      stroke: { ...opts, tool, revision: item.revision, hits, delta },
+    void Promise.resolve(
+      run({
+        type: "brush",
+        id: item.id,
+        stroke: { ...opts, tool, revision: item.revision, hits, delta },
+      }),
+    ).finally(() => {
+      committing = false;
+      sculpt?.restore();
     });
   }
   function key(ev: KeyboardEvent) {
@@ -282,7 +316,10 @@ export function paintSurface(
     }
   }
   function leave() {
-    if (!drag) hide();
+    if (!drag) {
+      cancelAnimationFrame(frame);
+      hide();
+    }
   }
   const ac = new AbortController();
   const bind = { capture: true, signal: ac.signal };

@@ -85,3 +85,47 @@ test("holding Shift reverses paired tools and never changes move or target", () 
   for (const name of ["move", "smooth", "target"])
     assert.equal(brushTool(name, true), name);
 });
+
+import { liveSculpt } from "../src/footprint.ts";
+import { closestHit } from "../src/hit-grid.ts";
+
+test("live strokes preview on both UV copies, keep the reference fixed and cancel cleanly", () => {
+  const original = fixture(),
+    mesh = new T.Mesh(original);
+  const surface = surfaceFor(original),
+    values = new Map();
+  surface.stamp([0, 1, 2], new T.Vector3(), reach, values);
+  const live = liveSculpt(mesh, values, () => {});
+  live.update("move", 0, 0, [0.1, 0, 0]);
+  const p = mesh.geometry.getAttribute("position");
+  assert.ok(Math.abs(p.getX(1) - 0.06) < 1e-6);
+  assert.equal(p.getX(1), p.getX(4));
+  assert.equal(p.getX(2), 0);
+  assert.equal(original.getAttribute("position").getX(0), 0);
+  live.update("inflate", 2, 0.5, [0, 0, 0]);
+  assert.ok(Math.abs(p.getZ(0) - 0.002) < 1e-6);
+  assert.equal(p.getX(0), 0);
+  live.update("smooth", 0, 0.5, [0, 0, 0]);
+  assert.ok(Math.abs(p.getX(0) - 0.0025) < 1e-6);
+  live.restore();
+  assert.equal(mesh.geometry, original);
+});
+test("stroke picking respects occlusion, hidden slots, and the original face during deformation", () => {
+  const geo = fixture(),
+    object = new T.Mesh(geo, [
+      new T.MeshBasicMaterial(),
+      new T.MeshBasicMaterial(),
+    ]);
+  geo.addGroup(0, 6, 0);
+  geo.addGroup(6, 3, 1);
+  const ray = new T.Ray(
+    new T.Vector3(0.001, 0.001, 1),
+    new T.Vector3(0, 0, -1),
+  );
+  const hit = () => closestHit(ray, [{ object, geo }]);
+  assert.equal(hit().face.a, 6);
+  object.material[1].visible = false;
+  assert.equal(hit().face.a, 0);
+  object.visible = false;
+  assert.equal(hit(), undefined);
+});

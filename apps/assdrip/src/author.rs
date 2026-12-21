@@ -496,8 +496,18 @@ impl Default for Workbench {
     }
 }
 fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
+    accept_placed(scene, mesh, None);
+}
+fn accept_placed(
+    scene: &mut Scene,
+    mesh: Arc<Mesh>,
+    placement: Option<ad_project::edit::Placement>,
+) {
     let g = scene.edit.as_mut().unwrap();
     g.history.begin();
+    if let Some(p) = placement {
+        g.history.current.placement = p;
+    }
     g.history.current.solved = Some(Solved(mesh.clone()));
     g.history.commit();
     scene.work.review = scene.work.pending_review.take().map(|mut review| {
@@ -575,6 +585,94 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
         eprintln!("{message}");
     }
     Ok(())
+}
+/// All positioning gestures are a single draft. Do not change the accepted
+/// mesh or undo stack until both the fit and weight transfer have succeeded.
+pub(super) fn tailor(
+    scene: &mut Scene,
+    revision: u64,
+    placement: ad_project::edit::Placement,
+    dress: bool,
+    hem: Option<f64>,
+    distance: f64,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let edit = scene
+        .edit
+        .as_ref()
+        .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
+    let profile = scene
+        .profile
+        .clone()
+        .ok_or_else(|| Error::new("AD_FIT", "Choose a character."))?;
+    let op = if dress {
+        Operation::Dress { align: false }
+    } else {
+        Operation::Correct
+    };
+    let mut request = Request::new(edit, Some(profile.clone()), op);
+    request.layout.placement = placement;
+    if edit.history.revision.0 != revision
+        || request.layout.solved.is_some()
+        || !request.layout.valid(edit.draft.parts.len())
+        || !(1.0..=300.).contains(&distance)
+    {
+        return Err(Error::new(
+            "AD_FIT",
+            "The placement is invalid or has changed. Reopen placement.",
+        ));
+    }
+    let (mesh, summary, review) = if let Some(hem) = hem {
+        if !dress
+            || !(0.02..=0.46).contains(&hem)
+            || !request.layout.frozen.is_empty()
+            || !request.layout.weight_locks.is_empty()
+        {
+            return Err(Error::new(
+                "AD_FIT",
+                "Choose an editable dress and a valid hem height.",
+            ));
+        }
+        let mut mesh = edit.draft.mesh.clone();
+        let summary = crate::studio::dress::finish(
+            &profile,
+            &mut mesh,
+            true,
+            request.layout.gap_mm / 1000.,
+            Some((hem, &placement)),
+            stop,
+        )?;
+        ad_import::refresh_basis(&edit.draft.mesh, &mut mesh)?;
+        validate_mesh(&mesh)?;
+        (Arc::new(mesh), summary, None)
+    } else {
+        let fit = request.run(stop)?;
+        let mesh = fit.mesh.unwrap();
+        if mesh.skin.bones > 0 {
+            (mesh, fit.summary, fit.review)
+        } else {
+            let mut transfer = Request::new(
+                edit,
+                Some(profile),
+                Operation::Transfer {
+                    distance_mm: distance,
+                    pin: vec![],
+                },
+            );
+            transfer.layout.solved = Some(Solved(mesh));
+            let weighted = transfer.run(stop)?;
+            (
+                weighted.mesh.unwrap(),
+                fit.summary
+                    .replace("Transfer weights after fitting.", "Weights applied."),
+                weighted.review,
+            )
+        }
+    };
+    ad_geometry::check(stop).map_err(failure)?;
+    scene.work.pending_review = review;
+    accept_placed(scene, mesh, hem.is_none().then_some(placement));
+    Ok(summary)
 }
 pub fn apply(scene: &mut Scene, op: Operation, stop: &AtomicBool) -> Result<String> {
     let edit = scene

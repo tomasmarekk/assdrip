@@ -784,3 +784,240 @@ small {
 .findings {
   margin-top: 12px;
 }
+
+.editor.setup {
+  grid-template-columns: minmax(0, 1fr) clamp(322px, 25vw, 390px);
+  grid-template-rows: 56px minmax(0, 1fr) 72px;
+}
+.setup header strong,
+.fitting h3 {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.setup .stage,
+.editor .stage {
+  background: radial-gradient(
+    ellipse at 50% 34%,
+    #484c54 0%,
+    #353840 49%,
+    #202329 100%
+  );
+}
+.setupSteps {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  grid-column: 1/-1;
+  background: var(--surface);
+  border-top: 1px solid var(--border);
+  padding: 0 18px;
+  gap: 14px;
+}
+.setupSteps ol,
+.setupSteps li {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+.setupSteps li {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+}
+.setupSteps li + li:before {
+  content: "";
+  height: 1px;
+  width: clamp(8px, 3vw, 60px);
+  background: var(--border);
+}
+.setupSteps li span {
+  width: 24px;
+  height: 24px;
+  display: grid;
+  place-items: center;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  font-size: 12px;
+}
+.setupSteps [aria-current="step"] {
+  color: var(--foreground);
+}
+.setupSteps [aria-current="step"] span {
+  background: var(--accent);
+  color: var(--accent-foreground);
+}
+.setupSteps .done span {
+  color: var(--success);
+}
+.fitting .eyebrow {
+  letter-spacing: 0.13em;
+  font-weight: 650;
+  font-size: 10px;
+}
+.fitting .section {
+  gap: 14px;
+  padding: 20px;
+}
+.fitting h2 {
+  font-size: 21px;
+  letter-spacing: -0.04em;
+}
+.fitting .section p {
+  line-height: 1.55;
+  font-size: 13px;
+}
+.materialSlot,
+.areaGrid {
+  display: grid;
+  align-items: center;
+  gap: 12px;
+  grid-template-columns: 32px minmax(0, 1fr);
+}
+.materialSlot i {
+  height: 32px;
+  border-radius: 8px;
+}
+.materialSlot strong,
+.materialSlot small {
+  display: block;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  overflow: hidden;
+}
+.areaGrid {
+  grid-template-columns: 1fr 0.86fr;
+  gap: 22px;
+}
+.areaChoices {
+  display: grid;
+  gap: 5px;
+}
+.areaChoices button {
+  width: 100%;
+  font-size: 12px;
+  height: 27px;
+  min-height: 26px;
+}
+.areas {
+  width: 100%;
+  max-height: 380px;
+}
+.areas path {
+  fill: #4a4f5b;
+  cursor: pointer;
+  transition: fill 0.1s;
+}
+.areas path[aria-pressed="true"] {
+  fill: #8bbffe;
+}
+.areas path:hover,
+.areas path:focus-visible {
+  fill: #e2ecff;
+  outline: none;
+}
+@media (max-height: 810px) {
+  .fitting .section {
+    padding: 13px 17px;
+    gap: 9px;
+  }
+  .areaChoices {
+    gap: 3px;
+  }
+  .areaChoices button {
+    height: 23px;
+    min-height: 22px;
+  }
+  .areas {
+    max-height: 310px;
+  }
+  .fitting h2 {
+    font-size: 18px;
+  }
+}
+@media (max-width: 940px) {
+  .setupSteps li:not([aria-current]) {
+    display: none;
+  }
+  .setupSteps li:before {
+    display: none;
+  }
+}
+
+.layeringHint {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 3px 1px;
+}
+.layeringHint button {
+  justify-content: flex-start;
+  border-radius: 8px;
+  font-size: 12px;
+}
+.layeringHint button[aria-pressed="true"] svg {
+  color: #8bbffe;
+}
+.grip {
+  cursor: grab;
+  color: var(--muted);
+  touch-action: none;
+  width: 17px;
+  display: grid;
+  align-self: stretch;
+  place-items: center;
+}
+.grip:active {
+  cursor: grabbing;
+}
+.layer.moving {
+  opacity: 0.55;
+}
+.layer.insertAbove {
+  box-shadow: 0 -2px #8bbffe;
+}
+.layer.insertBelow {
+  box-shadow: 0 2px #8bbffe;
+}
+.layer .thumb {
+  width: 37px;
+  height: 42px;
+  object-fit: contain;
+  flex-shrink: 0;
+  background: #ffffff0b;
+  border-radius: 6px;
+}
+.layer .layer-main {
+  padding: 7px;
+  gap: 7px;
+}
+.layer .grow strong {
+  font-size: 12px;
+}
+.layer .grow small {
+  font-size: 11px;
+}
+
+.sculptTools {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+}
+.sculptTools button {
+  height: 56px;
+  width: 100%;
+  border-radius: 11px;
+  flex-direction: column;
+  gap: 4px;
+  padding: 4px 1px;
+  font-size: 12px;
+}
+.sculptTools svg.lucide {
+  width: 20px;
+  height: 20px;
+}
+.taskSpinner {
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+}

@@ -88,7 +88,8 @@ pub(super) fn assemble(
     let mut materials = Vec::new();
     let mut warnings = Vec::new();
     let mut parts = Vec::new();
-    for &index in layers {
+    let separated = layering::outfit(w, layers, stop)?;
+    for (&index, outer) in layers.iter().zip(separated) {
         let piece = w
             .pieces
             .get(index)
@@ -117,7 +118,7 @@ pub(super) fn assemble(
             )));
         }
         let start = mesh.faces.len();
-        append(&mut mesh, &fitted.0)?;
+        append(&mut mesh, &outer)?;
         parts.push(ad_import::Part {
             name: piece.name.clone(),
             faces: start..mesh.faces.len(),
@@ -196,9 +197,41 @@ mod tests {
         let (snap, draft) = assemble(&w, &w.visible_layers(), &stop)?;
         let a = w.pieces[0].scene.garment().unwrap();
         let m = &snap.layout.solved.unwrap().0;
-        assert_eq!(m.positions.len(), a.positions.len() * 2);
+        let n = a.positions.len();
+        assert_eq!(m.positions.len(), n * 2);
+        assert_eq!(&m.positions[..n], a.positions.as_slice());
+        let outer = &m.positions[n..];
+        assert!(
+            outer
+                .iter()
+                .zip(&a.positions)
+                .all(|(p, q)| p.length() > q.length() && p.distance(*q) > 0.0029)
+        );
+        assert_eq!(w.pieces[2].scene.garment().unwrap().positions, a.positions);
+        let hidden = w.pieces[1].id.clone();
+        let first = w.pieces[0].id.clone();
+        let other = w.pieces[2].id.clone();
+        w.reorder(&first, &other)?;
+        let (swapped, _) = assemble(&w, &w.visible_layers(), &stop)?;
+        assert_eq!(w.pieces[2].id, first);
+        assert_eq!(&swapped.layout.solved.unwrap().0.positions[n..], outer);
+        w.reorder(&first, &hidden)?;
+        assert_eq!(w.pieces[0].id, first);
+        assert_eq!(w.pieces[1].id, hidden);
+        let a = w.pieces[0].scene.garment().unwrap();
         assert_eq!(m.corners.len(), a.corners.len() * 2);
-        assert_eq!(&m.corners[a.corners.len()..], a.corners.as_slice());
+        assert_eq!(&m.corners[..a.corners.len()], a.corners.as_slice());
+        let mut expected = a.clone();
+        expected.positions = outer.to_vec();
+        ad_import::refresh_basis(a, &mut expected)?;
+        assert_eq!(&m.corners[a.corners.len()..], expected.corners.as_slice());
+        assert!(
+            expected
+                .corners
+                .iter()
+                .zip(&a.corners)
+                .all(|(p, q)| p.uv == q.uv)
+        );
         assert_eq!(m.slots as usize, draft.materials.len());
         assert_eq!(
             m.skin.at(VertexId(a.positions.len() as u32)),

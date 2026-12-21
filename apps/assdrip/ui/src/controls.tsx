@@ -252,7 +252,7 @@ export function Timeline({
 function displayValue(value: number) {
   return String(Number(value.toFixed(5)));
 }
-function Decimal({
+export function Decimal({
   value,
   change,
 }: {
@@ -304,6 +304,8 @@ export function Inspector({
   const [name, setName] = useState(item.name);
   useEffect(() => {
     setPlacement(item.placement);
+  }, [item.id, item.revision]);
+  useEffect(() => {
     setName(item.name);
   }, [item.id, item.revision, item.name]);
   const [mode, setMode] = useState<Mode>("translate");
@@ -329,9 +331,12 @@ export function Inspector({
   const editable = enabled && item.visible && !item.fit;
   useEffect(() => {
     if (!view || !editable || !reference) return;
-    const tool = view.manipulate(item, mode, setPlacement, (placement) => {
-      run({ type: "place", id: item.id, placement });
-    });
+    const tool = view.manipulate(
+      item,
+      mode,
+      numbers ? setPlacement : () => {},
+      setPlacement,
+    );
     current.current = tool;
     tool?.update(placement);
     const key = (e: KeyboardEvent) => {
@@ -356,7 +361,7 @@ export function Inspector({
       current.current = undefined;
       tool?.dispose();
     };
-  }, [view, mode, editable, reference, item]);
+  }, [view, mode, editable, reference, item, numbers]);
   useEffect(() => current.current?.update(placement), [placement]);
   const dirty = JSON.stringify(placement) !== JSON.stringify(item.placement);
   const valid = validPlacement(placement);

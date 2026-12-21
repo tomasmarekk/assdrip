@@ -6,6 +6,8 @@ const cache = new WeakMap<T.BufferGeometry, Surface>();
 class Surface {
   points = new Map<number, T.Vector3>();
   frozen = new Set<number>();
+  splits = new Map<number, number[]>();
+  normals = new Map<number, T.Vector3>();
   edges = new Map<number, Set<number>>();
 
   constructor(geometry: T.BufferGeometry) {
@@ -15,19 +17,35 @@ class Surface {
     const index = geometry.getIndex()!;
     for (let i = 0; i < ids.count; i++) {
       const id = ids.getX(i);
-      if (this.points.has(id)) continue;
+      const existing = this.splits.get(id);
+      if (existing) {
+        existing.push(i);
+        continue;
+      }
+      this.splits.set(id, [i]);
+      this.normals.set(id, new T.Vector3());
       this.points.set(id, new T.Vector3().fromBufferAttribute(pos, i));
       this.edges.set(id, new Set());
       if (frozen.getX(i)) this.frozen.add(id);
     }
+    const normal = new T.Vector3(),
+      edge = new T.Vector3();
     for (let i = 0; i < index.count; i += 3) {
       const a = ids.getX(index.getX(i));
       const b = ids.getX(index.getX(i + 1));
       const c = ids.getX(index.getX(i + 2));
+      const p = this.points.get(a)!;
+      normal
+        .subVectors(this.points.get(b)!, p)
+        .cross(edge.subVectors(this.points.get(c)!, p));
+      this.normals.get(a)!.add(normal);
+      this.normals.get(b)!.add(normal);
+      this.normals.get(c)!.add(normal);
       this.edges.get(a)!.add(b).add(c);
       this.edges.get(b)!.add(a).add(c);
       this.edges.get(c)!.add(a).add(b);
     }
+    for (const n of this.normals.values()) n.normalize();
   }
 
   // Bounded shortest paths on triangle edges, as in Patch::footprint.
@@ -169,6 +187,7 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
       return show();
     },
     show,
+    values,
     hide,
     dispose() {
       dots.removeFromParent();
@@ -176,4 +195,59 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
       material.dispose();
     },
   };
+}
+
+// Preview on a disposable copy. The hit grid, dab barycentrics, topology,
+// and all successive falloffs still refer to the unmodified reference.
+export function liveSculpt(
+  mesh: T.Mesh,
+  values: Map<number, number>,
+  draw: () => void,
+) {
+  const original = mesh.geometry,
+    surface = surfaceFor(original);
+  let preview: T.BufferGeometry | undefined;
+  const next = new T.Vector3(),
+    offset = new T.Vector3();
+  function update(
+    tool: string,
+    amount: number,
+    strength: number,
+    delta: number[],
+  ) {
+    if (
+      !["move", "inflate", "deflate", "smooth"].includes(tool) ||
+      !values.size
+    )
+      return;
+    if (!preview) mesh.geometry = preview = original.clone();
+    const pos = preview.getAttribute("position");
+    for (const [id, w] of values) {
+      const p = surface.points.get(id)!;
+      if (tool === "move") offset.fromArray(delta);
+      else if (tool === "smooth") {
+        const edges = surface.edges.get(id)!;
+        if (!edges.size) continue;
+        offset.setScalar(0);
+        for (const other of edges) offset.add(surface.points.get(other)!);
+        offset.divideScalar(edges.size).sub(p).multiplyScalar(strength);
+      } else
+        offset
+          .copy(surface.normals.get(id)!)
+          .multiplyScalar(amount * (tool === "inflate" ? 0.001 : -0.001));
+      next.copy(p).addScaledVector(offset, w);
+      for (const i of surface.splits.get(id)!)
+        pos.setXYZ(i, next.x, next.y, next.z);
+    }
+    pos.needsUpdate = true;
+    draw();
+  }
+  function restore() {
+    if (!preview) return;
+    if (mesh.geometry === preview) mesh.geometry = original;
+    preview.dispose();
+    preview = undefined;
+    draw();
+  }
+  return { update, restore };
 }

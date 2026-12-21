@@ -125,11 +125,18 @@ export function handles(
     if (!validPlacement(next)) return;
     value = next;
     display(value);
-    preview(value);
+    if (!pending)
+      pending = requestAnimationFrame(() => {
+        pending = 0;
+        if (active !== undefined) preview(value);
+      });
     changed = true;
   }
+  let pending = 0;
   function end(cancel: boolean) {
     if (active === undefined) return;
+    cancelAnimationFrame(pending);
+    pending = 0;
     const id = active;
     active = undefined;
     control.pointerUp(null);
@@ -139,6 +146,7 @@ export function handles(
       preview(start);
     } else {
       update(value);
+      preview(value);
       commit(value);
     }
   }

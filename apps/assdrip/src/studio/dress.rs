@@ -185,6 +185,7 @@ fn shape(
     mesh: &Mesh,
     gap: f64,
     align: bool,
+    hem: f64,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
     let (lo, hi) = bounds(mesh.positions.iter().copied());
@@ -221,7 +222,10 @@ fn shape(
         }
         let y = if align {
             let lift = neckline_lift((p.y - lo.y) / h, narrow);
-            env.floor + env.height * (0.876 + lift) + (p.y - hi.y) * scale
+            // Vary skirt length without rescaling the neckline or crushing the bodice.
+            let fraction = 0.876 + lift + (p.y - hi.y) * scale / env.height;
+            let skirt = ((0.54 - fraction) / (0.54 - 0.226)).clamp(0., 1.);
+            env.floor + env.height * (fraction + skirt * (hem - 0.226))
         } else {
             p.y
         };
@@ -349,6 +353,26 @@ fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> 
     }
     Ok(skin)
 }
+pub(super) fn preview(
+    profile: &Profile,
+    mesh: &Mesh,
+    gap: f64,
+    hem: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    if !(0.02..=0.46).contains(&hem) {
+        return Err(invalid("Choose a hem between the ankles and upper thighs."));
+    }
+    shape(
+        &Envelope::new(profile, stop)?,
+        mesh,
+        gap.max(0.012),
+        true,
+        hem,
+        stop,
+    )
+}
+
 pub(crate) fn fit(
     profile: &Profile,
     mesh: &mut Mesh,
@@ -356,8 +380,38 @@ pub(crate) fn fit(
     gap: f64,
     stop: &AtomicBool,
 ) -> Result<String> {
+    finish(profile, mesh, align, gap, None, stop)
+}
+
+pub(crate) fn finish(
+    profile: &Profile,
+    mesh: &mut Mesh,
+    align: bool,
+    gap: f64,
+    draft: Option<(f64, &Placement)>,
+    stop: &AtomicBool,
+) -> Result<String> {
     let env = Envelope::new(profile, stop)?;
-    let points = shape(&env, mesh, gap.max(0.012), align, stop)?;
+    let gap_fit = gap.max(0.012);
+    let mut points = shape(
+        &env,
+        mesh,
+        gap_fit,
+        align,
+        draft.map_or(0.226, |v| v.0),
+        stop,
+    )?;
+    if let Some((_, delta)) = draft.filter(|(_, p)| **p != Placement::default()) {
+        // The handles work in the space of the fitted dress. Reproject only
+        // after a manual edit, with no second scale or neckline alignment.
+        let matrix = delta.matrix(DVec3::ZERO);
+        for p in &mut points {
+            *p = matrix.transform_point3(*p);
+        }
+        let mut placed = mesh.clone();
+        placed.positions = points;
+        points = shape(&env, &placed, gap_fit, false, 0.226, stop)?;
+    }
     let mut scan = Scanner::new(&profile.body, mesh, gap, stop).map_err(author::failure)?;
     let before = scan
         .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)

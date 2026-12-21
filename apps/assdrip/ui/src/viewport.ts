@@ -1,7 +1,9 @@
 import * as T from "three";
+import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
 import { handles } from "./handles";
-import type { Mode } from "./placement";
+import { placementMatrix, type Mode } from "./placement";
+import { identity, suggest } from "./zones";
 import type { Action, Piece, Placement, Report } from "./api";
 import { locate, marker, type Issue } from "./findings";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -45,6 +47,124 @@ export class Viewport {
   private visibility = true;
   private wire = false;
   private generation = 0;
+  private thumbnails = new WeakMap<T.BufferGeometry, string>();
+  thumbnail(id: string) {
+    const original = this.layers.get(id)?.mesh;
+    if (!original) return;
+    const geo = original.geometry;
+    const cached = this.thumbnails.get(geo);
+    if (cached) return cached;
+    const size = 96,
+      canvas = document.createElement("canvas");
+    canvas.width = canvas.height = size;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    const box = geo.boundingBox!,
+      center = box.getCenter(new T.Vector3()),
+      extent = box.getSize(new T.Vector3());
+    const radius = Math.max(extent.x, extent.y, extent.z, 0.01) * 0.56;
+    const camera = new T.OrthographicCamera(
+      -radius,
+      radius,
+      radius,
+      -radius,
+      0.001,
+      8 * radius,
+    );
+    camera.position
+      .copy(center)
+      .add(new T.Vector3(0.38 * radius, 0.35 * radius, 3 * radius));
+    camera.lookAt(center);
+    const scene = new T.Scene(),
+      light = new T.DirectionalLight(0xfff9f3, 2);
+    light.position.set(-1, 1, 2);
+    const materials = original.material.map(
+      (m) =>
+        new T.MeshStandardMaterial({
+          map: m.map,
+          color: m.color,
+          side: T.DoubleSide,
+        }),
+    );
+    const target = new T.WebGLRenderTarget(size, size);
+    target.texture.colorSpace = T.SRGBColorSpace;
+    scene.add(
+      new T.Mesh(geo, materials),
+      new T.HemisphereLight(0xffffff, 0xdfdfff, 1.8),
+      light,
+    );
+    const old = this.renderer.getRenderTarget();
+    try {
+      this.renderer.setRenderTarget(target);
+      this.renderer.render(scene, camera);
+      const pixels = new Uint8Array(size * size * 4),
+        img = ctx.createImageData(size, size);
+      this.renderer.readRenderTargetPixels(target, 0, 0, size, size, pixels);
+      for (let i = 0; i < size; i++)
+        img.data.set(
+          pixels.subarray(i * size * 4, (i + 1) * size * 4),
+          (size - 1 - i) * size * 4,
+        );
+      ctx.putImageData(img, 0, 0);
+      const src = canvas.toDataURL();
+      this.thumbnails.set(geo, src);
+      return src;
+    } finally {
+      this.renderer.setRenderTarget(old);
+      target.dispose();
+      materials.forEach((m) => m.dispose());
+    }
+  }
+  private stackKey = "";
+  private separate = true;
+  onLayerProblem?: (problem: string) => void;
+  layering(enabled: boolean) {
+    this.separate = enabled;
+    this.pose.separate.value = enabled && !this.exitBrush;
+    this.draw = true;
+  }
+  private stack(pieces: Piece[]) {
+    const order = pieces
+      .filter((p) => p.visible && p.fit)
+      .map((p) => [p.id, p.revision] as const);
+    const key = JSON.stringify(order);
+    if (this.stackKey === key) return;
+    this.stackKey = key;
+    for (const l of this.layers.values()) {
+      const a = l.mesh.geometry.getAttribute("stackOffset");
+      a.array.fill(0);
+      a.needsUpdate = true;
+    }
+    if (!this.profile || order.length < 2) return;
+    void invoke<ArrayBuffer>("layer_preview", { pieces: order })
+      .then((buf) => {
+        if (this.disposed || key !== this.stackKey) return;
+        const sizes = new Uint32Array(buf),
+          values = new Float32Array(buf);
+        let offset = 0;
+        for (const [id] of order) {
+          const n = sizes[offset++],
+            geo = this.layers.get(id)?.mesh.geometry;
+          if (!geo || !n || offset + 3 * n > sizes.length)
+            throw Error("Layer preview does not match the outfit.");
+          const dest = geo.getAttribute("stackOffset"),
+            ids = geo.getAttribute("point");
+          for (let i = 0; i < ids.count; i++) {
+            const j = offset + 3 * ids.getX(i);
+            dest.setXYZ(i, values[j], values[j + 1], values[j + 2]);
+          }
+          dest.needsUpdate = true;
+          offset += 3 * n;
+        }
+        this.draw = true;
+      })
+      .catch((e) => {
+        if (key === this.stackKey && !this.disposed) {
+          this.stackKey = "";
+          this.onLayerProblem?.(String(e));
+        }
+      });
+  }
   private removeMark?: () => void;
   reviewFrame?: number;
   time: Time = { frame: 0, playing: false, reference: true, rate: 0 };
@@ -128,6 +248,8 @@ export class Viewport {
       this.pose.dispose();
       this.pose = new Pose(state.profile?.bones ?? 0);
       this.profile = identity;
+      this.stackKey = "";
+      this.layering(this.separate);
       this.motion = "";
       this.seek(null);
     }
@@ -156,12 +278,19 @@ export class Viewport {
         if (before) before.mesh.visible = false;
         continue;
       }
-      const next = await makeMesh(p, this.pose, state.profile?.skin);
+      // Imported images are immutable for this piece. A different profile
+      // or a new import has its own layer, even when filenames are identical.
+      const next = await makeMesh(
+        p,
+        this.pose,
+        state.profile?.skin,
+        before?.textures,
+      );
       if (gen !== this.generation || this.disposed) {
-        next.dispose();
+        next.dispose(before?.textures);
         return;
       }
-      before?.dispose();
+      before?.dispose(next.textures);
       next.mesh.visible = p?.visible ?? this.visibility;
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
       this.layers.set(id, { ...next, revision, lastShown: gen });
@@ -183,6 +312,7 @@ export class Viewport {
         );
       });
     }
+    this.stack(state.pieces);
     if (changed || initial) this.frame();
     this.draw = true;
   }
@@ -190,7 +320,10 @@ export class Viewport {
     const layer =
       this.layers.get(id ?? "body") ?? this.layers.values().next().value;
     if (!layer) return;
-    const bounds = layer.mesh.geometry.boundingBox!;
+    layer.mesh.updateWorldMatrix(true, false);
+    const bounds = layer.mesh.geometry
+      .boundingBox!.clone()
+      .applyMatrix4(layer.mesh.matrixWorld);
     const size = bounds.getSize(new T.Vector3()),
       center = bounds.getCenter(new T.Vector3());
     if (!id) {
@@ -200,7 +333,7 @@ export class Viewport {
     }
     const dist =
       Math.max(size.y, Math.max(size.x, size.z) / this.camera.aspect, 0.01) *
-      2.46;
+      2.65;
     this.controls.target.copy(center);
     this.camera.position
       .copy(center)
@@ -264,11 +397,102 @@ export class Viewport {
     };
   }
   onReference?: (reference: boolean) => void;
+  showPlacement(id: string, initial: Placement, p: Placement) {
+    const mesh = this.layers.get(id)?.mesh;
+    if (!mesh) return;
+    const auto = mesh.matrixAutoUpdate,
+      old = mesh.matrix.clone();
+    mesh.matrixAutoUpdate = false;
+    mesh.matrix.multiplyMatrices(
+      placementMatrix(p),
+      placementMatrix(initial).invert(),
+    );
+    mesh.matrixWorldNeedsUpdate = true;
+    this.draw = true;
+    return () => {
+      mesh.matrixAutoUpdate = auto;
+      mesh.matrix.copy(old);
+      mesh.matrixWorldNeedsUpdate = true;
+      this.draw = true;
+    };
+  }
+  placementFor(id: string, selection: Set<number>, keep: boolean) {
+    const mesh = this.layers.get(id)?.mesh,
+      body = this.layers.get("body")?.mesh.geometry;
+    if (!mesh || !body) return identity;
+    return suggest(body, mesh.geometry.boundingBox!, selection, keep);
+  }
+  isolate(id: string, pieces: Piece[]) {
+    const visible = new Set(pieces.filter((p) => p.visible).map((p) => p.id));
+    this.layers.forEach(({ mesh }, key) => {
+      mesh.visible = key === id;
+    });
+    this.draw = true;
+    return () => {
+      this.layers.forEach(({ mesh }, key) => {
+        mesh.visible = key === "body" ? this.visibility : visible.has(key);
+      });
+      this.draw = true;
+    };
+  }
+  fittingView(id: string, isolated: boolean, pieces: Piece[]) {
+    const visible = new Set(pieces.filter((p) => p.visible).map((p) => p.id));
+    const show = (only: boolean) => {
+      this.layers.forEach(({ mesh }, key) => {
+        mesh.visible = only
+          ? key === id
+          : key === "body"
+            ? this.visibility
+            : visible.has(key);
+      });
+      this.draw = true;
+    };
+    this.seek(null);
+    show(isolated);
+    if (!isolated) {
+      const body = this.layers.get("body");
+      if (body) body.mesh.visible = true;
+    }
+    this.frame(isolated ? id : undefined, 0);
+    return () => {
+      show(false);
+      if (isolated) this.frame();
+    };
+  }
+  pattern(id: string, positions: Float32Array) {
+    const layer = this.layers.get(id);
+    if (!layer) return;
+    // Keep the source buffer intact so Back and Cancel are lossless.
+    const original = layer.mesh.geometry;
+    const geo = original.clone();
+    const points = geo.getAttribute("point"),
+      pos = geo.getAttribute("position");
+    for (let i = 0; i < pos.count; i++) {
+      const n = points.getX(i) * 3;
+      if (n < 0 || n + 2 >= positions.length)
+        throw Error("Dress preview does not match the garment.");
+      pos.setXYZ(i, positions[n], positions[n + 1], positions[n + 2]);
+    }
+    geo.computeVertexNormals();
+    geo.computeBoundingBox();
+    geo.computeBoundingSphere();
+    const covered = this.pose.covered.value;
+    this.pose.covered.value = true;
+    layer.mesh.geometry = geo;
+    this.draw = true;
+    return () => {
+      if (this.layers.get(id) === layer) this.pose.covered.value = covered;
+      layer.mesh.geometry = original;
+      geo.dispose();
+      this.draw = true;
+    };
+  }
   manipulate(
     item: Piece,
     mode: Mode,
     preview: (p: Placement) => void,
     commit: (p: Placement) => void,
+    initial = item.placement,
   ) {
     const l = this.layers.get(item.id);
     if (
@@ -282,7 +506,7 @@ export class Viewport {
       this.scene,
       this.camera,
       l.mesh,
-      item.placement,
+      initial,
       mode,
       preview,
       commit,
@@ -352,8 +576,10 @@ export class Viewport {
       inspect,
     );
     this.exitBrush = close;
+    this.pose.separate.value = false;
     return () => {
       this.exitBrush = undefined;
+      this.pose.separate.value = this.separate;
       cleanup();
     };
   }
