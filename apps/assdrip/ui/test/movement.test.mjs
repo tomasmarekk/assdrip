@@ -113,6 +113,26 @@ test("contact follows the rig, pushes outward, and resets its spatial bins", () 
   assert.ok(point[2] > 0.003);
 });
 
+test("an isolated contact survives smoothing across a loose panel", () => {
+  const { data, table, mask, indices, pose } = ribbon();
+  const body = bodyContacts(data.slice(24, 36), table);
+  const motion = fabricMotion(data, table, mask, indices);
+  body.poseBody(pose);
+  motion.advance(pose, 1 / 60, body);
+  motion.advance(pose, 1 / 60, body);
+  const touch = new Float32Array([
+    data[24] + motion.result[6],
+    data[25] + motion.result[7],
+    data[26] + motion.result[8],
+  ]);
+  assert.ok(touch[2] > 0.003);
+  const before = touch.slice();
+  body.pushOut(touch, 0);
+  for (let i = 0; i < 3; i++)
+    assert.ok(Math.abs(touch[i] - before[i]) < 1e-6);
+  assert.deepEqual([...motion.result.slice(0, 6)], new Array(6).fill(0));
+});
+
 test("coincident independent cuts move together even on different triangulations", () => {
   const { data, table, mask, indices, pose } = ribbon();
   const cut = new Float32Array([...data, ...data.slice(24)]);

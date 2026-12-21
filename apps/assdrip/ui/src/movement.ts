@@ -52,7 +52,9 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     samples.push(i / 12);
   }
   const centers = new Float32Array(samples.length * 3);
-  const radius = 0.026,
+  // A 16 mm inset matches the rest sample spacing. The extra 6 mm
+  // covers gaps between samples and leaves clearance at curved joints.
+  const radius = 0.022,
     width = radius * 2;
   const buckets = new Map<number, number>();
   const next = new Int32Array(samples.length * 8);
@@ -60,7 +62,7 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     buckets.clear();
     for (let i = 0; i < samples.length; i++) {
       const p = 3 * i;
-      skinPoint(verts, table, pose, samples[i], centers, p, radius - 0.004);
+      skinPoint(verts, table, pose, samples[i], centers, p, radius - 0.006);
       const base = cell(
         centers[p] / width - 0.5,
         centers[p + 1] / width - 0.5,
@@ -373,6 +375,14 @@ export function fabricMotion(
     if (grid) {
       grid.smooth(local, spread);
       for (const p of particles) {
+        // Interpolating a moving fold with its neighbours can put it
+        // inside the body again. Project the displayed point before
+        // limiting travel. Keep the integrated velocity and pins intact.
+        if (body && mask[p / 3]) {
+          for (let j = p; j < p + 3; j++) world[j] = target[j] + spread[j];
+          body.pushOut(world, p);
+          for (let j = p; j < p + 3; j++) spread[j] = world[j] - target[j];
+        }
         const limit = (0.105 * mask[p / 3]) / 255;
         const len = Math.sqrt(
           spread[p] ** 2 + spread[p + 1] ** 2 + spread[p + 2] ** 2,
