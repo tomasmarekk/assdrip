@@ -87,6 +87,7 @@ pub(super) fn assemble(
     let mut movement = Vec::new();
     let mut textures = Vec::new();
     let mut materials = Vec::new();
+    let mut finishes = ad_project::edit::Finishes::new();
     let mut warnings = Vec::new();
     let mut parts = Vec::new();
     let separated = layering::outfit(w, layers, stop)?;
@@ -133,6 +134,10 @@ pub(super) fn assemble(
         });
         revision = revision.max(snap.revision.0);
         spans.extend_from_slice(&snap.layout.body_mask);
+        let offset = materials.len();
+        for (slot, finish) in snap.layout.finishes {
+            finishes.insert(offset + slot, finish);
+        }
         for mut m in source.materials.iter().cloned() {
             for index in [&mut m.base, &mut m.normal, &mut m.orm]
                 .into_iter()
@@ -148,6 +153,7 @@ pub(super) fn assemble(
     ad_interchange::validate_mesh(&mesh)?;
     let mut layout = Layout::new(parts.len());
     layout.body_mask = mask(spans);
+    layout.finishes = finishes;
     if movement.iter().any(|&v| v > 0) {
         layout.movement = movement.into();
     }
@@ -215,7 +221,28 @@ mod tests {
             .history
             .current
             .movement = motion.clone().into();
+        let blue = ad_project::edit::Finish {
+            color: [0., 0.25, 1.],
+            roughness: 0.5,
+            metallic: 0.,
+        };
+        w.pieces[2]
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .finishes
+            .insert(0, blue);
         let (snap, draft) = assemble(&w, &w.visible_layers(), &stop)?;
+        assert_eq!(snap.layout.finishes.len(), 1);
+        assert_eq!(
+            snap.layout
+                .finishes
+                .get(&w.pieces[0].edit().draft.materials.len()),
+            Some(&blue)
+        );
         assert_eq!(&snap.layout.movement[..motion.len()], motion);
         assert!(snap.layout.movement[motion.len()..].iter().all(|&b| b == 0));
         let a = w.pieces[0].scene.garment().unwrap();

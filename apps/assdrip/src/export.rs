@@ -50,11 +50,31 @@ pub(super) fn check_materials(d: &ad_import::Draft, opaque: bool) -> Result<()> 
     }
     Ok(())
 }
-fn materials(root: &Path, d: &ad_import::Draft, opaque: bool) -> Result<Vec<Value>> {
+/// Resolve only the material factors. Mesh and image buffers stay shared.
+pub(super) fn styled<'a>(
+    draft: &'a ad_import::Draft,
+    layout: &ad_project::edit::Layout,
+) -> std::borrow::Cow<'a, [ad_import::Material]> {
+    let mut list = std::borrow::Cow::Borrowed(draft.materials.as_slice());
+    for (&slot, finish) in &layout.finishes {
+        let m = &mut list.to_mut()[slot];
+        m.color = finish.color;
+        m.roughness = finish.roughness;
+        m.metallic = finish.metallic;
+    }
+    list
+}
+
+fn materials(
+    root: &Path,
+    d: &ad_import::Draft,
+    opaque: bool,
+    layout: &ad_project::edit::Layout,
+) -> Result<Vec<Value>> {
     check_materials(d, opaque)?;
     let mut table = vec![];
     let mut slots = std::collections::BTreeSet::new();
-    for (i, m) in d.materials.iter().enumerate() {
+    for (i, m) in styled(d, layout).iter().enumerate() {
         let mut slot = m.name.clone();
         if !valid_slug(&slot) || !slots.insert(slot.to_lowercase()) {
             slot = format!("Fabric{i}");
@@ -163,6 +183,9 @@ pub(super) fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
         return Err(error(
             "Choose sizes from the same working skeleton and engine build.",
         ));
+    }
+    if first.layout.finishes != other.layout.finishes {
+        return Err(error("Use matching material settings for each size."));
     }
     if first.layout.movement != other.layout.movement {
         return Err(error(
@@ -386,7 +409,7 @@ fn stage_checked(
     }
     fs::create_dir(&temp)?;
     let (sources, tests, digest) = write_sizes(&temp, &sizes)?;
-    let table = materials(&temp, d, opaque)?;
+    let table = materials(&temp, d, opaque, &s.layout)?;
     let mut meta = json!({
         "format":"assdrip.job/1","job_id":job,"build_id":build,"garment_slug":slug,
         "mode":"parametric","origin":"ue","revision":s.revision.0,"adapter_major":1,
@@ -879,9 +902,9 @@ mod tests {
             image::Rgba([31, 80, 174, 42]),
         ));
         let temp = tempfile::tempdir()?;
-        assert!(materials(temp.path(), &d, false).is_err());
+        assert!(materials(temp.path(), &d, false, &ad_project::edit::Layout::new(0)).is_err());
         assert_eq!(fs::read_dir(temp.path())?.count(), 0);
-        materials(temp.path(), &d, true)?;
+        materials(temp.path(), &d, true, &ad_project::edit::Layout::new(0))?;
         let rgb = image::open(temp.path().join("m0_base_color.png")).map_err(error)?;
         assert!(!rgb.color().has_alpha());
         assert_eq!(rgb.to_rgb8().get_pixel(0, 0).0, [31, 80, 174]);
@@ -907,10 +930,24 @@ mod tests {
         d.materials[0].orm = Some(index);
         d.materials[0].roughness = 0.5;
         let temp = tempfile::tempdir()?;
-        let table = materials(temp.path(), &d, false)?;
+        let table = materials(temp.path(), &d, false, &ad_project::edit::Layout::new(0))?;
         let bytes = ad_interchange::checked_file(temp.path(), &table[0]["orm"])?;
         let img = image::load_from_memory(&bytes).map_err(error)?.to_rgb8();
         assert_eq!(img.get_pixel(0, 0).0, [255, 64, 0]);
+        let tint = ad_project::edit::Finish {
+            color: [0.5, 1., 0.25],
+            roughness: 0.25,
+            metallic: 0.,
+        };
+        let mut layout = ad_project::edit::Layout::new(0);
+        layout.finishes.insert(0, tint);
+        let dir = tempfile::tempdir()?;
+        let tinted = materials(dir.path(), &d, false, &layout)?;
+        assert_eq!(tinted[0]["color_linear"], json!(tint.color));
+        let bytes = ad_interchange::checked_file(dir.path(), &tinted[0]["orm"])?;
+        let img = image::load_from_memory(&bytes).map_err(error)?.to_rgb8();
+        assert_eq!(img.get_pixel(0, 0).0, [255, 32, 0]);
+        assert_eq!(d.materials[0].roughness, 0.5);
         Ok(())
     }
 }

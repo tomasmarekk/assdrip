@@ -5,7 +5,7 @@ import { decodeDistances, type Field } from "./live-fit";
 import { handles } from "./handles";
 import { placementMatrix, type Mode } from "./placement";
 import { identity, suggest } from "./zones";
-import type { Action, Piece, Placement, Report } from "./api";
+import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, type Issue } from "./findings";
 import { Coverage, readMask, type Proposal } from "./coverage";
 import { paintMask, type PaintStats } from "./visibility";
@@ -354,7 +354,29 @@ export class Viewport {
     this.camera.updateProjectionMatrix();
     this.draw = true;
   }
-  async sync(state: Session) {
+  private style(layer: Layer, slots: Finish[]) {
+    layer.sourceMaterials.forEach((m, i) => {
+      const s = slots[i];
+      if (!s) return;
+      m.color.setRGB(...s.color);
+      m.metalness = s.metallic;
+      m.roughness = s.roughness;
+    });
+    this.draw = true;
+  }
+  previewMaterials(item: Piece, slots: Finish[]) {
+    const layer = this.layers.get(item.id);
+    if (!layer || layer.revision !== item.revision) return;
+    this.style(layer, slots);
+    return () => {
+      if (
+        this.layers.get(item.id) === layer &&
+        layer.revision === item.revision
+      )
+        this.style(layer, item.materials);
+    };
+  }
+  async sync(state: Session, materialEdit?: { id: string; revision: number }) {
     this.clearMark();
     const gen = ++this.generation;
     const identity = state.profile
@@ -397,6 +419,17 @@ export class Viewport {
       const id = p?.id ?? "body",
         revision = p?.revision ?? Number(!!state.profile?.skin);
       const before = this.layers.get(id);
+      // A color change never invalidates geometry, simulation or source images.
+      if (
+        p &&
+        before &&
+        materialEdit?.id === id &&
+        before.revision === materialEdit.revision &&
+        revision === before.revision + 1
+      ) {
+        this.style(before, p.materials);
+        before.revision = revision;
+      }
       if (before && before.revision === revision) {
         before.mesh.visible = p?.visible ?? this.visibility;
         if (before.mesh.visible) before.lastShown = gen;

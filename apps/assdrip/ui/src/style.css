@@ -337,10 +337,6 @@ small {
   width: 16px;
   height: 16px;
 }
-.mats .row {
-  min-width: 0;
-  overflow-wrap: anywhere;
-}
 .swatch {
   flex-shrink: 0;
 }
@@ -383,13 +379,6 @@ small {
   height: 57px;
   padding: 0 17px;
   border-bottom: 1px solid var(--border);
-}
-.mats {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px 14px;
-  color: var(--muted);
-  font-size: 12px;
 }
 .swatch {
   width: 13px;

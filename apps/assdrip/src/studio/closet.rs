@@ -230,6 +230,7 @@ pub(super) fn wear(
     edit.linked_clip = w.clip.clone();
     if source || !card.fitted {
         let mut clean = ad_project::edit::Layout::new(edit.draft.parts.len());
+        clean.finishes.clone_from(&edit.history.current.finishes);
         clean
             .reversed_faces
             .clone_from(&edit.history.current.reversed_faces);

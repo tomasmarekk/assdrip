@@ -8,6 +8,7 @@ import {
   Input,
   Label,
 } from "@heroui/react";
+import { MaterialEditor, useMaterials } from "./material-editor";
 import { validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
 import {
@@ -369,6 +370,7 @@ export function Inspector({
   const valid = validPlacement(placement);
   const blocked = dirty || !enabled || !item.visible;
   const [material, setMaterial] = useState(false);
+  const finishes = useMaterials(item, view);
   return (
     <>
       <div className="section">
@@ -383,6 +385,38 @@ export function Inspector({
         >
           <Input />
         </TextField>
+        {item.visible && item.materials.length > 0 && (
+          <>
+            <Button
+              size="sm"
+              variant="tertiary"
+              isDisabled={blocked}
+              onPress={() => {
+                finishes.cancel();
+                setMaterial(!material);
+              }}
+            >
+              <span
+                className="swatch"
+                style={{
+                  background:
+                    "color(srgb-linear " +
+                    finishes.values[0].color.join(" ") +
+                    ")",
+                }}
+              />
+              Materials · {item.materials.length}
+              {material ? <ChevronUp /> : <ChevronDown />}
+            </Button>
+            {material && (
+              <MaterialEditor
+                edit={finishes}
+                disabled={blocked}
+                apply={() => run(finishes.command())}
+              />
+            )}
+          </>
+        )}
         {item.warnings.map((x) => (
           <small key={x}>{x}</small>
         ))}
@@ -779,35 +813,6 @@ export function Inspector({
               </Tooltip.Content>
             </Tooltip>
           </div>
-        )}
-      </div>
-      <div className="section">
-        <Button
-          size="sm"
-          variant="ghost"
-          onPress={() => setMaterial(!material)}
-        >
-          Materials · {item.materials.length}{" "}
-          {material ? <ChevronUp /> : <ChevronDown />}
-        </Button>
-        {material && (
-          <>
-            <small>{item.faces.toLocaleString("en")} faces</small>
-            <div className="mats">
-              {item.materials.map((m, i) => (
-                <div className="row" key={i}>
-                  <span
-                    className="swatch"
-                    style={{
-                      background:
-                        "color(srgb-linear " + m.color.join(" ") + ")",
-                    }}
-                  />
-                  {m.name}
-                </div>
-              ))}
-            </div>
-          </>
         )}
       </div>
       {item.weighted && (

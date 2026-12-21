@@ -1,0 +1,99 @@
+.finishEditor {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  margin: 0;
+}
+.finishList {
+  display: grid;
+  gap: 4px;
+  max-height: 172px;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.finishEditor .materialSlot {
+  width: 100%;
+  min-width: 0;
+  text-align: left;
+  border: 1px solid transparent;
+  padding: 7px;
+  border-radius: 12px;
+  cursor: pointer;
+}
+.finishEditor .materialSlot:hover {
+  background: #ffffff09;
+}
+.finishEditor .materialSlot[aria-pressed="true"] {
+  border-color: #ffffff30;
+  background: #ffffff0b;
+}
+.finishEditor .materialSlot span {
+  min-width: 0;
+}
+.finishEditor .materialSlot i {
+  box-shadow: inset 0 0 0 1px #ffffff38;
+}
+.tintValue {
+  display: grid;
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 9px;
+  border: 1px solid #ffffff25;
+  background: #121214;
+  padding: 5px 10px 5px 5px;
+  border-radius: 12px;
+}
+.tintValue input {
+  padding: 0;
+  outline: none;
+  border: none;
+  background: none;
+  min-width: 0;
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+}
+.tintValue:focus-within {
+  border-color: #ddd;
+}
+.tintValue input[aria-invalid="true"] {
+  color: #ffb19a;
+}
+.tintValue input[type="color"] {
+  height: 28px;
+  cursor: pointer;
+}
+.tintValue input::-webkit-color-swatch-wrapper {
+  padding: 0;
+}
+.tintValue input::-webkit-color-swatch {
+  border-radius: 8px;
+  border: 1px solid #ffffff20;
+}
+.tintChips {
+  display: grid;
+  grid-template-columns: repeat(8, 1fr);
+  gap: 8px;
+  padding: 2px 3px;
+}
+.tintChips button {
+  height: 23px;
+  border-radius: 7px;
+  border: 1px solid #ffffff30;
+  cursor: pointer;
+}
+.tintChips button:is([aria-pressed="true"], :focus-visible) {
+  outline: 1.5px solid white;
+  outline-offset: 2px;
+}
+.tintChips button:hover {
+  box-shadow: 0 0 0 2px #ffffff50;
+}
+.finishFactor {
+  display: grid;
+  gap: 4px;
+}
+.finishEditor small {
+  line-height: 1.4;
+}

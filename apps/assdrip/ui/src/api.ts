@@ -7,11 +7,10 @@ export type Placement = {
   scale: number;
   factors?: Triple;
 };
-export type Textures = {
-  color: Triple;
+export type Finish = { color: Triple; roughness: number; metallic: number };
+export type Textures = Finish & {
   name: string;
-  roughness: number;
-  metallic: number;
+  original?: Finish | null;
   base: number | null;
   normal: number | null;
   orm: number | null;

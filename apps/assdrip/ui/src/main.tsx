@@ -323,7 +323,12 @@ function App() {
         ].includes(action.type)
       )
         viewport?.seek(null);
-      await viewport?.sync(current);
+      await viewport?.sync(
+        current,
+        action.type === "setMaterials"
+          ? { id: String(action.id), revision: Number(action.revision) }
+          : undefined,
+      );
       if (
         (action.type === "add" || action.type === "tryOn") &&
         current.profile &&
@@ -1015,6 +1020,7 @@ function App() {
           pieces={items}
           busy={!!busy}
           added={fitting.added}
+          run={run}
           finish={async (a) => {
             if (!a || (await run(a))) arrange(undefined);
           }}

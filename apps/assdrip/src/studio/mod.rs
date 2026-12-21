@@ -7,6 +7,7 @@ mod layering;
 mod library;
 mod live;
 mod look;
+mod materials;
 mod outfits;
 pub(crate) mod pattern;
 mod preview;
@@ -134,6 +135,12 @@ enum Action {
     },
     Add {
         path: PathBuf,
+    },
+    SetMaterials {
+        id: String,
+        revision: u64,
+        #[serde(deserialize_with = "materials::slots")]
+        finishes: ad_project::edit::Finishes,
     },
     ReviewMask {
         id: String,
@@ -352,6 +359,7 @@ impl Workspace {
                 | Solo { .. }
                 | Wear { .. }
                 | SaveOutfit { .. }
+                | SetMaterials { .. }
                 | ReviewMask { .. }
                 | ApplyMask { .. }
                 | SaveToLibrary { .. }
@@ -497,6 +505,14 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            SetMaterials {
+                id,
+                revision,
+                finishes,
+            } => {
+                materials::apply(w, &id, revision, finishes)?;
+                message = "Materials updated.".into();
+            }
             ReviewMask { id, automatic } => {
                 result = visibility::review(w, &id, automatic, stop, task)?;
             }
@@ -875,7 +891,7 @@ impl Workspace {
         for p in &w.pieces {
             let g = p.edit();
             let m = p.scene.garment().unwrap();
-            let materials:Vec<_>=g.draft.materials.iter().map(|m|json!({"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
+            let materials:Vec<_>=export::styled(&g.draft,&g.history.current).iter().enumerate().map(|(i,m)|json!({"original":g.history.current.finishes.contains_key(&i).then(||materials::original(&g.draft.materials[i])),"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "masked":!g.history.current.body_mask.is_empty(),

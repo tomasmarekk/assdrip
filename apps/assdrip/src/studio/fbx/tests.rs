@@ -37,13 +37,30 @@ fn matrix(m: ufbx::Matrix) -> DMat4 {
 }
 #[test]
 fn binary_round_trip_preserves_bind_pose_weights_and_corners() -> Result<()> {
-    let w = wardrobe()?;
+    let mut w = wardrobe()?;
+    let blue = ad_project::edit::Finish {
+        color: [0., 0.25, 1.],
+        roughness: 0.5,
+        metallic: 0.75,
+    };
+    w.pieces[0]
+        .scene
+        .edit
+        .as_mut()
+        .unwrap()
+        .history
+        .current
+        .finishes
+        .insert(0, blue);
     let dir = tempfile::tempdir()?;
     let out = dir.path().join("export");
     let stop = AtomicBool::new(false);
     let count = AtomicUsize::new(0);
     let result = write(&w, &out, &stop, &count)?;
     assert_eq!(count.load(Ordering::Relaxed), 1);
+    let mat = &result["meshes"][0]["materials"][0];
+    assert_eq!(mat["color"], json!(blue.color));
+    assert_eq!(mat["metallic"], blue.metallic);
     let file = out.join(result["meshes"][0]["file"].as_str().unwrap());
     let bytes = fs::read(&file)?;
     let (reference, bones) = ad_import::reference::body(&bytes, &stop)?;

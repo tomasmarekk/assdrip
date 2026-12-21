@@ -281,7 +281,8 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let fabric = doc["format"] == "assdrip.wardrobe/4";
+        let styled = doc["format"] == "assdrip.wardrobe/5";
+        let fabric = styled || doc["format"] == "assdrip.wardrobe/4";
         let embedded =
             doc["format"] == "assdrip.wardrobe/3" || (fabric && doc.get("preview").is_some());
         let has_outfits = fabric || embedded || doc["format"] == "assdrip.wardrobe/2";
@@ -321,6 +322,12 @@ impl Wardrobe {
             }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
+            if let Some(hash) = row.get("finishes") {
+                if !styled {
+                    return Err(invalid("Invalid material version."));
+                }
+                materials::load(last, &dir, hash)?;
+            }
             if let Some(hash) = row.get("movement") {
                 if !fabric || !hash.is_string() {
                     return Err(invalid("Invalid fabric preview version."));
@@ -470,6 +477,9 @@ impl Wardrobe {
             let project = dir.save(&s, false)?;
             let mut row =
                 json!({"name":piece.name,"hash":ad_interchange::sha256(&std::fs::read(project)?)});
+            if !s.layout.finishes.is_empty() {
+                row["finishes"] = materials::save(piece, &stage.path().join(i.to_string()))?;
+            }
             let mask = &s.layout.movement;
             if !mask.is_empty() {
                 let mesh = piece.scene.garment().unwrap();
@@ -521,6 +531,13 @@ impl Wardrobe {
             .any(|p| !p.edit().history.current.movement.is_empty())
         {
             doc["format"] = json!("assdrip.wardrobe/4");
+            doc["outfits"] = json!(outfits);
+        }
+        if pieces
+            .iter()
+            .any(|p| !p.edit().history.current.finishes.is_empty())
+        {
+            doc["format"] = json!("assdrip.wardrobe/5");
             doc["outfits"] = json!(outfits);
         }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;

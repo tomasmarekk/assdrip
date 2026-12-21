@@ -52,6 +52,24 @@ fn is_midpoint(v: &u8) -> bool {
     *v == midpoint()
 }
 
+/// Per-slot linear factors, separate from the immutable material and textures.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Finish {
+    pub color: [f32; 3],
+    pub roughness: f32,
+    pub metallic: f32,
+}
+impl Finish {
+    pub fn valid(self) -> bool {
+        self.color
+            .into_iter()
+            .chain([self.roughness, self.metallic])
+            .all(|x| (0.0..=1.0).contains(&x))
+    }
+}
+pub type Finishes = std::collections::BTreeMap<usize, Finish>;
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Layout {
@@ -69,6 +87,9 @@ pub struct Layout {
     /// Persisted by the wardrobe container, outside the single-item contract.
     #[serde(skip)]
     pub movement: Arc<[u8]>,
+    /// Wardrobe /5 owns these. They are never baked into the original import.
+    #[serde(skip)]
+    pub finishes: Finishes,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -91,6 +112,7 @@ impl Layout {
             pose: Default::default(),
             frozen: Default::default(),
             movement: Default::default(),
+            finishes: Default::default(),
             weight_locks: vec![],
             lining: vec![],
             solved: None,
@@ -102,7 +124,8 @@ impl Layout {
         }
     }
     pub fn valid(&self, count: usize) -> bool {
-        self.reversed_faces.len() <= 250_000
+        self.finishes.values().all(|v| v.valid())
+            && self.reversed_faces.len() <= 250_000
             && self.reversed_faces.windows(2).all(|p| p[0] < p[1])
             && self.body_mask.len() <= 32768
             && self

@@ -23,6 +23,14 @@ Search by name or character and filter by category. The heart adds a favorite. A
 
 Click **Wear** to add a separate outer layer. On a different Full Body character **Fit & wear** reshapes a saved fit when the surface topology and skeleton order match. Review areas around the shoulders, hips and trim on your target character in motion. For a different cut or an incompatible character use the sliders on the card to start again from the original mesh. Unweighted meshes open in guided setup. Press **G** again to return to the inspector.
 
+## Garment materials
+
+In **Review mesh** or the inspector's **Materials** panel, select a material. Click a swatch, open the color picker or paste a six-digit sRGB hex code. **Texture tint** multiplies the existing colors, so white keeps the source texture. On a solid material this controls the base color. Lower **Roughness** for sharper reflections. **Metallic** controls the metal response. With a packed ORM texture both sliders multiply their own channel.
+
+Check the result in the viewport. In setup choose **Choose area** to keep the changes. In the inspector click **Apply materials** before switching layers, saving or exporting. **Discard** cancels the preview. **Original** restores just the selected material to the imported values. Applying several slot edits creates one undo step. The imported textures stay unchanged.
+
+Saved wardrobes and library entries with material edits require Studio 0.2.41 or later (wardrobe format 5). A reset to all original values removes that requirement on the next save. For a multi-size export use matching settings on every size. The FBX folder contains the factors in `meshes.json` for importers with limited material support.
+
 ## Body visibility
 
 Select a visible fitted layer and choose **Auto visibility** under **Body visibility**. With a motion loaded, Studio checks which skin stays under the garment in Reference and every frame of the selected clip. It checks up to 35 mm outward, skips free fabric and leaves a margin at openings. This uses bone motion. It cannot predict every cloth pose or see through lace. Check openings and transparent materials before accepting.

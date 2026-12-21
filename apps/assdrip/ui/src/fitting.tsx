@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { MaterialEditor, useMaterials } from "./material-editor";
 import {
   Button,
   Checkbox,
@@ -150,6 +151,7 @@ function Areas({
 }
 
 type Props = {
+  run: (a: Action) => Promise<boolean | undefined>;
   item: Piece;
   pieces: Piece[];
   view: Viewport;
@@ -157,7 +159,16 @@ type Props = {
   added: boolean;
   finish: (a?: Action) => void;
 };
-export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
+export function Fitting({
+  item,
+  pieces,
+  view,
+  busy,
+  added,
+  finish,
+  run,
+}: Props) {
+  const materials = useMaterials(item, view);
   const [step, go] = useState(added ? 0 : 1);
   const [kind, pick] = useState(() => initialStyle(item.name, item.dress));
   const [selection, select] = useState(() => selectionFor(kind));
@@ -391,7 +402,9 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
     return () => window.removeEventListener("keydown", key);
   }, [step, busy]);
   const shown = hover ?? placement;
-  function next() {
+  async function next() {
+    if (step === 0 && materials.dirty && !(await run(materials.command())))
+      return;
     if (step !== 2) {
       go(step + 1);
       return;
@@ -439,7 +452,8 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
               </h3>
               <small>
                 {item.faces.toLocaleString("en")} triangles ·{" "}
-                {item.materials.length} material slots
+                {item.materials.length} material{" "}
+                {item.materials.length === 1 ? "slot" : "slots"}
               </small>
               {item.warnings.map((x) => (
                 <p key={x}>{x}</p>
@@ -455,28 +469,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
             </div>
             <div className="section">
               <h3>Materials</h3>
-              {item.materials.map((m, i) => (
-                <div key={i} className="materialSlot">
-                  <i
-                    style={{
-                      background:
-                        "color(srgb-linear " + m.color.join(" ") + ")",
-                    }}
-                  />
-                  <div>
-                    <strong>{m.name || "Material " + (i + 1)}</strong>
-                    <small>
-                      {[
-                        m.base != null ? "Texture" : "Solid color",
-                        m.normal != null ? "Normal" : null,
-                        m.orm != null ? "ORM" : null,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </small>
-                  </div>
-                </div>
-              ))}
+              <MaterialEditor edit={materials} disabled={busy} />
             </div>
           </>
         ) : step === 1 ? (

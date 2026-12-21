@@ -352,10 +352,11 @@ fn surfaces(
     folder: &Path,
     name: &str,
     draft: &Draft,
+    layout: &ad_project::edit::Layout,
     stop: &AtomicBool,
 ) -> Result<Vec<Value>> {
     let mut list = vec![];
-    for (i, m) in draft.materials.iter().enumerate() {
+    for (i, m) in export::styled(draft, layout).iter().enumerate() {
         check(stop)?;
         let id = material(i);
         let label = format!("M_{name}_{i:02}_{}", publish::slug(&m.name, "Fabric"));
@@ -501,7 +502,14 @@ pub(super) fn write(
         let objects = b.begin("Objects", &[]);
         geometry(&mut b, &name, m, stop)?;
         rig(&mut b, &profile.rig, m, stop)?;
-        let materials = surfaces(&mut b, stage.path(), &name, draft, stop)?;
+        let materials = surfaces(
+            &mut b,
+            stage.path(),
+            &name,
+            draft,
+            &piece.edit().history.current,
+            stop,
+        )?;
         b.end(objects);
         connections(&mut b, &profile.rig, draft);
         b.write(fs::File::create_new(stage.path().join(&file))?)?;
