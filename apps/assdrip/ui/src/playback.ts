@@ -25,6 +25,40 @@ type Preview = {
   dispose: () => void;
 };
 
+// Spacing is independent of the current animation frame. Keep the latest
+// combinations in memory so switching back does not require another solve.
+export class SpacingCache {
+  private entries = new Map<string, ArrayBuffer>();
+  private bytes = 0;
+  private budget: number;
+  constructor(budget = 16 * 1024 * 1024) {
+    this.budget = budget;
+  }
+  get(key: string) {
+    const data = this.entries.get(key);
+    if (data) {
+      this.entries.delete(key);
+      this.entries.set(key, data);
+    }
+    return data;
+  }
+  store(key: string, data: ArrayBuffer) {
+    const old = this.entries.get(key);
+    if (old) {
+      this.bytes -= old.byteLength;
+      this.entries.delete(key);
+    }
+    if (!data.byteLength || data.byteLength > this.budget) return;
+    this.entries.set(key, data);
+    this.bytes += data.byteLength;
+    for (const [k, buf] of this.entries) {
+      if (this.bytes <= this.budget) break;
+      this.entries.delete(k);
+      this.bytes -= buf.byteLength;
+    }
+  }
+}
+
 // Keep recent outfits ready for quick comparisons. This budget only applies
 // to inactive GPU buffers and textures, never the wardrobe or visible pieces.
 export function trimPreviews<T extends Preview>(

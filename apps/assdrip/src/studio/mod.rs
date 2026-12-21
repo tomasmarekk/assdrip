@@ -1616,22 +1616,31 @@ mod interaction_tests {
             w.wear(name)?;
             let layers = w.visible_layers();
             assert_eq!(layers, [0, i]);
-            let meshes = layering::outfit(&w, &layers, &stop)?;
-            assert_eq!(meshes.len(), 2);
-            for m in &meshes {
-                ad_interchange::validate_mesh(m)?;
+            for order in [[0, i], [i, 0]] {
+                let meshes = layering::outfit(&w, &order, &stop)?;
+                assert_eq!(meshes.len(), 2);
+                assert_eq!(
+                    meshes[0].positions,
+                    w.pieces[order[0]].scene.garment().unwrap().positions
+                );
+                for m in &meshes {
+                    ad_interchange::validate_mesh(m)?;
+                }
+                for surface in [&*meshes[0], &w.profile.as_ref().unwrap().body] {
+                    let mut scanner =
+                        ad_geometry::contact::Scanner::new(surface, &meshes[1], 0.003, &stop)
+                            .map_err(author::failure)?;
+                    let report = scanner
+                        .measure(
+                            surface.positions.clone(),
+                            meshes[1].positions.clone(),
+                            &stop,
+                        )
+                        .map_err(author::failure)?;
+                    assert_eq!(report.crossings, 0, "{name} · {order:?}");
+                }
+                println!("{name} · {order:?} clear of jeans and body");
             }
-            let mut scanner =
-                ad_geometry::contact::Scanner::new(&meshes[0], &meshes[1], 0.003, &stop)
-                    .map_err(author::failure)?;
-            let report = scanner
-                .measure(
-                    meshes[0].positions.clone(),
-                    meshes[1].positions.clone(),
-                    &stop,
-                )
-                .map_err(author::failure)?;
-            println!("{name} · {} crossings with jeans", report.crossings);
         }
         Ok(())
     }

@@ -9,7 +9,7 @@ import { locate, marker, type Issue } from "./findings";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
-import { trimPreviews } from "./playback";
+import { SpacingCache, trimPreviews } from "./playback";
 
 export type Time = {
   frame: number;
@@ -116,8 +116,11 @@ export class Viewport {
     }
   }
   private stackKey = "";
+  private spacing = new SpacingCache();
+  private stackRequest = 0;
   private separate = true;
   onLayerProblem?: (problem: string) => void;
+  onSpacing?: (pending: boolean) => void;
   layering(enabled: boolean) {
     this.separate = enabled;
     this.pose.separate.value = enabled && !this.exitBrush;
@@ -130,15 +133,25 @@ export class Viewport {
     const key = JSON.stringify(order);
     if (this.stackKey === key) return;
     this.stackKey = key;
+    const request = ++this.stackRequest;
     for (const l of this.layers.values()) {
       const a = l.mesh.geometry.getAttribute("stackOffset");
       a.array.fill(0);
       a.needsUpdate = true;
     }
-    if (!this.profile || order.length < 2) return;
-    void invoke<ArrayBuffer>("layer_preview", { pieces: order })
+    if (!this.profile || order.length < 2) {
+      this.onSpacing?.(false);
+      return;
+    }
+    const cached = this.spacing.get(key);
+    this.onSpacing?.(!cached);
+    const current = () => !this.disposed && request === this.stackRequest;
+    const response = cached
+      ? Promise.resolve(cached)
+      : invoke<ArrayBuffer>("layer_preview", { pieces: order });
+    void response
       .then((buf) => {
-        if (this.disposed || key !== this.stackKey) return;
+        if (!current()) return;
         const sizes = new Uint32Array(buf),
           values = new Float32Array(buf);
         let offset = 0;
@@ -156,13 +169,17 @@ export class Viewport {
           dest.needsUpdate = true;
           offset += 3 * n;
         }
+        if (!cached) this.spacing.store(key, buf);
         this.draw = true;
       })
       .catch((e) => {
-        if (key === this.stackKey && !this.disposed) {
+        if (current()) {
           this.stackKey = "";
           this.onLayerProblem?.(String(e));
         }
+      })
+      .finally(() => {
+        if (current()) this.onSpacing?.(false);
       });
   }
   private removeMark?: () => void;
@@ -249,6 +266,9 @@ export class Viewport {
       this.pose = new Pose(state.profile?.bones ?? 0);
       this.profile = identity;
       this.stackKey = "";
+      this.stackRequest++;
+      this.spacing = new SpacingCache();
+      this.onSpacing?.(false);
       this.layering(this.separate);
       this.motion = "";
       this.seek(null);

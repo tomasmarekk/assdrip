@@ -1,6 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { samplePose, trimPreviews } from "../src/playback.ts";
+import { samplePose, trimPreviews, SpacingCache } from "../src/playback.ts";
+
+test("spacing retains recent layer orders within a byte budget", () => {
+  const cache = new SpacingCache(12);
+  const a = new ArrayBuffer(6),
+    b = new ArrayBuffer(6);
+  cache.store("jacket:1/jeans:1", a);
+  cache.store("jeans:1/jacket:1", b);
+  assert.equal(cache.get("jacket:1/jeans:1"), a);
+  cache.store("jacket:2/jeans:1", new ArrayBuffer(5));
+  assert.equal(cache.get("jeans:1/jacket:1"), undefined);
+  cache.store("jacket:2/jeans:1", b);
+  cache.store("huge", new ArrayBuffer(32));
+  assert.equal(cache.get("huge"), undefined);
+  assert.equal(cache.get("jacket:1/jeans:1"), a);
+  assert.equal(cache.get("jacket:2/jeans:1"), b);
+});
 
 test("a 30 Hz walk renders eight distinct poses per interval at 240 Hz", () => {
   const palette = new Float32Array(2 * 16);

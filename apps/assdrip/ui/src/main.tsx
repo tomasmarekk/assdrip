@@ -119,6 +119,7 @@ function App() {
     return () => window.removeEventListener("keydown", back);
   }, [isolated]);
   const [separate, layering] = useState(true);
+  const [spacing, setSpacing] = useState(false);
   const [setup, arrange] = useState<{ id: string; added: boolean }>();
   const [brushing, setBrush] = useState("");
   const canvas = useRef<HTMLCanvasElement>(null),
@@ -363,6 +364,7 @@ function App() {
     }
     viewport.onLayerProblem = (problem) =>
       warn("Could not preview layer spacing. " + problem);
+    viewport.onSpacing = setSpacing;
     setView(viewport);
     void run({ type: "start" }, viewport);
     const win = getCurrentWindow();
@@ -720,18 +722,27 @@ function App() {
                   isDisabled={editing}
                   variant="secondary"
                   aria-pressed={separate}
+                  aria-busy={separate && spacing}
                   onPress={() => {
                     view?.layering(!separate);
                     layering(!separate);
                   }}
                 >
-                  <Layers3 />
-                  {editing
-                    ? "Editing source"
-                    : separate
-                      ? "Spacing on"
-                      : "Spacing off"}{" "}
-                  · Preview
+                  {spacing && separate && !editing ? (
+                    <>
+                      <Spinner size="sm" className="taskSpinner" />
+                      Spacing layers…
+                    </>
+                  ) : (
+                    <>
+                      <Layers3 />
+                      {editing
+                        ? "Editing source"
+                        : separate
+                          ? "Spacing on · Preview"
+                          : "Spacing off · Preview"}
+                    </>
+                  )}
                 </Button>
               </div>
             )}

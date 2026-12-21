@@ -245,6 +245,65 @@ impl Surface<'_> {
     fn tri(&self, i: usize) -> Tri {
         triangle(&self.mesh.faces[i], &self.points)
     }
+    /// Strict crossings only, using the existing BVH. Each face of the other
+    /// mesh appears once even when it cuts through multiple folds.
+    pub fn crossed_faces(&self, other: &Mesh, stop: &AtomicBool) -> Result<Vec<FaceId>> {
+        check(stop)?;
+        let mut found = Vec::new();
+        let mut stack = Vec::new();
+        let mut visited = 0;
+        let mut tested = 0;
+        for (i, face) in other.faces.iter().enumerate() {
+            if face
+                .vertices
+                .iter()
+                .any(|id| id.0 as usize >= other.positions.len())
+            {
+                return Err(Failure::InvalidInput);
+            }
+            let tri = triangle(face, &other.positions);
+            if tri.iter().any(|p| !p.is_finite()) {
+                return Err(Failure::InvalidInput);
+            }
+            let bounds = Bounds::new(tri);
+            stack.clear();
+            stack.push(0);
+            while let Some(node) = stack.pop() {
+                if visited % 512 == 0 {
+                    check(stop)?;
+                }
+                visited += 1;
+                if visited > PAIR_LIMIT * 4 {
+                    return Err(Failure::PairLimit);
+                }
+                let n = &self.nodes[node];
+                if bounds.gap_sq(Bounds(n.low, n.high)) > TOUCH * TOUCH {
+                    continue;
+                }
+                if let Some((l, r)) = n.children {
+                    stack.extend([l, r]);
+                    continue;
+                }
+                for &j in &self.order[n.range.clone()] {
+                    let t = self.tri(j);
+                    if bounds.gap_sq(Bounds::new(t)) > TOUCH * TOUCH {
+                        continue;
+                    }
+                    tested += 1;
+                    if tested > PAIR_LIMIT {
+                        return Err(Failure::PairLimit);
+                    }
+                    if crosses(tri, t) {
+                        found.push(FaceId(i as u32));
+                        stack.clear();
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(found)
+    }
+
     // Preserve the topology, face IDs and partition across the entire clip.
     fn refit(&mut self, points: Vec<DVec3>, stop: &AtomicBool) -> Result<Vec<Bounds>> {
         if points.len() != self.mesh.positions.len() || points.iter().any(|p| !p.is_finite()) {
@@ -627,6 +686,31 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn crossed_faces_matches_full_scan_and_skips_coplanar_contact() {
+        let stop = AtomicBool::new(false);
+        let mut a = mesh([ZERO, X, Y]);
+        a.faces.push(a.faces[0].clone());
+        a.corners.extend_from_within(..3);
+        let mut b = mesh([ZERO, X, Y]);
+        b.positions.extend([X * 0.2 - Z, X * 0.2 + Z, X * 0.2 + Y]);
+        b.faces.push(Face {
+            vertices: [VertexId(3), VertexId(4), VertexId(5)],
+            slot: 0,
+        });
+        b.corners.extend_from_within(..3);
+        let surface = Surface::build(&a, &stop).unwrap();
+        let crossed = surface.crossed_faces(&b, &stop).unwrap();
+        assert_eq!(crossed, [FaceId(1)]);
+        let mut scanner = Scanner::new(&a, &b, 0.003, &stop).unwrap();
+        let report = scanner
+            .measure(a.positions.clone(), b.positions.clone(), &stop)
+            .unwrap();
+        assert_eq!(report.crossings, 2);
+        assert_eq!(crossed, scanner.crossing_faces());
+        assert!(surface.crossed_faces(&b, &AtomicBool::new(true)).is_err());
+    }
+
     #[test]
     fn new_pair_is_reported_even_when_total_does_not_change() {
         let stop = AtomicBool::new(false);

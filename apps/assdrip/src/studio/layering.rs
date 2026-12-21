@@ -40,6 +40,92 @@ pub(super) fn outfit(w: &Wardrobe, indices: &[usize], stop: &AtomicBool) -> Resu
     solve(profile, &layers, stop)
 }
 
+// A sphere touching the underlying fabric from the outside gives a smooth
+// clearance across open edges, thin doubled panels and reversed linings.
+// Both the preview and Wardrobe Item export operate in metres.
+const CELL: f64 = 0.032;
+fn outward(body: &Surface, p: DVec3) -> DVec3 {
+    let hit = body.nearest(p);
+    if hit.distance > 0.015 {
+        (p - hit.point).normalize_or_zero()
+    } else {
+        hit.normal
+    }
+}
+
+fn clearance(surface: &Surface, p: DVec3, out: DVec3) -> f64 {
+    let mut distance = 0.;
+    for _ in 0..3 {
+        let center = p + out * (distance + CELL);
+        let v = surface.nearest(center).point - p;
+        let up = v.dot(out);
+        let side_sq = (v - out * up).length_squared();
+        if side_sq > CELL * CELL || !(-GAP..=REACH).contains(&up) {
+            break;
+        }
+        let next = up + GAP + (CELL * CELL - side_sq).sqrt() - CELL;
+        if next <= distance {
+            break;
+        }
+        distance = next;
+    }
+    distance
+}
+
+// Nearby points on distinct panels share a displacement even if their UVs,
+// materials and topology differ. Taking the maximum preserves panel thickness.
+#[derive(Default)]
+struct Field(std::collections::HashMap<glam::I64Vec3, (DVec3, f64)>);
+
+fn nodes(p: DVec3) -> [(glam::I64Vec3, f64); 8] {
+    let q = p / CELL;
+    let base = q.floor();
+    let f = q - base;
+    std::array::from_fn(|i| {
+        let i = i as i64;
+        let offset = glam::I64Vec3::new(i & 1, (i >> 1) & 1, (i >> 2) & 1);
+        let w = DVec3::ONE - (offset.as_dvec3() - f).abs();
+        (base.as_i64vec3() + offset, w.x * w.y * w.z)
+    })
+}
+
+impl Field {
+    fn push(&mut self, p: DVec3, out: DVec3, distance: f64) {
+        for (key, _) in nodes(p) {
+            let (dir, d) = self.0.entry(key).or_default();
+            *dir += out * distance;
+            *d = d.max(distance);
+        }
+    }
+
+    fn apply(
+        self,
+        mesh: &mut Arc<Mesh>,
+        locked: &BTreeSet<usize>,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        if self.0.is_empty() {
+            return Ok(());
+        }
+        for (i, p) in Arc::make_mut(mesh).positions.iter_mut().enumerate() {
+            if i % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if locked.contains(&i) {
+                continue;
+            }
+            let mut delta = DVec3::ZERO;
+            for (key, weight) in nodes(*p) {
+                if let Some(&(dir, d)) = self.0.get(&key) {
+                    delta += dir.normalize_or_zero() * (weight * d);
+                }
+            }
+            *p += delta;
+        }
+        Ok(())
+    }
+}
+
 fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<Arc<Mesh>>> {
     let mut meshes = layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>();
     if meshes.len() < 2 {
@@ -57,8 +143,7 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
         let margin = DVec3::splat(REACH);
         for (outer, mesh) in above.iter_mut().enumerate() {
             let locked = &layers[inner + 1 + outer].frozen;
-            let mut offsets = vec![DVec3::ZERO; mesh.positions.len()];
-            let mut moved = false;
+            let mut field = Field::default();
             for (i, &p) in mesh.positions.iter().enumerate() {
                 if i % 512 == 0 {
                     ad_geometry::check(stop).map_err(author::failure)?;
@@ -66,53 +151,47 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
                 if locked.contains(&i) || p.cmplt(lo - margin).any() || p.cmpgt(hi + margin).any() {
                     continue;
                 }
-                let hit = surface.nearest(p);
-                if hit.distance >= REACH {
-                    continue;
+                let out = outward(&body, p);
+                let d = clearance(&surface, p, out);
+                if d > 0. {
+                    field.push(p, out, d);
                 }
-                let anchor = body.nearest(p);
-                let out = if anchor.distance > 0.015 {
-                    (p - anchor.point).normalize_or_zero()
-                } else {
-                    anchor.normal
-                };
-                // A lining may have the opposite winding. Use the character
-                // to choose the outside. Avoid pulling an adjacent cuff over a seam.
-                let mut n = hit.normal;
-                if n.dot(out) < 0. {
-                    n = -n;
-                }
-                let signed = (p - hit.point).dot(n);
-                if n.dot(out) < 0.32 || signed >= GAP || signed.abs() < hit.distance * 0.65 {
-                    continue;
-                }
-                let fade = ((REACH - hit.distance) / 0.015).min(1.);
-                offsets[i] = n * (GAP - signed) * fade;
-                moved = true;
             }
-            if !moved {
-                continue;
-            }
-            // Carry some of the displacement to neighbouring vertices so the
-            // edge of a collar or belt does not create sharp spikes.
-            let mut spread = offsets.clone();
-            for f in &mesh.faces {
-                let [a, b, c] = f.vertices.map(|v| v.0 as usize);
-                for (u, v) in [(a, b), (b, c), (c, a), (b, a), (c, b), (a, c)] {
-                    if locked.contains(&u) {
-                        continue;
-                    }
-                    let length = mesh.positions[u].distance(mesh.positions[v]);
-                    let reach = offsets[v].length() - length * 0.55;
-                    if reach > spread[u].length() && offsets[u].dot(offsets[v]) >= 0. {
-                        spread[u] = offsets[v].normalize_or_zero() * reach;
+            field.apply(mesh, locked, stop)?;
+            // A waistband may pass through a large triangle without hitting
+            // any of its vertices. Check the faces after lifting the panels.
+            let mut best = mesh.clone();
+            let mut fewest = usize::MAX;
+            for pass in 0..=4 {
+                let crossed = surface.crossed_faces(mesh, stop).map_err(author::failure)?;
+                if crossed.len() < fewest {
+                    fewest = crossed.len();
+                    best = mesh.clone();
+                }
+                if crossed.is_empty() || pass == 4 {
+                    break;
+                }
+                let mut field = Field::default();
+                let mut affected = vec![false; mesh.positions.len()];
+                for face in crossed {
+                    for id in mesh.faces[face.0 as usize].vertices {
+                        affected[id.0 as usize] = true;
                     }
                 }
+                for (i, &p) in mesh.positions.iter().enumerate() {
+                    if i % 1024 == 0 {
+                        ad_geometry::check(stop).map_err(author::failure)?;
+                    }
+                    if affected[i] && !locked.contains(&i) {
+                        field.push(p, body.nearest(p).normal, 0.004);
+                    }
+                }
+                if field.0.is_empty() {
+                    break;
+                }
+                field.apply(mesh, locked, stop)?;
             }
-            let m = Arc::make_mut(mesh);
-            for (p, d) in m.positions.iter_mut().zip(spread) {
-                *p += d;
-            }
+            *mesh = best;
         }
     }
     for (layer, mesh) in layers.iter().zip(&mut meshes) {
@@ -170,4 +249,31 @@ pub(super) async fn layer_preview(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adjacent_panels_share_clearance_but_frozen_and_distant_points_stay_put() -> Result<()> {
+        let dir =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let mut mesh = Arc::new(ad_interchange::load_profile(&dir.join("profile.json"))?.body);
+        let p = DVec3::new(0.013, 1.005, -0.009);
+        let q = p + DVec3::X * 0.001;
+        Arc::make_mut(&mut mesh).positions[..4].copy_from_slice(&[p, q, p, q + DVec3::Y]);
+        let original = mesh.clone();
+        let locked = BTreeSet::from([2]);
+        let mut field = Field::default();
+        field.push(p, DVec3::Z, 0.008);
+        field.push(q, DVec3::Z, 0.003);
+        field.apply(&mut mesh, &locked, &AtomicBool::new(false))?;
+        for i in [0, 1] {
+            assert!((mesh.positions[i] - original.positions[i]).distance(DVec3::Z * 0.008) < 1e-10);
+        }
+        assert_eq!(&mesh.positions[2..4], &original.positions[2..4]);
+        assert_eq!(original.positions[0], p);
+        Ok(())
+    }
 }
