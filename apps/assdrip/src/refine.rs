@@ -52,6 +52,26 @@ struct MotionContact {
     deficit: f64,
 }
 
+pub(crate) fn bind_gradient(
+    mesh: &Mesh,
+    rig: &ad_domain::Skeleton,
+    pose: &[glam::DMat4],
+    i: usize,
+    n: DVec3,
+) -> Result<DVec3> {
+    let mut gradient = DVec3::ZERO;
+    let weights = mesh
+        .skin
+        .at(ad_domain::VertexId(i as u32))
+        .ok_or_else(|| error("Missing weights"))?;
+    for w in weights {
+        let j = w.bone.0 as usize;
+        let a = glam::DMat3::from_mat4(pose[j] * rig.0[j].inverse_bind);
+        gradient += (a.transpose() * n) * f64::from(w.weight);
+    }
+    Ok(gradient)
+}
+
 impl MotionContact {
     // For posed point y = Ax + b, a bind edit d opens a posed gap by
     // n.dot(A d) = (A^T n).dot(d). Translation has no effect on a gap change.
@@ -63,16 +83,7 @@ impl MotionContact {
         request: DVec3,
     ) -> Result<Self> {
         let n = request.normalize_or_zero();
-        let mut gradient = DVec3::ZERO;
-        let weights = mesh
-            .skin
-            .at(ad_domain::VertexId(i as u32))
-            .ok_or_else(|| error("Missing weights"))?;
-        for w in weights {
-            let j = w.bone.0 as usize;
-            let a = glam::DMat3::from_mat4(pose[j] * rig.0[j].inverse_bind);
-            gradient += (a.transpose() * n) * f64::from(w.weight);
-        }
+        let gradient = bind_gradient(mesh, rig, pose, i, n)?;
         Ok(Self {
             gradient,
             deficit: request.length(),

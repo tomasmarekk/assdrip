@@ -225,6 +225,8 @@ enum Action {
         id: String,
     },
     AdjustFit {
+        #[serde(default)]
+        protect: bool,
         id: String,
         revision: u64,
         placement: Placement,
@@ -703,7 +705,9 @@ impl Workspace {
                 id,
                 revision,
                 placement,
+                protect,
             } => {
+                let clip = if protect { w.clip.clone() } else { None };
                 let piece = w.get_mut(&id)?;
                 let g = piece.edit();
                 let mut layout = g.history.current.clone();
@@ -727,10 +731,18 @@ impl Workspace {
                     .filter(|f| f.matches(piece, None, None, layout.gap_mm / 1000., &placement))
                     .map(|f| f.points);
                 self.registered = None;
-                task.begin("Checking the adjusted fit");
+                task.begin(if clip.is_some() {
+                    "Checking clearance in sample poses"
+                } else {
+                    "Checking the adjusted fit"
+                });
                 message = author::apply(
                     &mut piece.scene,
-                    author::Operation::Slide { placement, cached },
+                    author::Operation::Slide {
+                        placement,
+                        cached,
+                        clip,
+                    },
                     stop,
                     &|_| {},
                 )?;
@@ -2354,7 +2366,11 @@ mod interaction_tests {
         let layout = p.edit().history.current.clone();
         let rev = p.edit().history.revision.0;
         let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+        let shift = std::env::var("ASSDRIP_QA_DELTA_MM")
+            .map(|s| serde_json::from_str::<[f64; 3]>(&s).map_err(invalid))
+            .unwrap_or(Ok([0., 4., 0.]))?;
         let adjust = |revision, y| Action::AdjustFit {
+            protect: true,
             id: id.clone(),
             revision,
             placement: Placement {
@@ -2392,7 +2408,19 @@ mod interaction_tests {
             .frozen
             .remove(&0);
         assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
-        let result = ws.apply(adjust(rev, 4.), &stop, &task)?;
+        let result = ws.apply(
+            Action::AdjustFit {
+                protect: true,
+                id: id.clone(),
+                revision: rev,
+                placement: Placement {
+                    translation_mm: shift,
+                    ..Default::default()
+                },
+            },
+            &stop,
+            &task,
+        )?;
         println!("{}", result["message"]);
         let next = ws.wardrobe.pieces[0].scene.garment().unwrap().clone();
         assert_ne!(old.positions, next.positions);

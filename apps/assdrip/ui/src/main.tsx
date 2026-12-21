@@ -1072,6 +1072,7 @@ function App() {
           pieces={items}
           busy={!!busy}
           added={fitting.added}
+          clipName={item.weighted ? data?.clip?.name : undefined}
           run={run}
           finish={async (a) => {
             if (!a || (await run(a))) arrange(undefined);

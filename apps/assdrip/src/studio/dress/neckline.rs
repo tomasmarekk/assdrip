@@ -4,6 +4,7 @@ use super::*;
 
 mod trim;
 use trim::Hardware;
+pub(crate) use trim::move_hardware;
 
 pub(super) struct Guides {
     collar: Vec<usize>,

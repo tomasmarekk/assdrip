@@ -6,7 +6,7 @@ use ad_geometry::{Surface, contact::Scanner};
 use glam::{DVec2, DVec3};
 
 mod neckline;
-pub(crate) use neckline::{available as has_neckline, refit as refit_neckline};
+pub(crate) use neckline::{available as has_neckline, move_hardware, refit as refit_neckline};
 
 const RINGS: usize = 160;
 const SIDES: usize = 48;

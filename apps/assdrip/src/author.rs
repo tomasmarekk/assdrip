@@ -20,6 +20,7 @@ pub enum Operation {
     Slide {
         placement: ad_project::edit::Placement,
         cached: Option<Vec<glam::DVec3>>,
+        clip: Option<Arc<ad_interchange::Clip>>,
     },
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
@@ -121,12 +122,18 @@ impl Request {
             Operation::Inspect => unreachable!(),
             op @ (Operation::Conform | Operation::Slide { .. }) => {
                 let sliding = matches!(op, Operation::Slide { .. });
+                let mut reference_only = false;
                 let gap = self.layout.gap_mm / 1000.;
                 let locked: Vec<_> = (0..mesh.positions.len())
                     .map(|i| self.layout.frozen.contains(&i))
                     .collect();
                 let mut points = mesh.positions.clone();
-                if let Operation::Slide { placement, cached } = op {
+                if let Operation::Slide {
+                    placement,
+                    cached,
+                    clip,
+                } = op
+                {
                     if self.layout.solved.is_none() || !self.layout.frozen.is_empty() {
                         return Err(Error::new("AD_FIT", "Select an unfrozen fitted garment."));
                     }
@@ -141,10 +148,36 @@ impl Request {
                             stop,
                         )?;
                     }
-                    // Keep the existing seams, hardware and overlapping trim
-                    // together. The preview stays interactive, while Apply
-                    // also checks pairs within the garment.
-                    if !crate::studio::contour::preserve_trim(&mesh, &mut points, stop)? {
+                    let keep_trim = |points: &mut [glam::DVec3]| {
+                        crate::studio::dress::move_hardware(
+                            &self.source.mesh,
+                            &mesh.positions,
+                            points,
+                            &profile.body,
+                            stop,
+                        )?;
+                        crate::studio::contour::preserve_trim(&mesh, points, stop)
+                    };
+                    // A dense crease can prevent the additional pose correction.
+                    // Retry the user's original slide with exactly the same checks.
+                    let mut accepted = false;
+                    if let Some(clip) = clip {
+                        let mut corrected = points.clone();
+                        crate::studio::contour::protect_motion(
+                            &profile,
+                            &mesh,
+                            &mut corrected,
+                            &clip,
+                            stop,
+                        )?;
+                        if keep_trim(&mut corrected)? {
+                            points = corrected;
+                            accepted = true;
+                        } else {
+                            reference_only = true;
+                        }
+                    }
+                    if !accepted && !keep_trim(&mut points)? {
                         return Err(Error::new(
                             "AD_FIT",
                             "Could not keep overlapping trim together. Try a smaller move.",
@@ -214,7 +247,9 @@ impl Request {
                         "No change to the fit. Try moving along the surface.",
                     ));
                 }
-                let note = if sliding {
+                let note = if reference_only {
+                    "Placement updated in the reference pose only. Sampled poses would separate trim. Check the motion."
+                } else if sliding {
                     "Placement updated. Weights and fabric preserved. Check the motion and body mask."
                 } else if changed {
                     "Fitted to the body. Existing weights kept."
@@ -1258,6 +1293,7 @@ mod tests {
         let slide = |cached| Operation::Slide {
             placement: delta,
             cached,
+            clip: None,
         };
         assert!(batch(&mut scene, slide(None)).is_err());
         batch(&mut scene, Operation::Fit)?;

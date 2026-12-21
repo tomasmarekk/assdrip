@@ -220,14 +220,85 @@ impl Guides {
     }
 }
 
+/// Reposition already fitted metalwork as a unit. Identify it on the
+/// import, but take dimensions and local edits from the current garment.
+pub(crate) fn move_hardware(
+    import: &Mesh,
+    current: &[DVec3],
+    target: &mut [DVec3],
+    body: &Mesh,
+    stop: &AtomicBool,
+) -> Result<()> {
+    if !flared(&import.positions)
+        || import.positions.len() != current.len()
+        || current.len() != target.len()
+    {
+        return Ok(());
+    }
+    let Some(guides) = Guides::find(import) else {
+        return Ok(());
+    };
+    let skin = Surface::build(body, stop).map_err(author::failure)?;
+    for part in &guides.hardware {
+        // Include the cloth directly underneath the metal, even when it
+        // belongs to a different UV island or was moved by a sculpt stroke.
+        let rigid: Vec<_> = part
+            .ids
+            .iter()
+            .copied()
+            .filter(|&i| part.central || part.level(import.positions[i]) >= 0.46)
+            .collect();
+        if rigid.len() < 3 {
+            continue;
+        }
+        let transform = align(&rigid, current, target, 1.);
+        let (lo, hi) = bounds(rigid.iter().map(|&i| current[i]));
+        let mut support = Vec::new();
+        let mut push = DVec3::ZERO;
+        for (i, &p) in current.iter().enumerate() {
+            if i % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if p.distance_squared(p.clamp(lo, hi)) > 0.035_f64.powi(2) {
+                continue;
+            }
+            let d = rigid
+                .iter()
+                .step_by(rigid.len().div_ceil(192))
+                .map(|&j| current[j].distance_squared(p))
+                .fold(f64::INFINITY, f64::min)
+                .sqrt();
+            let grip = 1. - ramp((d - 0.015) / 0.020);
+            if grip > 0. {
+                let goal = transform(p);
+                // Keep the clearance under the clasp. Shift the assembly
+                // together rather than bending individual metal vertices.
+                let hit = skin.nearest(target[i]);
+                if hit.distance < 0.010 {
+                    let lost = (target[i] - goal - push).dot(hit.normal);
+                    push += hit.normal * (grip * lost.max(0.));
+                }
+                support.push((i, grip, goal));
+            }
+        }
+        push = push.clamp_length_max(0.004);
+        for (i, grip, goal) in support {
+            target[i] = target[i].lerp(goal + push, grip);
+        }
+        for &i in &rigid {
+            target[i] = transform(current[i]) + push;
+        }
+    }
+    Ok(())
+}
+
 // Best-fitting rotation about the group's centre. A single scale and
 // translation preserve circular settings, straight bars and buckle corners.
-fn hardware(
+fn align(
     ids: &[usize],
     source: &[DVec3],
-    target: &mut [DVec3],
+    target: &[DVec3],
     scale: f64,
-    skin: &Surface,
 ) -> impl Fn(DVec3) -> DVec3 + use<> {
     use glam::DQuat;
     let centre = |v: &[DVec3]| ids.iter().map(|&i| v[i]).sum::<DVec3>() / ids.len() as f64;
@@ -249,8 +320,19 @@ fn hardware(
         }
         spin = (DQuat::from_scaled_axis(step) * spin).normalize();
     }
+    move |p| b + spin * (p - a) * scale
+}
+
+fn hardware(
+    ids: &[usize],
+    source: &[DVec3],
+    target: &mut [DVec3],
+    scale: f64,
+    skin: &Surface,
+) -> impl Fn(DVec3) -> DVec3 + use<> {
+    let transform = align(ids, source, target, scale);
     for &i in ids {
-        target[i] = b + spin * (source[i] - a) * scale;
+        target[i] = transform(source[i]);
     }
     let mut push = DVec3::ZERO;
     for _ in 0..4 {
@@ -263,7 +345,7 @@ fn hardware(
     for &i in ids {
         target[i] += push;
     }
-    move |p| b + spin * (p - a) * scale + push
+    move |p| transform(p) + push
 }
 
 #[cfg(test)]

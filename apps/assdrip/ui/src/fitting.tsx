@@ -192,6 +192,7 @@ type Props = {
   view: Viewport;
   busy: boolean;
   added: boolean;
+  clipName?: string;
   finish: (a?: Action) => void;
 };
 export function Fitting({
@@ -200,11 +201,13 @@ export function Fitting({
   view,
   busy,
   added,
+  clipName,
   finish,
   run,
 }: Props) {
   const materials = useMaterials(item, view);
   const adjusting = item.fit;
+  const [protect, setProtect] = useState(true);
   const [step, go] = useState(adjusting ? 2 : added ? 0 : 1);
   const [kind, pick] = useState(() => initialStyle(item.name, item.dress));
   const [selection, select] = useState(() => selectionFor(kind));
@@ -491,6 +494,7 @@ export function Fitting({
     if (adjusting) {
       finish({
         type: "adjustFit",
+        protect: !!clipName && protect,
         id: item.id,
         revision: item.revision,
         placement,
@@ -744,6 +748,20 @@ export function Fitting({
                             ? "Preview only. Apply move will fit the surface."
                             : "Preview placement only until Fit & wear."}
                   </small>
+                  {adjusting && clipName && (
+                    <>
+                      <Option
+                        label="Check poses on Apply"
+                        checked={protect}
+                        change={setProtect}
+                      />
+                      <small>
+                        {protect
+                          ? `Uses poses from ${clipName} to adjust the resting shape. Fabric stays as painted.`
+                          : "Only the reference pose will be checked."}
+                      </small>
+                    </>
+                  )}
                 </div>
               )}
               <div className="row between">

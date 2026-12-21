@@ -145,21 +145,182 @@ impl PlacementBasis {
     }
 }
 
+fn slide_grid(points: &[DVec3], stop: &AtomicBool) -> Result<(Vec<Sample>, usize)> {
+    let mut nodes = HashMap::new();
+    let mut samples = Vec::with_capacity(points.len());
+    for (index, &p) in points.iter().enumerate() {
+        if index % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        samples.push(Sample {
+            index,
+            strength: 1.,
+            nodes: stencil(p, 0.023, &mut nodes),
+        });
+    }
+    Ok((samples, nodes.len()))
+}
+
+/// Choose distinct poses, so repeated steps in a looping clip don't
+/// consume the entire sample budget. Score joint offsets relative to the
+/// root to ignore travel across the floor.
+fn sample_poses(samples: &ad_domain::Samples, limit: usize) -> Vec<usize> {
+    let count = samples.frames();
+    let candidates = count.min(256);
+    let at = |i| i * (count - 1) / (candidates - 1).max(1);
+    let mut distances = vec![f64::INFINITY; candidates];
+    let mut selected = Vec::new();
+    let mut next = 0;
+    for _ in 0..limit.min(candidates) {
+        let frame = at(next);
+        selected.push(frame);
+        let reference = samples.frame(frame).unwrap();
+        let mut largest = 0.;
+        for (i, min) in distances.iter_mut().enumerate() {
+            let pose = samples.frame(at(i)).unwrap();
+            let root = pose[0].w_axis - reference[0].w_axis;
+            let dist = pose
+                .iter()
+                .zip(reference)
+                .map(|(a, b)| {
+                    // Include twists about a joint even when the joint centre stays put.
+                    let axes = (a.x_axis - b.x_axis).length_squared()
+                        + (a.y_axis - b.y_axis).length_squared()
+                        + (a.z_axis - b.z_axis).length_squared();
+                    (a.w_axis - b.w_axis - root).length_squared() + 0.05_f64.powi(2) * axes
+                })
+                .sum::<f64>();
+            *min = min.min(dist);
+            if *min > largest {
+                largest = *min;
+                next = i;
+            }
+        }
+        if largest < 1e-10 {
+            break;
+        }
+    }
+    selected
+}
+
+/// Keep a single rest shape for the entire clip. Sampled poses supply
+/// half-space constraints for that shape, never per-frame corrections.
+pub(crate) fn protect_motion(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    clip: &ad_interchange::Clip,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let frames = clip.samples.frames();
+    if profile.hash != clip.profile_hash
+        || frames == 0
+        || mesh.skin.bones == 0
+        || mesh.positions.len() != points.len()
+    {
+        return Err(super::invalid(
+            "Choose a clip for this body and a weighted garment.",
+        ));
+    }
+    let mut skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let (samples, node_count) = slide_grid(points, stop)?;
+    let mut field = vec![DVec3::ZERO; node_count];
+    let mut candidate = mesh.clone();
+    candidate.positions.clone_from_slice(points);
+    let mut contacts = vec![None; points.len()];
+    let mut constraints = Vec::new();
+    let mut hold = vec![0.0f64; node_count];
+    let frames = sample_poses(&clip.samples, 13);
+    let missing = || super::invalid("Missing pose data for the adjusted fit.");
+    for frame in frames {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let pose = clip.samples.frame(frame).ok_or_else(missing)?;
+        let body = profile
+            .body
+            .deform(&profile.rig, pose)
+            .ok_or_else(missing)?;
+        skin.set_pose(body, stop).map_err(author::failure)?;
+        let posed = candidate.deform(&profile.rig, pose).ok_or_else(missing)?;
+        sample_into(&mut contacts, stop, |i| {
+            let hit = skin.nearest(posed[i]);
+            let gap = hit.gap(posed[i])?;
+            if !(-0.02..0.040).contains(&gap) {
+                return None;
+            }
+            let face = &profile.body.faces[hit.face.0 as usize];
+            let [a, b, c] = ad_geometry::triangle(face, &profile.body.positions);
+            let origin = a * hit.bary.x + b * hit.bary.y + c * hit.bary.z;
+            let separation = points[i] - origin;
+            Some((hit.normal, 0.004 - gap, separation))
+        })?;
+        for (i, &contact) in contacts.iter().enumerate() {
+            if let Some((normal, need, separation)) = contact {
+                // Don't pull a loose panel toward the back of a passing
+                // hand. Retain the previous drape near those contacts.
+                if separation.length_squared() > 0.100f64.powi(2) {
+                    let amount = smooth((need + 0.036) / 0.030);
+                    for &(node, w) in &samples[i].nodes {
+                        hold[node] = hold[node].max(amount * smooth(w / 0.025));
+                    }
+                } else if need > 0. {
+                    // Taper a long gesture at tight bends before projecting
+                    // the remaining clearance onto the shared field.
+                    let travel = points[i].distance(mesh.positions[i]);
+                    let soften = smooth((need - 0.003) / 0.006) * smooth((travel - 0.004) / 0.010);
+                    for &(node, w) in &samples[i].nodes {
+                        hold[node] = hold[node].max(0.95 * soften * smooth(w / 0.09));
+                    }
+                    let gradient =
+                        crate::refine::bind_gradient(mesh, &profile.rig, pose, i, normal)?;
+                    constraints.push((i, gradient, need));
+                }
+            }
+        }
+    }
+    if constraints.is_empty() && hold.iter().all(|&h| h == 0.) {
+        return Ok(());
+    }
+    skin.set_pose(profile.body.positions.clone(), stop)
+        .map_err(author::failure)?;
+    let mut contacts = vec![None; points.len()];
+    sample_into(&mut contacts, stop, |i| {
+        let hit = skin.nearest(points[i]);
+        let gap = hit.gap(points[i])?;
+        (gap < 0.014).then_some((hit.normal, (0.004 - gap).min(0.003)))
+    })?;
+    constraints.extend(
+        contacts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, c)| c.map(|(n, d)| (i, n, d))),
+    );
+    for _ in 0..4 {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        for &(i, normal, need) in &constraints {
+            let s = &samples[i];
+            let lift = need - s.delta(&field).dot(normal);
+            if lift > 0. {
+                let norm =
+                    normal.length_squared() * s.nodes.iter().map(|(_, w)| w * w).sum::<f64>();
+                s.distribute(&mut field, normal * (0.55 * lift / norm.max(0.01)));
+            }
+        }
+    }
+    for (i, s) in samples.iter().enumerate() {
+        let limit = (points[i].distance(mesh.positions[i]) * 2.5).min(0.010);
+        let keep = s.nodes.iter().map(|&(j, w)| hold[j] * w).sum();
+        points[i] =
+            (points[i] + s.delta(&field).clamp_length_max(limit)).lerp(mesh.positions[i], keep);
+    }
+    field.fill(DVec3::ZERO);
+    guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
+    clear_faces(mesh, points, &skin, &samples, &mut field, stop)
+}
+
 impl Slide {
     fn new(skin: &Surface, points: &[DVec3], stop: &AtomicBool) -> Result<Self> {
-        let mut nodes = HashMap::new();
-        let mut samples = Vec::with_capacity(points.len());
-        for (index, &p) in points.iter().enumerate() {
-            if index % 1024 == 0 {
-                ad_geometry::check(stop).map_err(author::failure)?;
-            }
-            samples.push(Sample {
-                index,
-                strength: 1.,
-                nodes: stencil(p, 0.023, &mut nodes),
-            });
-        }
-        let mut weights = vec![0.; nodes.len()];
+        let (samples, node_count) = slide_grid(points, stop)?;
+        let mut weights = vec![0.; node_count];
         for s in &samples {
             for &(i, w) in &s.nodes {
                 weights[i] += w;
@@ -1056,6 +1217,55 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn sample_distinct_poses_instead_of_repeating_walk_phases() {
+        use glam::DMat4;
+        let mut s = ad_domain::Samples {
+            bones: 2,
+            rate_num: 30,
+            rate_den: 1,
+            globals: Vec::new(),
+        };
+        assert!(sample_poses(&s, 13).is_empty());
+        for i in 0..7 {
+            let root = DMat4::from_translation(DVec3::Z * i as f64);
+            let arm = DMat4::from_rotation_x(if i == 4 { 1. } else { 0. });
+            s.globals.extend([root, root * arm]);
+        }
+        assert_eq!(sample_poses(&s, 13), [0, 4]);
+        s.globals[13] *= DMat4::from_translation(DVec3::X);
+        assert_eq!(sample_poses(&s, 2), [0, 6]);
+        assert_eq!(sample_poses(&s, 13), [0, 6, 4]);
+    }
+
+    #[test]
+    fn motion_clearance_corrects_one_static_shape_and_requires_matching_clip() -> Result<()> {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../internal_docs/examples/fixed/data");
+        let p = ad_interchange::load_profile(&root.join("profile.json"))?;
+        let mut clip = ad_interchange::load_clip(&root.join("hinge.json"), &p)?;
+        let stop = AtomicBool::new(false);
+        let mesh = &p.body;
+        // A weighted copy of the cylinder moved a millimetre inside itself.
+        let moved: Vec<_> = mesh
+            .positions
+            .iter()
+            .map(|&v| v * DVec3::new(0.995, 1., 0.995))
+            .collect();
+        let mut points = moved.clone();
+        protect_motion(&p, mesh, &mut points, &clip, &stop)?;
+        let radial = |points: &[DVec3]| points.iter().map(|v| v.x.hypot(v.z)).sum::<f64>();
+        assert!(radial(&points) > radial(&moved));
+        let mut same = moved.clone();
+        protect_motion(&p, mesh, &mut same, &clip, &stop)?;
+        assert_eq!(points, same);
+        assert!(protect_motion(&p, mesh, &mut same, &clip, &AtomicBool::new(true)).is_err());
+        clip.profile_hash.push('x');
+        assert!(protect_motion(&p, mesh, &mut same, &clip, &stop).is_err());
+        assert_eq!(points, same);
+        Ok(())
+    }
+
     #[test]
     fn sampling_is_ordered_and_cancellable_across_uneven_chunks() -> Result<()> {
         for n in [19, 8237] {
