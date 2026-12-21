@@ -55,6 +55,15 @@ pub fn sample(mesh: &Mesh, hit: Hit) -> Result<Weights> {
 /// Resolve a budget of K influences, reserving exact fractions for locked bones.
 /// Return the fraction lost to truncation before normalization.
 pub fn reduce(weights: &Weights, locked: &Weights, limit: usize) -> Result<(Vec<Influence>, f64)> {
+    reduce_impl(weights, locked, limit, false)
+}
+
+fn reduce_impl(
+    weights: &Weights,
+    locked: &Weights,
+    limit: usize,
+    taper: bool,
+) -> Result<(Vec<Influence>, f64)> {
     let valid = |&v: &f64| v.is_finite() && v >= -1e-8;
     if !(1..=64).contains(&limit)
         || !weights.values().all(valid)
@@ -74,8 +83,26 @@ pub fn reduce(weights: &Weights, locked: &Weights, limit: usize) -> Result<(Vec<
         .collect::<Vec<_>>();
     free.sort_by(|(a, x), (b, y)| y.total_cmp(x).then(a.cmp(b)));
     let full = free.iter().map(|(_, v)| v).sum::<f64>();
+    // Avoid a discontinuous swap of two nearly equal bones at the
+    // influence limit. Fade only the tail, without modifying pins or the
+    // truncation loss reported for the original weights.
+    let cutoff = if taper && limit >= 4 {
+        free.get(limit).map(|p| p.1)
+    } else {
+        None
+    };
     free.truncate(limit - locked.len());
     let kept = free.iter().map(|(_, v)| v).sum::<f64>();
+    let mut norm = kept;
+    if let Some(edge) = cutoff
+        && free[0].1 >= 2. * edge
+    {
+        for (_, v) in &mut free {
+            *v *= ((*v - edge) / edge).clamp(0., 1.);
+        }
+        free.retain(|(_, w)| *w > 1e-12);
+        norm = free.iter().map(|(_, v)| v).sum::<f64>();
+    }
     if remaining > 0. && kept == 0. {
         return Err(Failure::InvalidInput);
     }
@@ -90,7 +117,7 @@ pub fn reduce(weights: &Weights, locked: &Weights, limit: usize) -> Result<(Vec<
         for (bone, w) in free {
             out.push(Influence {
                 bone,
-                weight: (remaining * w / kept) as f32,
+                weight: (remaining * w / norm) as f32,
             });
         }
     }
@@ -220,6 +247,7 @@ struct Inseam {
     mid: glam::DVec3,
     width: f64,
     length: f64,
+    nodes: std::collections::HashMap<glam::IVec3, Option<(glam::DVec3, Weights)>>,
 }
 
 impl Inseam {
@@ -235,7 +263,82 @@ impl Inseam {
         let mid = (left + right) * 0.5;
         let width = (left.x - right.x).abs();
         let length = mid.y - (joint("calf_l")?.y + joint("calf_r")?.y) * 0.5;
-        (width > 0.01 && length > 0.01).then_some(Self { mid, width, length })
+        (width > 0.01 && length > 0.01).then_some(Self {
+            mid,
+            width,
+            length,
+            nodes: Default::default(),
+        })
+    }
+
+    // A row of stitches can cross the medial axis several times in a
+    // millimetre. Reuse a continuous field across disconnected panels.
+    // Sample on both sides of the axis, staggered by half a cell in height
+    // and depth to soften changes between the pelvis and inner thighs.
+    fn blend(
+        &mut self,
+        body: &Mesh,
+        surface: &Surface<'_>,
+        p: glam::DVec3,
+        distance: f64,
+        row: &mut Weights,
+    ) -> Result<()> {
+        use glam::{DVec3, IVec3};
+        let u = (p.x - self.mid.x) / (self.width * 0.32);
+        let v = ((p.y - self.mid.y) / self.length + 0.22) / 0.205;
+        let blend = ((1. - u * u - v * v) * 1.8).clamp(0., 1.);
+        let step = (0.11 * self.width).min(0.025);
+        if blend <= 0. || distance < 2. * step || (p.z - self.mid.z).abs() > self.length {
+            return Ok(());
+        }
+        let mut field = Weights::new();
+        let mut sum = 0.;
+        let q = (p - self.mid) / step;
+        for phase in 0..4 {
+            let shift = IVec3::new(1, phase & 1, phase >> 1);
+            let cell = q + shift.as_dvec3() * 0.5;
+            let base = cell.floor();
+            let frac = cell - base;
+            for k in 0..8 {
+                let corner = IVec3::new(k & 1, (k >> 1) & 1, k >> 2);
+                let node = (base.as_ivec3() + corner) * 2 - shift;
+                let weight = DVec3::ONE - (corner.as_dvec3() - frac).abs();
+                let basis = weight.x * weight.y * weight.z * 0.25;
+                if basis <= 0. {
+                    continue;
+                }
+                use std::collections::hash_map::Entry;
+                let cached = match self.nodes.entry(node) {
+                    Entry::Occupied(entry) => entry.into_mut(),
+                    Entry::Vacant(entry) => {
+                        let hit = surface.nearest(self.mid + node.as_dvec3() * (0.5 * step));
+                        entry.insert(if hit.ambiguous {
+                            None
+                        } else {
+                            Some((hit.point, sample(body, hit)?))
+                        })
+                    }
+                };
+                let Some((point, sample)) = cached.as_ref() else {
+                    continue;
+                };
+                // Respect the original garment-to-body transfer distance
+                // even though the query originated on the grid.
+                let a = basis * ((distance - p.distance(*point)) / step).clamp(0., 1.);
+                sum += a;
+                for (&bone, &w) in sample {
+                    *field.entry(bone).or_default() += a * w;
+                }
+            }
+        }
+        for w in row.values_mut() {
+            *w *= (1. - sum * blend).max(0.);
+        }
+        for (bone, w) in field {
+            *row.entry(bone).or_default() += blend * w;
+        }
+        row.retain(|_, v| *v > 0.);
+        Ok(())
     }
 
     // At the saddle a closest sample can switch abruptly between the pelvis
@@ -265,7 +368,7 @@ fn transfer_impl(
 ) -> Result<Transfer> {
     let surface = Surface::build(body, stop)?;
     let registered = !matches!(registration, Registration::None);
-    let seam = match registration {
+    let mut seam = match registration {
         Registration::Trousers(rig) if options.lining.is_empty() => Inseam::from_rig(rig),
         _ => None,
     };
@@ -304,6 +407,9 @@ fn transfer_impl(
                     }
                     row.retain(|_, v| *v > 0.);
                 }
+            }
+            if let Some(seam) = &mut seam {
+                seam.blend(body, &surface, p, options.distance_m, &mut row)?;
             }
             row
         } else {
@@ -380,7 +486,8 @@ fn transfer_impl(
         influences: vec![],
     };
     for (i, w) in weights.iter().enumerate() {
-        let (influences, lost) = reduce(w, &Weights::new(), options.limit)?;
+        let taper = seam.is_some() && !options.pinned.contains_key(&i);
+        let (influences, lost) = reduce_impl(w, &Weights::new(), options.limit, taper)?;
         if lost > 1e-12 {
             loss.push((i, lost));
         }
@@ -403,6 +510,23 @@ fn transfer_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn nearly_tied_influences_fade_at_the_budget_without_hiding_truncation() {
+        for sign in [-1., 1.] {
+            let w: Weights = [0.55, 0.2, 0.15, 0.05 + sign * 1e-6, 0.05 - sign * 1e-6]
+                .into_iter()
+                .enumerate()
+                .map(|(i, w)| (BoneId(i as u32), w))
+                .collect();
+            let (before, loss) = reduce(&w, &Weights::new(), 4).unwrap();
+            let (after, reported) = reduce_impl(&w, &Weights::new(), 4, true).unwrap();
+            assert_eq!(loss, reported);
+            assert!(before.last().unwrap().weight > 0.05);
+            assert!(after.last().unwrap().weight < 1e-5);
+            assert!((after.iter().map(|i| i.weight).sum::<f32>() - 1.).abs() < 1e-6);
+        }
+    }
+
     #[test]
     fn harmonic_chain_and_isolated_component() {
         let mut graph = vec![vec![1], vec![0, 2], vec![1, 3], vec![2, 4], vec![3]];

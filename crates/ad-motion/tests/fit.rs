@@ -219,11 +219,9 @@ fn smoothing_and_retention_control_displacement_without_changing_locks() {
     assert!(matches!(apply(50, 255), Err(Failure::InvalidInput)));
 }
 
-#[test]
-fn trousers_follow_the_same_side_of_the_saddle_and_respect_pins_and_distance() {
+fn trouser_rig() -> ad_domain::Skeleton {
     use ad_domain::{Bone, Skeleton};
-    use ad_motion::{transfer_registered, transfer_trousers};
-    let rig = Skeleton(
+    Skeleton(
         [
             ("thigh_l", 0.1, 0.9),
             ("thigh_r", -0.1, 0.9),
@@ -241,7 +239,85 @@ fn trousers_follow_the_same_side_of_the_saddle_and_respect_pins_and_distance() {
             }
         })
         .collect(),
+    )
+}
+
+#[test]
+fn seam_stitches_straddling_the_centre_follow_both_thighs() {
+    let rig = trouser_rig();
+    let mut body = plane([
+        DVec3::new(0.003, 0.7, -0.1),
+        DVec3::new(0.003, 0.7, 0.1),
+        DVec3::new(0.003, 0.95, 0.),
+    ]);
+    for i in 0..3 {
+        body.positions.push(body.positions[i] - DVec3::X * 0.006);
+    }
+    body.faces.push(Face {
+        vertices: [VertexId(3), VertexId(5), VertexId(4)],
+        slot: 0,
+    });
+    body.corners.extend_from_within(..3);
+    body.skin = Skin {
+        bones: 4,
+        offsets: (0..=6).collect(),
+        influences: (0..6)
+            .map(|i| Influence {
+                bone: BoneId(i / 3),
+                weight: 1.,
+            })
+            .collect(),
+    };
+    let seam = plane([
+        DVec3::new(0.00005, 0.812, 0.),
+        DVec3::new(-0.00005, 0.812, 0.),
+        DVec3::new(0.00005, 0.813, 0.001),
+    ]);
+    let pins = [(2, [(BoneId(3), 1.)].into())].into();
+    let bind = |distance_m| {
+        ad_motion::transfer_trousers(
+            &body,
+            &rig,
+            &seam,
+            Options {
+                distance_m,
+                pinned: &pins,
+                lining: &[],
+                limit: 4,
+            },
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .skin
+    };
+    let wide = bind(0.085);
+    let tight = bind(0.005);
+    for i in 0..2 {
+        let w = wide.at(VertexId(i)).unwrap();
+        assert_eq!(w.len(), 2);
+        assert!(w.iter().all(|v| (v.weight - 0.5).abs() < 0.005));
+        assert_eq!(
+            tight.at(VertexId(i)).unwrap(),
+            [Influence {
+                bone: BoneId(i),
+                weight: 1.
+            }]
+        );
+    }
+    assert_eq!(
+        wide.at(VertexId(2)).unwrap(),
+        [Influence {
+            bone: BoneId(3),
+            weight: 1.
+        }]
     );
+}
+
+#[test]
+fn trousers_follow_the_same_side_of_the_saddle_and_respect_pins_and_distance() {
+    use ad_domain::Skeleton;
+    use ad_motion::{transfer_registered, transfer_trousers};
+    let rig = trouser_rig();
     let mut body = plane([
         DVec3::new(0.1, 0.7, 0.),
         DVec3::new(-0.1, 0.7, 0.),
