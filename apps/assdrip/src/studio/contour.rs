@@ -622,7 +622,7 @@ pub(crate) fn conform(
                 (a.min(p.x), b.max(p.x))
             });
         regularize_sleeves((lo + hi) * 0.5, height, mesh, points, stop)?;
-        ease_sleeves(profile, points, height, stop)?;
+        ease_sleeves(profile, points, height, target.gap, stop)?;
     }
     field.fill(DVec3::ZERO);
     guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
@@ -802,6 +802,7 @@ fn ease_sleeves(
     profile: &Profile,
     points: &mut [DVec3],
     height: f64,
+    gap: f64,
     stop: &AtomicBool,
 ) -> Result<()> {
     let pivot = |name: &str| {
@@ -828,7 +829,10 @@ fn ease_sleeves(
         } else {
             b
         };
-        *p = center + armhole_ease(*p - center, arm - center, height);
+        // A fitted shirt underneath another fitted sleeve only needs
+        // a fraction of the full allowance for a relaxed armhole.
+        let eased = center + armhole_ease(*p - center, arm - center, height);
+        *p = p.lerp(eased, (gap / 0.016).clamp(0.2, 1.));
     }
     Ok(())
 }

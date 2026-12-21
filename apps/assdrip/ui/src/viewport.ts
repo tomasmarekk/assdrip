@@ -274,7 +274,7 @@ export class Viewport {
     this.setupLayer = undefined;
     this.stack(this.synced);
   }
-  private stack(pieces: Piece[]) {
+  private stack(pieces: Piece[], opening?: ArrayBuffer) {
     const draft = this.setupLayer;
     const order = pieces
       .filter((p) => p.visible && (p.fit || p.id === draft?.id))
@@ -298,7 +298,7 @@ export class Viewport {
       this.onSpacing?.(false);
       return;
     }
-    const cached = this.spacing.get(key);
+    const cached = opening ?? this.spacing.get(key);
     this.onSpacing?.(!cached);
     const current = () => !this.disposed && request === this.stackRequest;
     const response = cached
@@ -346,7 +346,7 @@ export class Viewport {
           offset += 3 * n;
         }
         this.barriers.clear();
-        if (!cached && !draft) this.spacing.store(key, buf);
+        if ((!cached || opening) && !draft) this.spacing.store(key, buf);
         if (!this.time.reference && !this.time.playing && !this.removeMark)
           this.animateFabric(0);
         this.draw = true;
@@ -459,13 +459,18 @@ export class Viewport {
         this.style(layer, item.materials);
     };
   }
-  async sync(state: Session, propertyEdit?: { id: string; revision: number }) {
+  async sync(
+    state: Session,
+    propertyEdit?: { id: string; revision: number },
+    reopen = false,
+  ) {
     this.clearMark();
     const gen = ++this.generation;
     const identity = state.profile
       ? state.profile.hash + (state.previewKey ?? "")
       : "";
-    const changed = this.profile !== identity;
+    // Two saved revisions can have the same identifiers and counters.
+    const changed = reopen || this.profile !== identity;
     const initial = !this.layers.size;
     if (changed) {
       this.clearDistances();
@@ -486,6 +491,23 @@ export class Viewport {
       this.motion = "";
       this.seek(null);
     }
+    // On open, solve in parallel with decoding textures. Reveal the
+    // complete outfit together, including the spacing on its first frame.
+    const order =
+      changed && state.profile
+        ? state.pieces
+            .filter((p) => p.visible && p.fit)
+            .map((p) => [p.id, p.revision] as const)
+        : [];
+    const opening =
+      order.length > 1
+        ? this.spacing
+            .compute(
+              () => gen === this.generation && !this.disposed,
+              () => invoke<ArrayBuffer>("layer_preview", { pieces: order }),
+            )
+            .catch(() => undefined) // Normal stack path retries and reports errors.
+        : undefined;
     const items = new Map(state.pieces.map((p) => [p.id, p]));
     trimPreviews(this.layers, items);
     const motion = state.clip ? JSON.stringify(state.clip) : "";
@@ -551,7 +573,7 @@ export class Viewport {
             .array.set(old.getAttribute("stackOffset").array);
       }
       before?.dispose(next.textures);
-      next.mesh.visible = p?.visible ?? this.visibility;
+      next.mesh.visible = opening ? false : (p?.visible ?? this.visibility);
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
       this.layers.set(id, { ...next, revision, lastShown: gen });
       this.scene.add(next.mesh);
@@ -595,7 +617,14 @@ export class Viewport {
             this.fitGeometry))
     )
       this.setupLayer = undefined;
-    this.stack(state.pieces);
+    const ready = opening && (await opening);
+    if (gen !== this.generation || this.disposed) return;
+    if (opening) {
+      for (const [id, layer] of this.layers)
+        layer.mesh.visible =
+          id === "body" ? this.visibility : !!items.get(id)?.visible;
+    }
+    this.stack(state.pieces, ready);
     if (changed || initial) this.frame();
     this.draw = true;
   }

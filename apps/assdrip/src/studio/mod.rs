@@ -2208,7 +2208,39 @@ mod interaction_tests {
             .into_iter()
             .filter(|&i| w.pieces[i].edit().history.current.solved.is_some())
             .collect::<Vec<_>>();
+        let pair = layering::outfit(w, &[0, 3], &stop)?;
+        dump("02_Jacket-shirt", &pair[1])?;
         let meshes = layering::outfit(w, &order, &stop)?;
+        // Regression fixture only. Inspect physical surfaces before any
+        // masking. Keep jacket-on-shirt separate from the complete stack.
+        let check_coat = |coat: &ad_domain::Mesh, inside: &[Arc<ad_domain::Mesh>]| -> Result<()> {
+            let skin = ad_geometry::Surface::build(&profile.body, &stop).unwrap();
+            assert!(skin.crossed_faces(coat, &stop).unwrap().is_empty());
+            for lower in inside {
+                let surface = ad_geometry::Surface::build(lower, &stop).unwrap();
+                let count = surface.crossed_faces(coat, &stop).unwrap().len();
+                println!(
+                    "Jacket intersections with {} faces below: {count}",
+                    lower.faces.len()
+                );
+                assert_eq!(count, 0);
+            }
+            let mut gaps = coat
+                .positions
+                .iter()
+                .filter(|p| p.x.abs() < 0.125 && p.y > 1.14 && p.y < 1.34)
+                .map(|p| skin.nearest(*p).distance)
+                .collect::<Vec<_>>();
+            gaps.sort_unstable_by(f64::total_cmp);
+            let median = gaps[gaps.len() / 2];
+            let p90 = gaps[gaps.len() * 9 / 10];
+            println!("Chest clearance median {median:.4} m, p90 {p90:.4} m");
+            assert!(median < 0.036 && p90 < 0.054);
+            Ok(())
+        };
+        check_coat(&pair[1], &pair[..1])?;
+        let jacket = order.iter().position(|&i| i == 3).unwrap();
+        check_coat(&meshes[jacket], &meshes[..jacket])?;
         for (mesh, i) in meshes.iter().zip(order) {
             let label = &w.pieces[i].name;
             dump(&format!("{label}-stack"), mesh)?;

@@ -767,6 +767,20 @@ fn set_movement(s: &mut Scene, values: Vec<u8>) {
     history.commit();
 }
 
+fn sleeve_joints(rig: &ad_domain::Skeleton) -> Vec<bool> {
+    let mut arms = vec![false; rig.0.len()];
+    for (i, bone) in rig.0.iter().enumerate() {
+        let name = bone.name.to_ascii_lowercase();
+        arms[i] = ["upperarm_", "lowerarm_", "hand_", "wrist_"]
+            .iter()
+            .any(|stem| name.starts_with(stem))
+            || bone
+                .parent
+                .is_some_and(|p| arms.get(p.0 as usize).copied().unwrap_or(false));
+    }
+    arms
+}
+
 pub(crate) fn fabric_preset(s: &mut Scene, automatic: bool) -> Result<()> {
     if s.garment().is_none_or(|m| m.skin.bones == 0) || s.edit.is_none() {
         return Err(error("Transfer weights before adding secondary movement."));
@@ -785,11 +799,28 @@ pub(crate) fn fabric_preset(s: &mut Scene, automatic: bool) -> Result<()> {
         return Err(error("Paint movement by hand on flat garments."));
     }
     let frozen = &s.edit.as_ref().unwrap().history.current.frozen;
+    // Sleeves can end at the same height as a coat hem. Respect an arm
+    // attachment even when the cuff is disconnected from the main panel.
+    let arms = s
+        .profile
+        .as_ref()
+        .map(|p| sleeve_joints(&p.rig))
+        .unwrap_or_default();
+    let skin = &s.garment().unwrap().skin;
     let mask = points
         .iter()
         .enumerate()
         .map(|(i, p)| {
-            if frozen.contains(&i) {
+            if frozen.contains(&i)
+                || skin
+                    .at(VertexId(i as u32))
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|w| arms.get(w.bone.0 as usize) == Some(&true))
+                    .map(|w| w.weight)
+                    .sum::<f32>()
+                    >= 0.5
+            {
                 return 0;
             }
             let t = (1. - (p.y - lo) / ((hi - lo) * 0.43)).clamp(0., 1.);
@@ -1165,6 +1196,27 @@ mod tests {
     use super::*;
     use ad_project::storage::Directory;
     use egui::{Context, Event, RawInput};
+    #[test]
+    fn hem_excludes_wrist_correctives_but_not_legs_or_pelvis() {
+        let rig = ad_domain::Skeleton(
+            [
+                ("pelvis", None),
+                ("upperarm_l", Some(0)),
+                ("corrective", Some(1)),
+                ("thigh_r", Some(0)),
+                ("wrist_outer_r", Some(0)),
+            ]
+            .into_iter()
+            .map(|(name, parent)| ad_domain::Bone {
+                name: name.into(),
+                parent: parent.map(BoneId),
+                bind: glam::DMat4::IDENTITY,
+                inverse_bind: glam::DMat4::IDENTITY,
+            })
+            .collect(),
+        );
+        assert_eq!(sleeve_joints(&rig), [false, true, true, false, true]);
+    }
     #[test]
     fn strap_follows_only_the_run_below_the_pin_and_hem_includes_back_panels() -> Result<()> {
         let points = [

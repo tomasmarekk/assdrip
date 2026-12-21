@@ -73,13 +73,78 @@ pub(super) fn outfit(w: &Wardrobe, indices: &[usize], stop: &AtomicBool) -> Resu
 // A sphere touching the underlying fabric from the outside gives a smooth
 // clearance across open edges, thin doubled panels and reversed linings.
 // Both the preview and Wardrobe Item export operate in metres.
-const CELL: f64 = 0.032;
-fn outward(body: &Surface, p: DVec3) -> DVec3 {
-    let hit = body.nearest(p);
-    if hit.distance > 0.015 {
-        (p - hit.point).normalize_or_zero()
-    } else {
-        hit.normal
+const CELL: f64 = 0.022;
+// At the crease of an armhole the nearest normal can flip from the
+// side seam to the opposite sleeve within a single triangle. Resolve
+// both panels towards the open side of the crease instead of pushing
+// the layers through one another.
+struct Armhole {
+    origin: DVec3,
+    outward: DVec3,
+    down: DVec3,
+    front: DVec3,
+    span: f64,
+}
+
+impl Armhole {
+    fn new(profile: &Profile, suffix: &str) -> Option<Self> {
+        let find = |name: &str| {
+            profile
+                .rig
+                .0
+                .iter()
+                .find(|b| b.name == name)
+                .map(|b| b.bind.w_axis.truncate())
+        };
+        let origin = find(&format!("upperarm_{suffix}"))?;
+        let arm = find(&format!("lowerarm_{suffix}"))? - origin;
+        let down = (find("spine_03")? - find("spine_05")?).try_normalize()?;
+        let front = down.cross(origin - find("spine_05")?).try_normalize()?;
+        let outward = front.cross(down);
+        let span = arm.length();
+        if span < 0.02 || arm.dot(outward) < 0.18 * span {
+            return None;
+        }
+        Some(Self {
+            origin,
+            outward,
+            down,
+            front,
+            span,
+        })
+    }
+
+    fn direction(&self, p: DVec3, normal: DVec3) -> DVec3 {
+        let q = (p - self.origin) / self.span;
+        let x = q.dot(self.outward);
+        let y = q.dot(self.down);
+        let z = q.dot(self.front);
+        let r = DVec3::new((x - 0.06) / 0.255, (y - 0.49) / 0.40, z / 0.42);
+        let t = ((1. - r.length_squared()) * 1.65).clamp(0., 1.);
+        if t <= 0. {
+            return normal;
+        }
+        let exit = self.down + self.outward * 0.32 + self.front * (z * 6.);
+        normal
+            .lerp(exit.normalize(), t * t * (3. - 2. * t))
+            .try_normalize()
+            .unwrap_or(normal)
+    }
+}
+
+struct Support<'a> {
+    skin: Surface<'a>,
+    arms: Vec<Armhole>,
+}
+impl Support<'_> {
+    fn direction(&self, p: DVec3) -> DVec3 {
+        let hit = self.skin.nearest(p);
+        let dir = if hit.distance > 0.015 {
+            (p - hit.point).normalize_or_zero()
+        } else {
+            hit.normal
+        };
+        self.arms.iter().fold(dir, |n, a| a.direction(p, n))
     }
 }
 
@@ -102,10 +167,17 @@ fn clearance(surface: &Surface, p: DVec3, out: DVec3, gap: f64) -> f64 {
     distance
 }
 
-// Nearby points on distinct panels share a displacement even if their UVs,
-// materials and topology differ. Taking the maximum preserves panel thickness.
+// Share pressure at UV splits and across turned-back hems. A distant
+// contact touching one corner of a cell should not lift its entire
+// neighbourhood as much as the nearest point on the panel.
 #[derive(Default)]
-struct Field(std::collections::HashMap<glam::I64Vec3, (DVec3, f64)>);
+struct Pressure {
+    direction: DVec3,
+    peak: f64,
+}
+
+#[derive(Default)]
+struct Field(std::collections::HashMap<glam::I64Vec3, Pressure>);
 
 fn nodes(p: DVec3) -> [(glam::I64Vec3, f64); 8] {
     let q = p / CELL;
@@ -120,11 +192,57 @@ fn nodes(p: DVec3) -> [(glam::I64Vec3, f64); 8] {
 }
 
 impl Field {
+    // Filter displacements in the shared grid, never the positions of
+    // the fabric. Buttons and embossed seams keep their local relief.
+    fn diffuse(&mut self, stop: &AtomicBool) -> Result<()> {
+        use glam::I64Vec3;
+        // Uniform spacing is already exact, including on sparse
+        // coincident panels. Averaging normals there would shrink the
+        // requested gap around corners.
+        if let Some(first) = self.0.values().next()
+            && self.0.values().all(|n| (n.peak - first.peak).abs() < 1e-7)
+        {
+            return Ok(());
+        }
+        let mut next = Vec::with_capacity(self.0.len());
+        for _ in 0..2 {
+            next.clear();
+            for (&key, node) in &self.0 {
+                if next.len().is_multiple_of(1024) {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                let here = node.direction.normalize_or_zero() * node.peak;
+                let mut sum = DVec3::ZERO;
+                let mut count = 0.;
+                for axis in [I64Vec3::X, I64Vec3::Y, I64Vec3::Z] {
+                    for other in [key - axis, key + axis] {
+                        if let Some(q) = self.0.get(&other) {
+                            sum += q.direction.normalize_or_zero() * q.peak;
+                            count += 1.;
+                        }
+                    }
+                }
+                if count > 0. {
+                    next.push((key, here.lerp(sum / count, 0.40)));
+                }
+            }
+            for &(key, delta) in &next {
+                let node = self.0.get_mut(&key).unwrap();
+                node.peak = delta.length();
+                node.direction = delta;
+            }
+        }
+        Ok(())
+    }
+
     fn push(&mut self, p: DVec3, out: DVec3, distance: f64) {
-        for (key, _) in nodes(p) {
-            let (dir, d) = self.0.entry(key).or_default();
-            *dir += out * distance;
-            *d = d.max(distance);
+        for (key, weight) in nodes(p) {
+            let node = self.0.entry(key).or_default();
+            let influence = (weight * 2.8).min(1.);
+            node.direction += out * (distance * influence);
+            node.peak = node
+                .peak
+                .max(distance.min(0.009) + (distance - 0.009).max(0.) * influence);
         }
     }
 
@@ -146,8 +264,8 @@ impl Field {
             }
             let mut delta = DVec3::ZERO;
             for (key, weight) in nodes(*p) {
-                if let Some(&(dir, d)) = self.0.get(&key) {
-                    delta += dir.normalize_or_zero() * (weight * d);
+                if let Some(node) = self.0.get(&key) {
+                    delta += node.direction.normalize_or_zero() * (weight * node.peak);
                 }
             }
             *p += delta;
@@ -184,20 +302,21 @@ impl<'a> Obstacle<'a> {
 
     fn displace(
         &self,
-        body: &Surface,
+        support: &Support,
         mesh: &mut Arc<Mesh>,
         layer: &Layer,
         gap: f64,
         power: f64,
         stop: &AtomicBool,
     ) -> Result<()> {
+        let body = &support.skin;
         let mut moves = vec![DVec3::ZERO; mesh.positions.len()];
         contour::sample_into(&mut moves, stop, |i| {
             let p = mesh.positions[i];
             if layer.frozen.contains(&i) || p.cmplt(self.lo).any() || p.cmpgt(self.hi).any() {
                 return DVec3::ZERO;
             }
-            let direction = outward(body, p) * power.signum();
+            let direction = support.direction(p) * power.signum();
             let distance = clearance(&self.surface, p, direction, gap);
             direction * (distance * power.abs())
         })?;
@@ -212,6 +331,7 @@ impl<'a> Obstacle<'a> {
             return Ok(());
         }
         if power > 0. {
+            field.diffuse(stop)?;
             return field.apply(mesh, &layer.frozen, stop);
         }
 
@@ -311,7 +431,7 @@ fn fit_collar(
                     continue;
                 };
                 // Leave the opening for the knot and the shirt front.
-                let side = 1. - ((dir.z - 0.64) / 0.28).clamp(0., 1.);
+                let side = 1. - ((dir.z - 0.76) / 0.22).clamp(0., 1.);
                 let height = ((q.y + 0.027) / 0.022).clamp(0., 1.);
                 let pressure = side * height * f64::from(shirt.outward) / 100.;
                 if pressure > 0. {
@@ -320,7 +440,7 @@ fn fit_collar(
                         // Give the collar stand enough height to fold back
                         // over the band rather than widening its neck opening.
                         let lift = ((q.y + 0.016) / 0.032).clamp(0., 1.);
-                        let offset = dir * (distance * (1. - 0.65 * lift))
+                        let offset = dir * (distance * (1. - 0.40 * lift))
                             + DVec3::Y * (0.017 * pressure * lift);
                         field.push(p, offset.normalize_or_zero(), offset.length());
                     }
@@ -440,7 +560,13 @@ fn resolve(
     if layers.iter().filter(|l| l.settings.enabled).count() < 2 {
         return Ok(meshes);
     }
-    let body = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let body = Support {
+        skin: Surface::build(&profile.body, stop).map_err(author::failure)?,
+        arms: ["l", "r"]
+            .into_iter()
+            .filter_map(|side| Armhole::new(profile, side))
+            .collect(),
+    };
     // A close-fitting outer layer can tuck the cloth below it first.
     // The usual inside-out pass then resolves residual overlap in order.
     for outer in (prefix.len().max(1)..meshes.len()).rev() {
@@ -500,7 +626,7 @@ fn resolve(
                         .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
                 })
                 .flatten()
-                .map(|b| b.bind.w_axis.y);
+                .map(|b| b.bind.w_axis.truncate());
             let before = collar.map(|_| mesh.clone());
             let locked = &layer.frozen;
             let power = f64::from(top.outward) / 100.;
@@ -509,13 +635,14 @@ fn resolve(
             // any of its vertices. Check the faces after lifting the panels.
             let mut best = mesh.clone();
             let mut fewest = usize::MAX;
-            for pass in 0..=4 {
+            const PASSES: usize = 8;
+            for pass in 0..=PASSES {
                 let crossed = surface.crossed_faces(mesh, stop).map_err(author::failure)?;
                 if crossed.len() < fewest {
                     fewest = crossed.len();
                     best = mesh.clone();
                 }
-                if crossed.is_empty() || pass == 4 {
+                if crossed.is_empty() || pass == PASSES {
                     break;
                 }
                 let mut field = Field::default();
@@ -530,7 +657,7 @@ fn resolve(
                         ad_geometry::check(stop).map_err(author::failure)?;
                     }
                     if affected[i] && !locked.contains(&i) {
-                        field.push(p, body.nearest(p).normal, 0.004 * power);
+                        field.push(p, body.direction(p), 0.004 * power);
                     }
                 }
                 if field.0.is_empty() {
@@ -544,8 +671,14 @@ fn resolve(
                     .iter_mut()
                     .zip(&original.positions)
                 {
-                    let t = ((neck - q.y - 0.032) / 0.045).clamp(0., 1.);
-                    *p = q.lerp(*p, t * t * (3. - 2. * t));
+                    let ease = |v: f64| {
+                        let t = v.clamp(0., 1.);
+                        t * t * (3. - 2. * t)
+                    };
+                    let r = q - neck;
+                    let blade = ease((-r.y - 0.032) / 0.045);
+                    let knot = ease((0.025 - r.x.abs()) / 0.012) * ease((r.z - 0.035) / 0.027);
+                    *p = q.lerp(*p, blade.max(knot));
                 }
             }
             *mesh = best;
@@ -735,6 +868,24 @@ mod tests {
         let id = w.pieces[i].id.clone();
         let rev = w.pieces[i].edit().history.revision.0;
         apply(w, &id, rev, settings)
+    }
+
+    #[test]
+    fn opposing_normals_exit_the_armhole_without_moving_the_collar_or_wrist() {
+        let arm = Armhole {
+            origin: DVec3::ZERO,
+            outward: DVec3::X,
+            down: DVec3::NEG_Y,
+            front: DVec3::Z,
+            span: 0.26,
+        };
+        let under = DVec3::new(0.015, -0.13, 0.01);
+        let a = arm.direction(under, DVec3::X);
+        let b = arm.direction(under, DVec3::NEG_X);
+        assert!(a.dot(b) > 0.99 && a.y < -0.75 && a.is_normalized());
+        for p in [DVec3::X * -0.11, DVec3::new(0.25, -0.37, 0.13)] {
+            assert_eq!(arm.direction(p, DVec3::X), DVec3::X);
+        }
     }
 
     #[test]

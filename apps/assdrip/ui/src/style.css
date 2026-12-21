@@ -1186,6 +1186,8 @@ small {
   gap: 3px;
 }
 .motionRows button {
+  width: 100%;
+  min-width: 0;
   justify-content: flex-start;
   flex-shrink: 0;
   text-align: left;

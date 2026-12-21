@@ -655,6 +655,86 @@ impl Forearm {
     }
 }
 
+// The last open horizontal slice can be well below the actual armpit,
+// especially on tailored sleeves resting against a side seam. Rotating
+// the whole upper sleeve about the shoulder avoids stretching a fold into
+// a circumferential ridge as it passes from one body section to the next.
+struct UpperArm {
+    shoulder: DVec3,
+    target: DVec3,
+    map: glam::DMat3,
+    seam: f64,
+}
+
+impl UpperArm {
+    fn new(
+        profile: &Profile,
+        src: &Sections,
+        body: &Sections,
+        sleeve: &Sleeve,
+        lower: &Forearm,
+        sign: f64,
+    ) -> Option<Self> {
+        let bone = if sign > 0. {
+            "upperarm_l"
+        } else {
+            "upperarm_r"
+        };
+        let pivot = profile.rig.0.iter().find(|b| b.name == bone)?;
+        let target =
+            (pivot.bind.w_axis.truncate() - body.origin) * DVec3::new(sign, 1., 1.) / body.height;
+        let dst = lower.target - target;
+        if dst.y >= -0.035 || dst.x <= 0. || sleeve.pit > 0.75 {
+            return None;
+        }
+        let seam = sleeve.boundaries[(sleeve.pit * STEPS as f64).round() as usize];
+        let cap = src
+            .rows
+            .iter()
+            .rposition(|row| sides(row, sign).any(|p| p.x > seam))?;
+        let top = cap as f64 / STEPS as f64;
+        let arm = lookup(&sleeve.rows, sleeve.pit - 0.04);
+        let y = top - arm.radius.x * 1.15;
+        let section = Oval::new(sides(src.at(y), sign).filter(|p| p.x >= seam))?;
+        let shoulder = DVec3::new(section.mid.x, y, section.mid.y);
+        let axis = lower.source - shoulder;
+        if axis.y >= -0.08 || axis.x.abs() > -axis.y {
+            return None;
+        }
+        let radial = (0.036 / arm.radius.x).clamp(0.25, 0.62);
+        let scale = DVec3::new(radial, dst.length() / axis.length(), radial);
+        let map = frame(dst.normalize())
+            * glam::DMat3::from_diagonal(scale)
+            * frame(axis.normalize()).transpose();
+        Some(Self {
+            shoulder,
+            target,
+            map,
+            seam,
+        })
+    }
+
+    fn place(&self, p: DVec3, core: DVec3, sleeve: &Sleeve, lower: &Forearm) -> DVec3 {
+        let xz = DVec2::new(p.x, p.z);
+        let side = sleeve.amount(xz, p.y);
+        let width = (self.shoulder.x - self.seam).max(0.055);
+        let over = ramp(sleeve.pit - 0.065, sleeve.pit + 0.095, p.y);
+        let cap = ramp(self.seam - width, self.seam + width * 1.55, p.x);
+        let roll = ramp(self.shoulder.y - 0.18, self.shoulder.y + 0.085, p.y);
+        let amount = (side + (cap - side) * over) * (1. - roll);
+        let arm = self.target + self.map * (p - self.shoulder);
+        let mut placed = core.lerp(arm, amount);
+        // Where a hanging sleeve meets the side seam the source pose
+        // leaves extra cloth below the arm. Follow the raised elbow on
+        // this inner arc, tapering to zero at the outer arm and lapel.
+        let radius = DVec3::new(0.13, 0.22, 0.16);
+        let offset = p - DVec3::new(self.seam, sleeve.pit, self.shoulder.z);
+        let lift = (1. - (offset / radius).length_squared()).max(0.).powi(2);
+        placed.y += lift * (self.target.y - lower.target.y) * 0.15;
+        lower.bend(p, placed, amount)
+    }
+}
+
 impl Pattern {
     pub(crate) fn register(
         self,
@@ -735,6 +815,16 @@ impl Pattern {
                 )
             })
         });
+        let upper = a
+            .sleeves
+            .as_ref()
+            .zip(bent.as_ref())
+            .and_then(|(arms, elbows)| {
+                Some([
+                    UpperArm::new(profile, &src, &body, &arms[0], elbows[0].as_ref()?, -1.)?,
+                    UpperArm::new(profile, &src, &body, &arms[1], elbows[1].as_ref()?, 1.)?,
+                ])
+            });
         let mut points = Vec::with_capacity(mesh.positions.len());
         for (index, &v) in mesh.positions.iter().enumerate() {
             if index % 1024 == 0 {
@@ -745,7 +835,11 @@ impl Pattern {
             let p = DVec2::new(q.x, q.z);
             let side = usize::from(p.x > 0.);
             let sign = if side == 1 { 1. } else { -1. };
-            let mut y = if matches!(self.cut, Cut::Legs | Cut::Sleeves)
+            let mut y = if upper.is_some() {
+                let top = high + 0.024;
+                let rise = (top - self.low) * 0.087;
+                self.low + (top - self.low) * t + rise * ramp(0.26, 0.74, t) * ramp(1., 0.79, t)
+            } else if matches!(self.cut, Cut::Legs | Cut::Sleeves)
                 && self.low < b.split
                 && b.split < high
             {
@@ -753,9 +847,16 @@ impl Pattern {
             } else {
                 self.low + (self.high - self.low) * t
             };
-            let core = lookup(&a.trunk, t.clamp(0.28, 0.82));
+            let mut core = lookup(&a.trunk, t.clamp(0.28, 0.82));
             let mut target = lookup(&b.trunk, y.min(0.806));
-            if self.cut == Cut::Sleeves {
+            if upper.is_some() {
+                // Use the last unambiguous torso section for the chest
+                // width. The upper rows may include both sleeve caps.
+                let anchor = lookup(&a.trunk, (a.split - 0.085).clamp(0.25, 0.57));
+                core.radius.x = anchor.radius.x;
+                target.radius.x =
+                    0.077 + 0.003 * ramp(0.68, 0.825, y) + 0.024 * ramp(0.675, 0.52, y);
+            } else if self.cut == Cut::Sleeves {
                 target.radius.x = 0.082 + 0.046 * ramp(0.741, 0.779, y)
                     - 0.019 * ramp(0.782, 0.815, y)
                     + 0.028 * ramp(0.668, 0.52, y);
@@ -781,6 +882,16 @@ impl Pattern {
                     * (y - 0.706)
                     * ramp(0.106, 0.036, next.x.abs())
                     * ramp(-0.02, 0.035, next.y - target.mid.y);
+                if let Some((upper, lower)) = upper
+                    .as_ref()
+                    .zip(bent.as_ref().and_then(|b| b[side].as_ref()))
+                {
+                    let reflect = DVec3::new(sign, 1., 1.);
+                    let core = DVec3::new(next.x * sign, y, next.y);
+                    let r = upper[side].place(q * reflect, core, arm, lower);
+                    points.push(body.origin + r * reflect * body.height);
+                    continue;
+                }
                 let s = (t - arm.end) / (arm.pit - arm.end);
                 let cuff = self.cuff;
                 let arm_y = if s > 1. {
@@ -861,6 +972,52 @@ mod tests {
     use super::*;
     use crate::scene::Scene;
     use std::path::Path;
+
+    #[test]
+    fn shoulder_cap_keeps_its_panel_and_sleeve_tracks_the_elbow() {
+        let row = Oval {
+            mid: DVec2::ZERO,
+            radius: DVec2::splat(0.06),
+        };
+        let sleeve = Sleeve {
+            boundaries: vec![0.21; STEPS + 1],
+            pit: 0.54,
+            end: 0.1,
+            rows: vec![row; STEPS + 1],
+        };
+        let lower = Forearm {
+            source: DVec3::new(0.33, 0.31, 0.),
+            target: DVec3::new(0.18, 0.67, 0.),
+            frame: frame(DVec3::NEG_Y),
+            limb: frame(DVec3::new(0.6, -0.8, 0.)),
+            span: 0.25,
+            reach: 0.13,
+            rows: vec![row; STEPS + 1],
+        };
+        let shoulder = DVec3::new(0.258, 0.79, 0.);
+        let target = DVec3::new(0.085, 0.80, 0.);
+        let upper = UpperArm {
+            shoulder,
+            target,
+            seam: 0.21,
+            map: glam::DMat3::from_rotation_z(0.45) * 0.4,
+        };
+        let core = DVec3::new(0.109, 0.842, 0.);
+        for x in [0.05, 0.15, 0.21, 0.265] {
+            let top = DVec3::new(x, 0.89, 0.);
+            assert_eq!(upper.place(top, core, &sleeve, &lower), core);
+        }
+        let p = DVec3::new(0.32, 0.42, 0.);
+        let projected = target + upper.map * (p - shoulder);
+        assert!(upper.place(p, core, &sleeve, &lower).distance(projected) < 1e-10);
+        let mut last = core;
+        for i in 0..=200 {
+            let p = DVec3::new(0.23, 0.89 - i as f64 * 0.001, 0.);
+            let next = upper.place(p, core, &sleeve, &lower);
+            assert!(next.distance(last) < 0.002);
+            last = next;
+        }
+    }
 
     #[test]
     fn oblique_cuffs_preserve_the_opening_when_the_forearm_turns() {

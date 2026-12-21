@@ -408,6 +408,7 @@ function App() {
         action.type === "setMaterials" || action.type === "setLayering"
           ? { id: String(action.id), revision: Number(action.revision) }
           : undefined,
+        action.type === "open",
       );
       if (
         (action.type === "add" || action.type === "tryOn") &&

@@ -1,4 +1,4 @@
-//! Attach rigid accessories to the wearer's reference skeleton. A brim,
+//! Attach accessories to the wearer's reference skeleton. A brim,
 //! heel or lace does not need to be within a skin transfer radius.
 use super::*;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
@@ -64,6 +64,29 @@ fn bounds(points: impl Iterator<Item = DVec3>) -> (DVec3, DVec3) {
         (a.min(p), b.max(p))
     })
 }
+// Align the top of the knot, not the top of the band. On a
+// pre-tied model the band can be several centimetres higher.
+fn seat_knot(points: &mut [DVec3], neck: DVec3, height: f64) {
+    let knot = points
+        .iter()
+        .map(|p| (*p - neck) / height)
+        .filter(|q| q.x.abs() < 0.008 && q.z > 0.02)
+        .map(|q| q.y)
+        .fold(f64::NEG_INFINITY, f64::max);
+    if !knot.is_finite() {
+        return;
+    }
+    let lift = (0.006 - knot).clamp(0., 0.024);
+    for p in points {
+        let q = (*p - neck) / height;
+        let front = smooth((q.z - 0.006) / 0.035);
+        let rise = smooth((q.y + 0.145) / 0.085);
+        let side = smooth((q.x.abs() - 0.010) / 0.018);
+        p.y += height * lift * front * rise * (1. - 0.48 * side);
+        p.z -= height * 0.009 * front * side * rise;
+    }
+}
+
 fn smooth(x: f64) -> f64 {
     let t = x.clamp(0., 1.);
     t * t * (3. - 2. * t)
@@ -243,9 +266,12 @@ fn register(
                     let rear = mix * smooth((neck.z + height * 0.041 - point.z) / (height * 0.042));
                     point.x += (neck.x - point.x) * (0.25 * rear);
                     point.z += (neck.z - point.z) * (0.32 * rear);
-                    point.y -= height * 0.016 * rear;
+                    point.y -= height * 0.010 * rear;
                 }
                 *v = point;
+            }
+            if spec.under_collar && !spec.keep {
+                seat_knot(&mut out, neck, height);
             }
         }
     }
@@ -269,8 +295,48 @@ fn register(
     Ok(out)
 }
 
+// Support a single shoe across its whole width. Give the toe box the
+// rotation of the ball, without copying the motion of individual toes
+// onto seams and laces. Only the raised collar follows the lower leg.
+struct Foot {
+    ball: BoneId,
+    calf: Option<BoneId>,
+    axis: DVec3,
+}
+impl Foot {
+    fn weights(&self, delta: DVec3) -> (f32, f32) {
+        let span = self.axis.length().max(0.001);
+        let along = delta.dot(self.axis) / (span * span);
+        let height = delta.y / span;
+        let toe = smooth((along - 0.845) / 0.40);
+        let cuff = if self.calf.is_some() {
+            smooth(0.5 + (height + 0.03) / 0.46)
+                * (1. - smooth((along - 0.31) / 0.53))
+                * (0.75 + 0.25 * smooth((height - 0.26) / 0.6))
+        } else {
+            0.
+        };
+        (toe as f32, cuff as f32)
+    }
+}
+
 fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
     let root = bone(profile, kind.joint())?;
+    let foot = if matches!(kind, Kind::Left | Kind::Right) {
+        let side = if kind == Kind::Left { "l" } else { "r" };
+        let (ball, joint) = bone(profile, &format!("ball_{side}"))?;
+        let calf = bone(profile, &format!("calf_twist_01_{side}"))
+            .or_else(|_| bone(profile, &format!("calf_{side}")))
+            .ok()
+            .map(|b| b.0);
+        Some(Foot {
+            ball,
+            calf,
+            axis: (joint - root.1) * DVec3::new(1., 0., 1.),
+        })
+    } else {
+        None
+    };
     let mut spine = vec![];
     if kind == Kind::Tie {
         for name in ["spine_02", "spine_03", "spine_04", "spine_05", "neck_01"] {
@@ -287,7 +353,19 @@ fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
     };
     skin.offsets.push(0);
     for p in points {
-        if spine.len() < 2 {
+        if let Some(foot) = &foot {
+            let (toe, cuff) = foot.weights(*p - root.1);
+            let mut add = |bone, weight| {
+                if weight > 0. {
+                    skin.influences.push(Influence { bone, weight });
+                }
+            };
+            add(root.0, 1. - toe - cuff);
+            add(foot.ball, toe);
+            if let Some(id) = foot.calf {
+                add(id, cuff);
+            }
+        } else if spine.len() < 2 {
             skin.influences.push(Influence {
                 bone: root.0,
                 weight: 1.,
@@ -467,6 +545,43 @@ pub(super) fn wear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn raising_a_low_knot_preserves_the_loop_and_tip() {
+        let neck = DVec3::new(0., 1.4, -0.01);
+        let mut points = [
+            DVec3::new(0., 1.36, 0.065),
+            DVec3::new(0., 1.42, -0.066),
+            DVec3::new(0., 1., 0.135),
+        ];
+        let before = points;
+        seat_knot(&mut points, neck, 1.7);
+        assert_eq!(&points[1..], &before[1..]);
+        assert!(points[0].y > before[0].y + 0.03 && points[0].z == before[0].z);
+        points[0].y = neck.y + 0.02;
+        let high = points;
+        seat_knot(&mut points, neck, 1.7);
+        assert_eq!(high, points);
+    }
+
+    #[test]
+    fn toe_flex_preserves_the_heel_and_does_not_depend_on_shoe_width_or_scale() {
+        for axis in [DVec3::Z * 0.13, DVec3::X * 0.25] {
+            let foot = Foot {
+                axis,
+                ball: BoneId(1),
+                calf: Some(BoneId(2)),
+            };
+            assert_eq!(foot.weights(-DVec3::Y * axis.length() * 0.45), (0., 0.));
+            assert_eq!(foot.weights(axis * 1.35), (1., 0.));
+            assert_eq!(foot.weights(DVec3::Y * axis.length()), (0., 1.));
+            for i in -50..150 {
+                let p = axis * i as f64 / 100.;
+                let (a, b) = foot.weights(p);
+                assert!(a + b <= 1. && a >= 0. && b >= 0.);
+                assert_eq!((a, b), foot.weights(p + axis.cross(DVec3::Y) * 0.32));
+            }
+        }
+    }
     #[test]
     fn accessory_orientation_uses_heel_and_hanging_blade() {
         for turns in 0..4 {
