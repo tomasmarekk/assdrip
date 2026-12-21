@@ -53,6 +53,72 @@ export function clippingFrames({ frames }: Report, index: number) {
   };
 }
 
+// Read only the vertices needed for a view, using the GPU palette. The
+// caller supplies the result to avoid allocations per vertex when framing.
+function reader(
+  layer: Pick<Layer, "mesh" | "table">,
+  pose: Float32Array | null,
+) {
+  const geo = layer.mesh.geometry;
+  const pos = geo.getAttribute("position"),
+    spans = geo.getAttribute("span");
+  const matrix = new T.Matrix4(),
+    tmp = new T.Vector3(),
+    p = new T.Vector3();
+  return (i: number, out: T.Vector3) => {
+    p.fromBufferAttribute(pos, i);
+    if (!pose || !spans.getY(i)) return out.copy(p);
+    out.set(0, 0, 0);
+    const start = spans.getX(i);
+    for (let j = start; j < start + spans.getY(i); j++) {
+      matrix.fromArray(pose, layer.table[2 * j] * 16);
+      out.addScaledVector(
+        tmp.copy(p).applyMatrix4(matrix),
+        layer.table[2 * j + 1],
+      );
+    }
+    return out;
+  };
+}
+
+// Select by rest height so that a raised hem cannot move the camera away
+// from the collar. Fit the posed detail in the current viewport aspect.
+export function necklineView(
+  layer: Pick<Layer, "mesh" | "table">,
+  pose: Float32Array | null,
+  height: number,
+  camera: Pick<T.PerspectiveCamera, "fov" | "aspect">,
+  side: boolean,
+) {
+  const geo = layer.mesh.geometry,
+    attr = geo.getAttribute("position");
+  if (!geo.boundingBox || !(height > 0) || !(camera.aspect > 0)) return;
+  const low = geo.boundingBox.max.y - height * 0.125;
+  const read = reader(layer, pose),
+    point = new T.Vector3();
+  const bounds = new T.Box3();
+  const azimuth = side ? 1.16 : 0;
+  const rotate = new T.Matrix4().makeRotationY(-azimuth);
+  for (let i = 0; i < attr.count; i++) {
+    if (attr.getY(i) < low) continue;
+    bounds.expandByPoint(
+      read(i, point).applyMatrix4(layer.mesh.matrixWorld).applyMatrix4(rotate),
+    );
+  }
+  if (bounds.isEmpty()) return;
+  const size = bounds.getSize(new T.Vector3());
+  const half = Math.max(size.y, size.x / camera.aspect, height * 0.1) * 0.68;
+  const distance =
+    half / Math.tan(T.MathUtils.degToRad(camera.fov * 0.5)) + size.z * 0.5;
+  const center = bounds
+    .getCenter(new T.Vector3())
+    .applyMatrix4(rotate.invert());
+  const eye = new T.Vector3(Math.sin(azimuth), 0, Math.cos(azimuth))
+    .multiplyScalar(distance)
+    .add(center);
+  return { center, eye };
+}
+
 // Compute positions only for the marked points, using the same palette as
 // the GPU. A null pose selects the original editable surface.
 export function locate(
@@ -61,10 +127,7 @@ export function locate(
   issue: Issue,
   pose: Float32Array | null,
 ) {
-  const geo = layer.mesh.geometry;
-  const ids = geo.getAttribute("point"),
-    pos = geo.getAttribute("position"),
-    spans = geo.getAttribute("span");
+  const ids = layer.mesh.geometry.getAttribute("point");
   const focus =
     issue === "stretch"
       ? frame.edge
@@ -80,25 +143,10 @@ export function locate(
         : [];
   const wanted = new Set([...focus, ...triangles.flat()]);
   const points = new Map<number, T.Vector3>();
-  const matrix = new T.Matrix4(),
-    tmp = new T.Vector3();
+  const readVertex = reader(layer, pose);
   for (let i = 0; i < ids.count && wanted.size; i++) {
     const id = ids.getX(i);
-    if (!wanted.delete(id)) continue;
-    const p = new T.Vector3().fromBufferAttribute(pos, i);
-    if (!pose || !spans.getY(i)) points.set(id, p);
-    else {
-      const q = new T.Vector3();
-      const start = spans.getX(i);
-      for (let j = start; j < start + spans.getY(i); j++) {
-        matrix.fromArray(pose, layer.table[2 * j] * 16);
-        q.addScaledVector(
-          tmp.copy(p).applyMatrix4(matrix),
-          layer.table[2 * j + 1],
-        );
-      }
-      points.set(id, q);
-    }
+    if (wanted.delete(id)) points.set(id, readVertex(i, new T.Vector3()));
   }
   if (wanted.size) return;
   const read = (id: number) => points.get(id)!;

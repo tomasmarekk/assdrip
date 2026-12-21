@@ -152,7 +152,7 @@ export function Timeline({
     frame: 0,
     playing: false,
     reference: true,
-    fabric: true,
+    fabric: false,
     rate: 0,
   });
   const [speed, rate] = useState(1),
@@ -234,12 +234,12 @@ export function Timeline({
             onPress={() => view?.toggleFabric()}
           >
             {time.fabric ? <Waves /> : <Bone />}
-            {time.fabric ? "Fabric" : "Bones"}
+            {time.fabric ? "Fabric on" : "Fabric off"}
           </Button>
           <Tooltip.Content>
             {time.fabric
               ? "Show bone motion only. Pause to compare the same frame."
-              : "Show fabric motion again. Your painted areas stay the same."}
+              : "Preview movement on painted areas. Pinned points follow bones only."}
           </Tooltip.Content>
         </Tooltip>
       )}
@@ -651,6 +651,26 @@ export function Inspector({
           <h3>
             <Shirt /> Collar &amp; straps
           </h3>
+          <div className="row gap">
+            <Button
+              className="grow"
+              size="sm"
+              variant="tertiary"
+              isDisabled={blocked || !view}
+              onPress={() => view?.inspectNeckline(item.id, false)}
+            >
+              Front detail
+            </Button>
+            <Button
+              className="grow"
+              size="sm"
+              variant="tertiary"
+              isDisabled={blocked || !view}
+              onPress={() => view?.inspectNeckline(item.id, true)}
+            >
+              Side detail
+            </Button>
+          </div>
           <div className="row between">
             <Label>Strap spacing</Label>
             <small>
@@ -901,8 +921,8 @@ export function Inspector({
         </h3>
         {!!item.movement && (
           <p>
-            Fabric preview · {item.movement.toLocaleString()} points. Play to
-            see the extra movement. Scan checks bone motion only.
+            Fabric map · {item.movement.toLocaleString()} points. Turn on Fabric
+            in the timeline to preview. Scan checks bone motion only.
           </p>
         )}
         <p>

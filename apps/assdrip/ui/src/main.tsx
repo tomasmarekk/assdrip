@@ -346,6 +346,15 @@ function App() {
         ].includes(action.type)
       )
         viewport?.seek(null);
+      // Opening another wardrobe can reuse the same profile and pose.
+      // Keep the saved masks, never the previous wardrobe's preview switch.
+      if (
+        ["start", "new", "open", "importProject", "wear"].includes(
+          action.type,
+        ) ||
+        !current.pieces.some((piece) => piece.movement)
+      )
+        viewport?.resetFabric();
       await viewport?.sync(
         current,
         action.type === "setMaterials" || action.type === "setLayering"

@@ -7,8 +7,24 @@ import {
   SpacingCache,
 } from "../src/playback.ts";
 
+test("fabric is opt-in even when another wardrobe reuses the same pose", () => {
+  const fabric = new FabricPreview();
+  assert.equal(fabric.value, false);
+  assert.equal(fabric.showPose(), false);
+  assert.equal(fabric.showPose(true), false);
+  assert.equal(fabric.toggle(), true);
+  fabric.reset();
+  assert.equal(fabric.value, false);
+  assert.equal(fabric.showPose(), false);
+  assert.equal(fabric.toggle(), true);
+  fabric.showPose(true);
+  fabric.reset();
+  assert.equal(fabric.showPose(), false);
+});
+
 test("bone diagnostics respect fabric comparisons on the next pose", () => {
   const fabric = new FabricPreview();
+  assert.equal(fabric.toggle(), true);
   assert.equal(fabric.value, true);
   assert.equal(fabric.showPose(true), false);
   assert.equal(fabric.showPose(), true);

@@ -59,6 +59,13 @@ fn clear(skin: &Surface, mut p: DVec3) -> DVec3 {
 }
 
 impl Guides {
+    pub(super) fn attachment(&self) -> impl Iterator<Item = &usize> {
+        self.hardware
+            .iter()
+            .filter(|part| part.central)
+            .flat_map(|part| part.ids.iter().chain(&self.collar))
+    }
+
     // Share a skinning sample over each rigid setting. Fade the same
     // motion into the attachment, leaving the flexible tail free.
     pub(in super::super) fn samples(
@@ -76,16 +83,13 @@ impl Guides {
                     ramp((part.level(p) - 0.18) / 0.28)
                 }
             };
-            // Suspend a buckle by its upper edge. A long pendant needs a
-            // common frame for the setting, the links and the drop.
+            // Use the fastening at the top. Sampling the centre of a long
+            // drop makes the whole setting follow the chest while the
+            // surrounding band turns with the neck.
             let mut weight = 0.;
             let mut anchor = DVec3::ZERO;
             for &i in &part.ids {
-                let w = if part.central {
-                    1.
-                } else {
-                    ramp((part.level(source[i]) - 0.75) / 0.24)
-                };
+                let w = ramp((part.level(source[i]) - 0.75) / 0.24);
                 anchor += points[i] * w;
                 weight += w;
             }
@@ -93,12 +97,21 @@ impl Guides {
                 continue;
             }
             anchor /= weight;
-            for (k, &i) in self.upper.iter().enumerate() {
+            // Carry the fabric under the clasp with it, then gradually
+            // return to local skinning. Limit the wider footprint to the
+            // collar so it cannot pull on nearby straps or their buckles.
+            let (support, radius, fade) = if part.central {
+                let size = part.height.min(self.height * 0.08);
+                (&self.collar, 0.32 * size, 0.70 * size)
+            } else {
+                (&self.upper, 0.01 * self.height, 0.025 * self.height)
+            };
+            for (k, &i) in support.iter().enumerate() {
                 if k % 512 == 0 {
                     ad_geometry::check(stop).map_err(author::failure)?;
                 }
-                let d = part.distance(source, source[i], 96) / self.height;
-                let amount = (1. - ramp((d - 0.01) / 0.025)) * grip(source[i]);
+                let d = part.distance(source, source[i], 96);
+                let amount = (1. - ramp((d - radius) / fade)) * grip(source[i]);
                 if amount > 0. {
                     samples[i] = points[i].lerp(anchor, amount);
                 }
@@ -316,6 +329,39 @@ impl Guides {
 mod tests {
     use super::*;
     use ad_domain::{Face, Skin};
+
+    #[test]
+    fn pendant_and_collar_share_the_clasp_without_capturing_a_nearby_strap() {
+        let source = [
+            DVec3::new(-0.005, 0.96, 0.1),
+            DVec3::new(0.005, 0.96, 0.1),
+            DVec3::new(0., 0.88, 0.12),
+            DVec3::new(0.024, 0.96, 0.1),
+            DVec3::new(0.024, 0.96, 0.102),
+            DVec3::new(0.05, 0.96, 0.1),
+            DVec3::new(0., 0.96, -0.1),
+        ];
+        let guides = Guides {
+            collar: vec![3, 5, 6],
+            upper: (0..source.len()).collect(),
+            hardware: vec![Hardware::new(vec![0, 1, 2], true, &source, 1.).unwrap()],
+            straps: vec![vec![4]],
+            bottom: 0.,
+            height: 1.,
+            centre: 0.,
+        };
+        let fitted = source.map(|p| p * 1.1 + DVec3::Y);
+        let samples = guides
+            .samples(&source, &fitted, &AtomicBool::new(false))
+            .unwrap();
+        let clasp = (fitted[0] + fitted[1]) * 0.5;
+        for sample in &samples[..4] {
+            assert!(sample.distance(clasp) < 1e-10);
+        }
+        assert_eq!(samples[4], fitted[4]);
+        assert!(samples[5].x > clasp.x && samples[5].x < fitted[5].x);
+        assert_eq!(samples[6], fitted[6]);
+    }
 
     #[test]
     fn hardware_retains_aspect_and_clears_the_support_plane() {

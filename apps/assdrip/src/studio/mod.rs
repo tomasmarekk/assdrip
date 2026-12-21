@@ -1694,6 +1694,14 @@ mod interaction_tests {
                 &stop,
                 &task,
             )?;
+            // Neither tailoring nor opening a fitted layer should author a
+            // motion mask. Only the explicit strokes below release points.
+            let pinned = |w: &Wardrobe| w.pieces[0].edit().history.current.movement.is_empty();
+            assert!(pinned(&ws.wardrobe));
+            let (path, _) = ws
+                .wardrobe
+                .write_snapshot(Some(&dir.join("Pinned")), &stop)?;
+            assert!(pinned(&Wardrobe::open(&path)?));
             let mut previous = 0;
             let anchors = if skirt {
                 vec![[0., 0.93, 0.12]]
@@ -2191,6 +2199,44 @@ mod interaction_tests {
                 println!("{name} · {order:?} clear of jeans and body");
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires a fitted dress with a chest-bound pendant and an authored hem"]
+    fn rebind_saved_pendant() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut ws = Workspace::default();
+        ws.apply(Action::Open { path }, &stop, &task)?;
+        let p = &ws.wardrobe.pieces[0];
+        let id = p.id.clone();
+        let old = p.scene.garment().unwrap().clone();
+        let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
+        assert!(mask.contains(&255));
+        let update = || Action::Neckline {
+            id: id.clone(),
+            offset: 0.,
+        };
+        let result = ws.apply(update(), &stop, &task)?;
+        println!("{}", result["message"]);
+        let next = ws.wardrobe.pieces[0].scene.garment().unwrap();
+        assert_eq!(old.positions, next.positions);
+        assert_ne!(old.skin, next.skin);
+        for (i, &point) in old.positions.iter().enumerate() {
+            if mask[i] > 0 || point.y < 1.3 || point.x.abs() > 0.1 {
+                let v = ad_domain::VertexId(i as u32);
+                assert_eq!(old.skin.at(v), next.skin.at(v));
+            }
+        }
+        assert_eq!(
+            payload(&ws.wardrobe, &format!("movement:{id}"), None)?,
+            mask
+        );
+        assert!(ws.apply(update(), &stop, &task).is_err());
+        ws.apply(Action::History { id, redo: false }, &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
         Ok(())
     }
 

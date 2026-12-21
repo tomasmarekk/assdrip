@@ -268,19 +268,68 @@ pub(crate) fn refit(
         }
         total > 0 && same * 2 > total
     };
-    if matches(&guides.collar) && guides.straps.iter().all(|g| matches(g)) {
-        return Err(invalid("The neckline already matches this spacing."));
-    }
-    let mut next = mesh.clone();
-    let mut changed = vec![false; mesh.positions.len()];
-    for &i in &guides.upper {
-        if fitted[i].distance_squared(mesh.positions[i]) < 1e-18 {
-            continue;
-        }
-        if layout.frozen.contains(&i) || layout.movement.get(i).is_some_and(|&w| w != 0) {
+    let ensure_editable = |edit: &[bool]| -> Result<()> {
+        if layout.frozen.iter().any(|&i| edit[i])
+            || layout.movement.iter().zip(edit).any(|(&w, &e)| e && w != 0)
+        {
             return Err(invalid(
                 "The neckline contains frozen points or a fabric mask. Use the sculpt brush to keep them in place.",
             ));
+        }
+        if layout.weight_locks.iter().any(|&(i, _, _)| edit[i])
+            || layout.lining.iter().any(|&(i, j)| edit[i] || edit[j])
+        {
+            return Err(invalid(
+                "The neckline has locked weights or linked lining. Use the sculpt brush to preserve the binding.",
+            ));
+        }
+        Ok(())
+    };
+    // Older projects can already have the requested geometry but still
+    // bind a pendant to its centre. Refresh that attachment on an explicit
+    // refit without moving a single point or re-solving the other layers.
+    let rebind = |next: &mut Mesh, mut edit: Vec<bool>| -> Result<usize> {
+        let samples = guides.samples(&source.positions, &next.positions, stop)?;
+        let refreshed = sample_weights(profile, &env, &samples, stop)?;
+        for &i in guides.attachment() {
+            let id = VertexId(i as u32);
+            if mesh.skin.at(id) != refreshed.at(id) {
+                edit[i] = true;
+            }
+        }
+        let count = edit.iter().filter(|&&e| e).count();
+        if count == 0 {
+            return Err(invalid("The neckline already matches this spacing."));
+        }
+        ensure_editable(&edit)?;
+        let mut merged = Skin {
+            bones: mesh.skin.bones,
+            offsets: vec![0],
+            influences: vec![],
+        };
+        for (i, &replace) in edit.iter().enumerate() {
+            let skin = if replace { &refreshed } else { &mesh.skin };
+            let row = skin
+                .at(VertexId(i as u32))
+                .ok_or_else(|| invalid("Invalid dress weights."))?;
+            merged.influences.extend_from_slice(row);
+            merged.offsets.push(merged.influences.len() as u32);
+        }
+        next.skin = merged;
+        Ok(count)
+    };
+    let mut next = mesh.clone();
+    let mut changed = vec![false; mesh.positions.len()];
+    if matches(&guides.collar) && guides.straps.iter().all(|g| matches(g)) {
+        let count = rebind(&mut next, changed)?;
+        *mesh = next;
+        return Ok(format!(
+            "Updated collar and pendant weights on {count} points. Shape and fabric map unchanged."
+        ));
+    }
+    for &i in &guides.upper {
+        if fitted[i].distance_squared(mesh.positions[i]) < 1e-18 {
+            continue;
         }
         next.positions[i] = fitted[i];
         changed[i] = true;
@@ -288,13 +337,7 @@ pub(crate) fn refit(
     if !changed.contains(&true) {
         return Err(invalid("The neckline already matches this spacing."));
     }
-    if layout.weight_locks.iter().any(|&(i, _, _)| changed[i])
-        || layout.lining.iter().any(|&(i, j)| changed[i] || changed[j])
-    {
-        return Err(invalid(
-            "The neckline has locked weights or linked lining. Use the sculpt brush to preserve the binding.",
-        ));
-    }
+    ensure_editable(&changed)?;
     let locked = changed.iter().map(|edit| !edit).collect::<Vec<_>>();
     if !contour::guard_trim(mesh, &mut next.positions, Some(&locked), stop)? {
         return Err(invalid(
@@ -332,25 +375,10 @@ pub(crate) fn refit(
             "This spacing intersects the body. The previous fit is unchanged.",
         ));
     }
-    let samples = guides.samples(&source.positions, &next.positions, stop)?;
-    let refreshed = sample_weights(profile, &env, &samples, stop)?;
-    let mut merged = Skin {
-        bones: mesh.skin.bones,
-        offsets: vec![0],
-        influences: vec![],
-    };
-    for (i, &edit) in changed.iter().enumerate() {
-        let skin = if edit { &refreshed } else { &mesh.skin };
-        let row = skin
-            .at(VertexId(i as u32))
-            .ok_or_else(|| invalid("Invalid dress weights."))?;
-        merged.influences.extend_from_slice(row);
-        merged.offsets.push(merged.influences.len() as u32);
-    }
-    next.skin = merged;
+    let weighted = rebind(&mut next, changed)?;
     *mesh = next;
     Ok(format!(
-        "Neckline refitted · {count} points and their weights updated. Check the straps in motion.\nBody crossings {} to {} · self-intersections {} to {}.",
+        "Neckline refitted · {count} points moved, {weighted} weights updated. Check the straps in motion.\nBody crossings {} to {} · self-intersections {} to {}.",
         before.crossings, after.crossings, before.cloth_pairs, after.cloth_pairs
     ))
 }

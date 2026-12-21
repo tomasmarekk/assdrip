@@ -6,7 +6,7 @@ import { handles } from "./handles";
 import { placementMatrix, type Mode } from "./placement";
 import { identity, suggest } from "./zones";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
-import { locate, marker, type Issue } from "./findings";
+import { locate, marker, necklineView, type Issue } from "./findings";
 import { Coverage, readMask, type Proposal } from "./coverage";
 import { paintMask, type PaintStats } from "./visibility";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -299,7 +299,7 @@ export class Viewport {
     frame: 0,
     playing: false,
     reference: true,
-    fabric: true,
+    fabric: false,
     rate: 0,
   };
   speed = 1;
@@ -321,6 +321,7 @@ export class Viewport {
     renderer.shadowMap.type = T.PCFShadowMap;
     this.controls = new OrbitControls(this.camera, canvas);
     this.controls.enableDamping = true;
+    this.controls.zoomToCursor = true;
     this.controls.dampingFactor = 0.15;
     this.controls.maxPolarAngle = Math.PI * 0.94;
     this.controls.addEventListener("change", () => {
@@ -502,6 +503,24 @@ export class Viewport {
     }
     this.stack(state.pieces, !!propertyEdit && !changed);
     if (changed || initial) this.frame();
+    this.draw = true;
+  }
+  inspectNeckline(id: string, side: boolean) {
+    const layer = this.layers.get(id),
+      body = this.layers.get("body")?.mesh.geometry.boundingBox;
+    if (!layer?.mesh.visible || !body) return;
+    layer.mesh.updateWorldMatrix(true, false);
+    const shot = necklineView(
+      layer,
+      this.time.reference ? null : this.pose.values,
+      body.max.y - body.min.y,
+      this.camera,
+      side,
+    );
+    if (!shot) return;
+    this.controls.target.copy(shot.center);
+    this.camera.position.copy(shot.eye);
+    this.controls.update();
     this.draw = true;
   }
   frame(id?: string, angle = 0.12) {
@@ -853,16 +872,34 @@ export class Viewport {
       cleanup();
     };
   }
-  // Switch only the shared draw uniform, including shadows and picking.
-  // Keep the solver warm so a paused comparison is exactly reversible.
+  private fabricCurrent = false;
+  resetFabric() {
+    this.pose.fabric.reset();
+    this.fabricCurrent = false;
+    if (this.time.fabric) {
+      this.time.fabric = false;
+      this.draw = true;
+      this.onTick({ ...this.time });
+    }
+  }
+  // Reuse a paused simulation for exact comparisons. If the pose changed
+  // while disabled, start at this frame without replaying old momentum.
   toggleFabric() {
     if (!this.pose.clip) return;
     if (!this.time.reference) this.clearMark();
     this.time.fabric = this.pose.fabric.toggle();
+    if (this.time.fabric && !this.fabricCurrent && !this.time.reference)
+      this.animateFabric(0);
     this.draw = true;
     this.onTick({ ...this.time });
   }
   private animateFabric(dt: number, preview = true) {
+    if (!this.pose.fabric.value) {
+      this.fabricCurrent = false;
+      return;
+    }
+    if (!this.fabricCurrent) dt = 0;
+    this.fabricCurrent = preview;
     const body = this.layers.get("body")?.contacts;
     let prepared = false;
     for (const { mesh, movement } of this.layers.values()) {

@@ -261,7 +261,7 @@ export function BrushPanel({
                 ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
                 : opts.tool === "hem"
                   ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
-                  : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
+                  : "Paint where the cloth can move. Pin restores bone motion only."}
           </p>
           {anchored && (
             <small>
@@ -287,7 +287,7 @@ export function BrushPanel({
               isDisabled={!enabled}
               onPress={() => preset(true)}
             >
-              Auto hem
+              Loosen hem
             </Button>
             <Button
               size="sm"
@@ -321,13 +321,14 @@ export function BrushPanel({
             </>
           ) : (
             <small>
-              {(item.movement ?? 0).toLocaleString()} movable points · Auto hem
-              loosens the bottom of the garment.
+              {item.movement
+                ? `${item.movement.toLocaleString()} movable points · Turn on Fabric in the timeline and play a clip to preview.`
+                : "0 movable points · All pinned. Only the skeleton moves this garment."}
             </small>
           )}
           <p>
-            Play a clip to preview flex and approximate body contact. Unreal
-            uses this map for Chaos Cloth. FBX keeps bone motion only.
+            The preview switch doesn’t change the saved map. Unreal uses painted
+            areas for Chaos Cloth. FBX keeps bone motion only.
           </p>
         </>
       )}

@@ -54,6 +54,7 @@ export function previewScene(canvas: HTMLCanvasElement) {
   camera.position.set(0.55, 1.03, 4.35);
   const orbit = new OrbitControls(camera, canvas);
   orbit.target.set(0, 0.91, 0);
+  orbit.zoomToCursor = true;
   orbit.minDistance = 0.6;
   orbit.maxDistance = 8;
   orbit.update();

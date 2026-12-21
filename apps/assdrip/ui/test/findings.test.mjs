@@ -7,6 +7,7 @@ import {
   marker,
   metrics,
   mostCrossings,
+  necklineView,
 } from "../src/findings.ts";
 
 function fixture() {
@@ -128,4 +129,46 @@ test("chart units and viewport markers follow the selected measure", () => {
       ["fold", "3"],
     ],
   );
+});
+
+test("neckline inspection keeps both straps on screen in narrow and wide views", () => {
+  const { layer, pose } = fixture();
+  const geo = layer.mesh.geometry;
+  geo.setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      [0, -1, 0, -0.15, 1.31, 0.07, 0.15, 1.5, -0.07, 0, -1, 0],
+      3,
+    ),
+  );
+  geo.computeBoundingBox();
+  layer.mesh.position.set(0.7, 0.1, 0);
+  layer.mesh.updateMatrixWorld(true);
+  for (const aspect of [0.55, 2]) {
+    for (const side of [true, false]) {
+      const cam = new T.PerspectiveCamera(28, aspect, 0.005, 500);
+      const still = necklineView(layer, null, 1.7, cam, side);
+      const shot = necklineView(layer, pose, 1.7, cam, side);
+      assert.ok(still.center.distanceTo(new T.Vector3(0.7, 1.505, 0)) < 1e-5);
+      assert.ok(
+        shot.center.distanceTo(
+          still.center.clone().add(new T.Vector3(4, 0, 0)),
+        ) < 1e-5,
+      );
+      cam.position.copy(shot.eye);
+      cam.lookAt(shot.center);
+      cam.updateMatrixWorld(true);
+      assert.equal(cam.position.x > shot.center.x + 0.01, side);
+      for (const i of [1, 2]) {
+        const p = new T.Vector3()
+          .fromBufferAttribute(geo.getAttribute("position"), i)
+          .applyMatrix4(new T.Matrix4().fromArray(pose))
+          .applyMatrix4(layer.mesh.matrixWorld)
+          .project(cam);
+        assert.ok(
+          Math.max(Math.abs(p.x), Math.abs(p.y)) < 0.8 && Math.abs(p.z) < 1,
+        );
+      }
+    }
+  }
 });

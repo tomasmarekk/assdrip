@@ -437,7 +437,7 @@ small {
   justify-content: flex-start;
 }
 .timeline .fabric-toggle {
-  width: 90px;
+  width: 106px;
   flex-shrink: 0;
 }
 .timeline .fabric-toggle[aria-pressed="true"] svg {

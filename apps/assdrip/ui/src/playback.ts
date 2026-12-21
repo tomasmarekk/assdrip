@@ -22,8 +22,14 @@ export function samplePose(
 // change the user's choice for the next frame, or reset the fabric solver.
 // All three render passes keep a reference to this same uniform.
 export class FabricPreview {
-  private enabled = true;
-  value = true;
+  // A saved map describes where cloth may move. Loading it is never
+  // permission to simulate, even on a previously used character.
+  private enabled = false;
+  value = false;
+  reset() {
+    this.enabled = false;
+    this.value = false;
+  }
   showPose(diagnostic = false) {
     this.value = this.enabled && !diagnostic;
     return this.value;
