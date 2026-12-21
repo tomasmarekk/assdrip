@@ -35,6 +35,8 @@ pub(crate) struct Pattern {
     pub straighten: f64,
     #[serde(default)]
     pub pose: Option<super::bind_pose::Rotations>,
+    #[serde(default, rename = "sleeveWeights")]
+    pub sleeve_weights: bool,
 }
 
 // The depth axis can separate the two legs on side-facing exports.
@@ -743,6 +745,18 @@ impl UpperArm {
 }
 
 impl Pattern {
+    // Fitting space and skin weighting are independent. Matching the
+    // shoulders manually must not disable the armhole blend.
+    pub(crate) fn weight_cut(self) -> Cut {
+        if matches!(self.cut, Cut::Placed | Cut::Exact)
+            && (self.sleeve_weights || self.pose.is_some())
+        {
+            Cut::Sleeves
+        } else {
+            self.cut
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn register(
         self,
@@ -1255,6 +1269,19 @@ mod tests {
     }
 
     #[test]
+    fn manual_sleeve_binding_preserves_the_placement_mode() {
+        for cut in ["exact", "placed"] {
+            let mut input = serde_json::json!({"cut":cut,"low":0.0,"high":0.9,"cuff":0.58});
+            let plain: Pattern = serde_json::from_value(input.clone()).unwrap();
+            assert_eq!(plain.weight_cut(), plain.cut);
+            input["sleeveWeights"] = serde_json::json!(true);
+            let manual: Pattern = serde_json::from_value(input).unwrap();
+            assert_eq!(manual.cut, plain.cut);
+            assert_eq!(manual.weight_cut(), Cut::Sleeves);
+        }
+    }
+
+    #[test]
     fn section_fit_ignores_source_units_and_origin_and_obeys_ease() -> Result<()> {
         let base =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
@@ -1269,6 +1296,7 @@ mod tests {
             match_rise: false,
             straighten: 0.,
             pose: None,
+            sleeve_weights: false,
             turns: 0,
         };
         let stop = AtomicBool::new(false);

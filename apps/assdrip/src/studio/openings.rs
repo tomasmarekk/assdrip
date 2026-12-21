@@ -18,7 +18,7 @@ fn root(parent: &mut [usize], mut i: usize) -> usize {
     i
 }
 
-fn components(mesh: &Mesh, crossed: &[ad_domain::FaceId], stop: &AtomicBool) -> Result<Vec<bool>> {
+pub(super) fn vertex_islands(mesh: &Mesh, stop: &AtomicBool) -> Result<Vec<usize>> {
     let mut parent = (0..mesh.positions.len()).collect::<Vec<_>>();
     for (i, f) in mesh.faces.iter().enumerate() {
         if i % 2048 == 0 {
@@ -28,10 +28,17 @@ fn components(mesh: &Mesh, crossed: &[ad_domain::FaceId], stop: &AtomicBool) -> 
         parent[b] = a;
         parent[c] = a;
     }
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    Ok(parent)
+}
+fn components(mesh: &Mesh, crossed: &[ad_domain::FaceId], stop: &AtomicBool) -> Result<Vec<bool>> {
+    let parent = vertex_islands(mesh, stop)?;
     let ids = mesh
         .faces
         .iter()
-        .map(|f| root(&mut parent, f.vertices[0].0 as usize))
+        .map(|f| parent[f.vertices[0].0 as usize])
         .collect::<Vec<_>>();
     let mut counts = vec![(0usize, 0usize); parent.len()];
     for &id in &ids {

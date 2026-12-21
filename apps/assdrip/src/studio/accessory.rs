@@ -4,6 +4,7 @@ use super::*;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_project::edit::{Layering, Solved};
 use glam::{DMat3, DVec3};
+mod harness;
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
@@ -11,6 +12,8 @@ pub(super) enum Kind {
     Right,
     Pair,
     Gloves,
+    Backpack,
+    Glasses,
     Hat,
     Tie,
 }
@@ -28,7 +31,8 @@ impl Kind {
             Self::Pair | Self::Gloves => unreachable!("a pair has two attachment bones"),
             Self::Left => "foot_l",
             Self::Right => "foot_r",
-            Self::Hat => "head",
+            Self::Hat | Self::Glasses => "head",
+            Self::Backpack => "spine_05",
             Self::Tie => "spine_05",
         }
     }
@@ -46,6 +50,8 @@ impl Kind {
             Self::Left => "Left",
             Self::Right => "Right",
             Self::Hat => "Head",
+            Self::Glasses => "Glasses",
+            Self::Backpack => "Backpack",
             Self::Tie => "Chest",
         }
     }
@@ -108,6 +114,7 @@ fn forward(points: &[DVec3], kind: Kind, mid: DVec3, size: DVec3) -> u8 {
     for &v in points {
         let q = v - mid;
         match kind {
+            Kind::Glasses => d += q,
             Kind::Tie if q.y < 0. => d += q,
             Kind::Hat if q.y < -size.y * 0.36 => d += q,
             Kind::Left | Kind::Right if q.y > size.y * 0.06 => d -= q,
@@ -143,7 +150,7 @@ fn forward(points: &[DVec3], kind: Kind, mid: DVec3, size: DVec3) -> u8 {
         }
     }
     let along_x = match kind {
-        Kind::Tie => d.x.abs() > d.z.abs(),
+        Kind::Glasses | Kind::Tie => d.x.abs() > d.z.abs(),
         _ => size.x > size.z,
     };
     match (along_x, d.x > 0., d.z > 0.) {
@@ -237,6 +244,42 @@ fn align(
             );
             for v in &mut out {
                 *v = joint + rotation * (*v * scale + offset);
+            }
+        }
+        Kind::Backpack => return Err(invalid("Select the backpack harness.")),
+        Kind::Glasses => {
+            // Size across the temples. The lens plane sits at the upper
+            // bridge of the nose, not forward of the tip of the nose.
+            let eye = top.y - height * 0.065;
+            let (a, b) = bounds(
+                profile
+                    .body
+                    .positions
+                    .iter()
+                    .copied()
+                    .filter(|p| (p.y - eye).abs() < height * 0.006),
+            );
+            if !a.is_finite() || b.x - a.x < 0.02 {
+                return Err(invalid("Cannot locate the temples. Try Position first."));
+            }
+            let scale = if spec.keep {
+                1.
+            } else {
+                (b.x - a.x) * 0.875 / size.x
+            };
+            let pivot = DVec3::new(0., 0., hi.z - size.z * 0.035);
+            let tilt = DMat3::from_rotation_x(0.08);
+            let dest = DVec3::new((a.x + b.x) * 0.5, eye, b.z + height * 0.0025);
+            for p in &mut out {
+                let mut local = *p - pivot;
+                // Lift the earpieces, leaving the rigid lenses and bridge
+                // together at a mild pantoscopic angle.
+                if !spec.keep {
+                    let bend = smooth((-local.z / size.z - 0.07) / 0.82);
+                    local.y += size.z * 0.187 * bend;
+                    local.x *= 1. + 0.065 * bend;
+                }
+                *p = dest + tilt * local * scale;
             }
         }
         Kind::Hat => {
@@ -462,6 +505,7 @@ fn seat_headwear(
     profile: &Profile,
     mesh: &Mesh,
     points: &mut [DVec3],
+    kind: Kind,
     stop: &AtomicBool,
 ) -> Result<()> {
     let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
@@ -480,7 +524,11 @@ fn seat_headwear(
     let mut best_shift = DVec3::ZERO;
     let mut candidate = points.to_vec();
     let mut shift = DVec3::ZERO;
-    let limit = DVec3::new(0.035, 0.17, 0.19) * height;
+    let limit = if kind == Kind::Glasses {
+        DVec3::new(0.008, 0.038, 0.07)
+    } else {
+        DVec3::new(0.035, 0.17, 0.19)
+    } * height;
     for _ in 0..5 {
         let prior = shift;
         let mut delta = DVec3::ZERO;
@@ -524,8 +572,95 @@ fn seat_headwear(
             }
         }
     }
-    for p in points {
+    for p in points.iter_mut() {
         *p += best_shift;
+    }
+    if best == 0 {
+        return Ok(());
+    }
+    if kind == Kind::Glasses {
+        // Leave the earpieces above the pinnae. Reject adjustments that
+        // would move the nose bridge more than a few millimetres.
+        for offset in [
+            DVec3::Y,
+            -DVec3::Z,
+            DVec3::Y - DVec3::Z,
+            DVec3::Y * 2.,
+            DVec3::Y * 2. - DVec3::Z,
+        ] {
+            for (p, src) in candidate.iter_mut().zip(points.iter()) {
+                *p = *src + offset * (height * 0.022);
+            }
+            if skin
+                .crossed_faces_at(mesh, &candidate, stop)
+                .map_err(author::failure)?
+                .is_empty()
+            {
+                points.copy_from_slice(&candidate);
+                break;
+            }
+        }
+    } else {
+        // A deep shell also has a harness and ear pieces. Start from
+        // the centered shell so neither ear is favored by the slide.
+        let (low, high) = bounds(points.iter().copied());
+        if (high.y - low.y) > height && low.y < head.y + height * 0.2 {
+            let neck = bone(profile, "neck_01").map_or(head - DVec3::Y * height * 0.65, |(_, n)| n);
+            for (p, src) in candidate.iter_mut().zip(points.iter()) {
+                let centered = *src - best_shift;
+                let q = (centered - head) / height;
+                let side = smooth((q.x.abs() - 0.12) / 0.21);
+                let ear = 1. - smooth((q.y - 0.21) / 0.39);
+                let chin = smooth((head.y + 0.07 * height - src.y) / (head.y - neck.y).max(0.05));
+                *p = centered;
+                p.x += q.x.signum() * height * 0.065 * ear * side;
+                p.y -= height * 0.11 * chin * smooth(q.z / 0.4);
+            }
+            contour::conform(
+                profile,
+                mesh,
+                &mut candidate,
+                contour::Target {
+                    cut: None,
+                    torso: None,
+                    locked: &[],
+                    gap: 0.002,
+                    pull: 0.,
+                },
+                stop,
+            )?;
+            let mut score = skin
+                .crossed_faces_at(mesh, &candidate, stop)
+                .map_err(author::failure)?
+                .len();
+            if score < best {
+                points.copy_from_slice(&candidate);
+                // Keep both ear cups intact. Try rigid lateral clearance
+                // over the outer ear, falling off before the crown or jaw.
+                if score > 0 {
+                    for distance in [0.018, 0.038, 0.060] {
+                        for (dst, src) in candidate.iter_mut().zip(points.iter()) {
+                            let q = (*src - head) / height;
+                            let band = smooth((q.x.abs() - 0.31) / 0.12)
+                                * smooth((0.55 - (q.y - 0.18).abs()) / 0.28)
+                                * smooth((0.63 - q.z.abs()) / 0.32);
+                            *dst = *src + DVec3::X * (q.x.signum() * height * distance * band);
+                        }
+                        let n = skin
+                            .crossed_faces_at(mesh, &candidate, stop)
+                            .map_err(author::failure)?
+                            .len();
+                        if n < score {
+                            score = n;
+                            points.copy_from_slice(&candidate);
+                            if score == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
     Ok(())
 }
@@ -538,7 +673,9 @@ fn register(
 ) -> Result<Vec<DVec3>> {
     let kind = spec.kind;
     let gloves = kind == Kind::Gloves;
-    let mut out = if kind == Kind::Pair || gloves {
+    let mut out = if kind == Kind::Backpack {
+        harness::place(profile, source, spec, stop)?
+    } else if kind == Kind::Pair || gloves {
         let left = pair_sides(source, gloves)?;
         let mut out = source.positions.clone();
         for (side, kind) in [(true, Kind::Left), (false, Kind::Right)] {
@@ -561,10 +698,10 @@ fn register(
     } else {
         align(profile, &source.positions, spec, stop)?
     };
-    if !spec.keep && kind == Kind::Hat && spec.turns == 0 {
-        seat_headwear(profile, source, &mut out, stop)?;
+    if !spec.keep && matches!(kind, Kind::Hat | Kind::Glasses) && spec.turns == 0 {
+        seat_headwear(profile, source, &mut out, kind, stop)?;
     }
-    if !spec.keep && !matches!(kind, Kind::Hat | Kind::Gloves) {
+    if !spec.keep && !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Gloves) {
         let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
         let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
         // Enforce a minimum clearance without drawing the loose blade or
@@ -693,7 +830,11 @@ impl Accessory {
     pub fn settings(self) -> Layering {
         Layering {
             under_collar: self.kind == Kind::Tie && self.under_collar,
-            outward: if self.kind == Kind::Tie { 100 } else { 0 },
+            outward: if matches!(self.kind, Kind::Tie | Kind::Backpack) {
+                100
+            } else {
+                0
+            },
             inward: 0,
             ..Default::default()
         }

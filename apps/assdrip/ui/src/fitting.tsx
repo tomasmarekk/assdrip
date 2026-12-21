@@ -254,15 +254,19 @@ export function Fitting({
   const shoe = kind === "Shoes" || kind === "Boots";
   const gloves = kind === "Gloves";
   const attach =
-    gloves && side === "pair"
-      ? "gloves"
-      : shoe
-        ? side
-        : kind === "Hat"
-          ? "hat"
-          : kind === "Tie"
-            ? "tie"
-            : null;
+    kind === "Backpack"
+      ? "backpack"
+      : kind === "Glasses"
+        ? "glasses"
+        : gloves && side === "pair"
+          ? "gloves"
+          : shoe
+            ? side
+            : kind === "Hat"
+              ? "hat"
+              : kind === "Tie"
+                ? "tie"
+                : null;
   const [positionFirst, preferManual] = useState(
     () =>
       !adjusting &&
@@ -335,6 +339,7 @@ export function Fitting({
         high: 0.9,
         cuff: 0.58,
         pose: posed ? pose : undefined,
+        sleeveWeights: style?.cut === "sleeves",
       }
     : style?.cut === "sleeves"
       ? { ...style, straighten }
@@ -1518,9 +1523,13 @@ export function Fitting({
                               : duplicate
                                 ? "Fit both feet as separate layers. Adjust the second shoe independently after fitting."
                                 : "This shoe will follow the " + side + " foot."
-                            : kind === "Hat"
-                              ? "The crown and brim move together with the head."
-                              : "The tie follows the spine and neck. Use Fabric to loosen the tip if needed."
+                            : kind === "Backpack"
+                              ? "Check both shoulder straps and the back panel. Position first keeps the original strap shape."
+                              : kind === "Glasses"
+                                ? "Check the nose bridge and temples from the side. The frame moves with the head."
+                                : kind === "Hat"
+                                  ? "The crown and brim move together with the head."
+                                  : "The tie follows the spine and neck. Use Fabric to loosen the tip if needed."
                         : kind === "Dress"
                           ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
                           : cut?.cut === "sleeves"

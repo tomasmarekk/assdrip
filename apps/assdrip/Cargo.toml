@@ -1,6 +1,6 @@
 [package]
 name = "assdrip"
-version = "0.2.75"
+version = "0.2.76"
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true

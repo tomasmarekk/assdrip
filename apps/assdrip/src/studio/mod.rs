@@ -2140,6 +2140,7 @@ mod interaction_tests {
                         match_rise: true,
                         straighten: 0.,
                         pose: None,
+                        sleeve_weights: false,
                         turns: 0,
                     }),
                 },
@@ -2230,6 +2231,87 @@ mod interaction_tests {
         }
         Ok(())
     }
+    #[test]
+    #[ignore = "Needs a saved local wardrobe and Walk or Run for its body"]
+    fn garment_motion_contacts() -> Result<()> {
+        let path = PathBuf::from(std::env::var("ASSDRIP_QA_WARDROBE").map_err(invalid)?);
+        let wardrobe = Wardrobe::open(&path)?;
+        let p = wardrobe.profile.as_ref().unwrap();
+        let meshes = wardrobe
+            .pieces
+            .iter()
+            .filter(|piece| piece.visible)
+            .map(|piece| piece.scene.garment().unwrap())
+            .collect::<Vec<_>>();
+        assert!(!meshes.is_empty());
+        let stop = AtomicBool::new(false);
+        let mut surface = ad_geometry::Surface::build(&p.body, &stop).map_err(author::failure)?;
+        let mut count = 0;
+        for entry in motion::list(&library::for_profile(p)?, p)? {
+            if !matches!(entry.name.as_str(), "Walk" | "Run") {
+                continue;
+            }
+            let clip = load_clip(&entry.path, p)?;
+            let mut hits = vec![0; clip.samples.frames()];
+            let mut zones = [0usize; 5];
+            let mut worst = 0.0_f64;
+            let mut at = glam::DVec3::ZERO;
+
+            for (frame, n) in hits.iter_mut().enumerate() {
+                let pose = clip.samples.frame(frame).unwrap();
+                let body = p.body.deform(&p.rig, pose).unwrap();
+                surface.set_pose(body, &stop).map_err(author::failure)?;
+                for m in &meshes {
+                    let points = m.deform(&p.rig, pose).unwrap();
+                    assert!(points.iter().all(|p| p.is_finite()));
+                    let faces = surface
+                        .crossed_faces_at(m, &points, &stop)
+                        .map_err(author::failure)?;
+                    *n += faces.len();
+                    for f in faces {
+                        let tri = m.faces[f.0 as usize].vertices;
+                        let v = m.positions[tri[0].0 as usize];
+                        zones[if v.x.abs() > 0.26 {
+                            0
+                        } else if v.x.abs() > 0.16 {
+                            1
+                        } else if v.y > 1.3 {
+                            2
+                        } else if v.y > 1.1 {
+                            3
+                        } else {
+                            4
+                        }] += 1;
+                        for i in tri {
+                            let q = points[i.0 as usize];
+                            let hit = surface.nearest(q);
+                            let depth = (hit.point - q).dot(hit.normal);
+                            if depth > worst {
+                                worst = depth;
+                                at = v;
+                            }
+                        }
+                    }
+                }
+            }
+            println!(
+                "{} · {} frames · {} with contacts · peak {:?} · {} crossed garment faces across frames",
+                entry.name,
+                hits.len(),
+                hits.iter().filter(|v| **v > 0).count(),
+                hits.iter().enumerate().max_by_key(|(_, n)| *n),
+                hits.iter().sum::<usize>()
+            );
+            println!(
+                "contact zones {zones:?}, largest sampled depth {:.2} mm at {at:.3}",
+                1000. * worst
+            );
+            count += hits.len();
+        }
+        assert!(count > 0);
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires a local profile and garment setup cases supplied through ASSDRIP_QA_CASES"]
     fn garment_setup_cases() -> Result<()> {
@@ -2421,6 +2503,7 @@ mod interaction_tests {
                             Some(profile.clone()),
                             ad_import::from_inputs(&name, source.inputs.clone())?,
                         )?)?;
+                        original.wardrobe.attach_clip(ws.wardrobe.clip.clone());
                         let before = &original.wardrobe.pieces[0];
                         let cache = CachedFit {
                             solved: None,
@@ -2680,6 +2763,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                sleeve_weights: false,
                 turns: 0,
             };
             let raw = cut.register(&profile, source, &stop)?;
@@ -2912,6 +2996,7 @@ mod interaction_tests {
                     match_rise: true,
                     straighten: 0.,
                     pose: None,
+                    sleeve_weights: false,
                     turns: 0,
                 }),
             },
@@ -3004,6 +3089,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                sleeve_weights: false,
                 turns: 0,
             }),
         })?;
@@ -3074,6 +3160,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                sleeve_weights: false,
                 turns: 0,
             };
             let source = piece.edit().draft.clone();
@@ -3331,6 +3418,7 @@ mod interaction_tests {
                     match_rise: true,
                     straighten: 0.,
                     pose: None,
+                    sleeve_weights: false,
                     turns: 0,
                 }),
             })?;

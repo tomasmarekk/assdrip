@@ -916,7 +916,7 @@ pub(super) fn tailor(
                 Some(profile),
                 Operation::Registered {
                     distance_mm: distance,
-                    cut: pattern.cut,
+                    cut: pattern.weight_cut(),
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));
