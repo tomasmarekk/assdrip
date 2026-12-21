@@ -248,6 +248,15 @@ impl Bounds {
             .length_squared()
     }
 }
+// The per-face work is part of the safety limit even when a later pass
+// can reuse the answer. Both limits are below u32::MAX (see pair_limit).
+#[derive(Clone, Copy, Default)]
+struct FaceWork {
+    visited: u32,
+    tested: u32,
+    crossed: bool,
+}
+
 impl Surface<'_> {
     fn tri(&self, i: usize) -> Tri {
         triangle(&self.mesh.faces[i], &self.points)
@@ -264,6 +273,37 @@ impl Surface<'_> {
         other: &Mesh,
         points: &[DVec3],
         stop: &AtomicBool,
+    ) -> Result<Vec<FaceId>> {
+        self.scan_crossings(other, points, stop, &[], &mut [])
+    }
+
+    /// Recheck the same topology against this fixed obstacle after local
+    /// corrections. Both meshes are borrowed for the whole series. A cached
+    /// answer is valid only if all three positions match exactly.
+    pub fn track_crossings(
+        &self,
+        topology: &Mesh,
+    ) -> impl FnMut(&[DVec3], &AtomicBool) -> Result<Vec<FaceId>> {
+        let mut last = Vec::new();
+        let mut work = vec![FaceWork::default(); topology.faces.len()];
+        move |points, stop| {
+            let result = self.scan_crossings(topology, points, stop, &last, &mut work);
+            // A cancelled or invalid pass may have overwritten part of work.
+            last.clear();
+            if result.is_ok() {
+                last.extend_from_slice(points);
+            }
+            result
+        }
+    }
+
+    fn scan_crossings(
+        &self,
+        other: &Mesh,
+        points: &[DVec3],
+        stop: &AtomicBool,
+        last: &[DVec3],
+        work: &mut [FaceWork],
     ) -> Result<Vec<FaceId>> {
         check(stop)?;
         if points.len() != other.positions.len() {
@@ -282,6 +322,27 @@ impl Surface<'_> {
             {
                 return Err(Failure::InvalidInput);
             }
+            if i % 1024 == 0 {
+                check(stop)?;
+            }
+            if !last.is_empty()
+                && face.vertices.iter().all(|id| {
+                    let v = id.0 as usize;
+                    points[v] == last[v]
+                })
+            {
+                let cached = work[i];
+                visited += cached.visited as usize;
+                tested += cached.tested as usize;
+                if visited > limit * 4 || tested > limit {
+                    return Err(Failure::PairLimit);
+                }
+                if cached.crossed {
+                    found.push(FaceId(i as u32));
+                }
+                continue;
+            }
+            let start = (visited, tested, found.len());
             let tri = triangle(face, points);
             if tri.iter().any(|p| !p.is_finite()) {
                 return Err(Failure::InvalidInput);
@@ -320,6 +381,13 @@ impl Surface<'_> {
                         break;
                     }
                 }
+            }
+            if let Some(entry) = work.get_mut(i) {
+                *entry = FaceWork {
+                    visited: (visited - start.0) as u32,
+                    tested: (tested - start.1) as u32,
+                    crossed: found.len() != start.2,
+                };
             }
         }
         Ok(found)
@@ -863,6 +931,66 @@ mod tests {
         assert_eq!(report.crossings, 2);
         assert_eq!(crossed, scanner.crossing_faces());
         assert!(surface.crossed_faces(&b, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn unsigned_obstacle_preserves_nearest_points_and_rejects_signed_gaps() {
+        let stop = AtomicBool::new(false);
+        let mut cloth = mesh([ZERO, X, Y]);
+        for i in 1..16 {
+            let origin = if i % 2 == 0 { Z } else { -Z } * (i as f64 + 1.).div_euclid(2.);
+            cloth.positions.extend([origin, origin + X, origin + Y]);
+            cloth.faces.push(Face {
+                vertices: [0, 1, 2].map(|j| VertexId(3 * i + j)),
+                slot: 0,
+            });
+            cloth.corners.extend_from_within(..3);
+        }
+        let full = Surface::build(&cloth, &stop).unwrap();
+        let light = Surface::unsigned(&cloth, &stop).unwrap();
+        for n in -18..=18 {
+            for xy in [0., 0.25, 0.5, 1.5] {
+                let p = DVec3::new(xy, xy, n as f64 * 0.5);
+                let reference = full.nearest(p);
+                assert_eq!(light.nearest_point(p), reference.point);
+                assert_eq!(light.nearest(p).face, reference.face);
+                assert_eq!(light.nearest(p).normal, reference.normal);
+                assert_eq!(light.nearest(p).gap(p), None);
+            }
+        }
+        assert!(Surface::unsigned(&cloth, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn repeated_layer_checks_match_full_scans_after_partial_edits_and_recovery() {
+        let stop = AtomicBool::new(false);
+        let body = mesh([ZERO, X, Y]);
+        let surface = Surface::build(&body, &stop).unwrap();
+        let mut outer = mesh([ZERO, X, Y]);
+        let crossing = [X * 0.2 - Z, X * 0.2 + Z, X * 0.2 + Y];
+        outer.positions.extend(crossing);
+        outer.faces.push(Face {
+            vertices: [VertexId(3), VertexId(4), VertexId(5)],
+            slot: 0,
+        });
+        let mut tracked = surface.track_crossings(&outer);
+        let mut points = outer.positions.clone();
+        let full = |p: &[DVec3]| surface.crossed_faces_at(&outer, p, &stop);
+        assert_eq!(tracked(&points, &stop), Ok(vec![FaceId(1)]));
+        for change in [0, 0, 3, 5, 1, 2, 4, 3] {
+            points[change] = crossing[change % 3] + (change as f64) * X * 0.07;
+            assert_eq!(tracked(&points, &stop), full(&points));
+        }
+        assert_eq!(
+            tracked(&points, &AtomicBool::new(true)),
+            Err(Failure::Cancelled)
+        );
+        assert_eq!(tracked(&points, &stop), full(&points));
+        points[0] += Z * 5.;
+        points[4] = DVec3::NAN;
+        assert_eq!(tracked(&points, &stop), Err(Failure::InvalidInput));
+        assert_eq!(tracked(&outer.positions, &stop), full(&outer.positions));
+        assert_eq!(tracked(&points[..4], &stop), Err(Failure::InvalidInput));
     }
 
     #[test]

@@ -168,7 +168,7 @@ fn clearance(surface: &Surface, p: DVec3, out: DVec3, gap: f64) -> f64 {
     let mut distance = 0.;
     for _ in 0..3 {
         let center = p + out * (distance + CELL);
-        let v = surface.nearest(center).point - p;
+        let v = surface.nearest_point(center) - p;
         let up = v.dot(out);
         let side_sq = (v - out * up).length_squared();
         if side_sq > CELL * CELL || !(-gap..=REACH).contains(&up) {
@@ -271,21 +271,21 @@ impl Field {
         if self.0.is_empty() {
             return Ok(());
         }
-        for (i, p) in Arc::make_mut(mesh).positions.iter_mut().enumerate() {
-            if i % 1024 == 0 {
-                ad_geometry::check(stop).map_err(author::failure)?;
-            }
+        let mut next = vec![DVec3::ZERO; mesh.positions.len()];
+        contour::sample_into(&mut next, stop, |i| {
+            let p = mesh.positions[i];
             if locked.contains(&i) {
-                continue;
+                return p;
             }
             let mut delta = DVec3::ZERO;
-            for (key, weight) in nodes(*p) {
+            for (key, weight) in nodes(p) {
                 if let Some(node) = self.0.get(&key) {
                     delta += node.direction.normalize_or_zero() * (weight * node.peak);
                 }
             }
-            *p += delta;
-        }
+            p + delta
+        })?;
+        Arc::make_mut(mesh).positions = next;
         Ok(())
     }
 }
@@ -303,7 +303,7 @@ struct Obstacle<'a> {
 }
 impl<'a> Obstacle<'a> {
     fn new(mesh: &'a Mesh, stop: &AtomicBool) -> Result<Self> {
-        let surface = Surface::build(mesh, stop).map_err(author::failure)?;
+        let surface = Surface::unsigned(mesh, stop).map_err(author::failure)?;
         let (lo, hi) = mesh.positions.iter().fold(
             (DVec3::splat(f64::INFINITY), DVec3::splat(f64::NEG_INFINITY)),
             |(lo, hi), &p| (lo.min(p), hi.max(p)),
@@ -503,7 +503,7 @@ fn fit_collar(
             continue;
         }
         let (below, above) = meshes.split_at_mut(outer);
-        let band = Surface::build(&above[0], stop).map_err(author::failure)?;
+        let band = Surface::unsigned(&above[0], stop).map_err(author::failure)?;
         let mut has_collar = false;
         for (under, mesh) in layers.iter().zip(below) {
             let shirt = under.settings;
@@ -728,7 +728,7 @@ fn resolve(
                 .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
                 .map(|b| b.bind.w_axis.truncate());
             let collar = neck.filter(|_| top.under_collar);
-            let before = collar.map(|_| mesh.clone());
+            let before = collar.map(|_| mesh.positions.clone());
             let locked = &layer.frozen;
             let power = f64::from(top.outward) / 100.;
             obstacle.displace(&body, mesh, layer, gap(base, top), power, stop)?;
@@ -757,16 +757,24 @@ fn resolve(
             }
             // A waistband may pass through a large triangle without hitting
             // any of its vertices. Check the faces after lifting the panels.
-            let mut best = mesh.clone();
+            // Topology is fixed. Keep the best positions, not an Arc to
+            // every corner and skin weight which would force a deep copy
+            // on the next correction. Recheck only triangles that moved.
+            let mut crossings = surface.track_crossings(&layer.source);
+            let mut best = Vec::new();
             let mut fewest = usize::MAX;
             const PASSES: usize = 8;
             for pass in 0..=PASSES {
-                let crossed = surface.crossed_faces(mesh, stop).map_err(author::failure)?;
+                let crossed = crossings(&mesh.positions, stop).map_err(author::failure)?;
                 if crossed.len() < fewest {
                     fewest = crossed.len();
-                    best = mesh.clone();
+                    if fewest == 0 || pass == PASSES {
+                        best.clear();
+                        break;
+                    }
+                    best.clone_from(&mesh.positions);
                 }
-                if crossed.is_empty() || pass == PASSES {
+                if pass == PASSES {
                     break;
                 }
                 let mut field = Field::default();
@@ -789,12 +797,11 @@ fn resolve(
                 }
                 field.apply(mesh, locked, stop)?;
             }
+            if !best.is_empty() {
+                Arc::make_mut(mesh).positions = best;
+            }
             if let (Some(neck), Some(original)) = (collar, before) {
-                for (p, &q) in Arc::make_mut(&mut best)
-                    .positions
-                    .iter_mut()
-                    .zip(&original.positions)
-                {
+                for (p, &q) in Arc::make_mut(mesh).positions.iter_mut().zip(&original) {
                     let ease = |v: f64| {
                         let t = v.clamp(0., 1.);
                         t * t * (3. - 2. * t)
@@ -805,7 +812,6 @@ fn resolve(
                     *p = q.lerp(*p, blade.max(knot));
                 }
             }
-            *mesh = best;
         }
     }
     Ok(meshes)
@@ -1643,6 +1649,21 @@ mod tests {
             let start = std::time::Instant::now();
             let preview = cache.compute(profile, &layers, &stop)?;
             println!("Preview {scenario} {:?}", start.elapsed());
+            for (p, q) in preview.iter().zip(&expected) {
+                assert_eq!(p.positions, q.positions);
+            }
+        }
+        // Repeat the same registration after invalidating the outer shell.
+        // This exercises the same prefix as dragging an independently fitted
+        // jacket, with an exact oracle for every point including accessories.
+        if let Some(i) = layers
+            .iter()
+            .rposition(|l| l.settings.enabled && l.settings.outward > 0)
+        {
+            cache.prefix.truncate(i);
+            let start = std::time::Instant::now();
+            let preview = cache.compute(profile, &layers, &stop)?;
+            println!("Preview outer shell {i} {:?}", start.elapsed());
             for (p, q) in preview.iter().zip(&expected) {
                 assert_eq!(p.positions, q.positions);
             }

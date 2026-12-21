@@ -242,6 +242,22 @@ impl<'a> Surface<'a> {
         stop: &AtomicBool,
         include: impl Fn(&Face) -> bool,
     ) -> Result<Self> {
+        Self::index(mesh, stop, include, true)
+    }
+
+    /// Build a contact obstacle when no signed distances are needed.
+    /// Skip the oriented edge table. Mark every hit ambiguous so a caller
+    /// cannot accidentally treat open cloth as a closed body.
+    pub fn unsigned(mesh: &'a Mesh, stop: &AtomicBool) -> Result<Self> {
+        Self::index(mesh, stop, |_| true, false)
+    }
+
+    fn index(
+        mesh: &'a Mesh,
+        stop: &AtomicBool,
+        include: impl Fn(&Face) -> bool,
+        signed: bool,
+    ) -> Result<Self> {
         check(stop)?;
         let mut order = Vec::with_capacity(mesh.faces.len());
         let mut edges = HashMap::new();
@@ -253,6 +269,9 @@ impl<'a> Surface<'a> {
                 continue;
             }
             order.push(i);
+            if !signed {
+                continue;
+            }
             let [a, b, c] = f.vertices;
             for (p, q) in [(a, b), (b, c), (c, a)] {
                 let entry = edges.entry((p.min(q), p.max(q))).or_insert((0, 0));
@@ -263,15 +282,18 @@ impl<'a> Surface<'a> {
         if order.is_empty() {
             return Err(Failure::EmptySurface);
         }
-        let boundary = mesh
-            .faces
-            .iter()
-            .map(|f| {
-                let [a, b, c] = f.vertices;
-                [(b, c), (c, a), (a, b)]
-                    .map(|(p, q)| edges.get(&(p.min(q), p.max(q))) != Some(&(2, 0)))
-            })
-            .collect();
+        let boundary = if !signed {
+            vec![]
+        } else {
+            mesh.faces
+                .iter()
+                .map(|f| {
+                    let [a, b, c] = f.vertices;
+                    [(b, c), (c, a), (a, b)]
+                        .map(|(p, q)| edges.get(&(p.min(q), p.max(q))) != Some(&(2, 0)))
+                })
+                .collect()
+        };
         let mut s = Self {
             mesh,
             points: Cow::Borrowed(&mesh.positions),
@@ -319,10 +341,18 @@ impl<'a> Surface<'a> {
     }
     pub fn nearest(&self, p: DVec3) -> Hit {
         let mut best = None;
-        self.visit(0, p, &mut best);
+        self.visit::<true>(0, p, &mut best);
         best.expect("Nonempty surface")
     }
-    fn visit(&self, node: usize, p: DVec3, best: &mut Option<Hit>) {
+
+    /// Same closest point and tie break as nearest, without evaluating
+    /// normals or the reliability of a signed contact.
+    pub fn nearest_point(&self, p: DVec3) -> DVec3 {
+        let mut best = None;
+        self.visit::<false>(0, p, &mut best);
+        best.expect("Nonempty surface").point
+    }
+    fn visit<const ORIENT: bool>(&self, node: usize, p: DVec3, best: &mut Option<Hit>) {
         let n = &self.nodes[node];
         if best
             .as_ref()
@@ -333,8 +363,8 @@ impl<'a> Surface<'a> {
         if let Some((l, r)) = n.children {
             let left_first = self.nodes[l].distance_squared(p) <= self.nodes[r].distance_squared(p);
             let (a, b) = if left_first { (l, r) } else { (r, l) };
-            self.visit(a, p, best);
-            self.visit(b, p, best);
+            self.visit::<ORIENT>(a, p, best);
+            self.visit::<ORIENT>(b, p, best);
             return;
         }
         for &i in &self.order[n.range.clone()] {
@@ -343,6 +373,22 @@ impl<'a> Surface<'a> {
             let point = t[0] * bary.x + t[1] * bary.y + t[2] * bary.z;
             let distance = point.distance(p);
             if best.is_some_and(|h| distance > h.distance + 1e-7) {
+                continue;
+            }
+            if !ORIENT {
+                let face = FaceId(i as u32);
+                if best.is_none_or(|h| {
+                    distance < h.distance || (distance == h.distance && i < h.face.0 as usize)
+                }) {
+                    *best = Some(Hit {
+                        face,
+                        distance,
+                        point,
+                        bary,
+                        normal: DVec3::ZERO,
+                        ambiguous: true,
+                    });
+                }
                 continue;
             }
             let mut normal = area_vector(t).normalize();
@@ -356,7 +402,8 @@ impl<'a> Surface<'a> {
             if area_vector(bind).dot(reference) < 0. {
                 normal = -normal;
             }
-            let mut ambiguous = (0..3).any(|k| bary[k] < 1e-8 && self.boundary[i][k]);
+            let mut ambiguous =
+                self.boundary.is_empty() || (0..3).any(|k| bary[k] < 1e-8 && self.boundary[i][k]);
             if let Some(h) = best {
                 let conflict = (distance - h.distance).abs() <= 1e-7 && normal.dot(h.normal) < 0.;
                 if distance > h.distance || (distance == h.distance && h.face.0 < i as u32) {
