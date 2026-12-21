@@ -786,6 +786,36 @@ small {
   margin-top: 12px;
 }
 
+.editor.setup.withLayers {
+  grid-template-columns: clamp(222px, 19vw, 286px) minmax(0, 1fr) clamp(
+      322px,
+      25vw,
+      390px
+    );
+}
+.layer[data-layer] {
+  user-select: none;
+  touch-action: none;
+}
+.layer-main {
+  cursor: grab;
+}
+.layer-main:active {
+  cursor: grabbing;
+}
+.layer-main:hover {
+  background: #ffffff08;
+  border-radius: var(--radius);
+}
+.brushHistory {
+  gap: 4px;
+}
+.brushHistory button {
+  flex: 1;
+  padding-inline: 5px;
+  font-size: 12px;
+  gap: 4px;
+}
 .editor.setup {
   grid-template-columns: minmax(0, 1fr) clamp(322px, 25vw, 390px);
   grid-template-rows: 56px minmax(0, 1fr) 72px;
@@ -1047,6 +1077,43 @@ small {
   margin-top: 16px;
   justify-content: flex-end;
 }
+.importDetail {
+  display: grid;
+  padding: 0;
+  gap: 8px;
+  margin: 16px 0 12px;
+  border: 0;
+}
+.importDetail legend {
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.importDetail label {
+  cursor: pointer;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.importDetail label:has(:checked) {
+  background: #23272e;
+  border-color: #809cc4;
+}
+.importDetail label:has(:focus-visible) {
+  outline: 2px solid white;
+}
+.importDetail input {
+  margin-top: 4px;
+  accent-color: white;
+  flex-shrink: 0;
+}
+.importDetail small {
+  display: block;
+  margin-top: 3px;
+  line-height: 1.45;
+}
 .copyPreview svg {
   flex-shrink: 0;
 }
@@ -1092,10 +1159,31 @@ small {
 }
 
 .autoFit {
-  display:grid;
-  gap:4px;
-  padding:10px 12px;
-  border-radius:10px;
-  background:#202226;
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: #202226;
 }
-.autoFit small{font-size:12px;line-height:18px;color:#b1bbca;overflow-wrap:anywhere}
+.autoFit small {
+  font-size: 12px;
+  line-height: 18px;
+  color: #b1bbca;
+  overflow-wrap: anywhere;
+}
+
+.motionRows {
+  max-height: 36vh;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.motionRows button {
+  justify-content: flex-start;
+  flex-shrink: 0;
+  text-align: left;
+  height: auto;
+  min-height: 36px;
+  padding-block: 6px;
+}

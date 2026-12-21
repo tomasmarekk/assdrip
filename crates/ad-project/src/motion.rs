@@ -38,7 +38,16 @@ pub fn list(root: &Path, profile: &Profile) -> Result<Vec<Entry>> {
             frames: meta["frames"].as_u64().unwrap_or(0),
         });
     }
-    list.sort_by(|a, b| (&a.name, &a.path).cmp(&(&b.name, &b.path)));
+    // Preserve the selected project sequence and original walk as
+    // startup choices when users expand the local motion library.
+    let priority = |entry: &Entry| match entry.name.as_str() {
+        "Custom" => 0,
+        "Walk" => 1,
+        "Run" => 2,
+        "Body_ROM" => 3,
+        _ => 4,
+    };
+    list.sort_by(|a, b| (priority(a), &a.name, &a.path).cmp(&(priority(b), &b.name, &b.path)));
     Ok(list)
 }
 

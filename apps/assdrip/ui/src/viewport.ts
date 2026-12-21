@@ -12,6 +12,7 @@ import { paintMask, type PaintStats } from "./visibility";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, makeMesh, Pose } from "./geometry";
+import { fabricBarrier, type FabricLayer } from "./movement";
 import { SpacingCache, trimPreviews } from "./playback";
 
 export type Time = {
@@ -226,17 +227,62 @@ export class Viewport {
   onLayerProblem?: (problem: string) => void;
   onSpacing?: (pending: boolean) => void;
   layering(enabled: boolean) {
+    this.barriers.clear();
     this.separate = enabled;
     this.pose.separate.value = enabled && !this.exitBrush;
     this.draw = true;
   }
+  private synced: Piece[] = [];
+  private setupSequence = 0;
+  private setupLayer?: {
+    id: string;
+    key: number;
+    accessory?: unknown;
+    inverse: T.Matrix3;
+    points: Float32Array;
+  };
+  // Keep the draft out of the committed stack and out of its cache.
+  setupSpacing(id: string, accessory?: unknown) {
+    const mesh = this.layers.get(id)?.mesh;
+    if (!mesh || !this.synced.some((p) => p.visible && p.id !== id && p.fit))
+      return;
+    mesh.updateMatrix();
+    const inverse = new T.Matrix3().setFromMatrix4(mesh.matrix).invert();
+    const pos = mesh.geometry.getAttribute("position"),
+      ids = mesh.geometry.getAttribute("point");
+    let count = 0;
+    for (let i = 0; i < ids.count; i++)
+      count = Math.max(count, ids.getX(i) + 1);
+    const points = new Float32Array(count * 3),
+      q = new T.Vector3();
+    for (let i = 0; i < pos.count; i++) {
+      q.fromBufferAttribute(pos, i)
+        .applyMatrix4(mesh.matrix)
+        .toArray(points, ids.getX(i) * 3);
+    }
+    this.setupLayer = {
+      id,
+      key: ++this.setupSequence,
+      inverse,
+      points,
+      accessory,
+    };
+    this.stack(this.synced, true);
+  }
+  endSetup() {
+    if (!this.setupLayer) return;
+    this.setupLayer = undefined;
+    this.stack(this.synced);
+  }
   private stack(pieces: Piece[], retain = false) {
+    const draft = this.setupLayer;
     const order = pieces
-      .filter((p) => p.visible && p.fit)
+      .filter((p) => p.visible && (p.fit || p.id === draft?.id))
       .map((p) => [p.id, p.revision] as const);
-    const key = JSON.stringify(order);
+    const key = JSON.stringify([order, draft?.key]);
     if (this.stackKey === key) return;
     this.stackKey = key;
+    this.barriers.clear();
     const request = ++this.stackRequest;
     // A settings-only edit can retain the previous spacing while the
     // worker computes the replacement on the same vertices.
@@ -255,9 +301,24 @@ export class Viewport {
     const current = () => !this.disposed && request === this.stackRequest;
     const response = cached
       ? Promise.resolve(cached)
-      : this.spacing.compute(current, () =>
-          invoke<ArrayBuffer>("layer_preview", { pieces: order }),
-        );
+      : this.spacing.compute(current, () => {
+          if (!draft)
+            return invoke<ArrayBuffer>("layer_preview", { pieces: order });
+          const info = new TextEncoder().encode(
+            JSON.stringify({
+              id: draft.id,
+              pieces: order,
+              accessory: draft.accessory,
+            }),
+          );
+          const bytes = new Uint8Array(
+            4 + info.length + draft.points.byteLength,
+          );
+          new DataView(bytes.buffer).setUint32(0, info.length, true);
+          bytes.set(info, 4);
+          bytes.set(new Uint8Array(draft.points.buffer), 4 + info.length);
+          return invoke<ArrayBuffer>("setup_spacing", bytes);
+        });
     void response
       .then((buf) => {
         if (!current() || !buf) return;
@@ -271,14 +332,19 @@ export class Viewport {
             throw Error("Layer preview does not match the outfit.");
           const dest = geo.getAttribute("stackOffset"),
             ids = geo.getAttribute("point");
+          const local = draft?.id === id ? draft.inverse : undefined,
+            q = new T.Vector3();
           for (let i = 0; i < ids.count; i++) {
             const j = offset + 3 * ids.getX(i);
-            dest.setXYZ(i, values[j], values[j + 1], values[j + 2]);
+            q.fromArray(values, j);
+            if (local) q.applyMatrix3(local);
+            dest.setXYZ(i, q.x, q.y, q.z);
           }
           dest.needsUpdate = true;
           offset += 3 * n;
         }
-        if (!cached) this.spacing.store(key, buf);
+        this.barriers.clear();
+        if (!cached && !draft) this.spacing.store(key, buf);
         if (!this.time.reference && !this.time.playing && !this.removeMark)
           this.animateFabric(0);
         this.draw = true;
@@ -501,6 +567,17 @@ export class Viewport {
         );
       });
     }
+    this.barriers.clear();
+    this.synced = state.pieces;
+    if (
+      this.setupLayer &&
+      (changed ||
+        !items.has(this.setupLayer.id) ||
+        (items.get(this.setupLayer.id)?.fit &&
+          this.layers.get(this.setupLayer.id)?.mesh.geometry !==
+            this.fitGeometry))
+    )
+      this.setupLayer = undefined;
     this.stack(state.pieces, !!propertyEdit && !changed);
     if (changed || initial) this.frame();
     this.draw = true;
@@ -710,7 +787,7 @@ export class Viewport {
       const body = this.layers.get("body");
       if (body) body.mesh.visible = true;
     }
-    this.frame(isolated ? id : undefined, 0);
+    if (isolated) this.frame(id, 0);
     return () => {
       show(false);
       if (isolated) this.frame();
@@ -919,6 +996,7 @@ export class Viewport {
     this.draw = true;
     this.onTick({ ...this.time });
   }
+  private barriers = new Map<string, ((pose: Float32Array) => void)[]>();
   private animateFabric(dt: number, preview = true) {
     if (!this.pose.fabric.value) {
       this.fabricCurrent = false;
@@ -928,8 +1006,30 @@ export class Viewport {
     this.fabricCurrent = preview;
     const body = this.layers.get("body")?.contacts;
     let prepared = false;
-    for (const { mesh, movement } of this.layers.values()) {
-      if (!movement || (!mesh.visible && dt > 0)) continue;
+    const below: FabricLayer[] = [];
+    for (const piece of this.synced) {
+      const layer = this.layers.get(piece.id);
+      if (!layer) continue;
+      const { mesh, movement } = layer;
+      const contacts =
+        preview &&
+        this.pose.separate.value &&
+        piece.fit &&
+        mesh.visible &&
+        piece.visible &&
+        piece.layering?.enabled !== false;
+      const obstacle: FabricLayer = {
+        verts: layer.verts,
+        table: layer.table,
+        bones: layer.boneNames,
+        stack: mesh.geometry.getAttribute("stackOffset").array,
+        movement: movement ?? undefined,
+        thickness: piece.layering?.thicknessMm ?? 3,
+      };
+      if (!movement || (!mesh.visible && dt > 0)) {
+        if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
+        continue;
+      }
       if (!preview || (dt <= 0 && (!movement.draped || !mesh.visible)))
         movement.reset();
       else {
@@ -944,6 +1044,20 @@ export class Viewport {
             : undefined,
         );
       }
+      if (contacts && below.length && piece.layering?.outward !== 0) {
+        let barriers = this.barriers.get(piece.id);
+        if (!barriers) {
+          barriers = [];
+          for (const base of below) {
+            const protect = fabricBarrier(obstacle, base);
+            if (protect) barriers.push(protect);
+          }
+          this.barriers.set(piece.id, barriers);
+        }
+        for (const protect of barriers) protect(this.pose.values);
+        if (barriers.length) movement.settleContacts();
+      }
+      if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
       mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
     }
   }

@@ -9,6 +9,7 @@ const standard: Layering = {
   thicknessMm: 3,
   pushOut: true,
   tuckIn: false,
+  underCollar: false,
   outward: 100,
   inward: 100,
 };
@@ -78,7 +79,7 @@ export function LayerPanel({
   const [expanded, expand] = useState(false);
   const settings = item.layering ?? standard;
   const modified = Object.entries(standard).some(
-    ([k, v]) => settings[k as keyof Layering] !== v,
+    ([k, v]) => (settings[k as keyof Layering] ?? false) !== v,
   );
   if (!item.visible || !item.fit || (pieces.length < 2 && !modified))
     return null;
@@ -95,14 +96,14 @@ export function LayerPanel({
       settings: { ...settings, ...patch },
     });
   function flag(
-    key: "enabled" | "pushOut" | "tuckIn",
+    key: "enabled" | "pushOut" | "tuckIn" | "underCollar",
     label: string,
     hint: string,
   ) {
     return (
       <Checkbox
         aria-label={label}
-        isSelected={settings[key]}
+        isSelected={settings[key] ?? false}
         isDisabled={disabled}
         onChange={(v) => change({ [key]: v })}
       >
@@ -193,11 +194,17 @@ export function LayerPanel({
                 "Tuck inner layers in",
                 "Ease clothing underneath toward the body first. Frozen points stay in place.",
               )}
+              {flag(
+                "underCollar",
+                "Under shirt collar",
+                "Keep neck bands beneath the collar and allow the chest panel to lift over the shirt.",
+              )}
               <details>
                 <summary>Flexibility</summary>
                 <p>
-                  Set a direction to 0% to hold this garment in place. Lower
-                  values can leave overlaps.
+                  Expand out lets this layer make room for clothes underneath.
+                  Compress in lets an outer layer tuck it closer to the body.
+                  Set either to 0% to lock that direction.
                 </p>
                 <Amount
                   label="Expand out"

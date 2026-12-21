@@ -102,6 +102,9 @@ const silhouettes: Record<string, string> = {
   Dress:
     "M9 3Q12 6 15 3L17 4 15 9Q14 11 20 20Q12 23 4 20Q10 11 9 9L7 4Z M9 10H15",
   Top: "M8 3Q12 7 16 3L22 7 19 11 17 10V21H7V10L5 11 2 7Z",
+  Shirt:
+    "M8 3L12 6 16 3 19 5 22 17 19 18 17 11V21H7V11L5 18 2 17 5 5Z M12 6V21 M8 4L9 8 12 6 15 8 16 4",
+  Tie: "M9 3H15L14 7H10L9 3Z M10 7L8 18L12 22L16 18L14 7",
   Jacket:
     "M9 3L12 6 15 3 19 5 22 17 19 18 17 11V21H7V11L5 18 2 17 5 5Z M12 6V21 M8 4L9 8 12 11 15 8 16 4",
   Vest: "M8 3L12 9 16 3 19 4Q16 10 19 11V20L14 21 12 19 10 21 5 20V11Q8 10 5 4Z M12 9V19",
@@ -137,9 +140,11 @@ function CutIcon({ name }: { name: string }) {
 }
 
 function Areas({
+  selectable,
   selection,
   onToggle,
 }: {
+  selectable: (id: number) => boolean;
   selection: Set<number>;
   onToggle: (id: number) => void;
 }) {
@@ -159,8 +164,10 @@ function Areas({
             <path
               key={id}
               role="button"
+              aria-disabled={!selectable(id)}
+              style={selectable(id) ? undefined : { pointerEvents: "none" }}
               aria-pressed={selection.has(id)}
-              tabIndex={0}
+              tabIndex={selectable(id) ? 0 : -1}
               aria-label={text}
               transform={
                 (index >= 5 && index < 8 ? id < 0 : id > 0)
@@ -210,7 +217,7 @@ export function Fitting({
   const [protect, setProtect] = useState(true);
   const [step, go] = useState(adjusting ? 2 : added ? 0 : 1);
   const [kind, pick] = useState(() => initialStyle(item.name, item.dress));
-  const [selection, select] = useState(() => selectionFor(kind));
+  const [selection, select] = useState(() => selectionFor(kind, "right"));
   const [mirror, reflect] = useState(true),
     [keep, preserve] = useState(false);
   const [mode, choose] = useState<Mode>("translate"),
@@ -222,6 +229,28 @@ export function Fitting({
   const [ease, allow] = useState(3);
   const [matchRise, setMatchRise] = useState(true);
   const [turns, setTurns] = useState(0);
+  const [straighten, align] = useState(0);
+  const [side, foot] = useState<"left" | "right" | "pair">("right");
+  const [duplicate, mirrorShoe] = useState(false);
+  const [underCollar, tuck] = useState(true);
+  const shoe = kind === "Shoes" || kind === "Boots";
+  const attach =
+    shoe && side !== "pair"
+      ? side
+      : kind === "Hat"
+        ? "hat"
+        : kind === "Tie"
+          ? "tie"
+          : null;
+  const accessory =
+    !adjusting && attach
+      ? {
+          kind: attach,
+          turns,
+          keep,
+          underCollar: kind === "Tie" && underCollar,
+        }
+      : undefined;
   const [automatic, setAutomatic] = useState(true);
   const [status, report] = useState("");
   const [contact, prepared] = useState<boolean>();
@@ -241,15 +270,22 @@ export function Fitting({
   }>();
   const [failed, fail] = useState<{ key: string; error: string }>();
   const hem = adjusting ? null : dressHem(selection, kind, keep);
-  const cut = adjusting
+  const style = adjusting
     ? null
     : patternFor(selection, kind, keep, matchRise, turns);
-  const shape = JSON.stringify({ revision: item.revision, hem, pattern: cut });
-  const key = adjusting
-    ? shape
-    : hem === null && !cut
-      ? null
-      : JSON.stringify({ revision: item.revision, hem, pattern: cut, ease });
+  const cut = style?.cut === "sleeves" ? { ...style, straighten } : style;
+  const shape = JSON.stringify({
+    revision: item.revision,
+    hem,
+    pattern: cut,
+    accessory,
+  });
+  const key =
+    adjusting || accessory
+      ? shape
+      : hem === null && !cut
+        ? null
+        : JSON.stringify({ revision: item.revision, hem, pattern: cut, ease });
   const isolated = step === 0;
   const memo = useRef(new Map<string, Float32Array>());
   const base = useRef(initial);
@@ -268,9 +304,26 @@ export function Fitting({
       ? shape
       : JSON.stringify([item.revision, keep, ...selection]);
   useLayoutEffect(() => {
-    if (contact && step === 2 && automatic && !busy && (points || adjusting))
+    if (
+      !accessory &&
+      contact &&
+      step === 2 &&
+      automatic &&
+      !busy &&
+      (points || adjusting)
+    )
       return view.liveContact(item.id);
-  }, [contact, step, automatic, busy, view, item.id, points, adjusting]);
+  }, [
+    contact,
+    step,
+    automatic,
+    busy,
+    view,
+    item.id,
+    points,
+    adjusting,
+    !!accessory,
+  ]);
   const pending = key !== null && pattern?.key !== key && !error;
   const ready =
     (adjusting ? placement !== identity : !!selection.size) &&
@@ -333,11 +386,14 @@ export function Fitting({
     }
     const timer = setTimeout(
       () =>
-        void invoke<ArrayBuffer>("dress_preview", {
-          id: item.id,
-          revision: item.revision,
-          ...JSON.parse(key),
-        }).then(
+        void invoke<ArrayBuffer>(
+          accessory ? "accessory_preview" : "dress_preview",
+          {
+            id: item.id,
+            revision: item.revision,
+            ...JSON.parse(key),
+          },
+        ).then(
           (data) => {
             if (!current) return;
             const points = new Float32Array(data);
@@ -403,7 +459,7 @@ export function Fitting({
   useEffect(() => {
     report("");
     if (!key || !points || busy || isolated || pending || error) return;
-    if (!automatic || placement === identity) {
+    if (accessory || !automatic || placement === identity) {
       view.refitted(item.id, points, identity);
       return;
     }
@@ -483,12 +539,52 @@ export function Fitting({
     window.addEventListener("keydown", key);
     return () => window.removeEventListener("keydown", key);
   }, [step, busy]);
+  useEffect(() => {
+    if (isolated || busy || error || pending || !validPlacement(placement))
+      return;
+    if (
+      !accessory &&
+      automatic &&
+      points &&
+      placement !== identity &&
+      status !== "Fit updated"
+    )
+      return;
+    const timer = setTimeout(() => {
+      if (!tool.current?.dragging()) view.setupSpacing(item.id, accessory);
+    }, 75);
+    return () => clearTimeout(timer);
+  }, [
+    isolated,
+    busy,
+    error,
+    pending,
+    placement,
+    automatic,
+    points,
+    status,
+    view,
+    item.id,
+    pieces,
+  ]);
+  useLayoutEffect(() => () => view.endSetup(), [view, item.id, isolated]);
   const shown = hover ?? placement;
   async function next() {
     if (step === 0 && materials.dirty && !(await run(materials.command())))
       return;
     if (step !== 2) {
       go(step + 1);
+      return;
+    }
+    if (accessory) {
+      finish({
+        type: "wearAccessory",
+        id: item.id,
+        revision: item.revision,
+        accessory,
+        placement,
+        duplicate: shoe && duplicate,
+      });
       return;
     }
     if (adjusting) {
@@ -579,11 +675,23 @@ export function Fitting({
           </>
         ) : step === 1 ? (
           <div className="section">
-            {key !== null && <Clearance ease={ease} allow={allow} />}
+            {key !== null && !accessory && (
+              <Clearance ease={ease} allow={allow} />
+            )}
             <div className="areaGrid">
               <Areas
+                selectable={(id) => (shoe ? Math.abs(id) >= 10 : !accessory)}
                 selection={selection}
-                onToggle={(id) => select(switchZone(selection, id, mirror))}
+                onToggle={(id) => {
+                  if (shoe) {
+                    if (Math.abs(id) >= 10) {
+                      const footSide = id > 0 ? "left" : "right";
+                      foot(footSide);
+                      select(selectionFor(kind, footSide));
+                    }
+                  } else if (!accessory)
+                    select(switchZone(selection, id, mirror));
+                }}
               />
               <div className="areaChoices">
                 {Object.keys(presets).map((name) => (
@@ -593,8 +701,10 @@ export function Fitting({
                     variant={kind === name ? "primary" : "secondary"}
                     aria-pressed={kind === name}
                     onPress={() => {
+                      setTurns(0);
+                      align(0);
                       pick(name);
-                      select(selectionFor(name));
+                      select(selectionFor(name, side));
                     }}
                   >
                     <CutIcon name={name} />
@@ -603,12 +713,70 @@ export function Fitting({
                 ))}
               </div>
             </div>
-            <Option
-              checked={mirror}
-              label="Mirror selection"
-              change={reflect}
-            />
-            {cut && (
+            {shoe && (
+              <>
+                <Label>Feet in this file</Label>
+                <div
+                  className="fitEase"
+                  role="group"
+                  aria-label="Foot placement"
+                >
+                  {(["right", "left", "pair"] as const).map((s) => (
+                    <Button
+                      size="sm"
+                      key={s}
+                      aria-pressed={side === s}
+                      variant={s === side ? "primary" : "secondary"}
+                      onPress={() => {
+                        foot(s);
+                        select(selectionFor(kind, s));
+                      }}
+                    >
+                      {s === "pair"
+                        ? "Both"
+                        : s === "left"
+                          ? "Left foot"
+                          : "Right foot"}
+                    </Button>
+                  ))}
+                </div>
+                {side !== "pair" && (
+                  <>
+                    <Option
+                      checked={duplicate}
+                      label="Mirror to other foot"
+                      change={mirrorShoe}
+                    />
+                    <small>
+                      {duplicate
+                        ? "Fit & wear creates a second, editable layer."
+                        : "Add another shoe separately for a different style on each foot."}
+                    </small>
+                  </>
+                )}
+              </>
+            )}
+            {kind === "Tie" && (
+              <>
+                <Option
+                  checked={underCollar}
+                  label="Under shirt collar"
+                  change={tuck}
+                />
+                <small>
+                  Place the tie above the shirt in Layers. The knot stays at the
+                  neck while the blade clears the shirt.
+                </small>
+              </>
+            )}
+            {!shoe && !accessory && (
+              <Option
+                checked={mirror}
+                label="Mirror selection"
+                change={reflect}
+              />
+            )}
+            {(cut || accessory) && (
               <div>
                 <Label>Garment direction</Label>
                 <div
@@ -628,9 +796,9 @@ export function Fitting({
                       </Button>
                       <Tooltip.Content className="tip">
                         {index === 0
-                          ? cut.cut === "legs"
+                          ? cut?.cut === "legs"
                             ? "Align the legs automatically. If the pockets face forward, try 180°."
-                            : "Use the direction of the original mesh."
+                            : "Estimate the front from the source shape."
                           : index === 2
                             ? "Swap front and back before fitting."
                             : "Turn the source a quarter turn before fitting."}
@@ -639,6 +807,21 @@ export function Fitting({
                   ))}
                 </div>
               </div>
+            )}
+            {cut?.cut === "sleeves" && (
+              <>
+                <Range
+                  label={"Straighten front · " + straighten + "°"}
+                  value={straighten}
+                  change={align}
+                  min={-10}
+                  max={10}
+                  step={0.25}
+                />
+                <small>
+                  Align the button line without turning the sleeves.
+                </small>
+              </>
             )}
             {cut?.cut === "legs" && cut.high <= 0.62 && (
               <Option
@@ -714,7 +897,7 @@ export function Fitting({
                     ? "E · Drag a ring. Hold Shift for 15° steps."
                     : "R · Drag the centre to resize evenly, or a box for one axis."}
               </p>
-              {(points || adjusting) && (
+              {!accessory && (points || adjusting) && (
                 <div className="autoFit">
                   {!adjusting && (
                     <>
@@ -872,15 +1055,23 @@ export function Fitting({
                   {kind}
                 </h3>
                 <p>
-                  {kind === "Dress"
-                    ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
-                    : cut?.cut === "sleeves"
-                      ? "Fit & wear blends arm and torso weights at the armholes so the sleeves move with the shoulders."
-                      : cut
-                        ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
-                        : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
+                  {accessory
+                    ? shoe
+                      ? duplicate
+                        ? "Fit both feet as separate layers. Adjust the second shoe independently after fitting."
+                        : "This shoe will follow the " + side + " foot."
+                      : kind === "Hat"
+                        ? "The crown and brim move together with the head."
+                        : "The tie follows the spine and neck. Use Fabric to loosen the tip if needed."
+                    : kind === "Dress"
+                      ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
+                      : cut?.cut === "sleeves"
+                        ? "Fit & wear blends arm and torso weights at the armholes so the sleeves move with the shoulders."
+                        : cut
+                          ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
+                          : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
                 </p>
-                {kind !== "Dress" && cut?.cut !== "skirt" && (
+                {!accessory && kind !== "Dress" && cut?.cut !== "skirt" && (
                   <>
                     <Tooltip delay={300}>
                       <Button

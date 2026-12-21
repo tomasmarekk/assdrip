@@ -26,6 +26,8 @@ pub(crate) struct Pattern {
     pub match_rise: bool,
     #[serde(default)]
     pub turns: u8,
+    #[serde(default)]
+    pub straighten: f64,
 }
 
 // The depth axis can separate the two legs on side-facing exports.
@@ -231,6 +233,7 @@ fn divide(row: &Row, sign: f64, min: f64, max: f64) -> Option<(f64, f64)> {
 }
 
 struct Sleeve {
+    boundaries: Vec<f64>,
     pit: f64,
     end: f64,
     rows: Vec<Oval>,
@@ -244,6 +247,7 @@ impl Sleeve {
             .map(|p| p.x)
             .fold(0., f64::max);
         let mut samples = vec![None; STEPS + 1];
+        let mut divisions = Vec::new();
         let mut pit = 0.;
         let mut end = 1.;
         let mut total = 0;
@@ -264,7 +268,7 @@ impl Sleeve {
             };
             let split = divide(row, sign, cut, width * 0.94);
             let edge = match split {
-                Some((c, gap)) if gap > if body { 0.009 } else { 0.012 } && width - c > 0.02 => c,
+                Some((c, gap)) if gap > if body { 0.009 } else { 0.006 } && width - c > 0.02 => c,
                 _ if sides(row, sign).all(|p| p.x > cut) => cut,
                 _ => continue,
             };
@@ -272,6 +276,7 @@ impl Sleeve {
                 if oval.radius.x > 0.18 || oval.radius.y > 0.16 {
                     continue;
                 }
+                divisions.push((i, edge));
                 *sample = Some(oval);
                 end = f64::min(end, t);
                 pit = f64::max(pit, t);
@@ -283,17 +288,32 @@ impl Sleeve {
                 "Cannot separate the sleeves. Choose Top or position manually.",
             ));
         }
+        // Track the actual empty space between the inner sleeve and the
+        // side seam. Estimating it from the cuff width splits a narrow sleeve
+        // across the torso and can stretch one triangle all the way to a hip.
+        let mut boundaries = vec![divisions[0].1; STEPS + 1];
+        for pair in divisions.windows(2) {
+            let [(a, x), (b, y)] = [pair[0], pair[1]];
+            for (i, d) in boundaries[a..=b].iter_mut().enumerate() {
+                *d = x + (y - x) * i as f64 / (b - a) as f64;
+            }
+        }
+        let (last, x) = divisions[divisions.len() - 1];
+        boundaries[last..].fill(x);
         Ok(Self {
+            boundaries,
             pit,
             end,
             rows: table(samples)?,
         })
     }
     fn amount(&self, p: DVec2, t: f64) -> f64 {
-        let sleeve = lookup(&self.rows, t);
-        let edge = lookup(&self.rows, (self.end + 0.07).min(self.pit));
-        let c = (sleeve.mid.x - sleeve.radius.x).min(edge.mid.x - edge.radius.x + 0.008);
-        ramp(c - 0.018, c + 0.004, p.x.abs()) * ramp(self.pit + 0.20, self.pit - 0.01, t)
+        let k = t.clamp(0., 1.) * STEPS as f64;
+        let i = (k as usize).min(STEPS - 1);
+        let c = self.boundaries[i] + (self.boundaries[i + 1] - self.boundaries[i]) * (k - i as f64);
+        let blend = ramp(self.pit - 0.085, self.pit + 0.07, t);
+        let width = 0.002 + 0.044 * blend;
+        ramp(c - width, c + width, p.x.abs()) * ramp(self.pit + 0.26, self.pit + 0.013, t)
     }
 }
 
@@ -646,6 +666,7 @@ impl Pattern {
             || !(self.low + 0.02..=0.95).contains(&self.high)
             || !(0.4..=0.73).contains(&self.cuff)
             || self.turns > 3
+            || !(-10.0..=10.).contains(&self.straighten)
         {
             return Err(invalid("Select the body area again."));
         }
@@ -654,7 +675,19 @@ impl Pattern {
         let mut original = (self.cut == Cut::Legs)
             .then(|| Sections::new(mesh, stop))
             .transpose()?;
-        let turns = (self.turns + u8::from(original.as_ref().is_some_and(sideways_legs))) % 4;
+        let side_facing = self.cut == Cut::Sleeves && self.turns == 0 && {
+            let (lo, hi) = mesh
+                .positions
+                .iter()
+                .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
+                    (a.min(p), b.max(p))
+                });
+            let span = hi - lo;
+            span.z > span.x * 1.35
+        };
+        let turns = (self.turns
+            + u8::from(side_facing || original.as_ref().is_some_and(sideways_legs)))
+            % 4;
         let turned = (turns != 0).then(|| {
             original = None;
             let mut work = mesh.clone();
@@ -742,6 +775,12 @@ impl Pattern {
             if let (Some(left), Some(right)) = (&a.sleeves, &b.sleeves) {
                 let arm = &left[side];
                 let mix = arm.amount(p, t);
+                // Adjust the front opening in the panel frame. Keep the
+                // shoulder and both sleeve axes independent of the placket.
+                next.x += self.straighten.to_radians().tan()
+                    * (y - 0.706)
+                    * ramp(0.106, 0.036, next.x.abs())
+                    * ramp(-0.02, 0.035, next.y - target.mid.y);
                 let s = (t - arm.end) / (arm.pit - arm.end);
                 let cuff = self.cuff;
                 let arm_y = if s > 1. {
@@ -977,6 +1016,7 @@ mod tests {
             high: 0.82,
             cuff: 0.58,
             match_rise: false,
+            straighten: 0.,
             turns: 0,
         };
         let stop = AtomicBool::new(false);

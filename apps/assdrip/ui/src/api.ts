@@ -20,10 +20,13 @@ export type Layering = {
   thicknessMm: number;
   pushOut: boolean;
   tuckIn: boolean;
+  underCollar?: boolean;
   outward: number;
   inward: number;
 };
 export type Piece = {
+  canUndo?: boolean;
+  canRedo?: boolean;
   layering?: Layering;
   id: string;
   name: string;
@@ -68,6 +71,7 @@ export type Card = {
   origin: string;
 };
 export type Session = {
+  brushing?: string | null;
   previewKey: string | null;
   starter: { installation: string; names: string[] } | null;
   name: string;
@@ -76,7 +80,7 @@ export type Session = {
   outfits: { name: string; layers: number[] }[];
   cards: Card[];
   peers: { hash: string; asset: string }[];
-  clips: { name: string; path: string }[];
+  clips: { name: string; path: string; frames: number }[];
   saved: string | null;
   dirty: boolean;
   clip: Clip | null;

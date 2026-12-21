@@ -1,3 +1,4 @@
+mod accessory;
 mod closet;
 pub(crate) mod contour;
 mod creator;
@@ -81,6 +82,7 @@ impl CachedFit {
 
 #[derive(Default)]
 struct Workspace {
+    brush_session: Option<(String, bool, ad_project::edit::History)>,
     // Keep the registered solution for the next placement. Never integrate
     // successive edits from the last drag, which would accumulate drift.
     registered: Option<CachedFit>,
@@ -120,9 +122,20 @@ impl TaskProgress {
 }
 
 #[derive(Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+enum ImportQuality {
+    Original,
+    Copy { target: usize },
+}
+
+#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 enum Action {
     Start,
+    LoadMotions {
+        stock: bool,
+        paths: Vec<String>,
+    },
     Presets {
         installation: Option<PathBuf>,
     },
@@ -145,6 +158,15 @@ enum Action {
         path: PathBuf,
         #[serde(default)]
         copy: bool,
+        #[serde(default)]
+        quality: Option<ImportQuality>,
+    },
+    WearAccessory {
+        id: String,
+        revision: u64,
+        accessory: accessory::Accessory,
+        placement: Placement,
+        duplicate: bool,
     },
     SetLayering {
         id: String,
@@ -240,6 +262,13 @@ enum Action {
     History {
         id: String,
         redo: bool,
+    },
+    BeginBrush {
+        id: String,
+    },
+    EndBrush {
+        id: String,
+        discard: bool,
     },
     Brush {
         id: String,
@@ -376,6 +405,8 @@ impl Workspace {
                 | Reorder { .. }
                 | Show { .. }
                 | MoveLayer { .. }
+                | BeginBrush { .. }
+                | EndBrush { .. }
                 | Brush { .. }
                 | Fabric { .. }
                 | History { .. }
@@ -404,7 +435,55 @@ impl Workspace {
         let mut result = Value::Null;
         let mut starter = Value::Null;
         let mut message = String::new();
+        if let Some((active, _, _)) = &self.brush_session {
+            match &action {
+                Brush { id, .. } | Fabric { id, .. } | History { id, .. } | EndBrush { id, .. }
+                    if id == active => {}
+                _ => return Err(invalid("Finish or discard the brush session first.")),
+            }
+        }
         match action {
+            BeginBrush { id } => {
+                let dirty = w.dirty;
+                let piece = w.get_mut(&id)?;
+                if !piece.visible {
+                    return Err(invalid("Show this garment before brushing."));
+                }
+                let outer = piece.scene.edit.as_mut().unwrap().history.start_group();
+                self.brush_session = Some((id, dirty, outer));
+            }
+            EndBrush { id, discard } => {
+                let scene = &mut w.get_mut(&id)?.scene;
+                let (_, dirty, outer) = self
+                    .brush_session
+                    .take()
+                    .ok_or_else(|| invalid("No active brush session."))?;
+                let changed = scene
+                    .edit
+                    .as_mut()
+                    .unwrap()
+                    .history
+                    .finish_group(outer, discard);
+                if discard {
+                    scene.seek(0)?;
+                }
+                w.dirty = dirty || changed;
+            }
+            LoadMotions { stock, paths } => {
+                task.begin(if stock {
+                    "Reading MetaHuman movements in Unreal"
+                } else {
+                    "Reading project animations in Unreal"
+                });
+                result = creator::motions(
+                    w.profile
+                        .as_deref()
+                        .ok_or_else(|| invalid("Choose a character."))?,
+                    stock,
+                    &paths,
+                    stop,
+                )?;
+            }
             Presets { installation } => {
                 let selected = installation.or_else(|| creator::find_engine("5.9"));
                 if let Some(installation) = selected {
@@ -577,8 +656,25 @@ impl Workspace {
                 });
                 closet::wear(&library.with_file_name("Garments"), w, &key, source, stop)?;
             }
-            Add { path, copy } => {
-                let imported = if copy {
+            Add {
+                path,
+                copy,
+                quality,
+            } => {
+                let prompt = quality.is_none() && !copy;
+                let imported = if let Some(quality) = quality {
+                    let draft = match quality {
+                        ImportQuality::Original => {
+                            task.begin("Importing full geometry");
+                            ad_import::read_original(&path)?
+                        }
+                        ImportQuality::Copy { target } => {
+                            task.begin("Preparing a working copy");
+                            ad_import::working_copy_at(&path, stop, target)?
+                        }
+                    };
+                    Scene::from_draft(&path, w.profile.clone(), draft)
+                } else if copy {
                     task.begin("Preparing a lighter working copy");
                     let draft = ad_import::working_copy(&path, stop)?;
                     Scene::from_draft(&path, w.profile.clone(), draft)
@@ -588,8 +684,14 @@ impl Workspace {
                     Scene::open(&path)
                 };
                 match imported {
-                    Err(e) if !copy && e.code == "AD_COPY" => {
-                        result = json!({"offer":e.detail});
+                    Err(e)
+                        if prompt
+                            && matches!(
+                                e.code,
+                                "AD_COPY" | "AD_COPY_TEXTURES" | "AD_COPY_BOTH"
+                            ) =>
+                    {
+                        result = json!({"offer":e.detail,"original":e.code=="AD_COPY","geometry":e.code!="AD_COPY_TEXTURES"});
                     }
                     other => {
                         let scene = other?;
@@ -640,6 +742,18 @@ impl Workspace {
             Wear { name } => w.wear(&name)?,
             ForgetOutfit { name } => w.forget_outfit(&name)?,
             Reorder { id, target } => w.reorder(&id, &target)?,
+            WearAccessory {
+                id,
+                revision,
+                accessory,
+                placement,
+                duplicate,
+            } => {
+                task.begin("Attaching accessory to the skeleton");
+                message = accessory::wear(w, &id, revision, accessory, placement, duplicate, stop)?;
+                self.registered = None;
+                self.fitted = None;
+            }
             Tailor {
                 id,
                 revision,
@@ -1003,6 +1117,7 @@ impl Workspace {
             let m = p.scene.garment().unwrap();
             let materials:Vec<_>=export::styled(&g.draft,&g.history.current).iter().enumerate().map(|(i,m)|json!({"original":g.history.current.finishes.contains_key(&i).then(||materials::original(&g.draft.materials[i])),"color":m.color,"base":m.base,"normal":m.normal,"orm":m.orm,"roughness":m.roughness,"metallic":m.metallic,"name":m.name})).collect();
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
+                "canUndo":g.history.can_step(false),"canRedo":g.history.can_step(true),
                 "neckline":p.neckline,
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,
@@ -1015,7 +1130,7 @@ impl Workspace {
         if self.metadata.is_none() {
             self.metadata = Some(Self::metadata(w)?);
         }
-        let mut state = json!({"name":w.name,"pieces":pieces,"outfits":w.outfits,
+        let mut state = json!({"brushing":self.brush_session.as_ref().map(|(id,_,_)|id),"name":w.name,"pieces":pieces,"outfits":w.outfits,
             "previewKey":w.preview.as_ref().map(|v|&v.key),"saved":w.file,"dirty":w.dirty,"message":message,"result":result,"starter":starter});
         if let Some(Value::Object(metadata)) = &self.metadata {
             state.as_object_mut().unwrap().extend(metadata.clone());
@@ -1026,7 +1141,7 @@ impl Workspace {
         let clips = if let Some(p) = &w.profile {
             motion::list(&library::for_profile(p)?, p)?
                 .into_iter()
-                .map(|x| json!({"name":x.name,"path":x.path}))
+                .map(|x| json!({"name":x.name,"path":x.path,"frames":x.frames}))
                 .collect::<Vec<_>>()
         } else {
             vec![]
@@ -1049,7 +1164,10 @@ async fn dispatch(
     action: Action,
 ) -> std::result::Result<Value, String> {
     let state = state.inner().clone();
-    if let Some(old) = state
+    if !matches!(
+        action,
+        Action::Show { .. } | Action::Reorder { .. } | Action::MoveLayer { .. }
+    ) && let Some(old) = state
         .fitting
         .lock()
         .map_err(|_| "Restart the editor.")?
@@ -1389,6 +1507,8 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             proximity::body_distances,
             dress_preview,
             layering::layer_preview,
+            layering::setup_spacing,
+            accessory::accessory_preview,
             stop_task,
             progress,
             live::preview_preset,
@@ -1642,6 +1762,26 @@ pub(super) fn export_wardrobe(
 mod interaction_tests {
     use super::*;
     #[test]
+    #[ignore = "Requires a linked private UE 5.9 studio with the MetaHuman optional animation pack"]
+    fn installed_motions() -> Result<()> {
+        let hash = std::env::var("ASSDRIP_QA_HASH").map_err(invalid)?;
+        let (root, card) = library::lookup(&hash)?;
+        let profile = catalog::reopen(&root, &card)?;
+        let result = creator::motions(&profile, true, &[], &AtomicBool::new(false))?;
+        println!("Motion import {result}");
+        let mut names = vec![];
+        for entry in motion::list(&root, &profile)? {
+            let clip = load_clip(&entry.path, &profile)?;
+            println!("{} {} frames", entry.name, clip.samples.frames());
+            assert!(clip.samples.frames() > 0);
+            names.push(entry.name);
+        }
+        for label in ["Walk", "Run", "Stand", "Body_ROM"] {
+            assert!(names.iter().any(|s| s == label), "{label}");
+        }
+        Ok(())
+    }
+    #[test]
     #[ignore = "Requires a saved sweater and the two buckle hits captured in Studio"]
     fn strap_attachments() -> Result<()> {
         let path = |name| std::env::var(name).map(PathBuf::from).map_err(invalid);
@@ -1758,6 +1898,7 @@ mod interaction_tests {
             ws.apply(
                 Action::Add {
                     copy: false,
+                    quality: None,
                     path: if skirt {
                         PathBuf::from(var("ASSDRIP_QA_GARMENT")?)
                     } else {
@@ -1796,6 +1937,7 @@ mod interaction_tests {
                         high: 0.852,
                         cuff: 0.58,
                         match_rise: true,
+                        straighten: 0.,
                         turns: 0,
                     }),
                 },
@@ -1887,6 +2029,367 @@ mod interaction_tests {
         Ok(())
     }
     #[test]
+    #[ignore = "Requires a local profile and six private outfit assets"]
+    fn full_outfit() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let models = PathBuf::from(var("ASSDRIP_QA_MODELS")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        std::fs::create_dir(&output)?;
+        let mut ws = Workspace::default();
+        ws.apply(
+            Action::New {
+                hash: var("ASSDRIP_QA_HASH")?,
+                name: "Jelena · Suit".into(),
+            },
+            &stop,
+            &task,
+        )?;
+        let profile = ws.wardrobe.profile.clone().unwrap();
+        for b in &profile.rig.0 {
+            if [
+                "foot_l", "foot_r", "ball_l", "ball_r", "head", "neck_01", "spine_05", "spine_03",
+                "hand_l", "hand_r",
+            ]
+            .contains(&b.name.as_str())
+            {
+                println!("{} {:?}", b.name, b.bind.w_axis.truncate());
+            }
+        }
+        let dump = |label: &str, mesh: &ad_domain::Mesh| -> Result<()> {
+            std::fs::write(
+                output.join(format!("{label}.bin")),
+                encode_points(&mesh.positions),
+            )?;
+            let indices = mesh
+                .faces
+                .iter()
+                .flat_map(|f| f.vertices.map(|i| i.0))
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>();
+            std::fs::write(output.join(format!("{label}.idx")), indices)?;
+            Ok(())
+        };
+        dump("body", &profile.body)?;
+        std::fs::write(
+            output.join("body.surf"),
+            stream::surface(&profile.body, &profile.body.positions, None)?,
+        )?;
+        std::fs::write(
+            output.join("bones.json"),
+            serde_json::to_vec(&profile.rig.0.iter().map(|b| &b.name).collect::<Vec<_>>()).unwrap(),
+        )?;
+        for entry in motion::list(&library::for_profile(&profile)?, &profile)? {
+            if matches!(entry.name.as_str(), "Walk" | "Run" | "Body_ROM") {
+                let clip = load_clip(&entry.path, &profile)?;
+                std::fs::write(
+                    output.join(format!("{}.palette", entry.name)),
+                    stream::palette(&clip.samples, &profile.rig)?,
+                )?;
+            }
+        }
+        for name in [
+            "03_Shirt",
+            "04_Trousers",
+            "05_Tie",
+            "02_Jacket",
+            "06_Fedora",
+            "07_Oxford",
+        ] {
+            let time = std::time::Instant::now();
+            let index = ws.wardrobe.pieces.len();
+            let path = models.join(format!("{name}.glb"));
+            ws.apply(
+                Action::Add {
+                    path,
+                    copy: false,
+                    quality: Some(if name == "05_Tie" {
+                        ImportQuality::Original
+                    } else {
+                        ImportQuality::Copy { target: 150_000 }
+                    }),
+                },
+                &stop,
+                &task,
+            )?;
+            let piece = &ws.wardrobe.pieces[index];
+            let id = piece.id.clone();
+            let source = &piece.edit().draft.mesh;
+            dump(name, source)?;
+            println!(
+                "{name} {} faces in {:?}",
+                source.faces.len(),
+                time.elapsed()
+            );
+            if !matches!(name, "03_Shirt" | "04_Trousers" | "02_Jacket") {
+                let kind = match name {
+                    "05_Tie" => accessory::Kind::Tie,
+                    "06_Fedora" => accessory::Kind::Hat,
+                    _ => accessory::Kind::Right,
+                };
+                let duplicate = kind == accessory::Kind::Right;
+                let spec = accessory::Accessory {
+                    kind,
+                    keep: false,
+                    under_collar: true,
+                    turns: 0,
+                };
+                let state = ws.apply(
+                    Action::WearAccessory {
+                        id,
+                        revision: 0,
+                        accessory: spec,
+                        placement: Placement::default(),
+                        duplicate,
+                    },
+                    &stop,
+                    &task,
+                )?;
+                for j in index..ws.wardrobe.pieces.len() {
+                    let actual = ws.wardrobe.pieces[j].scene.garment().unwrap();
+                    assert_eq!(state["pieces"][j]["weighted"], true);
+                    assert_eq!(state["pieces"][j]["movement"], 0);
+                    let surface = ad_geometry::Surface::build(&profile.body, &stop).unwrap();
+                    println!(
+                        "{} {} crossing faces",
+                        ws.wardrobe.pieces[j].name,
+                        surface.crossed_faces(actual, &stop).unwrap().len()
+                    );
+                    assert!(
+                        surface.crossed_faces(actual, &stop).unwrap().is_empty(),
+                        "{name}"
+                    );
+                    dump(&format!("{name}-fit{}", j - index), actual)?;
+                }
+                continue;
+            }
+            let legs = name == "04_Trousers";
+            let cut = pattern::Pattern {
+                cut: if legs {
+                    pattern::Cut::Legs
+                } else {
+                    pattern::Cut::Sleeves
+                },
+                low: if legs { 0.052 } else { 0.465 },
+                high: if legs { 0.57 } else { 0.852 },
+                cuff: 0.58,
+                match_rise: true,
+                straighten: 0.,
+                turns: 0,
+            };
+            let raw = cut.register(&profile, source, &stop)?;
+            std::fs::write(output.join(format!("{name}-reg.bin")), encode_points(&raw))?;
+            let state = ws.apply(
+                Action::Tailor {
+                    id,
+                    revision: 0,
+                    placement: Placement::default(),
+                    dress: false,
+                    hem: None,
+                    distance: 85.,
+                    ease: Some(3.),
+                    pattern: Some(cut),
+                },
+                &stop,
+                &task,
+            )?;
+            println!("{name} {:?} {}", time.elapsed(), state["message"]);
+            assert_eq!(state["pieces"][index]["weighted"], true);
+            dump(
+                &format!("{name}-fit"),
+                ws.wardrobe.pieces[index].scene.garment().unwrap(),
+            )?;
+        }
+        let w = &ws.wardrobe;
+        let order = w
+            .visible_layers()
+            .into_iter()
+            .filter(|&i| w.pieces[i].edit().history.current.solved.is_some())
+            .collect::<Vec<_>>();
+        let meshes = layering::outfit(w, &order, &stop)?;
+        for (mesh, i) in meshes.iter().zip(order) {
+            let label = &w.pieces[i].name;
+            dump(&format!("{label}-stack"), mesh)?;
+            assert!(
+                w.pieces[i]
+                    .edit()
+                    .history
+                    .current
+                    .movement
+                    .iter()
+                    .all(|&x| x == 0)
+            );
+            if matches!(label.as_str(), "02_Jacket" | "04_Trousers" | "03_Shirt") {
+                std::fs::write(
+                    output.join(format!("{label}.surf")),
+                    stream::surface(mesh, &mesh.positions, None)?,
+                )?;
+            }
+            if label == "02_Jacket" {
+                let longest = mesh
+                    .faces
+                    .iter()
+                    .map(|f| f.vertices.map(|v| mesh.positions[v.0 as usize]))
+                    .flat_map(|[a, b, c]| [a.distance(b), b.distance(c), c.distance(a)])
+                    .fold(0., f64::max);
+                println!("longest jacket edge {longest:.4} m");
+                assert!(longest < 0.1);
+            }
+        }
+        // The group starts after fitting. Undo may not cross that
+        // boundary and discard must restore the prior outer redo stack.
+        let id = w.pieces[3].id.clone();
+        let mut run = |a| ws.apply(a, &stop, &task);
+        let start = run(Action::BeginBrush { id: id.clone() })?;
+        assert_eq!(start["pieces"][3]["canUndo"], false);
+        assert!(run(Action::Remove { id: id.clone() }).is_err());
+        let mark = run(Action::Fabric {
+            id: id.clone(),
+            automatic: true,
+        })?;
+        assert!(mark["pieces"][3]["movement"].as_u64().unwrap() > 0);
+        let undo = run(Action::History {
+            id: id.clone(),
+            redo: false,
+        })?;
+        assert_eq!(undo["pieces"][3]["movement"], 0);
+        assert_eq!(undo["pieces"][3]["canUndo"], false);
+        run(Action::History {
+            id: id.clone(),
+            redo: true,
+        })?;
+        let done = run(Action::EndBrush {
+            id: id.clone(),
+            discard: false,
+        })?;
+        assert_eq!(done["pieces"][3]["movement"], mark["pieces"][3]["movement"]);
+        run(Action::History {
+            id: id.clone(),
+            redo: false,
+        })?;
+        run(Action::BeginBrush { id: id.clone() })?;
+        run(Action::Fabric {
+            id: id.clone(),
+            automatic: true,
+        })?;
+        let discard = run(Action::EndBrush {
+            id: id.clone(),
+            discard: true,
+        })?;
+        assert_eq!(discard["pieces"][3]["movement"], 0);
+        assert_eq!(discard["pieces"][3]["canRedo"], true);
+        assert_eq!(discard["pieces"][3]["weighted"], true);
+        let w = &mut ws.wardrobe;
+        w.save_outfit("Suit")?;
+        let file = w.save(Some(&output.join("Suit")), &stop)?;
+        let reopened = Wardrobe::open(&file)?;
+        assert_eq!(reopened.visible_layers().len(), 7);
+        for (old, new) in w.pieces.iter().zip(&reopened.pieces) {
+            assert_eq!(old.edit().topology, new.edit().topology);
+            assert_eq!(
+                old.edit().history.current.layering,
+                new.edit().history.current.layering
+            );
+            assert_eq!(
+                old.scene.garment().unwrap().skin,
+                new.scene.garment().unwrap().skin
+            );
+        }
+        let export = fbx::write(&reopened, &output.join("FBX"), &stop, &task.count)?;
+        assert_eq!(export["meshes"].as_array().unwrap().len(), 7);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires dense GLB and private profile"]
+    fn original_trousers() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let path = PathBuf::from(var("ASSDRIP_QA_GARMENT")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        assert!(!output.exists());
+        let hash = ad_interchange::sha256(&std::fs::read(&path)?);
+        let mut ws = Workspace::default();
+        ws.apply(
+            Action::New {
+                hash: var("ASSDRIP_QA_HASH")?,
+                name: "Full detail".into(),
+            },
+            &stop,
+            &task,
+        )?;
+        let add = |quality| Action::Add {
+            path: path.clone(),
+            copy: false,
+            quality,
+        };
+        let offer = ws.apply(add(None), &stop, &task)?;
+        assert_eq!(offer["result"]["original"], true);
+        assert_eq!(offer["pieces"], json!([]));
+        let raw = ws.apply(add(Some(ImportQuality::Original)), &stop, &task)?;
+        let piece = &ws.wardrobe.pieces[0];
+        let count = raw["pieces"][0]["faces"].as_u64().unwrap() as usize;
+        assert!(count > 250_000);
+        let points = piece.edit().draft.mesh.positions.len();
+        let topology = piece.edit().draft.topology_hash();
+        println!("Original has {count} triangles and {points} positions");
+        let start = std::time::Instant::now();
+        let result = ws.apply(
+            Action::Tailor {
+                id: piece.id.clone(),
+                revision: 0,
+                placement: Placement::default(),
+                dress: false,
+                hem: None,
+                distance: 85.,
+                ease: Some(3.),
+                pattern: Some(pattern::Pattern {
+                    cut: pattern::Cut::Legs,
+                    low: 0.052,
+                    high: 0.57,
+                    cuff: 0.58,
+                    match_rise: true,
+                    straighten: 0.,
+                    turns: 0,
+                }),
+            },
+            &stop,
+            &task,
+        )?;
+        println!("Fit {:?} {}", start.elapsed(), result["message"]);
+        assert_eq!(result["pieces"][0]["weighted"], true);
+        let item = &ws.wardrobe.pieces[0];
+        assert_eq!(
+            item.scene.garment().unwrap().faces,
+            item.edit().draft.mesh.faces
+        );
+        let saved = ws.wardrobe.save(Some(&output), &stop)?;
+        drop(ws);
+        let restored = Wardrobe::open(&saved)?;
+        let piece = &restored.pieces[0];
+        let actual = piece.scene.garment().unwrap();
+        ad_interchange::validate_mesh(actual)?;
+        assert_eq!(actual.faces.len(), count);
+        assert_eq!(actual.positions.len(), points);
+        assert_eq!(piece.edit().draft.topology_hash(), topology);
+        assert!(
+            piece
+                .edit()
+                .draft
+                .inputs
+                .values()
+                .any(|b| ad_interchange::sha256(b) == hash)
+        );
+        let folder = output.join("FBX");
+        let result = fbx::write(&restored, &folder, &stop, &task.count)?;
+        println!("Export {result}");
+        assert_eq!(hash, ad_interchange::sha256(&std::fs::read(&path)?));
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires dense static trousers and a local Full Body profile"]
     fn dense_trousers_working_copy() -> Result<()> {
         let stop = AtomicBool::new(false);
@@ -1904,12 +2407,14 @@ mod interaction_tests {
         let offered = run(Action::Add {
             path: path.clone(),
             copy: false,
+            quality: None,
         })?;
         assert!(offered["result"]["offer"].is_string());
         assert_eq!(offered["pieces"], json!([]));
         let raw = run(Action::Add {
             path: path.clone(),
             copy: true,
+            quality: None,
         })?;
         let layer = &raw["pieces"][0];
         let id = layer["id"].as_str().unwrap().to_owned();
@@ -1937,6 +2442,7 @@ mod interaction_tests {
                 high: 0.57,
                 cuff: 0.58,
                 match_rise: true,
+                straighten: 0.,
                 turns: 0,
             }),
         })?;
@@ -1991,6 +2497,7 @@ mod interaction_tests {
             let raw = workspace.apply(
                 Action::Add {
                     copy: false,
+                    quality: None,
                     path: models.join(format!("{name}.glb")),
                 },
                 &stop,
@@ -2004,6 +2511,7 @@ mod interaction_tests {
                 high,
                 cuff: 0.58,
                 match_rise: true,
+                straighten: 0.,
                 turns: 0,
             };
             let source = piece.edit().draft.clone();
@@ -2232,6 +2740,7 @@ mod interaction_tests {
         for (index, (file, label)) in looks.into_iter().enumerate() {
             let state = run(Action::Add {
                 copy: false,
+                quality: None,
                 path: models.join(format!("{file}.glb")),
             })?;
             let id = state["pieces"][index]["id"].as_str().unwrap().to_string();
@@ -2258,6 +2767,7 @@ mod interaction_tests {
                     high,
                     cuff: 0.58,
                     match_rise: true,
+                    straighten: 0.,
                     turns: 0,
                 }),
             })?;
@@ -2532,6 +3042,7 @@ mod interaction_tests {
         let state = ws.apply(
             Action::Add {
                 copy: false,
+                quality: None,
                 path: std::env::var("ASSDRIP_QA_GARMENT").map_err(invalid)?.into(),
             },
             &stop,
@@ -2749,6 +3260,7 @@ mod interaction_tests {
         let state = ws.apply(
             Action::Add {
                 copy: false,
+                quality: None,
                 path: std::env::var("ASSDRIP_QA_GARMENT").map_err(invalid)?.into(),
             },
             &stop,

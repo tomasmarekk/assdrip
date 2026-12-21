@@ -606,6 +606,72 @@ pub(super) fn garments(
     Ok(message)
 }
 
+/// Reuse only the generated authoring copy that owns this exact capture.
+/// The bridge revalidates the native mesh, bone table and bind transforms.
+pub(super) fn motions(
+    profile: &Profile,
+    stock: bool,
+    paths: &[String],
+    stop: &AtomicBool,
+) -> Result<Value> {
+    let (project, engine) =
+        linked(profile).ok_or_else(|| invalid("Reconnect this body to an Unreal studio first."))?;
+    let root = project.parent().unwrap();
+    let _lease = ad_project::storage::Directory::open(root)?;
+    let capture = profile.meta["profile_id"]
+        .as_str()
+        .ok_or_else(|| invalid("No capture."))?;
+    let valid = |id: &str| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit());
+    if !valid(capture)
+        || paths
+            .iter()
+            .any(|p| !p.starts_with("/Game/") || p.contains(".."))
+    {
+        return Err(invalid("Invalid motion selection."));
+    }
+    let library = library::for_profile(profile)?;
+    let existing: Vec<_> = motion::list(&library, profile)?
+        .into_iter()
+        .map(|e| e.name)
+        .collect();
+    let stem = format!("motions_{}", ad_project::storage::new_item_id());
+    let script = format!("{stem}.py");
+    let report = root.join(format!("{stem}.json"));
+    if report.try_exists()? {
+        return Err(invalid("Motion request conflict."));
+    }
+    write_json(
+        &root.join(format!("{stem}.request")),
+        &json!({"stock":stock,"paths":paths,"capture":capture,"existing":existing,"hash":profile.hash}),
+    )?;
+    fs::File::create_new(root.join(&script))?.write_all(include_bytes!("motions.py"))?;
+    execute(&engine, &project, &script, stop)?;
+    let result = read_metadata(&report).map_err(|_| {
+        invalid(format!(
+            "Motion import failed. See {}",
+            root.join("Saved/Logs").display()
+        ))
+    })?;
+    let ids = result["imported"]
+        .as_array()
+        .ok_or_else(|| invalid("Missing motion list."))?;
+    for id in ids {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let id = id
+            .as_str()
+            .filter(|s| valid(s))
+            .ok_or_else(|| invalid("Invalid motion directory."))?;
+        let path = root
+            .join("Saved/AssDrip/Captures")
+            .join(capture)
+            .join("clips")
+            .join(id)
+            .join("motion.json");
+        motion::register(&library, profile, &path)?;
+    }
+    Ok(result)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

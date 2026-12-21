@@ -1,6 +1,6 @@
 import { createRoot } from "react-dom/client";
 import { useEffect, useRef, useState } from "react";
-import { Button, Chip, Input, Label, Spinner, TextField } from "@heroui/react";
+import { Button, Input, Label, Spinner, TextField } from "@heroui/react";
 import {
   Activity,
   ArrowUp,
@@ -51,8 +51,9 @@ import { Character, type Options } from "./character";
 import { Publish, type Collection } from "./publish";
 import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
+import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
-import { Grip, LayerThumb } from "./layers";
+import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
 import { MaskEditor } from "./mask-editor";
@@ -107,7 +108,13 @@ function App() {
     [task, setTask] = useState({ stage: "", count: 0 });
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
-  const [copyOffer, offerCopy] = useState<{ path: string; detail: string }>();
+  const [copyOffer, offerCopy] = useState<{
+    path: string;
+    detail: string;
+    original: boolean;
+    geometry: boolean;
+    target: number;
+  }>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
   const [scan, setScan] = useState<{ id: unknown; value: Report }>();
@@ -137,7 +144,16 @@ function App() {
     added: boolean;
     adjust?: number;
   }>();
-  const [brushing, setBrush] = useState("");
+  const brushing = data?.brushing;
+  const [removing, targetRemoval] = useState<string>();
+  async function closeBrush(discard = false) {
+    const id = refs.current.data?.brushing;
+    if (!id) return true;
+    return run({ type: "endBrush", id, discard }, refs.current.view);
+  }
+  function openBrush(id: string) {
+    void run({ type: "beginBrush", id });
+  }
   const canvas = useRef<HTMLCanvasElement>(null),
     running = useRef(false),
     pending = useRef<() => void>(() => {});
@@ -157,8 +173,7 @@ function App() {
     view?.clearMark();
   }, [selected, scan, view]);
   useEffect(() => {
-    if (!editing) setBrush("");
-    else notify("");
+    if (editing) notify("");
   }, [editing, selected]);
   useEffect(() => {
     if (view && !busy && !editing && !panel && !fitting && !mask)
@@ -208,11 +223,37 @@ function App() {
     running.current = true;
     const before = refs.current;
     try {
+      const active = before.data?.brushing;
+      if (
+        active &&
+        !(
+          action.id === active &&
+          ["brush", "fabric", "history", "endBrush"].includes(action.type)
+        )
+      ) {
+        const closed = await send({
+          type: "endBrush",
+          id: active,
+          discard: false,
+        });
+        setData(closed);
+      }
       let current = await send(action);
       if (action.type === "add" && !action.copy) {
-        const offer = (current.result as { offer?: string } | null)?.offer;
+        const options = current.result as {
+          offer?: string;
+          original?: boolean;
+          geometry?: boolean;
+        } | null;
+        const offer = options?.offer;
         if (offer) {
-          offerCopy({ path: String(action.path), detail: offer });
+          offerCopy({
+            path: String(action.path),
+            detail: offer,
+            original: !!options?.original,
+            geometry: options?.geometry ?? true,
+            target: options?.original ? 0 : 150000,
+          });
           show("workingCopy");
           return false;
         }
@@ -289,7 +330,7 @@ function App() {
           ? before.selected
           : (current.pieces.at(-1)?.id ?? "");
       select(
-        action.type === "reorder"
+        action.type === "reorder" && !before.fitting
           ? String(action.id)
           : ["open", "start", "importProject", "wear", "solo"].includes(
                 action.type,
@@ -372,7 +413,6 @@ function App() {
         next &&
         !current.pieces.at(-1)?.fit
       ) {
-        setBrush("");
         browse(false);
         arrange({ id: next, added: true });
       }
@@ -423,7 +463,9 @@ function App() {
   }
   function history(redo: boolean) {
     const { selected: id, view } = refs.current;
-    if (id) void run({ type: "history", id, redo }, view);
+    const piece = refs.current.data?.pieces.find((p) => p.id === id);
+    if (piece && (redo ? piece.canRedo : piece.canUndo) !== false)
+      void run({ type: "history", id, redo }, view);
   }
   useEffect(() => {
     let viewport: Viewport;
@@ -478,7 +520,7 @@ function App() {
         !e.metaKey &&
         !e.repeat
       ) {
-        setBrush("");
+        void closeBrush();
         browse((v) => !v);
       }
       if (e.key.toLowerCase() === "f") viewport.frame(refs.current.selected);
@@ -487,9 +529,9 @@ function App() {
           e.preventDefault();
           void save(e.shiftKey);
         }
-        if (e.key.toLowerCase() === "z") {
+        if (["z", "y"].includes(e.key.toLowerCase())) {
           e.preventDefault();
-          history(e.shiftKey);
+          history(e.shiftKey || e.key.toLowerCase() === "y");
         }
         if (e.key.toLowerCase() === "o") {
           e.preventDefault();
@@ -511,7 +553,15 @@ function App() {
   useEffect(() => {
     if (
       !busy ||
-      ["brush", "reorder", "show", "moveLayer", "history"].includes(busy)
+      [
+        "brush",
+        "beginBrush",
+        "endBrush",
+        "reorder",
+        "show",
+        "moveLayer",
+        "history",
+      ].includes(busy)
     )
       return;
     let alive = true;
@@ -536,9 +586,15 @@ function App() {
   const status = (
     <>
       {busy &&
-        !["brush", "reorder", "show", "moveLayer", "history"].includes(
-          busy,
-        ) && (
+        ![
+          "brush",
+          "beginBrush",
+          "endBrush",
+          "reorder",
+          "show",
+          "moveLayer",
+          "history",
+        ].includes(busy) && (
           <div className="notice row" role="status" aria-live="polite">
             <Spinner size="sm" className="taskSpinner" />
             <span className="noticeText">
@@ -613,8 +669,10 @@ function App() {
   const starter = options?.names.includes("Ada") ? "Ada" : options?.names[0];
   const items = data?.pieces ?? [];
   const layerIndex = items.findIndex((p) => p.id === selected);
+  const removeIndex = items.findIndex((p) => p.id === removing);
+  const victim = items[removeIndex];
   const affected =
-    data?.outfits.filter((o) => o.layers.includes(layerIndex)) ?? [];
+    data?.outfits.filter((o) => o.layers.includes(removeIndex)) ?? [];
   const currentOutfit = data?.outfits[worn(data)];
   const shown = items
     .slice()
@@ -624,7 +682,14 @@ function App() {
   return (
     <main
       className={
-        "editor" + (fitting || mask ? " setup" : browsing ? " browsing" : "")
+        "editor" +
+        (fitting
+          ? " setup withLayers"
+          : mask
+            ? " setup"
+            : browsing
+              ? " browsing"
+              : "")
       }
     >
       <header>
@@ -691,12 +756,16 @@ function App() {
             <div className="row gap">
               <Tool
                 label="Undo"
-                disabled={!item}
+                disabled={!item || editing || item.canUndo === false}
                 onPress={() => history(false)}
               >
                 <Undo2 />
               </Tool>
-              <Tool label="Redo" disabled={!item} onPress={() => history(true)}>
+              <Tool
+                label="Redo"
+                disabled={!item || editing || item.canRedo === false}
+                onPress={() => history(true)}
+              >
                 <Redo2 />
               </Tool>
             </div>
@@ -736,57 +805,64 @@ function App() {
           </>
         )}
       </header>
-      {!fitting && !mask && (
+      {!mask && (
         <aside className="left">
-          <div className="section">
-            <div className="row between">
-              <h2>Character</h2>
-              <Tool label="New character" onPress={() => show("new")}>
-                <Plus />
-              </Tool>
-            </div>
-            <Button
-              className="person"
-              variant="tertiary"
-              onPress={() => show("body")}
-            >
-              <div className="portrait">
-                <UserRound />
+          {!fitting && (
+            <div className="section">
+              <div className="row between">
+                <h2>Character</h2>
+                <Tool label="New character" onPress={() => show("new")}>
+                  <Plus />
+                </Tool>
               </div>
-              <div className="grow">
-                <strong>{data?.profile ? title : "Choose a body"}</strong>
-                <small>
-                  {data?.profile
-                    ? (reference ? "FBX reference · " : "MetaHuman · ") +
-                      data.profile.name
-                    : "Open body library"}
-                </small>
-              </div>
-              <ChevronDown />
-            </Button>
-            <div className="row between">
-              <span className="row subtle">
-                <UserRound />
-                {bodyLabel}
-              </span>
-              <Tool
-                label={body ? "Hide body" : "Show body"}
-                onPress={() => reveal(!body)}
+              <Button
+                className="person"
+                variant="tertiary"
+                onPress={() => show("body")}
               >
-                {body ? <Eye /> : <EyeOff />}
-              </Tool>
+                <div className="portrait">
+                  <UserRound />
+                </div>
+                <div className="grow">
+                  <strong>{data?.profile ? title : "Choose a body"}</strong>
+                  <small>
+                    {data?.profile
+                      ? (reference ? "FBX reference · " : "MetaHuman · ") +
+                        data.profile.name
+                      : "Open body library"}
+                  </small>
+                </div>
+                <ChevronDown />
+              </Button>
+              <div className="row between">
+                <span className="row subtle">
+                  <UserRound />
+                  {bodyLabel}
+                </span>
+                <Tool
+                  label={body ? "Hide body" : "Show body"}
+                  onPress={() => reveal(!body)}
+                >
+                  {body ? <Eye /> : <EyeOff />}
+                </Tool>
+              </div>
             </div>
-          </div>
+          )}
           <div className="section shelf">
             <div className="row between">
               <h2>
                 Layers <span className="quantity">{items.length}</span>
               </h2>
-              <Tool label="Add garment" onPress={() => void choose("garment")}>
-                <Plus />
-              </Tool>
+              {!fitting && (
+                <Tool
+                  label="Add garment"
+                  onPress={() => void choose("garment")}
+                >
+                  <Plus />
+                </Tool>
+              )}
             </div>
-            {items.length > 1 && (
+            {!fitting && items.length > 1 && (
               <Button
                 size="sm"
                 className="outfitPicker"
@@ -800,7 +876,8 @@ function App() {
                 <ChevronRight />
               </Button>
             )}
-            {data?.profile &&
+            {!fitting &&
+              data?.profile &&
               items.length > 1 &&
               items.some((p) => !p.weighted) && (
                 <Button
@@ -858,51 +935,60 @@ function App() {
             )}
             <div className="pieces">
               {shown.map((p) => (
-                <div
+                <LayerCard
                   key={p.id}
-                  data-layer={p.id}
-                  className={
-                    "layer row " + (p.id === selected ? "selected" : "")
-                  }
+                  id={p.id}
+                  selected={p.id === selected}
+                  enabled={items.length > 1 && !busy}
+                  move={(target) => {
+                    void run({ type: "reorder", id: p.id, target });
+                  }}
                 >
-                  {items.length > 1 && !busy && (
-                    <Grip
-                      id={p.id}
-                      move={(target) => {
-                        select(p.id);
-                        void run({ type: "reorder", id: p.id, target });
-                      }}
-                    />
-                  )}
-                  <Button
-                    className="layer-main"
-                    variant="ghost"
-                    onPress={() => {
+                  <button
+                    type="button"
+                    className="layer-main row"
+                    disabled={!!busy}
+                    onClick={async () => {
                       if (p.visible && !editing) view?.highlight(p.id);
+                      if (fitting || selected === p.id) return;
+                      if (editing && !(await closeBrush())) return;
                       select(p.id);
                     }}
                   >
                     <LayerThumb piece={p} view={view} ready={!busy} />
-                    <div className="grow">
-                      <strong>{p.name}</strong>
+                    <span className="grow">
+                      <strong title={p.name}>{p.name}</strong>
                       <small>
-                        {p.weighted
-                          ? "Weighted"
-                          : p.fit
-                            ? "Fitted"
-                            : "Imported"}
+                        {fitting && selected === p.id
+                          ? "In setup"
+                          : p.weighted
+                            ? "Weighted"
+                            : p.fit
+                              ? "Fitted"
+                              : "Imported"}
                       </small>
-                    </div>
-                  </Button>
+                    </span>
+                  </button>
                   <Tool
                     label={(p.visible ? "Hide " : "Show ") + p.name}
+                    disabled={!!busy || fitting?.id === p.id}
                     onPress={() =>
                       void run({ type: "show", id: p.id, visible: !p.visible })
                     }
                   >
                     {p.visible ? <Eye /> : <EyeOff />}
                   </Tool>
-                </div>
+                  <Tool
+                    label={"Remove " + p.name}
+                    disabled={!!busy}
+                    onPress={() => {
+                      targetRemoval(p.id);
+                      show("remove");
+                    }}
+                  >
+                    <Trash2 />
+                  </Tool>
+                </LayerCard>
               ))}
               {!items.length && (
                 <div className="empty">
@@ -922,25 +1008,27 @@ function App() {
               )}
             </div>
           </div>
-          <div className="leftBottom">
-            <Button
-              size="sm"
-              variant={browsing ? "secondary" : "ghost"}
-              aria-pressed={browsing}
-              isDisabled={!!busy}
-              onPress={() => {
-                setBrush("");
-                browse(!browsing);
-              }}
-            >
-              <Library /> My garments <kbd>G</kbd>
-            </Button>
-            <Button variant="ghost" size="sm" onPress={() => show("clips")}>
-              <Activity />
-              Motion library
-              <ChevronRight />
-            </Button>
-          </div>
+          {!fitting && (
+            <div className="leftBottom">
+              <Button
+                size="sm"
+                variant={browsing ? "secondary" : "ghost"}
+                aria-pressed={browsing}
+                isDisabled={!!busy}
+                onPress={() => {
+                  void closeBrush();
+                  browse(!browsing);
+                }}
+              >
+                <Library /> My garments <kbd>G</kbd>
+              </Button>
+              <Button variant="ghost" size="sm" onPress={() => show("clips")}>
+                <Activity />
+                Motion library
+                <ChevronRight />
+              </Button>
+            </div>
+          )}
         </aside>
       )}
       <section className="stage">
@@ -1111,7 +1199,9 @@ function App() {
                     label="Sculpt and paint weights"
                     active={editing}
                     disabled={!item.visible || !!busy}
-                    onPress={() => setBrush(editing ? "" : item.id)}
+                    onPress={() =>
+                      editing ? void closeBrush() : openBrush(item.id)
+                    }
                   >
                     <Paintbrush />
                   </Tool>
@@ -1119,7 +1209,10 @@ function App() {
                 {item && (
                   <Tool
                     label="Remove from wardrobe"
-                    onPress={() => show("remove")}
+                    onPress={() => {
+                      targetRemoval(item.id);
+                      show("remove");
+                    }}
                   >
                     <Trash2 />
                   </Tool>
@@ -1214,7 +1307,7 @@ function App() {
                   item={item}
                   view={view}
                   enabled={!busy && !panel}
-                  close={() => setBrush("")}
+                  close={(discard) => void closeBrush(discard)}
                   run={run}
                   profile={data?.profile}
                 />
@@ -1225,7 +1318,7 @@ function App() {
                   previewSpacing={separate}
                   view={view}
                   motion={!!data?.clip}
-                  brush={() => setBrush(item.id)}
+                  brush={() => openBrush(item.id)}
                   enabled={!busy && !panel}
                   item={item}
                   run={run}
@@ -1282,7 +1375,7 @@ function App() {
               body: "Change body",
               unreal: "Unreal Engine",
               clips: "Motion library",
-              workingCopy: "Use a lighter copy?",
+              workingCopy: "Choose import quality",
               discard: "Unsaved changes",
               remove: "Remove garment?",
             }[panel]
@@ -1324,11 +1417,69 @@ function App() {
                   Number(value).toLocaleString("en-US"),
                 )}
               </p>
-              <p>
-                Fine details may change. The wardrobe and its exports will use
-                the copy. Your original file stays untouched.
-              </p>
-              <div className="row">
+              <fieldset className="importDetail" disabled={!!busy}>
+                <legend>Geometry for your wardrobe and exports</legend>
+                {copyOffer.original && (
+                  <label>
+                    <input
+                      type="radio"
+                      name="mesh-detail"
+                      checked={!copyOffer.target}
+                      onChange={() => offerCopy({ ...copyOffer, target: 0 })}
+                    />
+                    <span>
+                      <strong>Full detail</strong>
+                      <small>
+                        Keep all triangles and original textures. Fitting and
+                        export may take longer and need more memory.
+                      </small>
+                    </span>
+                  </label>
+                )}
+                <label>
+                  <input
+                    type="radio"
+                    name="mesh-detail"
+                    checked={!!copyOffer.target}
+                    onChange={() => offerCopy({ ...copyOffer, target: 150000 })}
+                  />
+                  <span>
+                    <strong>Working copy</strong>
+                    <small>
+                      {copyOffer.geometry
+                        ? "Reduce triangle count for faster editing. Small details can change. Open edges may keep the count above the target."
+                        : "Keep the mesh and reduce texture resolution to fit in memory."}
+                    </small>
+                  </span>
+                </label>
+                {copyOffer.geometry && !!copyOffer.target && (
+                  <div
+                    className="row gap"
+                    role="group"
+                    aria-label="Target triangles"
+                  >
+                    {[50000, 150000, 250000].map((n) => (
+                      <Button
+                        key={n}
+                        size="sm"
+                        className="grow"
+                        aria-pressed={copyOffer.target === n}
+                        variant={
+                          copyOffer.target === n ? "primary" : "secondary"
+                        }
+                        onPress={() => offerCopy({ ...copyOffer, target: n })}
+                      >
+                        {n.toLocaleString("en-US")}
+                      </Button>
+                    ))}
+                  </div>
+                )}
+              </fieldset>
+              <small>
+                The source file stays untouched. Add it again to choose a
+                different resolution.
+              </small>
+              <div className="row gap">
                 <Button
                   isDisabled={!!busy}
                   variant="ghost"
@@ -1339,11 +1490,29 @@ function App() {
                 <Button
                   isDisabled={!!busy}
                   onPress={() => {
+                    const { path, target } = copyOffer;
                     show(null);
-                    void run({ type: "add", path: copyOffer.path, copy: true });
+                    void run({
+                      type: "add",
+                      path,
+                      copy: !!target,
+                      quality: target
+                        ? { mode: "copy", target }
+                        : { mode: "original" },
+                    });
                   }}
                 >
-                  <Copy size={15} /> Create working copy
+                  {copyOffer.target ? (
+                    <>
+                      <Copy size={15} />
+                      Create working copy
+                    </>
+                  ) : (
+                    <>
+                      <Box size={15} />
+                      Use full detail
+                    </>
+                  )}
                 </Button>
               </div>
             </>
@@ -1395,10 +1564,10 @@ function App() {
               </div>
             </>
           )}
-          {panel === "remove" && item && (
+          {panel === "remove" && victim && (
             <>
               <p>
-                Remove {item.name} from this wardrobe? The original file stays
+                Remove {victim.name} from this wardrobe? The original file stays
                 in place.
               </p>
               {affected.length > 0 && (
@@ -1412,7 +1581,7 @@ function App() {
               ))}
               <Button
                 variant="danger"
-                onPress={() => void run({ type: "remove", id: item.id })}
+                onPress={() => void run({ type: "remove", id: victim.id })}
               >
                 Remove
               </Button>
@@ -1505,27 +1674,13 @@ function App() {
               </Button>
             </div>
           )}
-          {panel === "clips" && (
-            <div className="stack">
-              {data?.clip && (
-                <Chip size="sm">
-                  Current · {data.clip.name} · {data.clip.frames} frames
-                </Chip>
-              )}
-              {data?.clips.map((c) => (
-                <Button
-                  key={c.path}
-                  variant="secondary"
-                  onPress={() => void run({ type: "motion", path: c.path })}
-                >
-                  <Activity />
-                  {c.name}
-                </Button>
-              ))}
-              <Button onPress={() => void choose("motion")}>
-                Open motion.json
-              </Button>
-            </div>
+          {panel === "clips" && data && (
+            <MotionLibrary
+              data={data}
+              busy={!!busy}
+              run={run}
+              open={() => void choose("motion")}
+            />
           )}
         </Dialog>
       )}

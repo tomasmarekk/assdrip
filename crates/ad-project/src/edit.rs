@@ -79,6 +79,8 @@ pub struct Layering {
     pub thickness_mm: u8,
     pub push_out: bool,
     pub tuck_in: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub under_collar: bool,
     pub outward: u8,
     pub inward: u8,
 }
@@ -89,6 +91,7 @@ impl Default for Layering {
             thickness_mm: 3,
             push_out: true,
             tuck_in: false,
+            under_collar: false,
             outward: 100,
             inward: 100,
         }
@@ -160,7 +163,7 @@ impl Layout {
     pub fn valid(&self, count: usize) -> bool {
         self.layering.valid()
             && self.finishes.values().all(|v| v.valid())
-            && self.reversed_faces.len() <= 250_000
+            && self.reversed_faces.len() <= 2_000_000
             && self.reversed_faces.windows(2).all(|p| p[0] < p[1])
             && self.body_mask.len() <= 32768
             && self
@@ -260,6 +263,39 @@ impl History {
             self.current = old;
         }
     }
+    pub fn can_step(&self, redo: bool) -> bool {
+        self.pending.is_none()
+            && if redo {
+                !self.redo.is_empty()
+            } else {
+                !self.undo.is_empty()
+            }
+    }
+
+    /// Keep a completely separate stack. Trimming a long brush session
+    /// must never consume the entry we need for Discard or the old redo.
+    pub fn start_group(&mut self) -> Self {
+        self.cancel();
+        let working = Self::new(self.current.clone(), self.revision);
+        std::mem::replace(self, working)
+    }
+    pub fn finish_group(&mut self, mut parent: Self, discard: bool) -> bool {
+        self.cancel();
+        let changed = self.current != parent.current;
+        parent.revision = self.revision;
+        if changed {
+            if discard {
+                parent.revision.0 += 1;
+            } else {
+                parent.begin();
+                parent.current = self.current.clone();
+                parent.commit();
+            }
+        }
+        *self = parent;
+        changed && !discard
+    }
+
     pub fn can_undo_mask(&self) -> bool {
         self.pending.is_none()
             && self
@@ -305,6 +341,41 @@ impl History {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bounded_group_cannot_undo_past_entry_and_preserves_outer_redo_on_discard() {
+        let mut h = History::new(Layout::new(1), Revision(0));
+        let set = |h: &mut History, gap: f64| {
+            h.begin();
+            h.current.gap_mm = gap;
+            h.commit();
+        };
+        set(&mut h, 6.);
+        set(&mut h, 8.);
+        h.undo();
+        let before = h.start_group();
+        assert!(!h.can_step(false) && !h.can_step(true));
+        h.undo();
+        assert_eq!(h.current.gap_mm, 6.);
+        for i in 0..110 {
+            set(&mut h, 7. + (i % 4) as f64);
+        }
+        let rev = h.revision;
+        assert!(!h.finish_group(before, true));
+        assert!(h.revision.0 > rev.0);
+        assert_eq!(h.current.gap_mm, 6.);
+        h.redo();
+        assert_eq!(h.current.gap_mm, 8.);
+        let before = h.start_group();
+        set(&mut h, 9.);
+        set(&mut h, 11.);
+        h.undo();
+        h.redo();
+        assert!(h.finish_group(before, false));
+        h.undo();
+        assert_eq!(h.current.gap_mm, 8.);
+        h.redo();
+        assert_eq!(h.current.gap_mm, 11.);
+    }
     #[test]
     fn one_undo_per_gesture_and_monotonic_revision() {
         let mut h = History::new(Layout::new(2), Revision(0));

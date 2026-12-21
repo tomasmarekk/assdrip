@@ -688,7 +688,15 @@ fn regularize_sleeves(
         if i % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
         }
-        samples.push(stencil(p - lo, scale, &mut keys));
+        // A sleeve can be only a few millimetres from a pocket in the
+        // source pose. Do not mix their local affine transforms.
+        let detached = (points[i].x - center).abs() > h * 0.117;
+        let group = if detached {
+            DVec3::Y * scale * 32.
+        } else {
+            DVec3::ZERO
+        };
+        samples.push(stencil(p - lo + group, scale, &mut keys));
     }
     let mut regions = vec![Region::default(); keys.len()];
     for (i, s) in samples.iter().enumerate() {

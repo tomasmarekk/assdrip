@@ -197,14 +197,10 @@ function fabricLinks(
   return { pairs: new Float32Array(pairs), joins: new Uint32Array(joins) };
 }
 
-function solveLinks(
-  pairs: Float32Array,
-  world: Float32Array,
-  stretch = 0,
-) {
+function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
   for (let i = 0; i < pairs.length; i += 5) {
-    const a = pairs[i],
-      b = pairs[i + 1];
+    const a = pairs[i] | 0,
+      b = pairs[i + 1] | 0;
     const x = world[a] - world[b],
       y = world[a + 1] - world[b + 1],
       z = world[a + 2] - world[b + 2];
@@ -393,7 +389,13 @@ export function fabricMotion(
       if (skirt) publish(skirt.shift);
       return;
     }
-    const steps = Math.max(1, Math.ceil(seconds * 90 - 1e-6));
+    // Bound catch-up work on dense scans. A slow frame must not cause
+    // progressively more substeps until the preview continually resets.
+    const dense = pairs.length > 300_000;
+    const steps = Math.min(
+      dense ? 3 : 9,
+      Math.max(1, Math.ceil(seconds * (dense ? 60 : 90) - 1e-6)),
+    );
     const dt = seconds / steps;
     const drag = Math.exp(-11 * dt);
     for (let s = 1; s <= steps; s++) {
@@ -409,7 +411,7 @@ export function fabricMotion(
           world[j] = anchor[j] + s * travel + relative + velocity[j] * dt;
         }
       }
-      for (let iteration = 0; iteration < 3; iteration++)
+      for (let iteration = 0; iteration < (dense ? 2 : 3); iteration++)
         solveLinks(pairs, world);
       for (const p of particles) {
         if (!mask[p / 3]) continue;
@@ -504,7 +506,30 @@ export function fabricMotion(
       result[dst + 2] = display[src + 2];
     }
   }
+  // Broadcast the corrected displacement across neighboring folds and
+  // duplicate panels without feeding collision energy into the next step.
+  function settleContacts() {
+    if (!grid) return;
+    for (const p of particles) {
+      const offset = rep[p / 3] * 3;
+      for (let j = 0; j < 3; j++) world[p + j] = result[offset + j];
+    }
+    grid.smooth(world, spread);
+    for (const p of particles) {
+      const limit = (0.105 * mask[p / 3]) / 255;
+      if (!limit) continue;
+      for (let j = p; j < p + 3; j++)
+        spread[j] = 0.35 * world[j] + 0.65 * spread[j];
+      const length = Math.sqrt(
+        spread[p] ** 2 + spread[p + 1] ** 2 + spread[p + 2] ** 2,
+      );
+      if (length > limit)
+        for (let j = p; j < p + 3; j++) spread[j] *= limit / length;
+    }
+    publish(spread);
+  }
   return {
+    settleContacts,
     advance,
     reset,
     result,
@@ -523,5 +548,397 @@ export function fabricMotion(
       result.byteLength +
       mask.byteLength +
       8 * render.length,
+  };
+}
+
+// A contact follows the *posed* layer underneath, including its painted
+// motion. Bind each moving point once in rest space so a fast step cannot
+// silently move the point through a thin, double-sided trouser panel.
+export type FabricLayer = {
+  bones?: readonly string[];
+  verts: Float32Array;
+  table: Float32Array;
+  stack?: ArrayLike<number>;
+  movement?: { result: Float32Array; mask: Uint8Array };
+  thickness: number;
+};
+
+// A hem can slide from one thigh to the other. The nearest point in the
+// bind pose stops being useful in that situation. Surround both moving
+// legs with horizontal sections of the actual inner garment. Restrict
+// this to layers spanning the hips so a belt cannot fill in a sleeve.
+function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
+  const names = lower.bones;
+  if (!names || !upper.movement) return;
+  const hip = names.findIndex((s) => s.toLowerCase() === "pelvis");
+  if (hip < 0) return;
+  const central = names.map((s) =>
+    /^(pelvis|spine_0[123]|thigh_.*[lr])$/i.test(s),
+  );
+  const inner = lower.verts,
+    outer = upper.verts;
+  const members: number[] = [];
+  const seen = new Set<number>();
+  let lo = Infinity,
+    hi = -Infinity,
+    minX = Infinity,
+    maxX = -Infinity,
+    minZ = Infinity,
+    maxZ = -Infinity;
+  // Thin, overlapping panels share samples. The expansion below includes
+  // a margin for the sampling error and vertex interpolation.
+  for (let i = 0; i < inner.length; i += 12) {
+    const start = inner[i + 8] * 2,
+      end = start + inner[i + 9] * 2;
+    let weight = 0;
+    for (let k = start; k < end; k += 2)
+      if (central[lower.table[k]]) weight += lower.table[k + 1];
+    if (weight < 0.24) continue;
+    const x = inner[i],
+      y = inner[i + 1],
+      z = inner[i + 2];
+    const key =
+      Math.floor(x / 0.009) * 1048576 +
+      Math.floor(y / 0.009) * 1024 +
+      Math.floor(z / 0.009);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    members.push(i / 12);
+    lo = Math.min(lo, y);
+    hi = Math.max(hi, y);
+    minX = Math.min(minX, x);
+    maxX = Math.max(maxX, x);
+    minZ = Math.min(minZ, z);
+    maxZ = Math.max(maxZ, z);
+  }
+  if (minX > -0.066 || maxX < 0.066 || maxZ - minZ < 0.14) return;
+  const { mask, result } = upper.movement;
+  const ids: number[] = [];
+  for (let i = 0; i < outer.length; i += 12) {
+    if (
+      mask[outer[i + 10]] &&
+      outer[i + 1] >= lo - 0.12 &&
+      outer[i + 1] <= hi + 0.12
+    )
+      ids.push(i / 12);
+  }
+  if (!ids.length) return;
+  const step = 0.012,
+    n = 24;
+  const dx = Float32Array.from({ length: n }, (_, i) =>
+    Math.cos((2 * Math.PI * i) / n),
+  );
+  const dz = Float32Array.from({ length: n }, (_, i) =>
+    Math.sin((2 * Math.PI * i) / n),
+  );
+  const hull = new Float32Array(256 * n);
+  const p = new Float32Array(3);
+  const samples = Int32Array.from(members),
+    moving = Int32Array.from(ids);
+  return (pose: Float32Array) => {
+    const origin =
+      pose[hip * 16 + 13] + 0.5 * (lo + hi) * pose[hip * 16 + 5] - 128 * step;
+    const extra = lower.movement?.result;
+    hull.fill(-Infinity);
+    for (const i of samples) {
+      skinPoint(inner, lower.table, pose, i, p, 0, 0, lower.stack);
+      const x = p[0] + (extra?.[3 * i] ?? 0),
+        z = p[2] + (extra?.[3 * i + 2] ?? 0);
+      const y = (p[1] + (extra?.[3 * i + 1] ?? 0) - origin) / step;
+      const row = Math.floor(y);
+      if (row < 1 || row >= 254) continue;
+      for (let d = 0; d < n; d++) {
+        // Allow for irregular sampling, diagonal triangles spanning
+        // adjacent rows and the seam relaxation after projection.
+        const h = x * dx[d] + z * dz[d] + gap + 0.01;
+        const k = row * n + d;
+        hull[k - n] = Math.max(hull[k - n], h - 0.004);
+        hull[k] = Math.max(hull[k], h);
+        hull[k + n] = Math.max(hull[k + n], h);
+        hull[k + 2 * n] = Math.max(hull[k + 2 * n], h - 0.004);
+      }
+    }
+    for (const i of moving) {
+      skinPoint(outer, upper.table, pose, i, p, 0, 0, upper.stack);
+      const j = 3 * i;
+      let depth = 0,
+        ax = 0,
+        az = 0,
+        travel = 1;
+      // Use a continuous outward direction for the whole panel rather
+      // than letting neighbors escape across opposite sides of a thigh.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const x = p[0] + result[j] * travel,
+          z = p[2] + result[j + 2] * travel;
+        const y = (p[1] + result[j + 1] * travel - origin) / step;
+        const row = Math.floor(y);
+        depth = 0;
+        if (row < 0 || row >= 255) break;
+        const t = y - row;
+        const start = row * n;
+        if (!Number.isFinite(hull[start]) || !Number.isFinite(hull[start + n]))
+          break;
+        const rx = p[0] - 0.5 * (hull[start] - hull[start + n / 2]);
+        const rz =
+          p[2] - 0.5 * (hull[start + n / 4] - hull[start + (3 * n) / 4]);
+        const length = Math.sqrt(rx * rx + rz * rz);
+        if (length < 1e-5) break;
+        ax = rx / length;
+        az = rz / length;
+        depth = Infinity;
+        for (let d = 0; d < n; d++) {
+          const k = start + d;
+          const h = hull[k] * (1 - t) + hull[k + n] * t;
+          const delta = h - x * dx[d] - z * dz[d];
+          if (delta <= 0) {
+            depth = 0;
+            break;
+          }
+          const speed = ax * dx[d] + az * dz[d];
+          if (speed > 0) depth = Math.min(depth, delta / speed);
+        }
+        // Resist downward travel into a raised leg before allowing an
+        // excessive sideways stretch, keeping momentum on free folds.
+        if (depth <= 0.016 || attempt) break;
+        travel = 0.016 / depth;
+      }
+      if (!depth && travel === 1) continue;
+      const ex = result[j] * travel + depth * ax,
+        ey = result[j + 1] * travel,
+        ez = result[j + 2] * travel + depth * az;
+      const limit = (0.105 * mask[outer[12 * i + 10]]) / 255;
+      if (ex * ex + ey * ey + ez * ez <= limit * limit) {
+        result[j] = ex;
+        result[j + 1] = ey;
+        result[j + 2] = ez;
+      } else {
+        // A knee can stand farther forward than the brush limit. Find
+        // the nearest reachable support plane above the knee as well.
+        // Prefer a small lift over pulling a point across the thigh.
+        let best = Infinity,
+          bx = 0,
+          by = 0,
+          bz = 0;
+        const budget = Math.floor(limit / step);
+        for (let l = 0; l <= budget; l++) {
+          const lift = l * step;
+          const y = (p[1] + lift - origin) / step;
+          const row = Math.floor(y),
+            t = y - row;
+          const k = row * n;
+          if (
+            row < 0 ||
+            row >= 255 ||
+            !Number.isFinite(hull[k]) ||
+            !Number.isFinite(hull[k + n])
+          )
+            break;
+          const allowed = Math.sqrt(Math.max(0, limit * limit - lift * lift));
+          for (let d = 0; d < n; d++) {
+            const cos = ax * dx[d] + az * dz[d];
+            if (cos < 0.45) continue;
+            const h = hull[k + d] * (1 - t) + hull[k + n + d] * t;
+            const distance = Math.max(0, h - p[0] * dx[d] - p[2] * dz[d]);
+            const need = Math.max(0, distance - allowed);
+            const score =
+              distance * distance +
+              lift * lift +
+              0.002 * (1 - cos) +
+              need * 0.55;
+            if (score < best) {
+              best = score;
+              const delta = Math.min(allowed, distance);
+              bx = delta * dx[d];
+              by = lift;
+              bz = delta * dz[d];
+            }
+          }
+        }
+        if (best < Infinity) {
+          result[j] = bx;
+          result[j + 1] = by;
+          result[j + 2] = bz;
+        }
+      }
+    }
+  };
+}
+
+export function fabricBarrier(upper: FabricLayer, lower: FabricLayer) {
+  const moving = upper.movement;
+  if (!moving) return;
+  const margin =
+    Math.max(0.002, (upper.thickness + lower.thickness) * 0.0005) + 0.001;
+  const wrap = hipBarrier(upper, lower, margin);
+  if (wrap) return wrap;
+  const inner = lower.verts,
+    outer = upper.verts;
+  const pitch = 0.035;
+  const cell = (x: number, y: number, z: number) =>
+    Math.floor(x / pitch) * 1048576 +
+    Math.floor(y / pitch) * 1024 +
+    Math.floor(z / pitch);
+  const x = (l: FabricLayer, i: number, k: number) =>
+    l.verts[i * 12 + k] + (l.stack?.[3 * i + k] ?? 0);
+  let minX = Infinity,
+    minY = Infinity,
+    minZ = Infinity,
+    maxX = -Infinity,
+    maxY = -Infinity,
+    maxZ = -Infinity;
+  for (let i = 0; i < outer.length / 12; i++)
+    if (moving.mask[outer[12 * i + 10]]) {
+      const a = x(upper, i, 0),
+        b = x(upper, i, 1),
+        c = x(upper, i, 2);
+      minX = Math.min(minX, a);
+      minY = Math.min(minY, b);
+      minZ = Math.min(minZ, c);
+      maxX = Math.max(maxX, a);
+      maxY = Math.max(maxY, b);
+      maxZ = Math.max(maxZ, c);
+    }
+  const grid = new Map<number, number>();
+  const links = new Int32Array(inner.length / 12);
+  const unique = new Set<number>();
+  for (let i = 0; i < links.length; i++) {
+    const a = x(lower, i, 0),
+      b = x(lower, i, 1),
+      c = x(lower, i, 2);
+    if (
+      a < minX - pitch ||
+      a > maxX + pitch ||
+      b < minY - pitch ||
+      b > maxY + pitch ||
+      c < minZ - pitch ||
+      c > maxZ + pitch
+    )
+      continue;
+    const id = cell(6 * a, 6 * b, 6 * c);
+    if (unique.has(id)) continue;
+    unique.add(id);
+    const key = cell(x(lower, i, 0), x(lower, i, 1), x(lower, i, 2));
+    links[i] = grid.get(key) ?? -1;
+    grid.set(key, i);
+  }
+  if (!grid.size) return;
+  const matches: number[] = [],
+    copies: number[] = [];
+  const particles = new Map<number, number>();
+  for (let i = 0; i < outer.length / 12; i++) {
+    const id = outer[12 * i + 10];
+    if (!moving.mask[id]) continue;
+    const prev = particles.get(id);
+    if (prev !== undefined) {
+      if (prev >= 0) copies.push(i, prev);
+      continue;
+    }
+    const a = x(upper, i, 0),
+      b = x(upper, i, 1),
+      c = x(upper, i, 2);
+    const key = cell(a, b, c);
+    let best = pitch * pitch,
+      j = -1;
+    for (let r = -1; r <= 1; r++)
+      for (let s = -1; s <= 1; s++)
+        for (let t = -1; t <= 1; t++) {
+          for (
+            let k = grid.get(key + r * 1048576 + s * 1024 + t) ?? -1;
+            k >= 0;
+            k = links[k]
+          ) {
+            const d =
+              (a - x(lower, k, 0)) ** 2 +
+              (b - x(lower, k, 1)) ** 2 +
+              (c - x(lower, k, 2)) ** 2;
+            if (d < best) {
+              best = d;
+              j = k;
+            }
+          }
+        }
+    particles.set(id, j < 0 ? -1 : i);
+    if (j < 0) continue;
+    const dx = a - x(lower, j, 0),
+      dy = b - x(lower, j, 1),
+      dz = c - x(lower, j, 2);
+    // Stabilize the direction on sparse panels. Use the rest separation
+    // to orient normals even on linings with inverted winding.
+    const nx = inner[j * 12 + 3],
+      ny = inner[j * 12 + 4],
+      nz = inner[j * 12 + 5];
+    const d = nx * dx + ny * dy + nz * dz;
+    const amount = Math.sqrt(best);
+    if (Math.abs(d) > amount * 0.32 && Math.abs(d) > 1e-6) {
+      const sign = Math.sign(d);
+      matches.push(i, j, nx * sign, ny * sign, nz * sign);
+    } else if (amount > 1e-6)
+      matches.push(i, j, dx / amount, dy / amount, dz / amount);
+    else matches.push(i, j, nx, ny, nz);
+  }
+  if (!matches.length) return;
+  const pairs = Float32Array.from(matches),
+    seams = Uint32Array.from(copies);
+  const point = new Float32Array(6),
+    gap = Math.max(0.002, (upper.thickness + lower.thickness) * 0.0005) + 0.001;
+  return (pose: Float32Array) => {
+    const extra = moving.result,
+      under = lower.movement?.result;
+    for (let k = 0; k < pairs.length; k += 5) {
+      const i = pairs[k],
+        j = pairs[k + 1];
+      skinPoint(outer, upper.table, pose, i, point, 0, 0, upper.stack);
+      skinPoint(inner, lower.table, pose, j, point, 3, 0, lower.stack);
+      let nx = 0,
+        ny = 0,
+        nz = 0;
+      const a = pairs[k + 2],
+        b = pairs[k + 3],
+        c = pairs[k + 4];
+      const start = inner[j * 12 + 8] * 2,
+        end = start + inner[j * 12 + 9] * 2;
+      if (start === end) {
+        nx = a;
+        ny = b;
+        nz = c;
+      }
+      for (let l = start; l < end; l += 2) {
+        const m = lower.table[l] * 16,
+          w = lower.table[l + 1];
+        nx += w * (a * pose[m] + b * pose[m + 4] + c * pose[m + 8]);
+        ny += w * (a * pose[m + 1] + b * pose[m + 5] + c * pose[m + 9]);
+        nz += w * (a * pose[m + 2] + b * pose[m + 6] + c * pose[m + 10]);
+      }
+      const inv = 1 / Math.max(1e-6, Math.sqrt(nx * nx + ny * ny + nz * nz));
+      nx *= inv;
+      ny *= inv;
+      nz *= inv;
+      const u = i * 3,
+        v = j * 3;
+      const dx = point[0] + extra[u] - point[3] - (under?.[v] ?? 0);
+      const dy = point[1] + extra[u + 1] - point[4] - (under?.[v + 1] ?? 0);
+      const dz = point[2] + extra[u + 2] - point[5] - (under?.[v + 2] ?? 0);
+      const penetration = gap - (dx * nx + dy * ny + dz * nz);
+      if (penetration <= 0) continue;
+      // Do not tether a coat to a leg that has moved entirely away.
+      const along = gap - penetration;
+      if (dx * dx + dy * dy + dz * dz - along * along > 0.105 * 0.105) continue;
+      const limit = (0.105 * moving.mask[outer[12 * i + 10]]) / 255;
+      const ex = extra[u] + nx * penetration,
+        ey = extra[u + 1] + ny * penetration,
+        ez = extra[u + 2] + nz * penetration;
+      const factor = Math.min(
+        1,
+        limit / Math.max(1e-8, Math.sqrt(ex * ex + ey * ey + ez * ez)),
+      );
+      extra[u] = ex * factor;
+      extra[u + 1] = ey * factor;
+      extra[u + 2] = ez * factor;
+    }
+    for (let k = 0; k < seams.length; k += 2) {
+      const u = seams[k] * 3,
+        v = seams[k + 1] * 3;
+      for (let a = 0; a < 3; a++) extra[u + a] = extra[v + a];
+    }
   };
 }

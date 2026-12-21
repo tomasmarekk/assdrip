@@ -145,8 +145,7 @@ test("an isolated contact survives smoothing across a loose panel", () => {
   assert.ok(touch[2] > 0.003);
   const before = touch.slice();
   body.pushOut(touch, 0);
-  for (let i = 0; i < 3; i++)
-    assert.ok(Math.abs(touch[i] - before[i]) < 1e-6);
+  for (let i = 0; i < 3; i++) assert.ok(Math.abs(touch[i] - before[i]) < 1e-6);
   assert.deepEqual([...motion.result.slice(0, 6)], new Array(6).fill(0));
 });
 
@@ -321,4 +320,111 @@ test("knees support a hem from inside and hands press it from outside as the act
   point[2] = 3.26;
   body.envelope(pose, 0)(point, 0, 1);
   assert.equal(point[2], Math.fround(3.26));
+});
+
+import { fabricBarrier } from "../src/movement.ts";
+test("fabric stays on the outer side of a moving inner layer through a fast step, without moving pins", () => {
+  const { pose } = setup();
+  const layer = (z, bone) => ({
+    verts: Float32Array.from([
+      0,
+      0,
+      z,
+      0,
+      0,
+      -1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      z,
+      0,
+      0,
+      -1,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0.01,
+      0,
+      z,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      1,
+      1,
+      0,
+    ]),
+    table: Float32Array.of(bone, 1),
+    movement: { mask: Uint8Array.of(255, 0), result: new Float32Array(9) },
+    thickness: 3,
+  });
+  const inner = layer(0, 0),
+    outer = layer(0.01, 1);
+  inner.stack = Float32Array.of(0, 0, 0.002, 0, 0, 0.002, 0, 0, 0.002);
+  const protect = fabricBarrier(outer, inner);
+  const skin = new Float32Array([...pose, ...pose]);
+  const extra = outer.movement.result;
+  for (let i = 0; i < 50; i++) {
+    skin[14] = 0.02 * Math.sin(i / 10);
+    inner.movement.result[2] = 0.003;
+    extra[2] = -0.04;
+    protect(skin);
+    assert.ok(0.01 + extra[2] >= skin[14] + 0.002 + 0.003 + 0.0039);
+    assert.equal(extra[2], extra[5]);
+    assert.equal(extra[8], 0);
+  }
+  extra[2] = 0.05;
+  protect(skin);
+  assert.ok(Math.abs(extra[2] - 0.05) < 1e-6);
+  assert.equal(fabricBarrier(outer, layer(0.2, 0)), undefined);
+});
+
+test("posed thigh sections protect a loose hem beyond the nearest rest point and respect brush limits", () => {
+  const { pose } = setup();
+  const skin = new Float32Array([...pose, ...pose]);
+  const vertex = (x, y, z, id) => [x, y, z, 0, 0, 1, 0, 0, 0, 1, id, 0];
+  const inner = {
+    bones: ["pelvis", "thigh_twist_01_l"],
+    verts: Float32Array.from(
+      [
+        [-0.13, -0.1],
+        [0.13, -0.1],
+        [-0.13, 0.1],
+        [0.13, 0.1],
+      ].flatMap(([x, z], i) => vertex(x, 0.85, z, i)),
+    ),
+    thickness: 3,
+    table: Float32Array.of(1, 1),
+  };
+  const mask = Uint8Array.of(255, 32, 0);
+  const result = new Float32Array(9);
+  const outer = {
+    verts: Float32Array.from(
+      [0, 1, 2].flatMap((id) => vertex(0, 0.85, 0.14, id)),
+    ),
+    table: Float32Array.of(0, 1),
+    thickness: 3,
+    movement: { mask, result },
+  };
+  const protect = fabricBarrier(outer, inner);
+  skin[30] = 0.06;
+  result[2] = -0.08;
+  protect(skin);
+  assert.ok(0.14 + result[2] > 0.16);
+  assert.ok(Math.hypot(...result.slice(3, 6)) <= (0.105 * 32) / 255 + 1e-6);
+  assert.deepEqual([...result.slice(6)], [0, 0, 0]);
+  skin[30] = 0;
+  result.fill(0);
+  protect(skin);
+  assert.ok(result.every((v) => v === 0));
 });

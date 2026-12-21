@@ -450,6 +450,8 @@ export async function makeMesh(
     live,
     highlight,
     table,
+    verts,
+    boneNames,
     movement,
     contacts,
     bytes,

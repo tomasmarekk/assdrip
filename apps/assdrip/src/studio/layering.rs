@@ -264,6 +264,74 @@ impl<'a> Obstacle<'a> {
     }
 }
 
+// Inside a collar the order reverses. Let only the collar near the
+// neck yield to the band. Do this before the ordinary inside-out pass
+// so a jacket outside both still sees the new shirt surface.
+fn fit_collar(
+    profile: &Profile,
+    layers: &[Layer],
+    meshes: &mut [Arc<Mesh>],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let Some(joint) = profile
+        .rig
+        .0
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
+    else {
+        return Ok(());
+    };
+    let neck = joint.bind.w_axis.truncate();
+    for outer in 1..layers.len() {
+        let tie = layers[outer].settings;
+        if !(tie.enabled && tie.under_collar && tie.push_out) {
+            continue;
+        }
+        let (below, above) = meshes.split_at_mut(outer);
+        let band = Surface::build(&above[0], stop).map_err(author::failure)?;
+        for (under, mesh) in layers.iter().zip(below) {
+            let shirt = under.settings;
+            if !shirt.enabled || shirt.outward == 0 || shirt.under_collar {
+                continue;
+            }
+            let mut field = Field::default();
+            for (i, &p) in mesh.positions.iter().enumerate() {
+                if i % 1024 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                let q = p - neck;
+                if !(-0.027..0.064).contains(&q.y)
+                    || q.length_squared() > 0.125 * 0.125
+                    || under.frozen.contains(&i)
+                {
+                    continue;
+                }
+                let radial = DVec3::new(q.x, 0., q.z);
+                let Some(dir) = radial.try_normalize() else {
+                    continue;
+                };
+                // Leave the opening for the knot and the shirt front.
+                let side = 1. - ((dir.z - 0.64) / 0.28).clamp(0., 1.);
+                let height = ((q.y + 0.027) / 0.022).clamp(0., 1.);
+                let pressure = side * height * f64::from(shirt.outward) / 100.;
+                if pressure > 0. {
+                    let distance = clearance(&band, p, dir, gap(shirt, tie)).min(0.018) * pressure;
+                    if distance > 0. {
+                        // Give the collar stand enough height to fold back
+                        // over the band rather than widening its neck opening.
+                        let lift = ((q.y + 0.016) / 0.032).clamp(0., 1.);
+                        let offset = dir * (distance * (1. - 0.65 * lift))
+                            + DVec3::Y * (0.017 * pressure * lift);
+                        field.push(p, offset.normalize_or_zero(), offset.length());
+                    }
+                }
+            }
+            field.apply(mesh, &under.frozen, stop)?;
+        }
+    }
+    Ok(())
+}
+
 fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<Arc<Mesh>>> {
     let mut meshes = layers.iter().map(|l| l.source.clone()).collect::<Vec<_>>();
     if layers.iter().filter(|l| l.settings.enabled).count() < 2 {
@@ -293,6 +361,7 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
             }
         }
     }
+    fit_collar(profile, layers, &mut meshes, stop)?;
     for inner in 0..meshes.len() - 1 {
         let base = layers[inner].settings;
         if !(base.enabled && base.push_out) {
@@ -306,6 +375,21 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
             if !top.enabled || top.outward == 0 {
                 continue;
             }
+            // The neck band runs beneath a folded collar. Fade the
+            // pressure from the layer below over the knot, leaving the
+            // hanging panel free to sit above shirt buttons.
+            let collar = top
+                .under_collar
+                .then(|| {
+                    profile
+                        .rig
+                        .0
+                        .iter()
+                        .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
+                })
+                .flatten()
+                .map(|b| b.bind.w_axis.y);
+            let before = collar.map(|_| mesh.clone());
             let locked = &layer.frozen;
             let power = f64::from(top.outward) / 100.;
             obstacle.displace(&body, mesh, layer, gap(base, top), power, stop)?;
@@ -342,6 +426,16 @@ fn solve(profile: &Profile, layers: &[Layer], stop: &AtomicBool) -> Result<Vec<A
                 }
                 field.apply(mesh, locked, stop)?;
             }
+            if let (Some(neck), Some(original)) = (collar, before) {
+                for (p, &q) in Arc::make_mut(&mut best)
+                    .positions
+                    .iter_mut()
+                    .zip(&original.positions)
+                {
+                    let t = ((neck - q.y - 0.032) / 0.045).clamp(0., 1.);
+                    *p = q.lerp(*p, t * t * (3. - 2. * t));
+                }
+            }
             *mesh = best;
         }
     }
@@ -359,7 +453,65 @@ pub(super) async fn layer_preview(
     state: tauri::State<'_, Studio>,
     pieces: Vec<(String, u64)>,
 ) -> std::result::Result<tauri::ipc::Response, String> {
-    let state = state.inner().clone();
+    preview(state.inner().clone(), pieces, None).await
+}
+
+// Preview positions come from the disposable setup mesh, in world space.
+// This is a read-only query. Never install browser coordinates in the wardrobe.
+#[derive(Deserialize)]
+struct SetupOrder {
+    id: String,
+    accessory: Option<accessory::Accessory>,
+    pieces: Vec<(String, u64)>,
+}
+fn unpack(bytes: &[u8]) -> std::result::Result<(SetupOrder, Vec<DVec3>), String> {
+    let length = bytes
+        .first_chunk::<4>()
+        .copied()
+        .map(u32::from_le_bytes)
+        .ok_or("Missing setup order.")? as usize;
+    if length > 64 * 1024 || length + 4 > bytes.len() {
+        return Err("Invalid setup order.".into());
+    }
+    let order: SetupOrder =
+        serde_json::from_slice(&bytes[4..4 + length]).map_err(|e| e.to_string())?;
+    let data = &bytes[4 + length..];
+    if data.is_empty() || data.len() > 24_000_000 || !data.len().is_multiple_of(12) {
+        return Err("Invalid setup point count.".into());
+    }
+    let mut points = Vec::with_capacity(data.len() / 12);
+    for v in data.chunks_exact(12) {
+        let coord = |i: usize| f64::from(f32::from_le_bytes(v[i..i + 4].try_into().unwrap()));
+        let p = DVec3::new(coord(0), coord(4), coord(8));
+        if !p.is_finite() || p.abs().max_element() > 1e6 {
+            return Err("Invalid setup position.".into());
+        }
+        points.push(p);
+    }
+    Ok((order, points))
+}
+#[tauri::command]
+pub(super) async fn setup_spacing(
+    state: tauri::State<'_, Studio>,
+    request: tauri::ipc::Request<'_>,
+) -> std::result::Result<tauri::ipc::Response, String> {
+    let tauri::ipc::InvokeBody::Raw(bytes) = request.body() else {
+        return Err("Missing setup positions.".into());
+    };
+    let (order, points) = unpack(bytes)?;
+    preview(
+        state.inner().clone(),
+        order.pieces,
+        Some((order.id, points, order.accessory)),
+    )
+    .await
+}
+
+async fn preview(
+    state: Studio,
+    pieces: Vec<(String, u64)>,
+    mut draft: Option<(String, Vec<DVec3>, Option<accessory::Accessory>)>,
+) -> std::result::Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (profile, layers) = {
             let ws = state
@@ -370,7 +522,11 @@ pub(super) async fn layer_preview(
             let current = w
                 .pieces
                 .iter()
-                .filter(|p| p.visible && p.edit().history.current.solved.is_some())
+                .filter(|p| {
+                    p.visible
+                        && (p.edit().history.current.solved.is_some()
+                            || draft.as_ref().is_some_and(|(id, ..)| p.id == *id))
+                })
                 .collect::<Vec<_>>();
             if current.len() != pieces.len()
                 || !current
@@ -383,9 +539,29 @@ pub(super) async fn layer_preview(
             let profile = w.profile.clone().ok_or("Select a character.")?;
             let layers = current
                 .into_iter()
-                .map(Layer::new)
+                .map(|p| {
+                    if !draft.as_ref().is_some_and(|(id, ..)| p.id == *id) {
+                        return Layer::new(p);
+                    }
+                    let (_, positions, spec) = draft.take().unwrap();
+                    let layout = &p.edit().history.current;
+                    let original = p.scene.garment().unwrap();
+                    if positions.len() != original.positions.len() {
+                        return Err(invalid("Setup geometry changed."));
+                    }
+                    let mut mesh = original.clone();
+                    mesh.positions = positions;
+                    Ok(Layer {
+                        source: Arc::new(mesh),
+                        frozen: layout.frozen.clone(),
+                        settings: spec.map_or(layout.layering, accessory::Accessory::settings),
+                    })
+                })
                 .collect::<Result<Vec<_>>>()
                 .map_err(|e| e.detail)?;
+            if draft.is_some() {
+                return Err("Garment is no longer visible.".into());
+            }
             (profile, layers)
         };
         let solved = solve(&profile, &layers, &state.stop).map_err(|e| e.detail)?;
@@ -406,6 +582,25 @@ pub(super) async fn layer_preview(
 mod tests {
     use super::*;
 
+    #[test]
+    fn setup_positions_are_finite_triples_with_a_bounded_order() {
+        let header = br#"{"id":"coat","pieces":[["shirt",2],["coat",3]]}"#;
+        let mut bytes = (header.len() as u32).to_le_bytes().to_vec();
+        bytes.extend_from_slice(header);
+        assert!(unpack(&bytes).is_err());
+        for v in [0.25f32, 1.25, -0.5] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let (order, points) = unpack(&bytes).unwrap();
+        assert_eq!(order.id, "coat");
+        assert_eq!(order.pieces[1].1, 3);
+        assert_eq!(points, [DVec3::new(0.25, 1.25, -0.5)]);
+        assert!(unpack(&bytes[..bytes.len() - 1]).is_err());
+        let index = bytes.len() - 4;
+        bytes[index..].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(unpack(&bytes).is_err());
+        assert!(unpack(&u32::MAX.to_le_bytes()).is_err());
+    }
     fn pair() -> Result<Wardrobe> {
         let dir =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");

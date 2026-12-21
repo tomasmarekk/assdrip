@@ -2,6 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
 import { selectionFor, switchZone, dressHem, suggest } from "../src/zones.ts";
+test("single shoe targets the wearer's foot while prebuilt pairs keep both", () => {
+  assert.deepEqual([...selectionFor("Shoes", "right")], [-11, -12]);
+  assert.deepEqual([...selectionFor("Boots", "left")], [10, 11, 12]);
+  assert.equal(selectionFor("Shoes", "pair").size, 4);
+  assert.deepEqual(selectionFor("Shirt", "left"), selectionFor("Shirt"));
+});
 test("hem follows lowest selected area and mirror is optional", () => {
   const initial = selectionFor("Dress");
   assert.equal(dressHem(initial, "Dress", false), 0.226);
@@ -63,4 +69,23 @@ test("fit uses the chosen cut, sleeve length and trouser legs", () => {
     0.075,
   );
   assert.equal(patternFor(selectionFor("Hat"), "Hat", false), null);
+});
+
+test("outfit pieces select the appropriate fitter, including side-facing formal shirts", () => {
+  for (const [file, kind] of [
+    ["03_Shirt", "Shirt"],
+    ["02_Jacket", "Jacket"],
+    ["05_Tie", "Tie"],
+    ["06_Fedora", "Hat"],
+    ["07_Oxford", "Shoes"],
+    ["04_Trousers", "Pants"],
+    ["T-shirt", "Top"],
+  ]) {
+    assert.equal(initialStyle(file), kind);
+    assert.ok(selectionFor(kind).size);
+  }
+  assert.equal(
+    patternFor(selectionFor("Shirt"), "Shirt", false).cut,
+    "sleeves",
+  );
 });

@@ -664,6 +664,7 @@ mod tests {
         let state = ws.apply(
             Action::Add {
                 copy: false,
+                quality: None,
                 path: get("ASSDRIP_QA_GARMENT")?.into(),
             },
             &stop,
@@ -925,6 +926,7 @@ mod tests {
         if let Some(path) = accessory {
             run(Action::Add {
                 copy: false,
+                quality: None,
                 path: path.into(),
             })?;
         }

@@ -84,6 +84,8 @@ export const zones = [
 export const presets: Record<string, number[]> = {
   Dress: [1, 2, 3, 4, 8, 9],
   Top: [2, 3],
+  Shirt: [2, 3, 4, 5, 6],
+  Tie: [1, 2, 3],
   Jacket: [2, 3, 4, 5, 6],
   Vest: [2, 3, 4],
   Skirt: [4, 8, 9],
@@ -97,8 +99,13 @@ export const presets: Record<string, number[]> = {
 };
 export const keysFor = (index: number) =>
   index < 5 ? [index] : [index, -index];
-export const selectionFor = (preset: string) =>
-  new Set(presets[preset].flatMap(keysFor));
+export type Foot = "left" | "right" | "pair";
+export function selectionFor(preset: string, side: Foot = "pair") {
+  const keys = presets[preset].flatMap(keysFor);
+  if ((preset === "Boots" || preset === "Shoes") && side !== "pair")
+    return new Set(keys.filter((id) => (side === "left" ? id > 0 : id < 0)));
+  return new Set(keys);
+}
 export function switchZone(
   selection: Set<number>,
   id: number,
@@ -197,6 +204,13 @@ export function initialStyle(name: string, flared = false) {
   if (/\b(jacket|blazer|sweater|coat|hoodie|long sleeve)\b/.test(hint))
     return "Jacket";
   if (/\b(skirt|miniskirt)\b/.test(hint)) return "Skirt";
+  if (/\b(necktie|tie|cravat)\b/.test(hint)) return "Tie";
+  if (/\b(oxfords?|shoes?|sneakers?|trainers?|loafers?)\b/.test(hint))
+    return "Shoes";
+  if (/\bboots?\b/.test(hint)) return "Boots";
+  if (/\b(fedora|cap|hat|trilby|beanie)\b/.test(hint)) return "Hat";
+  if (/\b(shirt|blouse)\b/.test(hint) && !/\bt shirt\b/.test(hint))
+    return "Shirt";
   if (flared || /\b(dress|gown)\b/.test(hint)) return "Dress";
   return (
     ["Boots", "Shoes", "Gloves", "Hat", "Vest", "Belt"].find((k) =>
@@ -227,7 +241,7 @@ export function patternFor(
   if (kind === "Skirt" && selection.has(4) && low < 0.45)
     return { cut: "skirt", turns, low: Math.max(low, 0.03), high, cuff: 0.58 };
   if (
-    ["Top", "Jacket", "Vest"].includes(kind) &&
+    ["Top", "Shirt", "Jacket", "Vest"].includes(kind) &&
     selection.has(2) &&
     selection.has(3)
   ) {

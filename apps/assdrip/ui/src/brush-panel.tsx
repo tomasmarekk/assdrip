@@ -7,6 +7,8 @@ import {
   Input,
 } from "@heroui/react";
 import {
+  Undo2,
+  Redo2,
   Move,
   ArrowUpFromLine,
   ArrowDownToLine,
@@ -85,7 +87,7 @@ export function BrushPanel({
   view?: Viewport;
   enabled: boolean;
   run: (a: Action) => void;
-  close: () => void;
+  close: (discard?: boolean) => void;
 }) {
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
@@ -186,8 +188,36 @@ export function BrushPanel({
     <div className="section stack">
       <div className="row between">
         <h3>{item.name}</h3>
-        <Button size="sm" variant="tertiary" onPress={close}>
+        <Button size="sm" variant="tertiary" onPress={() => close()}>
           Done
+        </Button>
+      </div>
+      <div className="row brushHistory">
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!enabled || !item.canUndo}
+          onPress={() => run({ type: "history", id: item.id, redo: false })}
+        >
+          <Undo2 />
+          Undo
+        </Button>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!enabled || !item.canRedo}
+          onPress={() => run({ type: "history", id: item.id, redo: true })}
+        >
+          <Redo2 />
+          Redo
+        </Button>
+        <Button
+          size="sm"
+          variant="ghost"
+          isDisabled={!enabled}
+          onPress={() => close(true)}
+        >
+          Discard
         </Button>
       </div>
       <div className="row gap">
