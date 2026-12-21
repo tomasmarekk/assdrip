@@ -250,7 +250,20 @@ impl Surface<'_> {
     /// Strict crossings only, using the existing BVH. Each face of the other
     /// mesh appears once even when it cuts through multiple folds.
     pub fn crossed_faces(&self, other: &Mesh, stop: &AtomicBool) -> Result<Vec<FaceId>> {
+        self.crossed_faces_at(other, &other.positions, stop)
+    }
+
+    /// Check a placement without cloning the source's corners, UVs and weights.
+    pub fn crossed_faces_at(
+        &self,
+        other: &Mesh,
+        points: &[DVec3],
+        stop: &AtomicBool,
+    ) -> Result<Vec<FaceId>> {
         check(stop)?;
+        if points.len() != other.positions.len() {
+            return Err(Failure::InvalidInput);
+        }
         let mut found = Vec::new();
         let mut stack = Vec::new();
         let mut visited = 0;
@@ -263,7 +276,7 @@ impl Surface<'_> {
             {
                 return Err(Failure::InvalidInput);
             }
-            let tri = triangle(face, &other.positions);
+            let tri = triangle(face, points);
             if tri.iter().any(|p| !p.is_finite()) {
                 return Err(Failure::InvalidInput);
             }
@@ -361,10 +374,11 @@ impl Surface<'_> {
             }
             boxes.push(Bounds::new(tri));
         }
-        for i in (0..self.nodes.len()).rev() {
-            let node = &self.nodes[i];
+        let nodes = self.nodes.to_mut();
+        for i in (0..nodes.len()).rev() {
+            let node = &nodes[i];
             let bounds = if let Some((l, r)) = node.children {
-                let (l, r) = (&self.nodes[l], &self.nodes[r]);
+                let (l, r) = (&nodes[l], &nodes[r]);
                 Bounds(l.low.min(r.low), l.high.max(r.high))
             } else {
                 let mut bbox = boxes[self.order[node.range.start]];
@@ -374,8 +388,8 @@ impl Surface<'_> {
                 }
                 bbox
             };
-            self.nodes[i].low = bounds.0;
-            self.nodes[i].high = bounds.1;
+            nodes[i].low = bounds.0;
+            nodes[i].high = bounds.1;
         }
         self.points = std::borrow::Cow::Owned(points);
         Ok(boxes)
@@ -753,6 +767,46 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn cached_surface_retains_bind_pose_across_independent_edits() {
+        let stop = AtomicBool::new(false);
+        let reference = std::sync::Arc::new(mesh([ZERO, X, Y]));
+        let index = crate::StaticSurface::build(reference, |m| m, &stop).unwrap();
+        let other = mesh([ZERO, X, Y].map(|p| p + Z));
+        let crossing = [0.2 * X + 0.2 * Y - Z, 0.2 * X + 0.2 * Y + Z, Y + Z];
+        let mut pose = index.view();
+        assert_eq!(
+            pose.crossed_faces_at(&other, &crossing, &stop).unwrap(),
+            [FaceId(0)]
+        );
+        assert!(pose.crossed_faces(&other, &stop).unwrap().is_empty());
+        assert!(
+            pose.crossed_faces_at(&other, &crossing[..2], &stop)
+                .is_err()
+        );
+        pose.set_pose([ZERO, X, Y].map(|p| p + Z * 2.).to_vec(), &stop)
+            .unwrap();
+        assert!(
+            pose.crossed_faces_at(&other, &crossing, &stop)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            index
+                .view()
+                .crossed_faces_at(&other, &crossing, &stop)
+                .unwrap(),
+            [FaceId(0)]
+        );
+        assert_eq!(index.view().nearest(Z).point, ZERO);
+        assert!(
+            index
+                .view()
+                .crossed_faces(&other, &AtomicBool::new(true))
+                .is_err()
+        );
+    }
+
     #[test]
     fn nearby_candidates_follow_the_refitted_pose_and_query_radius() {
         let stop = AtomicBool::new(false);

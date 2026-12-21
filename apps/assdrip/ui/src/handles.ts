@@ -6,7 +6,7 @@ import {
   placementMatrix,
   validPlacement,
   readPivot,
-} from "./placement";
+} from "./placement.ts";
 
 export function handles(
   canvas: HTMLCanvasElement,
@@ -18,6 +18,7 @@ export function handles(
   preview: (p: Placement) => void,
   commit: (p: Placement) => void,
   redraw: () => void,
+  hitGarment: (e: PointerEvent) => boolean,
 ) {
   const inverse = placementMatrix(initial).invert();
   const anchor = mesh.geometry
@@ -25,8 +26,8 @@ export function handles(
     .applyMatrix4(inverse);
   const pivot = new T.Object3D();
   const control = new TransformControls(camera, canvas);
-  // Only a hit on an actual handle should capture the pointer. All other
-  // gestures go to OrbitControls or selection, including right-button pan.
+  // Capture handles and deliberate surface drags only. Let OrbitControls
+  // keep the background, Alt+drag, right-button pan and touch navigation.
   control.disconnect();
   canvas.style.touchAction = "none";
   const helper = control.getHelper();
@@ -86,13 +87,26 @@ export function handles(
       origin.set(e.clientX, e.clientY);
       scaleStart.copy(pivot.scale);
     }
+    // The centre translation handle already implements a camera-facing
+    // plane. Extend it to visible pixels of this garment, behind the handles.
+    if (
+      !control.axis &&
+      mode === "translate" &&
+      e.pointerType !== "touch" &&
+      hitGarment(e)
+    )
+      control.axis = "XYZ";
     if (!control.axis) return;
+    // A quick press can follow hover before the next render. Reorient the
+    // picking plane now so the first move starts on the selected axis.
+    helper.updateMatrixWorld(true);
     e.stopImmediatePropagation();
     canvas.setPointerCapture(e.pointerId);
     start = value;
     changed = false;
     active = e.pointerId;
     control.pointerDown(hit);
+    canvas.style.cursor = "grabbing";
   }
   function move(e: PointerEvent) {
     if (active === undefined) {
@@ -140,6 +154,7 @@ export function handles(
     const id = active;
     active = undefined;
     control.pointerUp(null);
+    canvas.style.removeProperty("cursor");
     if (canvas.hasPointerCapture(id)) canvas.releasePointerCapture(id);
     if (cancel || !changed) {
       update(start);

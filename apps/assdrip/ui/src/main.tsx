@@ -1031,7 +1031,7 @@ function App() {
         )}
         {!panel && <div className="overlay">{status}</div>}
         <div className="viewLabel">
-          {mask
+          {mask || fitting || (item && !item.fit && !editing && !isolated)
             ? "Alt + drag to orbit · Scroll to zoom · Right drag to pan"
             : isolated
               ? "Isolated · Esc to return"

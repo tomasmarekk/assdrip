@@ -63,6 +63,41 @@ function Option({
   );
 }
 
+function Clearance({
+  ease,
+  allow,
+}: {
+  ease: number;
+  allow: (v: number) => void;
+}) {
+  return (
+    <div className="fitEase" aria-label="Fabric clearance" role="group">
+      {(
+        [
+          [3, "Fitted"],
+          [8, "Regular"],
+          [16, "Relaxed"],
+        ] as const
+      ).map(([v, label]) => (
+        <Tooltip key={v} delay={250}>
+          <Button
+            size="sm"
+            aria-pressed={ease === v}
+            onPress={() => allow(v)}
+            variant={ease === v ? "primary" : "secondary"}
+          >
+            {label}
+          </Button>
+          <Tooltip.Content className="tip">
+            Aim for {v} mm of space from the body. Seams, folds and the hem can
+            sit farther away.
+          </Tooltip.Content>
+        </Tooltip>
+      ))}
+    </div>
+  );
+}
+
 const silhouettes: Record<string, string> = {
   Dress:
     "M9 3Q12 6 15 3L17 4 15 9Q14 11 20 20Q12 23 4 20Q10 11 9 9L7 4Z M9 10H15",
@@ -196,13 +231,17 @@ export function Fitting({
   }, [view, item.id]);
   const [pattern, received] = useState<{
     key: string;
-    points?: Float32Array;
-    error?: string;
+    shape: string;
+    points: Float32Array;
   }>();
+  const [failed, fail] = useState<{ key: string; error: string }>();
   const hem = dressHem(selection, kind, keep);
   const cut = patternFor(selection, kind, keep, matchRise, turns);
+  const shape = JSON.stringify({ revision: item.revision, hem, pattern: cut });
   const key =
-    hem === null && !cut ? null : JSON.stringify({ hem, pattern: cut, ease });
+    hem === null && !cut
+      ? null
+      : JSON.stringify({ revision: item.revision, hem, pattern: cut, ease });
   const isolated = step === 0;
   const memo = useRef(new Map<string, Float32Array>());
   const base = useRef(item.placement);
@@ -210,15 +249,20 @@ export function Fitting({
     undo = useRef<Placement[]>([]);
   const tool = useRef<ReturnType<Viewport["manipulate"]>>(undefined);
   const prev = useRef(item.placement);
+  // A clearance change keeps the same coordinate system. Continue showing
+  // the last compatible registration while the replacement is being solved.
   const points =
-    key !== null && pattern?.key === key ? pattern.points : undefined;
-  const error =
-    key !== null && pattern?.key === key ? pattern.error : undefined;
+    key !== null && pattern?.shape === shape ? pattern.points : undefined;
+  const error = key !== null && failed?.key === key ? failed.error : undefined;
+  const session = useRef<string>(undefined);
+  const scope = points
+    ? shape
+    : JSON.stringify([item.revision, keep, ...selection]);
   useLayoutEffect(() => {
     if (contact && step === 2 && automatic && !busy && points)
       return view.liveContact(item.id);
   }, [contact, step, automatic, busy, view, item.id, points]);
-  const pending = key !== null && !points && !error;
+  const pending = key !== null && pattern?.key !== key && !error;
   const ready =
     !!selection.size &&
     !pending &&
@@ -252,12 +296,25 @@ export function Fitting({
   );
   useEffect(() => {
     if (key === null) return;
+    fail(undefined);
     const known = memo.current.get(key);
-    if (known) {
-      received({ key, points: known });
-      return;
+    let current = true,
+      frame = 0;
+    function accept(points: Float32Array) {
+      if (!current || !key) return;
+      if (tool.current?.dragging()) {
+        frame = requestAnimationFrame(() => accept(points));
+        return;
+      }
+      received({ key, shape, points });
     }
-    let current = true;
+    if (known) {
+      accept(known);
+      return () => {
+        current = false;
+        cancelAnimationFrame(frame);
+      };
+    }
     const timer = setTimeout(
       () =>
         void invoke<ArrayBuffer>("dress_preview", {
@@ -271,10 +328,10 @@ export function Fitting({
             if (memo.current.size >= 4)
               memo.current.delete(memo.current.keys().next().value!);
             memo.current.set(key, points);
-            received({ key, points });
+            accept(points);
           },
           (e) => {
-            if (current) received({ key, error: String(e) });
+            if (current) fail({ key, error: String(e) });
           },
         ),
       60,
@@ -282,11 +339,14 @@ export function Fitting({
     return () => {
       current = false;
       clearTimeout(timer);
+      cancelAnimationFrame(frame);
     };
-  }, [key, item.id, item.revision]);
+  }, [key, shape, item.id, item.revision]);
   useLayoutEffect(() => {
     if (isolated) return;
     const restore = points ? view.pattern(item.id, points) : undefined;
+    if (session.current === scope) return restore;
+    session.current = scope;
     const p = points ? identity : view.placementFor(item.id, selection, keep);
     stack.current = [];
     undo.current = [];
@@ -294,7 +354,7 @@ export function Fitting({
     set(p);
     read(undefined);
     return restore;
-  }, [item.id, view, selection, points, keep, isolated]);
+  }, [scope, item.id, view, selection, points, keep, isolated]);
   useLayoutEffect(() => {
     if (isolated) return;
     if (step === 1 || busy) {
@@ -323,8 +383,8 @@ export function Fitting({
   }, [placement]);
   useEffect(() => {
     report("");
-    if (!key || !points || busy || isolated) return;
-    if (step !== 2 || !automatic || placement === identity) {
+    if (!key || !points || busy || isolated || pending || error) return;
+    if (!automatic || placement === identity) {
       view.refitted(item.id, points, identity);
       return;
     }
@@ -358,7 +418,7 @@ export function Fitting({
       })
         .then((data) => show(new Float32Array(data)))
         .catch((e) => show(points, String(e)));
-    }, 90);
+    }, 42);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -369,7 +429,8 @@ export function Fitting({
     points,
     placement,
     automatic,
-    step,
+    pending,
+    error,
     isolated,
     busy,
     view,
@@ -440,7 +501,7 @@ export function Fitting({
               [
                 "Rotate and inspect the source before fitting it to your character.",
                 "Pick a style, then select the areas it covers.",
-                "Drag the handles directly on the garment. One click fits the shape and adds animation weights.",
+                "Adjust the garment in the viewport. Fit & wear adds animation weights.",
               ][step]
             }
           </p>
@@ -476,36 +537,7 @@ export function Fitting({
           </>
         ) : step === 1 ? (
           <div className="section">
-            {key !== null && (
-              <div
-                className="fitEase"
-                aria-label="Fabric clearance"
-                role="group"
-              >
-                {(
-                  [
-                    [3, "Fitted"],
-                    [8, "Regular"],
-                    [16, "Relaxed"],
-                  ] as const
-                ).map(([v, label]) => (
-                  <Tooltip key={v} delay={250}>
-                    <Button
-                      size="sm"
-                      aria-pressed={ease === v}
-                      onPress={() => allow(v)}
-                      variant={ease === v ? "primary" : "secondary"}
-                    >
-                      {label}
-                    </Button>
-                    <Tooltip.Content className="tip">
-                      Aim for {v} mm of space from the body. Seams, folds and
-                      the hem can sit farther away.
-                    </Tooltip.Content>
-                  </Tooltip>
-                ))}
-              </div>
-            )}
+            {key !== null && <Clearance ease={ease} allow={allow} />}
             <div className="areaGrid">
               <Areas
                 selection={selection}
@@ -635,27 +667,36 @@ export function Fitting({
               </div>
               <p>
                 {mode === "translate"
-                  ? "W · Drag an arrow to move. Hold Shift for 10 mm steps."
+                  ? "Drag the garment to move it freely, or an arrow for one axis. Shift snaps to 10 mm."
                   : mode === "rotate"
                     ? "E · Drag a ring. Hold Shift for 15° steps."
                     : "R · Drag the centre to resize evenly, or a box for one axis."}
               </p>
               {points && (
                 <div className="autoFit">
+                  <div className="row between">
+                    <Label>Body clearance</Label>
+                    <small>{ease} mm</small>
+                  </div>
+                  <Clearance ease={ease} allow={allow} />
                   <Option
                     label="Follow body while moving"
                     checked={automatic}
                     change={setAutomatic}
                   />
-                  <small role="status">
-                    {automatic
-                      ? status ||
-                        (contact
-                          ? "Small moves follow the surface. Release to refine."
-                          : contact === false
-                            ? "Live surface unavailable. Release to refit."
-                            : "Preparing live surface…")
-                      : "Preview placement only until Fit & wear."}
+                  <small role={error ? "alert" : "status"}>
+                    {error
+                      ? error
+                      : pending
+                        ? "Updating clearance… Your placement is kept."
+                        : automatic
+                          ? status ||
+                            (contact
+                              ? "Small moves follow the surface. Release to refine."
+                              : contact === false
+                                ? "Live surface unavailable. Release to refit."
+                                : "Preparing live surface…")
+                          : "Preview placement only until Fit & wear."}
                   </small>
                 </div>
               )}

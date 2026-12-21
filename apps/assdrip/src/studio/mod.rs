@@ -37,6 +37,7 @@ fn invalid(message: impl ToString) -> Error {
 // Keep the full precision solution inside Rust. A preview from a different
 // project, source mesh, body, revision or placement must never be accepted.
 struct CachedFit {
+    basis: Option<Arc<contour::PlacementBasis>>,
     placement: Placement,
     source: std::sync::Weak<ad_import::Draft>,
     body: std::sync::Weak<Profile>,
@@ -1108,7 +1109,7 @@ async fn dress_preview(
                 .registered
                 .as_ref()
                 .filter(|fit| fit.matches(piece, hem, pattern, gap, &Placement::default()))
-                .map(|fit| fit.points.clone());
+                .map(|fit| (fit.points.clone(), fit.basis.clone()));
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
                 g.draft.clone(),
@@ -1116,22 +1117,8 @@ async fn dress_preview(
                 registered,
             )
         };
-        let points = if let Some(mut points) = registered {
-            contour::reposition(&profile, &source.mesh, &mut points, &placement, &stop)
-                .map(|()| points)
-        } else {
-            match (hem, pattern) {
-                (Some(hem), None) => {
-                    dress::preview(&profile, &source.mesh, gap, hem, &placement, &stop)
-                }
-                (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &placement, &stop),
-                _ => Err(invalid("Choose one garment style.")),
-            }
-        }
-        .map_err(|e| e.detail)?;
-        let response = tauri::ipc::Response::new(encode_points(&points));
-        let mut ws = current.lock().map_err(|_| "Restart the editor.")?;
-        let cache = CachedFit {
+        let cache = |placement, points, basis| CachedFit {
+            basis,
             placement,
             source: Arc::downgrade(&source),
             body: Arc::downgrade(&profile),
@@ -1141,6 +1128,51 @@ async fn dress_preview(
             gap,
             points,
         };
+        let origin = Placement::default();
+        // Revisiting a preset retained in the UI can miss the Rust cache
+        // even on a translated request. Always begin at rest.
+        let mut new_base = None;
+        let (mut points, basis) = if let Some(existing) = registered {
+            existing
+        } else {
+            let points = match (hem, pattern) {
+                (Some(hem), None) => {
+                    dress::preview(&profile, &source.mesh, gap, hem, &origin, &stop)
+                }
+                (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &origin, &stop),
+                _ => Err(invalid("Choose one garment style.")),
+            }
+            .map_err(|e| e.detail)?;
+            // Bound retained interpolation data on dense imports. The
+            // uncached path computes the same projection on demand.
+            let basis = if points.len() <= 150_000 {
+                Some(Arc::new(
+                    contour::PlacementBasis::prepare(profile.clone(), &points, &stop)
+                        .map_err(|e| e.detail)?,
+                ))
+            } else {
+                None
+            };
+            if placement != origin {
+                new_base = Some(cache(origin, points.clone(), basis.clone()));
+            }
+            (points, basis)
+        };
+        if placement != origin {
+            if let Some(basis) = &basis {
+                basis.apply(&source.mesh, &mut points, &placement, &stop)
+            } else {
+                contour::reposition(&profile, &source.mesh, &mut points, &placement, &stop)
+            }
+            .map_err(|e| e.detail)?;
+        }
+        let response = tauri::ipc::Response::new(encode_points(&points));
+        let cache = cache(
+            placement,
+            points,
+            if placement == origin { basis } else { None },
+        );
+        let mut ws = current.lock().map_err(|_| "Restart the editor.")?;
         if stop.load(Ordering::Relaxed)
             || !ws
                 .wardrobe
@@ -1152,6 +1184,9 @@ async fn dress_preview(
         if placement == Placement::default() {
             ws.registered = Some(cache);
         } else {
+            if let Some(base) = new_base {
+                ws.registered = Some(base);
+            }
             ws.fitted = Some(cache);
         }
         Ok(response)
@@ -1920,6 +1955,7 @@ mod interaction_tests {
                 )?;
             }
             let cache = CachedFit {
+                basis: None,
                 placement: Placement::default(),
                 revision: 0,
                 body: Arc::downgrade(&profile),
@@ -2479,6 +2515,7 @@ mod interaction_tests {
         let preview = dress::preview(profile, &source.mesh, 0.003, 0.226, &delta, &stop)?;
         std::fs::write(output.join("adjusted.bin"), encode_points(&preview))?;
         let cache = CachedFit {
+            basis: None,
             body: Arc::downgrade(profile),
             source: Arc::downgrade(source),
             revision: piece.edit().history.revision.0,

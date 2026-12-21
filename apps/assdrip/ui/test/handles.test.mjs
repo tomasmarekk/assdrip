@@ -1,0 +1,118 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import * as T from "three";
+import { handles } from "../src/handles.ts";
+
+function fixture(t, mode = "translate") {
+  const scene = new T.Scene();
+  const camera = new T.PerspectiveCamera(45, 1, 0.01, 50);
+  camera.position.set(0, 0, 3);
+  camera.updateMatrixWorld();
+  const geometry = new T.BoxGeometry();
+  geometry.computeBoundingBox();
+  const mesh = new T.Mesh(geometry);
+  scene.add(mesh);
+  const win = new EventTarget();
+  let captured;
+  const canvas = Object.assign(new EventTarget(), {
+    clientWidth: 600,
+    clientHeight: 600,
+    style: {
+      removeProperty(property) {
+        delete this[property];
+      },
+    },
+    getBoundingClientRect: () => ({ width: 600, height: 600, top: 0, left: 0 }),
+    setPointerCapture(id) {
+      captured = id;
+    },
+    hasPointerCapture(id) {
+      return captured === id;
+    },
+    releasePointerCapture() {
+      captured = undefined;
+    },
+  });
+  const initial = { translation_mm: [0, 0, 0], degrees: [0, 0, 0], scale: 1 };
+  const calls = [];
+  globalThis.window = win;
+  globalThis.requestAnimationFrame = () => 1;
+  globalThis.cancelAnimationFrame = () => {};
+  const tool = handles(
+    canvas,
+    scene,
+    camera,
+    mesh,
+    initial,
+    mode,
+    () => {},
+    (p) => calls.push(p),
+    () => {},
+    (e) => e.clientX >= 400,
+  );
+  scene.updateMatrixWorld(true);
+  t.after(() => {
+    tool.dispose();
+    delete globalThis.window;
+    delete globalThis.requestAnimationFrame;
+    delete globalThis.cancelAnimationFrame;
+  });
+  function fire(type, updates = {}) {
+    const event = Object.assign(new Event(type, { cancelable: true }), {
+      clientX: 420,
+      clientY: 440,
+      pointerId: 1,
+      isPrimary: true,
+      pointerType: "mouse",
+      button: type === "pointermove" ? -1 : 0,
+      ...updates,
+    });
+    (type === "keydown" ? win : canvas).dispatchEvent(event);
+    return event;
+  }
+  return { tool, canvas, mesh, fire, calls };
+}
+
+test("grabbing visible cloth moves in the view plane and commits only on release", (t) => {
+  const { tool, canvas, mesh, fire, calls } = fixture(t);
+  fire("pointerdown");
+  assert.ok(tool.dragging());
+  assert.equal(canvas.hasPointerCapture(1), true);
+  fire("pointermove", { clientX: 440, clientY: 430 });
+  assert.equal(calls.length, 0);
+  assert.ok(mesh.matrix.elements[12] > 0);
+  fire("pointerup");
+  assert.equal(calls.length, 1);
+  const [x, y, z] = calls[0].translation_mm;
+  assert.ok(Math.abs(x - 2 * y) < 1e-8 && y > 0 && Math.abs(z) < 1e-8);
+  assert.equal(canvas.hasPointerCapture(1), false);
+  assert.equal(tool.dragging(), false);
+});
+
+test("orbit, other layers, pan and touch stay available; Escape reverts only the active drag", (t) => {
+  const { tool, canvas, mesh, fire, calls } = fixture(t);
+  for (const extra of [
+    { altKey: true },
+    { clientX: 100 },
+    { pointerType: "touch" },
+    { button: 2 },
+  ]) {
+    fire("pointerdown", extra);
+    assert.equal(tool.dragging(), false);
+  }
+  fire("pointerdown");
+  fire("pointermove", { clientX: 440, clientY: 430 });
+  assert.equal(fire("keydown", { key: "Escape" }).defaultPrevented, true);
+  fire("pointerup");
+  assert.equal(calls.length, 0);
+  assert.ok(mesh.matrix.equals(new T.Matrix4()));
+  assert.equal(canvas.hasPointerCapture(1), false);
+});
+
+for (const mode of ["rotate", "scale"]) {
+  test("the garment surface is not an implicit " + mode + " handle", (t) => {
+    const { tool, fire } = fixture(t, mode);
+    fire("pointerdown");
+    assert.equal(tool.dragging(), false);
+  });
+}

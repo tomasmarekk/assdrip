@@ -106,76 +106,145 @@ pub(super) fn reposition(
         return Ok(());
     }
     let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
-    let matrix = placement.matrix(DVec3::ZERO);
-    let mut nodes = HashMap::new();
-    let mut samples = Vec::with_capacity(points.len());
-    for (index, &p) in points.iter().enumerate() {
-        if index % 1024 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
-        samples.push(Sample {
-            index,
-            strength: 1.,
-            nodes: stencil(p, 0.023, &mut nodes),
-        });
+    Slide::new(&skin, points, stop)?.apply(&skin, mesh, points, placement, stop)
+}
+
+/// Surface samples and interpolation weights belong to the untransformed
+/// registration. Reuse them for every release, including Undo and Redo.
+struct Slide {
+    samples: Vec<Sample>,
+    weights: Vec<f64>,
+    anchors: Vec<(f64, DVec3)>,
+}
+
+pub(super) struct PlacementBasis {
+    skin: ad_geometry::StaticSurface<Profile>,
+    slide: Slide,
+}
+impl PlacementBasis {
+    pub(super) fn prepare(
+        profile: std::sync::Arc<Profile>,
+        points: &[DVec3],
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        let skin = ad_geometry::StaticSurface::build(profile, |p| &p.body, stop)
+            .map_err(author::failure)?;
+        let slide = Slide::new(&skin.view(), points, stop)?;
+        Ok(Self { skin, slide })
     }
-    let mut field = vec![DVec3::ZERO; nodes.len()];
-    let mut weights = vec![0.; field.len()];
-    for s in &samples {
-        for &(i, w) in &s.nodes {
-            weights[i] += w;
-        }
+
+    pub(super) fn apply(
+        &self,
+        mesh: &Mesh,
+        points: &mut [DVec3],
+        placement: &ad_project::edit::Placement,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        self.slide
+            .apply(&self.skin.view(), mesh, points, placement, stop)
     }
-    let max = points
-        .iter()
-        .map(|&p| p.distance(matrix.transform_point3(p)))
-        .fold(0., f64::max);
-    let steps = ((max / 0.009).ceil() as usize).clamp(1, 12);
-    let mut anchors = vec![(0., DVec3::ZERO, DVec3::ZERO); points.len()];
-    sample_into(&mut anchors, stop, |i| {
-        let p = points[i];
-        let hit = skin.nearest(p);
-        (
-            hit.distance,
-            hit.normal,
-            (matrix.transform_point3(p) - p) / steps as f64,
-        )
-    })?;
-    let mut corrections = vec![DVec3::ZERO; points.len()];
-    for _ in 0..steps {
-        field.fill(DVec3::ZERO);
-        sample_into(&mut corrections, stop, |i| {
-            let (goal, normal, delta) = anchors[i];
-            let pull = smooth((0.064 - goal) / 0.043);
-            let mut shift = delta;
-            if pull > 0. {
-                let q = points[i] + delta;
-                let hit = skin.nearest(q);
-                let mut n = (q - hit.point).try_normalize().unwrap_or(hit.normal);
-                if n.dot(hit.normal) < 0. {
-                    n = -n;
-                }
-                let around = smooth((normal.dot(n) - 0.25) / 0.65);
-                let needed = goal - n.dot(q - hit.point);
-                let lift = n * needed.clamp(-0.012, 0.014);
-                shift = delta.lerp((delta + lift) * around, pull);
+}
+
+impl Slide {
+    fn new(skin: &Surface, points: &[DVec3], stop: &AtomicBool) -> Result<Self> {
+        let mut nodes = HashMap::new();
+        let mut samples = Vec::with_capacity(points.len());
+        for (index, &p) in points.iter().enumerate() {
+            if index % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
             }
-            shift - delta
-        })?;
-        for (s, &correction) in samples.iter().zip(&corrections) {
-            s.distribute(&mut field, correction);
+            samples.push(Sample {
+                index,
+                strength: 1.,
+                nodes: stencil(p, 0.023, &mut nodes),
+            });
         }
-        for (f, w) in field.iter_mut().zip(&weights) {
-            *f /= w.max(1e-6);
-        }
+        let mut weights = vec![0.; nodes.len()];
         for s in &samples {
-            let i = s.index;
-            points[i] += anchors[i].2 + s.delta(&field);
+            for &(i, w) in &s.nodes {
+                weights[i] += w;
+            }
         }
+        let mut anchors = vec![(0., DVec3::ZERO); points.len()];
+        sample_into(&mut anchors, stop, |i| {
+            let hit = skin.nearest(points[i]);
+            (hit.distance, hit.normal)
+        })?;
+        Ok(Self {
+            samples,
+            weights,
+            anchors,
+        })
     }
-    field.fill(DVec3::ZERO);
-    guard_spans(mesh, points, &skin, &samples, &mut field, stop)?;
-    clear_faces(mesh, points, &skin, &samples, &mut field, stop)
+
+    fn apply(
+        &self,
+        skin: &Surface,
+        mesh: &Mesh,
+        points: &mut [DVec3],
+        placement: &ad_project::edit::Placement,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let Self {
+            samples,
+            weights,
+            anchors,
+        } = self;
+        if points.len() != anchors.len() || points.len() != mesh.positions.len() {
+            return Err(super::invalid("Placement does not match the garment."));
+        }
+        if *placement == ad_project::edit::Placement::default() {
+            return Ok(());
+        }
+        let mut field = vec![DVec3::ZERO; weights.len()];
+        let matrix = placement.matrix(DVec3::ZERO);
+        let mut deltas: Vec<DVec3> = points
+            .iter()
+            .map(|&p| matrix.transform_point3(p) - p)
+            .collect();
+        let max = deltas.iter().map(|d| d.length()).fold(0., f64::max);
+        let steps = ((max / 0.009).ceil() as usize).clamp(1, 12);
+        for delta in &mut deltas {
+            *delta /= steps as f64;
+        }
+        let mut corrections = vec![DVec3::ZERO; points.len()];
+        for _ in 0..steps {
+            field.fill(DVec3::ZERO);
+            sample_into(&mut corrections, stop, |i| {
+                let (goal, normal) = anchors[i];
+                let delta = deltas[i];
+                let pull = smooth((0.064 - goal) / 0.043);
+                let mut shift = delta;
+                if pull > 0. {
+                    let q = points[i] + delta;
+                    let hit = skin.nearest(q);
+                    let mut n = (q - hit.point).try_normalize().unwrap_or(hit.normal);
+                    if n.dot(hit.normal) < 0. {
+                        n = -n;
+                    }
+                    let around = smooth((normal.dot(n) - 0.25) / 0.65);
+                    let needed = goal - n.dot(q - hit.point);
+                    let lift = n * needed.clamp(-0.012, 0.014);
+                    shift = delta.lerp((delta + lift) * around, pull);
+                }
+                shift - delta
+            })?;
+            for (s, &correction) in samples.iter().zip(&corrections) {
+                s.distribute(&mut field, correction);
+            }
+            for (f, w) in field.iter_mut().zip(weights) {
+                *f /= w.max(1e-6);
+            }
+            for s in samples {
+                let i = s.index;
+                points[i] += deltas[i] + s.delta(&field);
+            }
+        }
+        field.fill(DVec3::ZERO);
+        guard_spans(mesh, points, skin, samples, &mut field, stop)?;
+        clear_faces(mesh, points, skin, samples, &mut field, stop)
+    }
 }
 
 /// Same topology and same ordered skeleton. Move the fitted surface without
@@ -720,7 +789,6 @@ fn clear_faces(
 ) -> Result<()> {
     // Only the crossed triangles are needed here. Reuse the body BVH.
     // The full contact scan still runs when the user accepts a fit.
-    let mut probe = mesh.clone();
     let mut lookup = vec![None; points.len()];
     for sample in samples {
         lookup[sample.index] = Some(sample);
@@ -728,8 +796,9 @@ fn clear_faces(
     let mut best = usize::MAX;
     let mut accepted = points.to_vec();
     for step in 0..=4 {
-        probe.positions.clone_from_slice(points);
-        let faces = skin.crossed_faces(&probe, stop).map_err(author::failure)?;
+        let faces = skin
+            .crossed_faces_at(mesh, points, stop)
+            .map_err(author::failure)?;
         if faces.is_empty() {
             return Ok(());
         }
@@ -1011,7 +1080,10 @@ mod tests {
             let garment = p.scene.garment().unwrap();
             let original = garment.positions.clone();
             let mut shifted = garment.clone();
-            for y in [4., 12., 24., 38.] {
+            let start = std::time::Instant::now();
+            let basis = PlacementBasis::prepare(profile.clone(), &original, &stop)?;
+            println!("Prepare placement once: {:?}", start.elapsed());
+            for y in [4., 12., 24., 38., 4.] {
                 shifted.positions.clone_from(&original);
                 let instant = std::time::Instant::now();
                 reposition(
@@ -1025,12 +1097,28 @@ mod tests {
                     &stop,
                 )?;
                 let time = instant.elapsed();
+                let mut cached = original.clone();
+                let instant = std::time::Instant::now();
+                basis.apply(
+                    &p.edit().draft.mesh,
+                    &mut cached,
+                    &Placement {
+                        translation_mm: [0., y, 0.],
+                        ..Default::default()
+                    },
+                    &stop,
+                )?;
+                let warm = instant.elapsed();
+                assert_eq!(
+                    cached, shifted.positions,
+                    "cached placement drifted at {y} mm"
+                );
                 let cross = body
                     .crossed_faces(&shifted, &stop)
                     .map_err(author::failure)?
                     .len();
                 println!(
-                    "Move {} points {y} mm: {time:?}, {cross} crossing faces",
+                    "Move {} points {y} mm: {time:?} -> {warm:?} cached, {cross} crossing faces",
                     original.len()
                 );
                 assert_ne!(shifted.positions, original);

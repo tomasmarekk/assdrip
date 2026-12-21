@@ -10,7 +10,9 @@ use ad_domain::{Face, FaceId, Mesh};
 use glam::DVec3;
 pub use solve::*;
 use std::{
+    borrow::Cow,
     collections::HashMap,
+    sync::Arc,
     sync::atomic::{AtomicBool, Ordering},
 };
 
@@ -177,6 +179,7 @@ impl Hit {
     }
 }
 
+#[derive(Clone)]
 struct Node {
     low: DVec3,
     high: DVec3,
@@ -190,11 +193,46 @@ impl Node {
 }
 pub struct Surface<'a> {
     mesh: &'a Mesh,
-    points: std::borrow::Cow<'a, [DVec3]>,
+    points: Cow<'a, [DVec3]>,
+    order: Cow<'a, [usize]>,
+    nodes: Cow<'a, [Node]>,
+    boundary: Cow<'a, [[bool; 3]]>,
+}
+
+/// Keep one immutable mesh and its search tree together between queries.
+/// A view borrows the exact same mesh, including its bind normals. No geometry
+/// is copied and no index can be attached to a different character.
+pub struct StaticSurface<T> {
+    owner: Arc<T>,
+    mesh: fn(&T) -> &Mesh,
     order: Vec<usize>,
     nodes: Vec<Node>,
     boundary: Vec<[bool; 3]>,
 }
+impl<T> StaticSurface<T> {
+    pub fn build(owner: Arc<T>, mesh: fn(&T) -> &Mesh, stop: &AtomicBool) -> Result<Self> {
+        let surface = Surface::build(mesh(&owner), stop)?;
+        Ok(Self {
+            order: surface.order.into_owned(),
+            nodes: surface.nodes.into_owned(),
+            boundary: surface.boundary.into_owned(),
+            mesh,
+            owner,
+        })
+    }
+
+    pub fn view(&self) -> Surface<'_> {
+        let mesh = (self.mesh)(&self.owner);
+        Surface {
+            mesh,
+            points: Cow::Borrowed(&mesh.positions),
+            order: Cow::Borrowed(&self.order),
+            nodes: Cow::Borrowed(&self.nodes),
+            boundary: Cow::Borrowed(&self.boundary),
+        }
+    }
+}
+
 impl<'a> Surface<'a> {
     pub fn build(mesh: &'a Mesh, stop: &AtomicBool) -> Result<Self> {
         Self::filtered(mesh, stop, |_| true)
@@ -236,10 +274,10 @@ impl<'a> Surface<'a> {
             .collect();
         let mut s = Self {
             mesh,
-            points: std::borrow::Cow::Borrowed(&mesh.positions),
-            order,
-            boundary,
-            nodes: vec![],
+            points: Cow::Borrowed(&mesh.positions),
+            order: Cow::Owned(order),
+            boundary: Cow::Owned(boundary),
+            nodes: Cow::Owned(vec![]),
         };
         s.partition(0..s.order.len(), stop)?;
         Ok(s)
@@ -257,7 +295,7 @@ impl<'a> Surface<'a> {
             }
         }
         let index = self.nodes.len();
-        self.nodes.push(Node {
+        self.nodes.to_mut().push(Node {
             low,
             high,
             children: None,
@@ -270,12 +308,12 @@ impl<'a> Surface<'a> {
                 a[axis] + b[axis] + c[axis]
             };
             let mid = range.len() / 2;
-            self.order[range.clone()]
+            self.order.to_mut()[range.clone()]
                 .select_nth_unstable_by(mid, |&a, &b| key(a).total_cmp(&key(b)).then(a.cmp(&b)));
             let split = range.start + mid;
             let l = self.partition(range.start..split, stop)?;
             let r = self.partition(split..range.end, stop)?;
-            self.nodes[index].children = Some((l, r));
+            self.nodes.to_mut()[index].children = Some((l, r));
         }
         Ok(index)
     }

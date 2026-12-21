@@ -568,11 +568,18 @@ export class Viewport {
   }
   // Resolve a click in the same pose as the rendered meshes. A CPU ray on
   // the source triangles would miss displaced cloth and select covered layers.
-  private atPixel(e: PointerEvent) {
+  private pickTarget = new T.WebGLRenderTarget(1, 1);
+  private preparedPick = new WeakSet<T.Material>();
+  private warmPick = false;
+  private atPixel(e?: PointerEvent) {
     const rect = this.canvas.getBoundingClientRect();
     const { width, height } = this.canvas;
-    const x = Math.floor(((e.clientX - rect.left) * width) / rect.width);
-    const y = Math.floor(((e.clientY - rect.top) * height) / rect.height);
+    const x = e
+      ? Math.floor(((e.clientX - rect.left) * width) / rect.width)
+      : Math.floor(width / 2);
+    const y = e
+      ? Math.floor(((e.clientY - rect.top) * height) / rect.height)
+      : Math.floor(height / 2);
     if (x < 0 || y < 0 || x >= width || y >= height) return;
     const camera = this.camera.clone();
     camera.setViewOffset(width, height, x, y, 1, 1);
@@ -583,6 +590,7 @@ export class Viewport {
       const { mesh, pick } = layer;
       if (!mesh.visible) continue;
       const code = ids.push(id);
+      this.preparedPick.add(pick);
       pick.color.setHex(code, T.LinearSRGBColorSpace);
       // The body can omit eyelash cards and other transparent face slots.
       const materials = mesh.material.map((m) => (m.visible ? pick : m));
@@ -594,17 +602,18 @@ export class Viewport {
       scene.add(proxy);
     }
     const before = this.renderer.getRenderTarget();
-    const target = new T.WebGLRenderTarget(1, 1);
+    const target = this.pickTarget;
     try {
       this.renderer.setRenderTarget(target);
       this.renderer.render(scene, camera);
+      // A warmup draw queues shader compilation without a GPU readback.
+      if (!e) return;
       const pixel = new Uint8Array(4);
       this.renderer.readRenderTargetPixels(target, 0, 0, 1, 1, pixel);
       const code = (pixel[0] << 16) | (pixel[1] << 8) | pixel[2];
       return ids[code - 1];
     } finally {
       this.renderer.setRenderTarget(before);
-      target.dispose();
     }
   }
 
@@ -712,10 +721,16 @@ export class Viewport {
   // back to the handle's local frame without moving its pivot.
   refitted(id: string, positions: Float32Array, p: Placement) {
     const geo = this.layers.get(id)?.mesh.geometry;
-    if (!geo || geo !== this.fitGeometry) return;
+    if (
+      !geo ||
+      geo !== this.fitGeometry ||
+      (p === identity && positions === this.boundPoints)
+    )
+      return;
     const ids = geo.getAttribute("point"),
       pos = geo.getAttribute("position");
     const bind = placementMatrix(p);
+    this.boundPoints = p === identity ? positions : undefined;
     this.layers.get(id)?.live?.uniforms.contactBind.value.copy(bind);
     const inverse = bind.invert(),
       q = new T.Vector3();
@@ -733,6 +748,7 @@ export class Viewport {
     this.draw = true;
   }
   private fitGeometry?: T.BufferGeometry;
+  private boundPoints?: Float32Array;
   pattern(id: string, positions: Float32Array) {
     const layer = this.layers.get(id);
     if (!layer) return;
@@ -765,10 +781,14 @@ export class Viewport {
     }
     layer.mesh.geometry = geo;
     this.fitGeometry = geo;
+    this.boundPoints = positions;
     layer.live?.uniforms.contactBind.value.identity();
     this.draw = true;
     return () => {
-      if (this.fitGeometry === geo) this.fitGeometry = undefined;
+      if (this.fitGeometry === geo) {
+        this.fitGeometry = undefined;
+        this.boundPoints = undefined;
+      }
       if (this.layers.get(id) === layer) this.pose.covered.value = covered;
       layer.mesh.geometry = original;
       geo.dispose();
@@ -789,6 +809,11 @@ export class Viewport {
       l.revision !== item.revision
     )
       return;
+    this.warmPick =
+      mode === "translate" &&
+      [...this.layers.values()].some(
+        ({ mesh, pick }) => mesh.visible && !this.preparedPick.has(pick),
+      );
     return handles(
       this.canvas,
       this.scene,
@@ -799,6 +824,7 @@ export class Viewport {
       preview,
       commit,
       () => (this.draw = true),
+      (e) => this.atPixel(e) === item.id,
     );
   }
   private exitBrush?: () => void;
@@ -1002,6 +1028,9 @@ export class Viewport {
     if (this.draw) {
       this.renderer.render(this.scene, this.camera);
       this.draw = false;
+    } else if (this.warmPick) {
+      this.warmPick = false;
+      this.atPixel();
     }
   };
   dispose() {
@@ -1017,6 +1046,7 @@ export class Viewport {
     this.ground.material.dispose();
     this.grid.dispose();
     this.light.shadow.dispose();
+    this.pickTarget.dispose();
     this.renderer.dispose();
   }
 }

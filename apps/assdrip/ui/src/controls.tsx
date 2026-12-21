@@ -569,7 +569,7 @@ export function Inspector({
                 ? "Drag the centre for uniform scale or a coloured handle for one axis."
                 : mode === "rotate"
                   ? "Drag a ring to turn the garment. Hold Shift for 15° steps."
-                  : "Drag an arrow on the garment. Hold Shift for 10 mm steps."}
+                  : "Drag the garment or an arrow. Shift snaps to 10 mm. Alt + drag orbits."}
             </p>
             {numbers && (
               <>
