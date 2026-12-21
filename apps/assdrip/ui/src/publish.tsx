@@ -46,12 +46,7 @@ export function Publish({
   create: () => void;
 }) {
   const layers = session.pieces;
-  const previewOnly = layers.some((p) => p.movement) && (
-    <small>
-      Fabric sway is a Studio preview. Save the editable wardrobe to keep its
-      movement maps. Exported meshes have no cloth simulation.
-    </small>
-  );
+  const fabricCount = layers.filter((p) => p.movement).length;
   const missing = layers.filter((p) => !p.weighted);
   const transparent = layers.filter((p) => p.opacityReview);
   const review = JSON.stringify(transparent.map((p) => [p.id, p.revision]));
@@ -219,7 +214,12 @@ export function Publish({
           skeleton. These meshes fit this body only. FBX excludes the character
           and parametric Wardrobe Items.
         </small>
-        {previewOnly}
+        {fabricCount > 0 && (
+          <small>
+            FBX uses bone motion only. Choose Unreal to include Chaos Cloth or
+            save the wardrobe to keep your movement maps.
+          </small>
+        )}
         {transfer}
         <Button
           isDisabled={busy || !!missing.length}
@@ -487,7 +487,13 @@ export function Publish({
         selected={editable}
         onChange={includeSources}
       />
-      {previewOnly}
+      {fabricCount > 0 && (
+        <small>
+          Chaos Cloth · {fabricCount} {fabricCount === 1 ? "piece" : "pieces"} with
+          movement. Check the loose areas on a rigged character. MetaHuman
+          Creator skips cloth simulation in previews without Face DNA.
+        </small>
+      )}
       {!!layers.length && (
         <small>
           Unreal recalculates skin weights for resizable outfits. Choose FBX for

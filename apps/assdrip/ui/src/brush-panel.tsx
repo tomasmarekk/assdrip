@@ -253,7 +253,12 @@ export function BrushPanel({
                 ? "Click at the top of the skirt. The highlighted area gets looser toward the hem, including the back."
                 : "Paint loose areas or pin them to the rig. Play a clip to preview movement."}
           </p>
-          {anchored && <small>Shift + click to pin · Ctrl+Z to undo</small>}
+          {anchored && (
+            <small>
+              Click lower to move the anchor. Light blue pins the previous
+              section. Shift + click to pin · Ctrl+Z to undo
+            </small>
+          )}
           {buttons([
             ["loosen", "Loosen"],
             ["pin", "Pin"],
@@ -309,9 +314,8 @@ export function BrushPanel({
             </small>
           )}
           <p>
-            Play a clip to preview flex and approximate body contact. The
-            movement map stays in this wardrobe. Unreal and FBX use bone motion
-            only.
+            Play a clip to preview flex and approximate body contact. Unreal
+            uses this map for Chaos Cloth. FBX keeps bone motion only.
           </p>
         </>
       )}

@@ -669,7 +669,7 @@ export function Inspector({
         {!!item.movement && (
           <p>
             Fabric preview · {item.movement.toLocaleString()} points. Play to
-            see the extra movement. Scan and Unreal use bone motion only.
+            see the extra movement. Scan checks bone motion only.
           </p>
         )}
         <p>

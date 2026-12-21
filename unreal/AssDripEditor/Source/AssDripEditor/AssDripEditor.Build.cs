@@ -8,6 +8,8 @@ public class AssDripEditor : ModuleRules
         PublicDependencyModuleNames.AddRange(new[] { "Core", "CoreUObject", "Engine" });
         PrivateDependencyModuleNames.AddRange(new[] {
             "MetaHumanCharacter", "MetaHumanCharacterEditor", "MetaHumanCoreTechLib",
+            "ChaosClothAsset", "ChaosClothAssetEngine", "ChaosClothAssetDataflowNodes", "DataflowNodes",
+            "DataflowEngine", "DataflowCore", "GeometryCollectionEngine", "Chaos", "RenderCore", "PhysicsUtilities", "PhysicsCore", "ChaosCloth",
             "AnimationCore", "AssetRegistry", "Json", "RHI", "MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "UnrealEd"
         });
     }

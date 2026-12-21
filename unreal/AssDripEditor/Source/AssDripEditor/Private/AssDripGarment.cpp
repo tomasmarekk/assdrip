@@ -37,13 +37,14 @@ namespace
 }
 
 FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FString& Slug,
-    const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials, int32 SourceIndex)
+    const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials, int32 SourceIndex,
+    bool bSimulationSurface)
 {
     if (!IsInGameThread() || !IsSlug(Slug) || !IsBuild(BuildId) || Data.Num() < 32 ||
         SourceIndex < 0 || SourceIndex >= 8)
         return TEXT("Invalid build parameters");
     const FString Folder = TEXT("/Game/AssDrip/Builds/") + Slug / BuildId;
-    const FString Name = TEXT("SM_") + Slug +
+    const FString Name = (bSimulationSurface ? TEXT("SM_Drape_") : TEXT("SM_")) + Slug +
         (SourceIndex == 0 ? FString() : FString::Printf(TEXT("_%02d"), SourceIndex + 1));
     const FString Path = Folder / Name;
     if (FindPackage(nullptr, *Path) || FPackageName::DoesPackageExist(Path))
@@ -76,6 +77,11 @@ FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FS
         UniqueNames.Add(Slot);
         Names[MD.CreatePolygonGroup()] = Slot;
     }
+    // The render source keeps every ADM1 point. A separate simulation source
+    // can share exact positions across corner splits without losing UVs.
+    TArray<FVertexID> Points;
+    Points.Reserve(V);
+    TMap<FVector3f, FVertexID> Joined;
     MD.ReserveNewVertices(V);
     MD.ReserveNewVertexInstances(F * 3);
     MD.ReserveNewTriangles(F);
@@ -86,7 +92,18 @@ FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FS
         // Only profiles captured with the matching X,Z,Y basis are admitted by the bridge.
         const FVector3f P(X * 100., Z * 100., Y * 100.);
         if (P.ContainsNaN() || P.GetAbsMax() > 100000.f) return TEXT("Invalid garment position");
-        Positions[MD.CreateVertex()] = P;
+        if (bSimulationSurface)
+        {
+            if (const FVertexID* Existing = Joined.Find(P))
+            {
+                Points.Add(*Existing);
+                continue;
+            }
+        }
+        const FVertexID Point = MD.CreateVertex();
+        Positions[Point] = P;
+        Points.Add(Point);
+        if (bSimulationSurface) Joined.Add(P, Point);
     }
     TArray<FSourceFace> Faces;
     Faces.SetNumUninitialized(F);
@@ -98,7 +115,7 @@ FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FS
             if (Id >= V) return TEXT("Invalid garment index");
         }
         Ar << Face.Slot;
-        const auto Point = [&](int32 I) { return Positions[FVertexID(Face.Index[I])]; };
+        const auto Point = [&](int32 I) { return Positions[Points[Face.Index[I]]]; };
         if (Face.Slot >= S || FVector3f::CrossProduct(Point(1)-Point(0), Point(2)-Point(0)).IsNearlyZero(1.e-10f))
             return TEXT("Invalid slot or degenerate face");
     }
@@ -107,7 +124,7 @@ FString UAssDripCapture::CreateStaticGarment(const TArray<uint8>& Data, const FS
         TArray<FVertexInstanceID, TInlineAllocator<3>> Corners;
         for (uint32 Id : Face.Index)
         {
-            const FVertexInstanceID Corner = MD.CreateVertexInstance(FVertexID(Id));
+            const FVertexInstanceID Corner = MD.CreateVertexInstance(Points[Id]);
             Corners.Add(Corner);
             FVector3f N, T;
             float Sign;

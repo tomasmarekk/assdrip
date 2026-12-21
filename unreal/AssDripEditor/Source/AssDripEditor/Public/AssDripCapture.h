@@ -4,6 +4,7 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "AssDripCapture.generated.h"
 
+class UStaticMesh;
 class USkeletalMesh;
 class USkeleton;
 class UMaterialInterface;
@@ -36,7 +37,20 @@ public:
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString CreateStaticGarment(const TArray<uint8>& Data, const FString& Slug,
         const FString& BuildId, const TArray<FString>& Slots, const TArray<UMaterialInterface*>& Materials,
-        int32 SourceIndex = 0);
+        int32 SourceIndex = 0, bool bSimulationSurface = false);
+
+    /** Generate a standalone collider in a new build, never attach it to the shared body. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString CreateFabricCollider(USkinnedAsset* Asset, USkeletalMesh* Body,
+        UStaticMesh* Garment, const TArray<uint8>& Movement);
+
+    /** Set the native editor paint nodes on a new cloth graph in the same build as Garment. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString BindFabric(USkinnedAsset* Asset, UStaticMesh* Garment, const TArray<uint8>& Movement);
+
+    /** Report simulation and render captures for a generated cloth asset. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString InspectFabric(USkinnedAsset* Asset);
 
     /** Count the actual built render resources of a cloth or outfit asset. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")

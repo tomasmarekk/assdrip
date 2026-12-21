@@ -427,6 +427,7 @@ export async function makeMesh(
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
+    sourceMaterials: materials,
     pick,
     live,
     highlight,

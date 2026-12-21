@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.2.0"
+                && desc["VersionName"] == "1.3.0"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -172,7 +172,11 @@ fn studio_descriptor() -> Value {
     json!({"FileVersion":3,"EngineAssociation":"5.9","Category":"Games",
            "Plugins":[{"Name":"AssDripEditor","Enabled":true,"TargetAllowList":["Editor"],"SupportedTargetPlatforms":["Win64"]}]})
 }
-pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
+pub(super) fn prepare_studio(
+    installation: &Path,
+    project: &Path,
+    fabric: bool,
+) -> Result<Option<Adapter>> {
     let package = Package::verify(&location()?)?;
     package.check_installation(installation)?;
     let dir = project
@@ -190,14 +194,95 @@ pub(super) fn check_studio(installation: &Path, project: &Path) -> Result<()> {
             "Unexpected plugin in the private studio.",
         )?;
     }
-    check_plugin_files(&plugins, &package)
+    if check_plugin_files(&plugins, &package)? || !fabric {
+        return Ok(None);
+    }
+    require(
+        project.file_stem() == dir.file_name()
+            && dir
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|s| s.starts_with("Studio_")),
+        "Expected an AssDrip private studio.",
+    )?;
+    Adapter::install(dir, &package).map(Some)
 }
 
-fn check_plugin_files(plugins: &Path, package: &Package) -> Result<()> {
+// Keep prior studios usable by their original installation. While the caller holds
+// the private studio lease, load a matched adapter for this export only. The original
+// is never owned by a TempDir (even if restore fails or Windows holds the DLL).
+pub(super) struct Adapter {
+    root: PathBuf,
+    backup: PathBuf,
+    stage: tempfile::TempDir,
+}
+
+impl Adapter {
+    fn install(root: &Path, package: &Package) -> Result<Self> {
+        let saved = root.join("Saved");
+        check_entry(&saved)?;
+        let stage = tempfile::Builder::new()
+            .prefix("Adapter_")
+            .tempdir_in(&saved)?;
+        let pending = stage.path().join("AssDripEditor");
+        for (name, data) in &package.files {
+            let path = pending.join(name);
+            fs::create_dir_all(path.parent().unwrap())?;
+            fs::File::create_new(path)?.write_all(data)?;
+        }
+        let backup = saved.join(format!("Previous_{}", ad_project::storage::new_item_id()));
+        fs::create_dir(&backup)?;
+        let active = root.join("Plugins/AssDripEditor");
+        let probe = saved.join("AssDrip/probe.json");
+        check_entry(&probe)?;
+        fs::rename(&active, backup.join("AssDripEditor"))?;
+        let guard = Self {
+            root: root.into(),
+            backup,
+            stage,
+        };
+        fs::rename(probe, guard.backup.join("probe.json"))?;
+        fs::rename(pending, active)?;
+        Ok(guard)
+    }
+
+    pub(super) fn restore(&self) -> Result<()> {
+        let old = self.backup.join("AssDripEditor");
+        if old.try_exists()? {
+            let active = self.root.join("Plugins/AssDripEditor");
+            if active.try_exists()? {
+                fs::rename(active, self.stage.path().join("AssDripEditor"))?;
+            }
+            fs::rename(old, self.root.join("Plugins/AssDripEditor"))?;
+        }
+        let probe = self.backup.join("probe.json");
+        if probe.try_exists()? {
+            fs::rename(probe, self.root.join("Saved/AssDrip/probe.json"))?;
+        }
+        if self.backup.try_exists()? {
+            fs::remove_dir(&self.backup)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for Adapter {
+    fn drop(&mut self) {
+        if let Err(e) = self.restore() {
+            eprintln!(
+                "Failed to restore adapter from {} ({e})",
+                self.backup.display()
+            );
+        }
+    }
+}
+
+fn check_plugin_files(plugins: &Path, package: &Package) -> Result<bool> {
     // Keep studios created by the original 5.9.0 distribution exportable.
-    // Pin the complete, ordered 1.1.x file sets, including DLL and Python code.
+    // Pin the complete, ordered 1.1.x and 1.2.0 file sets, including DLL and Python code.
     // Mixing files between distributions is never a supported configuration.
-    const PREVIOUS: [&str; 2] = [
+    const PREVIOUS: [&str; 3] = [
+        "66b0fe9e2395d284448dde6be4dc2e70a942f8cc84106d38712d7810df2ff6a9",
         "ca5614238efc13a4db396815026eb54fa27fd7be7919417352b3bbdbb5ebebd7",
         "f489ad9f00efd7caa2310288c7280dbb0013241285ff2d22ab7e09e1d764cab7",
     ];
@@ -223,7 +308,8 @@ fn check_plugin_files(plugins: &Path, package: &Package) -> Result<()> {
             && package.manifest["changelist"] == 61469031
             && PREVIOUS.contains(&sha256(signatures.join("\n").as_bytes()).as_str())),
         "Studio plugin changed. Recreate this character.",
-    )
+    )?;
+    Ok(same)
 }
 pub fn compatible(installation: &Path) -> bool {
     location()
@@ -299,7 +385,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.2.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.0","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))
@@ -344,7 +430,20 @@ mod tests {
         );
         assert!(package.create(&engine, &project).is_err());
         let plugins = project.join("Plugins");
-        check_plugin_files(&plugins, &package)?;
+        assert!(check_plugin_files(&plugins, &package)?);
+        let probe = project.join("Saved/AssDrip/probe.json");
+        put(&probe, b"old probe")?;
+        let old_plugin = plugins.join("AssDripEditor/only-in-old-installation");
+        put(&old_plugin, b"old adapter")?;
+        {
+            let _guard = Adapter::install(&project, &package)?;
+            assert!(!old_plugin.exists());
+            assert!(!probe.exists());
+            assert!(check_plugin_files(&plugins, &package)?);
+            put(&probe, b"new probe")?;
+        }
+        assert_eq!(fs::read(&old_plugin)?, b"old adapter");
+        assert_eq!(fs::read(&probe)?, b"old probe");
         put(
             &plugins.join("AssDripEditor/Content/Python/init_unreal.py"),
             b"changed",

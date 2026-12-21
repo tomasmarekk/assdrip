@@ -1,12 +1,12 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "urn:assdrip:job:1",
-  "title": "AssDrip job v1",
+  "$id": "urn:assdrip:job:2",
+  "title": "AssDrip jobs v1 and v2",
   "type": "object",
   "additionalProperties": false,
   "properties": {
     "format": {
-      "const": "assdrip.job/1"
+      "enum": ["assdrip.job/1", "assdrip.job/2"]
     },
     "job_id": {
       "type": "string",
@@ -314,6 +314,17 @@
       "minItems": 1,
       "maxItems": 32
     },
+    "fabric": {
+      "description": "Job v2 only. One unsigned byte per LOD0 position, shared across sizes. Zero pins a particle, 255 allows full travel.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": { "const": "movement.bin" },
+        "bytes": { "type": "integer", "minimum": 3, "maximum": 1000000 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$", "maxLength": 64 }
+      },
+      "required": ["path", "bytes", "sha256"]
+    },
     "authoring_sha256": {
       "type": "string",
       "pattern": "^[a-f0-9]{64}$",
@@ -338,6 +349,17 @@
     "authoring_sha256"
   ],
   "allOf": [
+    {
+      "if": { "properties": { "format": { "const": "assdrip.job/2" } } },
+      "then": {
+        "required": ["fabric"],
+        "properties": {
+          "mode": { "const": "parametric" },
+          "sources": { "items": { "properties": { "lods": { "maxItems": 1 } } } }
+        }
+      },
+      "else": { "not": { "required": ["fabric"] } }
+    },
     {
       "if": {
         "properties": {

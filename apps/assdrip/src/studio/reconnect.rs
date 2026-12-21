@@ -151,7 +151,7 @@ pub(super) fn from_project(
         .as_deref()
         .and_then(creator::linked)
         .ok_or_else(|| invalid("Could not verify the new authoring project."))?;
-    bundle::check_studio(&installed, &studio)?;
+    bundle::prepare_studio(&installed, &studio, false)?;
     task.begin("Comparing reference geometry, skeleton and motion");
     attach(w, fresh, stop)?;
     Ok("Connected to a local character. Your fits and weights are intact. Save a new copy to keep this connection.".into())

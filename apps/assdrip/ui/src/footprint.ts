@@ -55,6 +55,7 @@ class Surface {
     center: T.Vector3,
     reach: { through: boolean; island: boolean; radius: number; tool: string },
     values: Map<number, number>,
+    movement?: Uint8Array,
   ) {
     const radius = reach.radius * 0.001;
     const mark = (id: number, t: number) => {
@@ -101,6 +102,25 @@ class Surface {
           1,
         );
         mark(id, 1 - f);
+        if (!f && movement?.[id] && !this.frozen.has(id)) values.set(id, 0);
+      }
+      if (movement && !reach.tool.startsWith("fix")) {
+        // Match repin_above. Set iteration visits new points added uphill.
+        for (const id of below) {
+          if (!movement[id] || this.frozen.has(id)) continue;
+          for (const v of this.edges.get(id)!) {
+            if (
+              !below.has(v) &&
+              this.points.get(v)!.y > cap &&
+              movement[v] > 0 &&
+              movement[v] <= movement[id] &&
+              !this.frozen.has(v)
+            ) {
+              below.add(v);
+              values.set(v, 0);
+            }
+          }
+        }
       }
       return;
     }
@@ -166,7 +186,11 @@ export function brushTool(tool: string, shift: boolean) {
 
 // This overlay is disposable preview data. Rust checks the original hit
 // triangles and recomputes the stroke on the accepted revision at release.
-export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
+export function footprintOverlay(
+  mesh: T.Mesh,
+  draw: () => void,
+  movement?: Uint8Array,
+) {
   const surface = surfaceFor(mesh.geometry);
   const values = new Map<number, number>();
   const geometry = new T.BufferGeometry();
@@ -227,7 +251,7 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
     if (!saved) saved = Float32Array.from(colors.array);
     colors.array.set(saved);
     for (const [id, w] of values) {
-      if (pin) tint.set("#77b2ff");
+      if (pin || w === 0) tint.set("#77b2ff");
       else tint.setHSL(0.46 - 0.29 * w, 0.91, 0.35 + 0.13 * w);
       for (const i of surface.splits.get(id)!)
         colors.setXYZ(i, tint.r, tint.g, tint.b);
@@ -257,7 +281,7 @@ export function footprintOverlay(mesh: T.Mesh, draw: () => void) {
       accumulate: boolean,
     ) {
       if (!accumulate) values.clear();
-      surface.stamp(vertices, point, reach, values);
+      surface.stamp(vertices, point, reach, values, movement);
       if (anchorTool(reach.tool))
         return previewRegion(reach.tool.startsWith("fix"));
       restoreRegion();

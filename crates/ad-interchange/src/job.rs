@@ -241,6 +241,20 @@ pub fn load_job(path: &Path) -> Result<Job> {
     if let Some(mask) = meta.get("mask") {
         bundle.resolve(base, mask)?;
     }
+    if let Some(fabric) = meta.get("fabric") {
+        let (_, movement) = bundle.resolve(base, fabric)?;
+        let first = &sources[0].lods[0];
+        require(
+            movement.contains(&0)
+                && movement.iter().any(|&v| v != 0)
+                && sources.iter().all(|s| {
+                    let mesh = &s.lods[0];
+                    mesh.positions.len() == movement.len() && mesh.faces == first.faces
+                }),
+            "AD_FABRIC",
+            "A fabric map needs pinned and moving points on matching source topologies",
+        )?;
+    }
     let profiles: Vec<_> = sources.iter().map(|s| &s.profile).collect();
     let clips = bundle.tests(base, &meta["tests"], &profiles)?;
     Ok(Job {
@@ -276,6 +290,11 @@ impl Job {
                 .all(|s| self.clips.iter().any(|c| c.profile_hash == s.profile.hash)),
             "AD_CLIP_MISSING",
             "Each size needs a clip",
+        )?;
+        require(
+            self.meta.get("fabric").is_none() || probe["adapter_version"] == "1.3.0",
+            "AD_FABRIC",
+            "Movement maps require the AssDripEditor 1.3 plugin",
         )?;
         let capability = if self.meta["mode"] == "fixed" {
             "fixed_wi"

@@ -25,7 +25,11 @@ Use **Scan motion** on a weighted garment with a clip. **Deepest** locates the l
 
 After weight transfer, open **Weights**. Click the garment with **Inspect** to see how much each bone influences that point. Choose a bone to set, add or subtract weights. The color scale runs from blue at zero influence to red at full influence. Blend smooths all influences in the patch. Release to apply one stroke. Esc cancels an active stroke. Ctrl+Z and Ctrl+Shift+Z undo and redo. Replay the motion and scan again after editing.
 
-Under **Fabric**, paint with **Loosen** to allow extra movement or **Pin** to keep an area following the skeleton. Blue is pinned. Red allows up to 45 mm of movement. **Auto hem** applies a gradient to the lower 43% of the garment. Play a clip for a preview. This spring-based preview does not model collisions. **Scan motion**, FBX and Unreal use skeletal motion without the extra sway. Save the wardrobe or include the editable copy to keep your painted movement maps. Wardrobes with these maps use format 4 and require Studio 0.2.17 or later.
+Under **Fabric**, click **Strap** just below the point where a cord is sewn on. Choose **Hemline** to release all panels below the click, including the back. Green shows the release area. Shift-click to pin. Use **Loosen** and **Pin** for local changes. Blue stays anchored, red allows up to 105 mm of travel. **Auto hem** loosens the bottom 43% of the garment. Save the wardrobe to preserve the map.
+
+Studio previews flex with approximate body contact. **Scan motion** and FBX use bone motion only. Native UE 5.9 export uses the shared movement map to build an editable Chaos Cloth graph, simulation surface and physics asset. Use the same map for all source sizes and leave a pinned edge on each moving section. A wardrobe with no movement map keeps the original skinned export path.
+
+The Studio preview and Unreal use different solvers. In UE 5.9 the MetaHuman Creator preview strips the simulation mesh when the character has no Face DNA. Check the shape in Creator, then play motion on a rigged character to check collision and drape after resizing.
 
 ## Skeletal meshes for a shared rig
 

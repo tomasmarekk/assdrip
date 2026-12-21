@@ -853,6 +853,39 @@ fn from_anchor(
         .collect())
 }
 
+// Lowering an anchor replaces the earlier ramp. Walk uphill within the
+// existing loose region only. A pin, freeze or rising weight separates edits.
+fn repin_above(
+    selection: &mut Vec<(usize, f64)>,
+    points: &[DVec3],
+    patch: &Patch,
+    height: f64,
+    movement: &[u8],
+    frozen: &std::collections::BTreeSet<usize>,
+) {
+    let edge = height + 0.001;
+    let mut seen = vec![false; points.len()];
+    let mut i = 0;
+    while i < selection.len() {
+        let v = selection[i].0;
+        i += 1;
+        if movement[v] == 0 || frozen.contains(&v) {
+            continue;
+        }
+        for &u in patch.neighbors(v).unwrap_or_default() {
+            if !seen[u]
+                && points[u].y > edge
+                && movement[u] != 0
+                && movement[u] <= movement[v]
+                && !frozen.contains(&u)
+            {
+                seen[u] = true;
+                selection.push((u, 0.));
+            }
+        }
+    }
+}
+
 pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<String> {
     let g = s.edit.as_ref().ok_or_else(|| error("Choose a garment."))?;
     let revision = g.history.revision;
@@ -944,7 +977,11 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
                 request.weight
             };
             let mut changed = 0;
-            for (i, strength) in from_anchor(&base, &patch, hit.vertices, point.y, cord)? {
+            let mut selected = from_anchor(&base, &patch, hit.vertices, point.y, cord)?;
+            if release > 0. && !layout.movement.is_empty() {
+                repin_above(&mut selected, &base, &patch, point.y, &mask, &layout.frozen);
+            }
+            for (i, strength) in selected {
                 let value = (strength * release * 255.).round() as u8;
                 if !layout.frozen.contains(&i) && mask[i] != value {
                     mask[i] = value;
@@ -1081,6 +1118,23 @@ mod tests {
         assert_eq!(hem.len(), 7);
         assert_eq!(hem[&6], 1.);
         assert!(hem[&2] < strap[&2]);
+
+        let previous = [50, 55, 190, 255, 25, 30, 240, 0, 60];
+        let mut lower = from_anchor(&points, &patch, [1, 2, 3], 0.065, true)?;
+        repin_above(
+            &mut lower,
+            &points,
+            &patch,
+            0.065,
+            &previous,
+            &Default::default(),
+        );
+        let next: BTreeMap<_, _> = lower.into_iter().collect();
+        assert_eq!(next.len(), 4);
+        assert_eq!((next[&0], next[&1], next[&3]), (0., 0., 1.));
+        let mut lower = from_anchor(&points, &patch, [1, 2, 3], 0.065, true)?;
+        repin_above(&mut lower, &points, &patch, 0.065, &previous, &[0].into());
+        assert!(!lower.iter().any(|&(i, _)| i == 0));
         Ok(())
     }
     fn pointer(pos: Pos2, pressed: bool) -> Event {

@@ -166,6 +166,18 @@ test("strap preview stops at the eyelet, excludes nearby cloth and matches the p
   assert.equal(brushTool("cord", true), "fixCord");
   assert.equal(brushTool("hem", true), "fixHem");
   assert.deepEqual(pick("fixCord"), strap);
+  const lower = new Map();
+  surfaceFor(geometry).stamp(
+    [1, 2, 3],
+    new T.Vector3(0, 0.065, 0),
+    { ...reach, tool: "cord" },
+    lower,
+    Uint8Array.from([50, 55, 190, 255, 25, 30, 240, 0, 60]),
+  );
+  assert.equal(lower.get(0), 0);
+  assert.equal(lower.get(1), 0);
+  assert.equal(lower.get(3), 1);
+  assert.equal(lower.size, 4);
 });
 
 test("anchor hover previews a smooth region and restores the original heat map", () => {

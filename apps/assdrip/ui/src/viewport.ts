@@ -87,9 +87,9 @@ export class Viewport {
   private generation = 0;
   private thumbnails = new WeakMap<T.BufferGeometry, string>();
   thumbnail(id: string) {
-    const original = this.layers.get(id)?.mesh;
-    if (!original) return;
-    const geo = original.geometry;
+    const layer = this.layers.get(id);
+    if (!layer) return;
+    const geo = layer.mesh.geometry;
     const cached = this.thumbnails.get(geo);
     if (cached) return cached;
     const size = 96,
@@ -116,7 +116,8 @@ export class Viewport {
     const scene = new T.Scene(),
       light = new T.DirectionalLight(0xfff9f3, 2);
     light.position.set(-1, 1, 2);
-    const materials = original.material.map(
+    // A brush may have temporarily swapped in the vertex heat map.
+    const materials = layer.sourceMaterials.map(
       (m) =>
         new T.MeshStandardMaterial({
           map: m.map,

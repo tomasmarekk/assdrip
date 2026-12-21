@@ -84,6 +84,7 @@ pub(super) fn assemble(
     };
     let mut revision = 0;
     let mut spans = Vec::new();
+    let mut movement = Vec::new();
     let mut textures = Vec::new();
     let mut materials = Vec::new();
     let mut warnings = Vec::new();
@@ -119,6 +120,13 @@ pub(super) fn assemble(
         }
         let start = mesh.faces.len();
         append(&mut mesh, &outer)?;
+        if snap.layout.movement.is_empty() {
+            movement.resize(mesh.positions.len(), 0);
+        } else if snap.layout.movement.len() == outer.positions.len() {
+            movement.extend_from_slice(&snap.layout.movement);
+        } else {
+            return Err(invalid(format!("Check the fabric map on {}.", piece.name)));
+        }
         parts.push(ad_import::Part {
             name: piece.name.clone(),
             faces: start..mesh.faces.len(),
@@ -140,6 +148,9 @@ pub(super) fn assemble(
     ad_interchange::validate_mesh(&mesh)?;
     let mut layout = Layout::new(parts.len());
     layout.body_mask = mask(spans);
+    if movement.iter().any(|&v| v > 0) {
+        layout.movement = movement.into();
+    }
     layout.solved = Some(Solved(Arc::new(mesh.clone())));
     let source = (0..mesh.faces.len() as u32)
         .map(|i| ad_import::Provenance {
@@ -194,7 +205,19 @@ mod tests {
             w.pieces[i].visible = i != 1;
         }
         let stop = AtomicBool::new(false);
+        let mut motion = vec![0; w.pieces[0].scene.garment().unwrap().positions.len()];
+        motion[1] = 197;
+        w.pieces[0]
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .movement = motion.clone().into();
         let (snap, draft) = assemble(&w, &w.visible_layers(), &stop)?;
+        assert_eq!(&snap.layout.movement[..motion.len()], motion);
+        assert!(snap.layout.movement[motion.len()..].iter().all(|&b| b == 0));
         let a = w.pieces[0].scene.garment().unwrap();
         let m = &snap.layout.solved.unwrap().0;
         let n = a.positions.len();
@@ -214,6 +237,8 @@ mod tests {
         w.reorder(&first, &other)?;
         let (swapped, _) = assemble(&w, &w.visible_layers(), &stop)?;
         assert_eq!(w.pieces[2].id, first);
+        assert_eq!(&swapped.layout.movement[n..], motion);
+        assert!(swapped.layout.movement[..n].iter().all(|&b| b == 0));
         assert_eq!(&swapped.layout.solved.unwrap().0.positions[n..], outer);
         w.reorder(&first, &hidden)?;
         assert_eq!(w.pieces[0].id, first);

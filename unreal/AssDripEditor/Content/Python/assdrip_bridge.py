@@ -92,7 +92,7 @@ def probe():
         else:
             details.append("Active SM6, skin cache, 16-bit indices and unlimited bone influences")
     report = dict(format="assdrip.probe/1", project_id=_identity(), engine=version.group(1),
-                  engine_build=build, adapter_major=1, adapter_version="1.2.0",
+                  engine_build=build, adapter_major=1, adapter_version="1.3.0",
                   capabilities=caps, details=details)
     _write(_saved() / "probe.json", report)
     return report

@@ -164,6 +164,11 @@ pub(super) fn compatible(first: &Snapshot, other: &Snapshot) -> Result<()> {
             "Choose sizes from the same working skeleton and engine build.",
         ));
     }
+    if first.layout.movement != other.layout.movement {
+        return Err(error(
+            "Use the same fabric map for each size of this outfit.",
+        ));
+    }
     if first.layout.body_mask != other.layout.body_mask {
         return Err(error(
             "A shared outfit needs the same body mask on each size.",
@@ -319,6 +324,12 @@ fn stage_checked(
             return Err(Error::new("AD_CAPABILITY", capability));
         }
     }
+    if !s.layout.movement.is_empty() && probe["adapter_version"] != "1.3.0" {
+        return Err(Error::new(
+            "AD_FABRIC",
+            "Fabric needs AssDripEditor 1.3. Install the bundled plugin and check the project again.",
+        ));
+    }
     let mask_data = if s.layout.body_mask.is_empty() {
         None
     } else {
@@ -336,7 +347,7 @@ fn stage_checked(
     if sizes.len() > 1
         && !matches!(
             probe["adapter_version"].as_str(),
-            Some("1.1.0" | "1.1.1" | "1.2.0")
+            Some("1.1.0" | "1.1.1" | "1.2.0" | "1.3.0")
         )
     {
         return Err(Error::new(
@@ -378,6 +389,7 @@ fn stage_checked(
         "authoring_sha256":digest,"sources":sources,
         "materials":table,"tests":tests
     });
+    write_fabric(&temp, &mut meta, &s.layout.movement)?;
     if let Some(data) = mask_data {
         meta["mask"] = put(&temp, "body-mask.png", &data)?;
     }
@@ -394,6 +406,19 @@ fn stage_checked(
     }
     fs::rename(temp, &target)?;
     Ok(target.join("manifest.json"))
+}
+
+fn write_fabric(temp: &Path, meta: &mut Value, movement: &[u8]) -> Result<()> {
+    if !movement.is_empty() {
+        if !movement.contains(&0) || movement.iter().all(|&v| v == 0) {
+            return Err(error(
+                "Pin part of the garment and leave some fabric free to move.",
+            ));
+        }
+        meta["format"] = json!("assdrip.job/2");
+        meta["fabric"] = put(temp, "movement.bin", movement)?;
+    }
+    Ok(())
 }
 
 fn write_sizes(temp: &Path, sizes: &[Snapshot]) -> Result<(Vec<Value>, Vec<Value>, String)> {
@@ -800,6 +825,34 @@ mod tests {
             job.sources[0].lods[0].positions,
             job.sources[3].lods[0].positions
         );
+        let mut map = vec![0; job.sources[0].lods[0].positions.len()];
+        assert!(write_fabric(dir.path(), &mut meta, &map).is_err());
+        map[1] = 127;
+        write_fabric(dir.path(), &mut meta, &map)?;
+        fs::write(&manifest, serde_json::to_vec(&meta).unwrap())?;
+        let with_fabric = load_job(&manifest)?;
+        assert_eq!(with_fabric.meta["format"], "assdrip.job/2");
+        let mut mixed = with_fabric.meta.clone();
+        mixed["format"] = json!("assdrip.job/1");
+        assert!(Kind::Job.validate(&mixed).is_err());
+        let mut absent = with_fabric.meta;
+        absent.as_object_mut().unwrap().remove("fabric");
+        assert!(Kind::Job.validate(&absent).is_err());
+        fs::write(dir.path().join("movement.bin"), vec![1; map.len()])?;
+        assert!(load_job(&manifest).is_err());
+        fs::write(dir.path().join("movement.bin"), &map)?;
+        let mut short = meta.clone();
+        let data = &map[1..];
+        fs::write(dir.path().join("movement.bin"), data)?;
+        short["fabric"]["bytes"] = json!(data.len());
+        short["fabric"]["sha256"] = json!(sha256(data));
+        fs::write(&manifest, serde_json::to_vec(&short).unwrap())?;
+        assert!(matches!(load_job(&manifest), Err(e) if e.code == "AD_FABRIC"));
+        fs::write(dir.path().join("movement.bin"), &map)?;
+        fs::write(&manifest, serde_json::to_vec(&meta).unwrap())?;
+        sizes[1].layout.movement = map.into();
+        assert!(compatible(&sizes[0], &sizes[1]).is_err());
+        sizes[1].layout.movement = Default::default();
         fs::write(dir.path().join("size03/garment.admesh"), b"truncated")?;
         assert!(load_job(&manifest).is_err());
         sizes[1].layout.body_mask.push([4, 1, 16]);

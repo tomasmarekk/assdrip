@@ -109,7 +109,9 @@ export function paintSurface(
   const ndc = new T.Vector2();
   const geo = layer.mesh.geometry;
   const overlay =
-    opts.tool === "inspect" ? undefined : footprintOverlay(layer.mesh, draw);
+    opts.tool === "inspect"
+      ? undefined
+      : footprintOverlay(layer.mesh, draw, layer.movement?.mask);
   const targets = Array.from(layers.values())
     .filter((l) => l.mesh.visible)
     .map((l) => ({ object: l.mesh, geo: l.mesh.geometry }));
@@ -210,9 +212,12 @@ export function paintSurface(
             : "No editable points · Check radius and freeze");
       if (anchored) {
         const label = opts.tool === "cord" ? "Strap" : "Hemline";
-        const action = tool.startsWith("fix") ? "Pin" : "Release";
+        const pin = tool.startsWith("fix");
+        let pinned = 0;
+        if (!pin) for (const w of overlay.values.values()) if (!w) pinned++;
+        const restored = pinned ? ` · Repin ${pinned.toLocaleString()}` : "";
         hint.textContent = count
-          ? `${action} · ${label} · ${count.toLocaleString()} points`
+          ? `${pin ? "Pin" : "Release"} · ${label} · ${(count - pinned).toLocaleString()} points${restored}`
           : opts.tool === "cord"
             ? "Pick a narrow strap just below its anchor"
             : "Choose a higher point on the garment";

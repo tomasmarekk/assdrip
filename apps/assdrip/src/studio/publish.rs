@@ -447,9 +447,13 @@ pub(super) fn build(
         .as_ref()
         .ok_or_else(|| invalid("Select a MetaHuman first."))?;
     let (project,engine)=creator::linked(p).ok_or_else(||invalid("Create a character from presets or import a character through Unreal Engine to enable native export."))?;
-    bundle::check_studio(&engine, &project)?;
     let root = project.parent().unwrap();
     let _lease = ad_project::storage::Directory::open(root)?;
+    let fabric = w
+        .pieces
+        .iter()
+        .any(|piece| !piece.edit().history.current.movement.is_empty());
+    let adapter = bundle::prepare_studio(&engine, &project, fabric)?;
     let response = read_metadata(&root.join("response.json"))?;
     let extras = additional(&response, &p.hash, wearers)?;
     let response = creator::profile_response(&response, &p.hash)?;
@@ -478,6 +482,12 @@ pub(super) fn build(
             )));
         }
         slugs.push(unique_slug(&piece.name, "Item", &mut names));
+    }
+    if adapter.is_some() {
+        let script = format!("probe_{}.py", new_item_id());
+        fs::File::create_new(root.join(&script))?
+            .write_all(b"import assdrip_bridge\nassdrip_bridge.probe()\n")?;
+        creator::execute(&engine, &project, &script, stop)?;
     }
     for (index, (piece, name)) in w.pieces.iter().zip(slugs).enumerate() {
         if stop.load(Ordering::Relaxed) {
@@ -537,6 +547,9 @@ pub(super) fn build(
     let script = format!("{file}.py");
     write_script(&root.join(&script), include_str!("publish.py"))?;
     creator::execute(&engine, &project, &script, stop)?;
+    if let Some(adapter) = adapter {
+        adapter.restore()?;
+    }
     let report = read_metadata(&root.join(format!("{file}.result.json"))).map_err(|_| {
         invalid(format!(
             "The editor did not return a build report. See {}",

@@ -162,8 +162,9 @@ def validate_trial(job_id):
     require(folder.resolve() == root.resolve() / "jobs" / job_id, "Job left its assigned directory")
     raw = _read(folder, "manifest.json", 16 << 20)
     job = decode(raw)
-    validate_keys(job, "format job_id build_id garment_slug revision mode origin project_id engine engine_build adapter_major sources tests materials authoring_sha256".split(), ["mask"])
-    require(job["format"] == "assdrip.job/1" and job["mode"] == "parametric" and job["origin"] == "ue"
+    validate_keys(job, "format job_id build_id garment_slug revision mode origin project_id engine engine_build adapter_major sources tests materials authoring_sha256".split(), ["mask","fabric"])
+    require(job["format"] == ("assdrip.job/2" if "fabric" in job else "assdrip.job/1"), "Unsupported fabric job format")
+    require(job["mode"] == "parametric" and job["origin"] == "ue"
             and job["job_id"] == job_id and re.fullmatch("B_[0-9a-f]{16}", job["build_id"])
             and re.fullmatch("[0-9a-f]{64}", job["authoring_sha256"])
             and type(job["revision"]) is int and 0 <= job["revision"] <= 2147483647, "Invalid job identity")
@@ -194,6 +195,12 @@ def validate_trial(job_id):
     require(len({s["body"].get_path_name().lower() for s in sizes}) == len(sizes), "Duplicate Full Body")
     require(all(s["skeleton"] == first["skeleton"] and s["counts"] == first["counts"]
                 and s["topology"] == first["topology"] for s in sizes), "Incompatible size or skeleton")
+    if "fabric" in job:
+        weights = _payload(folder, job["fabric"], "movement.bin", 1000000)
+        require(len(weights) == first["counts"][0] and 0 in weights and any(weights),
+                "Expected one fabric value per vertex, with both anchored and moving points")
+        for size in sizes:
+            size["movement"] = weights
     mask_info = None
     if "mask" in job:
         require(probe["capabilities"]["mask"] in ("available", "proven"), "Body masks unavailable")
@@ -287,6 +294,19 @@ def _material(trial, i, spec):
     return _save(trial,mat,"MAT")
 
 
+def _split_points(size):
+    # A UV or tangent split often duplicates a complete strip of positions.
+    # Restrict seam reconstruction to a separate simulation source.
+    points = set()
+    # The native resize and weight solve also operate on the pinned area.
+    for i in range(len(size["movement"])):
+        p = struct.unpack_from("<3d", size["data"], 32 + 24*i)
+        if p in points:
+            return True
+        points.add(p)
+    return False
+
+
 def create_static(trial, size, materials):
     job = trial["job"]
     slots = [m["slot"] for m in job["materials"]]
@@ -295,7 +315,14 @@ def create_static(trial, size, materials):
     require(not result, result)
     suffix = f"_{index+1:02d}" if index else ""
     mesh = unreal.load_asset(trial["dest"] + "/SM_" + job["garment_slug"] + suffix)
-    return _save(trial,mesh,"SM")
+    _save(trial,mesh,"SM")
+    if "movement" in size and _split_points(size):
+        result = unreal.AssDripCapture.create_static_garment(
+            size["data"], job["garment_slug"], job["build_id"], slots, materials, index, True)
+        require(not result, result)
+        surface = unreal.load_asset(trial["dest"] + "/SM_Drape_" + job["garment_slug"] + suffix)
+        size["surface"] = _save(trial, surface, "OTHER")
+    return mesh
 
 
 def begin_trial(job_id):
@@ -345,17 +372,68 @@ def cloth_graph(trial, size):
     size["cloth"] = asset
     graph = df.get_dataflow_from_asset(asset)
     terminal = df.get_graph_info(graph,"").nodes[0].path
-    source = df.add_node(graph,"","FChaosClothAssetStaticMeshImportNode_v2","ImportGarment",unreal.Vector2D(-850,0))
-    transfer = df.add_node(graph,"","FChaosClothAssetTransferSkinWeightsNode","ProjectWeights",unreal.Vector2D(-430,0))
-    df.set_node_properties(graph,source.path,{"StaticMesh":size["static"].get_path_name(),
-                                             "bImportSimMesh":"False","bImportRenderMesh":"True"})
-    df.set_node_properties(graph,transfer.path,{"TargetMeshType":"Render","RenderMeshSourceType":"SkeletalMesh",
-                                               "SkeletalMesh":size["body"].get_path_name(),
-                                               "TransferMethod":"ClosestPointOnSurface","MaxNumInfluences":"Eight"})
-    df.add_link(graph,source.path+".Collection",transfer.path+".Collection")
-    df.add_link(graph,transfer.path+".Collection",terminal+".CollectionLods[0]")
+    fabric = "movement" in size
+    separate = "surface" in size
+    steps = [("StaticMeshImportNode_v2", "ImportGarment", {
+        "StaticMesh": size["static"].get_path_name(), "bImportSimMesh":str(fabric and not separate), "bImportRenderMesh":"True"})]
+    if fabric:
+        path = unreal.AssDripCapture.create_fabric_collider(asset, size["body"], size["static"], size["movement"])
+        require(path.startswith(trial["dest"] + "/PH_"), "Could not build fabric collision. " + path)
+        collider = _save(trial, unreal.load_asset(path), "OTHER")
+        size["collider"] = path
+        if separate:
+            steps.append(("MergeClothCollectionsNode_v2", "MergeSurface", {}))
+        steps.extend([
+            ("DeleteElementNode", "SimulationRegion", {}),
+            ("WeightMapNode", "Travel", {"OutputName":'(StringValue="MaxDistance")', "MapOverrideType":"ReplaceAll"}),
+        ])
+    steps.append(("TransferSkinWeightsNode", "ProjectWeights", {
+        "TargetMeshType":"All" if fabric else "Render", "RenderMeshSourceType":"SkeletalMesh",
+        "SkeletalMesh":size["body"].get_path_name(), "TransferMethod":"ClosestPointOnSurface", "MaxNumInfluences":"Eight"}))
+    if fabric:
+        steps.extend([
+            ("SetPhysicsAssetNode", "Collision", {"PhysicsAsset":collider.get_path_name()}),
+            ("SimulationDefaultConfigNode", "FabricConfig", {}),
+            ("SimulationMaxDistanceConfigNode", "Constraint", {"MaxDistance":'(Low=0,High=10.5,WeightMap="MaxDistance")'}),
+            ("SimulationAnimDriveConfigNode", "Drape", {
+                "AnimDriveStiffness":'(Low=0.64,High=0.44,WeightMap="MaxDistance")',
+                "AnimDriveDamping":'(Low=0.58,High=0.49,WeightMap="MaxDistance")'}),
+            ("ProxyDeformerNode_v3", "Mapping", {}),
+            ("WeightMapNode", "Attachment", {"MeshTarget":"Render", "MapOverrideType":"ReplaceAll",
+                                             "OutputName":'(StringValue="RenderDeformerSkinningBlend")'}),
+        ])
+    previous = None
+    for i, (kind, name, properties) in enumerate(steps):
+        node = df.add_node(graph, "", "FChaosClothAsset" + kind, name, unreal.Vector2D(420 * (i - len(steps)), 0))
+        if properties:
+            df.set_node_properties(graph, node.path, properties)
+        if name == "MergeSurface":
+            # Use two native imports so the displayed source keeps its original corners.
+            sim = df.add_node(graph, "", "FChaosClothAssetStaticMeshImportNode_v2", "Seams",
+                              unreal.Vector2D(-420 * len(steps), 350))
+            df.set_node_properties(graph, sim.path, {"StaticMesh":size["surface"].get_path_name(),
+                                                     "bImportSimMesh":"True","bImportRenderMesh":"False"})
+            df.add_link(graph, sim.path + ".Collection", node.path + ".Collections[0]")
+            df.add_link(graph, previous, node.path + ".Collections[1]")
+        elif previous:
+            df.add_link(graph, previous, node.path + ".Collection")
+        previous = node.path + ".Collection"
+    df.add_link(graph, previous, terminal + ".CollectionLods[0]")
     df.set_dataflow_terminal(asset,terminal)
+    if fabric:
+        reason = unreal.AssDripCapture.bind_fabric(asset, size["static"], size["movement"])
+        require(not reason, reason)
     return graph
+
+
+def fabric_stats(asset):
+    stats = unreal.AssDripCapture.inspect_fabric(asset)
+    match = re.fullmatch(r"sim=(\d+) pinned=(\d+) moving=(\d+) render=(\d+) bodies=(\d+)", stats)
+    require(match, "Missing simulation in " + asset.get_name() + "  " + stats)
+    sim, pinned, moving, render, bodies = map(int, match.groups())
+    require(0 < pinned < sim and 0 < moving < render and bodies > 0,
+            "Incomplete fabric binding in " + asset.get_name() + "  " + stats)
+    return stats
 
 
 def evaluate(trial, asset, kind):
@@ -364,6 +442,8 @@ def evaluate(trial, asset, kind):
     stats = unreal.AssDripCapture.inspect_render_data(asset)
     require(re.fullmatch(r"lods=[1-9]\d* vertices=[1-9]\d* triangles=[1-9]\d* sections=[1-9]\d* bones=[1-9]\d*",stats),
             "Missing built data for " + asset.get_name() + "  " + stats)
+    if "fabric" in trial["job"]:
+        trial["journal"][kind + "_fabric"] = fabric_stats(asset)
     trial["journal"][kind] = stats
     _save(trial,asset,kind)
     return stats
@@ -470,6 +550,13 @@ def stage_result(trial):
                 "Missing native dependency for " + s["name"])
         sources.append(dict(name=s["name"], profile_sha256=s["profile"], cloth=ca, source=sm,
                             body=body, render=s["render"], mask=s["mask"]))
+        if "movement" in s:
+            require(s["collider"].split(".")[0] in links[ca], "Missing collision asset for " + s["name"])
+            sources[-1].update(fabric=fabric_stats(s["cloth"]), collider=s["collider"])
+            if "surface" in s:
+                path = s["surface"].get_path_name().split(".")[0]
+                require(path in links[ca], "Missing simulation surface")
+                sources[-1]["surface"] = path
     if trial["mask_info"]:
         mask_package = trial["mask_info"]["texture"].split(".")[0]
         require(mask_package in links[packages["WI"]], "Wardrobe item did not retain the body mask")
@@ -479,6 +566,8 @@ def stage_result(trial):
                    cloth=trial["journal"]["CA"],outfit=trial["journal"]["OA"],
                    pipeline=pipeline.get_class().get_name(),editor_pipeline=editor.get_class().get_name(),
                    links=links, body_mask=trial["mask_info"], sources=sources)
+    if "fabric" in trial["job"]:
+        summary.update(outfit_fabric=fabric_stats(trial["outfit"]), movement_sha256=trial["job"]["fabric"]["sha256"])
     return _result(trial,"staged",summary,"AD_REVIEW","Check the transferred weights, garment fit, resize, assembly and independent reuse.")
 
 
@@ -491,7 +580,7 @@ def _result(trial, state, summary, code, message):
     result = {k:job[k] for k in ("job_id","build_id","garment_slug","revision","mode","project_id","engine","engine_build","origin")}
     checks = dict.fromkeys("asset_reload wear_remove assembly motion materials weights resize".split(),"not_run")
     checks.update(profile_match="pass",mask="not_run" if "mask" in job else "not_applicable",lod="not_applicable")
-    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.2.0",
+    result.update(format="assdrip.result/1",manifest_sha256=trial["manifest_sha256"],adapter_version="1.3.0",
                   status=state,checks=checks,assets=trial["journal"]["assets"],evidence=[bridge._ref(evidence)],
                   issues=[dict(code=code,severity="error" if state=="failed" else "warning",message=message[:500])])
     bridge._write(output,result)
