@@ -16,6 +16,7 @@ pub enum Operation {
     },
     Fit,
     Correct,
+    Conform,
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
     Smooth {
@@ -29,6 +30,9 @@ pub enum Operation {
     Transfer {
         distance_mm: f64,
         pin: Vec<(BoneId, Vec<usize>)>,
+    },
+    Registered {
+        distance_mm: f64,
     },
 }
 struct Request {
@@ -105,6 +109,68 @@ impl Request {
         let mut review = None;
         let (summary, focus) = match self.op {
             Operation::Inspect => unreachable!(),
+            Operation::Conform => {
+                let gap = self.layout.gap_mm / 1000.;
+                let locked: Vec<_> = (0..mesh.positions.len())
+                    .map(|i| self.layout.frozen.contains(&i))
+                    .collect();
+                let mut points = mesh.positions.clone();
+                if crate::studio::dress::flared(&points) {
+                    crate::studio::dress::tighten(
+                        &profile,
+                        &mesh,
+                        &mut points,
+                        &locked,
+                        gap,
+                        stop,
+                    )?;
+                } else {
+                    crate::studio::contour::conform(
+                        &profile,
+                        &mesh,
+                        &mut points,
+                        crate::studio::contour::Target {
+                            torso: None,
+                            locked: &locked,
+                            gap,
+                            pull: 1.,
+                        },
+                        stop,
+                    )?;
+                }
+                let mut scanner =
+                    ad_geometry::contact::Scanner::new(&profile.body, &mesh, gap, stop)
+                        .map_err(failure)?;
+                let before = scanner
+                    .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
+                    .map_err(failure)?;
+                let after = scanner
+                    .measure(profile.body.positions.clone(), points.clone(), stop)
+                    .map_err(failure)?;
+                if after.crossings > before.crossings
+                    || after.depth_mm > before.depth_mm + 0.1
+                    || after.cloth_pairs > before.cloth_pairs
+                {
+                    return Err(Error::new(
+                        "AD_FIT",
+                        "Tightening would add intersections. Kept the previous shape.",
+                    ));
+                }
+                let changed = mesh.positions != points;
+                mesh.positions = points;
+                let note = if changed {
+                    "Fitted to the body. Existing weights kept."
+                } else {
+                    "No safe change found. Try the sculpt brush."
+                };
+                (
+                    format!(
+                        "{note}\nBody crossings {} to {} · self-intersections {} to {}.",
+                        before.crossings, after.crossings, before.cloth_pairs, after.cloth_pairs
+                    ),
+                    None,
+                )
+            }
             Operation::Dress { align } => {
                 if !self.layout.frozen.is_empty()
                     || !self.layout.weight_locks.is_empty()
@@ -276,7 +342,12 @@ impl Request {
                 }
                 crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?
             }
-            Operation::Transfer { distance_mm, pin } => {
+            op @ (Operation::Transfer { .. } | Operation::Registered { .. }) => {
+                let (distance_mm, pin, registered) = match op {
+                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, false),
+                    Operation::Registered { distance_mm } => (distance_mm, vec![], true),
+                    _ => unreachable!(),
+                };
                 let mut pinned = std::collections::BTreeMap::new();
                 for (bone, points) in pin {
                     for i in points {
@@ -293,8 +364,12 @@ impl Request {
                     pinned: &pinned,
                 };
                 let limit = options.limit;
-                let tx =
-                    ad_motion::transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
+                let transfer = if registered {
+                    ad_motion::transfer_registered
+                } else {
+                    ad_motion::transfer
+                };
+                let tx = transfer(&profile.body, &mesh, options, stop).map_err(failure)?;
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
                 let summary = format!(
                     "{} vertices · {} interpolated · {} linked · {} pinned · {} lost over 2% weight. Check motion before export.",
@@ -586,17 +661,41 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
     }
     Ok(())
 }
+pub(super) struct Tailoring {
+    pub dress: bool,
+    pub hem: Option<f64>,
+    pub distance: f64,
+    pub pattern: Option<crate::studio::pattern::Pattern>,
+    pub ease: Option<f64>,
+}
+
+pub(super) fn clearance(ease: Option<f64>, default: f64) -> Result<f64> {
+    match ease {
+        Some(v) if (1.0..=30.0).contains(&v) => Ok(v / 1000.),
+        None => Ok(default),
+        _ => Err(Error::new(
+            "AD_FIT",
+            "Choose a clearance between 1 and 30 mm.",
+        )),
+    }
+}
+
 /// All positioning gestures are a single draft. Do not change the accepted
 /// mesh or undo stack until both the fit and weight transfer have succeeded.
 pub(super) fn tailor(
     scene: &mut Scene,
     revision: u64,
     placement: ad_project::edit::Placement,
-    dress: bool,
-    hem: Option<f64>,
-    distance: f64,
+    settings: Tailoring,
     stop: &AtomicBool,
 ) -> Result<String> {
+    let Tailoring {
+        dress,
+        hem,
+        distance,
+        pattern,
+        ease,
+    } = settings;
     let edit = scene
         .edit
         .as_ref()
@@ -611,6 +710,8 @@ pub(super) fn tailor(
         Operation::Correct
     };
     let mut request = Request::new(edit, Some(profile.clone()), op);
+    let gap = clearance(ease, request.layout.gap_mm / 1000.)?;
+    request.layout.gap_mm = gap * 1000.;
     request.layout.placement = placement;
     if edit.history.revision.0 != revision
         || request.layout.solved.is_some()
@@ -622,7 +723,64 @@ pub(super) fn tailor(
             "The placement is invalid or has changed. Reopen placement.",
         ));
     }
-    let (mesh, summary, review) = if let Some(hem) = hem {
+    let (mesh, summary, review) = if let Some(pattern) = pattern {
+        if dress
+            || hem.is_some()
+            || !request.layout.frozen.is_empty()
+            || !request.layout.weight_locks.is_empty()
+        {
+            return Err(Error::new(
+                "AD_FIT",
+                "Choose an editable garment for automatic placement.",
+            ));
+        }
+        let source = &edit.draft.mesh;
+        let points = pattern.preview(&profile, source, gap, &placement, stop)?;
+        let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, source, gap, stop)
+            .map_err(failure)?;
+        let after = scanner
+            .measure(profile.body.positions.clone(), points.clone(), stop)
+            .map_err(failure)?;
+        let initial = ad_geometry::contact::SelfGuard::new(source, stop)
+            .map_err(failure)?
+            .initial();
+        let mut mesh = source.clone();
+        mesh.positions = points;
+        let lead = if after.crossings > 0 {
+            format!(
+                "Partial fit · {} body crossings. Check seams and closed openings before export.",
+                after.crossings
+            )
+        } else {
+            "No body crossings in the reference pose. Check motion next.".into()
+        };
+        let note = if after.cloth_pairs > initial {
+            " Some panels overlap. Inspect folds."
+        } else {
+            ""
+        };
+        let summary = format!(
+            "{lead}\nSelf-intersections {initial} to {}.{note}",
+            after.cloth_pairs
+        );
+        if pattern.cut == crate::studio::pattern::Cut::Skirt {
+            mesh.skin = crate::studio::dress::skirt_weights(&profile, &mesh, stop)?;
+            ad_import::refresh_basis(source, &mut mesh)?;
+            validate_mesh(&mesh)?;
+            (Arc::new(mesh), summary, None)
+        } else {
+            let mut transfer = Request::new(
+                edit,
+                Some(profile),
+                Operation::Registered {
+                    distance_mm: distance,
+                },
+            );
+            transfer.layout.solved = Some(Solved(Arc::new(mesh)));
+            let weighted = transfer.run(stop)?;
+            (weighted.mesh.unwrap(), summary, weighted.review)
+        }
+    } else if let Some(hem) = hem {
         if !dress
             || !(0.02..=0.46).contains(&hem)
             || !request.layout.frozen.is_empty()
@@ -671,7 +829,11 @@ pub(super) fn tailor(
     };
     ad_geometry::check(stop).map_err(failure)?;
     scene.work.pending_review = review;
-    accept_placed(scene, mesh, hem.is_none().then_some(placement));
+    accept_placed(
+        scene,
+        mesh,
+        (hem.is_none() && pattern.is_none()).then_some(placement),
+    );
     Ok(summary)
 }
 pub fn apply(scene: &mut Scene, op: Operation, stop: &AtomicBool) -> Result<String> {

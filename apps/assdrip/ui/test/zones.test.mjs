@@ -30,3 +30,24 @@ test("keep size preserves off-centre source dimensions and targets the selected 
   assert.equal(p.translation_mm[0], 500);
   assert.equal(suggest(geo, box, new Set([-7]), false).translation_mm[0], -500);
 });
+
+import { initialStyle, patternFor } from "../src/zones.ts";
+test("fit uses the chosen cut, sleeve length and trouser legs", () => {
+  const arms = selectionFor("Jacket");
+  assert.equal(initialStyle("wool_jacket_23"), "Jacket");
+  assert.equal(initialStyle("camo jeans"), "Pants");
+  assert.equal(initialStyle("a", true), "Dress");
+  assert.equal(patternFor(arms, "Jacket", false).cut, "sleeves");
+  assert.equal(patternFor(arms, "Jacket", true), null);
+  const cropped = patternFor(switchZone(arms, 6, true), "Jacket", false);
+  assert.ok(cropped.cuff > patternFor(arms, "Jacket", false).cuff);
+  assert.equal(patternFor(switchZone(arms, 6, false), "Jacket", false), null);
+  const pants = selectionFor("Pants");
+  assert.equal(patternFor(pants, "Pants", false).cut, "legs");
+  assert.equal(patternFor(pants, "Pants", false).low, 0.052);
+  assert.equal(
+    patternFor(switchZone(pants, 11, true), "Pants", false).low,
+    0.075,
+  );
+  assert.equal(patternFor(selectionFor("Hat"), "Hat", false), null);
+});

@@ -184,7 +184,7 @@ function skin(
         float torso = (rest.y - bottom)/height;
         float center = abs(rest.x)/height;
         float hem = .655 + .005 * cos(center*36.);
-        float neck = .747 - .026 * smoothstep(.015,.083,center);
+        float neck = .703 + .037 * smoothstep(.0,.038,center) - .019 * smoothstep(.045,.083,center);
         float side = .087 - .014*smoothstep(.706,.76,torso);
         float top = min(min(torso-hem,neck-torso),side-center);
         float shorts = min(min(torso-.42,.558-torso),.138-center);

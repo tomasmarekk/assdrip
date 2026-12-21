@@ -470,14 +470,25 @@ export class Viewport {
     for (let i = 0; i < pos.count; i++) {
       const n = points.getX(i) * 3;
       if (n < 0 || n + 2 >= positions.length)
-        throw Error("Dress preview does not match the garment.");
+        throw Error("Fitting preview does not match the garment.");
       pos.setXYZ(i, positions[n], positions[n + 1], positions[n + 2]);
     }
     geo.computeVertexNormals();
     geo.computeBoundingBox();
     geo.computeBoundingSphere();
     const covered = this.pose.covered.value;
-    this.pose.covered.value = true;
+    const body = this.layers.get("body")?.mesh.geometry.boundingBox;
+    const box = geo.boundingBox;
+    if (body && box) {
+      const h = body.max.y - body.min.y;
+      const chest = body.min.y + h * 0.705;
+      this.pose.covered.value =
+        covered ||
+        (box.min.y < chest &&
+          box.max.y > chest &&
+          box.min.x < -0.04 * h &&
+          box.max.x > 0.04 * h);
+    }
     layer.mesh.geometry = geo;
     this.draw = true;
     return () => {

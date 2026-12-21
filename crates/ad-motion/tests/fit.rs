@@ -111,8 +111,18 @@ fn barycentric_seeds_do_not_cross_disconnected_regions() {
     );
     let mut reversed = near.clone();
     reversed.faces[0].vertices.swap(1, 2);
+    let pins = Default::default();
     assert!(matches!(
-        transfer(&body, &reversed, options(&Default::default()), &stop),
+        transfer(&body, &reversed, options(&pins), &stop),
+        Err(Failure::Unassigned(_))
+    ));
+    let lining = ad_motion::transfer_registered(&body, &reversed, options(&pins), &stop).unwrap();
+    assert_eq!(lining.skin.influences, out.skin.influences);
+    for p in &mut reversed.positions {
+        p.z += 0.04;
+    }
+    assert!(matches!(
+        ad_motion::transfer_registered(&body, &reversed, options(&pins), &stop),
         Err(Failure::Unassigned(_))
     ));
 }

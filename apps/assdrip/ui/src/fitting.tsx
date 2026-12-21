@@ -33,6 +33,8 @@ import {
   keysFor,
   zones,
   dressHem,
+  initialStyle,
+  patternFor,
   identity,
 } from "./zones";
 
@@ -55,6 +57,44 @@ function Option({
         <Label>{label}</Label>
       </Checkbox.Content>
     </Checkbox>
+  );
+}
+
+const silhouettes: Record<string, string> = {
+  Dress:
+    "M9 3Q12 6 15 3L17 4 15 9Q14 11 20 20Q12 23 4 20Q10 11 9 9L7 4Z M9 10H15",
+  Top: "M8 3Q12 7 16 3L22 7 19 11 17 10V21H7V10L5 11 2 7Z",
+  Jacket:
+    "M9 3L12 6 15 3 19 5 22 17 19 18 17 11V21H7V11L5 18 2 17 5 5Z M12 6V21 M8 4L9 8 12 11 15 8 16 4",
+  Vest: "M8 3L12 9 16 3 19 4Q16 10 19 11V20L14 21 12 19 10 21 5 20V11Q8 10 5 4Z M12 9V19",
+  Skirt: "M7 5H17L21 19Q12 22 3 19Z M7 8H17 M10 9L8 20 M14 9L16 20",
+  Pants: "M6 3H18L19 21H14L12 10 10 21H5Z M6 6H18 M12 6V8",
+  Belt: "M2 9Q12 11 22 9V15Q12 17 2 15Z M9 10V16H15V10Z M13 13H16",
+  Boots:
+    "M5 3H13L12 12 15 15 20 17Q22 18 21 21H4L5 15Z M4 18H20 M9 8H13 M9 11H12",
+  Shoes:
+    "M3 11Q7 14 10 7L15 12 21 14Q23 15 21 18H3Q1 14 3 11Z M3 15H21 M12 10L10 12",
+  Gloves:
+    "M8 21L7 17 3 11Q3 8 7 11V5Q8 3 10 5V3Q11 1 13 3V5Q15 3 16 5V7Q19 5 19 8V13L17 18V21Z M8 18H17",
+  Hat: "M6 13L7 6Q8 4 12 6Q16 4 17 6L18 13Q23 13 22 16Q12 20 2 16Q1 13 6 13Z M6 13Q12 15 18 13",
+  "Full body":
+    "M9 3L12 5 15 3 19 5 22 12 19 13 16 9 18 21H14L12 14 10 21H6L8 9 5 13 2 12 5 5Z M8 11H16",
+};
+function CutIcon({ name }: { name: string }) {
+  return (
+    <svg
+      width="20"
+      height="20"
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="1.55"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d={silhouettes[name]} />
+    </svg>
   );
 }
 
@@ -117,7 +157,7 @@ type Props = {
 };
 export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
   const [step, go] = useState(added ? 0 : 1);
-  const [kind, pick] = useState(item.dress ? "Dress" : "Top");
+  const [kind, pick] = useState(() => initialStyle(item.name, item.dress));
   const [selection, select] = useState(() => selectionFor(kind));
   const [mirror, reflect] = useState(true),
     [keep, preserve] = useState(false);
@@ -125,24 +165,28 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
     [exact, precision] = useState(false);
   const [distance, range] = useState(85);
   const [placement, set] = useState(item.placement);
+  const [ease, allow] = useState(3);
   const [pattern, received] = useState<{
-    hem: number;
+    key: string;
     points?: Float32Array;
     error?: string;
   }>();
   const hem = dressHem(selection, kind, keep);
+  const cut = patternFor(selection, kind, keep);
+  const key =
+    hem === null && !cut ? null : JSON.stringify({ hem, pattern: cut, ease });
   const isolated = step === 0;
-  const memo = useRef(new Map<number, Float32Array>());
+  const memo = useRef(new Map<string, Float32Array>());
   const base = useRef(item.placement);
   const stack = useRef<Placement[]>([]),
     undo = useRef<Placement[]>([]);
   const tool = useRef<ReturnType<Viewport["manipulate"]>>(undefined);
   const prev = useRef(item.placement);
   const points =
-    hem !== null && pattern?.hem === hem ? pattern.points : undefined;
+    key !== null && pattern?.key === key ? pattern.points : undefined;
   const error =
-    hem !== null && pattern?.hem === hem ? pattern.error : undefined;
-  const pending = hem !== null && !points && !error;
+    key !== null && pattern?.key === key ? pattern.error : undefined;
+  const pending = key !== null && !points && !error;
   const ready =
     !!selection.size &&
     !pending &&
@@ -175,10 +219,10 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
     [isolated, item.id, view, pieces],
   );
   useEffect(() => {
-    if (hem === null) return;
-    const known = memo.current.get(hem);
+    if (key === null) return;
+    const known = memo.current.get(key);
     if (known) {
-      received({ hem, points: known });
+      received({ key, points: known });
       return;
     }
     let current = true;
@@ -187,16 +231,18 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
         void invoke<ArrayBuffer>("dress_preview", {
           id: item.id,
           revision: item.revision,
-          hem,
+          ...JSON.parse(key),
         }).then(
           (data) => {
             if (!current) return;
             const points = new Float32Array(data);
-            memo.current.set(hem, points);
-            received({ hem, points });
+            if (memo.current.size >= 4)
+              memo.current.delete(memo.current.keys().next().value!);
+            memo.current.set(key, points);
+            received({ key, points });
           },
           (e) => {
-            if (current) received({ hem, error: String(e) });
+            if (current) received({ key, error: String(e) });
           },
         ),
       60,
@@ -205,7 +251,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
       current = false;
       clearTimeout(timer);
     };
-  }, [hem, item.id, item.revision]);
+  }, [key, item.id, item.revision]);
   useLayoutEffect(() => {
     if (isolated) return;
     const restore = points ? view.pattern(item.id, points) : undefined;
@@ -282,6 +328,8 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
       revision: item.revision,
       placement,
       hem,
+      pattern: cut,
+      ease: key === null ? null : ease,
       dress: kind === "Dress",
       distance,
     });
@@ -293,7 +341,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
           <small className="eyebrow">GARMENT SETUP　/　0{step + 1}</small>
           <h2>
             {
-              ["Review your garment", "Where does it go?", "Adjust the fit"][
+              ["Review your garment", "Fit to character", "Adjust the fit"][
                 step
               ]
             }
@@ -302,7 +350,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
             {
               [
                 "Rotate and inspect the source before fitting it to your character.",
-                "Pick a style, then select areas on the figure. The preview updates as you work.",
+                "Pick a style, then select the areas it covers.",
                 "Drag the handles directly on the garment. One click fits the shape and adds animation weights.",
               ][step]
             }
@@ -359,6 +407,36 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
           </>
         ) : step === 1 ? (
           <div className="section">
+            {key !== null && (
+              <div
+                className="fitEase"
+                aria-label="Fabric clearance"
+                role="group"
+              >
+                {(
+                  [
+                    [3, "Fitted"],
+                    [8, "Regular"],
+                    [16, "Relaxed"],
+                  ] as const
+                ).map(([v, label]) => (
+                  <Tooltip key={v} delay={250}>
+                    <Button
+                      size="sm"
+                      aria-pressed={ease === v}
+                      onPress={() => allow(v)}
+                      variant={ease === v ? "primary" : "secondary"}
+                    >
+                      {label}
+                    </Button>
+                    <Tooltip.Content className="tip">
+                      Aim for {v} mm of space from the body. Seams, folds and
+                      the hem can sit farther away.
+                    </Tooltip.Content>
+                  </Tooltip>
+                ))}
+              </div>
+            )}
             <div className="areaGrid">
               <Areas
                 selection={selection}
@@ -376,6 +454,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
                       select(selectionFor(name));
                     }}
                   >
+                    <CutIcon name={name} />
                     {name}
                   </Button>
                 ))}
@@ -388,6 +467,17 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
             />
             <Option checked={keep} label="Keep source size" change={preserve} />
             {!selection.size && <p>Select at least one body area.</p>}
+            {cut && (
+              <p>
+                {cut.cut === "sleeves"
+                  ? "Shoulders, elbows and cuffs follow the reference pose."
+                  : cut.cut === "legs"
+                    ? "Each trouser leg follows its own thigh and calf."
+                    : cut.cut === "skirt"
+                      ? "The waistband follows the hips. The hem stays loose."
+                      : "Follows chest and waist. Select Jacket for long sleeves."}
+              </p>
+            )}
             {kind === "Dress" && (
               <p>
                 For flared, sleeveless dresses. Add or remove leg sections to
@@ -397,7 +487,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
             {pending && (
               <div className="row">
                 <Spinner size="sm" className="taskSpinner" />
-                Preparing shape…
+                Fitting {kind.toLowerCase()}…
               </div>
             )}
             {error && (
@@ -533,9 +623,11 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
               <p>
                 {kind === "Dress"
                   ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
-                  : "Push tight spots out, then attach the fabric to nearby bones."}
+                  : cut
+                    ? "The preview follows your character. Fit & wear checks the surface again and adds animation weights."
+                    : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
               </p>
-              {kind !== "Dress" && (
+              {kind !== "Dress" && cut?.cut !== "skirt" && (
                 <>
                   <Range
                     label="Weight search (mm)"
@@ -551,7 +643,7 @@ export function Fitting({ item, pieces, view, busy, added, finish }: Props) {
                   </small>
                 </>
               )}
-              {hem === null && (
+              {key === null && (
                 <Button
                   size="sm"
                   variant="secondary"

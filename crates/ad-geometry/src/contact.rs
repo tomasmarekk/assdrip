@@ -314,17 +314,30 @@ impl<'a> SelfGuard<'a> {
         if rejected.len() != points.len() {
             return Err(Failure::InvalidInput);
         }
+        let mesh = self.surface.mesh;
+        self.visit_new_pairs(points, stop, |a, b| {
+            for id in [a, b] {
+                for v in mesh.faces[id.0 as usize].vertices {
+                    rejected[v.0 as usize] = true;
+                }
+            }
+        })
+    }
+
+    /// Visit each new intersecting face pair exactly once. Existing overlaps
+    /// still contribute to the total, but need no displacement constraint.
+    pub fn visit_new_pairs(
+        &mut self,
+        points: &[DVec3],
+        stop: &AtomicBool,
+        mut visit: impl FnMut(FaceId, FaceId),
+    ) -> Result<usize> {
         self.surface.refit(points.to_vec(), stop)?;
         let mut count = 0;
-        let mesh = self.surface.mesh;
         self.surface.self_intersections(stop, |a, b, _| {
             count += 1;
             if self.allowed.binary_search(&(a, b)).is_err() {
-                for id in [a, b] {
-                    for v in mesh.faces[id.0 as usize].vertices {
-                        rejected[v.0 as usize] = true;
-                    }
-                }
+                visit(a, b);
             }
         })?;
         Ok(count)
@@ -614,6 +627,35 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn new_pair_is_reported_even_when_total_does_not_change() {
+        let stop = AtomicBool::new(false);
+        let mut m = mesh([ZERO, X, Y]);
+        let cross = [X * 0.2 - Z, X * 0.2 + Z, X * 0.2 + Y];
+        for i in [3, 6] {
+            m.positions
+                .extend(cross.map(|v| v + if i == 3 { ZERO } else { 2. * X }));
+            m.faces.push(Face {
+                vertices: [VertexId(i), VertexId(i + 1), VertexId(i + 2)],
+                slot: 0,
+            });
+            m.corners.extend_from_within(..3);
+        }
+        let mut guard = SelfGuard::new(&m, &stop).unwrap();
+        assert_eq!(guard.initial(), 1);
+        let mut p = m.positions.clone();
+        let mut pairs = vec![];
+        guard
+            .visit_new_pairs(&p, &stop, |a, b| pairs.push((a, b)))
+            .unwrap();
+        assert!(pairs.is_empty());
+        p[3..].rotate_left(3);
+        let count = guard
+            .visit_new_pairs(&p, &stop, |a, b| pairs.push((a, b)))
+            .unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(pairs, [(FaceId(0), FaceId(2))]);
+    }
     #[test]
     fn cloth_folds_and_stretch_follow_each_pose_independently_of_body_hits() {
         let body = mesh([ZERO, X, Y].map(|p| p - Z * 2.));

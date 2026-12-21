@@ -188,3 +188,47 @@ export function suggest(
       .toArray(),
   };
 }
+
+// A label only suggests a starting point. The selected zones and the
+// actual geometry drive the solver, even on an unnamed import.
+export function initialStyle(name: string, flared = false) {
+  const hint = name.toLowerCase().replace(/[_-]/g, " ");
+  if (/\b(jeans|pants|trousers|leggings)\b/.test(hint)) return "Pants";
+  if (/\b(jacket|blazer|sweater|coat|hoodie|long sleeve)\b/.test(hint))
+    return "Jacket";
+  if (/\b(skirt|miniskirt)\b/.test(hint)) return "Skirt";
+  if (flared || /\b(dress|gown)\b/.test(hint)) return "Dress";
+  return (
+    ["Boots", "Shoes", "Gloves", "Hat", "Vest", "Belt"].find((k) =>
+      hint.split(" ").includes(k.toLowerCase()),
+    ) ?? "Top"
+  );
+}
+
+export function patternFor(
+  selection: Set<number>,
+  kind: string,
+  keep: boolean,
+) {
+  if (keep || !selection.size) return null;
+  const { low, high } = limits(selection);
+  const both = (i: number) => selection.has(i) && selection.has(-i);
+  if (kind === "Pants" && selection.has(4) && both(8) && low <= 0.33)
+    return { cut: "legs", low: Math.max(low, 0.045), high, cuff: 0.58 };
+  if (kind === "Skirt" && selection.has(4) && low < 0.45)
+    return { cut: "skirt", low: Math.max(low, 0.03), high, cuff: 0.58 };
+  if (
+    ["Top", "Jacket", "Vest"].includes(kind) &&
+    selection.has(2) &&
+    selection.has(3)
+  ) {
+    if ([5, 6].some((i) => selection.has(i) !== selection.has(-i))) return null;
+    return {
+      cut: both(5) ? "sleeves" : "upper",
+      low: selection.has(4) ? 0.465 : 0.57,
+      high: selection.has(1) ? 0.868 : both(5) ? 0.852 : 0.837,
+      cuff: both(6) ? 0.58 : 0.677,
+    };
+  }
+  return null;
+}

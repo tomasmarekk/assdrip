@@ -1,3 +1,4 @@
+pub(crate) mod contour;
 mod creator;
 pub(crate) mod dress;
 mod fbx;
@@ -6,6 +7,7 @@ mod library;
 mod live;
 mod look;
 mod outfits;
+pub(crate) mod pattern;
 mod preview;
 mod publish;
 mod reconnect;
@@ -43,6 +45,7 @@ struct Workspace {
 }
 #[derive(Default, Clone)]
 struct Studio {
+    fitting: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     preview: Arc<live::Preview>,
     current: Arc<Mutex<Workspace>>,
     stop: Arc<AtomicBool>,
@@ -125,6 +128,8 @@ enum Action {
         placement: Placement,
         dress: bool,
         hem: Option<f64>,
+        pattern: Option<pattern::Pattern>,
+        ease: Option<f64>,
         distance: f64,
     },
     MoveLayer {
@@ -492,6 +497,8 @@ impl Workspace {
                 placement,
                 dress,
                 hem,
+                pattern,
+                ease,
                 distance,
             } => {
                 let piece = w.get_mut(&id)?;
@@ -503,9 +510,13 @@ impl Workspace {
                     &mut piece.scene,
                     revision,
                     placement,
-                    dress,
-                    hem,
-                    distance,
+                    author::Tailoring {
+                        dress,
+                        hem,
+                        distance,
+                        pattern,
+                        ease,
+                    },
                     stop,
                 )?;
                 w.dirty = true;
@@ -593,6 +604,7 @@ impl Workspace {
                 }
                 let op = match mode.as_str() {
                     "fit" => Operation::Correct,
+                    "conform" => Operation::Conform,
                     "dress" | "dressPlaced" => Operation::Dress {
                         align: mode == "dress",
                     },
@@ -881,9 +893,20 @@ async fn dress_preview(
     state: tauri::State<'_, Studio>,
     id: String,
     revision: u64,
-    hem: f64,
+    hem: Option<f64>,
+    pattern: Option<pattern::Pattern>,
+    ease: Option<f64>,
 ) -> std::result::Result<tauri::ipc::Response, String> {
     let current = state.current.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    if let Some(old) = state
+        .fitting
+        .lock()
+        .map_err(|_| "Restart the editor.")?
+        .replace(stop.clone())
+    {
+        old.store(true, Ordering::Relaxed);
+    }
     tauri::async_runtime::spawn_blocking(move || {
         let (profile, source, gap) = {
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
@@ -898,8 +921,15 @@ async fn dress_preview(
                 g.history.current.gap_mm / 1000.,
             )
         };
-        let points = dress::preview(&profile, &source.mesh, gap, hem, &AtomicBool::new(false))
-            .map_err(|e| e.detail)?;
+        let gap = author::clearance(ease, gap).map_err(|e| e.detail)?;
+        let points = match (hem, pattern) {
+            (Some(hem), None) => dress::preview(&profile, &source.mesh, gap, hem, &stop),
+            (None, Some(cut)) => {
+                cut.preview(&profile, &source.mesh, gap, &Placement::default(), &stop)
+            }
+            _ => Err(invalid("Choose one garment style.")),
+        }
+        .map_err(|e| e.detail)?;
         Ok(tauri::ipc::Response::new(encode_points(&points)))
     })
     .await
@@ -1240,6 +1270,132 @@ pub(super) fn export_wardrobe(
 mod interaction_tests {
     use super::*;
     #[test]
+    #[ignore = "Requires local wardrobe samples and the reference library"]
+    fn pattern_workflow() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let var = |name| std::env::var(name).map_err(invalid);
+        let models = PathBuf::from(var("ASSDRIP_QA_MODELS")?);
+        let output = PathBuf::from(var("ASSDRIP_QA_OUTPUT")?);
+        let hash = var("ASSDRIP_QA_HASH")?;
+        for (name, cut, low, high) in [
+            ("jacket", pattern::Cut::Sleeves, 0.465, 0.852),
+            ("revice_camo_jeans", pattern::Cut::Legs, 0.052, 0.57),
+        ] {
+            let mut workspace = Workspace::default();
+            let path = output.join(name);
+            std::fs::create_dir_all(&path)?;
+            workspace.apply(
+                Action::New {
+                    hash: hash.clone(),
+                    name: name.into(),
+                },
+                &stop,
+                &task,
+            )?;
+            let raw = workspace.apply(
+                Action::Add {
+                    path: models.join(format!("{name}.glb")),
+                },
+                &stop,
+                &task,
+            )?;
+            let piece = &workspace.wardrobe.pieces[0];
+            let id = piece.id.clone();
+            let pattern = pattern::Pattern {
+                cut,
+                low,
+                high,
+                cuff: 0.58,
+            };
+            let source = piece.edit().draft.clone();
+            let profile = piece.scene.profile.clone().unwrap();
+            let original = source.mesh.positions.clone();
+            let preview =
+                pattern.preview(&profile, &source.mesh, 0.003, &Placement::default(), &stop)?;
+            std::fs::write(path.join("raw.json"), serde_json::to_vec(&raw).unwrap())?;
+            std::fs::write(
+                path.join("raw.bin"),
+                payload(&workspace.wardrobe, &id, None)?,
+            )?;
+            std::fs::write(path.join("draft.bin"), encode_points(&preview))?;
+            std::fs::write(
+                path.join("body.bin"),
+                payload(&workspace.wardrobe, "body", None)?,
+            )?;
+            for i in 0..source.textures.len() {
+                std::fs::write(
+                    path.join(format!("cloth-{i}.bin")),
+                    payload(&workspace.wardrobe, &id, Some(i))?,
+                )?;
+            }
+            let state = workspace.apply(
+                Action::Tailor {
+                    id: id.clone(),
+                    revision: 0,
+                    placement: Placement::default(),
+                    dress: false,
+                    hem: None,
+                    distance: 85.,
+                    ease: Some(3.),
+                    pattern: Some(pattern),
+                },
+                &stop,
+                &task,
+            )?;
+            println!("{name} {}", state["message"]);
+            let w = &workspace.wardrobe;
+            let m = w.pieces[0].scene.garment().unwrap();
+            assert_eq!(m.positions, preview);
+            assert_eq!(m.faces, source.mesh.faces);
+            assert_eq!(original, source.mesh.positions);
+            assert_eq!(m.skin.bones, profile.body.skin.bones);
+            ad_interchange::validate_mesh(m)?;
+            std::fs::write(
+                path.join("fitted.json"),
+                serde_json::to_vec(&state).unwrap(),
+            )?;
+            std::fs::write(path.join("fitted.bin"), payload(w, &id, None)?)?;
+            let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, m, 0.003, &stop)
+                .map_err(author::failure)?;
+            let report = scanner
+                .measure(profile.body.positions.clone(), m.positions.clone(), &stop)
+                .map_err(author::failure)?;
+            assert_eq!(report.crossings, 0, "{name}");
+            let surface =
+                ad_geometry::Surface::build(&profile.body, &stop).map_err(author::failure)?;
+            let mut gaps = m
+                .positions
+                .iter()
+                .map(|&p| surface.nearest(p).distance)
+                .collect::<Vec<_>>();
+            gaps.sort_unstable_by(f64::total_cmp);
+            println!(
+                "{name} median {:.2} mm, p90 {:.2} mm",
+                1000. * gaps[gaps.len() / 2],
+                1000. * gaps[gaps.len() * 9 / 10]
+            );
+            assert!(gaps[gaps.len() / 2] < 0.012 && gaps[gaps.len() * 9 / 10] < 0.020);
+            if let Some(clip) = &w.clip {
+                for frame in [0, 20, 40, 60, 91] {
+                    if let Some(pose) = clip.samples.frame(frame) {
+                        let r = scanner
+                            .sample(&profile.rig, pose, &stop)
+                            .map_err(author::failure)?;
+                        println!(
+                            "{name} walk {frame} · {} crossings · {:.2} mm depth",
+                            r.crossings, r.depth_mm
+                        );
+                    }
+                }
+            }
+            let undo = workspace.apply(Action::History { id, redo: false }, &stop, &task)?;
+            assert_eq!(undo["pieces"][0]["fit"], false);
+        }
+        Ok(())
+    }
+
+    #[test]
     #[ignore = "Requires a local library profile and a textured garment"]
     fn draft_workflow() -> Result<()> {
         let stop = AtomicBool::new(false);
@@ -1268,6 +1424,42 @@ mod interaction_tests {
         let profile = p.scene.profile.as_deref().unwrap();
         let draft = &p.edit().draft.mesh;
         let points = dress::preview(profile, draft, 0.003, 0.226, &stop)?;
+        // A small nearest-skin distance alone can mean that the collar has
+        // attached to the chin. Measure its front edge against the neck too.
+        let surface = ad_geometry::Surface::build(&profile.body, &stop).map_err(author::failure)?;
+        let bottom = profile
+            .body
+            .positions
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::INFINITY, f64::min);
+        let h = profile
+            .body
+            .positions
+            .iter()
+            .map(|p| p.y)
+            .fold(f64::NEG_INFINITY, f64::max)
+            - bottom;
+        for (lo, hi) in [(0.85, 0.89), (0.78, 0.85), (0.68, 0.78), (0.575, 0.68)] {
+            let mut distances = points
+                .iter()
+                .filter(|p| (lo..hi).contains(&((p.y - bottom) / h)))
+                .map(|&p| surface.nearest(p).distance * 1000.)
+                .collect::<Vec<_>>();
+            distances.sort_unstable_by(f64::total_cmp);
+            assert!(distances.len() > 100);
+            let median = distances[distances.len() / 2];
+            let p90 = distances[distances.len() * 9 / 10];
+            println!("Height {lo}–{hi} · median {median:.2} mm · p90 {p90:.2} mm");
+            assert!(median < 9.0 && p90 < 14.0);
+        }
+        let neck = points.iter().filter(|p| p.y > bottom + h * 0.85);
+        assert!(
+            neck.clone()
+                .all(|p| p.z < 0.043 * h && p.y < bottom + h * 0.872)
+        );
+        assert!(neck.clone().any(|p| p.z > 0.02 * h));
+        assert!(neck.clone().any(|p| p.z < -0.02 * h));
         let longer = dress::preview(profile, draft, 0.003, 0.052, &stop)?;
         let min_y = |v: &[glam::DVec3]| v.iter().map(|p| p.y).fold(f64::INFINITY, f64::min);
         assert!(min_y(&points) - min_y(&longer) > 0.20);
@@ -1285,6 +1477,8 @@ mod interaction_tests {
             placement,
             dress: true,
             hem: Some(0.226),
+            pattern: None,
+            ease: None,
             distance: 85.,
         };
         assert!(

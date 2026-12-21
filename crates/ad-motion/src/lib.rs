@@ -170,6 +170,28 @@ pub fn transfer(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
+    transfer_impl(body, garment, options, false, stop)
+}
+
+/// A registered garment may contain isolated, reversed lining and trim.
+/// For this case use the nearest unambiguous samples on either side of the
+/// fabric. Preserve the selected transfer distance and explicit lining rules.
+pub fn transfer_registered(
+    body: &Mesh,
+    garment: &Mesh,
+    options: Options<'_>,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
+    transfer_impl(body, garment, options, true, stop)
+}
+
+fn transfer_impl(
+    body: &Mesh,
+    garment: &Mesh,
+    options: Options<'_>,
+    registered: bool,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
     let surface = Surface::build(body, stop)?;
     let graph = Topology::build(garment);
     let n = normals(&garment.faces, &garment.positions);
@@ -192,7 +214,7 @@ pub fn transfer(
             lock.clone()
         } else if !hit.ambiguous
             && hit.distance <= options.distance_m
-            && n[i].dot(hit.normal) >= 0.5
+            && ((registered && options.lining.is_empty()) || n[i].dot(hit.normal) >= 0.5)
         {
             sample(body, hit)?
         } else {

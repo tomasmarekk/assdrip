@@ -1,0 +1,573 @@
+//! Coarse alignment in the character's reference pose. A row is a cut
+//! through actual triangle edges, independent of vertex density and units.
+use super::{AtomicBool, Profile, Result, author, contour, invalid};
+use ad_domain::Mesh;
+use glam::{DVec2, DVec3};
+
+const STEPS: usize = 120;
+type Row = Vec<DVec2>;
+
+#[derive(Clone, Copy, PartialEq, Debug, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum Cut {
+    Upper,
+    Sleeves,
+    Legs,
+    Skirt,
+}
+
+#[derive(Clone, Copy, Debug, serde::Deserialize)]
+pub(crate) struct Pattern {
+    pub cut: Cut,
+    pub low: f64,
+    pub high: f64,
+    pub cuff: f64,
+}
+
+fn smooth(t: f64) -> f64 {
+    let x = t.clamp(0., 1.);
+    x * x * (3. - 2. * x)
+}
+fn ramp(a: f64, b: f64, t: f64) -> f64 {
+    smooth((t - a) / (b - a))
+}
+
+struct Sections {
+    origin: DVec3,
+    height: f64,
+    rows: Vec<Row>,
+}
+
+impl Sections {
+    fn new(mesh: &Mesh, stop: &AtomicBool) -> Result<Self> {
+        let lo = mesh
+            .positions
+            .iter()
+            .copied()
+            .reduce(DVec3::min)
+            .ok_or_else(|| invalid("Empty garment."))?;
+        let hi = mesh.positions.iter().copied().reduce(DVec3::max).unwrap();
+        let height = hi.y - lo.y;
+        if height < 1e-8 || !height.is_finite() {
+            return Err(invalid("Rotate the garment upright first."));
+        }
+        let origin = (lo + hi) * 0.5 - DVec3::Y * (0.5 * height);
+        let mut rows = vec![Vec::<DVec2>::new(); STEPS + 1];
+        let mut count = 0usize;
+        for (idx, tri) in mesh.faces.iter().enumerate() {
+            if idx % 512 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let pos = tri
+                .vertices
+                .map(|i| (mesh.positions[i.0 as usize] - origin) / height);
+            let mut endpoints = [None; STEPS + 1];
+            for j in 0..3 {
+                let (mut a, mut b) = (pos[j], pos[(j + 1) % 3]);
+                if a.y > b.y {
+                    std::mem::swap(&mut a, &mut b);
+                }
+                if b.y - a.y < 1e-9 {
+                    continue;
+                }
+                let lo = (a.y * STEPS as f64).ceil() as usize;
+                let hi = ((b.y * STEPS as f64).floor() as usize).min(STEPS);
+                if lo > hi {
+                    continue;
+                }
+                for (offset, row) in rows[lo..=hi].iter_mut().enumerate() {
+                    let y = (lo + offset) as f64 / STEPS as f64;
+                    let p = a.lerp(b, (y - a.y) / (b.y - a.y));
+                    let v = DVec2::new(p.x, p.z);
+                    if let Some(q) = endpoints[lo + offset] {
+                        let q: DVec2 = q;
+                        let n = ((q.x - v.x).abs() / 0.008).ceil().clamp(1., 128.) as usize;
+                        for k in 1..n {
+                            row.push(q.lerp(v, k as f64 / n as f64));
+                        }
+                        count += n;
+                    } else {
+                        endpoints[lo + offset] = Some(v);
+                        count += 1;
+                    }
+                    row.push(v);
+                    if count > 8_000_000 {
+                        return Err(invalid(
+                            "Too many overlapping surfaces. Select a smaller part.",
+                        ));
+                    }
+                }
+            }
+        }
+        for row in &mut rows {
+            row.sort_unstable_by(|a, b| a.x.total_cmp(&b.x));
+        }
+        Ok(Self {
+            origin,
+            height,
+            rows,
+        })
+    }
+    fn at(&self, t: f64) -> &Row {
+        &self.rows[((t * STEPS as f64).round() as usize).clamp(1, STEPS - 1)]
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+struct Oval {
+    mid: DVec2,
+    radius: DVec2,
+}
+impl Oval {
+    fn new(points: impl Iterator<Item = DVec2>) -> Option<Self> {
+        let mut lo = DVec2::splat(f64::INFINITY);
+        let mut hi = -lo;
+        for p in points {
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+        let radius = (hi - lo) * 0.5;
+        (radius.min_element() > 0.002).then_some(Self {
+            mid: (hi + lo) * 0.5,
+            radius,
+        })
+    }
+    fn mix(self, b: Self, f: f64) -> Self {
+        Self {
+            mid: self.mid.lerp(b.mid, f),
+            radius: self.radius.lerp(b.radius, f),
+        }
+    }
+}
+
+fn table(mut values: Vec<Option<Oval>>) -> Result<Vec<Oval>> {
+    let first =
+        values.iter().flatten().copied().next().ok_or_else(|| {
+            invalid("Cannot identify the selected body area. Use manual placement.")
+        })?;
+    let mut last = first;
+    let mut result = Vec::with_capacity(values.len());
+    for value in values.drain(..) {
+        last = value.unwrap_or(last);
+        result.push(last);
+    }
+    for _ in 0..5 {
+        let prev = result.clone();
+        for i in 1..STEPS {
+            result[i] = prev[i].mix(prev[i - 1].mix(prev[i + 1], 0.5), 0.66);
+        }
+    }
+    Ok(result)
+}
+fn lookup(table: &[Oval], t: f64) -> Oval {
+    let f = (t * STEPS as f64).clamp(0., STEPS as f64);
+    let i = f.floor() as usize;
+    table[i].mix(table[(i + 1).min(STEPS)], f.fract())
+}
+fn sides(row: &Row, sign: f64) -> impl Iterator<Item = DVec2> + '_ {
+    row.iter()
+        .copied()
+        .map(move |p| DVec2::new(sign * p.x, p.y))
+        .filter(|p| p.x >= 0.)
+}
+fn divide(row: &Row, sign: f64, min: f64, max: f64) -> Option<(f64, f64)> {
+    let mut prev: Option<f64> = None;
+    let mut best = None;
+    for v in sides(row, sign) {
+        if let Some(p) = prev {
+            let c = (v.x + p) * 0.5;
+            let gap = (v.x - p).abs();
+            if c >= min && c <= max && best.is_none_or(|(_, d)| gap > d) {
+                best = Some((c, gap));
+            }
+        }
+        prev = Some(v.x);
+    }
+    best
+}
+
+struct Sleeve {
+    pit: f64,
+    end: f64,
+    rows: Vec<Oval>,
+}
+impl Sleeve {
+    fn new(s: &Sections, sign: f64, body: bool) -> Result<Self> {
+        let extent = s
+            .rows
+            .iter()
+            .flat_map(|r| sides(r, sign))
+            .map(|p| p.x)
+            .fold(0., f64::max);
+        let mut samples = vec![None; STEPS + 1];
+        let mut pit = 0.;
+        let mut end = 1.;
+        let mut total = 0;
+        for (i, sample) in samples.iter_mut().enumerate() {
+            let t = i as f64 / STEPS as f64;
+            if body && !(0.55..0.76).contains(&t) {
+                continue;
+            }
+            let row = s.at(t);
+            let width = sides(row, sign).map(|p| p.x).fold(0., f64::max);
+            if !body && (width < extent * 0.55 || t > 0.82) {
+                continue;
+            }
+            let cut = if body {
+                0.085
+            } else {
+                (extent * 0.38).max(0.20)
+            };
+            let split = divide(row, sign, cut, width * 0.94);
+            let edge = match split {
+                Some((c, gap)) if gap > if body { 0.009 } else { 0.012 } && width - c > 0.02 => c,
+                _ if sides(row, sign).all(|p| p.x > cut) => cut,
+                _ => continue,
+            };
+            if let Some(oval) = Oval::new(sides(row, sign).filter(|p| p.x >= edge)) {
+                if oval.radius.x > 0.18 || oval.radius.y > 0.16 {
+                    continue;
+                }
+                *sample = Some(oval);
+                end = f64::min(end, t);
+                pit = f64::max(pit, t);
+                total += 1;
+            }
+        }
+        if total < 3 || pit - end < 0.035 || pit >= 0.95 {
+            return Err(invalid(
+                "Cannot separate the sleeves. Choose Top or position manually.",
+            ));
+        }
+        Ok(Self {
+            pit,
+            end,
+            rows: table(samples)?,
+        })
+    }
+    fn amount(&self, p: DVec2, t: f64) -> f64 {
+        let sleeve = lookup(&self.rows, t);
+        let c = sleeve.mid.x - sleeve.radius.x;
+        ramp(c - 0.018, c + 0.004, p.x.abs()) * ramp(self.pit + 0.20, self.pit - 0.01, t)
+    }
+}
+
+struct Shape {
+    trunk: Vec<Oval>,
+    sides: [Vec<Oval>; 2],
+    sleeves: Option<[Sleeve; 2]>,
+    split: f64,
+}
+impl Shape {
+    fn new(sections: &Sections, cut: Cut, body: bool) -> Result<Self> {
+        let sleeves = if cut == Cut::Sleeves {
+            Some([
+                Sleeve::new(sections, -1., body)?,
+                Sleeve::new(sections, 1., body)?,
+            ])
+        } else {
+            None
+        };
+        let mut trunk = Vec::new();
+        let mut legs = [Vec::new(), Vec::new()];
+        let mut split = 0.;
+        for i in 0..=STEPS {
+            let t = i as f64 / STEPS as f64;
+            let row = sections.at(t);
+            let leg = cut == Cut::Legs && t < if body { 0.55 } else { 0.96 };
+            if leg
+                && divide(row, 1., 0.0, 0.03).is_some()
+                && row
+                    .windows(2)
+                    .any(|w| w[0].x < 0. && w[1].x > 0. && w[1].x - w[0].x > 0.009)
+            {
+                split = t;
+            }
+            for (leg, sign) in legs.iter_mut().zip([-1., 1.]) {
+                leg.push(Oval::new(sides(row, sign).filter(|p| !body || p.x < 0.145)));
+            }
+            let core = row.iter().copied().filter(|p| {
+                if body {
+                    let limit = if t > 0.69 {
+                        0.087 + 0.052 * ramp(0.74, 0.79, t)
+                    } else {
+                        0.14 - 0.053 * ramp(0.62, 0.685, t)
+                    };
+                    p.x.abs() < limit
+                } else if let Some(s) = &sleeves {
+                    s[usize::from(p.x > 0.)].amount(*p, t) < 0.5
+                } else {
+                    true
+                }
+            });
+            let mut oval = Oval::new(core);
+            if let Some(o) = &mut oval {
+                o.radius.x += o.mid.x.abs();
+                o.mid.x = 0.;
+            }
+            trunk.push(oval);
+        }
+        if let Some(s) = &sleeves {
+            split = 0.5 * (s[0].pit + s[1].pit);
+        }
+        if cut == Cut::Legs {
+            split = if body {
+                split.clamp(0.435, 0.493)
+            } else {
+                split.clamp(0.53, 0.88)
+            };
+        }
+        let [a, b] = legs;
+        Ok(Self {
+            trunk: table(trunk)?,
+            sides: [table(a)?, table(b)?],
+            sleeves,
+            split,
+        })
+    }
+}
+
+fn map_row(t: f64, split: f64, low: f64, pit: f64, high: f64) -> f64 {
+    if t <= split {
+        low + (pit - low) * t / split
+    } else {
+        pit + (high - pit) * (t - split) / (1. - split)
+    }
+}
+
+fn place(a: Oval, b: Oval, p: DVec2, extra: f64) -> DVec2 {
+    let scale = (b.radius + DVec2::splat(extra)) / a.radius.max(DVec2::splat(0.02));
+    b.mid + (p - a.mid) * scale
+}
+
+// Sleeves cut for a wider stance can be almost horizontal. Turn each
+// side into the sampling frame before estimating the arm sections.
+fn lower_sleeves(mesh: &Mesh) -> Option<Mesh> {
+    let low = mesh.positions.iter().copied().reduce(DVec3::min)?;
+    let high = mesh.positions.iter().copied().reduce(DVec3::max)?;
+    let h = high.y - low.y;
+    let center = (high + low) * 0.5;
+    let width = (high.x - low.x) / (2. * h);
+    if width < 0.665 || h < 1e-8 {
+        return None;
+    }
+    let mut out = mesh.clone();
+    for sign in [-1., 1.] {
+        let tips = mesh
+            .positions
+            .iter()
+            .filter(|v| (v.x - center.x) * sign > width * h * 0.91);
+        let mut cuff = DVec2::ZERO;
+        let mut count = 0.;
+        for q in tips {
+            cuff += DVec2::new(sign * (q.x - center.x), q.y - low.y) / h;
+            count += 1.;
+        }
+        if count == 0. {
+            continue;
+        }
+        cuff /= count;
+        let shoulder = DVec2::new(0.225, 0.795);
+        let arm = cuff - shoulder;
+        let angle = (arm.x.atan2(-arm.y) - 0.414).clamp(0., 1.15);
+        for v in &mut out.positions {
+            let p = DVec2::new(sign * (v.x - center.x), v.y - low.y) / h;
+            let blend = ramp(0.302, 0.46, p.x);
+            if blend <= 0. {
+                continue;
+            }
+            let r = DVec2::from_angle(-blend * angle).rotate(p - shoulder) + shoulder;
+            v.x = center.x + sign * (r.x + blend * angle * 0.215) * h;
+            v.y = low.y + r.y * h;
+        }
+    }
+    Some(out)
+}
+
+impl Pattern {
+    pub(crate) fn register(
+        self,
+        profile: &Profile,
+        mesh: &Mesh,
+        stop: &AtomicBool,
+    ) -> Result<Vec<DVec3>> {
+        if !(0.0..0.9).contains(&self.low)
+            || !(self.low + 0.02..=0.95).contains(&self.high)
+            || !(0.4..=0.73).contains(&self.cuff)
+        {
+            return Err(invalid("Select the body area again."));
+        }
+        let aligned = if self.cut == Cut::Sleeves {
+            lower_sleeves(mesh)
+        } else {
+            None
+        };
+        let mesh = aligned.as_ref().unwrap_or(mesh);
+        let src = Sections::new(mesh, stop)?;
+        let body = Sections::new(&profile.body, stop)?;
+        let a = Shape::new(&src, self.cut, false)?;
+        let b = Shape::new(&body, self.cut, true)?;
+        let mut points = Vec::with_capacity(mesh.positions.len());
+        for (index, &v) in mesh.positions.iter().enumerate() {
+            if index % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let q = (v - src.origin) / src.height;
+            let t = q.y;
+            let p = DVec2::new(q.x, q.z);
+            let side = usize::from(p.x > 0.);
+            let sign = if side == 1 { 1. } else { -1. };
+            let mut y = if matches!(self.cut, Cut::Legs | Cut::Sleeves)
+                && self.low < b.split
+                && b.split < self.high
+            {
+                map_row(t, a.split, self.low, b.split, self.high)
+            } else {
+                self.low + (self.high - self.low) * t
+            };
+            let core = lookup(&a.trunk, t.clamp(0.28, 0.82));
+            let mut target = lookup(&b.trunk, y.min(0.806));
+            if self.cut == Cut::Sleeves {
+                target.radius.x = 0.082 + 0.046 * ramp(0.741, 0.779, y)
+                    - 0.019 * ramp(0.782, 0.815, y)
+                    + 0.028 * ramp(0.668, 0.52, y);
+            }
+            let mut next = place(core, target, p, 0.017);
+            if self.cut == Cut::Legs {
+                let src_leg = lookup(&a.sides[side], t.clamp(0.045, a.split - 0.015));
+                let dst_leg = lookup(&b.sides[side], y.min(b.split - 0.012));
+                let tr = DVec2::new(sign, 1.);
+                let mut leg = place(src_leg, dst_leg, p * tr, 0.011);
+                leg.x = leg
+                    .x
+                    .max(((dst_leg.mid.x - dst_leg.radius.x) * 0.45).max(0.001));
+                leg *= tr;
+                next = next.lerp(leg, ramp(a.split + 0.03, a.split - 0.045, t));
+            }
+            if let (Some(left), Some(right)) = (&a.sleeves, &b.sleeves) {
+                let arm = &left[side];
+                let mix = arm.amount(p, t);
+                let s = (t - arm.end) / (arm.pit - arm.end);
+                let cuff = self.cuff + (0.674 - self.cuff) * ramp(0.355, 0.165, arm.pit - arm.end);
+                let arm_y = if s > 1. {
+                    y
+                } else {
+                    cuff + (right[side].pit - cuff) * s
+                };
+                let arm_y = arm_y.max(cuff - 0.019);
+                let tr = DVec2::new(sign, 1.);
+                let src_arm = lookup(&arm.rows, t.clamp(arm.end + 0.015, arm.pit));
+                let dst_arm = lookup(&right[side].rows, arm_y);
+                let sleeve = place(src_arm, dst_arm, p * tr, 0.009) * tr;
+                next = next.lerp(sleeve, mix);
+                y += (arm_y - y) * mix;
+            }
+            if self.cut == Cut::Skirt {
+                let mut top = lookup(&a.trunk, 0.87);
+                top.mid = lookup(&a.trunk, t.clamp(0.13, 0.87)).mid;
+                let waistband = lookup(&b.trunk, self.high);
+                let loose = place(
+                    top,
+                    Oval {
+                        mid: target.mid,
+                        ..waistband
+                    },
+                    p,
+                    0.01,
+                );
+                next = loose.lerp(next, ramp(0.38, 0.9, t));
+            }
+            points.push(body.origin + DVec3::new(next.x, y, next.y) * body.height);
+        }
+        Ok(points)
+    }
+}
+
+impl Pattern {
+    pub(crate) fn preview(
+        self,
+        profile: &Profile,
+        mesh: &Mesh,
+        gap: f64,
+        placement: &ad_project::edit::Placement,
+        stop: &AtomicBool,
+    ) -> Result<Vec<DVec3>> {
+        let mut points = self.register(profile, mesh, stop)?;
+        if *placement != ad_project::edit::Placement::default() {
+            let m = placement.matrix(DVec3::ZERO);
+            for p in &mut points {
+                *p = m.transform_point3(*p);
+            }
+        }
+        if self.cut == Cut::Skirt {
+            return super::dress::skirt(profile, mesh, points, gap, stop);
+        }
+        let target = contour::Target {
+            torso: None,
+            locked: &[],
+            gap,
+            pull: 1.,
+        };
+        contour::conform(profile, mesh, &mut points, target, stop)?;
+        Ok(points)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::Scene;
+    use std::path::Path;
+
+    #[test]
+    fn separate_mirrored_sleeves_and_align_landmarks() {
+        let row: Row = [-0.31, -0.26, -0.18, -0.16, 0., 0.16, 0.18, 0.26, 0.31]
+            .map(|x| DVec2::new(x, 0.))
+            .to_vec();
+        for sign in [-1., 1.] {
+            let (center, width) = divide(&row, sign, 0.17, 0.27).unwrap();
+            assert!((center - 0.22).abs() < 1e-9 && (width - 0.08).abs() < 1e-9);
+        }
+        let height = |t| map_row(t, 0.68, 0.04, 0.46, 0.57);
+        for (t, y) in [(0., 0.04), (0.68, 0.46), (1., 0.57)] {
+            assert!((height(t) - y).abs() < 1e-9);
+        }
+        for i in 0..100 {
+            assert!(height(i as f64 / 100.) < height((i + 1) as f64 / 100.));
+        }
+    }
+
+    #[test]
+    fn section_fit_ignores_source_units_and_origin_and_obeys_ease() -> Result<()> {
+        let base =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let body = ad_interchange::load_profile(&base.join("profile.json"))?;
+        let source = Scene::import(&base.join("vest.obj"), None)?;
+        let vest = source.garment().unwrap();
+        let style = Pattern {
+            cut: Cut::Upper,
+            low: 0.57,
+            high: 0.82,
+            cuff: 0.58,
+        };
+        let stop = AtomicBool::new(false);
+        let aligned = style.register(&body, vest, &stop)?;
+        let mut other = vest.clone();
+        for v in &mut other.positions {
+            *v = *v * 1000. + DVec3::new(1., 23., -49.);
+        }
+        for (a, b) in aligned.iter().zip(style.register(&body, &other, &stop)?) {
+            assert!(a.distance(b) < 1e-9);
+        }
+        let fit = |ease| style.preview(&body, vest, ease, &Default::default(), &stop);
+        let surface = ad_geometry::Surface::build(&body.body, &stop).unwrap();
+        let gap = |v: Vec<DVec3>| {
+            v.iter().map(|p| surface.nearest(*p).distance).sum::<f64>() / v.len() as f64
+        };
+        let snug = gap(fit(0.005)?);
+        let loose = gap(fit(0.016)?);
+        assert!(snug < 0.015 && loose > snug + 0.006, "{snug} {loose}");
+        assert!(style.register(&body, vest, &AtomicBool::new(true)).is_err());
+        Ok(())
+    }
+}

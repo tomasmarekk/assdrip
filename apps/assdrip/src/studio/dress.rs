@@ -18,7 +18,7 @@ fn flat(p: DVec3) -> DVec2 {
     DVec2::new(p.x, p.z)
 }
 
-pub(super) fn flared(points: &[DVec3]) -> bool {
+pub(crate) fn flared(points: &[DVec3]) -> bool {
     let (lo, hi) = bounds(points.iter().copied());
     let height = hi.y - lo.y;
     let (a, b) = bounds(
@@ -85,7 +85,9 @@ impl Envelope {
                     .filter(|w| limbs[w.bone.0 as usize])
                     .map(|w| w.weight)
                     .sum::<f32>();
-                (p.x - centre.x).abs() < limit * height && (arm < 0.4 || frac > 0.79) && frac < 0.89
+                (p.x - centre.x).abs() < limit * height
+                    && (arm < 0.4 || frac > 0.79)
+                    && frac < 0.868
             })
             .collect::<Vec<_>>();
         let directions = std::array::from_fn(|i| {
@@ -167,8 +169,8 @@ impl Envelope {
         Ok(DVec3::new(out.x, y, out.y))
     }
 }
-// Keep the hem and the top edge fixed. A narrow collar should settle above
-// the shoulders before radial projection, without folding over itself.
+// Lift the shoulder seam and leave space under the chin. Keep vertical
+// order through this transition before wrapping the actual collar.
 fn neckline_lift(t: f64, narrow: bool) -> f64 {
     if !narrow {
         return 0.;
@@ -177,7 +179,7 @@ fn neckline_lift(t: f64, narrow: bool) -> f64 {
         let v = v.clamp(0., 1.);
         v * v * (3. - 2. * v)
     };
-    0.024 * smooth((t - 0.8) / 0.13) * smooth((1. - t) / 0.07)
+    0.024 * smooth((t - 0.8) / 0.13) * smooth((1. - t) / 0.07) - 0.012 * smooth((t - 0.85) / 0.10)
 }
 
 fn shape(
@@ -190,11 +192,6 @@ fn shape(
 ) -> Result<Vec<DVec3>> {
     let (lo, hi) = bounds(mesh.positions.iter().copied());
     let h = hi.y - lo.y;
-    if !align && hi.y < env.floor + env.height * 0.68 {
-        return Err(invalid(
-            "Line up the neckline with the shoulders or enable auto-placement.",
-        ));
-    }
     let (min, max) = bounds(mesh.positions.iter().copied().filter(|p| {
         let t = (p.y - lo.y) / h;
         (0.56..0.83).contains(&t)
@@ -209,8 +206,15 @@ fn shape(
             .copied()
             .filter(|p| p.y >= hi.y - h * 0.035),
     );
-    let narrow = b.x - a.x < (max.x - min.x) * 0.65;
-    let scale = if align { env.height * 0.65 / h } else { 1. };
+    let narrow = b.x - a.x < (max.x - min.x) * 0.65 && (b.z - a.z) > (b.x - a.x) * 0.58;
+    let top = if narrow { 0.876 } else { 0.842 };
+    let short = if narrow {
+        0.
+    } else {
+        ((hem - 0.226) / 0.17).clamp(0., 1.)
+    };
+    let length = 0.65 - (0.876 - top) - short * (hem - 0.226);
+    let scale = if align { env.height * length / h } else { 1. };
     let mut preliminary = Vec::with_capacity(mesh.positions.len());
     let mut required = vec![[0.0f64; SIDES]; RINGS + 1];
     // Project the required clearance onto a cylindrical lattice. Spread
@@ -223,14 +227,20 @@ fn shape(
         let y = if align {
             let lift = neckline_lift((p.y - lo.y) / h, narrow);
             // Vary skirt length without rescaling the neckline or crushing the bodice.
-            let fraction = 0.876 + lift + (p.y - hi.y) * scale / env.height;
-            let skirt = ((0.54 - fraction) / (0.54 - 0.226)).clamp(0., 1.);
-            env.floor + env.height * (fraction + skirt * (hem - 0.226))
+            let fraction = top + lift + (p.y - hi.y) * scale / env.height;
+            let skirt = ((0.54 - fraction) / (0.54 - (top - length))).clamp(0., 1.);
+            env.floor + env.height * (fraction + skirt * (hem - (top - length)))
         } else {
             p.y
         };
-        let upper = (((p.y - lo.y) / h - 0.8) * 8.).clamp(0., 1.);
-        let collar = centre - DVec2::new(0., h * 0.047) * upper;
+        let t = (p.y - lo.y) / h;
+        let upper = ((t - 0.8) * 8.).clamp(0., 1.);
+        let collar = centre - DVec2::Y * (h * 0.047 * upper * f64::from(narrow));
+        let blend = ((t - 0.915) / 0.07).clamp(0., 1.);
+        let collar = collar.lerp(
+            flat(a + b) * 0.5,
+            blend * blend * (3. - 2. * blend) * f64::from(narrow) * 0.78,
+        );
         let off = if align {
             (flat(p) - collar) * scale
         } else {
@@ -251,7 +261,7 @@ fn shape(
                 r[c] = r[c].max(push);
             }
         }
-        preliminary.push((row, col, base, off, y));
+        preliminary.push((row, col, base, off, y, t));
     }
     for _ in 0..3 {
         let old = required.clone();
@@ -268,7 +278,7 @@ fn shape(
     }
     Ok(preliminary
         .into_iter()
-        .map(|(row, col, base, off, y)| {
+        .map(|(row, col, base, off, mut y, t)| {
             let j = row as usize;
             let k = col as usize % SIDES;
             let at = |r: usize| {
@@ -284,6 +294,21 @@ fn shape(
             // Give the swinging arm room along the back of the opening too.
             let back = (-dir.y * 1.8).clamp(0., 1.);
             out.x -= env.height * (0.0035 + 0.0020 * back) * armhole * side * dir.x.signum();
+            // Pull the upper opening around one neck section. A global
+            // closest-point query alone can attach the front to the chin
+            // and the sides to the shoulders instead of the neck.
+            if narrow && align && t > 0.928 {
+                let v = ((t - 0.928) / 0.05).clamp(0., 1.);
+                let amount = v * v * (3. - 2. * v);
+                let neck_y = env.floor + env.height * 0.863;
+                let tip = 0.869;
+                if let Ok(q) = env.project(neck_y, dir * 0.01, gap) {
+                    let goal = flat(q)
+                        + dir * (off.length() - 0.05 * env.height).clamp(-0.02, 0.02) * 0.25;
+                    out = out.lerp(goal, amount);
+                    y += (env.floor + env.height * (tip + (t - 1.) * 0.11) - y) * amount;
+                }
+            }
             DVec3::new(out.x, y, out.y)
         })
         .collect())
@@ -353,6 +378,64 @@ fn weight(profile: &Profile, env: &Envelope, mesh: &Mesh, stop: &AtomicBool) -> 
     }
     Ok(skin)
 }
+pub(crate) fn skirt_weights(profile: &Profile, mesh: &Mesh, stop: &AtomicBool) -> Result<Skin> {
+    let env = Envelope::new(profile, stop)?;
+    weight(profile, &env, mesh, stop)
+}
+
+pub(super) fn skirt(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: Vec<DVec3>,
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let env = Envelope::new(profile, stop)?;
+    let mut placed = mesh.clone();
+    placed.positions = points;
+    let mut fitted = shape(&env, &placed, gap.max(0.009), false, 0.226, stop)?;
+    for (p, raw) in fitted.iter_mut().zip(&placed.positions) {
+        let t = (((raw.y - env.floor) / env.height - 0.37) / 0.12).clamp(0., 1.);
+        *p = raw.lerp(*p, t * t * (3. - 2. * t));
+    }
+    contour::conform(
+        profile,
+        mesh,
+        &mut fitted,
+        contour::Target {
+            torso: Some(&env.torso),
+            locked: &[],
+            gap,
+            pull: 1.,
+        },
+        stop,
+    )?;
+    Ok(fitted)
+}
+
+pub(crate) fn tighten(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    locked: &[bool],
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    let env = Envelope::new(profile, stop)?;
+    contour::conform(
+        profile,
+        mesh,
+        points,
+        contour::Target {
+            torso: Some(&env.torso),
+            locked,
+            gap,
+            pull: 1.,
+        },
+        stop,
+    )
+}
+
 pub(super) fn preview(
     profile: &Profile,
     mesh: &Mesh,
@@ -363,14 +446,21 @@ pub(super) fn preview(
     if !(0.02..=0.46).contains(&hem) {
         return Err(invalid("Choose a hem between the ankles and upper thighs."));
     }
-    shape(
-        &Envelope::new(profile, stop)?,
+    let env = Envelope::new(profile, stop)?;
+    let mut points = shape(&env, mesh, gap.max(0.012), true, hem, stop)?;
+    contour::conform(
+        profile,
         mesh,
-        gap.max(0.012),
-        true,
-        hem,
+        &mut points,
+        contour::Target {
+            torso: Some(&env.torso),
+            locked: &[],
+            gap,
+            pull: 1.,
+        },
         stop,
-    )
+    )?;
+    Ok(points)
 }
 
 pub(crate) fn fit(
@@ -393,6 +483,11 @@ pub(crate) fn finish(
 ) -> Result<String> {
     let env = Envelope::new(profile, stop)?;
     let gap_fit = gap.max(0.012);
+    if !align && bounds(mesh.positions.iter().copied()).1.y < env.floor + env.height * 0.68 {
+        return Err(invalid(
+            "Line up the neckline with the shoulders or enable auto-placement.",
+        ));
+    }
     let mut points = shape(
         &env,
         mesh,
@@ -412,6 +507,18 @@ pub(crate) fn finish(
         placed.positions = points;
         points = shape(&env, &placed, gap_fit, false, 0.226, stop)?;
     }
+    contour::conform(
+        profile,
+        mesh,
+        &mut points,
+        contour::Target {
+            torso: Some(&env.torso),
+            locked: &[],
+            gap,
+            pull: 1.,
+        },
+        stop,
+    )?;
     let mut scan = Scanner::new(&profile.body, mesh, gap, stop).map_err(author::failure)?;
     let before = scan
         .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
@@ -528,8 +635,9 @@ mod tests {
             let y = |t| 0.65 * t + neckline_lift(t, narrow);
             assert_eq!(y(0.), 0.);
             assert_eq!(y(0.8), 0.65 * 0.8);
-            assert_eq!(y(1.), 0.65);
+            assert_eq!(y(1.), if narrow { 0.638 } else { 0.65 });
             assert_eq!(y(0.93) > 0.65 * 0.93, narrow);
+            assert!(0.226 + y(1.) <= if narrow { 0.865 } else { 0.877 });
             for i in 1..=1000 {
                 let t = f64::from(i) / 1000.;
                 assert!(y(t) > y(t - 0.001));

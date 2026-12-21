@@ -886,18 +886,37 @@ small {
   overflow: hidden;
 }
 .areaGrid {
-  grid-template-columns: 1fr 0.86fr;
-  gap: 22px;
+  grid-template-columns: minmax(0, 1fr) minmax(162px, 1.4fr);
+  gap: 12px;
+  background: linear-gradient(110deg, #1a1d22, transparent 52%);
+  border-radius: 12px;
 }
 .areaChoices {
   display: grid;
-  gap: 5px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
 }
 .areaChoices button {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
   width: 100%;
-  font-size: 12px;
-  height: 27px;
-  min-height: 26px;
+  font-size: 11px;
+  height: clamp(46px, 6.4vh, 68px);
+  padding: 4px;
+  border-radius: 9px;
+  border: 1px solid #ffffff0f;
+  background: #222327;
+  color: #c3c6ce;
+}
+.areaChoices button[aria-pressed="true"] {
+  border-color: #8bbffe;
+  color: #bfdaff;
+  background: #203857;
+}
+.areaChoices button:hover {
+  background: #313e51;
 }
 .areas {
   width: 100%;
@@ -923,10 +942,6 @@ small {
   }
   .areaChoices {
     gap: 3px;
-  }
-  .areaChoices button {
-    height: 23px;
-    min-height: 22px;
   }
   .areas {
     max-height: 310px;
@@ -1020,4 +1035,25 @@ small {
   flex: 0 0 16px;
   width: 16px;
   height: 16px;
+}
+
+.fitEase {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 5px;
+  padding: 4px;
+  background: #101113;
+  border: 1px solid #ffffff0f;
+  border-radius: 12px;
+}
+.fitEase button {
+  width: 100%;
+  border-radius: 8px;
+  min-width: 0;
+  padding-inline: 5px;
+  font-size: 12px;
+}
+.fitEase button:not([aria-pressed="true"]) {
+  background: transparent;
+  color: #b8bcc5;
 }

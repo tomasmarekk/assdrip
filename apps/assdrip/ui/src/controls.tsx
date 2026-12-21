@@ -612,8 +612,8 @@ export function Inspector({
               ? "For upright, flared dresses without sleeves. Align the bodice, fit the skirt and add movement in one step."
               : "Fit an open dress at its current height. Keep the waist centred around the body."
             : item.fit
-              ? "Brush tight spots or run another correction. Painted weights stay in place."
-              : "Line up the garment first. Fit pushes fabric out of the body. Brush any remaining tight spots."}
+              ? "Hug body draws loose fabric in. Correct clipping pushes tight spots out. Both keep your painted weights."
+              : "Line up the garment first. Fitting brings fabric toward the skin and corrects tight spots."}
         </p>
         <Tooltip delay={250}>
           <Button
@@ -621,17 +621,36 @@ export function Inspector({
             variant={item.fit ? "secondary" : "primary"}
             isDisabled={blocked}
             onPress={() =>
-              solve(dressMode ? (auto ? "dress" : "dressPlaced") : "fit", range)
+              solve(
+                dressMode ? (auto ? "dress" : "dressPlaced") : "conform",
+                range,
+              )
             }
           >
-            Fit to body
+            {item.fit ? "Hug body" : "Fit to body"}
           </Button>
           <Tooltip.Content className="tip">
             {dressMode
               ? "The bodice follows the torso. The skirt follows the hips and legs. Play a clip and brush any tight spots."
-              : "Correct intersections around the current placement. Frozen points stay fixed and painted weights are preserved."}
+              : "Pull nearby fabric toward the body. Frozen points stay fixed and painted weights are preserved."}
           </Tooltip.Content>
         </Tooltip>
+        {!dressMode && (
+          <Tooltip delay={250}>
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={blocked}
+              onPress={() => solve("fit", range)}
+            >
+              Correct clipping
+            </Button>
+            <Tooltip.Content className="tip">
+              Push tight spots away from the skin without pulling loose parts
+              inward.
+            </Tooltip.Content>
+          </Tooltip>
+        )}
         <Button
           size="sm"
           variant="secondary"
