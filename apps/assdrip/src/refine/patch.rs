@@ -42,6 +42,34 @@ struct Cuts {
     folds: usize,
 }
 
+// Check the moving vertex together with edits already accepted on this ring.
+// A step that would invert a thin triangle is not a useful candidate even
+// when it removes the last crossing.
+fn preserves_face(reference: Tri, proposed: Tri) -> bool {
+    let area = ad_geometry::area_vector(reference);
+    ad_geometry::area_vector(proposed).dot(area) >= 0.08 * area.length_squared()
+}
+
+#[derive(Default, Clone, Copy)]
+struct Choice {
+    cuts: Cuts,
+    depth: f64,
+    edit: DVec3,
+}
+
+impl Choice {
+    fn better_than(self, best: Self) -> bool {
+        // With dense stitches several small steps can be needed to
+        // escape a fold before the number of crossing pairs changes.
+        self.depth <= best.depth + 1e-8
+            && (self.cuts < best.cuts
+                || self.cuts == best.cuts
+                    && (self.depth + 1e-8 < best.depth
+                        || (self.depth - best.depth).abs() <= 1e-8
+                            && self.edit.length_squared() < best.edit.length_squared()))
+    }
+}
+
 impl Frame {
     fn count(&self, k: usize, v: usize, d: DVec3, cuts: &mut Cuts) {
         let shifted = self.points[v] + self.jacobians[k] * d;
@@ -196,7 +224,7 @@ pub(super) fn search(
         });
     }
 
-    for radius in [0.003, 0.0015, 0.0006] {
+    for radius in [0.003, 0.0015, 0.0006, 0.00025, 0.0001] {
         for (k, &v) in active.iter().enumerate() {
             ad_geometry::check(stop).map_err(author::failure)?;
             let count = |d: DVec3, limit: Cuts| {
@@ -216,7 +244,7 @@ pub(super) fn search(
                     folds: usize::MAX,
                 },
             );
-            if original.skin == 0 {
+            if original.skin == 0 && original.folds == 0 {
                 continue;
             }
             let origin = mesh.positions[v];
@@ -230,9 +258,11 @@ pub(super) fn search(
                     .map(|(gap, n)| -(gap + d.dot(*n)))
                     .fold(0., f64::max)
             };
-            let mut limit = depth(trial[v] - origin);
-            let mut best = original;
-            let mut edit = DVec3::ZERO;
+            let mut best = Choice {
+                depth: depth(trial[v] - origin),
+                cuts: original,
+                edit: DVec3::ZERO,
+            };
             let mut test = |mut d: DVec3| {
                 d = (trial[v] + d - origin).clamp_length_max(reach) + origin - trial[v];
                 let point = trial[v] + d;
@@ -243,23 +273,38 @@ pub(super) fn search(
                 {
                     return;
                 }
+                if incident[k].iter().any(|&id| {
+                    let face = &mesh.faces[id];
+                    let old = triangle(face, &mesh.positions);
+                    let tri = face.vertices.map(|i| {
+                        if i.0 as usize == v {
+                            point
+                        } else {
+                            trial[i.0 as usize]
+                        }
+                    });
+                    !preserves_face(old, tri)
+                }) {
+                    return;
+                }
                 let worst = depth(point - origin);
-                if worst > limit + 1e-8 {
+                if worst > best.depth + 1e-8 {
                     return;
                 }
                 let cost = count(
                     d,
                     Cuts {
-                        skin: best.skin,
+                        skin: best.cuts.skin,
                         folds: original.folds,
                     },
                 );
-                if cost.folds <= original.folds
-                    && (cost < best || cost == best && d.length_squared() < edit.length_squared())
-                {
-                    best = cost;
-                    limit = worst.max(0.);
-                    edit = d;
+                let candidate = Choice {
+                    cuts: cost,
+                    depth: worst,
+                    edit: d,
+                };
+                if cost.folds <= original.folds && candidate.better_than(best) {
+                    best = candidate;
                 }
             };
             test(offsets[v].clamp_length_max(radius));
@@ -271,6 +316,8 @@ pub(super) fn search(
                         let mut step = direction * radius;
                         // Project towards feasible directions before testing.
                         // A sleeve can be squeezed from both sides in a walk.
+                        let raw = step;
+                        test(raw);
                         for _ in 0..3 {
                             for &(gap, n) in &walls[k] {
                                 let deficit = -gap - (trial[v] - origin + step).dot(n);
@@ -283,10 +330,13 @@ pub(super) fn search(
                                 step += hit.normal * (rest + 0.00002);
                             }
                         }
-                        test(step);
+                        if step != raw {
+                            test(step);
+                        }
                     }
                 }
             }
+            let edit = best.edit;
             trial[v] += edit;
             for frame in &mut frames {
                 frame.points[v] += frame.jacobians[k] * edit;
@@ -299,6 +349,52 @@ pub(super) fn search(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_triangle_keeps_its_orientation_and_area_when_the_neighbor_moved() {
+        let face = [DVec3::ZERO, DVec3::X, DVec3::Y * 0.0001];
+        let with_tip = |y| [face[0], face[1], DVec3::new(0.1, y, 0.)];
+        assert!(!preserves_face(face, with_tip(-0.00005)));
+        assert!(!preserves_face(face, with_tip(0.000001)));
+        assert!(preserves_face(face, with_tip(0.00005)));
+    }
+
+    #[test]
+    fn matching_counts_allow_a_shallower_cut_but_never_a_deeper_one() {
+        let first = Choice {
+            cuts: Cuts { skin: 3, folds: 2 },
+            depth: 0.001,
+            edit: DVec3::ZERO,
+        };
+        let moved = Choice {
+            depth: 0.0007,
+            edit: DVec3::X * 0.0004,
+            ..first
+        };
+        assert!(moved.better_than(first));
+        assert!(!first.better_than(moved));
+        assert!(
+            !Choice {
+                cuts: Cuts::default(),
+                ..first
+            }
+            .better_than(moved)
+        );
+        assert!(
+            Choice {
+                edit: moved.edit * 0.5,
+                ..moved
+            }
+            .better_than(moved)
+        );
+        assert!(
+            !Choice {
+                cuts: Cuts { skin: 4, folds: 2 },
+                ..moved
+            }
+            .better_than(first)
+        );
+    }
 
     #[test]
     fn dense_trim_stays_in_the_local_search_with_a_smaller_step() {
