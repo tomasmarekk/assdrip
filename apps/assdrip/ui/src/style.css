@@ -800,6 +800,82 @@ small {
   background: #ffffff08;
   border-radius: var(--radius);
 }
+.right.editing {
+  scroll-padding-top: 132px;
+}
+.right .brushPanel {
+  padding: 0 14px 14px;
+  gap: 8px;
+}
+.brushHeader {
+  display: grid;
+  gap: 7px;
+  z-index: 4;
+  position: sticky;
+  top: 0;
+  margin: 0 -14px 3px;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface);
+}
+.brushHeader h3 span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  padding-inline: 5px;
+}
+.brushView button:first-child {
+  flex: 1;
+}
+.brushView button:last-child {
+  flex: 2;
+}
+.brushModes {
+  margin-bottom: 2px;
+}
+.brushModes,
+.brushView {
+  border-radius: var(--radius);
+  padding: 3px;
+  background: var(--background);
+}
+.brushModes button,
+.brushView button,
+.brushPanel .tabs button {
+  min-width: 0;
+  padding-inline: 5px;
+  font-size: 12px;
+  border-radius: 8px;
+}
+.brushPanel .tabs button {
+  flex: 1 1 auto;
+}
+.brushPanel .brushReach button {
+  font-size: 11px;
+}
+.brushPanel .fabricLegend,
+.physicsControls {
+  display: grid;
+  gap: 5px;
+}
+.physicsControls {
+  background: var(--background);
+  padding: 10px;
+  border-radius: var(--radius);
+}
+.physicsControls .fabric-toggle {
+  min-width: 0;
+  flex-shrink: 0;
+  font-size: 12px;
+  padding-inline: 8px;
+}
+.physicsControls .fabric-toggle[aria-pressed="true"] {
+  background: #193832;
+  color: #97edce;
+}
+.physicsControls .row {
+  gap: 4px;
+}
 .brushHistory {
   gap: 4px;
 }

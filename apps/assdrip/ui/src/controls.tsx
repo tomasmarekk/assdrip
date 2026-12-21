@@ -137,6 +137,39 @@ export function Range({
     </Slider>
   );
 }
+export function FabricSwitch({
+  view,
+  active,
+  disabled,
+  label = "Fabric preview",
+}: {
+  view?: Viewport;
+  active: boolean;
+  disabled: boolean;
+  label?: string;
+}) {
+  return (
+    <Tooltip delay={400}>
+      <Button
+        size="sm"
+        className="fabric-toggle"
+        isDisabled={disabled}
+        aria-label={label}
+        aria-pressed={active}
+        variant={active ? "secondary" : "tertiary"}
+        onPress={() => view?.toggleFabric()}
+      >
+        {active ? <Waves /> : <Bone />}
+        {active ? "Fabric on" : "Fabric off"}
+      </Button>
+      <Tooltip.Content>
+        {active
+          ? "Show bone motion only. Pause to compare the same frame."
+          : "Preview movement on painted areas. Pinned points follow bones only."}
+      </Tooltip.Content>
+    </Tooltip>
+  );
+}
 export function Timeline({
   view,
   clip,
@@ -159,12 +192,7 @@ export function Timeline({
   });
   const [speed, rate] = useState(1),
     [loop, toggle] = useState(true);
-  useEffect(() => {
-    if (view) {
-      view.onTick = tick;
-      tick({ ...view.time });
-    }
-  }, [view]);
+  useEffect(() => view?.watchTime(tick), [view]);
   const frame = Math.round(time.frame),
     last = clip ? clip.frames - 1 : 0;
   return (
@@ -225,25 +253,7 @@ export function Timeline({
         </Tool>
       </div>
       {clip && hasFabric && (
-        <Tooltip delay={400}>
-          <Button
-            size="sm"
-            className="fabric-toggle"
-            isDisabled={disabled}
-            aria-label="Fabric preview"
-            aria-pressed={time.fabric}
-            variant={time.fabric ? "secondary" : "tertiary"}
-            onPress={() => view?.toggleFabric()}
-          >
-            {time.fabric ? <Waves /> : <Bone />}
-            {time.fabric ? "Fabric on" : "Fabric off"}
-          </Button>
-          <Tooltip.Content>
-            {time.fabric
-              ? "Show bone motion only. Pause to compare the same frame."
-              : "Preview movement on painted areas. Pinned points follow bones only."}
-          </Tooltip.Content>
-        </Tooltip>
+        <FabricSwitch view={view} active={time.fabric} disabled={disabled} />
       )}
       <div className="track">
         {clip ? (
@@ -934,8 +944,8 @@ export function Inspector({
         </h3>
         {!!item.movement && (
           <p>
-            Fabric map · {item.movement.toLocaleString()} points. Turn on Fabric
-            in the timeline to preview. Scan checks bone motion only.
+            Fabric map · {item.movement.toLocaleString()} points. Use the
+            timeline to compare with bone motion. Scan checks bones only.
           </p>
         )}
         <p>

@@ -1,4 +1,5 @@
 import { skirtContacts, skirtSupport } from "./drape.ts";
+import { panelPairs } from "./lining.ts";
 
 // The same joint palette and vertex layout as the vertex shader. Skin only
 // moving particles, their fixed neighbours and the body's contact samples.
@@ -234,18 +235,20 @@ function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
 
 // Average offsets in the fitted material space, keeping the model's relief.
 // During constraints a tetrahedron gives four neighbours per particle.
-// The render transfer samples all eight corners, so opposite sides of a
-// folded hem share the same motion regardless of scan density or UV splits.
+// A quadratic B-spline keeps the displacement gradient continuous as a
+// wide hem bends over a thigh. Use the smaller linear stencil for strips
+// and very large selections to limit working memory.
 function materialGrid(
   verts: Float32Array,
   rep: Int32Array,
   particles: Int32Array,
   render?: Int32Array,
+  quadratic = false,
 ) {
   const keys = new Map<number, number>();
   const sums: number[] = [];
-  const width = render ? 8 : 4;
-  const pitch = render ? 0.049 : 0.027;
+  const width = quadratic ? 27 : render ? 8 : 4;
+  const pitch = quadratic ? 0.046 : render ? 0.049 : 0.027;
   const step = [1048576, 1024, 1];
   function stencil(points: Int32Array, gather: boolean) {
     const nodes = new Int32Array(width * points.length);
@@ -271,7 +274,22 @@ function materialGrid(
         j = Math.floor(y),
         k = Math.floor(z);
       let key = i * step[0] + j * step[1] + k;
-      if (render) {
+      if (quadratic) {
+        const d = (u: number) => {
+          const t = u - Math.floor(u);
+          return [0.5 * (1 - t) ** 2, 0.75 - (t - 0.5) ** 2, 0.5 * t ** 2];
+        };
+        const X = d(x),
+          Y = d(y),
+          Z = d(z);
+        for (let a = 0; a <= 2; a++) {
+          for (let b = 0; b <= 2; b++) {
+            const w = X[a] * Y[b];
+            const id = key + a * step[0] + b * step[1];
+            for (let c = 0; c <= 2; c++) corner(id + c, w * Z[c]);
+          }
+        }
+      } else if (render) {
         for (let a = 0; a <= 1; a++) {
           const u = a ? x - i : 1 - (x - i);
           for (let b = 0; b <= 1; b++) {
@@ -306,11 +324,11 @@ function materialGrid(
   }
   const input = stencil(particles, false);
   const output = render ? stencil(render, true) : input;
-  const scatter = render ? input.weights : input.weights.slice();
+  const scatter = input.weights.slice();
   for (let i = 0; i < scatter.length; i++)
     if (scatter[i]) scatter[i] /= sums[input.nodes[i] / 3];
   const data = new Float32Array(3 * sums.length);
-  function smooth(values: Float32Array, dest: Float32Array) {
+  function smooth(values: Float32Array, dest: Float32Array, partial = false) {
     data.fill(0);
     let offset = 0;
     for (const p of particles) {
@@ -323,13 +341,14 @@ function materialGrid(
       }
     }
     offset = 0;
-    for (const p of render ?? particles) {
+    const gather = partial ? input : output;
+    for (const p of partial ? particles : (render ?? particles)) {
       let a = 0,
         b = 0,
         c = 0;
       for (let k = 0; k < width; k++) {
-        const j = output.nodes[offset],
-          w = output.weights[offset++];
+        const j = gather.nodes[offset],
+          w = gather.weights[offset++];
         a += w * data[j];
         b += w * data[j + 1];
         c += w * data[j + 2];
@@ -342,7 +361,7 @@ function materialGrid(
   return {
     smooth,
     bytes:
-      input.nodes.byteLength * (render ? 2 : 3) +
+      input.nodes.byteLength * 3 +
       (render ? output.nodes.byteLength * 2 : 0) +
       data.byteLength,
   };
@@ -400,10 +419,16 @@ function sampleCloth(
   }
   if (!triangles.length) return;
   const ids = Int32Array.from(cells.values(), (id) => id * 3);
-  const stencil = materialGrid(verts, rep, ids, moving);
-  function project(data: Float32Array, hanging: boolean) {
-    stencil.smooth(data, data);
-    for (const p of moving) {
+  const hanging = suspension(verts, rep, ids, mask);
+  // A 27-node render stencil uses 216 bytes per point plus scatter.
+  const broad = !hanging && moving.length <= 80_000;
+  const stencil = materialGrid(verts, rep, ids, moving, broad);
+  const lining = broad
+    ? panelPairs(verts, rep, moving, indices, mask)
+    : undefined;
+  function project(data: Float32Array, partial: boolean) {
+    stencil.smooth(data, data, partial);
+    for (const p of partial ? ids : moving) {
       // Approach the painted radius smoothly. A hard cut at the
       // boundary can wrench a narrow triangle around its neighbour.
       const limit = (0.105 * mask[p / 3]) / 255;
@@ -420,6 +445,8 @@ function sampleCloth(
   }
   return {
     project,
+    hanging,
+    lining,
     contacts,
     triangles: new Uint32Array(triangles),
     moving: ids,
@@ -479,12 +506,49 @@ function suspension(
   };
 }
 
+// Painting changes only the mask. Keep the shader buffer stable, and build
+// constraints just once when the user requests simulation of this revision.
+export function fabricMap(verts: Float32Array, mask: Uint8Array) {
+  for (let i = 10; i < verts.length; i += 12) {
+    const id = verts[i];
+    if (!Number.isInteger(id) || id < 0 || id >= mask.length)
+      throw Error("The fabric map does not match the garment.");
+  }
+  const result = new Float32Array(verts.length / 4);
+  let solver: ReturnType<typeof fabricMotion> | undefined;
+  return {
+    mask,
+    result,
+    get bytes() {
+      return solver?.bytes ?? mask.byteLength + result.byteLength;
+    },
+    get current() {
+      return solver;
+    },
+    prepare(
+      table: Float32Array,
+      indices: Uint32Array,
+      names?: readonly string[],
+    ) {
+      return (solver ??= fabricMotion(
+        verts,
+        table,
+        mask,
+        indices,
+        names,
+        result,
+      ));
+    },
+  };
+}
+
 export function fabricMotion(
   verts: Float32Array,
   table: Float32Array,
   mask: Uint8Array,
   indices: Uint32Array = new Uint32Array(),
   names: readonly string[] = [],
+  result = new Float32Array(verts.length / 4),
 ) {
   const count = verts.length / 12;
   const rep = new Int32Array(mask.length).fill(-1);
@@ -518,9 +582,12 @@ export function fabricMotion(
   }
   const particles = Int32Array.from(involved);
   const grid = pairs.length ? materialGrid(verts, rep, particles) : null;
-  const hanging =
-    grid && !skirt ? suspension(verts, rep, particles, mask) : undefined;
-
+  const hanging = proxy
+    ? proxy.hanging
+    : grid && !skirt
+      ? suspension(verts, rep, particles, mask)
+      : undefined;
+  const lining = proxy?.lining;
   // Limit the added passes to the skirt. A garment can also contain
   // unrelated moving details, such as a bow on the bodice.
   function subset(match: (i: number) => boolean) {
@@ -547,7 +614,6 @@ export function fabricMotion(
     world = field(),
     velocity = field(),
     local = field();
-  const result = new Float32Array(3 * count);
   let initialized = false;
   function reset() {
     initialized = false;
@@ -561,10 +627,16 @@ export function fabricMotion(
     body?: ReturnType<typeof bodyContacts>,
     stack?: ArrayLike<number>,
     gravityScale = 1,
+    // With pending layer contacts only the collision samples are read.
+    // settleContacts publishes every render corner after the last barrier.
+    contactsPending = false,
   ) {
     if (!(seconds > 0 && seconds <= 0.1)) reset();
     for (const p of particles)
       skinPoint(verts, table, pose, rep[p / 3], target, p, 0, stack);
+    if (lining)
+      for (const p of lining.ids)
+        skinPoint(verts, table, pose, rep[p / 3], target, p, 0, stack);
     const drape = skirt && body?.envelope(pose, skirt.pelvis);
     if (skirt) {
       skirt.support(target, pose, stack);
@@ -691,9 +763,9 @@ export function fabricMotion(
     if (skirt)
       for (const p of particles)
         for (let j = p; j < p + 3; j++) display[j] += skirt.shift[j];
-    publish(display);
+    publish(display, contactsPending);
   }
-  function publish(display: Float32Array) {
+  function publish(display: Float32Array, partial = false) {
     // A contact can move the two sides of a UV seam differently.
     // Share the final offset only within equal-weight stitch groups.
     for (let i = 0; i < joins.length;) {
@@ -706,10 +778,13 @@ export function fabricMotion(
       }
       i += count;
     }
-    proxy?.project(display, !!hanging);
+    proxy?.project(display, partial);
+    if (!partial && initialized && lining)
+      lining.correct(display, target, world);
     for (const i of render) {
       const src = 3 * verts[12 * i + 10],
         dst = 3 * i;
+      if (partial && proxy && !proxy.contacts[src / 3]) continue;
       result[dst] = display[src];
       result[dst + 1] = display[src + 1];
       result[dst + 2] = display[src + 2];
@@ -756,6 +831,7 @@ export function fabricMotion(
     contacts: proxy?.contacts,
     bytes:
       (proxy?.bytes ?? 0) +
+      (lining?.bytes ?? 0) +
       (skirt ? skirt.amount.byteLength + skirt.shift.byteLength : 0) +
       (supported === pairs ? 0 : supported.byteLength) +
       (short === pairs ? 0 : short.byteLength) +
@@ -782,6 +858,61 @@ export type FabricLayer = {
   movement?: { result: Float32Array; mask: Uint8Array; contacts?: Uint8Array };
   thickness: number;
 };
+
+// Barrier lifetime matches the stack offsets. Pack just the sampled skin
+// into contiguous streams so each horizontal section can be accumulated
+// without chasing the render mesh and weight table on every frame.
+function sampleSkin(layer: FabricLayer, samples: Int32Array) {
+  const count = samples.length;
+  const { verts, stack, table } = layer;
+  const centers = new Float64Array(3 * count);
+  const start = new Uint32Array(count + 1);
+  const target = new Float32Array(3 * count);
+  for (let k = 0; k < count; k++) {
+    const i = samples[k];
+    start[k + 1] = start[k] + verts[12 * i + 9];
+    for (let d = 0; d < 3; d++)
+      centers[3 * k + d] = verts[12 * i + d] + (stack?.[3 * i + d] ?? 0);
+  }
+  const bones = new Uint32Array(start[count]);
+  const weights = new Float32Array(start[count]);
+  for (let k = 0; k < count; k++) {
+    let j = verts[samples[k] * 12 + 8] * 2;
+    for (let v = start[k]; v < start[k + 1]; v++) {
+      bones[v] = table[j++] * 16;
+      weights[v] = table[j++];
+    }
+  }
+  return (pose: Float32Array) => {
+    for (let k = 0; k < count; k++) {
+      const i = k * 3;
+      const x = centers[i],
+        y = centers[i + 1],
+        z = centers[i + 2];
+      const first = start[k],
+        last = start[k + 1];
+      let a = 0,
+        b = 0,
+        c = 0;
+      for (let j = first; j < last; j++) {
+        const m = bones[j],
+          w = weights[j];
+        a +=
+          w * (x * pose[m] + y * pose[m + 4] + z * pose[m + 8] + pose[m + 12]);
+        b +=
+          w *
+          (x * pose[m + 1] + y * pose[m + 5] + z * pose[m + 9] + pose[m + 13]);
+        c +=
+          w *
+          (x * pose[m + 2] + y * pose[m + 6] + z * pose[m + 10] + pose[m + 14]);
+      }
+      target[i] = last === first ? x : a;
+      target[i + 1] = last === first ? y : b;
+      target[i + 2] = last === first ? z : c;
+    }
+    return target;
+  };
+}
 
 // A hem can slide from one thigh to the other. The nearest point in the
 // bind pose stops being useful in that situation. Surround both moving
@@ -855,19 +986,22 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
   const hull = new Float32Array(256 * n);
   const slices = new Float64Array(hull.length);
   const padding = upper.movement.contacts ? 0.016 : 0.01;
-  const p = new Float32Array(3);
   const samples = Int32Array.from(members),
     moving = Int32Array.from(ids);
+  const underSkin = sampleSkin(lower, samples),
+    outerSkin = sampleSkin(upper, moving);
   return (pose: Float32Array) => {
     const origin =
       pose[hip * 16 + 13] + 0.5 * (lo + hi) * pose[hip * 16 + 5] - 128 * step;
     const extra = lower.movement?.result;
     slices.fill(-Infinity);
-    for (const i of samples) {
-      skinPoint(inner, lower.table, pose, i, p, 0, 0, lower.stack);
-      const x = p[0] + (extra?.[3 * i] ?? 0),
-        z = p[2] + (extra?.[3 * i + 2] ?? 0);
-      const y = (p[1] + (extra?.[3 * i + 1] ?? 0) - origin) / step;
+    const under = underSkin(pose),
+      p = outerSkin(pose);
+    for (let s = 0; s < samples.length; s++) {
+      const i = samples[s];
+      const x = under[3 * s] + (extra?.[3 * i] ?? 0),
+        z = under[3 * s + 2] + (extra?.[3 * i + 2] ?? 0);
+      const y = (under[3 * s + 1] + (extra?.[3 * i + 1] ?? 0) - origin) / step;
       const row = Math.floor(y);
       if (row < 1 || row >= 254) continue;
       for (let d = 0; d < n; d++) {
@@ -888,8 +1022,8 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
         k + n < hull.length ? slices[k + n] - 0.004 : -Infinity,
       );
     }
-    for (const i of moving) {
-      skinPoint(outer, upper.table, pose, i, p, 0, 0, upper.stack);
+    for (let s = 0; s < moving.length; s++) {
+      const i = moving[s];
       const j = 3 * i;
       let depth = 0,
         ax = 0,
@@ -898,9 +1032,9 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
       // Use a continuous outward direction for the whole panel rather
       // than letting neighbors escape across opposite sides of a thigh.
       for (let attempt = 0; attempt < 2; attempt++) {
-        const x = p[0] + result[j] * travel,
-          z = p[2] + result[j + 2] * travel;
-        const y = (p[1] + result[j + 1] * travel - origin) / step;
+        const x = p[3 * s] + result[j] * travel,
+          z = p[3 * s + 2] + result[j + 2] * travel;
+        const y = (p[3 * s + 1] + result[j + 1] * travel - origin) / step;
         const row = Math.floor(y);
         depth = 0;
         if (row < 0 || row >= 255) break;
@@ -908,9 +1042,10 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
         const start = row * n;
         if (!Number.isFinite(hull[start]) || !Number.isFinite(hull[start + n]))
           break;
-        const rx = p[0] - 0.5 * (hull[start] - hull[start + n / 2]);
+        const rx = p[3 * s] - 0.5 * (hull[start] - hull[start + n / 2]);
         const rz =
-          p[2] - 0.5 * (hull[start + n / 4] - hull[start + (3 * n) / 4]);
+          p[3 * s + 2] -
+          0.5 * (hull[start + n / 4] - hull[start + (3 * n) / 4]);
         const length = Math.sqrt(rx * rx + rz * rz);
         if (length < 1e-5) break;
         ax = rx / length;
@@ -952,7 +1087,7 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
         const budget = Math.floor(limit / step);
         for (let l = 0; l <= budget; l++) {
           const lift = l * step;
-          const y = (p[1] + lift - origin) / step;
+          const y = (p[3 * s + 1] + lift - origin) / step;
           const row = Math.floor(y),
             t = y - row;
           const k = row * n;
@@ -968,7 +1103,10 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
             const cos = ax * dx[d] + az * dz[d];
             if (cos < 0.45) continue;
             const h = hull[k + d] * (1 - t) + hull[k + n + d] * t;
-            const distance = Math.max(0, h - p[0] * dx[d] - p[2] * dz[d]);
+            const distance = Math.max(
+              0,
+              h - p[3 * s] * dx[d] - p[3 * s + 2] * dz[d],
+            );
             const need = Math.max(0, distance - allowed);
             const score =
               distance * distance +

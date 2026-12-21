@@ -359,7 +359,17 @@ export class Viewport {
   };
   speed = 1;
   loop = true;
-  onTick: (t: Time) => void = () => {};
+  private clocks = new Set<(t: Time) => void>();
+  watchTime(tick: (t: Time) => void) {
+    this.clocks.add(tick);
+    tick({ ...this.time });
+    return () => {
+      this.clocks.delete(tick);
+    };
+  }
+  private onTick(t: Time) {
+    for (const tick of this.clocks) tick(t);
+  }
   constructor(private canvas: HTMLCanvasElement) {
     this.renderer = new T.WebGLRenderer({
       canvas,
@@ -1123,7 +1133,9 @@ export class Viewport {
     for (const piece of this.synced) {
       const layer = this.layers.get(piece.id);
       if (!layer) continue;
-      const { mesh, movement } = layer;
+      const { mesh } = layer;
+      const movement =
+        preview && mesh.visible ? layer.prepareFabric() : layer.movement?.current;
       const contacts =
         preview &&
         this.pose.separate.value &&
@@ -1143,23 +1155,9 @@ export class Viewport {
         if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
         continue;
       }
-      if (!preview || (dt <= 0 && (!movement.draped || !mesh.visible)))
-        movement.reset();
-      else {
-        if (!prepared) body?.poseBody(this.pose.values);
-        prepared = true;
-        movement.advance(
-          this.pose.values,
-          dt,
-          body,
-          this.pose.separate.value
-            ? mesh.geometry.getAttribute("stackOffset").array
-            : undefined,
-          (piece.gravity ?? 100) / 100,
-        );
-      }
+      let barriers: ((pose: Float32Array) => void)[] | undefined;
       if (contacts && piece.layering?.outward !== 0) {
-        let barriers = this.barriers.get(piece.id);
+        barriers = this.barriers.get(piece.id);
         if (!barriers) {
           barriers = [];
           for (const base of below) {
@@ -1194,8 +1192,26 @@ export class Viewport {
           }
           this.barriers.set(piece.id, barriers);
         }
+      }
+      if (!preview || (dt <= 0 && (!movement.draped || !mesh.visible)))
+        movement.reset();
+      else {
+        if (!prepared) body?.poseBody(this.pose.values);
+        prepared = true;
+        movement.advance(
+          this.pose.values,
+          dt,
+          body,
+          this.pose.separate.value
+            ? mesh.geometry.getAttribute("stackOffset").array
+            : undefined,
+          (piece.gravity ?? 100) / 100,
+          !!barriers?.length,
+        );
+      }
+      if (barriers?.length) {
         for (const protect of barriers) protect(this.pose.values);
-        if (barriers.length) movement.settleContacts();
+        movement.settleContacts();
       }
       if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
       mesh.geometry.getAttribute("extraOffset").needsUpdate = true;

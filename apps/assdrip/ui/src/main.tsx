@@ -1222,13 +1222,13 @@ function App() {
               add={() => void choose("garment")}
             />
           ) : (
-            <aside className="right">
-              <div className="row between inspectorTitle">
-                <h2>
-                  <SlidersHorizontal />
-                  {editing ? "Brush" : "Inspector"}
-                </h2>
-                {!editing && (
+            <aside className={editing ? "right editing" : "right"}>
+              {!editing && (
+                <div className="row between inspectorTitle">
+                  <h2>
+                    <SlidersHorizontal />
+                    Inspector
+                  </h2>
                   <Tool
                     label="My garments (G)"
                     disabled={!!busy}
@@ -1236,31 +1236,28 @@ function App() {
                   >
                     <Library />
                   </Tool>
-                )}
-                {item && (
-                  <Tool
-                    label="Sculpt and paint weights"
-                    active={editing}
-                    disabled={!item.visible || !!busy}
-                    onPress={() =>
-                      editing ? void closeBrush() : openBrush(item.id)
-                    }
-                  >
-                    <Paintbrush />
-                  </Tool>
-                )}
-                {item && (
-                  <Tool
-                    label="Remove from wardrobe"
-                    onPress={() => {
-                      targetRemoval(item.id);
-                      show("remove");
-                    }}
-                  >
-                    <Trash2 />
-                  </Tool>
-                )}
-              </div>
+                  {item && (
+                    <>
+                      <Tool
+                        label="Sculpt and paint weights"
+                        disabled={!item.visible || !!busy}
+                        onPress={() => openBrush(item.id)}
+                      >
+                        <Paintbrush />
+                      </Tool>
+                      <Tool
+                        label="Remove from wardrobe"
+                        onPress={() => {
+                          targetRemoval(item.id);
+                          show("remove");
+                        }}
+                      >
+                        <Trash2 />
+                      </Tool>
+                    </>
+                  )}
+                </div>
+              )}
               {item &&
                 item.visible &&
                 item.fit &&

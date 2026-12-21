@@ -3,7 +3,7 @@ import { detailView } from "./detail";
 import { invoke } from "@tauri-apps/api/core";
 import { LiveFit, contactShader } from "./live-fit";
 import { FabricPreview, samplePose } from "./playback";
-import { bodyContacts, fabricMotion } from "./movement";
+import { bodyContacts, fabricMap } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
 
 function floats(
@@ -330,13 +330,7 @@ export async function makeMesh(
   const weights = floats(table, 1024, rows, T.RGFormat);
   const geometry = new T.BufferGeometry();
   const movement = piece?.movement
-    ? fabricMotion(
-        verts,
-        table,
-        new Uint8Array(await buffer("movement:" + id)),
-        indices,
-        boneNames,
-      )
+    ? fabricMap(verts, new Uint8Array(await buffer("movement:" + id)))
     : null;
   if (movement)
     geometry.setAttribute(
@@ -473,14 +467,20 @@ export async function makeMesh(
     verts,
     boneNames,
     movement,
+    prepareFabric() {
+      const map = this.movement;
+      if (!map || map.current) return map?.current;
+      const before = map.bytes;
+      const solver = map.prepare(table, detail.originalIndices(), boneNames);
+      this.bytes += map.bytes - before;
+      return solver;
+    },
     // Fabric paint is independent of positions and skin weights. Keep the
     // renderer buffers and hit grid alive. Rebind the shader variant only
     // when the first point is loosened or the last one is pinned.
     repaint(mask?: Uint8Array) {
       const current = this.movement;
-      const next = mask
-        ? fabricMotion(verts, table, mask, detail.originalIndices(), boneNames)
-        : null;
+      const next = mask ? fabricMap(verts, mask) : null;
       const offset = geometry.getAttribute("extraOffset") as
         T.BufferAttribute | undefined;
       if (next) {

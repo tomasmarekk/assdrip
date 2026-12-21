@@ -16,11 +16,13 @@ import {
   Grid2x2,
   Snowflake,
   Sun,
+  Layers3,
+  Paintbrush,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
 import { shortcut } from "./session";
-import { Range } from "./controls";
+import { FabricSwitch, Range, Tool } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import { paintScale, type Options } from "./brush";
@@ -142,6 +144,11 @@ export function BrushPanel({
     : painting || opts.tool === "inspect"
       ? "Weights"
       : "Sculpt";
+  const [simulate, setSimulate] = useState(view?.time.fabric ?? false);
+  useEffect(
+    () => view?.watchTime((time) => setSimulate(time.fabric)),
+    [view],
+  );
   const [confirm, ask] = useState<boolean | null>(null);
   useEffect(() => {
     ask(null);
@@ -218,6 +225,7 @@ export function BrushPanel({
       {list.map(([tool, label]) => (
         <Button
           key={tool}
+          aria-pressed={tool === opts.tool}
           size="sm"
           isDisabled={!enabled}
           variant={tool === opts.tool ? "primary" : "secondary"}
@@ -236,16 +244,67 @@ export function BrushPanel({
       ))}
     </div>
   );
-  const actions = (
-    <>
+  const physics = (
+    <div className="physicsControls">
       <div className="row between">
-        <h3>{item.name}</h3>
-        <Button
-          size="sm"
-          isDisabled={!enabled}
-          variant="tertiary"
-          onPress={() => close()}
-        >
+        <small role="status">
+          {item.movement
+            ? `${item.movement.toLocaleString()} movable points`
+            : "All pinned"}
+        </small>
+        {!!item.movement && clip && (
+          <FabricSwitch
+            view={view}
+            active={simulate}
+            label="Simulate painted fabric"
+            disabled={!enabled}
+          />
+        )}
+      </div>
+      <Amount
+        label="Gravity"
+        max={200}
+        disabled={!enabled}
+        value={item.gravity ?? 100}
+        hint="Downward force in the Studio preview. 100% is Earth gravity. Pinned points stay attached at every setting."
+        commit={(value) =>
+          run({
+            type: "gravity",
+            id: item.id,
+            revision: item.revision,
+            value,
+          })
+        }
+      />
+      <small>
+        {!item.movement
+          ? "Only painted areas respond to gravity."
+          : !clip
+            ? "Choose a motion to preview this map."
+            : simulate
+              ? "Gravity applies to loose areas only."
+              : "Bone motion only. Switch Fabric on to simulate."}
+      </small>
+    </div>
+  );
+  const actions = (
+    <div className="brushHeader">
+      <div className="row gap">
+        <Paintbrush />
+        <h3 className="grow" title={item.name}>
+          <span>{item.name}</span>
+        </h3>
+        {!preview && toggleFocus && (
+          <Tool
+            label={focus ? "Show other layers" : "Hide other layers"}
+            disabled={!enabled}
+            active={!focus}
+            onPress={toggleFocus}
+          >
+            <Layers3 />
+          </Tool>
+        )}
+        <Button size="sm" isDisabled={!enabled} onPress={() => close()}>
           Done
         </Button>
       </div>
@@ -277,7 +336,7 @@ export function BrushPanel({
           Discard
         </Button>
       </div>
-      <div className="row tabs" role="group" aria-label="Brush view">
+      <div className="row gap brushView" role="group" aria-label="Brush view">
         <Button
           size="sm"
           isDisabled={!enabled}
@@ -297,41 +356,26 @@ export function BrushPanel({
           Outfit preview · V
         </Button>
       </div>
-    </>
+    </div>
   );
   if (preview)
     return (
-      <div className="section stack">
+      <div className="section brushPanel">
         {actions}
         <h3 role="status">
           {spacing ? "Updating layer spacing…" : "Outfit preview"}
         </h3>
         <p>
-          Check your edits with the visible layers. Press V to keep brushing.
-          Done groups all strokes into one undo step.
+          {clip ? `Check the fit in ${clip}. ` : ""}
+          Press V to keep brushing. Done groups all strokes into one undo step.
         </p>
-        {clip && (
-          <p>
-            Play {clip} or scrub the timeline to check the fit.
-            {!!item.movement && " Turn on Fabric to see the painted movement."}
-          </p>
-        )}
+        {!!item.movement && physics}
       </div>
     );
   return (
-    <div className="section stack">
+    <div className="section brushPanel">
       {actions}
-      {toggleFocus && (
-        <Button
-          variant="tertiary"
-          size="sm"
-          isDisabled={!enabled}
-          onPress={toggleFocus}
-        >
-          {focus ? "Show other layers" : "Hide other layers"}
-        </Button>
-      )}
-      <div className="row gap">
+      <div className="row gap brushModes">
         {["Sculpt", "Weights", "Fabric"].map((tab) => (
           <Button
             size="sm"
@@ -389,7 +433,10 @@ export function BrushPanel({
       )}
       {fabric && (
         <>
-          <h3>Fabric movement</h3>
+          {buttons([
+            ["loosen", "Loosen"],
+            ["pin", "Pin"],
+          ])}
           {buttons([
             ["cord", "Strap"],
             ["pair", "Pair"],
@@ -404,7 +451,7 @@ export function BrushPanel({
                   ? item.layering?.underCollar
                     ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
                     : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
-                  : "Paint where the cloth can move. Pin restores bone motion only."}
+                  : "Paint loose areas. Pin restores bone motion."}
           </p>
           {anchored && (
             <small>
@@ -412,85 +459,15 @@ export function BrushPanel({
               section. Shift + click to pin · Ctrl+Z to undo
             </small>
           )}
-          {buttons([
-            ["loosen", "Loosen"],
-            ["pin", "Pin"],
-          ])}
-          <Amount
-            label="Gravity"
-            max={200}
-            disabled={!enabled}
-            value={item.gravity ?? 100}
-            hint="Downward force in the Studio preview. 100% is Earth gravity. Pinned points stay attached at every setting."
-            commit={(value) =>
-              run({
-                type: "gravity",
-                id: item.id,
-                revision: item.revision,
-                value,
-              })
-            }
-          />
-          <small>
-            Preview only · 100% = 9.81 m/s². Only loose areas respond.
-          </small>
-          <WeightScale fabric />
-          <div className="row between">
-            <small>Pinned</small>
-            <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
-              Free swing · 105 mm
-            </small>
+          <div className="fabricLegend">
+            <WeightScale fabric />
+            <div className="row between">
+              <small>Pinned</small>
+              <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
+                Free swing · 105 mm
+              </small>
+            </div>
           </div>
-          <div className="row gap">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={!enabled}
-              onPress={() => preset(true)}
-            >
-              Loosen hem
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              isDisabled={!enabled || !item.movement}
-              onPress={() => preset(false)}
-            >
-              Clear
-            </Button>
-          </div>
-          {confirm !== null ? (
-            <>
-              <p>
-                {confirm
-                  ? "Replace your map with a gradual fade towards the hem?"
-                  : "Remove extra movement from this garment?"}{" "}
-                Undo restores this map.
-              </p>
-              <div className="row gap">
-                <Button
-                  size="sm"
-                  isDisabled={!enabled}
-                  onPress={() => preset(confirm)}
-                >
-                  Confirm
-                </Button>
-                <Button size="sm" variant="ghost" onPress={() => ask(null)}>
-                  Cancel
-                </Button>
-              </div>
-            </>
-          ) : (
-            <small>
-              {item.movement
-                ? `${item.movement.toLocaleString()} movable points · Turn on Fabric in the timeline and play a clip to preview.`
-                : "0 movable points · All pinned. Only the skeleton moves this garment."}
-            </small>
-          )}
-          <p>
-            The preview switch doesn’t change the saved map. Unreal uses painted
-            areas for Chaos Cloth. FBX keeps bone motion only.
-          </p>
         </>
       )}
       {item.weighted && section === "Weights" && (
@@ -595,8 +572,7 @@ export function BrushPanel({
       )}
       {opts.tool !== "inspect" && !anchored && (
         <>
-          <h3>Brush reach</h3>
-          <div className="row tabs">
+          <div className="row tabs brushReach" role="group" aria-label="Brush reach">
             <Button
               size="sm"
               variant={!opts.through && !opts.island ? "primary" : "secondary"}
@@ -695,6 +671,55 @@ export function BrushPanel({
               `Hold Shift to ${opts.tool === "freeze" ? "unfreeze" : brushTool(opts.tool, true)}. `}
             Esc cancels a stroke. Ctrl+Z undoes it.
           </p>
+        </>
+      )}
+      {fabric && (
+        <>
+          {physics}
+          <div className="row gap">
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={!enabled}
+              onPress={() => preset(true)}
+            >
+              Loosen hem
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={!enabled || !item.movement}
+              onPress={() => preset(false)}
+            >
+              Clear
+            </Button>
+          </div>
+          {confirm !== null && (
+            <>
+              <p>
+                {confirm
+                  ? "Replace your map with a gradual fade towards the hem?"
+                  : "Remove extra movement from this garment?"}{" "}
+                Undo restores this map.
+              </p>
+              <div className="row gap">
+                <Button
+                  size="sm"
+                  isDisabled={!enabled}
+                  onPress={() => preset(confirm)}
+                >
+                  Confirm
+                </Button>
+                <Button size="sm" variant="ghost" onPress={() => ask(null)}>
+                  Cancel
+                </Button>
+              </div>
+            </>
+          )}
+          <small>
+            Gravity affects Studio preview only. 100% = 9.81 m/s². Unreal uses
+            the painted map for Chaos Cloth. FBX keeps bone motion only.
+          </small>
         </>
       )}
     </div>
