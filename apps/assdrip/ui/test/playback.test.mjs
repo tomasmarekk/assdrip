@@ -2,11 +2,49 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   FabricPreview,
+  previewLayers,
   samplePose,
   trimPreviews,
   SpacingCache,
   spacingKey,
 } from "../src/playback.ts";
+
+test("ending setup during or after a copy never resurrects the hidden source", () => {
+  for (const loaded of [false, true]) {
+    const layer = () => ({ mesh: { visible: true } });
+    const layers = new Map([
+      ["body", layer()],
+      ["source", layer()],
+      ["shirt", layer()],
+    ]);
+    let items = new Map([
+      ["source", { visible: true }],
+      ["shirt", { visible: true }],
+    ]);
+    const visible = () =>
+      [...layers].filter(([, l]) => l.mesh.visible).map(([id]) => id);
+    const current = () => ({ items, body: false });
+    let draws = 0;
+    const end = previewLayers(layers, current, () => draws++);
+    assert.deepEqual(visible(), ["body", "source", "shirt"]);
+    items = new Map([
+      ["source", { visible: false }],
+      ["shirt", { visible: true }],
+      ["copy", { visible: true }],
+    ]);
+    if (loaded) layers.set("copy", layer());
+    end();
+    if (!loaded) layers.set("copy", layer());
+    assert.deepEqual(visible(), ["shirt", "copy"]);
+    const exit = previewLayers(layers, current, () => draws++, "copy");
+    assert.deepEqual(visible(), ["copy"]);
+    items.delete("copy");
+    items.get("source").visible = true;
+    exit();
+    assert.deepEqual(visible(), ["source", "shirt"]);
+    assert.equal(draws, 4);
+  }
+});
 
 test("fabric changes share spacing only for the same surface, order and draft", () => {
   const layers = new Map([

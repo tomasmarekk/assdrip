@@ -443,7 +443,7 @@ export function Fitting({
     set(p);
   }
   useLayoutEffect(
-    () => view.fittingView(item.id, isolated, pieces),
+    () => view.fittingView(item.id, isolated),
     [isolated, item.id, view, pieces],
   );
   useLayoutEffect(() => {

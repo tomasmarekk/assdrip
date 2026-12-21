@@ -202,7 +202,7 @@ function App() {
       !item?.visible
     )
       return;
-    return view.isolate(isolated, data.pieces);
+    return view.isolate(isolated);
   }, [
     view,
     isolated,

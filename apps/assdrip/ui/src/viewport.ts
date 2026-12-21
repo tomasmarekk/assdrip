@@ -14,7 +14,12 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
-import { spacingKey, SpacingCache, trimPreviews } from "./playback";
+import {
+  previewLayers,
+  spacingKey,
+  SpacingCache,
+  trimPreviews,
+} from "./playback";
 
 export type Time = {
   frame: number;
@@ -234,6 +239,7 @@ export class Viewport {
     this.draw = true;
   }
   private synced: Piece[] = [];
+  private items = new Map<string, Piece>();
   private setupSequence = 0;
   private setupLayer?: {
     id: string;
@@ -473,6 +479,10 @@ export class Viewport {
   ) {
     this.clearMark();
     const gen = ++this.generation;
+    // React can unmount the fitting panel while makeMesh is still loading
+    // the replacement. Publish the accepted layer order before any await.
+    const items = new Map(state.pieces.map((p) => [p.id, p]));
+    this.items = items;
     const identity = state.profile
       ? state.profile.hash + (state.previewKey ?? "")
       : "";
@@ -515,7 +525,6 @@ export class Viewport {
             )
             .catch(() => undefined) // Normal stack path retries and reports errors.
         : undefined;
-    const items = new Map(state.pieces.map((p) => [p.id, p]));
     trimPreviews(this.layers, items);
     const motion = state.clip ? JSON.stringify(state.clip) : "";
     if (changed || this.motion !== motion) {
@@ -861,18 +870,13 @@ export class Viewport {
       initial.degrees.some(Boolean) ? undefined : mesh.geometry,
     );
   }
-  isolate(id: string, pieces: Piece[]) {
-    const visible = new Set(pieces.filter((p) => p.visible).map((p) => p.id));
-    this.layers.forEach(({ mesh }, key) => {
-      mesh.visible = key === id;
-    });
-    this.draw = true;
-    return () => {
-      this.layers.forEach(({ mesh }, key) => {
-        mesh.visible = key === "body" ? this.visibility : visible.has(key);
-      });
-      this.draw = true;
-    };
+  isolate(id?: string) {
+    return previewLayers(
+      this.layers,
+      () => ({ items: this.items, body: this.visibility }),
+      () => (this.draw = true),
+      id,
+    );
   }
   fittingPose(
     rig: ArmRig,
@@ -903,27 +907,12 @@ export class Viewport {
       this.draw = true;
     };
   }
-  fittingView(id: string, isolated: boolean, pieces: Piece[]) {
-    const visible = new Set(pieces.filter((p) => p.visible).map((p) => p.id));
-    const show = (only: boolean) => {
-      this.layers.forEach(({ mesh }, key) => {
-        mesh.visible = only
-          ? key === id
-          : key === "body"
-            ? this.visibility
-            : visible.has(key);
-      });
-      this.draw = true;
-    };
+  fittingView(id: string, isolated: boolean) {
     this.seek(null);
-    show(isolated);
-    if (!isolated) {
-      const body = this.layers.get("body");
-      if (body) body.mesh.visible = true;
-    }
+    const restore = this.isolate(isolated ? id : undefined);
     if (isolated) this.frame(id, 0);
     return () => {
-      show(false);
+      restore();
       if (isolated) this.frame();
     };
   }

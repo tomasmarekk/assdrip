@@ -40,6 +40,33 @@ export class FabricPreview {
   }
 }
 
+// Mesh review shows one item. Placement shows all worn pieces plus the
+// body. On exit, use the latest wardrobe, including copies added mid-fit.
+export function previewLayers(
+  layers: ReadonlyMap<string, { mesh: { visible: boolean } }>,
+  current: () => {
+    items: ReadonlyMap<string, { visible: boolean }>;
+    body: boolean;
+  },
+  redraw: () => void,
+  only?: string,
+) {
+  function show(preview: boolean) {
+    const { items, body } = current();
+    for (const [id, { mesh }] of layers) {
+      mesh.visible =
+        preview && only !== undefined
+          ? id === only
+          : id === "body"
+            ? preview || body
+            : !!items.get(id)?.visible;
+    }
+    redraw();
+  }
+  show(true);
+  return () => show(false);
+}
+
 type Preview = {
   lastShown: number;
   bytes: number;
