@@ -33,7 +33,7 @@ pub enum Operation {
     },
     Registered {
         distance_mm: f64,
-        sleeves: bool,
+        cut: crate::studio::pattern::Cut,
     },
 }
 struct Request {
@@ -345,12 +345,10 @@ impl Request {
                 crate::matching::convert(&profile, &self.layout, &mut mesh, distance_mm, stop)?
             }
             op @ (Operation::Transfer { .. } | Operation::Registered { .. }) => {
-                let (distance_mm, pin, registered, sleeves) = match op {
-                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, false, false),
-                    Operation::Registered {
-                        distance_mm,
-                        sleeves,
-                    } => (distance_mm, vec![], true, sleeves),
+                use crate::studio::pattern::Cut;
+                let (distance_mm, pin, cut) = match op {
+                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, None),
+                    Operation::Registered { distance_mm, cut } => (distance_mm, vec![], Some(cut)),
                     _ => unreachable!(),
                 };
                 let mut pinned = std::collections::BTreeMap::new();
@@ -369,12 +367,23 @@ impl Request {
                     pinned: &pinned,
                 };
                 let limit = options.limit;
-                let tx = if sleeves {
-                    ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, options, stop)
-                } else if registered {
-                    ad_motion::transfer_registered(&profile.body, &mesh, options, stop)
-                } else {
-                    ad_motion::transfer(&profile.body, &mesh, options, stop)
+                let tx = match cut {
+                    Some(Cut::Sleeves) => ad_motion::transfer_sleeves(
+                        &profile.body,
+                        &profile.rig,
+                        &mesh,
+                        options,
+                        stop,
+                    ),
+                    Some(Cut::Legs) => ad_motion::transfer_trousers(
+                        &profile.body,
+                        &profile.rig,
+                        &mesh,
+                        options,
+                        stop,
+                    ),
+                    Some(_) => ad_motion::transfer_registered(&profile.body, &mesh, options, stop),
+                    None => ad_motion::transfer(&profile.body, &mesh, options, stop),
                 }
                 .map_err(failure)?;
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
@@ -786,7 +795,7 @@ pub(super) fn tailor(
                 Some(profile),
                 Operation::Registered {
                     distance_mm: distance,
-                    sleeves: pattern.cut == crate::studio::pattern::Cut::Sleeves,
+                    cut: pattern.cut,
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));

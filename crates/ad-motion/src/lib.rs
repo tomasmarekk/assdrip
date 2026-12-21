@@ -12,6 +12,13 @@ use std::{
 
 pub type Weights = BTreeMap<BoneId, f64>;
 
+enum Registration<'a> {
+    None,
+    Aligned,
+    Sleeves(&'a ad_domain::Skeleton),
+    Trousers(&'a ad_domain::Skeleton),
+}
+
 #[derive(Debug)]
 pub struct Transfer {
     pub skin: Skin,
@@ -171,7 +178,7 @@ pub fn transfer(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, false, None, stop)
+    transfer_impl(body, garment, options, Registration::None, stop)
 }
 
 /// A registered garment may contain isolated, reversed lining and trim.
@@ -183,7 +190,7 @@ pub fn transfer_registered(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, true, None, stop)
+    transfer_impl(body, garment, options, Registration::Aligned, stop)
 }
 
 /// Bind an aligned sleeved garment to both surfaces of the armhole. Falls
@@ -195,18 +202,73 @@ pub fn transfer_sleeves(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, true, Some(rig), stop)
+    transfer_impl(body, garment, options, Registration::Sleeves(rig), stop)
+}
+
+/// Bind the top of a trouser inseam towards the wearer's own hip on each side.
+pub fn transfer_trousers(
+    body: &Mesh,
+    rig: &ad_domain::Skeleton,
+    garment: &Mesh,
+    options: Options<'_>,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
+    transfer_impl(body, garment, options, Registration::Trousers(rig), stop)
+}
+
+struct Inseam {
+    mid: glam::DVec3,
+    width: f64,
+    length: f64,
+}
+
+impl Inseam {
+    fn from_rig(rig: &ad_domain::Skeleton) -> Option<Self> {
+        let joint = |name: &str| {
+            rig.0
+                .iter()
+                .find(|b| b.name.eq_ignore_ascii_case(name))
+                .map(|b| b.bind.w_axis.truncate())
+        };
+        let left = joint("thigh_l")?;
+        let right = joint("thigh_r")?;
+        let mid = (left + right) * 0.5;
+        let width = (left.x - right.x).abs();
+        let length = mid.y - (joint("calf_l")?.y + joint("calf_r")?.y) * 0.5;
+        (width > 0.01 && length > 0.01).then_some(Self { mid, width, length })
+    }
+
+    // At the saddle a closest sample can switch abruptly between the pelvis
+    // and a thigh. Move the sample a few millimetres into the same side of
+    // the body, fading the lateral bias to zero across the centre line.
+    fn support(&self, p: glam::DVec3) -> Option<(glam::DVec3, f64)> {
+        let u = (p.x - self.mid.x) / (self.width * 0.27);
+        let v = ((p.y - self.mid.y) / self.length + 0.22) / 0.16;
+        let blend = ((1. - u * u - v * v) * 1.6).clamp(0., 1.);
+        if blend <= 0. {
+            return None;
+        }
+        let side = ((p.x - self.mid.x) / (self.width * 0.065)).clamp(-1., 1.);
+        Some((
+            p + glam::DVec3::new(side, 1., 0.) * (0.013 * self.length),
+            blend,
+        ))
+    }
 }
 
 fn transfer_impl(
     body: &Mesh,
     garment: &Mesh,
     options: Options<'_>,
-    registered: bool,
-    sleeves: Option<&ad_domain::Skeleton>,
+    registration: Registration<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
     let surface = Surface::build(body, stop)?;
+    let registered = !matches!(registration, Registration::None);
+    let seam = match registration {
+        Registration::Trousers(rig) if options.lining.is_empty() => Inseam::from_rig(rig),
+        _ => None,
+    };
     let graph = Topology::build(garment);
     let n = normals(&garment.faces, &garment.positions);
     let mut samples = vec![];
@@ -230,7 +292,20 @@ fn transfer_impl(
             && hit.distance <= options.distance_m
             && ((registered && options.lining.is_empty()) || n[i].dot(hit.normal) >= 0.5)
         {
-            sample(body, hit)?
+            let mut row = sample(body, hit)?;
+            if let Some((probe, blend)) = seam.as_ref().and_then(|s| s.support(p)) {
+                let support = surface.nearest(probe);
+                if !support.ambiguous && p.distance(support.point) <= options.distance_m {
+                    for w in row.values_mut() {
+                        *w *= 1. - blend;
+                    }
+                    for (bone, weight) in sample(body, support)? {
+                        *row.entry(bone).or_default() += blend * weight;
+                    }
+                    row.retain(|_, v| *v > 0.);
+                }
+            }
+            row
         } else {
             missing[i] = true;
             Weights::new()
@@ -293,7 +368,7 @@ fn transfer_impl(
         }
     }
     interpolate(&graph.adjacent, &mut weights, stop)?;
-    if let Some(rig) = sleeves
+    if let Registration::Sleeves(rig) = registration
         && options.lining.is_empty()
     {
         sleeves::blend(body, rig, garment, &options, &mut weights, stop)?;

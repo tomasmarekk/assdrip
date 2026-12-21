@@ -220,6 +220,73 @@ fn smoothing_and_retention_control_displacement_without_changing_locks() {
 }
 
 #[test]
+fn trousers_follow_the_same_side_of_the_saddle_and_respect_pins_and_distance() {
+    use ad_domain::{Bone, Skeleton};
+    use ad_motion::{transfer_registered, transfer_trousers};
+    let rig = Skeleton(
+        [
+            ("thigh_l", 0.1, 0.9),
+            ("thigh_r", -0.1, 0.9),
+            ("calf_l", 0.1, 0.5),
+            ("calf_r", -0.1, 0.5),
+        ]
+        .into_iter()
+        .map(|(name, x, y)| {
+            let bind = glam::DMat4::from_translation(DVec3::new(x, y, 0.));
+            Bone {
+                name: name.into(),
+                parent: None,
+                bind,
+                inverse_bind: bind.inverse(),
+            }
+        })
+        .collect(),
+    );
+    let mut body = plane([
+        DVec3::new(0.1, 0.7, 0.),
+        DVec3::new(-0.1, 0.7, 0.),
+        DVec3::new(0., 0.9, 0.),
+    ]);
+    body.skin.bones = 4;
+    let cloth = plane([
+        DVec3::new(0.018, 0.812, 0.002),
+        DVec3::new(-0.018, 0.812, 0.002),
+        DVec3::new(0., 0.82, 0.002),
+    ]);
+    let stop = AtomicBool::new(false);
+    let pins = [(2, [(BoneId(3), 1.)].into())].into();
+    let options = |distance_m| Options {
+        lining: &[],
+        limit: 4,
+        pinned: &pins,
+        distance_m,
+    };
+    let original = transfer_registered(&body, &cloth, options(0.02), &stop)
+        .unwrap()
+        .skin;
+    let weighted = transfer_trousers(&body, &rig, &cloth, options(0.02), &stop)
+        .unwrap()
+        .skin;
+    for i in 0..2 {
+        let weight = |s: &Skin| {
+            s.at(VertexId(i))
+                .unwrap()
+                .iter()
+                .find(|w| w.bone == BoneId(i))
+                .unwrap()
+                .weight
+        };
+        assert!(weight(&weighted) > weight(&original));
+    }
+    assert_eq!(weighted.at(VertexId(2)), original.at(VertexId(2)));
+    let tight = transfer_trousers(&body, &rig, &cloth, options(0.0025), &stop).unwrap();
+    assert_eq!(tight.skin.influences, original.influences);
+    let fallback =
+        transfer_trousers(&body, &Skeleton(vec![]), &cloth, options(0.02), &stop).unwrap();
+    assert_eq!(fallback.skin.influences, original.influences);
+}
+
+#[test]
 fn armhole_weights_are_continuous_across_the_nearest_surface_change() {
     use ad_domain::{Bone, Skeleton};
     use ad_motion::transfer_sleeves;
