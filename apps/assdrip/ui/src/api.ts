@@ -29,6 +29,7 @@ export type Piece = {
   faces: number;
   placement: Placement;
   warnings: string[];
+  opacityReview?: boolean;
   materials: Textures[];
 };
 export type Clip = {

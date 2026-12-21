@@ -13,6 +13,7 @@ use std::{collections::BTreeMap, path::Path, sync::Arc};
 
 const MAX_FACES: usize = 250_000;
 const MAX_VERTICES: usize = 1_000_000;
+pub const ALPHA_WARNING: &str = "The preview treats transparent materials as opaque.";
 pub type Inputs = BTreeMap<String, Arc<[u8]>>;
 
 #[derive(Clone, Debug)]

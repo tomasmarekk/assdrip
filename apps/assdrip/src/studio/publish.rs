@@ -293,6 +293,8 @@ fn additional(report: &Value, active: &str, selected: &[String]) -> Result<Vec<V
 pub(super) struct Selection {
     #[serde(default)]
     pub editable: bool,
+    #[serde(default)]
+    pub opaque: bool,
     pub active: Option<String>,
     pub second: Option<String>,
     #[serde(default)]
@@ -461,7 +463,14 @@ pub(super) fn build(
     let mut jobs = Vec::new();
     let mut names = std::collections::BTreeSet::new();
     let mut slugs = Vec::new();
+    let mut converted = Vec::new();
     for piece in &w.pieces {
+        let draft = &piece.edit().draft;
+        export::check_materials(draft, selection.opaque)
+            .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
+        if draft.warnings.iter().any(|w| w == ad_import::ALPHA_WARNING) {
+            converted.push(piece.name.clone());
+        }
         if !piece.scene.garment().is_some_and(|g| g.skin.bones > 0) || w.clip.is_none() {
             return Err(invalid(format!(
                 "Finish weight transfer and choose a clip for {}.",
@@ -492,6 +501,7 @@ pub(super) fn build(
             &project,
             &name,
             additional,
+            selection.opaque,
         )
         .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
         let job = read_metadata(&manifest)?;
@@ -508,7 +518,14 @@ pub(super) fn build(
             .iter()
             .map(|size| look::assemble(size, &group.layers, stop).map(|pair| pair.0))
             .collect::<Result<Vec<_>>>()?;
-        let manifest = export::stage_wardrobe(snapshot, &draft, &project, &name, additional)?;
+        let manifest = export::stage_wardrobe(
+            snapshot,
+            &draft,
+            &project,
+            &name,
+            additional,
+            selection.opaque,
+        )?;
         jobs.push(read_metadata(&manifest)?["job_id"].clone());
     }
     let id = new_item_id();
@@ -570,7 +587,7 @@ pub(super) fn build(
     }
     let target = copy_native(root, out, &report, "5.9", &editable, stop, progress)?;
     Ok(
-        json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged","editable":selection.editable}),
+        json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged","editable":selection.editable,"converted":converted}),
     )
 }
 #[cfg(test)]
@@ -610,6 +627,7 @@ mod tests {
         assert_eq!(selection.wearers, ["Alice"]);
         assert_eq!(selection.sizes, [PathBuf::from("Fit/wardrobe.adwardrobe")]);
         assert_eq!(selection.active.as_deref(), Some("combined"));
+        assert!(!selection.opaque);
         let w = Wardrobe::default();
         let stop = AtomicBool::new(false);
         assert!(sizes(&w, &selection.sizes, true, &stop).is_err());

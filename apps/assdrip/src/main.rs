@@ -103,9 +103,16 @@ fn main() -> eframe::Result {
     }
     if let [flag, file, folder, rest @ ..] = launch.as_slice()
         && (flag == "--export-wardrobe" || flag == "--export-team")
-        && (rest.len() <= 1 || rest.first().is_some_and(|s| s == "--sizes"))
     {
+        let opaque = rest.first().is_some_and(|s| s == "--opaque");
+        let rest = &rest[usize::from(opaque)..];
         let sized = rest.first().is_some_and(|s| s == "--sizes");
+        if !sized && rest.len() > 1 {
+            eprintln!(
+                "Specify one preset, --visible, --all-imported or --sizes after the optional --opaque"
+            );
+            std::process::exit(1)
+        }
         if sized && rest.len() < 2 {
             eprintln!("Specify at least one additional .adwardrobe for --sizes");
             std::process::exit(1)
@@ -120,6 +127,7 @@ fn main() -> eframe::Result {
             },
             rest.iter().skip(1).map(PathBuf::from).collect(),
             flag == "--export-team",
+            opaque,
         ) {
             eprintln!("{e}");
             std::process::exit(1)

@@ -32,16 +32,26 @@ fn valid_slug(slug: &str) -> bool {
         && slug.as_bytes()[0].is_ascii_alphabetic()
         && slug.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
 }
-fn materials(root: &Path, d: &ad_import::Draft) -> Result<Vec<Value>> {
-    if d.warnings
+pub(super) fn check_materials(d: &ad_import::Draft, opaque: bool) -> Result<()> {
+    let unresolved = d
+        .warnings
         .iter()
-        .any(|w| !w.starts_with("OBJ has no units"))
-    {
+        .filter(|w| {
+            !(w.starts_with("OBJ has no units")
+                || (opaque && w.as_str() == ad_import::ALPHA_WARNING))
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    if !unresolved.is_empty() {
         return Err(error(format!(
             "Resolve material or geometry warnings before staging. {}",
-            d.warnings.join(" ")
+            unresolved.join(" ")
         )));
     }
+    Ok(())
+}
+fn materials(root: &Path, d: &ad_import::Draft, opaque: bool) -> Result<Vec<Value>> {
+    check_materials(d, opaque)?;
     let mut table = vec![];
     let mut slots = std::collections::BTreeSet::new();
     for (i, m) in d.materials.iter().enumerate() {
@@ -258,7 +268,7 @@ pub fn stage_test(
     additional: &[PathBuf],
 ) -> Result<PathBuf> {
     let sizes = collect_sizes(s, d, additional)?;
-    stage_checked(sizes, d, project, slug)
+    stage_checked(sizes, d, project, slug, false)
 }
 
 pub(super) fn stage_wardrobe(
@@ -267,9 +277,10 @@ pub(super) fn stage_wardrobe(
     project: &Path,
     slug: &str,
     additional: Vec<Snapshot>,
+    opaque: bool,
 ) -> Result<PathBuf> {
     let sizes = checked_sizes(s, d, additional)?;
-    stage_checked(sizes, d, project, slug)
+    stage_checked(sizes, d, project, slug, opaque)
 }
 
 fn stage_checked(
@@ -277,7 +288,9 @@ fn stage_checked(
     d: &ad_import::Draft,
     project: &Path,
     slug: &str,
+    opaque: bool,
 ) -> Result<PathBuf> {
+    check_materials(d, opaque)?;
     if !valid_slug(slug) {
         return Err(error(
             "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores",
@@ -357,7 +370,7 @@ fn stage_checked(
     }
     fs::create_dir(&temp)?;
     let (sources, tests, digest) = write_sizes(&temp, &sizes)?;
-    let table = materials(&temp, d)?;
+    let table = materials(&temp, d, opaque)?;
     let mut meta = json!({
         "format":"assdrip.job/1","job_id":job,"build_id":build,"garment_slug":slug,
         "mode":"parametric","origin":"ue","revision":s.revision.0,"adapter_major":1,
@@ -796,6 +809,33 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn opaque_export_requires_explicit_review_and_preserves_input_alpha() -> Result<()> {
+        let root =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let mut d = ad_import::read(&root.join("panel.glb"))?;
+        d.warnings.push(ad_import::ALPHA_WARNING.to_owned());
+        d.materials[0].base = Some(d.textures.len());
+        d.textures.push(image::RgbaImage::from_pixel(
+            1,
+            1,
+            image::Rgba([31, 80, 174, 42]),
+        ));
+        let temp = tempfile::tempdir()?;
+        assert!(materials(temp.path(), &d, false).is_err());
+        assert_eq!(fs::read_dir(temp.path())?.count(), 0);
+        materials(temp.path(), &d, true)?;
+        let rgb = image::open(temp.path().join("m0_base_color.png")).map_err(error)?;
+        assert!(!rgb.color().has_alpha());
+        assert_eq!(rgb.to_rgb8().get_pixel(0, 0).0, [31, 80, 174]);
+        assert_eq!(d.textures.last().unwrap().get_pixel(0, 0).0[3], 42);
+        assert!(check_materials(&d, false).is_err());
+        d.warnings
+            .push("Missing UV0. Geometry preview only.".to_string());
+        assert!(check_materials(&d, true).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn packed_orm_includes_factors_once() -> Result<()> {
         let root =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
@@ -809,7 +849,7 @@ mod tests {
         d.materials[0].orm = Some(index);
         d.materials[0].roughness = 0.5;
         let temp = tempfile::tempdir()?;
-        let table = materials(temp.path(), &d)?;
+        let table = materials(temp.path(), &d, false)?;
         let bytes = ad_interchange::checked_file(temp.path(), &table[0]["orm"])?;
         let img = image::load_from_memory(&bytes).map_err(error)?.to_rgb8();
         assert_eq!(img.get_pixel(0, 0).0, [255, 64, 0]);

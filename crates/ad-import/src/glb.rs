@@ -107,7 +107,7 @@ pub fn parse(d: &mut Draft, files: &mut Resolver, bytes: &[u8]) -> Result<()> {
         mat.roughness = p.roughness_factor();
         mat.two_sided = source.double_sided();
         if source.alpha_mode() != gltf::material::AlphaMode::Opaque {
-            d.warn("The preview treats transparent materials as opaque.")
+            d.warn(ALPHA_WARNING)
         }
         if let Some(t) = p.base_color_texture() {
             checked(t.tex_coord() == 0, "Base color requires UV0")?;

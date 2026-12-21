@@ -60,6 +60,8 @@ Use **Show Wardrobe.uproject in Explorer** to locate the exported project. For t
 4. To build new native Wardrobe Items for the main character, choose **Export > MetaHuman wardrobe > Connect from Wardrobe.uproject** and select the accompanying project. AssDrip creates a local authoring project with its own bundled plugin. It checks the first exported character's captured mesh, skeleton, engine build and motion against your editable copy. If they match, it keeps your edited fit and weights. Save the new connection in a separate folder. Reconnection requires an exact match to Walk or the custom animation selected at import. You can still edit, preview and export skeletal meshes.
 5. The corresponding commands are `assdrip.exe --export-team <wardrobe.adwardrobe> <new-collection-folder> [--visible]` and `assdrip.exe --connect-wardrobe <engine-folder> <wardrobe.adwardrobe> <Wardrobe.uproject> <new-local-folder>`.
 
+For glTF materials marked BLEND or MASK, inspect the solid preview first. If you want this appearance, check **Use the opaque preview for this export**. Unreal receives opaque RGB textures. Transparent areas and cutouts may fill in. This choice applies to every affected garment in the collection, including hidden layers, and leaves the source files untouched. For the command line, explicitly put `--opaque` directly after the destination folder and before `--visible` or any size or preset options. Without this choice, native export stops on materials that require conversion.
+
 ### Share finished wardrobe items with other characters
 
 1. Choose **Unreal Engine** and open the project containing the characters who should receive the items. Wait for the content scan. Choose **Share existing wardrobe with characters**.

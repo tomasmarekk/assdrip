@@ -828,6 +828,7 @@ impl Workspace {
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "movement":g.history.current.movement.iter().filter(|&&b|b!=0).count(),
                 "fit":g.history.current.solved.is_some(),"faces":m.faces.len(),"placement":g.history.current.placement,
+                "opacityReview":g.draft.warnings.iter().any(|w|w==ad_import::ALPHA_WARNING),
                 "materials":materials,"warnings":g.draft.warnings,"frozen":g.history.current.frozen.len()}));
         }
         if self.metadata.is_none() {
@@ -1315,6 +1316,7 @@ pub(super) fn export_wardrobe(
     second: Option<&str>,
     sizes: Vec<PathBuf>,
     editable: bool,
+    opaque: bool,
 ) -> Result<()> {
     let w = Wardrobe::open(file)?;
     let active = if second == Some("--visible") {
@@ -1343,6 +1345,7 @@ pub(super) fn export_wardrobe(
             wearers,
             sizes,
             editable,
+            opaque,
         },
         &AtomicBool::new(false),
         &AtomicUsize::new(0),

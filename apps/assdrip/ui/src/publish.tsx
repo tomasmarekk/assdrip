@@ -27,6 +27,7 @@ export type Collection =
       wardrobe: string[];
       sizes: number;
       editable: boolean;
+      converted?: string[];
       status: "staged";
     };
 export function Publish({
@@ -52,6 +53,10 @@ export function Publish({
     </small>
   );
   const missing = layers.filter((p) => !p.weighted);
+  const transparent = layers.filter((p) => p.opacityReview);
+  const review = JSON.stringify(transparent.map((p) => [p.id, p.revision]));
+  const [approval, approve] = useState("");
+  const opaque = transparent.length > 0 && approval === review;
   const visible = layers.filter((p) => p.visible);
   const current = session.outfits[worn(session)];
   const [active, wear] = useState(
@@ -150,6 +155,9 @@ export function Publish({
             : countLabel(result.sizes, "fitted size")}
         </p>
         <small>{result.project}</small>
+        {result.status === "staged" && !!result.converted?.length && (
+          <p>Exported as opaque fabric · {result.converted.join(", ")}</p>
+        )}
         <Button
           size="sm"
           variant="secondary"
@@ -455,6 +463,23 @@ export function Publish({
       {layers.length > 0 && !session.clip && (
         <p>Add a compatible motion clip before export.</p>
       )}
+      {transparent.length > 0 && (
+        <div className="projectInfo stack">
+          <h3>Review transparency</h3>
+          <p>
+            {transparent.map((p) => p.name).join(", ")} · The viewport shows the
+            solid fabric that Unreal will receive. Cutouts and sheer panels may
+            look filled in.
+          </p>
+          <AssetCheckbox
+            name="Use the opaque preview for this export"
+            detail="Drops transparency from the Unreal materials. Original files stay unchanged."
+            disabled={busy}
+            selected={opaque}
+            onChange={(v) => approve(v ? review : "")}
+          />
+        </div>
+      )}
       <AssetCheckbox
         name="Include editable AssDrip files"
         detail="Includes original garments, edits, skin previews, motion, the source character and its Unreal dependencies."
@@ -465,8 +490,8 @@ export function Publish({
       {previewOnly}
       {!!layers.length && (
         <small>
-          Unreal recalculates skin weights for resizable outfits. Choose FBX
-          for an exact copy of your painted weights on this body.
+          Unreal recalculates skin weights for resizable outfits. Choose FBX for
+          an exact copy of your painted weights on this body.
         </small>
       )}
       <small>
@@ -475,20 +500,26 @@ export function Publish({
       </small>
       <Button
         isDisabled={
-          busy || !!missing.length || (!session.clip && layers.length > 0)
+          busy ||
+          !!missing.length ||
+          (!session.clip && layers.length > 0) ||
+          (transparent.length > 0 && !opaque)
         }
         onPress={async () => {
           const folder = await pick("export");
-          if (folder)
+          if (folder) {
+            approve("");
             run({
               type: "publish",
               folder,
               editable,
+              opaque,
               wearers,
               sizes,
               active: active === "none" ? null : active,
               second: second === "none" ? null : second,
             });
+          }
         }}
       >
         <FolderOutput />
