@@ -455,6 +455,81 @@ fn glove(profile: &Profile, points: &[DVec3], left: bool, spec: Accessory) -> Re
         .collect())
 }
 
+// A brim or helmet is rigid. Resolve the residual scalp contact by moving
+// the whole piece, keeping its shape, seams and embellishments together.
+// Only accept a translation after checking the actual triangles.
+fn seat_headwear(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let mut crossed = skin
+        .crossed_faces_at(mesh, points, stop)
+        .map_err(author::failure)?;
+    if crossed.is_empty() {
+        return Ok(());
+    }
+    let (_, head) = bone(profile, "head")?;
+    let height = bounds(profile.body.positions.iter().copied()).1.y - head.y;
+    if !(0.04..0.40).contains(&height) {
+        return Ok(());
+    }
+    let mut best = crossed.len();
+    let mut best_shift = DVec3::ZERO;
+    let mut candidate = points.to_vec();
+    let mut shift = DVec3::ZERO;
+    let limit = DVec3::new(0.035, 0.17, 0.19) * height;
+    for _ in 0..5 {
+        let prior = shift;
+        let mut delta = DVec3::ZERO;
+        // Project rigid translation against the contact planes. Include
+        // loose panels only when they actually intersect the head.
+        for (i, id) in crossed
+            .iter()
+            .step_by(crossed.len().div_ceil(192))
+            .enumerate()
+        {
+            if i % 32 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let tri = mesh.faces[id.0 as usize]
+                .vertices
+                .map(|v| candidate[v.0 as usize]);
+            for p in [tri[0], tri[1], tri[2], (tri[0] + tri[1] + tri[2]) / 3.] {
+                let hit = skin.nearest(p);
+                let d = (p + delta - hit.point).dot(hit.normal);
+                if d < 0.0015 && !hit.ambiguous {
+                    delta += hit.normal * (0.0015 - d).min(height * 0.06) * 0.82;
+                    delta = (prior + delta).clamp(-limit, limit) - prior;
+                }
+            }
+        }
+        shift = prior + delta.clamp_length_max(height * 0.098);
+        if prior.distance(shift) < 0.00015 {
+            break;
+        }
+        for (p, src) in candidate.iter_mut().zip(points.iter()) {
+            *p = *src + shift;
+        }
+        crossed = skin
+            .crossed_faces_at(mesh, &candidate, stop)
+            .map_err(author::failure)?;
+        if crossed.len() < best {
+            best = crossed.len();
+            best_shift = shift;
+            if best == 0 {
+                break;
+            }
+        }
+    }
+    for p in points {
+        *p += best_shift;
+    }
+    Ok(())
+}
+
 fn register(
     profile: &Profile,
     source: &Mesh,
@@ -486,6 +561,9 @@ fn register(
     } else {
         align(profile, &source.positions, spec, stop)?
     };
+    if !spec.keep && kind == Kind::Hat && spec.turns == 0 {
+        seat_headwear(profile, source, &mut out, stop)?;
+    }
     if !spec.keep && !matches!(kind, Kind::Hat | Kind::Gloves) {
         let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
         let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
