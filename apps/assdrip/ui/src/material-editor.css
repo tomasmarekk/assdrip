@@ -133,3 +133,22 @@
   width: 12px;
   height: 12px;
 }
+
+.dialog.py-dialog.py-ui:has(.pendingMaterials) {
+  width: min(536px, 96vw);
+}
+.dialog .pendingMaterials {
+  background: transparent;
+}
+.pendingMaterials :is(strong, small) {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.dialog .pendingMaterials ~ .dialogActions button:first-child {
+  width: 110px;
+}
+.dialog .pendingMaterials ~ .dialogActions button:last-child {
+  width: 128px;
+}

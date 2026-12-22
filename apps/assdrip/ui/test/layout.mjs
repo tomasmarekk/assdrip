@@ -18,7 +18,7 @@ import { installBridge } from "./desktop-fixture.mjs";
 // frame. After npm run build, run npm run test:layout. STUDIO_CAPTURE writes
 // screenshots and measurements locally. For pixel checks set STUDIO_REFERENCES
 // to the directory of 1x Figma PNGs (header.png, 18.01.png to 18.06.png
-// the panel frames below, 14.02.png and context-hints.png).
+// the panel frames below, 13.04.png, 14.02.png and context-hints.png).
 // Never store character files or design screenshots in the repository.
 const output = process.env.STUDIO_CAPTURE;
 const references = process.env.STUDIO_REFERENCES;
@@ -142,6 +142,7 @@ try {
   };
   const capture = async (id, header = false) => {
     const modal = id === "14.02";
+    const pendingMaterials = id === "13.04";
     const panel = [
       "01.02",
       "03.02",
@@ -189,16 +190,20 @@ try {
         id + " panel type",
       );
     }
-    if (!output && !(references && (header || modal || panel))) return;
+    if (
+      !output &&
+      !(references && (header || modal || panel || pendingMaterials))
+    )
+      return;
     const png = await page.screenshot({
       animations: "disabled",
       ...(header ? { clip: { x: 0, y: 0, width: 1440, height: 64 } } : {}),
     });
     if (output) writeFileSync(join(output, id + ".actual.png"), png);
-    if (!references || !(header || modal || panel)) return;
+    if (!references || !(header || modal || panel || pendingMaterials)) return;
     const reference = readFileSync(join(references, id + ".png"));
     const scores = await page.evaluate(
-      async ({ pair, modal, panel, fabric }) => {
+      async ({ pair, modal, panel, fabric, pendingMaterials }) => {
         const height = modal || fabric ? 910 : panel ? 130 : 64;
         const images = await Promise.all(
           pair.map(async (data) => {
@@ -214,16 +219,19 @@ try {
             return ctx.getImageData(0, 0, 1440, height).data;
           }),
         );
-        const regions = panel
-          ? [["panel icon", 1124, 82, 36, 36]]
-          : ["minimize", "maximize/restore", "close"].map((name, i) => [
-              name,
-              1302 + 46 * i,
-              0,
-              46,
-              64,
-            ]);
-        if (!panel && !modal) regions.push(["wordmark", 20, 16, 100, 32]);
+        const regions = pendingMaterials
+          ? [["dimmed wordmark", 20, 16, 100, 32]]
+          : panel
+            ? [["panel icon", 1124, 82, 36, 36]]
+            : ["minimize", "maximize/restore", "close"].map((name, i) => [
+                name,
+                1302 + 46 * i,
+                0,
+                46,
+                64,
+              ]);
+        if (!panel && !modal && !pendingMaterials)
+          regions.push(["wordmark", 20, 16, 100, 32]);
         if (fabric) regions.push(["fabric waves", 414, 857, 32, 34]);
         if (modal)
           regions.push(
@@ -300,6 +308,7 @@ try {
         pair: [png, reference].map((b) => b.toString("base64")),
         modal,
         panel,
+        pendingMaterials,
         fabric: id === "01.02",
       },
     );

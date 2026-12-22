@@ -42,9 +42,8 @@ export function useMaterials(item: Piece, view?: Viewport) {
   const active =
     pending?.revision === item.revision ? pending.values : undefined;
   const values = active ?? slots;
-  const edited = active
-    ? slots.filter((m, i) => !same(m, active[i])).length
-    : 0;
+  const changed = active ? slots.filter((m, i) => !same(m, active[i])) : [];
+  const edited = changed.length;
   const [invalid, validate] = useState<string>();
   const dirty = edited > 0;
 
@@ -56,6 +55,7 @@ export function useMaterials(item: Piece, view?: Viewport) {
     values,
     dirty,
     edited,
+    changed,
     invalid,
     validate,
     update: (index: number, m: Finish) => {

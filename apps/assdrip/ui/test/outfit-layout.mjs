@@ -86,17 +86,44 @@ export async function checkOutfitScreens({ open, button, measure, capture }) {
   await color.fill("#1X");
   assert(await button("Apply materials").isDisabled());
   await color.press("Escape");
-  await inspect("13.04", {
-    ".panelFooter button": [746, 36],
-    ".panelFooter button:last-child": [790, 32],
+  await measure("13.04", {
+    ".panelFooter button": [1124, 746, 296, 36],
+    ".panelFooter button:last-child": [1124, 790, 296, 32],
   });
-  await button("Apply materials").click();
+  const layers = page.locator(".segments button").last();
+  await layers.click();
+  const confirm = page.locator(".py-dialog");
+  await popup("13.04", [452, 310, 536, 354], {
+    ".pendingMaterials": [477, 466, 486, 56],
+    ".pendingMaterials + button": [477, 536, 486, 32],
+    ".pendingMaterials ~ .dialogActions button:first-child": [
+      717, 609, 110, 36,
+    ],
+    ".pendingMaterials ~ .dialogActions button:last-child": [835, 609, 128, 36],
+  });
+  await button("Keep editing").click();
+  await confirm.waitFor({ state: "detached" });
+  assert.equal(await color.inputValue(), "#A18964");
+  await layers.click();
+  await confirm.getByRole("button", { name: "Apply materials" }).click();
+  await confirm.waitFor({ state: "detached" });
   await page.waitForFunction(() =>
     window.actions.some(
       (a) => a.type === "setMaterials" && Object.keys(a.finishes).length === 2,
     ),
   );
-  await page.locator(".segments button").last().click();
+  await page.locator(".layerOptions").waitFor();
+  await button("Materials").click();
+  await color.fill("#114477");
+  await layers.click();
+  await button("Discard preview").click();
+  await page.locator(".layerOptions").waitFor();
+  assert.equal(
+    await page.evaluate(
+      () => window.actions.filter((a) => a.type === "setMaterials").length,
+    ),
+    1,
+  );
   await page.locator(".layerOptions > .py-choice").click();
   await page.getByText("Excluded from spacing").waitFor();
   await inspect("13.06", {

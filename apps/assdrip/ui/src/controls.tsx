@@ -1,3 +1,4 @@
+import { LayerThumb } from "./layers";
 import { PanelHeading, PanelAction } from "./panels";
 import {
   Button,
@@ -588,6 +589,7 @@ export function Inspector({
         : "Middle layer";
   const back = () => openTab("Fit");
   const finishes = useMaterials(item, view);
+  const [leaving, leave] = useState<"Fit" | "Layers">();
   const invalidMaterial = finishes.invalid !== undefined;
   const role =
     tab === "Fit"
@@ -652,11 +654,15 @@ export function Inspector({
             t !== tab &&
             (dirty ||
               invalidMaterial ||
-              finishes.dirty ||
+              !enabled ||
               !item.visible ||
               (t === "Materials" && !item.materials.length))
           }
           onPress={() => {
+            if (tab === "Materials" && t !== "Materials" && finishes.dirty) {
+              leave(t);
+              return;
+            }
             cancelName();
             openTab(t);
           }}
@@ -917,6 +923,62 @@ export function Inspector({
           <Ellipsis />
         </Tool>
       </PanelHeading>
+      {leaving && tab === "Materials" && finishes.dirty && (
+        <Dialog
+          icon={<Palette />}
+          title="Apply material edits?"
+          close={() => {
+            if (enabled) leave(undefined);
+          }}
+        >
+          <p>
+            {finishes.edited === 2
+              ? "Two slots have changes. Apply both together or discard this preview before continuing."
+              : finishes.edited === 1
+                ? "One slot has changes. Apply the edit or discard this preview before continuing."
+                : finishes.edited +
+                  " slots have changes. Apply all edits or discard this preview before continuing."}
+          </p>
+          <div className="dialogItem row pendingMaterials">
+            <LayerThumb piece={item} view={view} ready={enabled} />
+            <div className="grow">
+              <strong>{item.name}</strong>
+              <small>{finishes.changed.map((m) => m.name).join(" · ")}</small>
+            </div>
+          </div>
+          <Button
+            size="sm"
+            variant="ghost"
+            isDisabled={!enabled}
+            onPress={() => {
+              finishes.cancel();
+              openTab(leaving);
+              leave(undefined);
+            }}
+          >
+            <RotateCcw />
+            Discard preview
+          </Button>
+          <div className="dialogActions">
+            <Button
+              variant="secondary"
+              isDisabled={!enabled}
+              onPress={() => leave(undefined)}
+            >
+              Keep editing
+            </Button>
+            <Button
+              isDisabled={blocked || invalidMaterial}
+              onPress={async () => {
+                if (await run(finishes.command())) openTab(leaving);
+                leave(undefined);
+              }}
+            >
+              Apply materials
+            </Button>
+          </div>
+        </Dialog>
+      )}
       {menu && (
         <div className="row actionMenu">
           <Tool
