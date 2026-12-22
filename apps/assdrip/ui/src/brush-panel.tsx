@@ -1,7 +1,13 @@
 import { createPortal } from "react-dom";
-import { PanelHeading } from "./panels";
-import { Button, Select, Input, Switch } from "@assdrip/ui";
+import { PanelHeading, PanelAction } from "./panels";
+import { LayerThumb } from "./layers";
+import { Badge, Button, Select, Input, Switch } from "@assdrip/ui";
 import {
+  Activity,
+  CircleAlert,
+  Info,
+  Play,
+  Pause,
   Bone,
   Search,
   Crosshair,
@@ -26,7 +32,7 @@ import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
 import { shortcut } from "./session";
 import { Dialog, Range, Tool } from "./controls";
-import type { Piece, Action, Profile } from "./api";
+import type { Clip, Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import { paintScale, type Options } from "./brush";
 import { anchorTool, brushTool } from "./footprint";
@@ -50,12 +56,7 @@ function WeightScale({ fabric = false }: { fabric?: boolean }) {
 }
 
 const sculptTools = [
-  [
-    "move",
-    "Move",
-    Move,
-    "Pull the fabric sideways. Drag across the garment to move it in the camera plane.",
-  ],
+  ["move", "Move", Move, "Drag fabric sideways along the camera plane."],
   [
     "inflate",
     "Inflate",
@@ -66,31 +67,31 @@ const sculptTools = [
     "deflate",
     "Deflate",
     ArrowDownToLine,
-    "Pull fabric inward. Hold Shift to push out.",
+    "Press fabric inward to reduce a bulge. Hold Shift to push out.",
   ],
   [
     "smooth",
     "Smooth",
     Waves,
-    "Soften ridges by averaging nearby points. Switch to Relax to keep raised folds.",
+    "Average nearby points to soften ridges. Switch to Relax to keep raised folds.",
   ],
   [
     "relax",
     "Relax",
     Grid2x2,
-    "Even out stretched areas along the fabric. Open edges and frozen points stay put.",
+    "Even out stretched areas while preserving folds and open edges. Open edges and frozen points stay put.",
   ],
   [
     "freeze",
     "Freeze",
     Snowflake,
-    "Protect a region from your next strokes. Hold Shift to release it.",
+    "Protect painted points from later strokes. Hold Shift to release it.",
   ],
   [
     "thaw",
     "Unfreeze",
     Sun,
-    "Make frozen points editable again. Hold Shift to protect points.",
+    "Release the cyan region to allow edits. Hold Shift to protect points.",
   ],
 ] as const;
 const paint = [
@@ -111,6 +112,8 @@ export function BrushPanel({
   previewBrush,
   spacing,
   clip,
+  visibleLayers,
+  chooseMotion,
   focus,
   toggleFocus,
 }: {
@@ -124,7 +127,9 @@ export function BrushPanel({
   preview: boolean;
   previewBrush: (show: boolean) => void;
   spacing: boolean;
-  clip?: string;
+  clip?: Clip | null;
+  visibleLayers: number;
+  chooseMotion: () => void;
   focus: boolean;
   toggleFocus?: () => void;
 }) {
@@ -149,9 +154,18 @@ export function BrushPanel({
     : painting || opts.tool === "inspect"
       ? "Weights"
       : "Sculpt";
+  const [playing, setPlaying] = useState(view?.time.playing ?? false);
   const [simulate, setSimulate] = useState(view?.time.fabric ?? false);
-  useEffect(() => view?.watchTime((time) => setSimulate(time.fabric)), [view]);
+  useEffect(
+    () =>
+      view?.watchTime((time) => {
+        setSimulate(time.fabric);
+        setPlaying(time.playing);
+      }),
+    [view],
+  );
   const [discard, askDiscard] = useState(false);
+  const [paintingMap, editMap] = useState(false);
   const [confirm, ask] = useState<boolean | null>(null);
   useEffect(() => {
     ask(null);
@@ -173,6 +187,13 @@ export function BrushPanel({
         )
       )
         return;
+      if (confirm !== null) {
+        if (event.key === "Escape") {
+          event.preventDefault();
+          ask(null);
+        }
+        return;
+      }
       if (shortcut(event, "v") || (preview && event.key === "Escape")) {
         event.preventDefault();
         if (!event.repeat) previewBrush(!preview);
@@ -192,23 +213,46 @@ export function BrushPanel({
     };
     window.addEventListener("keydown", keys);
     return () => window.removeEventListener("keydown", keys);
-  }, [enabled, preview, previewBrush]);
+  }, [enabled, preview, previewBrush, confirm]);
+  const pinned = fabric && !item.movement && !paintingMap;
+  const reviewing = fabric && confirm !== null;
   function preset(automatic: boolean) {
     if (item.movement && confirm !== automatic) {
       ask(automatic);
+      previewBrush(false);
       return;
     }
     ask(null);
+    editMap(automatic);
     run({ type: "fabric", id: item.id, automatic });
   }
+  const boneHints: Record<string, string> = {
+    spine_01: "Lower back",
+    spine_02: "Mid spine",
+    spine_03: "Chest",
+    pelvis: "Hips",
+    thigh_l: "Left leg",
+    thigh_r: "Right leg",
+  };
+  const search = query.trim().toLowerCase();
   const choices = names
     .map((name, i) => ({ name, i }))
-    .filter(
-      ({ name, i }) =>
-        i === opts.bone || name.toLowerCase().includes(query.toLowerCase()),
-    );
+    .filter(({ name }) => name.toLowerCase().includes(search));
+  function target(bone: number, weight = 0.8) {
+    filter("");
+    set({ ...opts, tool: "target", bone, weight });
+  }
+  const weightLegend = (
+    <div className="paintLegend">
+      <WeightScale />
+      <div className="row between">
+        <small>0%</small>
+        <small>100%</small>
+      </div>
+    </div>
+  );
   useEffect(() => {
-    if (!enabled || !view || !item.visible) return;
+    if (!enabled || !view || !item.visible || reviewing) return;
     if (preview) {
       view.previewBrush();
       return;
@@ -223,7 +267,7 @@ export function BrushPanel({
       inspect,
       focus,
     );
-  }, [view, item, opts, enabled, focus, preview, previewBrush]);
+  }, [view, item, opts, enabled, focus, preview, previewBrush, reviewing]);
   const buttons = (list: string[][]) => (
     <div className={fabric ? "fabricTools" : "row tabs"}>
       {list.map(([tool, label]) => (
@@ -233,15 +277,19 @@ export function BrushPanel({
           size="sm"
           isDisabled={!enabled}
           variant={tool === opts.tool ? "primary" : "secondary"}
-          onPress={() =>
+          onPress={() => {
+            if (fabric) {
+              editMap(true);
+              ask(null);
+            }
             set({
               ...opts,
               tool,
               ...(anchorTool(tool)
                 ? { through: false, island: false, weight: 1 }
                 : {}),
-            })
-          }
+            });
+          }}
         >
           {fabric &&
             (tool === "loosen" ? (
@@ -266,30 +314,36 @@ export function BrushPanel({
     ["thigh_l", "Left leg"],
     ["thigh_r", "Right leg"],
   ].filter(([bone]) => names.includes(bone));
+  const simulation = (
+    <Switch
+      isSelected={simulate}
+      isDisabled={!enabled || !item.movement || !clip}
+      onChange={() => view?.toggleFabric()}
+    >
+      Simulate painted fabric
+    </Switch>
+  );
+  const gravity = (
+    <Amount
+      label="Gravity"
+      max={200}
+      disabled={!enabled}
+      value={item.gravity ?? 100}
+      hint="Downward force in the Studio preview. 100% is Earth gravity. Pinned points stay attached at every setting."
+      commit={(value) =>
+        run({
+          type: "gravity",
+          id: item.id,
+          revision: item.revision,
+          value,
+        })
+      }
+    />
+  );
   const physics = (
     <div className="physicsControls">
-      <Switch
-        isSelected={simulate}
-        isDisabled={!enabled || !item.movement || !clip}
-        onChange={() => view?.toggleFabric()}
-      >
-        Simulate painted fabric
-      </Switch>
-      <Amount
-        label="Gravity"
-        max={200}
-        disabled={!enabled}
-        value={item.gravity ?? 100}
-        hint="Downward force in the Studio preview. 100% is Earth gravity. Pinned points stay attached at every setting."
-        commit={(value) =>
-          run({
-            type: "gravity",
-            id: item.id,
-            revision: item.revision,
-            value,
-          })
-        }
-      />
+      {simulation}
+      {gravity}
       {(!item.movement || !clip) && (
         <small>
           {!item.movement
@@ -297,6 +351,41 @@ export function BrushPanel({
             : "Choose a motion to preview this map."}
         </small>
       )}
+    </div>
+  );
+  const legend = (
+    <div className="fabricLegend">
+      <WeightScale fabric />
+      <div className="row between">
+        <small>Pinned</small>
+        <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
+          Free swing
+        </small>
+      </div>
+    </div>
+  );
+  const moving = (
+    <div className="row between movingPoints">
+      <small>Moving points</small>
+      {(item.movement ?? 0).toLocaleString("en")}
+    </div>
+  );
+  const mapActions = (
+    <div className="row equal gap mapActions">
+      <Button
+        variant="secondary"
+        isDisabled={!enabled}
+        onPress={() => preset(true)}
+      >
+        Loosen hem
+      </Button>
+      <Button
+        variant="secondary"
+        isDisabled={!enabled || !item.movement}
+        onPress={() => preset(false)}
+      >
+        Clear
+      </Button>
     </div>
   );
   const undoRedo = (
@@ -365,6 +454,7 @@ export function BrushPanel({
           <Ellipsis />
         </Tool>
       </PanelHeading>
+      {more && section === "Weights" && painting && !preview && buttons(paint)}
       {more && (
         <div className="row actionMenu">
           {!preview && toggleFocus && (
@@ -382,6 +472,7 @@ export function BrushPanel({
             variant="secondary"
             isDisabled={!enabled}
             onPress={() => {
+              ask(null);
               previewBrush(!preview);
               showMore(false);
             }}
@@ -408,8 +499,22 @@ export function BrushPanel({
         Discard
       </Button>
       {discard && (
-        <Dialog title="Discard brush edits?" close={() => askDiscard(false)}>
-          <p>Discard all changes from this brush session on {item.name}?</p>
+        <Dialog
+          title="Discard this brush session?"
+          icon={<CircleAlert />}
+          close={() => askDiscard(false)}
+        >
+          <p>
+            All strokes since you opened the brush will be lost. Changes from
+            earlier sessions are safe.
+          </p>
+          <div className="row dialogItem discardItem">
+            <LayerThumb piece={item} view={view} ready={enabled} />
+            <div className="grow">
+              <strong>{item.name}</strong>
+              <small>{section} · Current session</small>
+            </div>
+          </div>
           <div className="dialogActions">
             <Button variant="secondary" onPress={() => askDiscard(false)}>
               Keep editing
@@ -421,7 +526,7 @@ export function BrushPanel({
                 close(true);
               }}
             >
-              Discard edits
+              Discard strokes
             </Button>
           </div>
         </Dialog>
@@ -444,27 +549,123 @@ export function BrushPanel({
         isDisabled={!enabled}
         aria-pressed={preview}
         variant="ghost"
-        onPress={() => previewBrush(true)}
+        onPress={() => {
+          ask(null);
+          previewBrush(true);
+        }}
       >
         Outfit preview · V
       </Button>
     </div>
   );
+  if (preview && fabric)
+    return (
+      <>
+        {heading}
+        <div className="panelScroll brushPanel brushReview" data-mode="Preview">
+          {actions}
+          {clip ? (
+            <>
+              {moving}
+              {simulation}
+              {gravity}
+              <p>
+                100% equals 9.81 m/s². Gravity only affects Studio preview.
+                Pinned points stay attached.
+              </p>
+              {mapActions}
+              <div className="infoBox">
+                <Info />
+                <span>
+                  {item.movement
+                    ? "Inspect the painted areas in " +
+                      clip.name +
+                      " before applying."
+                    : "All pinned. Paint movement in Edit or loosen the hem."}
+                </span>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="row previewStatus">
+                <Badge tone="neutral">Preview paused</Badge>
+              </div>
+              {moving}
+              {legend}
+              <div className="infoBox">
+                <Info />
+                Load a compatible animation to test the fabric. The movement map
+                stays with this layer.
+              </div>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={!enabled}
+                onPress={chooseMotion}
+              >
+                <Activity />
+                Motion library
+              </Button>
+            </>
+          )}
+          {history}
+        </div>
+        {footer}
+      </>
+    );
   if (preview)
     return (
       <>
         {heading}
-        <div className="panelScroll brushPanel" data-mode={section}>
+        <div className="panelScroll brushPanel brushReview" data-mode="Preview">
           {actions}
-          <h3 role="status">
-            {spacing ? "Updating layer spacing…" : "Outfit preview"}
-          </h3>
+          <div className="row previewStatus" role="status">
+            <Badge tone="neutral">Preview</Badge>
+            <small>
+              {spacing
+                ? "Updating layer spacing…"
+                : visibleLayers +
+                  (visibleLayers === 1 ? " visible layer" : " visible layers")}
+            </small>
+          </div>
+          <div className="row previewMotion">
+            <span className="tileIcon">
+              <Activity />
+            </span>
+            <div className="grow">
+              <strong>{clip?.name ?? "No motion"}</strong>
+              <small>
+                {clip
+                  ? clip.frames + " frames  ·  " + clip.fps + " fps"
+                  : "Choose motion in the timeline"}
+              </small>
+            </div>
+            <Tool
+              disabled={!enabled}
+              label={
+                clip
+                  ? playing
+                    ? "Pause preview"
+                    : "Play preview"
+                  : "Choose motion"
+              }
+              onPress={() => (clip ? view?.toggle() : chooseMotion())}
+            >
+              {playing ? <Pause /> : <Play />}
+            </Tool>
+          </div>
+          {simulation}
           <p>
-            {clip ? `Check the fit in ${clip}. ` : ""}
-            Press V to keep brushing. Done groups all strokes into one undo
-            step.
+            {clip
+              ? "Play or scrub the clip with spacing restored. Press V to return to the brush."
+              : "Review your layers together. Press V to return to the brush."}
           </p>
-          {!!item.movement && physics}
+          <h3>Session</h3>
+          {history}
+          <div className="infoBox">
+            <Info />
+            Done combines the current strokes into one undo step.
+          </div>
         </div>
         {footer}
       </>
@@ -472,7 +673,13 @@ export function BrushPanel({
   return (
     <>
       {heading}
-      <div className="panelScroll brushPanel" data-mode={section}>
+      <div
+        className="panelScroll brushPanel"
+        data-mode={section}
+        data-tool={opts.tool}
+        data-map={reviewing ? "confirm" : pinned ? "pinned" : undefined}
+        data-through={opts.through}
+      >
         {actions}
         <div className="row gap brushModes">
           {["Sculpt", "Weights", "Fabric"].map((tab) => (
@@ -485,6 +692,7 @@ export function BrushPanel({
               isDisabled={!enabled || (tab !== "Sculpt" && !item.weighted)}
               onPress={() => {
                 ask(null);
+                editMap(false);
                 set({
                   ...opts,
                   tool:
@@ -525,7 +733,13 @@ export function BrushPanel({
                 </Button>
               ))}
             </div>
-            <p className="sculptHint">{activeSculpt?.[3].split(".")[0]}.</p>
+            <p className="sculptHint">
+              {opts.island && (opts.tool === "freeze" || opts.tool === "thaw")
+                ? "Click once to " +
+                  (opts.tool === "freeze" ? "protect" : "release") +
+                  " a complete connected piece, regardless of radius."
+                : activeSculpt?.[3].split(".")[0] + "."}
+            </p>
             {!item.weighted && (
               <p>Transfer weights to enable bone and fabric painting.</p>
             )}
@@ -540,24 +754,99 @@ export function BrushPanel({
               ["pair", "Pair"],
               ["hem", item.layering?.underCollar ? "Tie tail" : "Hemline"],
             ])}
-            <p>
-              {opts.tool === "pair"
-                ? "Hover over one strap near its buckle. Click when both lengths light up. Use Strap for a single or sewn-in tie."
-                : opts.tool === "cord"
-                  ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
-                  : opts.tool === "hem"
-                    ? item.layering?.underCollar
-                      ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
-                      : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
-                    : opts.tool === "pin"
-                      ? "Restore bone motion on painted areas."
-                      : "Paint movement away from seams."}
-            </p>
-            {anchored && (
-              <small>
-                Click lower to move the anchor. Light blue pins the previous
-                section. Shift + click to pin · Ctrl+Z to undo
-              </small>
+            {reviewing ? (
+              <>
+                {moving}
+                {legend}
+                <div className="infoBox caution mapWarning">
+                  <CircleAlert />
+                  <div>
+                    <strong>
+                      {confirm
+                        ? "Replace movement map?"
+                        : "Clear movement map?"}
+                    </strong>
+                    <small>
+                      {confirm
+                        ? "Apply a gradual fade towards the hem. Undo can restore this map."
+                        : "All painted points will return to bone motion. Undo can restore this map."}
+                    </small>
+                  </div>
+                </div>
+                <div className="row equal gap mapActions">
+                  <Button variant="secondary" onPress={() => ask(null)}>
+                    Cancel
+                  </Button>
+                  <Button isDisabled={!enabled} onPress={() => preset(confirm)}>
+                    Confirm
+                  </Button>
+                </div>
+              </>
+            ) : pinned ? (
+              <>
+                {legend}
+                <div className="row previewStatus">
+                  <Badge tone="neutral">All pinned</Badge>
+                  <small>0 moving points</small>
+                </div>
+                <p>Paint loose areas or loosen the hem to enable movement.</p>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!enabled}
+                  onPress={() => preset(true)}
+                >
+                  Loosen hem
+                </Button>
+              </>
+            ) : (
+              <>
+                <p>
+                  {opts.tool === "pair"
+                    ? "Hover over a strap and click when both lengths light up."
+                    : opts.tool === "cord"
+                      ? "Click below a buckle to free one strap. The buckle stays pinned."
+                      : opts.tool === "hem"
+                        ? item.layering?.underCollar
+                          ? "Click just below the knot. Only the highlighted tail will swing."
+                          : "Click where movement begins. The falloff reaches the back of the garment."
+                        : opts.tool === "pin"
+                          ? "Return points to bone motion."
+                          : "Paint movement away from seams."}
+                </p>
+                {anchored && (
+                  <div
+                    className="anchorInfo"
+                    title="Shift + click to pin · Ctrl+Z to undo"
+                  >
+                    {(opts.tool === "hem"
+                      ? item.layering?.underCollar
+                        ? [
+                            ["Knot", "Pinned"],
+                            ["Free swing", "105 mm"],
+                          ]
+                        : [
+                            ["Free swing", "105 mm"],
+                            ["Anchor", "Where you click"],
+                          ]
+                      : opts.tool === "pair"
+                        ? [
+                            ["Target lengths", "2"],
+                            ["Buckle", "Pinned"],
+                          ]
+                        : [
+                            ["Target lengths", "1"],
+                            ["Anchor", "Below buckle"],
+                          ]
+                    ).map(([label, value]) => (
+                      <div className="row between frozenSummary" key={label}>
+                        {label}
+                        <small>{value}</small>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </>
             )}
           </>
         )}
@@ -581,102 +870,127 @@ export function BrushPanel({
                 isDisabled={!enabled || !names.length}
                 aria-pressed={painting}
                 variant={painting ? "primary" : "secondary"}
-                onPress={() => set({ ...opts, tool: "target" })}
+                onPress={() => target(opts.bone, painting ? opts.weight : 0.8)}
               >
                 <Crosshair /> Target
               </Button>
             </div>
             {opts.tool === "inspect" && (
               <>
-                {!influences.length ? (
-                  <>
-                    <h3>Inspect influences</h3>
-                    <p>
-                      Click a garment point. Choose an influence to paint that
-                      bone directly.
-                    </p>
-                  </>
-                ) : (
-                  influences.map(([bone, w]) => (
-                    <Button
-                      size="sm"
-                      key={bone}
-                      variant="secondary"
-                      onPress={() =>
-                        set({ ...opts, tool: "target", bone, weight: w })
-                      }
-                    >
-                      <span className="grow">{names[bone]}</span>
-                      {(w * 100).toFixed(1)}%
-                    </Button>
-                  ))
-                )}
+                {!search &&
+                  (influences.length ? (
+                    <>
+                      <div className="row between">
+                        <h3>Surface sample</h3>
+                        <small>{influences.length} influences</small>
+                      </div>
+                      {influences.map(([bone, w]) => (
+                        <Button
+                          key={bone}
+                          variant="secondary"
+                          className="boneResult"
+                          onPress={() => target(bone, w)}
+                        >
+                          <span className="grow">{names[bone]}</span>
+                          {+(w * 100).toFixed(1)}%
+                        </Button>
+                      ))}
+                      {weightLegend}
+                    </>
+                  ) : (
+                    <>
+                      <h3>Inspect influences</h3>
+                      <p>
+                        Click a garment point. Choose an influence to paint that
+                        bone directly.
+                      </p>
+                    </>
+                  ))}
+                <Input
+                  value={query}
+                  onChange={filter}
+                  startContent={<Search />}
+                  aria-label="Filter bones"
+                  placeholder="Find a bone"
+                />
+                {search &&
+                  (choices.length ? (
+                    <>
+                      <div className="row between">
+                        <h3>Matching bones</h3>
+                        <small>{choices.length}</small>
+                      </div>
+                      {choices.map(({ name, i }) => (
+                        <PanelAction
+                          key={i}
+                          title={name}
+                          subtitle={boneHints[name]}
+                          icon={<Bone />}
+                          isDisabled={!enabled}
+                          onPress={() => target(i)}
+                        />
+                      ))}
+                    </>
+                  ) : (
+                    <>
+                      <div className="infoBox">
+                        <Info />
+                        No matching bones. Try another rig name or choose a
+                        quick target.
+                      </div>
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        onPress={() => filter("")}
+                      >
+                        Clear search
+                      </Button>
+                    </>
+                  ))}
+                {(search ? !choices.length : !influences.length) &&
+                  !!targets.length && (
+                    <>
+                      {!search && <h3>Quick targets</h3>}
+                      <div className="quickBones">
+                        {targets.map(([bone, label]) => (
+                          <Button
+                            key={bone}
+                            variant="secondary"
+                            isDisabled={!enabled}
+                            onPress={() => target(names.indexOf(bone))}
+                          >
+                            {label}
+                          </Button>
+                        ))}
+                      </div>
+                    </>
+                  )}
               </>
             )}
-          </>
-        )}
-        {item.weighted &&
-          section === "Weights" &&
-          painting &&
-          !!names.length &&
-          buttons(paint)}
-        {section === "Weights" && !blend && (
-          <>
-            <Input
-              value={query}
-              onChange={filter}
-              aria-label="Filter bones"
-              placeholder="Find a bone"
-            />
-
-            {(painting || !!query) && (
+            {painting && !blend && (
               <Select
-                value={painting ? String(opts.bone) : ""}
+                aria-label="Bone"
+                className="paintBone"
+                value={String(opts.bone)}
                 onChange={(v) => {
-                  if (v)
-                    set({
-                      ...opts,
-                      tool: painting ? opts.tool : "target",
-                      bone: Number(v),
-                    });
+                  if (v !== null) set({ ...opts, bone: Number(v) });
                 }}
-                label="Bone"
-                items={choices.map(({ name, i }) => ({
+                items={names.map((name, i) => ({
                   id: String(i),
-                  label: name,
+                  label: boneHints[name]
+                    ? name + "  ·  " + boneHints[name]
+                    : name,
+                  icon: <Bone />,
                 }))}
               />
             )}
-            {!painting && !query && !!targets.length && (
-              <>
-                <h3>Quick targets</h3>
-                <div className="quickBones">
-                  {targets.map(([bone, label]) => (
-                    <Button
-                      key={bone}
-                      size="sm"
-                      variant="secondary"
-                      isDisabled={!enabled}
-                      onPress={() =>
-                        set({
-                          ...opts,
-                          tool: "target",
-                          bone: names.indexOf(bone),
-                          weight: 0.8,
-                        })
-                      }
-                    >
-                      {label}
-                    </Button>
-                  ))}
-                </div>
-              </>
-            )}
           </>
         )}
-        {opts.tool !== "inspect" && !anchored && (
+        {opts.tool !== "inspect" && !anchored && !pinned && !reviewing && (
           <>
-            {!fabric && <h3 className="reachTitle">Brush reach</h3>}
+            {!fabric && !painting && (
+              <h3 className="reachTitle">Brush reach</h3>
+            )}
             <div
               className="row tabs brushReach"
               role="group"
@@ -707,6 +1021,19 @@ export function BrushPanel({
                 Connected part
               </Button>
             </div>
+            {painting && opts.through && (
+              <div className="infoBox">
+                <Info />
+                Touches hidden folds and trim on this layer inside the brush
+                sphere.
+              </div>
+            )}
+            {painting && opts.island && (
+              <p>
+                Click a connected part to apply the selected weight. Frozen
+                points stay protected.
+              </p>
+            )}
             {!opts.island && (
               <>
                 <div className="row between">
@@ -759,75 +1086,36 @@ export function BrushPanel({
                 />
               </>
             )}
-            {painting && (
-              <>
-                <WeightScale />
-                <div className="row between">
-                  <small>0%</small>
-                  <small>{names[opts.bone]}</small>
-                  <small>100%</small>
-                </div>
-              </>
+            {painting && weightLegend}
+            {painting && !opts.through && !opts.island && (
+              <div className="row brushKeys">
+                <kbd>[ ]</kbd>
+                <small>Radius</small>
+                <kbd>Esc</kbd>
+                <small>Cancel stroke</small>
+              </div>
             )}
-            {item.frozen > 0 && (
-              <small>Frozen · {item.frozen} points in cyan</small>
+            {opts.tool === "freeze" ||
+            opts.tool === "thaw" ||
+            (painting && opts.island) ? (
+              <div className="row between frozenSummary">
+                Frozen points<small>{item.frozen.toLocaleString("en")}</small>
+              </div>
+            ) : (
+              item.frozen > 0 && (
+                <small>Frozen · {item.frozen} points in cyan</small>
+              )
             )}
           </>
         )}
-        {fabric && (
+        {fabric && !pinned && !reviewing && (
           <>
-            <div className="fabricLegend">
-              <WeightScale fabric />
-              <div className="row between">
-                <small>Pinned</small>
-                <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
-                  Free swing · 105 mm
-                </small>
-              </div>
-            </div>
+            {legend}
             {physics}
             <details className="movementMap">
               <summary>Movement map</summary>
-              <div className="row gap">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={!enabled}
-                  onPress={() => preset(true)}
-                >
-                  Loosen hem
-                </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={!enabled || !item.movement}
-                  onPress={() => preset(false)}
-                >
-                  Clear
-                </Button>
-              </div>
-              {confirm !== null && (
-                <>
-                  <p>
-                    {confirm
-                      ? "Replace your map with a gradual fade towards the hem?"
-                      : "Remove extra movement from this garment?"}{" "}
-                    Undo restores this map.
-                  </p>
-                  <div className="row gap">
-                    <Button
-                      size="sm"
-                      isDisabled={!enabled}
-                      onPress={() => preset(confirm)}
-                    >
-                      Confirm
-                    </Button>
-                    <Button size="sm" variant="ghost" onPress={() => ask(null)}>
-                      Cancel
-                    </Button>
-                  </div>
-                </>
-              )}
+              {moving}
+              {mapActions}
               <small>
                 Gravity affects Studio preview only. 100% = 9.81 m/s². Unreal
                 uses the painted map for Chaos Cloth. FBX keeps bone motion
@@ -838,7 +1126,12 @@ export function BrushPanel({
         )}
         {section === "Sculpt" && (
           <div className="row brushKeys">
-            {brushTool(opts.tool, true) !== opts.tool && (
+            {opts.tool === "move" ? (
+              <>
+                <kbd>Drag</kbd>
+                <small>Move patch</small>
+              </>
+            ) : brushTool(opts.tool, true) !== opts.tool ? (
               <>
                 <kbd>Shift</kbd>
                 <small>
@@ -849,12 +1142,35 @@ export function BrushPanel({
                   }
                 </small>
               </>
+            ) : (
+              <>
+                <kbd>[ ]</kbd>
+                <small>Radius</small>
+              </>
             )}
-            <kbd>[ ]</kbd>
-            <small>Radius</small>
+            {!opts.island &&
+            ["inflate", "freeze", "thaw"].includes(opts.tool) ? (
+              <>
+                <kbd>[ ]</kbd>
+                <small>Radius</small>
+              </>
+            ) : (
+              <>
+                <kbd>Esc</kbd>
+                <small>Cancel stroke</small>
+              </>
+            )}
           </div>
         )}
         {history}
+        {painting && !more && (
+          <details className="paintModes">
+            <summary>
+              Paint mode · {paint.find(([id]) => id === opts.tool)?.[1]}
+            </summary>
+            {buttons(paint)}
+          </details>
+        )}
         {more && opts.tool !== "inspect" && !anchored && (
           <details open>
             <summary>Brush shortcuts and reach</summary>{" "}

@@ -96,6 +96,8 @@ export async function checkCharacterScreens({
   await button("More measurements").waitFor();
   const preset = {
     ".bodyStage": [260, 64, 844, 774],
+    ".bodyStage canvas": [260, 64, 844, 774],
+    ".bodyStage .viewLabel": [260, 750, 844, 88],
     ".bodyStage .camera": [587.5, 71, 181, 32],
     ".chooseMotion": [1281, 858, 139, 32],
     ".bodyForm .py-select-trigger": [1124, 153, 296, 38],

@@ -279,9 +279,6 @@
 .editor .stage {
   container-type: inline-size;
 }
-.editor .stage > canvas {
-  height: calc(100% - 40px);
-}
 .camera,
 .lighting,
 .overlay {
@@ -364,9 +361,18 @@
   bottom: 0;
   inset-inline: 0;
   color: var(--muted);
-  background: #1e1e20;
-  height: 40px;
-  padding-inline: 16px;
+  /* Context hints float over the live canvas, including its orbit surface. */
+  background: linear-gradient(
+    to bottom,
+    rgb(7 9 14 / 0),
+    rgb(7 9 14 / 5.8%) 22%,
+    rgb(7 9 14 / 27.6%) 50%,
+    rgb(7 9 14 / 52.2%) 77%,
+    rgb(7 9 14 / 59%)
+  );
+  pointer-events: none;
+  height: 88px;
+  padding: 48px 16px 0;
   gap: 9px;
 }
 .editor .viewLabel > svg.lucide {
@@ -380,9 +386,45 @@
   line-height: 16px;
 }
 .viewLabel button {
+  min-width: 122px;
+  line-height: 16px;
   margin-left: auto;
   white-space: nowrap;
   gap: 9px;
+}
+.viewLabel button:enabled {
+  pointer-events: auto;
+}
+.viewLabel kbd {
+  width: 22px;
+  justify-content: center;
+  background: rgb(255 255 255 / 4.31%);
+}
+.viewLabel .compactHints {
+  display: none;
+}
+@container (max-width:600px) {
+  .viewLabel:has(.compactHints) {
+    padding-inline: 12px;
+    gap: 6px;
+  }
+  .viewLabel:has(.compactHints) > :is(button, span:not(.compactHints)) {
+    display: none;
+  }
+  .viewLabel .compactHints {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    height: 20px;
+  }
+  .viewLabel .compactHints:last-child {
+    margin-left: auto;
+    min-width: 81px;
+  }
+  .editor .compactHints svg.lucide {
+    width: 14px;
+    height: 14px;
+  }
 }
 .overlay {
   bottom: 54px;
@@ -1176,6 +1218,50 @@
 .areaChoices button:nth-child(n + 16) {
   grid-column: span 6;
 }
+.dialog.py-dialog:has(.discardItem) {
+  width: min(530px, 96vw);
+}
+.dialog.py-dialog:has(.switchItem) {
+  width: min(550px, 96vw);
+}
+.brushPanel .frozenSummary,
+.brushReview .previewMotion {
+  padding: 0 10px;
+  height: 36px;
+  border-radius: 10px;
+  background: var(--default);
+}
+.brushReview .previewMotion {
+  height: 56px;
+  gap: 6px;
+}
+.previewMotion strong,
+.previewMotion small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.brushReview .previewStatus,
+.brushReview > .py-choice {
+  height: 32px;
+}
+.brushReview > .py-choice {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+}
+.editor .dock .brushReview p {
+  font: 400 13px/20px var(--font-sans);
+}
+.brushReview h3 {
+  height: 24px;
+  line-height: 24px;
+}
+@media (min-height: 741px) {
+  .editor .dock .brushPanel[data-tool="relax"] {
+    --tool-gap: 10px;
+  }
+}
 .brushPanel .brushHistory {
   height: 36px;
   gap: 8px;
@@ -1541,9 +1627,6 @@
 .bodyStage {
   container-type: inline-size;
 }
-.bodyStage canvas {
-  height: calc(100% - 40px);
-}
 .bodyStage .bodyCaption {
   bottom: 54px;
 }
@@ -1595,7 +1678,7 @@
 .displayPanel .keyPair span {
   flex: 1;
 }
-.displayPanel .measureField output {
+:is(.displayPanel, .transferPanel) .measureField output {
   padding: 4px 9px;
   border: 1px solid var(--border);
   font: 500 12px/16px var(--font-sans);
@@ -1636,11 +1719,11 @@
 .bodyForm .py-select-trigger svg {
   color: var(--muted);
 }
-:is(.bodyForm, .displayPanel) .measure .py-range-track {
+:is(.bodyForm, .displayPanel, .transferPanel) .measure .py-range-track {
   width: calc(100% - 12px);
   margin-inline: 6px;
 }
-:is(.bodyForm, .displayPanel) .measure .py-thumb {
+:is(.bodyForm, .displayPanel, .transferPanel) .measure .py-thumb {
   height: 13px;
   width: 13px;
 }
@@ -1652,7 +1735,7 @@
   height: 38px;
   min-height: 38px;
 }
-:is(.bodyForm, .displayPanel) .measureHeading {
+:is(.bodyForm, .displayPanel, .transferPanel) .measureHeading {
   height: 24px;
 }
 .measureHeading button {
@@ -1662,21 +1745,21 @@
 .measureHeading button:enabled:hover {
   color: white;
 }
-:is(.bodyForm, .displayPanel) .measure {
+:is(.bodyForm, .displayPanel, .transferPanel) .measure {
   grid-template-rows: 28px 20px;
   gap: 2px;
   height: 52px;
 }
-:is(.bodyForm, .displayPanel) .measureField {
+:is(.bodyForm, .displayPanel, .transferPanel) .measureField {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 2px;
 }
-:is(.bodyForm, .displayPanel) .measureField label {
+:is(.bodyForm, .displayPanel, .transferPanel) .measureField label {
   font: 500 13px/20px var(--font-sans);
 }
-:is(.bodyForm, .displayPanel) .measure .py-field {
+:is(.bodyForm, .displayPanel, .transferPanel) .measure .py-field {
   min-height: 26px;
   height: 26px;
   width: auto;
@@ -1699,7 +1782,7 @@
 .py-ui .measure .py-icon svg {
   width: 13px;
 }
-:is(.bodyForm, .displayPanel) .measure .row {
+:is(.bodyForm, .displayPanel, .transferPanel) .measure .row {
   align-items: center;
 }
 .bodyForm p {
@@ -1905,8 +1988,45 @@
   grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 .quickBones {
-  row-gap: 16px;
-  padding-block: 2px;
+  row-gap: 12px;
+}
+.quickBones .py-button {
+  min-height: 36px;
+}
+.editor
+  .dock
+  .brushPanel[data-mode="Weights"][data-through="true"]:not(
+    [data-tool="inspect"]
+  ) {
+  --tool-gap: 11px;
+}
+.paintBone .py-select-trigger {
+  height: 38px;
+  min-height: 38px;
+}
+.brushPanel .paintLegend {
+  height: 40px;
+  display: grid;
+  align-content: start;
+  gap: 5px;
+}
+.brushPanel .paintLegend canvas {
+  height: 8px;
+}
+.brushPanel .boneResult {
+  height: 36px;
+  text-align: left;
+}
+.brushPanel .boneResult .grow {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.brushPanel .paintModes {
+  margin-top: 0;
+}
+.brushPanel .paintModes .tabs {
+  margin-top: 8px;
 }
 .weightTools .py-button[data-size="s"] {
   flex-direction: column;
@@ -2147,4 +2267,76 @@
     font-variation-settings: "wght" 510;
     letter-spacing: 0.005em;
   }
+}
+
+.transferPanel {
+  gap: 12px;
+}
+.transferPanel .transferStatus {
+  height: 32px;
+}
+.transferPanel h3 {
+  line-height: 24px;
+}
+.transferPanel p {
+  font: 400 13px/20px var(--font-sans);
+}
+.transferPanel .caution {
+  min-height: 95px;
+}
+.transferPanel .caution strong {
+  display: block;
+  font: 500 13px/20px var(--font-sans);
+  margin-bottom: 3px;
+}
+
+.editor .dock .brushPanel[data-mode="Fabric"]:not([data-tool="loosen"]) {
+  --tool-gap: 9px;
+}
+.editor .dock .brushPanel[data-mode="Fabric"][data-map] {
+  --tool-gap: 12px;
+}
+.brushPanel[data-mode="Fabric"] .physicsControls {
+  gap: var(--tool-gap);
+}
+.anchorInfo {
+  display: grid;
+  gap: var(--tool-gap);
+}
+.brushPanel .fabricLegend {
+  align-content: start;
+}
+.fabricLegend .weightScale {
+  height: 8px;
+}
+.brushPanel .mapActions {
+  height: 36px;
+  gap: 8px;
+}
+.brushPanel .previewStatus {
+  height: 32px;
+}
+.movingPoints {
+  height: 22px;
+}
+.mapWarning strong,
+.mapWarning small {
+  display: block;
+}
+.mapWarning strong {
+  font: 500 13px/20px var(--font-sans);
+  margin-bottom: 3px;
+}
+.mapWarning {
+  min-height: 79px;
+}
+.brushReview .infoBox {
+  min-height: 56px;
+}
+.brushReview .infoBox span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.brushReview .fabricLegend + .infoBox {
+  min-height: 72px;
 }

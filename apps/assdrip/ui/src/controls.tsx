@@ -445,7 +445,11 @@ export function Inspector({
   solve,
   run,
   report,
+  transferFailure,
+  clearFailure,
 }: {
+  transferFailure?: string;
+  clearFailure: () => void;
   adjust: () => void;
   isolated: boolean;
   toggleIsolation: () => void;
@@ -465,6 +469,7 @@ export function Inspector({
   report?: Report;
 }) {
   const [range, setRange] = useState(60);
+  const [transferRadius, radius] = useState(85);
   const [spacing, setSpacing] = useState(0);
   useEffect(() => setSpacing(0), [item.id]);
   const [placement, setPlacement] = useState<Placement>(item.placement);
@@ -601,6 +606,91 @@ export function Inspector({
       ))}
     </div>
   );
+  if (tab === "Follow the body" && item.fit && !item.weighted) {
+    return (
+      <>
+        <PanelHeading
+          icon={<Bone />}
+          title="Follow the body"
+          subtitle={item.name + "  /  Fitted"}
+        />
+        <div className="panelScroll transferPanel">
+          {transferFailure ? (
+            <div className="infoBox caution" role="alert">
+              <Info />
+              <div>
+                <strong>Transfer stopped</strong>
+                <small>{transferFailure}</small>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div className="row transferStatus">
+                <Badge tone="neutral">No weights</Badge>
+                <small>Reference pose</small>
+              </div>
+              <h3>Transfer distance</h3>
+            </>
+          )}
+          <div className="measure">
+            <div className="measureField">
+              Search radius<output>{transferRadius} mm</output>
+            </div>
+            <Range
+              label="Search radius"
+              value={transferRadius}
+              min={1}
+              max={300}
+              change={radius}
+            />
+          </div>
+          {transferFailure ? (
+            <>
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={blocked}
+                onPress={adjust}
+              >
+                Adjust placement
+              </Button>
+              <p>The existing fit has been kept.</p>
+            </>
+          ) : (
+            <>
+              <p>
+                Match nearby body points and spread bone influences across the
+                garment.
+              </p>
+              <div className="infoBox">
+                <Info />
+                The original mesh stays intact. Inspect the result in motion
+                before exporting.
+              </div>
+            </>
+          )}
+        </div>
+        <div className="panelFooter">
+          <Button
+            isDisabled={blocked || !canFit}
+            onPress={() => solve("transfer", transferRadius)}
+          >
+            {transferFailure ? "Retry transfer" : "Transfer weights"}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            onPress={() => {
+              clearFailure();
+              back();
+            }}
+          >
+            {transferFailure ? "Cancel" : "Back to inspector"}
+          </Button>
+        </div>
+      </>
+    );
+  }
   if (rename)
     return (
       <>

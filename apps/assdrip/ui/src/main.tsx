@@ -24,6 +24,7 @@ import {
   Info,
   Axis3D,
   Mouse,
+  Radius,
   FileUp,
   UserRoundPlus,
   Search,
@@ -116,6 +117,7 @@ type Panel =
   | "new"
   | "workingCopy"
   | "discard"
+  | "switchLayer"
   | "remove"
   | null;
 const jobs: Record<string, string> = {
@@ -165,6 +167,10 @@ function App() {
   }>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
+  const [transferFailure, setTransferFailure] = useState<{
+    id: string;
+    detail: string;
+  }>();
   const [scan, setScan] = useState<{ id: unknown; value: Report }>();
   const [issue, fail] = useState<Failure>();
   const [saveFolder, locate] = useState<string>();
@@ -211,6 +217,7 @@ function App() {
     adjust?: number;
   }>();
   const brushing = data?.brushing;
+  const [nextLayer, requestLayer] = useState<string>();
   const [removing, targetRemoval] = useState<string>();
   async function closeBrush(discard = false) {
     const id = refs.current.data?.brushing;
@@ -304,6 +311,7 @@ function App() {
     if (running.current) return;
     warn("");
     notify("");
+    setTransferFailure(undefined);
     hideFeedback(false);
     confirmSave(undefined);
     resultLayer.current =
@@ -570,6 +578,16 @@ function App() {
         /different body topology or bone order/i.test(detail)
       )
         fail({ kind: "refit", detail });
+      else if (
+        !dispatched &&
+        action.type === "solve" &&
+        action.mode === "transfer" &&
+        before.data?.pieces.some(
+          (p) => p.id === action.id && p.fit && !p.weighted,
+        ) &&
+        !/cancelled/i.test(detail)
+      )
+        setTransferFailure({ id: String(action.id), detail });
       else warn(detail);
     } finally {
       setBusy("");
@@ -852,6 +870,7 @@ function App() {
   const items = data?.pieces ?? [];
   const removeIndex = items.findIndex((p) => p.id === removing);
   const victim = items[removeIndex];
+  const requested = items.find((p) => p.id === nextLayer);
   const affected =
     data?.outfits.filter((o) => o.layers.includes(removeIndex)) ?? [];
   const dropped = affected.filter(({ layers }) => {
@@ -1372,6 +1391,11 @@ function App() {
                       inspectBody(false);
                       if (p.visible && !editing) view?.highlight(p.id);
                       if (mask || fitting || selected === p.id) return;
+                      if (editing && (item?.canUndo || item?.canRedo)) {
+                        requestLayer(p.id);
+                        show("switchLayer");
+                        return;
+                      }
                       if (editing && !(await closeBrush())) return;
                       select(p.id);
                     }}
@@ -1679,6 +1703,14 @@ function App() {
           <button disabled={!item} onClick={() => view?.frame(selected)}>
             <kbd>F</kbd> Frame selection
           </button>
+          {painting && (
+            <>
+              <span className="compactHints">Alt · Orbit</span>
+              <span className="compactHints">
+                <Radius />[ ] Radius
+              </span>
+            </>
+          )}
         </div>
       </section>
       {!welcome &&
@@ -1918,7 +1950,11 @@ function App() {
                     preview={brushPreview}
                     previewBrush={previewBrush}
                     spacing={separate && spacing}
-                    clip={data?.clip?.name}
+                    chooseMotion={() => show("clips")}
+                    clip={data?.clip}
+                    visibleLayers={
+                      isolated ? 1 : items.filter((p) => p.visible).length
+                    }
                     focus={focusBrush && !isolated}
                     toggleFocus={
                       !isolated &&
@@ -1960,6 +1996,12 @@ function App() {
                     enabled={!busy && !panel}
                     item={item}
                     run={run}
+                    transferFailure={
+                      transferFailure?.id === item.id
+                        ? transferFailure.detail
+                        : undefined
+                    }
+                    clearFailure={() => setTransferFailure(undefined)}
                     report={scan?.id === item.id ? scan.value : undefined}
                     solve={(mode, distance) =>
                       void run({
@@ -2134,7 +2176,7 @@ function App() {
               <Copy />
             ) : panel === "save" || panel === "discard" ? (
               <Save />
-            ) : panel === "outfits" ? (
+            ) : panel === "outfits" || panel === "switchLayer" ? (
               <Layers3 />
             ) : panel === "clips" ? (
               <Activity />
@@ -2154,6 +2196,7 @@ function App() {
             {
               publish: "Export",
               outfits: "Saved outfits",
+              switchLayer: "Finish the active brush session",
               creator: "Create from Unreal presets",
               fitPreset: "Create a MetaHuman for this wardrobe",
               refit: "Keep the current fit?",
@@ -2171,6 +2214,43 @@ function App() {
           }
         >
           {status}
+          {panel === "switchLayer" && item && requested && (
+            <>
+              <p>
+                Apply the current strokes before changing layers, or go back to
+                keep brushing.
+              </p>
+              {[item, requested].map((piece, i) => (
+                <div className="row dialogItem switchItem" key={piece.id}>
+                  <LayerThumb piece={piece} view={view} ready={!busy} />
+                  <div className="grow">
+                    <strong>{piece.name}</strong>
+                    <small>{i ? "Requested layer" : "Current layer"}</small>
+                  </div>
+                </div>
+              ))}
+              <div className="dialogActions">
+                <Button
+                  variant="secondary"
+                  isDisabled={!!busy}
+                  onPress={() => show(null)}
+                >
+                  Back to brush
+                </Button>
+                <Button
+                  isDisabled={!!busy}
+                  onPress={async () => {
+                    if (await closeBrush()) {
+                      select(requested.id);
+                      show(null);
+                    }
+                  }}
+                >
+                  Done and switch
+                </Button>
+              </div>
+            </>
+          )}
           {choosingPreset && (
             <>
               <p>

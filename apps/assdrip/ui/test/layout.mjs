@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { preview } from "vite";
 import { chromium } from "playwright-core";
+import { checkBrushScreens } from "./brush-layout.mjs";
 import { checkCharacterScreens } from "./character-layout.mjs";
 import { installBridge } from "./desktop-fixture.mjs";
 
@@ -18,6 +19,7 @@ const errors = [],
   metrics = [],
   failures = [];
 let measured = 0;
+let contextBackground;
 const server = await preview({
   preview: { host: "127.0.0.1", port: 0, open: false },
 });
@@ -55,6 +57,7 @@ try {
     pieces: parts.map((name) => ({
       name,
       movement: name === "Jacket" ? 1 : 0,
+      canUndo: true,
       weighted: true,
       fit: true,
     })),
@@ -171,7 +174,10 @@ try {
     ),
     ".leftBottom": [0, 736, 260, 102],
     ".camera": [587.5, 71, 181, 32],
-    ".viewLabel": [260, 798, 844, 40],
+    ".viewLabel": [260, 750, 844, 88],
+    ".viewLabel > svg": [276, 811, 14, 14],
+    ".viewLabel > span": [299, 810, null, 16],
+    ".viewLabel kbd": [966, 808, 22, 20],
     ".panelHeading .tileIcon": [1124, 82, 36, 36],
     ".segments": [1124, 153, 296, 36],
     ".fitStatus": [1124, 199, 296, 32],
@@ -192,6 +198,62 @@ try {
     ".timeline .row": [224, 858, 176, 32],
   });
   await capture("01.02");
+  // Check hit testing against the live canvas, including the text line.
+  const targets = await page.evaluate(() =>
+    [752, 781, 811, 837].map((y) => document.elementFromPoint(350, y)?.tagName),
+  );
+  assert.deepEqual(targets, ["CANVAS", "CANVAS", "CANVAS", "CANVAS"]);
+  await page.locator(".viewLabel button").click({ trial: true });
+  if (references) {
+    const sample = await page.addStyleTag({
+      content:
+        ".stage {background:#2e3138!important} .stage>canvas{visibility:hidden}",
+    });
+    const png = await page
+      .locator(".viewLabel")
+      .screenshot({ animations: "disabled" });
+    await sample.evaluate((el) => el.remove());
+    if (output) writeFileSync(join(output, "context-hints.actual.png"), png);
+    const ref = readFileSync(join(references, "context-hints.png"));
+    const score = await page.evaluate(
+      async (pair) => {
+        const channels = await Promise.all(
+          pair.map(async (data) => {
+            const blob = await fetch("data:image/png;base64," + data).then(
+              (r) => r.blob(),
+            );
+            const bitmap = await createImageBitmap(blob);
+            if (bitmap.width !== 844 || bitmap.height !== 88)
+              throw Error("Expected an 844 x 88 context strip");
+            const ctx = new OffscreenCanvas(844, 88).getContext("2d");
+            ctx.fillStyle = "#2e3138";
+            ctx.fillRect(0, 0, 844, 88);
+            ctx.drawImage(bitmap, 0, 0);
+            bitmap.close();
+            // Empty space between the orbit hints and the F key spans all five stops.
+            return ctx.getImageData(400, 0, 240, 88).data;
+          }),
+        );
+        let sum = 0,
+          worst = 0;
+        for (let i = 0; i < channels[0].length; i += 4) {
+          const delta = Math.max(
+            ...[0, 1, 2].map((c) =>
+              Math.abs(channels[0][i + c] - channels[1][i + c]),
+            ),
+          );
+          sum += delta;
+          worst = Math.max(worst, delta);
+        }
+        return { mean: sum / (240 * 88), worst };
+      },
+      [png, ref].map((buf) => buf.toString("base64")),
+    );
+    contextBackground = score;
+    console.log("Context hints background", score);
+    if (score.mean > 1.5 || score.worst > 4)
+      failures.push(["Context hints", score]);
+  }
   const glyph = await button("Maximize")
     .locator("rect")
     .evaluate((e) => {
@@ -253,6 +315,11 @@ try {
       ".windowBar": [0, 0, width, 64],
       ".left": [0, 64, left, height - 136],
       ".stage": [left, 64, right - left, height - 136],
+      ".stage > canvas": [left, 64, right - left, height - 136],
+      ".viewLabel": [left, height - 160, right - left, 88],
+      ...(width === 970
+        ? { ".compactHints:last-child": [541, 538, 81, 20] }
+        : {}),
       ".dock": [right, 64, 336, height - 136],
       ".timeline": [0, height - 72, width, 72],
       ".timeline .py-thumb": [532, height - 42, 14, 14],
@@ -288,6 +355,74 @@ try {
     }
   }
   await measure("02.02", { ".activeBrush": [281, 129, null, 30] });
+  const dialog = async (id, box, anchors = {}) => {
+    await page.locator(".py-dialog").waitFor();
+    await measure(id, { ".py-dialog": box, ...anchors });
+    await capture(id);
+    await page.keyboard.press("Escape");
+    await page.locator(".py-dialog").waitFor({ state: "detached" });
+  };
+  const layer = (name) =>
+    page.locator(".layer-main").filter({ hasText: name }).click();
+  await button("Discard").click();
+  await dialog("02.10", [455, 333, 530, 308], {
+    ".discardItem": [480, 489, 480, 56],
+  });
+  await layer("Tie");
+  await dialog("02.11", [445, 308, 550, 358], {
+    ".switchItem": [470, 444, 500, 56],
+    ".switchItem + .switchItem": [470, 514, 500, 56],
+  });
+  assert.equal(
+    await page.evaluate(
+      () => window.actions.filter((a) => a.type === "endBrush").length,
+    ),
+    0,
+  );
+  for (const [id, tool, reach, keys] of [
+    ["02.01", "Move", 449, 561],
+    ["02.03", "Deflate", 449, 625],
+    ["02.04", "Smooth", 449, 625],
+    ["02.05", "Relax", 457, 627],
+    ["02.06", "Freeze", 449, 609],
+    ["02.07", "Unfreeze", 449, 609],
+    ["02.08", "Freeze", 469, 565],
+  ]) {
+    await page
+      .locator(".sculptTools")
+      .getByRole("button", { name: tool, exact: true })
+      .click();
+    await button(
+      id === "02.08"
+        ? "Connected part"
+        : id === "02.03" || id === "02.05"
+          ? "Through layers"
+          : "Surface",
+    ).click();
+    await measure(id, {
+      ".brushModes": [1124, tool === "Relax" ? 199 : 201, 296, 36],
+      ".brushReach": [1124, reach, 296, 36],
+      ".brushKeys": [1124, keys, 296, 22],
+      ".brushHistory": [1124, keys + (tool === "Relax" ? 32 : 34), 296, 36],
+      ...(tool.endsWith("reeze")
+        ? { ".frozenSummary": [1124, keys - 48, 296, 36] }
+        : {}),
+    });
+    await capture(id);
+  }
+  await button("Surface").click();
+  await button("Outfit preview · V").click();
+  await measure("02.09", {
+    ".previewStatus": [1124, 201, 296, 32],
+    ".previewMotion": [1124, 245, 296, 56],
+    ".brushReview .py-choice": [1124, 313, 296, 32],
+    ".brushHistory": [1124, 445, 296, 36],
+    ".brushReview .infoBox": [1124, 493, 296, 56],
+  });
+  await capture("02.09");
+  await button("Play preview").click();
+  await button("Pause preview").click();
+  await button("Edit").click();
   await button("Weights").click();
   await measure("03.02", {
     ".weightTools": [1124, 249, 296, 54],
@@ -295,7 +430,7 @@ try {
   });
   await capture("03.02");
   await button("Target").click();
-  await page.getByText("Bone", { exact: true }).first().waitFor();
+  await page.locator(".paintBone").waitFor();
   await button("Fabric").click();
   await measure("04.01", {
     ".fabricTools": [1124, 235, 296, 113],
@@ -320,13 +455,6 @@ try {
   await overlay.evaluate((el) => el.remove());
   await button("Done").click();
   await page.locator(".fitActions").waitFor();
-  const dialog = async (id, box, anchors = {}) => {
-    await page.locator(".py-dialog").waitFor();
-    await measure(id, { ".py-dialog": box, ...anchors });
-    await capture(id);
-    await page.keyboard.press("Escape");
-    await page.locator(".py-dialog").waitFor({ state: "detached" });
-  };
   await button("Materials").click();
   await measure("13.01", {
     ".finishEditor .py-select-trigger": [1124, 201, 296, 38],
@@ -408,6 +536,26 @@ try {
   await button("Layer actions").click();
   await button("Start over").click();
   await dialog("01.10", [442, 306, 556, 362]);
+  await page.locator(".fitActions button").nth(1).click();
+  await page.locator(".sculptTools").waitFor();
+  await layer("Tie");
+  await button("Done and switch").click();
+  await page.locator(".layer.selected").filter({ hasText: "Tie" }).waitFor();
+  const end = await page.evaluate(() =>
+    window.actions.filter((a) => a.type === "endBrush"),
+  );
+  assert.equal(end.length, 2);
+  assert(end.every((a) => a.discard === false));
+  await page.locator(".fitActions button").nth(1).click();
+  await button("Discard").click();
+  await button("Discard strokes").click();
+  await page.locator(".fitActions").waitFor();
+  assert.equal(
+    await page.evaluate(
+      () => window.actions.filter((a) => a.type === "endBrush").at(-1).discard,
+    ),
+    true,
+  );
   await page.close();
 
   page = await openStudio({
@@ -472,6 +620,17 @@ try {
   });
   await button("Close window").click();
   await dialog("18.07", [442, 320, 556, 334]);
+  await checkBrushScreens({
+    open: async (scenario) => {
+      await page.close();
+      page = await openStudio(scenario);
+      return page;
+    },
+    button,
+    measure,
+    capture,
+    dialog,
+  });
   await checkCharacterScreens({
     open: async (scenario) => {
       await page.close();
@@ -488,7 +647,11 @@ try {
   if (output)
     writeFileSync(
       join(output, "measurements.json"),
-      JSON.stringify({ measured, metrics, errors, failures }, null, 2),
+      JSON.stringify(
+        { measured, metrics, contextBackground, errors, failures },
+        null,
+        2,
+      ),
     );
   assert.deepEqual(errors, []);
   assert.deepEqual(failures, []);

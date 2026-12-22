@@ -318,7 +318,11 @@ export function Character({
         </div>
         <div className="viewLabel">
           <Mouse />
-          <span>Drag to orbit · Scroll to zoom · Right drag to pan</span>
+          <span>
+            {
+              "Drag to orbit     ·     Scroll to zoom     ·     Right drag to pan"
+            }
+          </span>
           <button onClick={() => scene.current?.frame()}>
             <kbd>F</kbd> Frame selection
           </button>

@@ -177,17 +177,35 @@ export function installBridge(scenario) {
               for (let j = 0; j < 16; j += 5) data[i + j] = 1;
             return data.buffer;
           }
-          // Version 2, three vertices, one triangle, no weights.
-          const data = new Uint32Array(6 + 3 * 12 + 3);
-          data.set([2, 3, 3, 0, 1, 3]);
+          // Version 2. Optionally reference the same four influences on all three points.
+          const weights = args.id === "body" ? [] : (stub.weights ?? []);
+          const data = new Uint32Array(6 + 3 * 12 + 3 + weights.length);
+          data.set([2, 3, 3, weights.length / 2, 1, 3]);
           const v = new Float32Array(data.buffer, 24, 36);
           for (const [i, x, y] of [
             [0, -0.3, 0],
             [1, 0.3, 0],
             [2, 0, 1.8],
           ])
-            v.set([x, y, 0, 0, 0, 1, 0, 0, 0, 0, i, 0], i * 12);
+            v.set(
+              [
+                x,
+                y,
+                weights.length ? 0.02 : 0,
+                0,
+                0,
+                1,
+                0,
+                0,
+                0,
+                weights.length / 2,
+                i,
+                0,
+              ],
+              i * 12,
+            );
           data.set([0, 1, 2], 42);
+          new Float32Array(data.buffer, 45 * 4).set(weights);
           return data.buffer;
         }
         default:
