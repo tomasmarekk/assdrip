@@ -78,6 +78,7 @@ import { Viewport } from "./viewport";
 import { Dialog, Inspector, Timeline, Tool, Range } from "./controls";
 import { Character, type Options } from "./character";
 import { Publish, type Collection } from "./publish";
+import { BuildReview, type BuildView } from "./build-review";
 import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
 import { PlaybackPanel } from "./playback-panel";
@@ -175,6 +176,7 @@ function App() {
   const [fittedItem, showFitResult] = useState<Piece>();
   const [imported, showImported] = useState<Piece[]>();
   const [adding, setAdding] = useState<Action>();
+  const [build, setBuild] = useState<BuildView>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
   const [transferFailure, setTransferFailure] = useState<{
@@ -416,6 +418,24 @@ function App() {
           show("workingCopy");
           return false;
         }
+      }
+      if (action.type === "stage" || action.type === "report") {
+        const response = current.result as BuildView;
+        if (response) {
+          const pending =
+            build?.kind === "pending"
+              ? build
+              : build?.kind === "mismatch"
+                ? build.pending
+                : undefined;
+          if (response.kind === "mismatch" && pending)
+            setBuild({ ...response, pending });
+          else if (response.kind === "review")
+            setBuild({ ...response, paired: !!action.expected });
+          else setBuild(response);
+          show("unreal");
+        }
+        return true;
       }
       if (action.type === "reviewMask") {
         isolate("");
@@ -2411,10 +2431,25 @@ function App() {
           }}
         />
       )}
-      {panel === "unreal" && !creating && !issue && !capturing && (
+      {panel === "unreal" && build && (
+        <BuildReview
+          build={build}
+          status={status}
+          busy={!!busy}
+          run={createAction}
+          back={() => {
+            if (build.kind === "mismatch") setBuild(build.pending);
+            else setBuild(undefined);
+            warn("");
+          }}
+        />
+      )}
+      {panel === "unreal" && !build && !creating && !issue && !capturing && (
         <Projects
           close={() => show(null)}
           key={source?.file}
+          error={error}
+          dismiss={() => warn("")}
           run={createAction}
           busy={!!busy}
           reading={busy === "index"}

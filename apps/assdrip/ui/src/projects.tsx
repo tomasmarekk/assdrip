@@ -65,6 +65,8 @@ const groups = [
   { name: "Motion", types: ["AnimSequence"], icon: Clapperboard },
 ];
 type Props = {
+  error: string;
+  dismiss: () => void;
   close: () => void;
   source?: Project;
   studio?: string | null;
@@ -77,6 +79,8 @@ type Props = {
 };
 
 export function Projects({
+  error,
+  dismiss,
   close,
   source,
   studio,
@@ -273,16 +277,20 @@ export function Projects({
     );
   if (sharing && inventory?.shareVersion && meta)
     return (
-      <Dialog title="Unreal Engine" icon={<Box />} close={() => share(false)}>
-        {status}
-        <Share
-          name={meta.name}
-          inventory={inventory}
-          busy={busy}
-          run={run}
-          back={() => share(false)}
-        />
-      </Dialog>
+      <Share
+        name={meta.name}
+        inventory={inventory}
+        busy={busy}
+        status={status}
+        run={run}
+        conflict={
+          /Different packages share the same path (.+?)\. Rename one/.exec(
+            error,
+          )?.[1]
+        }
+        dismiss={dismiss}
+        back={() => share(false)}
+      />
     );
   const clear = () => {
     selectPeople([]);

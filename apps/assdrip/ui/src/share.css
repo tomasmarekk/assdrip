@@ -1,0 +1,98 @@
+.dialog.py-dialog.py-ui:has(.sharePeople) {
+  width: min(660px, 96vw);
+}
+.dialog.py-dialog.py-ui:has(.shareItems) {
+  width: min(672px, 96vw);
+}
+.dialog.py-dialog.py-ui:has(.shareExternal) {
+  width: min(662px, 96vw);
+}
+.sharePeople,
+.shareFilter,
+.shareItems p,
+.shareExternal p {
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.shareExternal,
+.shareItems {
+  height: 20px;
+}
+.shareExternal .row,
+.shareItems .row {
+  gap: 4px;
+  flex-shrink: 0;
+}
+.shareExternal .row :is(button.py-button, button.py-icon),
+.shareItems .row button.py-button {
+  min-height: 26px;
+  height: 26px;
+}
+.shareSelection.row {
+  gap: 8px;
+  min-height: 36px;
+}
+.shareSelection.row button {
+  flex: 1;
+}
+.shareRows {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  max-height: 336px;
+  overflow: auto;
+}
+.shareRows .captureRow .assetPreview {
+  width: 36px;
+  height: 36px;
+  border-radius: 8px;
+}
+.shareRows .captureRow:is([data-selected], :hover) {
+  background: #282828;
+}
+.shareWear svg {
+  color: var(--muted);
+}
+.shareConflict {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--default);
+  border-radius: 12px;
+  min-height: 74px;
+  overflow-wrap: anywhere;
+}
+.shareConflict strong {
+  font: 500 14px/24px var(--font-sans);
+}
+.shareConflict small {
+  font: 400 13px/18px var(--font-sans);
+}
+.dialog .shareError {
+  font: 400 13px/16px var(--font-sans);
+  background: var(--py-tint-danger, #361e1e);
+}
+.dialog .shareError svg,
+.buildDetail ~ .summaryRow:has(.lucide-circle-x) :is(svg, small) {
+  color: #ff6969;
+}
+.buildDetail small {
+  white-space: pre-wrap;
+}
+.buildDetail ~ .summaryRow:has(.lucide-check) :is(svg, small) {
+  color: var(--py-status-success, #42f298);
+}
+.buildDetail ~ .summaryRow:has(.lucide-clock) :is(svg, small) {
+  color: #ffcb46;
+}
+.dialog:has(.shareRows) .py-field input {
+  font: 500 14px/20px var(--font-sans);
+}
+.shareRows .captureRow small {
+  letter-spacing: 0.03px;
+}
+.shareRows .captureRow strong {
+  font-weight: 500;
+  letter-spacing: normal;
+}

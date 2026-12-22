@@ -177,6 +177,12 @@ export function installBridge(scenario) {
             if (stub.stopped) throw Error("Import cancelled.");
             if (!args.action.quality) return { ...state, result: stub.offer };
           }
+          if (args.action.type === "browseWardrobe" && stub.other)
+            return structuredClone({ ...state, result: stub.other });
+          if (args.action.type === "stage" && stub.stageResult)
+            return structuredClone({ ...state, result: stub.stageResult });
+          if (args.action.type === "report" && stub.buildResult)
+            return structuredClone({ ...state, result: stub.buildResult });
           if (args.action.type === stub.reject) throw Error(stub.reason);
           if (
             ["publish", "exchange", "share"].includes(args.action.type) &&

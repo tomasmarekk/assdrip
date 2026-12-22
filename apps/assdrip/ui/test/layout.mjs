@@ -1,3 +1,4 @@
+import { checkShareScreens } from "./share-layout.mjs";
 import { checkExportScreens } from "./export-layout.mjs";
 import { checkProjectScreens } from "./project-layout.mjs";
 import { checkAreaScreens } from "./area-layout.mjs";
@@ -860,6 +861,7 @@ try {
     checkAreaScreens,
     checkProjectScreens,
     checkExportScreens,
+    checkShareScreens,
     checkCharacterScreens,
   ])
     await test({

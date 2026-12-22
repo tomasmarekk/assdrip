@@ -298,7 +298,7 @@ pub fn stage_test(
     project: &Path,
     slug: &str,
     additional: &[PathBuf],
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Value)> {
     let sizes = collect_sizes(s, d, additional)?;
     stage_checked(sizes, d, project, slug, false)
 }
@@ -312,7 +312,7 @@ pub(super) fn stage_wardrobe(
     opaque: bool,
 ) -> Result<PathBuf> {
     let sizes = checked_sizes(s, d, additional)?;
-    stage_checked(sizes, d, project, slug, opaque)
+    stage_checked(sizes, d, project, slug, opaque).map(|p| p.0)
 }
 
 fn stage_checked(
@@ -321,7 +321,7 @@ fn stage_checked(
     project: &Path,
     slug: &str,
     opaque: bool,
-) -> Result<PathBuf> {
+) -> Result<(PathBuf, Value)> {
     check_materials(d, opaque)?;
     if !valid_slug(slug) {
         return Err(error(
@@ -465,7 +465,9 @@ fn stage_checked(
         Err(e) => return Err(e),
     }
     fs::rename(temp, &target)?;
-    Ok(target.join("manifest.json"))
+    let file = target.join("manifest.json");
+    let pending = json!({"kind":"pending", "manifest":checked.hash, "slug":slug, "engine":meta["engine"], "build":meta["engine_build"],"path":file});
+    Ok((file, pending))
 }
 
 fn write_fabric(temp: &Path, meta: &mut Value, movement: &[u8]) -> Result<()> {
@@ -555,7 +557,7 @@ pub fn stage_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(
     let snapshot = scene
         .snapshot()
         .ok_or_else(|| error("Open an editable garment"))?;
-    let file = stage_test(
+    let (file, _) = stage_test(
         snapshot,
         &scene.edit.unwrap().draft,
         &uproject,
@@ -566,9 +568,23 @@ pub fn stage_cli(mut args: impl Iterator<Item = std::ffi::OsString>) -> Result<(
     Ok(())
 }
 
-pub fn read_report(path: &Path) -> Result<String> {
+pub(super) fn build_result(path: &Path, expected: Option<&str>) -> Result<Value> {
     let job = load_job(&path.with_file_name("manifest.json"))?;
     let result = ad_interchange::load_result(path, &job)?;
+    if let Some(expected) = expected
+        && expected != job.hash
+    {
+        return Ok(
+            json!({"kind":"mismatch","slug":result["garment_slug"],"build":result["build_id"]}),
+        );
+    }
+    Ok(json!({"kind":"review","report":result,"detail":describe_report(&result)}))
+}
+pub fn read_report(path: &Path) -> Result<String> {
+    let result = build_result(path, None)?;
+    Ok(result["detail"].as_str().unwrap_or_default().to_owned())
+}
+fn describe_report(result: &Value) -> String {
     let mut report = format!(
         "{} · revision {} · {}",
         result["garment_slug"].as_str().unwrap_or_default(),
@@ -599,7 +615,7 @@ pub fn read_report(path: &Path) -> Result<String> {
             issue["message"].as_str().unwrap_or_default()
         ));
     }
-    Ok(report)
+    report
 }
 
 pub struct Staging {
@@ -778,7 +794,7 @@ impl Staging {
             let slug = self.slug.clone();
             let sizes = self.sizes.clone();
             self.start(ui, move || {
-                let p=stage_test(s,&d,&path,&slug,&sizes)?;
+                let (p,_)=stage_test(s,&d,&path,&slug,&sizes)?;
                 let job=p.parent().unwrap().file_name().unwrap().to_string_lossy();
                 Ok(format!("Test request prepared\n{}\nChoose Tools > AssDrip > Build pending test job in your paired project. To select this specific job, run this in the UE Python console.\nimport assdrip_trial\nassdrip_trial.load_assdrip_job('{job}')",p.display()))
             });
@@ -789,6 +805,21 @@ impl Staging {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn report_checks_the_staged_manifest_even_for_the_same_garment() -> Result<()> {
+        let file =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/result.json");
+        let job = load_job(&file.with_file_name("manifest.json"))?;
+        let valid = build_result(&file, Some(&job.hash))?;
+        assert_eq!(valid["kind"], "review");
+        assert_eq!(valid["report"]["status"], "failed");
+        assert_eq!(valid["detail"], read_report(&file)?);
+        let other = build_result(&file, Some(&"0".repeat(64)))?;
+        assert_eq!(other["kind"], "mismatch");
+        assert_eq!(other["slug"], valid["report"]["garment_slug"]);
+        assert!(other.get("report").is_none());
+        Ok(())
+    }
     #[test]
     fn synthetic_trial_never_writes_to_project() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");

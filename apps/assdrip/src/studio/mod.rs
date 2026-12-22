@@ -99,6 +99,7 @@ struct Workspace {
     other: Option<(PathBuf, unreal::Inventory)>,
     engine: Option<PathBuf>,
     exported: Option<PathBuf>,
+    reviewed: Option<PathBuf>,
 }
 #[derive(Default, Clone)]
 struct Studio {
@@ -394,6 +395,7 @@ enum Action {
     },
     Report {
         path: PathBuf,
+        expected: Option<String>,
     },
 }
 fn validate_name(s: &str) -> Result<String> {
@@ -1307,6 +1309,7 @@ impl Workspace {
                     "studio" => w.profile.as_deref().and_then(creator::linked).map(|p| p.0),
                     "project" => self.project.clone(),
                     "export" => self.exported.clone(),
+                    "report" => self.reviewed.clone(),
                     _ => None,
                 }
                 .ok_or_else(|| invalid("This folder is unavailable."))?;
@@ -1324,7 +1327,7 @@ impl Workspace {
             }
             Stage { path, id, slug } => {
                 let piece = w.get(&id)?;
-                let request = export::stage_test(
+                let (_, pending) = export::stage_test(
                     piece
                         .scene
                         .snapshot()
@@ -1334,12 +1337,14 @@ impl Workspace {
                     &slug,
                     &[],
                 )?;
-                message = format!(
-                    "Ready in Unreal Editor. Choose Tools > AssDrip > Build pending test job.\n{}",
-                    request.display()
-                );
+                result = pending;
             }
-            Report { path } => message = export::read_report(&path)?,
+            Report { path, expected } => {
+                result = export::build_result(&path, expected.as_deref())?;
+                if result["kind"] == "review" {
+                    self.reviewed = Some(path);
+                }
+            }
         }
         let w = &self.wardrobe;
         let mut pieces = vec![];
