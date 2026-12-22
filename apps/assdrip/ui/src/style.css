@@ -204,6 +204,25 @@ small {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
+.assetPreview, .portrait img {
+  flex: 0 0 auto;
+  width: 52px;
+  height: 52px;
+  border-radius: 9px;
+  object-fit: contain;
+  background: var(--surface-tertiary);
+  display: grid;
+  place-items: center;
+}
+.portrait img {
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+}
+.choice .assetPreview {
+  height: 38px;
+  width: 38px;
+}
 .portrait {
   display: grid;
   place-items: center;

@@ -226,6 +226,7 @@ enum Action {
         hash: String,
         name: String,
     },
+    RefreshAppearance,
     Switch {
         hash: String,
     },
@@ -806,6 +807,17 @@ impl Workspace {
                 next.dirty = true;
                 *w = next;
             }
+            RefreshAppearance => {
+                let dir = preview::upgrade_dir(w)
+                    .ok_or_else(|| invalid("No updated appearance for this character."))?;
+                let fresh = preview::Preview::from_local(&dir)?;
+                if stop.load(Ordering::Relaxed) || preview::upgrade_dir(w).as_ref() != Some(&dir) {
+                    return Err(invalid("Appearance update cancelled."));
+                }
+                w.preview = Some(fresh);
+                w.dirty = true;
+                message = "Loaded the library appearance. Save to keep it in this wardrobe.".into();
+            }
             Switch { hash } => {
                 let (library, card) = library::lookup(&hash)?;
                 let label =
@@ -1152,7 +1164,7 @@ impl Workspace {
                     .project
                     .as_ref()
                     .ok_or_else(|| invalid("Choose a project."))?;
-                let index = unreal::scan(path, &installation, stop, |n| {
+                let index = bundle::scan_project(path, &installation, stop, |n| {
                     progress.store(n, Ordering::Relaxed)
                 })?;
                 result = serde_json::to_value(&index).map_err(invalid)?;
@@ -1167,7 +1179,7 @@ impl Workspace {
                     .as_ref()
                     .ok_or_else(|| invalid("Scan the character project first."))?;
                 share::version(engine)?;
-                let mut other = unreal::scan(&path, engine, stop, |n| {
+                let mut other = bundle::scan_project(&path, engine, stop, |n| {
                     progress.store(n, Ordering::Relaxed)
                 })?;
                 other.assets.retain(|a| a.kind == "MetaHumanWardrobeItem");
@@ -1322,9 +1334,9 @@ impl Workspace {
         };
         let cards=library::cards()?.into_iter().map(|(library,card)|{
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
-            json!({"hash":card.hash,"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
+            json!({"hash":card.hash,"thumbnail":meta.as_ref().and_then(|m|m["thumbnail"].as_str()),"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
         }).collect::<Vec<_>>();
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"arms":bind_pose::arms(&p.rig),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"canConnect":reconnect::source_asset(p).is_some(),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"project":creator::linked(p).map(|p|p.0)}));
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"arms":bind_pose::arms(&p.rig),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"canConnect":reconnect::source_asset(p).is_some(),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"hair":preview::has_hair(w,p),"canRefreshAppearance":preview::upgrade_dir(w).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"profile":profile,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w)}),
@@ -1378,6 +1390,14 @@ fn progress(state: tauri::State<'_, Studio>) -> Value {
     json!({"stage":*stage,"count":task.count.load(Ordering::Relaxed)})
 }
 fn payload(w: &Wardrobe, id: &str, image: Option<usize>) -> Result<Vec<u8>> {
+    if id == "groom" && image.is_none() {
+        return preview::groom(
+            w,
+            w.profile
+                .as_deref()
+                .ok_or_else(|| invalid("No body selected."))?,
+        );
+    }
     if id == "body" || id == "animation" {
         let p = w
             .profile

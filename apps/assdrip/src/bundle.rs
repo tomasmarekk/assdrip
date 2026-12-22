@@ -90,7 +90,7 @@ impl Package {
                 && modules["Modules"]["AssDripEditor"] == DLL
                 && desc["Modules"][0]["Type"] == "Editor"
                 && desc["Modules"][0]["Name"] == "AssDripEditor"
-                && desc["VersionName"] == "1.3.5"
+                && desc["VersionName"] == "1.3.6"
                 && desc["EngineVersion"] == m["engine"],
             "Mismatched UE plugin, engine version or module build ID",
         )?;
@@ -316,6 +316,32 @@ fn check_plugin_files(plugins: &Path, package: &Package) -> Result<bool> {
     )?;
     Ok(same)
 }
+pub(super) fn scan_project(
+    path: &Path,
+    installation: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+    progress: impl Fn(usize),
+) -> Result<ad_project::unreal::Inventory> {
+    use ad_project::unreal;
+    let package = location().and_then(|base| Package::verify(&base));
+    if let Ok(package) = package
+        && package.check_installation(installation).is_ok()
+    {
+        return unreal::scan_with_thumbnails(path, installation, stop, progress, |folder| {
+            for (relative, bytes) in &package.files {
+                if relative.starts_with("Content/") {
+                    continue;
+                }
+                let dest = folder.join(relative);
+                fs::create_dir_all(dest.parent().unwrap())?;
+                fs::File::create_new(dest)?.write_all(bytes)?;
+            }
+            Ok(())
+        });
+    }
+    unreal::scan(path, installation, stop, progress)
+}
+
 pub fn compatible(installation: &Path) -> bool {
     location()
         .and_then(|path| Package::verify(&path))
@@ -391,7 +417,7 @@ mod tests {
         let project = root.join("Wardrobe");
         let mut files = json!({});
         let modules = json!({"BuildId":"123","Modules":{"AssDripEditor":DLL}}).to_string();
-        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.5","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
+        let descriptor=json!({"EngineVersion":"5.9.0","VersionName":"1.3.6","Modules":[{"Name":"AssDripEditor","Type":"Editor"}]}).to_string();
         for name in PLUGIN
             .lines()
             .map(|name| format!("AssDripEditor/{name}"))

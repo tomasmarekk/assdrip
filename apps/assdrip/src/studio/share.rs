@@ -176,6 +176,7 @@ mod tests {
                 .into_iter()
                 .enumerate()
                 .map(|(i, kind)| unreal::Asset {
+                    thumbnail: None,
                     kind: kind.into(),
                     name: i.to_string(),
                     path: format!("/Game/{i}"),

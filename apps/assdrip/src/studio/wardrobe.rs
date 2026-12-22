@@ -1172,6 +1172,16 @@ mod tests {
         let body_file = w.save(Some(&dir.path().join("body")), &stop)?;
         let mut layers = Wardrobe::open(&body_file)?;
         assert_eq!(payload(&layers, "body", Some(2))?[8], 2);
+        assert!(payload(&layers, "groom", None)?.is_empty());
+        let mut hair = b"ADG1\0\0".to_vec();
+        hair.extend_from_slice(&25u32.to_le_bytes());
+        hair.extend_from_slice(&[0; 12]);
+        hair.push(2);
+        hair.extend_from_slice(&[0; 24]);
+        std::fs::write(dir.path().join("groom.adg"), &hair)?;
+        let current = preview::Preview::from_local(dir.path())?;
+        assert_ne!(current.key, layers.preview.as_ref().unwrap().key);
+        layers.preview = Some(current);
         for _ in 0..2 {
             layers.add(Scene::import(&vest(), layers.profile.clone())?)?;
             layers.pieces.last_mut().unwrap().visible = true;
@@ -1184,6 +1194,7 @@ mod tests {
         assert_eq!(doc["format"], "assdrip.wardrobe/3");
         let out = Wardrobe::open(&file)?;
         assert_eq!(out.outfits, layers.outfits);
+        assert_eq!(payload(&out, "groom", None)?, hair);
         assert_eq!(out.pieces.len(), 2);
         for i in 0..3 {
             assert_eq!(
@@ -1200,6 +1211,9 @@ mod tests {
         assert!(
             preview::Preview::load(&root, &bad["preview"], w.profile.as_ref().unwrap()).is_err()
         );
+        std::fs::write(root.join("groom.adg"), b"broken")?;
+        assert!(Wardrobe::open(&file).is_err());
+        std::fs::write(root.join("groom.adg"), &hair)?;
         std::fs::write(root.join("face.png"), "broken")?;
         assert!(Wardrobe::open(&file).is_err());
         assert_eq!(payload(&out, "body", Some(0))?[8], 0);

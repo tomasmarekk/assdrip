@@ -79,6 +79,8 @@ pub fn capture_help(project: &Path) -> String {
 }
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Asset {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumbnail: Option<String>,
     pub kind: String,
     pub name: String,
     pub path: String,
@@ -205,6 +207,24 @@ pub fn scan(
     Ok(run_index(path, installation, stop, progress, Request::Scan)?.0)
 }
 
+/// Only the desktop's verified editor adapter may be installed here. Never load project plugins.
+pub fn scan_with_thumbnails(
+    path: &Path,
+    installation: &Path,
+    stop: &AtomicBool,
+    progress: impl Fn(usize),
+    install: impl Fn(&Path) -> Result<()>,
+) -> Result<Inventory> {
+    Ok(run_index(
+        path,
+        installation,
+        stop,
+        progress,
+        Request::Thumbnails(&install),
+    )?
+    .0)
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct Garment {
     pub path: String,
@@ -290,6 +310,7 @@ pub const DEPENDENCIES: &str = include_str!("dependencies.py");
 enum Request<'a> {
     Collect(&'a [String]),
     Scan,
+    Thumbnails(&'a dyn Fn(&Path) -> Result<()>),
     Garments(&'a [String]),
     Reference(&'a str, Option<&'a str>),
 }
@@ -354,6 +375,10 @@ fn run_index(
         .is_file()
     {
         plugins.push(json!({"Name":"MetaHumanCharacter","Enabled":true}));
+    }
+    if let Request::Thumbnails(install) = request {
+        install(&root.join("Plugins/AssDripEditor"))?;
+        plugins.push(json!({"Name":"AssDripEditor","Enabled":true}));
     }
     if let Request::Collect(items) = request {
         crate::create(

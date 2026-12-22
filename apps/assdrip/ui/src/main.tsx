@@ -135,6 +135,7 @@ function App() {
   const [body, reveal] = useState(true),
     [grid, toggleGrid] = useState(false),
     [wire, toggleWire] = useState(false),
+    [hair, showHair] = useState(true),
     [light, expose] = useState(2.2),
     [settings, adjust] = useState(false);
   const [view, setView] = useState<Viewport>();
@@ -395,6 +396,7 @@ function App() {
           "open",
           "add",
           "reconnect",
+          "refreshAppearance",
           "switch",
           "motion",
           "garments",
@@ -592,8 +594,8 @@ function App() {
     };
   }, []);
   useEffect(() => {
-    view?.settings(body, grid, wire, light);
-  }, [body, grid, wire, light, view]);
+    view?.settings(body, grid, wire, light, hair);
+  }, [body, grid, wire, light, hair, view]);
   useEffect(() => {
     if (!busy || quickAction(busy)) return;
     let alive = true;
@@ -681,6 +683,7 @@ function App() {
     </>
   );
   const cards = data?.cards ?? [];
+  const portrait = cards.find((c) => c.hash === data?.profile?.hash)?.thumbnail;
   const reference = cards.find(
     (card) => card.hash === data?.profile?.hash,
   )?.reference;
@@ -851,7 +854,11 @@ function App() {
                 onPress={() => show("body")}
               >
                 <div className="portrait">
-                  <UserRound />
+                  {portrait ? (
+                    <img src={"data:image/png;base64," + portrait} alt="" />
+                  ) : (
+                    <UserRound />
+                  )}
                 </div>
                 <div className="grow">
                   <strong>{data?.profile ? title : "Choose a body"}</strong>
@@ -869,6 +876,19 @@ function App() {
                   <UserRound />
                   {bodyLabel}
                 </span>
+                {data?.profile?.hair && (
+                  <Tool
+                    label={
+                      hair
+                        ? "Hide hair and facial hair"
+                        : "Show hair and facial hair"
+                    }
+                    active={hair}
+                    onPress={() => showHair(!hair)}
+                  >
+                    <UserRound />
+                  </Tool>
+                )}
                 <Tool
                   label={body ? "Hide body" : "Show body"}
                   onPress={() => reveal(!body)}
@@ -1718,6 +1738,22 @@ function App() {
                 <Plus />
                 Create from Unreal presets
               </Button>
+              {panel === "body" && data?.profile?.canRefreshAppearance && (
+                <div className="stack">
+                  <small>
+                    This wardrobe has an older preview. Update skin and hair
+                    from this character’s library entry. Clothes and motion stay
+                    in place.
+                  </small>
+                  <Button
+                    size="sm"
+                    isDisabled={!!busy}
+                    onPress={() => void run({ type: "refreshAppearance" })}
+                  >
+                    Use library appearance
+                  </Button>
+                </div>
+              )}
               {cards.length > 0 && <h3>My characters</h3>}
               {cards.map((card) => (
                 <Button
@@ -1744,7 +1780,16 @@ function App() {
                     )
                   }
                 >
-                  <UserRound />
+                  {card.thumbnail ? (
+                    <img
+                      className="assetPreview"
+                      alt=""
+                      loading="lazy"
+                      src={"data:image/png;base64," + card.thumbnail}
+                    />
+                  ) : (
+                    <UserRound />
+                  )}
                   <strong>{card.name}</strong>
                   <small>
                     {card.height_cm.toFixed(1)} cm ·{" "}

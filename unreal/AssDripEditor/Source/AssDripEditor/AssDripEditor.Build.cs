@@ -10,7 +10,7 @@ public class AssDripEditor : ModuleRules
             "MetaHumanCharacter", "MetaHumanCharacterEditor", "MetaHumanCoreTechLib",
             "ChaosClothAsset", "ChaosClothAssetEngine", "ChaosClothAssetDataflowNodes", "DataflowNodes",
             "DataflowEngine", "DataflowCore", "GeometryCollectionEngine", "Chaos", "RenderCore", "PhysicsUtilities", "PhysicsCore", "ChaosCloth",
-            "AnimationCore", "AssetRegistry", "Json", "RHI", "MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "UnrealEd"
+            "HairStrandsCore", "AnimationCore", "AssetRegistry", "Json", "RHI", "MeshDescription", "StaticMeshDescription", "SkeletalMeshDescription", "UnrealEd"
         });
     }
 }

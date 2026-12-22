@@ -1,4 +1,5 @@
 import * as T from "three";
+import { readGroom } from "./groom";
 import { detailView } from "./detail";
 import { invoke } from "@tauri-apps/api/core";
 import { LiveFit, contactShader } from "./live-fit";
@@ -75,6 +76,7 @@ const skinShader = `
 function tint(
   verts: Float32Array,
   maps: T.DataTexture[],
+  gamma: T.Vector2,
   height: number,
   bottom: number,
 ) {
@@ -96,9 +98,10 @@ function tint(
       data![i + 2] / 255,
       T.SRGBColorSpace,
     );
-    sums[tile].x += color.r;
-    sums[tile].y += color.g;
-    sums[tile].z += color.b;
+    const exponent = gamma.getComponent(tile);
+    sums[tile].x += color.r ** exponent;
+    sums[tile].y += color.g ** exponent;
+    sums[tile].z += color.b ** exponent;
     n[tile]++;
   }
   if (Math.min(...n) < 20 || sums[1].lengthSq() === 0)
@@ -223,7 +226,7 @@ function skin(
         // Keep a compact base layer under tops and a continuous neckline in the fitting pose.
         float straps = min(min(torso-.751,.861-torso),.011-abs(center-.056));
         float tank = min(min(torso-.636,.772+.015*smoothstep(.02,.055,center)-torso),.08-center);
-        float dist = max(shorts,covered?top:max(tank,straps));
+        float dist = max(shorts,showTop ? (covered?top:max(tank,straps)) : -1.);
         float aa = max(fwidth(dist),.0001);
         vec3 fabric=mix(vec3(.033,.039,.049),vec3(.09,.1,.11),1.-smoothstep(.0,.002,dist));
         diffuseColor.rgb=mix(diffuseColor.rgb,fabric,smoothstep(-aa,aa,dist));
@@ -235,6 +238,7 @@ function skin(
         shader.uniforms.bodyMap = { value: body };
         shader.uniforms.underlay = { value: mask };
         shader.uniforms.bodyTint = { value: m.userData.tint };
+        shader.uniforms.canvasGamma = { value: m.userData.gamma };
         shader.vertexShader =
           "varying vec2 tileUV;\n" +
           shader.vertexShader.replace(
@@ -244,6 +248,7 @@ function skin(
         shader.fragmentShader =
           `
           varying vec2 tileUV;
+          uniform vec2 canvasGamma;
           uniform sampler2D faceMap;
           uniform sampler2D bodyMap;
           uniform sampler2D underlay;
@@ -253,20 +258,21 @@ function skin(
             "#include <color_fragment>",
             `
           #include <color_fragment>
-          vec3 tile=texture2D(bodyMap,tileUV).rgb*bodyTint;
-          vec3 head=texture2D(faceMap,tileUV).rgb;
+          vec3 tile=pow(texture2D(bodyMap,tileUV).rgb,vec3(canvasGamma.y))*bodyTint;
+          vec3 head=pow(texture2D(faceMap,tileUV).rgb,vec3(canvasGamma.x));
           diffuseColor.rgb=mix(head,tile,step(1.,tileUV.x));
           vec3 mask=texture2D(underlay,tileUV).rgb*step(1.,tileUV.x);
-          float cloth=max(covered?0.:mask.r,mask.g);
+          float cloth=max(covered||!showTop?0.:mask.r,mask.g);
           diffuseColor.rgb=mix(diffuseColor.rgb,vec3(.033,.039,.049),cloth);
         `,
           );
       }
+      shader.uniforms.showTop = { value: m.userData.showTop ?? true };
       shader.uniforms.covered = pose.covered;
       shader.uniforms.bottom = { value: m.userData.bottom };
       shader.uniforms.height = { value: m.userData.height };
       shader.fragmentShader =
-        "uniform bool covered; uniform float bottom; uniform float height;\n" +
+        "uniform bool showTop; uniform bool covered; uniform float bottom; uniform float height;\n" +
         shader.fragmentShader;
     }
   };
@@ -377,6 +383,15 @@ export async function makeMesh(
       textures.set(key, previous?.get(key) ?? (await colorMap(id, i, srgb)));
     return textures.get(key)!;
   };
+  const groom =
+    !piece && textured
+      ? await buffer("groom")
+          .then((data) => readGroom(data, pose, boneNames ?? []))
+          .catch((error) => {
+            console.warn("Hair preview unavailable", error);
+            return undefined;
+          })
+      : undefined;
   const materials: T.MeshStandardMaterial[] = [];
   const highlight = { value: 0 };
   const live = piece ? new LiveFit() : undefined;
@@ -404,13 +419,16 @@ export async function makeMesh(
           load(1, true),
           load(2),
         ]);
+        m.userData.gamma = groom?.gamma ?? new T.Vector2(1, 1);
         m.userData.tint = tint(
           verts,
           tiles,
+          m.userData.gamma,
           m.userData.height,
           m.userData.bottom,
         );
         m.userData.tiles = tiles;
+        m.userData.showTop = groom?.top;
       } catch (error) {
         console.warn("Using neutral preview", error);
       }
@@ -432,6 +450,7 @@ export async function makeMesh(
   if (plan) detail.select(plan);
   const mesh = new T.Mesh(geometry, materials);
   mesh.name = id;
+  if (groom?.mesh) mesh.add(groom.mesh);
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   mesh.frustumCulled = false;
@@ -448,6 +467,7 @@ export async function makeMesh(
   skin(pick, pose, weights, false, !!movement, undefined, live);
   const contacts = piece ? undefined : bodyContacts(verts, table);
   let bytes =
+    (groom?.bytes ?? 0) +
     (contacts?.bytes ?? 0) +
     data.byteLength +
     (plan ? plan.byteLength + indices.byteLength : 0) +
@@ -458,6 +478,7 @@ export async function makeMesh(
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
     mesh,
+    hair: groom?.mesh,
     detail,
     sourceMaterials: materials,
     pick,
@@ -520,6 +541,7 @@ export async function makeMesh(
     bytes,
     textures,
     dispose(keep?: ReadonlyMap<string, T.DataTexture>) {
+      groom?.dispose?.();
       mesh.removeFromParent();
       geometry.dispose();
       weights.dispose();

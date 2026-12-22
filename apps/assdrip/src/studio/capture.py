@@ -3,6 +3,7 @@ import json
 from pathlib import Path
 import re
 import traceback
+import struct
 import unreal
 import assdrip_bodies as bodies
 import assdrip_bridge as bridge
@@ -16,7 +17,8 @@ WALK = "/MetaHumanCharacter/Optional/Animation/UEFNAnimPreset/Locomotion/AS_MH_N
 def texture(target, tex):
     # Creator edits the face in GPU memory. TextureExporterPNG may return true
     # without writing anything when a transient texture has no source art.
-    if tex.get_path_name().startswith("/Engine/Transient."):
+    transient = tex.get_path_name().startswith("/Engine/Transient.")
+    if transient:
         lib = unreal.RenderingLibrary
         world = unreal.get_editor_subsystem(unreal.UnrealEditorSubsystem).get_editor_world()
         size = min(2048, tex.blueprint_get_size_x())
@@ -41,11 +43,50 @@ def texture(target, tex):
         task.replace_identical = False
         task.exporter = unreal.TextureExporterPNG()
         unreal.Exporter.run_asset_export_task(task)
+    # An async compilation proxy can be a valid, tiny white PNG.
     if not target.is_file() or target.stat().st_size < 128:
         raise RuntimeError("Could not read " + target.stem + " from the preview materials")
+    png = target.read_bytes()
+    # UE 5.9 can serialize the allocation past the final PNG chunk.
+    end = b"\0\0\0\0IEND\xaeB\x60\x82"
+    offset = png.find(end)
+    if offset < 24 or min(struct.unpack(">II", png[16:24])) < 256:
+        target.unlink()
+        raise RuntimeError("Could not read " + target.stem + " from the preview materials")
+    if offset + len(end) != len(png):
+        target.write_bytes(png[:offset + len(end)])
+    return transient
 
 
-def appearance(source, key):
+def grooming(assembled, flags, warnings):
+    # ADG1 is a viewport attachment, separate from the fitted mesh and its rig.
+    data = bytearray(b"ADG1" + bytes([flags]))
+    for slot, (name, budget) in enumerate((
+        ("hair", 18000), ("eyebrows", 3500), ("eyelashes", 1500),
+        ("beard", 10000), ("mustache", 3500)
+    )):
+        group = getattr(assembled, name)
+        if not group.binding:
+            continue
+        try:
+            strands = bytes(unreal.AssDripCapture.preview_strands(group.binding, budget))
+            if not strands:
+                raise RuntimeError("no editable strands on this binding")
+            materials = group.override_materials
+            material = materials.get("MI_Hair") or next(iter(materials.values()), None)
+            pigment = (0.8, 0.25, 0.0)
+            if isinstance(material, unreal.MaterialInstanceDynamic):
+                pigment = tuple(max(0., min(1., material.get_scalar_parameter_value(key)))
+                                for key in ("hairMelanin", "hairRedness", "hairGrey"))
+            data.extend(struct.pack("<BIfff", slot, len(strands), *pigment))
+            data.extend(strands)
+        except Exception as exc:
+            warnings.append("Could not preview " + name + " (" + str(exc) + ").")
+            unreal.log_warning(traceback.format_exc())
+    return data
+
+
+def appearance(source, key, warnings):
     obj = unreal.load_asset(source["working"])
     if not SUB.try_add_object_to_edit(obj):
         raise RuntimeError("Could not open the preview materials")
@@ -56,9 +97,15 @@ def appearance(source, key):
         body = assembled.body_mesh.get_editor_property("materials")[0].material_interface
         stage = ROOT / "Saved" / "Preview" / key
         stage.mkdir(parents=True)
-        texture(stage / "face.png", face.get_texture_parameter_value("Basecolor"))
-        texture(stage / "body.png", body.get_texture_parameter_value("Basecolor"))
+        # The sRGB canvas adds display gamma before sRGB storage. Flag each
+        # blit independently so direct source PNGs keep their original transfer.
+        flags = int(obj.skin_settings.skin.show_top_underwear)
+        if texture(stage / "face.png", face.get_texture_parameter_value("Basecolor")):
+            flags |= 2
+        if texture(stage / "body.png", body.get_texture_parameter_value("Basecolor")):
+            flags |= 4
         texture(stage / "mask.png", body.get_texture_parameter_value("Underwear_Mask"))
+        (stage / "groom.adg").write_bytes(grooming(assembled, flags, warnings))
     finally:
         SUB.remove_object_to_edit(obj)
 
@@ -113,7 +160,7 @@ def capture(request):
         warnings.append("Reference body for fitting and motion. Native export needs a MetaHuman Character.")
     else:
         try:
-            appearance(source, bridge._ref(profile)["sha256"])
+            appearance(source, bridge._ref(profile)["sha256"], warnings)
         except Exception as e:
             warnings.append("Using neutral preview materials. " + str(e))
             unreal.log_warning(traceback.format_exc())
@@ -137,6 +184,8 @@ def main():
     report = script.with_suffix(".json")
     if script.parent != ROOT or not match or report.exists():
         raise RuntimeError("Unexpected capture request")
+    # This process owns one private capture. Finish texture builds before sampling the MIDs.
+    unreal.SystemLibrary.execute_console_command(None, "Editor.AsyncTextureCompilation 0")
     entry = request["characters"][int(match[1])]
     try:
         response = capture(entry)

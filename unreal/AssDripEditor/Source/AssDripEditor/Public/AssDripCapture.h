@@ -4,6 +4,8 @@
 #include "Kismet/BlueprintFunctionLibrary.h"
 #include "AssDripCapture.generated.h"
 
+class UGroomBindingAsset;
+struct FAssetData;
 class UStaticMesh;
 class USkeletalMesh;
 class USkeleton;
@@ -17,6 +19,14 @@ class ASSDRIPEDITOR_API UAssDripCapture : public UBlueprintFunctionLibrary
     GENERATED_BODY()
 
 public:
+    /** Return the editor's saved package thumbnail without instantiating the asset. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static FString PackageThumbnail(const FAssetData& Asset);
+
+    /** Return a bounded, head-bound strand preview. No source assets are changed. */
+    UFUNCTION(BlueprintCallable, Category = "AssDrip")
+    static TArray<uint8> PreviewStrands(UGroomBindingAsset* Binding, int32 Budget);
+
     /** Read a transient editor preview without creating a skeletal mesh or saving the character. */
     UFUNCTION(BlueprintCallable, Category = "AssDrip")
     static FString PreviewBody(UMetaHumanCharacter* Character);

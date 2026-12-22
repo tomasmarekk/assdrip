@@ -129,6 +129,7 @@ export class Viewport {
   private disposed = false;
   private visibility = true;
   private wire = false;
+  private hair = true;
   private generation = 0;
   private thumbnails = new WeakMap<
     T.BufferGeometry,
@@ -596,6 +597,7 @@ export class Viewport {
             .array.set(old.getAttribute("stackOffset").array);
       }
       before?.dispose(next.textures);
+      if (next.hair) next.hair.visible = this.hair;
       next.mesh.visible = opening ? false : (p?.visible ?? this.visibility);
       next.mesh.material.forEach((m) => (m.wireframe = this.wire));
       this.layers.set(id, {
@@ -707,11 +709,19 @@ export class Viewport {
     this.controls.update();
     this.draw = true;
   }
-  settings(body: boolean, grid: boolean, wire: boolean, light: number) {
+  settings(
+    body: boolean,
+    grid: boolean,
+    wire: boolean,
+    light: number,
+    hair = true,
+  ) {
+    this.hair = hair;
     this.visibility = body;
     this.wire = wire;
     const person = this.layers.get("body");
     if (person) person.mesh.visible = body;
+    if (person?.hair) person.hair.visible = hair;
     this.grid.visible = grid;
     this.light.intensity = light;
     this.layers.forEach((l) =>

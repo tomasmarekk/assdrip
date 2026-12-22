@@ -57,6 +57,8 @@ export type Clip = {
 };
 export type Profile = {
   skin: boolean;
+  hair?: boolean;
+  canRefreshAppearance?: boolean;
   canConnect: boolean;
   project: string | null;
   hash: string;
@@ -67,6 +69,7 @@ export type Profile = {
   faces: number;
 };
 export type Card = {
+  thumbnail?: string | null;
   studio: boolean;
   reference: boolean;
   name: string;
@@ -108,7 +111,12 @@ export type Project = {
   captures: Capture[];
   notes: string[];
 };
-export type Asset = { name: string; path: string; kind: string };
+export type Asset = {
+  thumbnail?: string;
+  name: string;
+  path: string;
+  kind: string;
+};
 export type Inventory = {
   shareVersion: string | null;
   other?: { file: string; assets: Asset[] };

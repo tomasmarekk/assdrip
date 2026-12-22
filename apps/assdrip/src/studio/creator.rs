@@ -167,6 +167,12 @@ pub(super) fn launch(
     let editor = unreal::engine_dir(installation).join("Binaries/Win64/UnrealEditor.exe");
     check_entry(&editor)?;
     let mut command = Command::new(editor);
+    command.arg(project);
+    // Offscreen Creator has no streaming camera. Without this the full-size
+    // render target is just an upscaled low mip. Limit this to character capture.
+    if script.starts_with("capture_") {
+        command.arg("-NoTextureStreaming");
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -174,7 +180,6 @@ pub(super) fn launch(
     }
     let child = command
         .current_dir(root)
-        .arg(project)
         .args([
             "-unattended",
             "-RenderOffscreen",
@@ -421,9 +426,17 @@ pub(super) fn capture(
             .find(|c| c.hash == found.profile_hash)
             .ok_or_else(|| invalid("Body registration failed."))?;
         if response["working"].is_string() {
+            let thumbnail = source
+                .and_then(|(_, index)| {
+                    index
+                        .assets
+                        .iter()
+                        .find(|a| Some(&a.path) == request.asset.as_ref())
+                })
+                .and_then(|a| a.thumbnail.as_deref());
             write_json(
                 &library.join(&card.hash).join("studio.json"),
-                &json!({"studio":root.file_name().unwrap().to_string_lossy(),"installation":installation,"body":card.body_hash,"label":request.name}),
+                &json!({"studio":root.file_name().unwrap().to_string_lossy(),"installation":installation,"body":card.body_hash,"label":request.name,"thumbnail":thumbnail}),
             )?;
         }
         if active.is_none() {
@@ -787,6 +800,7 @@ mod tests {
             ("SkeletalMesh", "/Game/Mesh"),
         ]
         .map(|(kind, path)| unreal::Asset {
+            thumbnail: None,
             kind: kind.into(),
             path: path.into(),
             name: path.into(),
@@ -829,6 +843,7 @@ mod tests {
             count: 2,
             assets: ["A", "B"]
                 .map(|n| unreal::Asset {
+                    thumbnail: None,
                     kind: "MetaHumanCharacter".into(),
                     path: format!("/Game/{n}"),
                     name: n.into(),

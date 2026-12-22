@@ -1,5 +1,5 @@
 import { countLabel, visibleSelection } from "./selection";
-import { AssetCheckbox } from "./asset-checkbox";
+import { AssetCheckbox, AssetPreview } from "./asset-checkbox";
 import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
 import { useEffect, useState } from "react";
 import { Share } from "./share";
@@ -517,6 +517,7 @@ export function Projects({
                     <div className="row asset" key={a.path}>
                       {selectable ? (
                         <AssetCheckbox
+                          asset={a}
                           name={a.name}
                           detail={person ? a.path : a.kind + " · " + a.path}
                           disabled={busy}
@@ -531,7 +532,11 @@ export function Projects({
                         />
                       ) : (
                         <>
-                          <Icon />
+                          {a.kind === "AnimSequence" ? (
+                            <Icon />
+                          ) : (
+                            <AssetPreview asset={a} />
+                          )}
                           <div>
                             <strong>{a.name}</strong>
                             <small>

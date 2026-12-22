@@ -11,6 +11,8 @@ registry = unreal.AssetRegistryHelpers.get_asset_registry()
 registry.scan_paths_synchronous(["/Game"], True)
 assets = registry.get_assets_by_path("/Game", recursive=True)
 rows = []
+thumbnail = getattr(getattr(unreal, "AssDripCapture", None), "package_thumbnail", None)
+remaining = 64 << 20
 for item in assets:
     path = str(item.package_name)
     if not path.startswith("/Game/"):
@@ -20,7 +22,13 @@ for item in assets:
     if kind in {"MetaHumanCharacter", "MetaHumanWardrobeItem", "MetaHumanCharacterPalette",
                 "MetaHumanCollection", "ChaosClothAsset", "ChaosOutfitAsset", "ClothingAssetCommon",
                 "SkeletalMesh", "StaticMesh", "Blueprint", "AnimSequence", "GroomAsset"}:
-        rows.append(dict(kind=kind, path=path, name=str(item.asset_name)))
+        row = dict(kind=kind, path=path, name=str(item.asset_name))
+        if thumbnail and kind != "AnimSequence" and remaining > 0:
+            image = thumbnail(item)
+            if image and len(image) <= min(remaining, 80 << 10):
+                row["thumbnail"] = image
+                remaining -= len(image)
+        rows.append(row)
 with (project / "index.json").open("x", encoding="utf-8") as file:
     json.dump(dict(engine=unreal.SystemLibrary.get_engine_version(),
                    count=len(assets), assets=sorted(rows, key=lambda a: a["path"])), file)

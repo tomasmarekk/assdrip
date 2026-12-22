@@ -16,6 +16,14 @@ This local preview includes the native desktop app and its matching Unreal Edito
 
 For a large collection, position each piece first. **Transfer missing weights** uses an 85 mm search distance for every unweighted layer. If one transfer fails, none of the new weights are applied. Previously weighted pieces stay unchanged. Adjust individual layers in the Inspector if a piece needs a different range.
 
+## Character appearance and asset previews
+
+When you browse a project with the matching UE 5.9 adapter, Studio shows the saved Content Browser thumbnails for characters, wardrobe items and meshes. For meshes and grooms without usable images it tries to draw the source geometry. Entries without an image use a type icon. Animation rows stay compact.
+
+Import an editable **MetaHuman Character** to bring its skin and bound grooms into the viewport. The button next to body visibility toggles hair, eyebrows, eyelashes and facial hair for fitting. The sampled strands move with the head. They are preview data and are saved with the wardrobe. They do not become part of your garment or its export. The preview uses Creator materials with studio lighting. Material overrides in game Blueprints, strand simulation and hair dye effects can look different in Unreal. A standalone skeletal mesh supplies a reference body without Creator appearance.
+
+Older saved wardrobes keep the preview they were saved with. Open the character menu and choose **Use library appearance** to update skin and hair without changing the outfit or its motion. This option is available for a legacy preview when the library holds a new capture of that exact profile. Otherwise import the editable character again and select it from **My characters**. Keep the original wardrobe until you have checked the fit and saved a new copy.
+
 ## Large imports
 
 Add a static GLB or glTF as usual. Studio reads Meshopt compression and quantized attributes locally. Older specular/glossiness materials use an approximation based on their diffuse color and gloss. Review highlights before exporting.

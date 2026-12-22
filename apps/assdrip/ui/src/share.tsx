@@ -62,6 +62,7 @@ function Picker({
         {found.map((a) => (
           <div className="asset" key={a.path}>
             <AssetCheckbox
+              asset={a}
               name={a.name}
               detail={a.path}
               disabled={busy}
