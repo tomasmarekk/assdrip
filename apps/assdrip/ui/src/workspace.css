@@ -2526,13 +2526,13 @@
 .editor .dock .playbackControls p {
   font: 400 13px/20px var(--font-sans);
 }
-:is(.playbackControls, .meshDetail) .layerAmount {
+:is(.playbackControls, .meshDetail, .necklinePanel) .layerAmount {
   height: 52px;
 }
-:is(.playbackControls, .meshDetail) .layerAmount .row {
+:is(.playbackControls, .meshDetail, .necklinePanel) .layerAmount .row {
   height: 28px;
 }
-:is(.playbackControls, .meshDetail) .layerAmount .py-thumb {
+:is(.playbackControls, .meshDetail, .necklinePanel) .layerAmount .py-thumb {
   width: 12px;
   height: 12px;
 }
@@ -3036,12 +3036,25 @@
   width: 14px;
   height: 14px;
 }
+.panelScroll.necklinePanel {
+  gap: 12px;
+}
+.necklinePanel > .equal {
+  min-height: 36px;
+  gap: 8px;
+}
+.necklinePanel > .py-choice {
+  min-height: 32px;
+  gap: 10px;
+}
+.necklinePanel h3,
 .fitting .directionTitle {
   line-height: 24px;
 }
 .py-ui .fitting .fitTurns {
   grid-template-columns: repeat(5, minmax(0, 1fr));
 }
+.py-ui .necklinePanel .fitEase,
 .py-ui .fitting :is(.fitTurns, .limbPlacement) {
   gap: 2px;
   margin: 0;
@@ -3049,6 +3062,7 @@
   border: none;
   border-radius: 10px;
 }
+.py-ui .necklinePanel .fitEase .py-button[data-size="s"],
 .py-ui :is(.fitTurns, .limbPlacement) .py-button[data-size="s"] {
   height: 28px;
   min-height: 28px;
@@ -3129,4 +3143,11 @@
 }
 .meshChoice svg {
   color: var(--muted);
+}
+
+.necklinePanel .fitEase .py-button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.dock .necklinePanel p {
+  font: 400 13px/20px var(--font-sans);
 }

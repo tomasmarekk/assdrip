@@ -156,4 +156,60 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
     ".fitTurns": [490, 36],
     ".fitTurns + .py-choice": [538, 32],
   });
+
+  page = await open({
+    name: "Sample",
+    pieces: [
+      {
+        name: "Gothic dress",
+        fit: true,
+        weighted: true,
+        neckline: true,
+        clearance: 8,
+      },
+    ],
+    profile,
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  const openDress = () =>
+    page.getByText("Collar & straps", { exact: true }).click();
+  await openDress();
+  await click("Side detail");
+  await click("Front detail");
+  await page.mouse.move(900, 600);
+  await measure("12.13", {
+    ".panelHeading .tileIcon": [1124, 82, 36, 36],
+    ".necklinePanel .fitMethod": [1124, 153, 296, 36],
+    ".necklinePanel .equal button:first-child": [1124, 203, 144, 32],
+    ".necklinePanel .equal button:last-child": [1276, 203, 144, 32],
+    ".necklinePanel .layerAmount": [1124, 249, 296, 52],
+    ".necklinePanel .py-choice": [1124, 313, 296, 32],
+    ".necklinePanel h3": [1124, 357, 296, 24],
+    ".necklinePanel h3 + .fitEase": [1124, 393, 296, 36],
+    ".necklinePanel > button": [1124, 441, 296, 32],
+    ".necklinePanel p": [1124, 485, 296, 40],
+    ".panelFooter button:first-child": [1124, 746, 296, 36],
+  });
+  await capture("12.13");
+  await click("General");
+  await openDress();
+  await toggle("Auto-place at shoulders");
+  assert(await button("Refit neckline").isDisabled());
+  await click("Cancel");
+  await openDress();
+  const slider = page.getByRole("slider", { name: "Strap spacing" });
+  assert.equal(await slider.inputValue(), "40");
+  await slider.press("ArrowRight");
+  await click("Fitted");
+  await click("Fit to body");
+  await page.waitForFunction(() =>
+    window.actions.some((a) => a.type === "neckline"),
+  );
+  const edit = await page.evaluate(() =>
+    window.actions.find((a) => a.type === "neckline"),
+  );
+  assert.equal(edit.offset, 0.2);
+  assert.equal(edit.ease, 3);
 }

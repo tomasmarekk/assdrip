@@ -322,6 +322,7 @@ enum Action {
         automatic: bool,
     },
     Neckline {
+        ease: Option<f64>,
         id: String,
         offset: f64,
     },
@@ -1133,11 +1134,11 @@ impl Workspace {
                     w.dirty = true;
                 }
             }
-            Neckline { id, offset } => {
+            Neckline { id, offset, ease } => {
                 task.begin("Fitting the collar and shoulder straps");
                 message = author::apply(
                     &mut w.get_mut(&id)?.scene,
-                    author::Operation::Neckline(offset),
+                    author::Operation::Neckline { offset, ease },
                     stop,
                     &|_| {},
                 )?;
@@ -3865,6 +3866,7 @@ mod interaction_tests {
         let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
         assert!(mask.contains(&255));
         let update = || Action::Neckline {
+            ease: None,
             id: id.clone(),
             offset: 0.,
         };
@@ -4014,9 +4016,39 @@ mod interaction_tests {
         let mask = payload(&ws.wardrobe, &format!("movement:{id}"), None)?;
         assert!(mask.contains(&255));
         let refit = |offset| Action::Neckline {
+            ease: None,
             id: id.clone(),
             offset,
         };
+        if let Ok(ease) = std::env::var("ASSDRIP_QA_NECK_GAP") {
+            let ease: f64 = ease.parse().map_err(|_| invalid("Invalid gap"))?;
+            let gap = ws.wardrobe.pieces[0].edit().history.current.gap_mm;
+            let update = |offset| Action::Neckline {
+                id: id.clone(),
+                ease: Some(ease),
+                offset,
+            };
+            assert!(ws.apply(update(13.), &stop, &task).is_err());
+            assert_eq!(ws.wardrobe.pieces[0].edit().history.current.gap_mm, gap);
+            assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
+            let result = ws.apply(update(1.), &stop, &task)?;
+            println!("{}", result["message"]);
+            assert_eq!(ws.wardrobe.pieces[0].edit().history.current.gap_mm, ease);
+            assert_eq!(
+                mask,
+                payload(&ws.wardrobe, &format!("movement:{id}"), None)?
+            );
+            ws.apply(
+                Action::History {
+                    id: id.clone(),
+                    redo: false,
+                },
+                &stop,
+                &task,
+            )?;
+            assert_eq!(ws.wardrobe.pieces[0].edit().history.current.gap_mm, gap);
+            assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
+        }
         assert!(ws.apply(refit(13.), &stop, &task).is_err());
         let result = ws.apply(refit(0.), &stop, &task)?;
         println!("{}", result["message"]);

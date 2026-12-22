@@ -1,3 +1,4 @@
+import { NecklinePanel } from "./neckline-panel";
 import { LayerThumb } from "./layers";
 import { PanelHeading, PanelAction } from "./panels";
 import {
@@ -499,8 +500,6 @@ export function Inspector({
 }) {
   const [range, setRange] = useState(60);
   const [transferRadius, radius] = useState(85);
-  const [spacing, setSpacing] = useState(0);
-  useEffect(() => setSpacing(0), [item.id]);
   const [placement, setPlacement] = useState<Placement>(item.placement);
   const [name, setName] = useState(item.name);
   useEffect(() => {
@@ -530,6 +529,7 @@ export function Inspector({
     };
   }, [view]);
   const [tab, openTab] = useState<
+    | "Neckline"
     | "Mesh detail"
     | "Fit"
     | "Materials"
@@ -672,6 +672,24 @@ export function Inspector({
       ))}
     </div>
   );
+  if (
+    tab === "Neckline" &&
+    item.neckline &&
+    item.fit &&
+    item.weighted &&
+    view &&
+    item.visible
+  )
+    return (
+      <NecklinePanel
+        key={item.id}
+        item={item}
+        disabled={blocked || finishes.dirty}
+        view={view}
+        run={run}
+        back={back}
+      />
+    );
   if (tab === "Mesh detail" && item.visible && view)
     return (
       <DetailPanel
@@ -1109,6 +1127,15 @@ export function Inspector({
               <>
                 {!result && <h3>Fit and movement</h3>}
                 <div className="fitActions">
+                  {!result && item.neckline && item.fit && item.weighted && (
+                    <PanelAction
+                      icon={<Shirt />}
+                      title="Collar & straps"
+                      subtitle="Inspect and refit the neckline"
+                      isDisabled={blocked || finishes.dirty || !view}
+                      onPress={() => openTab("Neckline")}
+                    />
+                  )}
                   <PanelAction
                     icon={<Move3D />}
                     title={item.fit ? "Adjust the fit" : "Guided fit"}
@@ -1421,77 +1448,6 @@ export function Inspector({
                 </>
               )}
             </div>
-            {!result && item.neckline && item.fit && item.weighted && (
-              <div className="section">
-                <h3>
-                  <Shirt /> Collar &amp; straps
-                </h3>
-                <div className="row gap">
-                  <Button
-                    className="grow"
-                    size="sm"
-                    variant="secondary"
-                    isDisabled={blocked || !view}
-                    onPress={() => view?.inspectNeckline(item.id, false)}
-                  >
-                    Front detail
-                  </Button>
-                  <Button
-                    className="grow"
-                    size="sm"
-                    variant="secondary"
-                    isDisabled={blocked || !view}
-                    onPress={() => view?.inspectNeckline(item.id, true)}
-                  >
-                    Side detail
-                  </Button>
-                </div>
-                <div className="row between">
-                  <span>Strap spacing</span>
-                  <small>
-                    {spacing === 0
-                      ? "Auto"
-                      : Math.abs(spacing) +
-                        " mm " +
-                        (spacing < 0 ? "in" : "out") +
-                        " per side"}
-                  </small>
-                </div>
-                <Range
-                  label="Strap spacing"
-                  value={spacing}
-                  min={-8}
-                  max={12}
-                  change={setSpacing}
-                />
-                <p>
-                  Rebuild the collar, straps and jewelry from the original
-                  dress. Replaces their shape and weights. Keeps your bodice and
-                  skirt.
-                </p>
-                <div className="row gap">
-                  <Button
-                    className="grow"
-                    size="sm"
-                    variant="secondary"
-                    isDisabled={blocked || finishes.dirty}
-                    onPress={() =>
-                      run({ type: "neckline", id: item.id, offset: spacing })
-                    }
-                  >
-                    Refit neckline
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    isDisabled={spacing === 0}
-                    onPress={() => setSpacing(0)}
-                  >
-                    Auto
-                  </Button>
-                </div>
-              </div>
-            )}
             {(!item.fit || menu) && (
               <details
                 className="advancedFit"

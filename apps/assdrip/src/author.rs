@@ -26,7 +26,10 @@ pub enum Operation {
     FitRegion(region::Region),
     Refine(Arc<ad_interchange::Clip>),
     AdaptWeights(Arc<ad_interchange::Clip>),
-    Neckline(f64),
+    Neckline {
+        offset: f64,
+        ease: Option<f64>,
+    },
     Smooth {
         passes: u8,
         part: Option<usize>,
@@ -323,7 +326,7 @@ impl Request {
                     stop,
                 )?
             }
-            Operation::Neckline(offset) => (
+            Operation::Neckline { offset, .. } => (
                 crate::studio::dress::refit_neckline(
                     &profile,
                     &self.source.mesh,
@@ -1022,10 +1025,30 @@ pub fn apply(
         .as_ref()
         .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
     let ease = match &op {
-        Operation::Slide { ease, .. } => *ease,
+        Operation::Slide { ease, .. } | Operation::Neckline { ease, .. } => *ease,
         _ => None,
     };
-    let result = Request::new(edit, scene.profile.clone(), op).run_tracked(stop, status)?;
+    let mut request = Request::new(edit, scene.profile.clone(), op);
+    // Stage both edits on a private mesh. A rejected strap offset must not
+    // change the previous clearance or leave an extra undo entry.
+    if let Operation::Neckline { ease: Some(mm), .. } = request.op
+        && mm != request.layout.gap_mm
+    {
+        let slide = Operation::Slide {
+            ease: Some(mm),
+            placement: Default::default(),
+            cached: None,
+            clip: None,
+        };
+        let adjusted =
+            Request::new(edit, scene.profile.clone(), slide).run_tracked(stop, status)?;
+        request.layout.solved =
+            Some(Solved(adjusted.mesh.ok_or_else(|| {
+                Error::new("AD_FIT", "No adjusted dress available.")
+            })?));
+        request.layout.gap_mm = mm;
+    }
+    let result = request.run_tracked(stop, status)?;
     if let Some(report) = result.findings {
         scene.work.inspection = Some(crate::diagnostics::Panel::new(
             edit.history.revision,
