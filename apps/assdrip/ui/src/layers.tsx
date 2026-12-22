@@ -41,12 +41,14 @@ export function LayerCard({
   children,
   selected,
   enabled,
+  reserveGrip,
 }: {
   id: string;
   move: (target: string) => void;
   children: ReactNode;
   selected: boolean;
   enabled: boolean;
+  reserveGrip: boolean;
 }) {
   const stop = useRef(() => {}),
     dragged = useRef(false);
@@ -147,9 +149,10 @@ export function LayerCard({
         stop.current = reset;
       }}
     >
-      {enabled && (
+      {reserveGrip && (
         <span
           className="grip"
+          style={enabled ? undefined : { visibility: "hidden" }}
           aria-hidden="true"
           title="Drag the card to change layer order"
         >

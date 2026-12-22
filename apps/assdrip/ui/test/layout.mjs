@@ -10,7 +10,8 @@ import { installBridge } from "./desktop-fixture.mjs";
 // Design coordinates are relative to the content area, excluding the Windows
 // frame. After npm run build, run npm run test:layout. STUDIO_CAPTURE writes
 // screenshots and measurements locally. For pixel checks set STUDIO_REFERENCES
-// to the directory of 1x Figma PNGs (header.png and 18.01.png to 18.06.png).
+// to the directory of 1x Figma PNGs (header.png, 18.01.png to 18.06.png
+// and context-hints.png).
 // Never store character files or design screenshots in the repository.
 const output = process.env.STUDIO_CAPTURE;
 const references = process.env.STUDIO_REFERENCES;
@@ -172,6 +173,8 @@ try {
         [12, 365 + 49 * i, 236, 48],
       ]),
     ),
+    ".pieces .layer:first-child .layerPreview": [40, 373, 32, 32],
+    ".pieces .layer.selected .layerPreview": [41, 520, 32, 32],
     ".leftBottom": [0, 736, 260, 102],
     ".camera": [587.5, 71, 181, 32],
     ".viewLabel": [260, 750, 844, 88],
@@ -197,6 +200,13 @@ try {
     ".timeline .clip-name": [20, 855, 175, 38],
     ".timeline .row": [224, 858, 176, 32],
   });
+  await page.locator(".pieces .layer.selected img.thumb").waitFor();
+  assert.equal(
+    await page
+      .locator(".pieces .layer.selected .layerPreview")
+      .evaluate((el) => getComputedStyle(el).backgroundColor),
+    "rgb(10, 10, 10)",
+  );
   await capture("01.02");
   // Check hit testing against the live canvas, including the text line.
   const targets = await page.evaluate(() =>

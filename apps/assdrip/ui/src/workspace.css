@@ -557,8 +557,15 @@
 .editor .layer .grip svg {
   height: 14px;
 }
-.editor .layer .thumb {
+.editor .layer .layerPreview {
+  display: grid;
+  place-items: center;
   flex: none;
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+  overflow: hidden;
+  background: #0a0a0a;
 }
 .editor .layer .layer-main {
   padding: 5px 0;
@@ -568,7 +575,8 @@
 .editor .layer .thumb {
   width: 32px;
   height: 32px;
-  border-radius: 8px;
+  border-radius: inherit;
+  background: transparent;
   object-fit: cover;
 }
 .editor .layer .grow strong {

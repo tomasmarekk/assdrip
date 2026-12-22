@@ -1378,6 +1378,7 @@ function App() {
                   id={p.id}
                   selected={p.id === selected}
                   enabled={items.length > 1 && !busy && !mask}
+                  reserveGrip={items.length > 1}
                   move={(target) => {
                     void run({ type: "reorder", id: p.id, target });
                   }}
@@ -1400,7 +1401,9 @@ function App() {
                       select(p.id);
                     }}
                   >
-                    <LayerThumb piece={p} view={view} ready={!busy} />
+                    <span className="layerPreview">
+                      <LayerThumb piece={p} view={view} ready={!busy} />
+                    </span>
                     <span className="grow">
                       <strong title={p.name}>
                         {p.name.replace(/^(.+) · (Left|Right)$/, "$2 · $1")}
