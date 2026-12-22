@@ -5,9 +5,14 @@ export default defineConfig({
   plugins: [tailwindcss()],
   build: {
     target: "es2022",
-    rollupOptions: {
+    rolldownOptions: {
       output: {
-        manualChunks: { graphics: ["three"], controls: ["@heroui/react"] },
+        codeSplitting: {
+          groups: [
+            { name: "graphics", test: /[\\/]node_modules[\\/]three[\\/]/ },
+            { name: "controls", test: /[\\/]node_modules[\\/]@heroui[\\/]/ },
+          ],
+        },
       },
     },
   },
