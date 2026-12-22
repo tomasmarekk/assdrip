@@ -67,7 +67,12 @@ jobs:
         run: cargo test --workspace --locked
       - name: Build the release executable
         if: matrix.task == 'release'
-        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+        run: |
+          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$HOME=Build",
+            "--remap-path-prefix=$env:GITHUB_WORKSPACE=AssDrip",
+            "--remap-path-prefix=$($HOME.Replace('\','/'))=Build") -join [char]31
+          $env:_CL_ = "/experimental:deterministic `"/pathmap:$HOME=Build`""
+          cargo build --release --locked --target x86_64-pc-windows-msvc
       - name: Inspect a garment in all four formats with the built executable
         if: matrix.task == 'release'
         run: |
@@ -79,7 +84,7 @@ jobs:
             }
             Write-Output "$format - $($report[0])"
           }
-      - name: Package and test the public Windows archive
+      - name: Package and verify the Windows app with its precompiled Unreal plugin
         if: matrix.task == 'release'
         id: package
         run: |

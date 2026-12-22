@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-# Public archive. The editor module is compiled on the recipient's UE installation.
+# Public archive. Hosted runners and customers need no Unreal build toolchain.
 [CmdletBinding()]
 param(
     [string]$Executable = "$PSScriptRoot/../target/x86_64-pc-windows-msvc/release/assdrip.exe"
@@ -22,21 +22,6 @@ New-Item -ItemType Directory -Path $stage | Out-Null
 $files = [ordered]@{
     'assdrip.exe' = $exe.FullName
     'GettingStarted.md' = "$PSScriptRoot/GettingStarted.md"
-    'packaging/Setup-Unreal.ps1' = "$PSScriptRoot/Setup-Unreal.ps1"
-    'packaging/Build-Plugin.ps1' = "$PSScriptRoot/Build-Plugin.ps1"
-    'packaging/plugin-files.txt' = "$PSScriptRoot/plugin-files.txt"
-}
-$plugin = 'unreal/AssDripEditor'
-$sources = & git -C $root ls-files -- $plugin
-if ($LASTEXITCODE) { throw 'Cannot enumerate editor source files.' }
-foreach ($key in $sources) {
-    if ($key -cnotmatch '^unreal/AssDripEditor/(AssDripEditor\.uplugin|Content/Python/\w+\.py|Source/AssDripEditor/[\w/]+\.(h|cpp|Build\.cs))$') {
-        throw "Unexpected editor source file $key"
-    }
-    $files[$key] = Join-Path $root $key
-}
-foreach ($file in (Get-Content "$PSScriptRoot/plugin-files.txt") + @('Source/AssDripEditor/AssDripEditor.Build.cs')) {
-    if (!$file.StartsWith('Binaries/') -and !$files.Contains("$plugin/$file")) { throw "Missing $file" }
 }
 $ui = "$root/apps/assdrip/ui"
 foreach ($font in 'Geist','IBM-Plex-Mono','Inter') {
@@ -50,6 +35,22 @@ foreach ($key in $files.Keys) {
     [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
     Copy-Item -LiteralPath $files[$key] -Destination $dest
 }
+$pin = Get-Content -Raw "$PSScriptRoot/prebuilt/manifest.json" | ConvertFrom-Json
+$archive = "$PSScriptRoot/prebuilt/AssDripEditor-win64.zip"
+if ($pin.source_tree -cne (& "$PSScriptRoot/Get-PluginTree.ps1")) {
+    throw 'Editor sources changed. Run Build-Bundle.ps1 -RefreshPrebuilt on the UE build machine.'
+}
+if ($pin.sha256 -ne (Get-FileHash -LiteralPath $archive).Hash) { throw 'Prebuilt editor checksum mismatch.' }
+$plugin = "$out/plugin"
+[IO.Compression.ZipFile]::ExtractToDirectory($archive, $plugin)
+$list = Get-Content "$PSScriptRoot/plugin-files.txt"
+if (@(Get-ChildItem -LiteralPath $plugin -File -Recurse -Force).Count -ne $list.Count) {
+    throw 'Unexpected prebuilt editor contents.'
+}
+& "$PSScriptRoot/Complete-Bundle.ps1" -Release $stage -BuiltPlugin $plugin `
+    -EngineVersion $pin.engine -Changelist $pin.changelist -BuildId $pin.build_id
+foreach ($key in $list) { $files["AssDripEditor/$key"] = "$plugin/$key" }
+$files['bundle.json'] = "$stage/bundle.json"
 $zip = Join-Path $out "$label.zip"
 [IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
 [IO.Compression.ZipFile]::ExtractToDirectory($zip, "$out/verify")
@@ -60,6 +61,8 @@ foreach ($key in $files.Keys) {
         throw "Damaged release file $key"
     }
 }
+& "$copy/assdrip.exe" --check-bundle | Out-Host
+if ($LASTEXITCODE) { throw 'Extracted release failed editor verification.' }
 $report = & "$copy/assdrip.exe" --inspect-mesh "$root/tests/fixtures/import/panel.glb"
 if ($LASTEXITCODE -or $report[0] -notmatch '6 faces .* 2 parts') { throw 'Extracted desktop failed its import check.' }
 Write-Output $zip

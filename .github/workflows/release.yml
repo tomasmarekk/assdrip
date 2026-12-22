@@ -2,6 +2,11 @@ name: Release
 
 on:
   workflow_dispatch:
+    inputs:
+      verify_only:
+        description: Build and verify the ZIP without publishing (allows an existing tag)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -18,10 +23,11 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Require main and a new version
+      - name: Require main and a new version for publication
         id: version
         env:
           GH_TOKEN: ${{ github.token }}
+          VERIFY_ONLY: ${{ inputs.verify_only }}
         shell: bash
         run: |
           set -euo pipefail
@@ -30,7 +36,7 @@ jobs:
           version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/apps/assdrip/tauri.conf.json?ref=$GITHUB_SHA" | jq -er .version)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           refs=$(gh api "$repo/git/matching-refs/tags/v$version")
-          if jq -e --arg ref "refs/tags/v$version" 'any(.[]; .ref == $ref)' <<< "$refs"; then
+          if [[ "$VERIFY_ONLY" != true ]] && jq -e --arg ref "refs/tags/v$version" 'any(.[]; .ref == $ref)' <<< "$refs"; then
             echo "::error::v$version already exists. Bump the desktop version before publishing."
             exit 1
           fi
@@ -43,6 +49,7 @@ jobs:
       release_asset: true
 
   publish:
+    if: ${{ !inputs.verify_only }}
     name: Publish v${{ needs.check.outputs.version }}
     needs: [check, validate]
     runs-on: ubuntu-latest
@@ -66,6 +73,10 @@ jobs:
           gh run download "$GITHUB_RUN_ID" --name windows-release --dir dist
           test -s "dist/$zip"
           unzip -tq "dist/$zip"
+          unzip -Z1 "dist/$zip" > entries.txt
+          for file in bundle.json AssDripEditor/AssDripEditor.uplugin AssDripEditor/Binaries/Win64/UnrealEditor-AssDripEditor.dll; do
+            grep -Fxq "${zip%.zip}/$file" entries.txt
+          done
           digest="sha256:$(sha256sum "dist/$zip" | cut -d' ' -f1)"
           require_current() {
             [[ "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] ||

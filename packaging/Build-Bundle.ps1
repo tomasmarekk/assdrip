@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Engine,
-    [string]$BuiltPlugin
+    [string]$BuiltPlugin,
+    [switch]$RefreshPrebuilt
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -46,6 +47,23 @@ try {
     & "$unpacked\assdrip.exe" --check-bundle | Out-Host
     if ($LASTEXITCODE) { throw 'Extracted bundle did not pass verification.' }
     [IO.File]::Move("$zip.partial", $zip)
+    if ($RefreshPrebuilt) {
+        # Only the allowlisted files that passed the extracted desktop's checks.
+        $tree = & "$PSScriptRoot/Get-PluginTree.ps1"
+        $archive = "$dir/AssDripEditor-win64.zip"
+        [IO.Compression.ZipFile]::CreateFromDirectory("$unpacked/AssDripEditor", $archive)
+        $manifest = Get-Content -Raw "$unpacked/bundle.json" | ConvertFrom-Json
+        $prebuilt = "$PSScriptRoot/prebuilt"
+        [void][IO.Directory]::CreateDirectory($prebuilt)
+        Copy-Item -LiteralPath $archive -Destination $prebuilt -Force
+        [ordered]@{
+            source_tree = $tree
+            sha256 = (Get-FileHash $archive).Hash.ToLowerInvariant()
+            engine = $manifest.engine
+            changelist = $manifest.changelist
+            build_id = $manifest.build_id
+        } | ConvertTo-Json | Set-Content -LiteralPath "$prebuilt/manifest.json" -Encoding utf8NoBOM
+    }
     Write-Output $zip
 } finally {
     Pop-Location
