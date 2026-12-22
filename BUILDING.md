@@ -31,8 +31,8 @@ The script compiles AssDripEditor from this checkout through Unreal Automation T
 After extracting, these commands verify a copy and set up a new local project with the bundled plugin. The second command requires an unused destination.
 
 ```powershell
-./assdrip.exe --check-bundle
-./assdrip.exe --new-ue-project 'D:\Epic Games\UE_5.9' 'D:\Projects\WardrobeStudio'
+./assdrip.exe --check-bundle | Out-Host
+./assdrip.exe --new-ue-project 'D:\Epic Games\UE_5.9' 'D:\Projects\WardrobeStudio' | Out-Host
 ```
 
 ## Develop

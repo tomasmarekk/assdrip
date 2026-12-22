@@ -63,6 +63,7 @@ foreach ($key in $files.Keys) {
 }
 & "$copy/assdrip.exe" --check-bundle | Out-Host
 if ($LASTEXITCODE) { throw 'Extracted release failed editor verification.' }
-$report = & "$copy/assdrip.exe" --inspect-mesh "$root/tests/fixtures/import/panel.glb"
+# Explicit pipeline keeps PowerShell waiting for the GUI subsystem process.
+$report = & "$copy/assdrip.exe" --inspect-mesh "$root/tests/fixtures/import/panel.glb" | Out-String -Stream
 if ($LASTEXITCODE -or $report[0] -notmatch '6 faces .* 2 parts') { throw 'Extracted desktop failed its import check.' }
 Write-Output $zip

@@ -6,7 +6,7 @@ Extract the entire folder to a short writable path on Windows x64 with DirectX 1
 
 The Windows ZIP includes the precompiled AssDripEditor plugin. Launch **assdrip.exe** directly. AssDrip sets up the plugin in its own authoring workspace. You don't need Visual Studio, a build script or a manual plugin installation in your game project.
 
-For native MetaHuman workflows, install Unreal Engine with MetaHuman Creator Core Data. Use the exact engine version and changelist listed in `bundle.json`. If your editor build differs, select a matching installation or download the AssDrip bundle for that build. To check the extracted files, run `assdrip.exe --check-bundle`.
+For native MetaHuman workflows, install Unreal Engine with MetaHuman Creator Core Data. Use the exact engine version and changelist listed in `bundle.json`. If your editor build differs, select a matching installation or download the AssDrip bundle for that build. To check the extracted files in PowerShell, run `.\assdrip.exe --check-bundle | Out-Host`. Keep `| Out-Host` at the end of other command-line examples in PowerShell to wait for the desktop process and display its output.
 
 ## Start a wardrobe
 

@@ -8,7 +8,8 @@ param(
     [Parameter(Mandatory)][string]$BuildId
 )
 $ErrorActionPreference = 'Stop'
-$desktop = (Get-Item -LiteralPath "$release\assdrip.exe").VersionInfo.ProductVersion
+$exe = Get-Item -LiteralPath "$release\assdrip.exe"
+$desktop = $exe.VersionInfo.ProductVersion
 if (!$desktop -or !(Test-Path -LiteralPath "$release\GettingStarted.md" -PathType Leaf)) {
     throw 'Stage the desktop and GettingStarted.md first.'
 }
@@ -17,15 +18,23 @@ if ((Test-Path -LiteralPath "$release\AssDripEditor") -or (Test-Path -LiteralPat
 }
 $classes = Get-Content -Raw -LiteralPath "$BuiltPlugin/Binaries/Win64/UnrealEditor.uclasses" | ConvertFrom-Json
 if ($classes.BuildId -cne $BuildId -or !$classes.Modules.AssDripEditor) { throw 'UE class metadata mismatch.' }
-$stream = [IO.File]::OpenRead("$BuiltPlugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll")
-try {
-    $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+function Assert-WindowsBinary([string]$Path, [bool]$IsDll) {
+    $stream = [IO.File]::OpenRead($Path)
     try {
-        if (!$reader.PEHeaders.IsDll -or $reader.PEHeaders.CoffHeader.Machine -ne 'Amd64') {
-            throw 'Expected a Win64 editor DLL.'
-        }
-    } finally { $reader.Dispose() }
-} finally { $stream.Dispose() }
+        $reader = [System.Reflection.PortableExecutable.PEReader]::new($stream)
+        try {
+            $headers = $reader.PEHeaders
+            if ($headers.IsDll -ne $IsDll -or $headers.CoffHeader.Machine -ne 'Amd64') {
+                throw "Unexpected binary type or architecture in $Path"
+            }
+            if (!$IsDll -and $headers.PEHeader.Subsystem -ne 'WindowsGui') {
+                throw 'Expected a Windows GUI executable. A console build opens an extra window.'
+            }
+        } finally { $reader.Dispose() }
+    } finally { $stream.Dispose() }
+}
+Assert-WindowsBinary $exe.FullName $false
+Assert-WindowsBinary "$BuiltPlugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll" $true
 $list = Get-Content -LiteralPath "$PSScriptRoot\plugin-files.txt"
 foreach ($relative in $list) {
     $dest = "$release\AssDripEditor\$relative"
