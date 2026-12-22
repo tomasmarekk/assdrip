@@ -252,7 +252,7 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await click("Change garment type");
   await click("Use Jacket");
   await click("Position & fit");
-  await button("Fit & wear").waitFor();
+  await button("Preview fit").waitFor();
   await click("Body area");
   await button("Position & fit").waitFor();
   await setup.getByText("Keep source size", { exact: true }).click();
@@ -321,7 +321,7 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   });
   await capture("10.06");
   await click("Keep original");
-  await button("Fit & wear").waitFor();
+  await button("Preview fit").waitFor();
   assert.equal(
     await jacket.evaluate(() =>
       window.actions.some((a) => a.type === "openCopy"),

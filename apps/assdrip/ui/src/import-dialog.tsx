@@ -10,6 +10,7 @@ import {
   Grid2x2,
   Images,
   Layers,
+  Shirt,
   TriangleAlert,
 } from "lucide-react";
 import { Dialog } from "./controls";
@@ -183,6 +184,73 @@ export function ImportDetail({
   );
 }
 
+export function FitProgress({
+  name,
+  action,
+  stage,
+}: {
+  name: string;
+  action: Action;
+  stage: string;
+}) {
+  const [visible, show] = useState(false);
+  useEffect(() => {
+    const timer = setTimeout(() => show(true), 180);
+    return () => clearTimeout(timer);
+  }, []);
+  const [stopping, stop] = useState(false);
+  if (!visible) return null;
+  const halt = () => {
+    if (stopping) return;
+    stop(true);
+    void cancel().catch(() => stop(false));
+  };
+  const gap = typeof action.ease === "number" ? action.ease : undefined;
+  const style =
+    gap === 3
+      ? "Fitted"
+      : gap === 8
+        ? "Regular"
+        : gap === 16
+          ? "Relaxed"
+          : "Custom";
+  const exact =
+    (action.pattern as { cut?: string } | undefined)?.cut === "exact";
+  return (
+    <Dialog title={"Fitting " + name} icon={<Shirt />} close={halt}>
+      <p>
+        {action.placementOnly
+          ? "Checking the selected body areas without transferring weights."
+          : "Checking the selected body areas and transferring movement."}
+      </p>
+      <div className="maskProgress fitProgress" role="status">
+        <div className="row between">
+          <strong>
+            {stopping
+              ? "Cancelling fit…"
+              : action.placementOnly
+                ? "Checking placement"
+                : "Applying fit"}
+          </strong>
+        </div>
+        <p>{stage || "Preparing the garment."}</p>
+        <Progress aria-label="Fit progress" isIndeterminate />
+      </div>
+      <Property label="Fabric clearance">
+        {exact
+          ? "Keep placement"
+          : gap === undefined
+            ? "Current setting"
+            : style + "  ·  " + gap + " mm"}
+      </Property>
+      <div className="dialogActions importActions">
+        <Button isDisabled={stopping} onPress={halt}>
+          {stopping ? "Cancelling…" : "Cancel fit"}
+        </Button>
+      </div>
+    </Dialog>
+  );
+}
 export function ImportProgress({
   action,
   body,

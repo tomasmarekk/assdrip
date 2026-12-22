@@ -1,3 +1,4 @@
+import { checkPlacementScreens } from "./placement-layout.mjs";
 import { checkImportScreens } from "./import-layout.mjs";
 import { checkLibraryScreens } from "./library-layout.mjs";
 import { checkScanScreens } from "./scan-layout.mjs";
@@ -154,6 +155,18 @@ try {
       "10.09",
       "10.10",
       "10.11",
+      "11.01",
+      "11.02",
+      "11.03",
+      "11.04",
+      "11.05",
+      "11.06",
+      "11.07",
+      "11.08",
+      "11.09",
+      "11.10",
+      "11.11",
+      "11.13",
       "14.07",
       "15.04",
     ].includes(id);
@@ -818,6 +831,7 @@ try {
     checkScanScreens,
     checkLibraryScreens,
     checkImportScreens,
+    checkPlacementScreens,
     checkCharacterScreens,
   ])
     await test({

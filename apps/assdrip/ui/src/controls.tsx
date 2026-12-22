@@ -405,12 +405,20 @@ export function Decimal({
   value,
   change,
   scale = false,
+  padded = false,
+  disabled = false,
 }: {
   value: number;
   change: (n: number) => void;
   scale?: boolean;
+  padded?: boolean;
+  disabled?: boolean;
 }) {
-  const displayed = String(placementNumber(value, scale));
+  const number = placementNumber(value, scale);
+  const displayed =
+    padded && Number(number.toFixed(3)) === number
+      ? number.toFixed(3)
+      : String(number);
   const [text, set] = useState(displayed);
   useEffect(() => {
     set((previous) =>
@@ -422,6 +430,7 @@ export function Decimal({
   return (
     <input
       inputMode="decimal"
+      disabled={disabled}
       value={text}
       onChange={(e) => {
         const v = e.currentTarget.value;
@@ -435,6 +444,8 @@ export function Decimal({
   );
 }
 export function Inspector({
+  justFitted,
+  dismissFit,
   coverageChanged,
   adjust,
   isolated,
@@ -459,6 +470,8 @@ export function Inspector({
   transferFailure,
   clearFailure,
 }: {
+  justFitted: boolean;
+  dismissFit: () => void;
   coverageChanged: boolean;
   transferFailure?: string;
   clearFailure: () => void;
@@ -590,6 +603,7 @@ export function Inspector({
                 ? " material slot"
                 : " material slots")
         : "Outfit preview";
+  const result = justFitted && tab === "Fit" && !menu;
   const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const triangleCount = view?.detailCount(item.id) ?? item.faces;
   // Only offer the timeline shortcut where opening the brush is safe.
@@ -857,7 +871,9 @@ export function Inspector({
     <>
       <PanelHeading
         icon={
-          tab === "Materials" ? (
+          result ? (
+            <Shirt />
+          ) : tab === "Materials" ? (
             <Palette />
           ) : tab === "Layers" ? (
             <Layers3 />
@@ -889,14 +905,14 @@ export function Inspector({
                     ? "Masked"
                     : "Weighted")
               : summary
-                ? "Inspector  /  " + role
+                ? "Inspector  /  " + (result ? "Fitted" : role)
                 : item.name
         }
       >
         <Tool
-          label="Layer actions"
+          label={result ? "Full inspector" : "Layer actions"}
           active={menu}
-          onPress={() => showMenu(!menu)}
+          onPress={() => (result ? dismissFit() : showMenu(!menu))}
         >
           <Ellipsis />
         </Tool>
@@ -945,8 +961,12 @@ export function Inspector({
           </Button>
         </div>
       )}
-      <div key={tab} className="panelScroll" data-tab={tab}>
-        {summary && tabs}
+      <div
+        key={tab}
+        className={result ? "panelScroll fitResult" : "panelScroll"}
+        data-tab={tab}
+      >
+        {!result && summary && tabs}
         {tab === "Materials" && (
           <MaterialEditor
             inlineActions={false}
@@ -974,45 +994,58 @@ export function Inspector({
         )}
         {tab === "Fit" && (
           <>
-            <div className="row fitStatus">
-              <Badge tone={item.weighted ? "success" : "neutral"}>
-                {item.weighted ? "Weighted" : item.fit ? "Fitted" : "Imported"}
-              </Badge>
-              <small>
-                {new Intl.NumberFormat("en", {
-                  notation: "compact",
-                  maximumFractionDigits: 1,
-                }).format(triangleCount)}{" "}
-                {triangleCount === 1 ? "triangle" : "triangles"}
-              </small>
-            </div>
-            <div className="row gap equal">
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={
-                  blocked || pieces.filter((p) => p.visible).length <= 1
-                }
-                onPress={() => run({ type: "solo", id: item.id })}
-              >
-                Show only
-              </Button>
-              <Button
-                size="sm"
-                variant="secondary"
-                isDisabled={!enabled}
-                onPress={() => {
-                  setName(item.name);
-                  showMenu(false);
-                  renaming(true);
-                }}
-              >
-                Rename
-              </Button>
-            </div>
+            {result ? (
+              <div className="row fitStatus">
+                <Badge tone="success">Weights applied</Badge>
+                <small>Ready for motion</small>
+              </div>
+            ) : (
+              <>
+                <div className="row fitStatus">
+                  <Badge tone={item.weighted ? "success" : "neutral"}>
+                    {item.weighted
+                      ? "Weighted"
+                      : item.fit
+                        ? "Fitted"
+                        : "Imported"}
+                  </Badge>
+                  <small>
+                    {new Intl.NumberFormat("en", {
+                      notation: "compact",
+                      maximumFractionDigits: 1,
+                    }).format(triangleCount)}{" "}
+                    {triangleCount === 1 ? "triangle" : "triangles"}
+                  </small>
+                </div>
+                <div className="row gap equal">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={
+                      blocked || pieces.filter((p) => p.visible).length <= 1
+                    }
+                    onPress={() => run({ type: "solo", id: item.id })}
+                  >
+                    Show only
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={!enabled}
+                    onPress={() => {
+                      setName(item.name);
+                      showMenu(false);
+                      renaming(true);
+                    }}
+                  >
+                    Rename
+                  </Button>
+                </div>
+              </>
+            )}
             {item.visible && (
               <>
-                <h3>Fit and movement</h3>
+                {!result && <h3>Fit and movement</h3>}
                 <div className="fitActions">
                   <PanelAction
                     icon={<Move3D />}
@@ -1022,9 +1055,7 @@ export function Inspector({
                         ? "Unfreeze points to reposition"
                         : "Placement and clearance"
                     }
-                    isDisabled={
-                      blocked || (item.fit && (!canFit || !!item.frozen))
-                    }
+                    isDisabled={blocked || (item.fit && !canFit)}
                     onPress={adjust}
                   />
                   <PanelAction
@@ -1042,65 +1073,84 @@ export function Inspector({
                         ? "Review needed"
                         : item.masked
                           ? "Mask applied"
-                          : "Review the skin mask"
+                          : result
+                            ? "Review coverage"
+                            : "Review the skin mask"
                     }
                     isDisabled={blocked || (!item.weighted && !item.masked)}
                     onPress={() => openTab("Body visibility")}
                   />
                 </div>
-                <hr />
-                <h3>Inspect</h3>
-                <section className="layerPanel">
+                {result ? (
                   <Button
+                    variant="ghost"
                     size="sm"
-                    variant="secondary"
-                    className="layerPanelToggle"
-                    isDisabled={blocked || !view}
-                    onPress={() => openTab("Mesh detail")}
+                    isDisabled={blocked}
+                    onPress={() => {
+                      dismissFit();
+                      confirmReset(true);
+                    }}
                   >
-                    <Grid2x2 />
-                    Mesh detail
-                    <span
-                      title={
-                        (
-                          view?.detailCount(item.id) ?? item.faces
-                        ).toLocaleString("en") + " triangles"
-                      }
+                    <RotateCcw />
+                    Start over
+                  </Button>
+                ) : (
+                  <>
+                    <hr />
+                    <h3>Inspect</h3>
+                    <section className="layerPanel">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="layerPanelToggle"
+                        isDisabled={blocked || !view}
+                        onPress={() => openTab("Mesh detail")}
+                      >
+                        <Grid2x2 />
+                        Mesh detail
+                        <span
+                          title={
+                            (
+                              view?.detailCount(item.id) ?? item.faces
+                            ).toLocaleString("en") + " triangles"
+                          }
+                        >
+                          {item.detail ?? 100}%
+                        </span>
+                      </Button>
+                    </section>
+                    <Button
+                      className="inspectLink"
+                      size="sm"
+                      variant="ghost"
+                      isDisabled={blocked}
+                      onPress={() => openTab("Follow the body")}
                     >
-                      {item.detail ?? 100}%
-                    </span>
-                  </Button>
-                </section>
-                <Button
-                  className="inspectLink"
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={blocked}
-                  onPress={() => openTab("Follow the body")}
-                >
-                  <Bone />
-                  Follow the body
-                  <small>{item.weighted ? "Weighted" : "Transfer"}</small>
-                </Button>
-                <Button
-                  className="inspectLink"
-                  size="sm"
-                  variant="ghost"
-                  isDisabled={blocked}
-                  onPress={() => openTab("Layers")}
-                >
-                  <Layers3 />
-                  Layer spacing
-                  <small>{previewSpacing ? "Preview" : "Off"}</small>
-                </Button>
-                {report && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onPress={() => openTab("Scan motion")}
-                  >
-                    View scan results
-                  </Button>
+                      <Bone />
+                      Follow the body
+                      <small>{item.weighted ? "Weighted" : "Transfer"}</small>
+                    </Button>
+                    <Button
+                      className="inspectLink"
+                      size="sm"
+                      variant="ghost"
+                      isDisabled={blocked}
+                      onPress={() => openTab("Layers")}
+                    >
+                      <Layers3 />
+                      Layer spacing
+                      <small>{previewSpacing ? "Preview" : "Off"}</small>
+                    </Button>
+                    {report && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        onPress={() => openTab("Scan motion")}
+                      >
+                        View scan results
+                      </Button>
+                    )}
+                  </>
                 )}
               </>
             )}
@@ -1309,7 +1359,7 @@ export function Inspector({
                 </>
               )}
             </div>
-            {item.neckline && item.fit && item.weighted && (
+            {!result && item.neckline && item.fit && item.weighted && (
               <div className="section">
                 <h3>
                   <Shirt /> Collar &amp; straps

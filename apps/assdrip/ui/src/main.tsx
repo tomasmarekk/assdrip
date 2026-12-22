@@ -67,6 +67,7 @@ import {
   progress,
   send,
   type Action,
+  type Piece,
   type Session,
   type Project,
   type Inventory,
@@ -93,6 +94,7 @@ import { GarmentLibrary } from "./garment-library";
 import {
   ImportDetail,
   ImportProgress,
+  FitProgress,
   type ImportOffer,
 } from "./import-dialog";
 import { Fitting } from "./fitting";
@@ -167,6 +169,8 @@ function App() {
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
   const [copyOffer, offerCopy] = useState<ImportOffer>();
+  const [fitJob, setFitJob] = useState<{ name: string; action: Action }>();
+  const [fittedItem, showFitResult] = useState<Piece>();
   const [adding, setAdding] = useState<Action>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
@@ -240,9 +244,11 @@ function App() {
   const [playback, showPlayback] = useState(false);
   const [motionMismatch, setMotionMismatch] = useState(false);
   const [motionSource, setMotionSource] = useState<"project" | "stock">();
-  const [startInFabric, setStartInFabric] = useState(false);
-  function openBrush(id: string, fabric = false) {
-    setStartInFabric(fabric);
+  const [initialTool, setInitialTool] = useState<"inflate" | "loosen" | "thaw">(
+    "inflate",
+  );
+  function openBrush(id: string, tool: typeof initialTool = "inflate") {
+    setInitialTool(tool);
     previewBrush(false);
     setFocusBrush(true);
     void run({ type: "beginBrush", id });
@@ -324,6 +330,9 @@ function App() {
   }, [selected, fitting, item?.visible]);
   const resultLayer = useRef<string | undefined>(undefined);
   useEffect(() => {
+    showFitResult((previous) =>
+      previous?.id === selected ? previous : undefined,
+    );
     if (resultLayer.current && selected !== resultLayer.current) {
       notify("");
       resultLayer.current = undefined;
@@ -379,7 +388,10 @@ function App() {
         setData(closed);
       }
       if (action.type === "add") setAdding(action);
+      if (action.type === "tailor" && item)
+        setFitJob({ name: item.name, action });
       let current = await send(action);
+      setFitJob(undefined);
       if (action.type === "add") setAdding(undefined);
       dispatched = true;
       if (action.type === "add" && !action.copy) {
@@ -419,6 +431,13 @@ function App() {
         masksToReview(previous, before.data, current, action),
       );
       setData(current);
+      showFitResult(
+        action.type === "tailor" && !action.placementOnly
+          ? current.pieces.find(
+              (p) => p.id === action.id && p.fit && p.weighted,
+            )
+          : undefined,
+      );
       // BeginBrush only opens a history group. Syncing its unchanged mesh
       // would discard the reference marker before the first sculpt stroke.
       if (
@@ -666,6 +685,7 @@ function App() {
         show("clips");
       } else warn(detail);
     } finally {
+      setFitJob(undefined);
       setAdding(undefined);
       setCheckingCoverage(false);
       setBusy("");
@@ -875,39 +895,47 @@ function App() {
   useEffect(() => expand(false), [note]);
   const status = (
     <>
-      {busy && !adding && !checkingCoverage && !quickAction(busy) && (
-        <div className="notice row" role="status" aria-live="polite">
-          <Spinner />
-          <span className="noticeText">
-            {task.stage || jobs[busy] || "Working"}
-            {task.count > 0 ? " · " + task.count : ""}
-          </span>
-          {[
-            "index",
-            "reconnect",
-            "scan",
-            "solve",
-            "tailor",
-            "transferMissing",
-            "switch",
-            "publish",
-            "garments",
-            "capture",
-            "importProject",
-            "importCaptures",
-            "reviewMask",
-            "add",
-            "saveToLibrary",
-            "tryOn",
-            "save",
-            "saveCopy",
-          ].includes(busy) && (
-            <Button size="sm" variant="secondary" onPress={() => void cancel()}>
-              Cancel
-            </Button>
-          )}
-        </div>
-      )}
+      {busy &&
+        !fitJob &&
+        !adding &&
+        !checkingCoverage &&
+        !quickAction(busy) && (
+          <div className="notice row" role="status" aria-live="polite">
+            <Spinner />
+            <span className="noticeText">
+              {task.stage || jobs[busy] || "Working"}
+              {task.count > 0 ? " · " + task.count : ""}
+            </span>
+            {[
+              "index",
+              "reconnect",
+              "scan",
+              "solve",
+              "tailor",
+              "transferMissing",
+              "switch",
+              "publish",
+              "garments",
+              "capture",
+              "importProject",
+              "importCaptures",
+              "reviewMask",
+              "add",
+              "saveToLibrary",
+              "tryOn",
+              "save",
+              "saveCopy",
+            ].includes(busy) && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onPress={() => void cancel()}
+              >
+                Cancel
+              </Button>
+            )}
+          </div>
+        )}
       {(error || note) && (
         <div
           ref={notice}
@@ -1834,6 +1862,10 @@ function App() {
           />
         ) : fitting && item && view ? (
           <Fitting
+            unfreeze={() => {
+              arrange(undefined);
+              openBrush(item.id, "thaw");
+            }}
             key={item.id}
             item={item}
             view={view}
@@ -2052,7 +2084,7 @@ function App() {
               >
                 {item && editing ? (
                   <BrushPanel
-                    startInFabric={startInFabric}
+                    initialTool={initialTool}
                     stage={canvas.current?.parentElement}
                     key={item.id}
                     item={item}
@@ -2079,6 +2111,8 @@ function App() {
                   />
                 ) : item ? (
                   <Inspector
+                    justFitted={item === fittedItem}
+                    dismissFit={() => showFitResult(undefined)}
                     coverageChanged={changedMasks.has(item.id)}
                     key={item.id}
                     adjust={() =>
@@ -2275,7 +2309,7 @@ function App() {
           hasFabric={items.some((piece) => piece.visible && piece.movement)}
           setupFabric={
             !displaySettings && item && fabricTarget === item.id
-              ? () => openBrush(item.id, true)
+              ? () => openBrush(item.id, "loosen")
               : undefined
           }
           choose={() => show("clips")}
@@ -2336,6 +2370,7 @@ function App() {
           open={() => void choose("motion")}
         />
       )}
+      {fitJob && <FitProgress {...fitJob} stage={task.stage} />}
       {adding && (
         <ImportProgress
           action={adding}

@@ -1,0 +1,148 @@
+.fitting .poseControls .placeModes {
+  gap: 6px;
+}
+.poseControls .modeHints {
+  height: 22px;
+}
+.poseControls .modeHints small {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.modeHints kbd {
+  padding-inline: 6px;
+  line-height: 18px;
+}
+.fitting .poseControls h3 {
+  line-height: 24px;
+}
+.poseControls .axes {
+  height: 36px;
+  gap: 8px;
+  align-items: center;
+  margin: 0;
+}
+.py-ui .poseControls .axis.py-field {
+  height: 34px;
+  min-height: 34px;
+  border-radius: 8px;
+  padding-inline: 10px;
+}
+.poseControls .axis > span {
+  font-size: 12px;
+  line-height: 18px;
+  left: 10px;
+}
+.py-ui .poseControls .axis.py-field input {
+  padding-left: 16px;
+  font-size: 13px;
+}
+.poseControls .uniform label {
+  min-width: 0;
+  flex: 1;
+}
+.poseControls .uniform input {
+  width: 100%;
+  font-size: 14px;
+}
+.poseControls .uniform .py-button {
+  margin-right: -8px;
+}
+.poseControls .py-choice,
+.poseControls .contactOff,
+.poseControls .previewStatus {
+  height: 32px;
+  gap: 10px;
+}
+.poseControls .poseActions {
+  height: 36px;
+  gap: 8px;
+}
+.poseControls .infoBox {
+  font-size: 13px;
+  gap: 10px;
+  line-height: 16px;
+}
+.poseControls .infoBox.invalid {
+  background: #ef434326;
+}
+.poseControls .invalid svg {
+  color: #ff6969;
+}
+.poseControls .frozenNotice strong {
+  display: block;
+  line-height: 20px;
+  margin-bottom: 3px;
+}
+.py-ui .poseControls .fitEase {
+  height: 36px;
+  gap: 2px;
+  border: 0;
+  border-radius: 10px;
+}
+.py-ui .poseControls .fitEase .py-button[data-size="s"] {
+  height: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+}
+.editor .fitting .fitReview p {
+  font: 400 13px/20px var(--font-sans);
+}
+.poseControls .weightSearch {
+  display: grid;
+  align-content: center;
+  min-height: 52px;
+}
+.poseControls .weightSearch output {
+  line-height: 16px;
+  padding: 4px 9px;
+  font-size: 12px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+.poseMethod {
+  height: 38px;
+  display: flex;
+  align-items: center;
+  position: relative;
+}
+.poseMethod select {
+  color: inherit;
+  width: 100%;
+  height: 100%;
+  padding-inline: 36px 26px;
+  appearance: none;
+  background: var(--background);
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  font: inherit;
+}
+.poseMethod svg {
+  position: absolute;
+  left: 10px;
+  pointer-events: none;
+}
+.poseMethod svg:last-child {
+  left: auto;
+  right: 10px;
+}
+.poseControls .placeModes .py-button:not([aria-pressed="true"]) svg {
+  color: var(--muted);
+}
+.poseControls .placeModes .py-button svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+.editor .fitting .panelHeading svg.lucide.armPoseIcon {
+  stroke-width: 1.85;
+}
+
+.dialog .fitProgress ~ .dialogActions.importActions button.py-button {
+  width: auto;
+  padding-inline: 12px;
+}
+.fitResult.panelScroll[data-tab="Fit"],
+.fitResult .fitActions {
+  gap: 12px;
+}

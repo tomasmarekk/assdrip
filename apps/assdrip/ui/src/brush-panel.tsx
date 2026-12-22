@@ -101,7 +101,7 @@ const paint = [
   ["blend", "Blend"],
 ];
 export function BrushPanel({
-  startInFabric,
+  initialTool,
   stage,
   item,
   profile,
@@ -118,7 +118,7 @@ export function BrushPanel({
   focus,
   toggleFocus,
 }: {
-  startInFabric: boolean;
+  initialTool: "inflate" | "loosen" | "thaw";
   stage?: HTMLElement | null;
   item: Piece;
   profile?: Profile | null;
@@ -137,12 +137,12 @@ export function BrushPanel({
 }) {
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
-    tool: startInFabric ? "loosen" : "inflate",
+    tool: initialTool,
     through: false,
     island: false,
     radius: 38,
     amount: view?.reviewFrame !== undefined ? 1.5 : 3,
-    weight: startInFabric ? 1 : 0.5,
+    weight: initialTool === "loosen" ? 1 : 0.5,
     bone: Math.max(0, names.indexOf("spine_03")),
   });
   const [influences, inspect] = useState<[number, number][]>([]);

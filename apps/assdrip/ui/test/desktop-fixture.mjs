@@ -153,6 +153,14 @@ export function installBridge(scenario) {
             await new Promise((resolve) => {
               stub.finish = resolve;
             });
+          if (args.action.type === "tailor") {
+            if (stub.stopped) throw Error("Fit cancelled.");
+            const item = state.pieces.find((p) => p.id === args.action.id);
+            item.fit = true;
+            item.weighted = !args.action.placementOnly;
+            item.clearance = args.action.ease;
+            item.revision++;
+          }
           if (args.action.type === "add" && stub.offer) {
             if (stub.stopped) throw Error("Import cancelled.");
             if (!args.action.quality) return { ...state, result: stub.offer };
@@ -239,7 +247,15 @@ export function installBridge(scenario) {
           return stub.blocked ?? 0;
         case "detail_preview":
           return Uint32Array.of(3, 0, 1, 2).buffer;
+        case "body_distances": {
+          if (!stub.contact) throw Error("No live surface");
+          const buffer = new ArrayBuffer(36);
+          new Float32Array(buffer, 0, 4).set([0, 0, 0, 1]);
+          new Uint32Array(buffer, 16, 3).set([2, 2, 2]);
+          return buffer;
+        }
         case "dress_preview":
+          stub.preview = args;
           stub.lastCut = args.pattern;
           return new Float32Array([-0.3, 0, 0, 0.3, 0, 0, 0, 1.8, 0]).buffer;
         case "layer_preview": {

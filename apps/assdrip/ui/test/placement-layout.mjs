@@ -1,0 +1,284 @@
+import assert from "node:assert/strict";
+
+export async function checkPlacementScreens({
+  open,
+  button,
+  measure,
+  capture,
+}) {
+  const click = (name) => button(name).click();
+  let page;
+  async function setup(piece = {}, contact = true) {
+    page = await open({
+      name: "Sample",
+      pieces: [{ name: "Jacket", ...piece }],
+      outfits: [],
+      dirty: false,
+      fixture: { contact },
+      clip: piece.weighted
+        ? { name: "Walk", identity: "walk", frames: 121, fps: 30 }
+        : null,
+    });
+    await page.locator(".layer").click();
+    await page.locator(".fitActions button").first().click();
+    if (!piece.fit) {
+      await click("Use Jacket");
+      await click("Position & fit");
+    }
+    await button("Translate").waitFor();
+  }
+  const state = async (id, boxes) => {
+    await page.locator(".panelHeading h2").first().click();
+    await page.mouse.move(900, 600);
+    await measure(id, {
+      ".fitting .panelHeading .tileIcon": [1124, 82, 36, 36],
+      ".setupFooter button:last-child": [1124, 746, 296, 36],
+      ...boxes,
+    });
+    await capture(id);
+  };
+  const axis = (i) => page.locator(".poseControls .axis input").nth(i);
+  const modes = (y) => ({
+    ".placeModes": [1124, y, 296, 54],
+    ".placeModes button:nth-child(2)": [1224.67, y, 94.67, 54],
+  });
+  await setup({ name: "Cyberpunk jacket" });
+  await axis(1).fill("12");
+  await axis(2).fill("-4");
+  await axis(2).press("Tab");
+  await page.locator(".poseActions").getByText("Undo").click();
+  await page.locator(".poseActions").getByText("Redo").click();
+  for (const [id, title] of [
+    ["11.01", "Translate"],
+    ["11.02", "Rotate"],
+    ["11.03", "Scale"],
+  ]) {
+    await click(title);
+    await state(id, {
+      ...modes(170),
+      ".modeHints": [1124, 236, 296, 22],
+      ".poseControls h3": [1124, 270, 296, 24],
+      ".poseControls .axis": [1124, 307, 93.33, 34],
+      ".poseControls .axes:nth-of-type(4) .axis:last-child": [
+        1326.66, 391, 93.33, 34,
+      ],
+      ".poseControls .uniform": [1124, 474, 296, 40],
+      ".poseControls .py-choice": [1124, 526, 296, 32],
+      ".poseActions button:first-child": [1124, 572, 144, 32],
+    });
+  }
+  const scale = page.locator(".uniform input");
+  await scale.fill("0");
+  await scale.press("Tab");
+  assert(await button("Preview fit").isDisabled());
+  await state("11.04", {
+    ...modes(170),
+    ".uniform": [1124, 272, 296, 40],
+    ".poseControls .invalid": [1124, 324, 296, 40],
+    ".poseControls > button": [1124, 376, 296, 32],
+  });
+  await click("Reset scale");
+  assert.equal(await axis(1).inputValue(), "12");
+  await click("Preview fit");
+  await click("Regular");
+  await page.waitForFunction(() => window.stub.preview?.ease === 8);
+  await state("11.07", {
+    ".previewStatus": [1124, 153, 296, 32],
+    ".fitReview .fitEase": [1124, 233, 296, 36],
+    ".fitReview p": [1124, 281, 296, 60],
+    ".fitReview .py-choice": [1124, 353, 296, 32],
+    ".weightSearch": [1124, 441, 296, 52],
+    ".fitReview > button": [1124, 505, 296, 32],
+  });
+  await click("Edit placement");
+  assert.equal(await axis(2).inputValue(), "-4");
+  await click("Preview fit");
+  await page.getByText("Correct body clipping", { exact: true }).click();
+  await page.waitForFunction(
+    () => window.stub.preview?.pattern?.skipCorrection,
+  );
+  await page.evaluate(() => {
+    window.stub.hold = "tailor";
+    window.stub.progress = {
+      stage: "Checking the fit and binding to the skeleton",
+      count: 0,
+    };
+  });
+  await click("Fit & wear");
+  await button("Cancel fit").waitFor();
+  await page
+    .getByText("Checking the fit and binding to the skeleton")
+    .waitFor();
+  await measure("11.12", {
+    ".py-dialog": [442, 311, 556, 353],
+    ".fitProgress": [467, 447, 506, 85],
+    ".fitProgress .py-progress": [479, 515, 482, 5],
+    ".fitProgress+.summaryProperty": [467, 546, 506, 22],
+    ".importActions button": [885, 609, 88, 36],
+  });
+  await capture("11.12");
+  await click("Cancel fit");
+  await page.locator(".py-dialog").waitFor({ state: "detached" });
+  await page.locator(".fitReview").waitFor();
+  assert(await page.evaluate(() => window.stub.stopped));
+  await page.evaluate(() => {
+    window.stub.stopped = false;
+    window.stub.hold = undefined;
+  });
+  await click("Fit & wear");
+  await page.locator(".fitResult").waitFor();
+  await page.mouse.move(900, 600);
+  await measure("11.13", {
+    ".fitResult .fitStatus": [1124, 153, 296, 32],
+    ".fitResult .fitActions button:first-child": [1124, 197, 296, 56],
+    ".fitResult .fitActions button:nth-child(2)": [1124, 265, 296, 56],
+    ".fitResult .fitActions button:last-child": [1124, 333, 296, 56],
+    ".fitResult > button": [1124, 401, 296, 32],
+    ".fitResult+.panelFooter button:first-child": [1124, 746, 296, 36],
+    ".fitResult+.panelFooter button:last-child": [1124, 790, 296, 32],
+  });
+  await capture("11.13");
+  await click("Full inspector");
+  await page.getByText("Fit and movement", { exact: true }).waitFor();
+  const action = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(action.type, "tailor");
+  assert.deepEqual(action.placement.translation_mm, [0, 12, -4]);
+  assert.equal(action.ease, 8);
+  assert.equal(action.pattern.skipCorrection, true);
+  assert(!action.placementOnly);
+
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Jacket" }],
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  await click("Use Jacket");
+  await click("Position first");
+  await axis(0).fill("12");
+  await click("Preview fit");
+  await page.locator(".poseMethod select").selectOption("exact");
+  await page.waitForFunction(() => window.stub.lastCut?.cut === "exact");
+  await state("11.08", {
+    ".fitReview h3": [1124, 170, 296, 24],
+    ".poseMethod": [1124, 206, 296, 38],
+    ".fitReview p": [1124, 256, 296, 40],
+    ".weightSearch": [1124, 308, 296, 52],
+    ".fitReview .infoBox": [1124, 372, 296, 56],
+    ".fitReview > button": [1124, 440, 296, 32],
+  });
+  await click("Edit placement");
+  assert.equal(await axis(0).inputValue(), "12");
+  await click("Preview fit");
+  await click("Fit & wear");
+  await page.locator(".fitActions").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.actions.at(-1).pattern.cut),
+    "exact",
+  );
+  await setup({}, false);
+  await axis(1).fill("12");
+  await axis(2).fill("-4");
+  await state("11.09", {
+    ...modes(153),
+    ".poseControls .contactOff": [1124, 219, 296, 32],
+    ".poseControls .infoBox": [1124, 263, 296, 72],
+    ".poseControls .axis": [1124, 384, 93.33, 34],
+    ".poseActions button:first-child": [1124, 433, 144, 32],
+  });
+  await click("Preview fit");
+  await click("Keep placement only");
+  await page.locator(".fitActions").waitFor();
+  assert.equal(
+    await page.evaluate(() => window.actions.at(-1).placementOnly),
+    true,
+  );
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Cyberpunk jacket" }],
+    outfits: [],
+    dirty: false,
+    profile: {
+      name: "Sample",
+      hash: "sample",
+      skin: false,
+      bones: 1,
+      boneNames: ["root"],
+      faces: 1,
+      arms: {
+        groups: [0],
+        joints: [1, -1].map((s) => [
+          [s * 0.2, 1.4, 0],
+          [s * 0.38, 1.2, 0],
+          [s * 0.58, 1, 0],
+        ]),
+      },
+    },
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  await click("Use Jacket");
+  await click("Position first");
+  await click("Match arm pose");
+  await click("Setup options");
+  await click("T-pose");
+  await click("Setup options");
+  await state("11.05", {
+    ".poseControls .fitMethod": [1124, 170, 296, 36],
+    ".poseControls .py-choice": [1124, 218, 296, 32],
+    ".poseControls .panelAction": [1124, 262, 296, 56],
+    ".poseControls .panelAction+.panelAction": [1124, 330, 296, 56],
+    ".poseControls p": [1124, 398, 296, 40],
+    ".poseActions button:first-child": [1124, 452, 144, 32],
+  });
+  await click("Move garment");
+  await state("11.06", {
+    ".previewStatus": [1124, 153, 296, 32],
+    ...modes(197),
+    ".poseControls .py-choice": [1124, 263, 296, 32],
+    ".poseControls .infoBox": [1124, 307, 296, 56],
+    ".poseControls > button": [1124, 375, 296, 32],
+    ".poseControls .fitEase": [1124, 455, 296, 36],
+  });
+  await click("Body area");
+  await click("Reset");
+  await click("Cancel pose");
+  await click("Preview fit");
+  await page.waitForFunction(() => window.stub.lastCut?.pose?.length === 4);
+  await click("Edit placement");
+  await click("Reset pose");
+  await button("Match arm pose").waitFor();
+  const fitted = { name: "02_Jacket", fit: true, weighted: true, clearance: 8 };
+  await setup(fitted);
+  assert(await button("Apply move").isDisabled());
+  await axis(0).fill("2");
+  await axis(2).fill("-3");
+  await axis(2).press("Tab");
+  await state("11.10", {
+    ...modes(153),
+    ".poseControls .axis": [1124, 256, 93.33, 34],
+    ".poseControls .fitEase": [1124, 339, 296, 36],
+    ".poseControls .py-choice": [1124, 387, 296, 32],
+    ".poseControls .infoBox": [1124, 475, 296, 56],
+    ".poseActions button:first-child": [1124, 545, 144, 32],
+  });
+  await click("Reset");
+  await click("Relaxed");
+  await click("Apply move");
+  await page.locator(".fitActions").waitFor();
+  assert.equal(await page.evaluate(() => window.actions.at(-1).ease), 16);
+  await setup({ ...fitted, frozen: 1248 });
+  await state("11.11", {
+    ".frozenNotice": [1124, 153, 296, 79],
+    ".poseControls > button": [1124, 244, 296, 32],
+    ...modes(288),
+    ".poseControls .axis": [1124, 391, 93.33, 34],
+  });
+  assert(await button("Apply move").isDisabled());
+  assert(await axis(0).isDisabled());
+  await click("Open Unfreeze brush");
+  await page.locator(".brushPanel").waitFor();
+  assert.equal(await button("Unfreeze").getAttribute("aria-pressed"), "true");
+}
