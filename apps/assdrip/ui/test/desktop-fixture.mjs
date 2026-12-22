@@ -176,6 +176,12 @@ export function installBridge(scenario) {
                 Object.assign(piece.materials[index], finish);
             piece.revision++;
           }
+          if (args.action.type === "scan") {
+            if (stub.stopped) throw Error("Cancelled");
+            return { ...state, result: stub.report };
+          }
+          if (args.action.type === "solve")
+            state.pieces.find((p) => p.id === args.action.id).revision++;
           if (args.action.type === "loadMotions") {
             if (stub.stopped) throw Error("Cancelled");
             const { stock, paths, browse } = args.action;
@@ -251,7 +257,11 @@ export function installBridge(scenario) {
               [
                 x,
                 y,
-                weights.length ? 0.02 : 0,
+                weights.length
+                  ? 0.02
+                  : args.id === "body"
+                    ? (stub.bodyDepth ?? 0)
+                    : 0,
                 0,
                 0,
                 1,

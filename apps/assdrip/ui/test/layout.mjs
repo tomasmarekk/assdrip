@@ -1,3 +1,4 @@
+import { checkScanScreens } from "./scan-layout.mjs";
 import { checkOutfitScreens } from "./outfit-layout.mjs";
 import { checkPlaybackScreens } from "./playback-layout.mjs";
 import { checkMaskScreens } from "./mask-layout.mjs";
@@ -704,6 +705,7 @@ try {
     checkMaskScreens,
     checkPlaybackScreens,
     checkOutfitScreens,
+    checkScanScreens,
     checkCharacterScreens,
   ])
     await test({

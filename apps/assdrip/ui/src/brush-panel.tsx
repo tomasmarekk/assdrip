@@ -137,15 +137,11 @@ export function BrushPanel({
 }) {
   const names = profile?.boneNames ?? [];
   const [opts, set] = useState<Options>({
-    tool: startInFabric
-      ? "loosen"
-      : view?.reviewFrame !== undefined
-        ? "move"
-        : "inflate",
+    tool: startInFabric ? "loosen" : "inflate",
     through: false,
     island: false,
     radius: 38,
-    amount: 3,
+    amount: view?.reviewFrame !== undefined ? 1.5 : 3,
     weight: startInFabric ? 1 : 0.5,
     bone: Math.max(0, names.indexOf("spine_03")),
   });
@@ -444,7 +440,9 @@ export function BrushPanel({
           (preview
             ? "Outfit preview"
             : section === "Sculpt"
-              ? "Reference"
+              ? view?.reviewFrame !== undefined
+                ? "From frame " + view.reviewFrame
+                : "Reference"
               : section === "Weights"
                 ? "Bone movement"
                 : section)
@@ -718,10 +716,11 @@ export function BrushPanel({
         {section === "Sculpt" && (
           <>
             {view?.reviewFrame !== undefined && (
-              <p>
-                Frame {view.reviewFrame} · Edit the marked area in Reference.
-                Hide the body to reach covered fabric. Scan again after editing.
-              </p>
+              <div className="infoBox scanPin">
+                <Info />
+                The pin marks the area from frame {view.reviewFrame}. Edit it in
+                Reference.
+              </div>
             )}
             <div className="sculptTools">
               {sculptTools.map(([tool, title, Icon, description]) => (

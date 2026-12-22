@@ -14,6 +14,7 @@ import {
 } from "@assdrip/ui";
 import {
   Activity,
+  MapPin,
   PanelLeftOpen,
   PanelLeftClose,
   Users,
@@ -172,7 +173,11 @@ function App() {
     id: string;
     detail: string;
   }>();
-  const [scan, setScan] = useState<{ id: unknown; value: Report }>();
+  const [scan, setScan] = useState<{
+    id: unknown;
+    value: Report;
+    revision: number;
+  }>();
   const [issue, fail] = useState<Failure>();
   const [saveFolder, locate] = useState<string>();
   const [skipRefresh, skip] = useState(false);
@@ -240,6 +245,7 @@ function App() {
     setFocusBrush(true);
     void run({ type: "beginBrush", id });
   }
+  const scanPin = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null),
     running = useRef(false),
     pending = useRef<() => void>(() => {});
@@ -279,7 +285,7 @@ function App() {
   );
   useEffect(() => {
     view?.clearMark();
-  }, [selected, scan, view]);
+  }, [selected, view]);
   useEffect(() => {
     if (editing) notify("");
   }, [editing, selected]);
@@ -408,6 +414,18 @@ function App() {
         masksToReview(previous, before.data, current, action),
       );
       setData(current);
+      // BeginBrush only opens a history group. Syncing its unchanged mesh
+      // would discard the reference marker before the first sculpt stroke.
+      if (
+        action.type === "beginBrush" &&
+        !active &&
+        viewport?.reviewFrame !== undefined &&
+        current.brushing === action.id &&
+        scan?.id === action.id &&
+        current.pieces.find((p) => p.id === action.id)?.revision ===
+          scan?.revision
+      )
+        return true;
       if (
         action.type === "inspect" ||
         action.type === "createProject" ||
@@ -443,8 +461,15 @@ function App() {
         );
         setInventory(current.result as Inventory);
       } else if (action.type === "scan")
-        setScan({ id: action.id, value: current.result as Report });
-      else if (
+        setScan({
+          id: action.id,
+          value: current.result as Report,
+          revision: current.pieces.find((p) => p.id === action.id)!.revision,
+        });
+      else if (action.type === "solve" && scan?.id === action.id) {
+        // Keep the old plot for comparison. Its markers must not be used on new geometry.
+        viewport?.clearMark();
+      } else if (
         ![
           "show",
           "rename",
@@ -732,7 +757,7 @@ function App() {
   useEffect(() => {
     let viewport: Viewport | undefined;
     try {
-      viewport = new Viewport(canvas.current!);
+      viewport = new Viewport(canvas.current!, scanPin.current!);
       viewport.onLayerProblem = (problem) =>
         warn("Could not preview layer spacing. " + problem);
       viewport.onSpacing = setSpacing;
@@ -1572,6 +1597,12 @@ function App() {
       )}
       <section className="stage" inert={creating}>
         <canvas ref={canvas} aria-label="Garment fitting viewport" />
+        <div ref={scanPin} hidden className="scanLocation">
+          <span>
+            <MapPin />
+            <span />
+          </span>
+        </div>
         <span className="viewName">
           <Box /> Perspective
         </span>
@@ -1743,7 +1774,7 @@ function App() {
             </Button>
           </div>
         )}
-        {!panel && busy !== "start" && !capturing && (
+        {!panel && busy !== "start" && busy !== "scan" && !capturing && (
           <div className="overlay">{status}</div>
         )}
         <div className="viewLabel">
@@ -2066,6 +2097,10 @@ function App() {
                     }
                     clearFailure={() => setTransferFailure(undefined)}
                     report={scan?.id === item.id ? scan.value : undefined}
+                    stale={
+                      scan?.id === item.id && scan.revision !== item.revision
+                    }
+                    scanProgress={busy === "scan" ? task.count : undefined}
                     solve={(mode, distance) =>
                       void run({
                         type: "solve",

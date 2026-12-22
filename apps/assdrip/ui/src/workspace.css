@@ -2682,3 +2682,129 @@
 .spacingSettings .summaryProperty {
   height: 22px;
 }
+
+.editor .dock .scanPanel {
+  gap: 12px;
+}
+.scanPanel .summaryProperty {
+  height: 22px;
+}
+.scanPanel .dialogItem small,
+.scanPanel .dialogItem strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.scanPanel h3 {
+  height: 24px;
+}
+.scanClear {
+  height: 32px;
+}
+.scanPanel .infoBox {
+  min-height: 72px;
+}
+.scanPanel .infoBox strong {
+  display: block;
+  line-height: 20px;
+  margin-bottom: 3px;
+}
+.scanPanel .infoBox.caution {
+  min-height: 79px;
+}
+.editor .dock .scanPanel p {
+  font: 400 13px/20px var(--font-sans);
+}
+.scanChart {
+  display: grid;
+  grid-template-rows: 24px 54px 16px;
+  gap: 4px;
+  height: 112px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 10px 0;
+}
+.scanChart .bars {
+  position: relative;
+}
+.scanChart svg {
+  width: 100%;
+  height: 100%;
+}
+.scanChart .py-range {
+  position: absolute;
+  inset: 0;
+  cursor: ew-resize;
+  opacity: 0;
+}
+.scanChart .py-range .py-range-track {
+  height: 54px;
+}
+.scanChart .bars:focus-within {
+  outline: 1px solid var(--foreground);
+}
+.scanActions {
+  height: 36px;
+  gap: 8px;
+}
+.scanActions button {
+  flex: 1;
+}
+.scanPin {
+  min-height: 56px;
+}
+.brushPanel:has(.scanPin) :is(.sculptHint, .reachTitle, .brushKeys) {
+  display: none;
+}
+
+.scanLocation {
+  pointer-events: none;
+  position: absolute;
+  z-index: 3;
+  transform: translate(-50%, -50%);
+  width: 35px;
+  height: 35px;
+  border-radius: 50%;
+  background: #ffbe6126;
+  border: 1px solid #ffbe61;
+}
+.scanLocation::before {
+  content: "";
+  position: absolute;
+  inset: 50% auto auto 50%;
+  transform: translate(-50%, -50%);
+  width: 4px;
+  height: 4px;
+  background: #181819;
+  box-shadow:
+    0 0 0 2px #ffbe61,
+    0 0 0 4px #151515e0;
+  border-radius: 50%;
+}
+.scanLocation > span {
+  position: absolute;
+  left: calc(50% + 30px);
+  top: 50%;
+  transform: translateY(-50%);
+  height: 30px;
+  padding: 0 10px;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  border-radius: 8px;
+  white-space: pre;
+  background: #171719eb;
+  border: 1px solid #ffffff1a;
+  font: 500 12px/16px var(--font-sans);
+}
+.scanLocation.flip > span {
+  left: auto;
+  right: calc(50% + 30px);
+}
+.editor .scanLocation svg.lucide {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}

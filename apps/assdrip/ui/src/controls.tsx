@@ -54,12 +54,7 @@ import {
   type Action,
 } from "./api";
 import type { Time, Viewport } from "./viewport";
-import {
-  clippingFrames,
-  metrics,
-  mostCrossings,
-  type Metric,
-} from "./findings";
+import { ScanPanel } from "./scan-panel";
 
 export function Tool({
   label,
@@ -458,6 +453,8 @@ export function Inspector({
   solve,
   run,
   report,
+  scanProgress,
+  stale,
   transferFailure,
   clearFailure,
 }: {
@@ -482,6 +479,8 @@ export function Inspector({
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => void;
   report?: Report;
+  scanProgress?: number;
+  stale?: boolean;
 }) {
   const [range, setRange] = useState(60);
   const [transferRadius, radius] = useState(85);
@@ -572,10 +571,6 @@ export function Inspector({
         ? "Inner layer"
         : "Middle layer";
   const back = () => openTab("Fit");
-  const scan = () => {
-    openTab("Scan motion");
-    run({ type: "scan", id: item.id });
-  };
   const finishes = useMaterials(item, view);
   const invalidMaterial = finishes.invalid !== undefined;
   const role =
@@ -654,6 +649,22 @@ export function Inspector({
       ))}
     </div>
   );
+  if (tab === "Scan motion" && item.weighted && view && motion)
+    return (
+      <ScanPanel
+        item={item}
+        clip={motion}
+        enabled={!blocked}
+        report={report}
+        view={view}
+        progress={scanProgress}
+        stale={stale}
+        brush={brush}
+        run={run}
+        solve={(mode) => solve(mode, range)}
+        back={back}
+      />
+    );
   if (tab === "Follow the body" && item.fit && !item.weighted) {
     return (
       <>
@@ -1455,82 +1466,6 @@ export function Inspector({
             )}
           </>
         )}
-        {tab === "Scan motion" && item.weighted && (
-          <div className="section">
-            {report && view && (
-              <Findings
-                report={report}
-                item={item}
-                view={view}
-                enabled={enabled}
-                brush={brush}
-              />
-            )}
-            <details open={!report}>
-              <summary>Scan and repair</summary>
-              <div className="stack">
-                <p>
-                  {motion
-                    ? "Reduce clipping adjusts the shape. Adapt weights keeps the shape and changes how the garment moves."
-                    : "Choose a clip in the timeline to check the garment in motion."}
-                </p>
-                <div className="row tabs">
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    isDisabled={blocked || !motion || finishes.dirty}
-                    onPress={() => run({ type: "scan", id: item.id })}
-                  >
-                    Scan motion
-                  </Button>
-                  <Tooltip
-                    delay={250}
-                    content={
-                      <>
-                        Look for small local edits, then check every frame of
-                        the clip. Frozen points and rigid parts stay fixed. Undo
-                        restores the previous shape.
-                      </>
-                    }
-                  >
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      isDisabled={blocked || !motion || finishes.dirty}
-                      onPress={() => solve("refine", range)}
-                    >
-                      Reduce clipping
-                    </Button>
-                  </Tooltip>
-                </div>
-                <Tooltip
-                  delay={250}
-                  content={
-                    <>
-                      Adjust existing bone weights near moving contact points.
-                      Locked, frozen and fabric-painted points stay fixed. Only
-                      applies if the full clip check improves. Undo restores the
-                      previous weights.
-                    </>
-                  }
-                >
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    isDisabled={blocked || !motion || finishes.dirty}
-                    onPress={() => solve("adaptWeights", range)}
-                  >
-                    <Bone /> Adapt weights
-                  </Button>
-                </Tooltip>
-                <small>
-                  Bone motion only. Check fabric simulation and other layers
-                  separately.
-                </small>
-              </div>
-            </details>
-          </div>
-        )}
         {tab === "Body visibility" && coverageChanged && (
           <div className="section maskChanged">
             <div className="infoBox caution">
@@ -1706,7 +1641,7 @@ export function Inspector({
           <>
             <Button
               isDisabled={blocked || !motion || !item.weighted}
-              onPress={scan}
+              onPress={() => openTab("Scan motion")}
             >
               Scan motion
             </Button>
@@ -1764,213 +1699,5 @@ export function Inspector({
         )}
       </div>
     </>
-  );
-}
-
-function Findings({
-  report,
-  item,
-  view,
-  enabled,
-  brush,
-}: {
-  report: Report;
-  item: Piece;
-  view: Viewport;
-  enabled: boolean;
-  brush: () => void;
-}) {
-  const { frames, worst, peak, fold } = report;
-  const panel = useRef<HTMLDivElement>(null);
-  const [sample, choose] = useState<{ index: number; metric: Metric }>({
-    index: worst,
-    metric: frames[worst].depth > 0 ? "depth" : "crossings",
-  });
-  useEffect(() => {
-    choose({
-      index: report.worst,
-      metric: report.frames[report.worst].depth > 0 ? "depth" : "crossings",
-    });
-    panel.current?.scrollIntoView({ block: "nearest" });
-  }, [report]);
-  const { metric, index } = frames[sample.index]
-    ? sample
-    : { index: worst, metric: "crossings" as const };
-  const f = frames[index];
-  const most = mostCrossings(report);
-  const last = frames.length - 1;
-  const { affected, previous, next } = clippingFrames(report, index);
-  const active = enabled && item.visible;
-  const issue = metrics[metric].issue;
-  const jump = (n: number, key: Metric, reference = false) => {
-    if (!active) return;
-    choose({ index: n, metric: key });
-    view.locateIssue(item, report, n, metrics[key].issue, reference);
-  };
-  const marked =
-    issue === "contact"
-      ? f.focus || f.marks.length
-      : issue === "stretch"
-        ? f.edge
-        : f.fold;
-  const max = frames.reduce((top, frame) => Math.max(top, frame[metric]), 1e-8);
-  // Bucket long clips by peak, so even one bad frame stays visible.
-  const bins = Math.min(96, frames.length);
-  const x = (i: number) => ((i + 0.5) * 100) / bins;
-  const bin = (i: number) => Math.floor((i * bins) / frames.length);
-  const peaks = new Array<number>(bins).fill(0);
-  frames.forEach((frame, i) => {
-    const k = bin(i);
-    peaks[k] = Math.max(peaks[k], frame[metric]);
-  });
-  return (
-    <div className="stack findings" ref={panel}>
-      <h3>
-        {affected} of {frames.length} frames with body clipping
-      </h3>
-      {!item.visible && <p>Show this garment to locate a finding.</p>}
-      <div className="segments metrics">
-        {(
-          [
-            ["depth", worst, frames[worst].depth, "Deepest"],
-            ["crossings", most, frames[most].crossings, "Most crossings"],
-            ["stretch", peak, frames[peak].edge, "Stretch"],
-            ["self", fold, frames[fold].fold, "Folds"],
-          ] as const
-        ).map(([key, target, available, label]) => (
-          <Button
-            key={key}
-            size="sm"
-            variant="ghost"
-            aria-pressed={key === metric}
-            isDisabled={!active || !available}
-            onPress={() => jump(target, key)}
-          >
-            {label}
-          </Button>
-        ))}
-      </div>
-      <div className="row between">
-        <small>{metrics[metric].label}</small>
-        <strong>{metrics[metric].format(f[metric])}</strong>
-      </div>
-      {last > 0 && (
-        <>
-          <svg
-            viewBox="0 0 100 30"
-            preserveAspectRatio="none"
-            aria-hidden="true"
-          >
-            {peaks.map((v, i) => (
-              <line
-                key={i}
-                x1={x(i)}
-                x2={x(i)}
-                y1={28}
-                y2={27 - (v * 25) / max}
-                strokeWidth={Math.min(1, 65 / bins)}
-                stroke={
-                  i === bin(index)
-                    ? "currentColor"
-                    : v >= 0.65 * max
-                      ? "#f8bc29"
-                      : "#818184"
-                }
-              />
-            ))}
-          </svg>
-          <div className="row between">
-            <small>Review frame</small>
-            <span>
-              {index} / {last}
-            </span>
-          </div>
-          <Range
-            value={index}
-            min={0}
-            max={last}
-            label="Review frame"
-            change={(n) => jump(n, metric)}
-          />
-        </>
-      )}
-      {affected > 0 && last > 0 && (
-        <div className="row between">
-          <Tool
-            label="Previous frame with body clipping"
-            disabled={!active || (previous === index && issue === "contact")}
-            onPress={() =>
-              jump(previous, issue === "contact" ? metric : "crossings")
-            }
-          >
-            <ChevronLeft />
-          </Tool>
-          <small>Skip clear frames</small>
-          <Tool
-            label="Next frame with body clipping"
-            disabled={!active || (next === index && issue === "contact")}
-            onPress={() =>
-              jump(next, issue === "contact" ? metric : "crossings")
-            }
-          >
-            <ChevronRight />
-          </Tool>
-        </div>
-      )}
-      <p>
-        {f.crossings.toLocaleString()} crossing pairs · {f.depth.toFixed(2)} mm
-        depth · {f.stretch.toFixed(2)}× stretch · {f.self.toLocaleString()}{" "}
-        self-intersections
-      </p>
-      <small>
-        {issue === "stretch"
-          ? f.edge
-            ? "The highlighted edge stretches most in this frame."
-            : "No stretched edge was marked here."
-          : issue === "fold"
-            ? f.fold
-              ? "The two marked faces intersect each other."
-              : "No intersecting faces were marked here."
-            : f.partial
-              ? "Only a sample of crossing faces is marked."
-              : marked
-                ? "Red marks show where the body clips through the garment."
-                : "No body crossing found here."}{" "}
-        {f.unknown > 0 && f.unknown + " uncertain samples."} Bone motion only.
-      </small>
-      <div className="row tabs">
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active}
-          onPress={() => jump(index, metric)}
-        >
-          Show pose
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!active || !marked}
-          onPress={() => jump(index, metric, true)}
-        >
-          Find in reference
-        </Button>
-      </div>
-      <Button
-        size="sm"
-        variant="primary"
-        isDisabled={!active || !marked}
-        onPress={() => {
-          jump(index, metric, true);
-          brush();
-        }}
-      >
-        Sculpt here
-      </Button>
-      <small>
-        The marks refer to the scanned pose. Moving the timeline clears them.
-        Scan again after an edit.
-      </small>
-    </div>
   );
 }

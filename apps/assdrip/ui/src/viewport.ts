@@ -370,6 +370,7 @@ export class Viewport {
       });
   }
   private removeMark?: () => void;
+  private markerPoint?: T.Vector3;
   reviewFrame?: number;
   time: Time = {
     frame: 0,
@@ -396,7 +397,10 @@ export class Viewport {
   private onTick(t: Time) {
     for (const tick of this.clocks) tick(t);
   }
-  constructor(private canvas: HTMLCanvasElement) {
+  constructor(
+    private canvas: HTMLCanvasElement,
+    private pin: HTMLDivElement,
+  ) {
     this.renderer = new T.WebGLRenderer({
       canvas,
       alpha: true,
@@ -1101,6 +1105,8 @@ export class Viewport {
     this.removeMark();
     this.removeMark = undefined;
     this.reviewFrame = undefined;
+    this.markerPoint = undefined;
+    this.pin.hidden = true;
     this.draw = true;
   }
   locateIssue(
@@ -1109,6 +1115,7 @@ export class Viewport {
     index: number,
     issue: Issue,
     reference: boolean,
+    label: string,
   ) {
     const layer = this.layers.get(item.id);
     if (
@@ -1118,7 +1125,7 @@ export class Viewport {
       report.frames.length !== this.pose.clip.frames ||
       !report.frames[index]
     )
-      return;
+      return false;
     // Motion findings are measured on the original skinned mesh.
     this.seek(reference ? null : index, false);
     const info = locate(
@@ -1127,9 +1134,12 @@ export class Viewport {
       issue,
       reference ? null : this.pose.values,
     );
-    if (!info) return;
-    this.removeMark = marker(this.scene, info);
-    if (reference) this.reviewFrame = index;
+    if (!info) return false;
+    this.removeMark = marker(this.scene, info, true);
+    this.markerPoint = info.center.clone();
+    this.pin.querySelector("span > span")!.textContent = label;
+    if (!reference) return true;
+    this.reviewFrame = index;
     const { center } = info;
     const look = new T.Vector3(center.x, 0, center.z);
     if (look.length() < 0.045) look.set(0, 0, 1);
@@ -1138,6 +1148,7 @@ export class Viewport {
     this.camera.position.copy(center).addScaledVector(look, 1.08);
     this.controls.update();
     this.draw = true;
+    return true;
   }
   previewBrush() {
     this.stack(this.synced);
@@ -1176,6 +1187,7 @@ export class Viewport {
       close,
       () => (this.draw = true),
       inspect,
+      () => (this.reviewFrame !== undefined ? this.markerPoint : undefined),
     );
     const restore = () => {
       if (!this.exitBrush) return;
@@ -1399,6 +1411,19 @@ export class Viewport {
     }
     if (this.draw) {
       this.renderer.render(this.scene, this.camera);
+      if (this.markerPoint) {
+        const p = this.markerPoint.clone().project(this.camera);
+        this.pin.hidden =
+          Math.max(Math.abs(p.x), Math.abs(p.y), Math.abs(p.z)) > 1;
+        if (!this.pin.hidden) {
+          this.pin.style.left = (p.x + 1) * 50 + "%";
+          this.pin.style.top = (1 - p.y) * 50 + "%";
+          this.pin.classList.toggle(
+            "flip",
+            ((1 - p.x) * this.canvas.clientWidth) / 2 < 220,
+          );
+        }
+      }
       this.draw = false;
     } else if (this.warmPick) {
       this.warmPick = false;

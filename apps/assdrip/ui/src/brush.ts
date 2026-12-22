@@ -110,6 +110,7 @@ export function paintSurface(
   exit: () => void,
   draw: () => void,
   inspect: (rows: [number, number][]) => void,
+  referencePin: () => T.Vector3 | undefined,
 ) {
   const layer = layers.get(item.id);
   if (!layer || !item.visible) return () => {};
@@ -182,7 +183,18 @@ export function paintSurface(
       return;
     }
     if (drag && (opts.island || anchored)) return;
-    const hit = closestHit(ray.ray, targets);
+    let hit = closestHit(ray.ray, targets);
+    // The skin can occlude the very triangle marked by the scan. Only
+    // allow a local sculpt dab which still covers the active reference pin.
+    const pin = sculpting && !opts.island && referencePin();
+    const reach = Math.min(opts.radius, 38) / 1000;
+    if (pin && hit && hit.object === layers.get("body")?.mesh &&
+        ray.ray.distanceSqToPoint(pin) <= reach * reach) {
+      const picked = closestHit(ray.ray, [{ object: layer!.mesh, geo }]);
+      if (picked && picked.point.distanceToSquared(pin) <= reach * reach
+        && hit.point.distanceToSquared(picked.point) <= reach * reach)
+        hit = picked;
+    }
     if (!hit?.face || hit.object !== layer!.mesh) {
       if (!drag) {
         cancelAnimationFrame(frame);

@@ -18,16 +18,16 @@ export const metrics: Record<
 > = {
   depth: {
     issue: "contact",
-    label: "Penetration depth",
-    format: (n) => n.toFixed(2) + " mm",
+    label: "Depth",
+    format: (n) => Number(n.toFixed(2)) + " mm",
   },
-  crossings: { issue: "contact", label: "Crossing pairs", format: String },
+  crossings: { issue: "contact", label: "Triangle pairs", format: String },
   stretch: {
     issue: "stretch",
     label: "Edge stretch",
-    format: (n) => n.toFixed(2) + "×",
+    format: (n) => Math.round((n - 1) * 100) + "%",
   },
-  self: { issue: "fold", label: "Self-intersections", format: String },
+  self: { issue: "fold", label: "Self crossings", format: String },
 };
 
 // A point may be completely inside the body without a crossing at its face.
@@ -161,6 +161,7 @@ export function locate(
 export function marker(
   scene: T.Scene,
   info: NonNullable<ReturnType<typeof locate>>,
+  screenPin = false,
 ) {
   const group = new T.Group();
   // X-ray marks remain readable even when the offending face is under skin.
@@ -187,6 +188,7 @@ export function marker(
     new T.RingGeometry(0.012, 0.014, 48),
     new T.MeshBasicMaterial({ ...flags, color: 0xffed96, side: T.DoubleSide }),
   );
+  ring.visible = !screenPin;
   ring.position.copy(info.center);
   ring.onBeforeRender = (_renderer, _scene, camera) => {
     ring.quaternion.copy(camera.quaternion);

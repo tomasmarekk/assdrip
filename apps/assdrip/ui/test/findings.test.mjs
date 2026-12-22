@@ -120,12 +120,16 @@ test("review skips clear frames, keeps fully embedded points and wraps both ways
 });
 
 test("chart units and viewport markers follow the selected measure", () => {
+  assert.equal(metrics.depth.format(3.8), "3.8 mm");
+  assert.equal(metrics.depth.format(0.084), "0.08 mm");
+  assert.equal(metrics.stretch.format(1), "0%");
+  assert.equal(metrics.stretch.format(1.12), "12%");
   assert.deepEqual(
     Object.values(metrics).map((m) => [m.issue, m.format(3)]),
     [
-      ["contact", "3.00 mm"],
+      ["contact", "3 mm"],
       ["contact", "3"],
-      ["stretch", "3.00×"],
+      ["stretch", "200%"],
       ["fold", "3"],
     ],
   );
