@@ -310,7 +310,11 @@ export function MotionLibrary({
   }
   const miss = !!query.trim() && !local.length;
   return (
-    <Dialog title="Motion library" icon={<Activity />} close={close}>
+    <Dialog
+      title="Motion library"
+      icon={miss ? <Search /> : <Activity />}
+      close={close}
+    >
       {status}
       <div className="stack motionLibrary">
         {data.clip && (

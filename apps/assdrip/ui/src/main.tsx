@@ -57,6 +57,7 @@ import {
   SlidersHorizontal,
   Sun,
   Trash2,
+  Paintbrush,
   Undo2,
   UserRound,
   X,
@@ -2493,11 +2494,11 @@ function App() {
             ) : panel === "save" || panel === "discard" ? (
               <Save />
             ) : panel === "switchLayer" ? (
-              <Layers3 />
+              <Paintbrush />
             ) : panel === "new" || panel === "body" ? (
               <Users />
             ) : panel === "remove" ? (
-              <CircleAlert />
+              <Trash2 />
             ) : (
               <Shirt />
             )

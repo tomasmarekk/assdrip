@@ -6,6 +6,7 @@ import {
   RotateCw,
   X,
   FileWarning,
+  Folder,
   FolderOpen,
   Info,
   FileBox,
@@ -167,7 +168,7 @@ export function FailureDialog({
   return (
     <Dialog
       title={heading}
-      icon={save ? <FolderOpen /> : refit ? <TriangleAlert /> : <FileWarning />}
+      icon={save ? <Folder /> : refit ? <TriangleAlert /> : <FileWarning />}
       close={close}
     >
       {issue.kind === "unsupported" ? (

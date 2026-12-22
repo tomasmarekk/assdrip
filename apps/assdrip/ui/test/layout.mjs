@@ -21,8 +21,8 @@ import { installBridge } from "./desktop-fixture.mjs";
 // Design coordinates are relative to the content area, excluding the Windows
 // frame. After npm run build, run npm run test:layout. STUDIO_CAPTURE writes
 // screenshots and measurements locally. For pixel checks set STUDIO_REFERENCES
-// to the directory of 1x Figma PNGs (header.png, 18.01.png to 18.06.png
-// the panel frames below, 13.04.png, 14.02.png and context-hints.png).
+// to the directory of full 1x Figma frames plus header.png, context-hints.png,
+// and the six toolbar exports 18.01.caption.png through 18.06.caption.png.
 // Never store character files or design screenshots in the repository.
 const output = process.env.STUDIO_CAPTURE;
 const references = process.env.STUDIO_REFERENCES;
@@ -119,8 +119,22 @@ try {
       );
     });
   };
-  const measure = async (label, expected) => {
-    await settle();
+  const dialogs = new Map(),
+    frames = new Set(),
+    bounds = {};
+  const measure = async (label, expected, keepPointer = false) => {
+    if (!keepPointer) await settle();
+    const box = expected[".py-dialog"];
+    // The compact dialog family shares a 38px badge and a 32px close target.
+    if (box && box[2] <= 680) {
+      const [x, y, w] = box;
+      dialogs.set(label, box);
+      expected = {
+        ...expected,
+        ".dialog .py-heading-panel .tileIcon": [x + 25, y + 21, 38, 38],
+        ".dialog .py-heading-panel .tileIcon svg": [x + 35, y + 31, 18, 18],
+      };
+    }
     const actual = await page.evaluate(
       (keys) =>
         Object.fromEntries(
@@ -135,6 +149,7 @@ try {
     );
     for (const [selector, box] of Object.entries(expected)) {
       measured++;
+      (bounds[label] ??= []).push([selector, box, actual[selector]]);
       if (
         !actual[selector] ||
         box.some(
@@ -145,6 +160,8 @@ try {
     }
   };
   const capture = async (id, header = false) => {
+    frames.add(id);
+    const dialogBox = dialogs.get(id);
     const modal = id === "14.02";
     const pendingMaterials = id === "13.04";
     const panel = [
@@ -209,19 +226,31 @@ try {
     }
     if (
       !output &&
-      !(references && (header || modal || panel || pendingMaterials))
+      !(
+        references &&
+        (header || modal || panel || pendingMaterials || dialogBox)
+      )
     )
       return;
     const png = await page.screenshot({
       animations: "disabled",
-      ...(header ? { clip: { x: 0, y: 0, width: 1440, height: 64 } } : {}),
+      ...(id === "header"
+        ? { clip: { x: 0, y: 0, width: 1440, height: 64 } }
+        : {}),
     });
     if (output) writeFileSync(join(output, id + ".actual.png"), png);
-    if (!references || !(header || modal || panel || pendingMaterials)) return;
-    const reference = readFileSync(join(references, id + ".png"));
+    if (
+      !references ||
+      !(header || modal || panel || pendingMaterials || dialogBox)
+    )
+      return;
+    // The full Figma frame clips the top corners, whereas Windows rounds
+    // them outside the webview. Test every button pixel on the source toolbar.
+    const suffix = header && id !== "header" ? ".caption.png" : ".png";
+    const reference = readFileSync(join(references, id + suffix));
     const scores = await page.evaluate(
-      async ({ pair, modal, panel, fabric, pendingMaterials }) => {
-        const height = modal || fabric ? 910 : panel ? 130 : 64;
+      async ({ pair, modal, panel, fabric, pendingMaterials, dialogBox }) => {
+        const height = modal || fabric || dialogBox ? 910 : panel ? 130 : 64;
         const images = await Promise.all(
           pair.map(async (data) => {
             const blob = await fetch("data:image/png;base64," + data).then(
@@ -240,14 +269,23 @@ try {
           ? [["dimmed wordmark", 20, 16, 100, 32]]
           : panel
             ? [["panel icon", 1124, 82, 36, 36]]
-            : ["minimize", "maximize/restore", "close"].map((name, i) => [
-                name,
-                1302 + 46 * i,
-                0,
-                46,
-                64,
-              ]);
-        if (!panel && !modal && !pendingMaterials)
+            : dialogBox && !modal
+              ? []
+              : ["minimize", "maximize/restore", "close"].map((name, i) => [
+                  name,
+                  1302 + 46 * i,
+                  0,
+                  46,
+                  64,
+                ]);
+        if (dialogBox) {
+          const [x, y, w] = dialogBox;
+          regions.push(
+            ["dialog icon", x + 25, y + 21, 38, 38],
+            ["dialog close", x + w - 57, y + 24, 32, 32],
+          );
+        }
+        if (!panel && !modal && !pendingMaterials && !dialogBox)
           regions.push(["wordmark", 20, 16, 100, 32]);
         if (fabric) regions.push(["fabric waves", 414, 857, 32, 34]);
         if (modal)
@@ -264,7 +302,9 @@ try {
           // Thin Lucide paths have few solid pixels. Compare the icon in
           // place against translating just its strokes one pixel each way,
           // without counting the badge corners or the neighbouring label.
-          const shifts = panel ? [4, -4, 1440 * 4, -1440 * 4] : [];
+          const glyph =
+            panel || control === "dialog icon" || control === "dialog close";
+          const shifts = glyph ? [4, -4, 1440 * 4, -1440 * 4] : [];
           const errors = shifts.map(() => 0);
           let inkError = 0;
           let total = 0,
@@ -285,7 +325,7 @@ try {
               worst = Math.max(worst, delta);
               if (images[1][offset] === 255) flat = Math.max(flat, delta);
               if (
-                panel &&
+                glyph &&
                 Math.abs(x - left - w / 2) <= 10 &&
                 Math.abs(y - top - h / 2) <= 10
               ) {
@@ -311,7 +351,7 @@ try {
             large,
             worst,
             flat,
-            ...(panel
+            ...(glyph
               ? {
                   shiftError: Number(
                     (inkError / Math.max(1, Math.min(...errors))).toFixed(3),
@@ -327,6 +367,7 @@ try {
         panel,
         pendingMaterials,
         fabric: id === "01.02",
+        dialogBox,
       },
     );
     for (const score of scores) {
@@ -473,34 +514,6 @@ try {
     });
   assert.deepEqual(glyph, [1366, 27, 10, 10, 1, "1px"]);
   await capture("header", true);
-  await button("Maximize").click();
-  await button("Restore").waitFor();
-  await settle();
-  await capture("18.01", true);
-  await button("Restore").hover();
-  await capture("18.03", true);
-  await button("Restore").click();
-  await button("Minimize").hover();
-  await capture("18.02", true);
-  await button("Close window").hover();
-  await capture("18.04", true);
-  await page.mouse.down();
-  await capture("18.05", true);
-  await page.mouse.move(400, 310);
-  await page.mouse.up();
-  await page.evaluate(() => {
-    Object.defineProperty(document, "hasFocus", {
-      configurable: true,
-      value: () => false,
-    });
-    window.dispatchEvent(new Event("blur"));
-  });
-  await page.locator('.windowBar[data-active="false"]').waitFor();
-  await capture("18.06", true);
-  await page.evaluate(() => {
-    delete document.hasFocus;
-    window.dispatchEvent(new Event("focus"));
-  });
   await button("Fabric preview").click();
   await page.locator(".fitActions button").nth(1).click();
   await page.locator(".sculptTools").waitFor();
@@ -813,7 +826,7 @@ try {
   });
 
   await page.locator(".empty").waitFor();
-  await measure("01.01", {
+  const overview = {
     ".empty": [16, 298, 228, 216],
     ".empty .tileIcon": [109, 321, 42, 42],
     ".overview .person": [1124, 153, 296, 56],
@@ -821,8 +834,42 @@ try {
     ".overview dl": [1124, 257, 296, null],
     ".panelFooter button": [1124, 786, 296, 36],
     ".timeline .py-thumb": [414, 868, 14, 14],
-  });
+  };
+  await measure("01.01", overview);
   await capture("01.01");
+  const caption = async (id) => {
+    await measure(id, overview, true);
+    await capture(id, true);
+  };
+  await button("Maximize").click();
+  await button("Restore").waitFor();
+  await settle();
+  await caption("18.01");
+  await button("Restore").hover();
+  await caption("18.03");
+  await button("Restore").click();
+  await button("Minimize").hover();
+  await caption("18.02");
+  await button("Close window").hover();
+  await caption("18.04");
+  await page.mouse.down();
+  await caption("18.05");
+  await page.mouse.move(400, 310);
+  await page.mouse.up();
+  await page.evaluate(() => {
+    Object.defineProperty(document, "hasFocus", {
+      configurable: true,
+      value: () => false,
+    });
+    window.dispatchEvent(new Event("blur"));
+  });
+  await page.locator('.windowBar[data-active="false"]').waitFor();
+  await caption("18.06");
+  await page.evaluate(() => {
+    delete document.hasFocus;
+    window.dispatchEvent(new Event("focus"));
+  });
+
   // Scan the synthetic body's center column. The triangle's base should
   // leave space for footwear above the overlay, which starts at y=750.
   const strip = await page.screenshot({
@@ -875,13 +922,25 @@ try {
       capture,
       dialog,
     });
+  // A stale screenshot from an older test run cannot fill a gap in coverage.
+  const chapterLengths = [
+    10, 11, 9, 10, 9, 10, 10, 12, 10, 11, 13, 13, 11, 11, 11, 13, 9, 13,
+  ];
+  const pad = (n) => String(n).padStart(2, "0");
+  chapterLengths.forEach((size, i) => {
+    for (let j = 1; j <= size; j++) {
+      const id = pad(i + 1) + "." + pad(j);
+      if (!frames.has(id) || !bounds[id]?.length)
+        failures.push([id, "missing capture or measurement"]);
+    }
+  });
   if (metrics.length)
     console.table(metrics.map((m) => ({ ...m, mean: m.mean.toFixed(3) })));
   if (output)
     writeFileSync(
       join(output, "measurements.json"),
       JSON.stringify(
-        { measured, metrics, contextBackground, errors, failures },
+        { measured, metrics, contextBackground, errors, failures, bounds },
         null,
         2,
       ),

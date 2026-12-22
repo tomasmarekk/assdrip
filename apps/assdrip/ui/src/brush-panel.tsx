@@ -505,7 +505,7 @@ export function BrushPanel({
       {discard && (
         <Dialog
           title="Discard this brush session?"
-          icon={<CircleAlert />}
+          icon={<Undo2 />}
           close={() => askDiscard(false)}
         >
           <p>

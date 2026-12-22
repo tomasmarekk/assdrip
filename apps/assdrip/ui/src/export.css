@@ -127,19 +127,6 @@
 .nativeExport ~ .infoBox {
   min-height: 56px;
 }
-.dialog.py-dialog:has(
-    .exportCheck,
-    .exportRow,
-    .exportDetails,
-    .exportProgress,
-    .projectPath
-  )
-  .py-heading-panel
-  .tileIcon
-  svg.lucide {
-  width: 18px;
-  height: 18px;
-}
 .dialog .exportRow .tileIcon:not(:has(.thumb)) {
   width: 32px;
   height: 32px;
