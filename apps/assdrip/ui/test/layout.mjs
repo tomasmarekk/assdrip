@@ -614,6 +614,26 @@ try {
     ".timeline .py-thumb": [414, 868, 14, 14],
   });
   await capture("01.01");
+  // Scan the synthetic body's center column. The triangle's base should
+  // leave space for footwear above the overlay, which starts at y=750.
+  const strip = await page.screenshot({
+    clip: { x: 682, y: 700, width: 1, height: 80 },
+  });
+  const baseline = await page.evaluate(async (data) => {
+    const blob = await fetch("data:image/png;base64," + data).then((r) =>
+      r.blob(),
+    );
+    const bitmap = await createImageBitmap(blob);
+    const ctx = new OffscreenCanvas(1, 80).getContext("2d");
+    ctx.drawImage(bitmap, 0, 0);
+    bitmap.close();
+    const pixels = ctx.getImageData(0, 0, 1, 80).data;
+    for (let i = 79; i >= 0; i--)
+      if (pixels[i * 4] - pixels[i * 4 + 2] > 30) return i + 700;
+    return -1;
+  }, strip.toString("base64"));
+  assert(baseline >= 726 && baseline <= 733, "Body baseline at " + baseline);
+
   await button("Motion library").click();
   await dialog("14.01", [442, 268, 556, 438], {
     ".motionRows": [467, 508, 506, 56],

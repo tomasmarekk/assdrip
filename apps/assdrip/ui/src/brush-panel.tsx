@@ -892,7 +892,7 @@ export function BrushPanel({
                           onPress={() => target(bone, w)}
                         >
                           <span className="grow">{names[bone]}</span>
-                          {+(w * 100).toFixed(1)}%
+                          {w > 0 && w < 0.001 ? "<0.1" : +(w * 100).toFixed(1)}%
                         </Button>
                       ))}
                       {weightLegend}

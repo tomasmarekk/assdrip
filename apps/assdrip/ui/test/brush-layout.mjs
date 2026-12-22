@@ -28,7 +28,7 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
   };
   let page = await open({
     ...base,
-    fixture: { weights: [4, 0.58, 5, 0.26, 6, 0.12, 3, 0.04] },
+    fixture: { weights: [4, 0.58, 5, 0.26, 6, 0.1599, 3, 0.0001] },
   });
   const brush = async () => {
     await page.locator(".fitActions button").nth(1).click();
@@ -48,6 +48,7 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
   await page.locator(".boneResult").first().waitFor();
   assert.equal(await page.locator(".boneResult").count(), 4);
   assert.match(await page.locator(".boneResult").first().innerText(), /58%/);
+  assert.match(await page.locator(".boneResult").last().innerText(), /<0\.1%/);
   await frame("03.03", {
     ".boneResult": [1124, 351, 296, 36],
     ".paintLegend": [1124, 543, 296, 40],

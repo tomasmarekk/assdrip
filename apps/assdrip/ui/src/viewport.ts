@@ -700,13 +700,16 @@ export class Viewport {
     const size = bounds.getSize(new T.Vector3()),
       center = bounds.getCenter(new T.Vector3());
     if (!id) {
+      // Frame the body slightly above center so shoes stay clear of the
+      // context gradient. Selection framing still targets the mesh center.
+      center.y -= size.y * 0.016;
       this.floor = bounds.min.y;
       this.ground.position.y = this.floor - 0.001;
       this.grid.position.y = this.floor;
     }
     const dist =
       Math.max(size.y, Math.max(size.x, size.z) / this.camera.aspect, 0.01) *
-      (id ? 2.65 : 2.5);
+      (id ? 2.65 : 2.62);
     this.controls.target.copy(center);
     this.camera.position
       .copy(center)
