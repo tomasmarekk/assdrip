@@ -257,7 +257,7 @@ function App() {
     item.id === setup.id &&
     (item.fit ? setup.adjust === item.revision : setup.adjust === undefined) &&
     item.visible &&
-    data?.profile
+    (!item.fit || data?.profile)
       ? setup
       : null;
   const editing = !!item?.visible && brushing === item.id;
@@ -614,7 +614,6 @@ function App() {
       );
       if (
         ["add", "tryOn", "extractItem"].includes(action.type) &&
-        current.profile &&
         next &&
         !current.pieces.at(-1)?.fit
       ) {
@@ -1840,6 +1839,10 @@ function App() {
             pieces={items}
             busy={!!busy}
             added={fitting.added}
+            chooseCharacter={data?.profile ? undefined : () => {
+              arrange(undefined);
+              show("body");
+            }}
             arms={data?.profile?.arms}
             bones={data?.profile?.boneNames ?? []}
             clipName={item.weighted ? data?.clip?.name : undefined}

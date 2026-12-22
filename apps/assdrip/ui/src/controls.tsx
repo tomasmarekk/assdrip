@@ -1023,7 +1023,7 @@ export function Inspector({
                         : "Placement and clearance"
                     }
                     isDisabled={
-                      blocked || !canFit || (item.fit && !!item.frozen)
+                      blocked || (item.fit && (!canFit || !!item.frozen))
                     }
                     onPress={adjust}
                   />

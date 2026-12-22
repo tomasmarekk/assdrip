@@ -260,4 +260,43 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   assert(
     await setup.getByRole("checkbox", { name: "Keep source size" }).isChecked(),
   );
+
+  const empty = await open({
+    name: "Sample",
+    profile: null,
+    pieces: [{ name: "Jacket" }],
+    outfits: [],
+  });
+  await empty.locator(".layer").click();
+  await empty.locator(".fitActions button").first().click();
+  await button("Position garment").waitFor();
+  assert(await button("Auto fit").isDisabled());
+  await measure("10.10", {
+    ".fitMethod": [1124, 170, 296, 36],
+    ".missingTarget .infoBox": [1124, 218, 296, 56],
+    ".missingTarget > button": [1124, 286, 296, 32],
+    ".missingTarget h3": [1124, 330, 296, 24],
+    ".missingTarget p": [1124, 366, 296, 40],
+    ".setupFooter button:last-child": [1124, 746, 296, 36],
+    ".setupFooter button:first-child": [1124, 790, 296, 32],
+  });
+  await capture("10.10");
+  await click("Position garment");
+  const x = empty.locator(".fitting .axes input").first();
+  await x.fill("34");
+  await x.press("Tab");
+  await click("Save placement");
+  await empty.locator(".fitActions").waitFor();
+  assert.equal(await empty.evaluate(() => window.actions.at(-1).type), "place");
+  assert.deepEqual(
+    await empty.evaluate(() => window.actions.at(-1).placement.translation_mm),
+    [34, 0, 0],
+  );
+  assert.equal(
+    await empty.evaluate(() => window.calls.includes("dress_preview")),
+    false,
+  );
+  await empty.locator(".fitActions button").first().click();
+  await click("Choose a character");
+  await empty.locator(".py-dialog").waitFor();
 }

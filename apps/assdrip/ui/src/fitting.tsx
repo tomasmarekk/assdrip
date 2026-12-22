@@ -22,6 +22,8 @@ import {
   CircleDashed,
   Bone,
   PersonStanding,
+  UserRound,
+  TriangleAlert,
   Ellipsis,
   X,
   ScanLine,
@@ -223,6 +225,7 @@ type Props = {
   arms?: ArmRig | null;
   bones: string[];
   clipName?: string;
+  chooseCharacter?: () => void;
   finish: (a?: Action) => void;
 };
 export function Fitting({
@@ -234,6 +237,7 @@ export function Fitting({
   bones,
   arms,
   clipName,
+  chooseCharacter,
   finish,
   run,
 }: Props) {
@@ -293,14 +297,15 @@ export function Fitting({
     : patternFor(selection, kind, false, matchRise, turns);
   const skirtHem = adjusting ? null : dressHem(selection, kind, false);
   const hasPreset = !!attach || !!style || skirtHem !== null;
-  const manual = !adjusting && (positionFirst || !hasPreset);
+  const missingBody = !!chooseCharacter;
+  const manual = !adjusting && (missingBody || positionFirst || !hasPreset);
   const choosing = step === 1 && !manual && !areaStep;
   const targeting = step === 1 && !manual && areaStep;
   const suggestedJoint = defaultAnchor(kind, selection);
   const joint = manual
     ? (anchor ?? (bones.includes(suggestedJoint) ? suggestedJoint : ""))
     : "";
-  const reviewing = manual && step === 2;
+  const reviewing = !missingBody && manual && step === 2;
   const [correct, correctContact] = useState(true);
   const [pose, setPose] = useState<ArmPose>(neutralArms);
   const [poseStart, editPose] = useState<ArmPose>();
@@ -311,7 +316,7 @@ export function Fitting({
     editPose(undefined);
     setPose(neutralArms());
   }
-  const editing = manual ? step === 1 && !matching : step === 2;
+  const editing = manual && !missingBody ? step === 1 && !matching : step === 2;
   const distance =
     weightRange ??
     (manual || style?.cut === "outfit"
@@ -532,18 +537,35 @@ export function Fitting({
     const resume =
       manual && session.current === undefined && positionFirst && !added;
     session.current = scope;
-    const p = resume
-      ? initial
-      : adjusting || points
-        ? identity
-        : view.placementFor(item.id, selection, manual && keep, kind, initial);
+    const p =
+      missingBody || resume
+        ? initial
+        : adjusting || points
+          ? identity
+          : view.placementFor(
+              item.id,
+              selection,
+              manual && keep,
+              kind,
+              initial,
+            );
     stack.current = [];
     undo.current = [];
     base.current = prev.current = p;
     set(p);
     read(undefined);
     return restore;
-  }, [scope, item.id, view, selection, points, keep, isolated, adjusting]);
+  }, [
+    scope,
+    item.id,
+    view,
+    selection,
+    points,
+    keep,
+    isolated,
+    adjusting,
+    missingBody,
+  ]);
   useLayoutEffect(() => {
     if (isolated) return;
     if (!editing || busy) {
@@ -784,6 +806,10 @@ export function Fitting({
       go(step + 1);
       return;
     }
+    if (missingBody) {
+      finish({ type: "place", id: item.id, placement });
+      return;
+    }
     if (joint) {
       finish({
         type: "attachRigid",
@@ -1008,7 +1034,7 @@ export function Fitting({
           icon={
             step === 0 ? (
               <FileBox />
-            ) : step === 1 ? (
+            ) : step === 1 && !missingBody ? (
               targeting ? (
                 <PersonStanding />
               ) : (
@@ -1028,15 +1054,17 @@ export function Fitting({
           subtitle={
             (adjusting ? "" : step + 1 + " / 3    ·    ") +
             (step === 1
-              ? targeting
-                ? kind
-                : "Select a garment type"
+              ? missingBody
+                ? "Select a character"
+                : targeting
+                  ? kind
+                  : "Select a garment type"
               : step === 0 || adjusting
                 ? item.name
                 : kind)
           }
         >
-          {choosing || targeting ? (
+          {choosing || targeting || (step === 1 && missingBody) ? (
             <Tool
               label="Setup options"
               active={options}
@@ -1062,21 +1090,22 @@ export function Fitting({
               maxValue={100}
             />
           )}
-          {options && (choosing || targeting) && (
-            <div className="section">
-              {key !== null && !accessory && (
-                <Clearance ease={ease} allow={allow} />
-              )}
-              <Button
-                size="sm"
-                isDisabled={busy}
-                variant="secondary"
-                onPress={() => finish(undefined)}
-              >
-                {added ? "Keep original and exit" : "Exit setup"}
-              </Button>
-            </div>
-          )}
+          {options &&
+            (choosing || targeting || (step === 1 && missingBody)) && (
+              <div className="section">
+                {key !== null && !accessory && (
+                  <Clearance ease={ease} allow={allow} />
+                )}
+                <Button
+                  size="sm"
+                  isDisabled={busy}
+                  variant="secondary"
+                  onPress={() => finish(undefined)}
+                >
+                  {added ? "Keep original and exit" : "Exit setup"}
+                </Button>
+              </div>
+            )}
           <div className="section setupIntro">
             {adjusting ? (
               <p>
@@ -1150,7 +1179,7 @@ export function Fitting({
                     </div>
                   </div>
                 )}
-                {(step === 2 || (step === 1 && manual)) && (
+                {!missingBody && (step === 2 || (step === 1 && manual)) && (
                   <p>
                     {step === 1
                       ? "Choose an area for a starting position. Move, rotate or scale the original shape before fitting."
@@ -1204,6 +1233,53 @@ export function Fitting({
                 <MaterialEditor review edit={materials} disabled={busy} />
               </div>
             </>
+          ) : chooseCharacter ? (
+            step === 1 ? (
+              <div className="section missingTarget">
+                <div
+                  className="fitEase fitMethod"
+                  role="group"
+                  aria-label="Placement method"
+                >
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-pressed={false}
+                    isDisabled
+                  >
+                    Auto fit
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    aria-pressed={true}
+                    onPress={next}
+                  >
+                    Position first
+                  </Button>
+                </div>
+                <div className="infoBox caution">
+                  <TriangleAlert />
+                  Choose a body to enable automatic fitting and weight transfer.
+                </div>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={busy}
+                  onPress={chooseCharacter}
+                >
+                  <UserRound />
+                  Choose a character
+                </Button>
+                <h3>Manual setup</h3>
+                <p>
+                  Place the garment and save its position until you are ready to
+                  fit.
+                </p>
+              </div>
+            ) : (
+              placementControls
+            )
           ) : step === 1 ? (
             <>
               <div className="section">
@@ -1831,18 +1907,22 @@ export function Fitting({
                 {
                   [
                     "Choose area",
-                    joint
-                      ? "Review attachment"
-                      : manual
-                        ? "Preview fit"
-                        : targeting
-                          ? "Position & fit"
-                          : "Use " + kind,
-                    joint
-                      ? "Attach & wear"
-                      : manual && !correct
-                        ? "Skin & wear"
-                        : "Fit & wear",
+                    missingBody
+                      ? "Position garment"
+                      : joint
+                        ? "Review attachment"
+                        : manual
+                          ? "Preview fit"
+                          : targeting
+                            ? "Position & fit"
+                            : "Use " + kind,
+                    missingBody
+                      ? "Save placement"
+                      : joint
+                        ? "Attach & wear"
+                        : manual && !correct
+                          ? "Skin & wear"
+                          : "Fit & wear",
                   ][step]
                 }
               </Button>
