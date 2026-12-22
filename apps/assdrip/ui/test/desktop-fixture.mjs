@@ -178,6 +178,18 @@ export function installBridge(scenario) {
             if (!args.action.quality) return { ...state, result: stub.offer };
           }
           if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (
+            ["publish", "exchange", "share"].includes(args.action.type) &&
+            stub.collection
+          ) {
+            if (stub.stopped) throw Error("Cancelled");
+            return structuredClone({ ...state, result: stub.collection });
+          }
+          if (args.action.type === "transferMissing")
+            state.pieces.forEach((piece) => {
+              if (piece.visible || !args.action.visible_only)
+                piece.weighted = true;
+            });
           if (args.action.type === "show")
             state.pieces.find((p) => p.id === args.action.id).visible =
               args.action.visible;

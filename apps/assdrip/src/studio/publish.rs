@@ -440,8 +440,9 @@ pub(super) fn build(
     out: &Path,
     selection: &Selection,
     stop: &AtomicBool,
-    progress: &AtomicUsize,
+    task: &TaskProgress,
 ) -> Result<Value> {
+    task.begin("Checking fitted sizes");
     let active = selection.active.as_deref();
     let second = selection.second.as_deref();
     let wearers = &selection.wearers;
@@ -501,6 +502,7 @@ pub(super) fn build(
             .write_all(b"import assdrip_bridge\nassdrip_bridge.probe()\n")?;
         creator::execute(&engine, &project, &script, stop)?;
     }
+    task.begin("Preparing Wardrobe Items");
     for (index, (piece, name)) in w.pieces.iter().zip(slugs).enumerate() {
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Export cancelled."));
@@ -528,7 +530,9 @@ pub(super) fn build(
         .map_err(|e| invalid(format!("{} · {}", piece.name, e.detail)))?;
         let job = read_metadata(&manifest)?;
         jobs.push(job["job_id"].clone());
+        task.count.store(index + 1, Ordering::Relaxed);
     }
+    task.begin("Preparing outfits");
     for group in groups {
         if stop.load(Ordering::Relaxed) {
             return Err(invalid("Export cancelled."));
@@ -558,6 +562,7 @@ pub(super) fn build(
     creator::write_json(&root.join(format!("{file}.json")), &request)?;
     let script = format!("{file}.py");
     write_script(&root.join(&script), include_str!("publish.py"))?;
+    task.begin("Building native assets in Unreal Engine");
     creator::execute(&engine, &project, &script, stop)?;
     if let Some(adapter) = adapter {
         adapter.restore()?;
@@ -610,7 +615,8 @@ pub(super) fn build(
         editable.push(w);
         editable.extend(&sizes);
     }
-    let target = copy_native(root, out, &report, "5.9", &editable, stop, progress)?;
+    task.begin("Copying project files");
+    let target = copy_native(root, out, &report, "5.9", &editable, stop, &task.count)?;
     Ok(
         json!({"project":target,"characters":report["characters"],"wardrobe":items,"sizes":sizes.len()+1,"status":"staged","editable":selection.editable,"converted":converted}),
     )

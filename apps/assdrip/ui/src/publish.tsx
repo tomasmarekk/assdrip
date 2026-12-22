@@ -1,8 +1,18 @@
 import { AssetCheckbox } from "./asset-checkbox";
 import { countLabel, exportLayers } from "./selection";
-import { Button, Select, Badge } from "@assdrip/ui";
-import { useState } from "react";
+import { Button, Checkbox } from "@assdrip/ui";
+import { useState, useEffect, type ReactNode } from "react";
 import {
+  Shirt,
+  Copy,
+  Users,
+  TriangleAlert,
+  Eye,
+  ChevronDown,
+  Plug,
+  Folder,
+  Layers3,
+  UserRound,
   FolderOutput,
   Box,
   Bone,
@@ -14,6 +24,19 @@ import { pick, type Action, type Session } from "./api";
 import type { Options } from "./character";
 import { worn } from "./outfits";
 
+import { Dialog } from "./controls";
+import { Property } from "./wardrobe-dialogs";
+import { basename } from "./project-dialogs";
+import {
+  FileRow,
+  SavedSizes,
+  OutfitChoice,
+  ExportResult,
+  ExportProgress,
+  ExportActions,
+} from "./export-dialogs";
+import type { Viewport } from "./viewport";
+import "./export.css";
 export type Collection =
   | {
       project: string;
@@ -41,7 +64,14 @@ export function Publish({
   close,
   session,
   options,
-  busy,
+  job,
+  task,
+  status,
+  error,
+  dismiss,
+  add,
+  copy,
+  view,
   run,
   result,
   create,
@@ -49,8 +79,15 @@ export function Publish({
   close: () => void;
   session: Session;
   options?: Options;
-  busy: boolean;
-  run: (a: Action) => void;
+  job: string;
+  task: { stage: string; count: number };
+  status: ReactNode;
+  error: string;
+  dismiss: () => void;
+  add: () => void;
+  copy: () => void;
+  view?: Viewport;
+  run: (a: Action) => Promise<boolean | undefined>;
   result?: Collection;
   create: () => void;
 }) {
@@ -83,505 +120,561 @@ export function Publish({
       : "fbx",
   );
   const [choosing, chooseFormat] = useState(true);
-  const transfer = !!missing.length && (
-    <>
-      <p>{missing.map((p) => p.name).join(", ")} · missing weights</p>
-      <Button
-        size="sm"
-        variant="secondary"
-        isDisabled={busy}
-        onPress={() =>
-          run({
-            type: "transferMissing",
-            distance: 85,
-            visible_only: visibleOnly,
-          })
-        }
-      >
-        Transfer missing weights · 85 mm
-      </Button>
-    </>
-  );
-  const selector = layers.length > 0 && (
-    <>
-      <Button
-        variant="secondary"
-        size="sm"
-        isDisabled={busy}
-        onPress={() => chooseFormat(true)}
-      >
-        Change format ·{" "}
-        {format === "fbx" ? "Skeletal meshes" : "MetaHuman wardrobe"}
-      </Button>
-      {canChoose && (
-        <AssetCheckbox
-          name={`Visible layers only (${visible.length} of ${session.pieces.length})`}
-          detail={
-            visibleOnly
-              ? "Skip hidden originals and outfits that use them. The same selection applies to each fitted size."
-              : "Export the full wardrobe, including hidden layers."
-          }
-          disabled={busy}
-          selected={visibleOnly}
-          onChange={(v) => {
-            setScope(v);
-            wear(initial);
-            approve("");
-          }}
-        />
-      )}
-    </>
-  );
-  if (result?.status === "skeletal")
-    return (
-      <div className="stack">
-        <h3>Skeletal meshes saved</h3>
-        <small>{result.folder}</small>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={busy}
-          onPress={() => run({ type: "reveal", target: "export" })}
-        >
-          Show files in Explorer
-        </Button>
-        <div className="results">
-          {result.meshes.map((m) => (
-            <div className="asset" key={m.file}>
-              <strong>{m.name}</strong>
-              <small>{m.file}</small>
-            </div>
-          ))}
-        </div>
-        <p>
-          Import the FBX files into the Content Browser as Skeletal Meshes. Use
-          a matching skeleton with the same reference pose ({result.bones}{" "}
-          bones). If needed, create a skeleton with the first file and select it
-          for the others.
-        </p>
-        <small>
-          Check textures and skinning after import. The material settings are in
-          meshes.json.
-        </small>
-      </div>
-    );
+  const [step, go] = useState<
+    "settings" | "sizes" | "outfit" | "peers" | "weights" | "opacity"
+  >("settings");
+  const [project, link] = useState("");
+  const [problem, setProblem] = useState<{ index: number; message: string }>();
+  const [sending, send] = useState(false);
+  const busy = !!job;
+  const native = format === "native";
+  const settings = () => {
+    go("settings");
+    setProblem(undefined);
+  };
+  const reset = () => {
+    settings();
+    chooseFormat(true);
+  };
+  useEffect(() => {
+    if (!sending || busy) return;
+    send(false);
+    const match = /^(?:Error: )?Size (\d+)(?: · | )(.+)/.exec(error);
+    if (match && sizes[Number(match[1]) - 2]) {
+      setProblem({ index: Number(match[1]) - 2, message: match[2] });
+      dismiss();
+      go("sizes");
+    }
+  }, [sending, busy, error, sizes, dismiss]);
+  const actions = { back: settings, busy, status };
   if (result)
+    return <ExportResult {...actions} back={close} result={result} run={run} />;
+  if (job === "publish")
     return (
-      <div className="stack">
-        <h3>Ready for review in Unreal Editor</h3>
+      <ExportProgress
+        close={close}
+        task={task}
+        count={layers.length}
+        editable={editable}
+      />
+    );
+  if (!layers.length && choosing)
+    return (
+      <Dialog title="Export wardrobe" icon={<Shirt />} close={close}>
+        {status}
         <p>
-          {countLabel(result.characters.length, "character")} ·{" "}
-          {countLabel(result.wardrobe.length, "Wardrobe Item")} ·{" "}
-          {result.status === "shared"
-            ? "UE " + result.engine
-            : countLabel(result.sizes, "fitted size")}
+          Add a garment to export meshes. You can also save an editable copy of
+          this character and its motion.
         </p>
-        <small>{result.project}</small>
-        {result.status === "staged" && !!result.converted?.length && (
-          <p>Exported as opaque fabric · {result.converted.join(", ")}</p>
+        <FileRow
+          title={session.profile?.name || session.name}
+          detail="0 garments"
+        />
+        <Button size="sm" isDisabled={busy} variant="secondary" onPress={copy}>
+          <Copy />
+          Save editable copy
+        </Button>
+        {session.profile?.project && (
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy}
+            onPress={() => chooseFormat(false)}
+          >
+            <Box />
+            Export character to Unreal
+          </Button>
         )}
+        <ExportActions
+          backLabel="Cancel"
+          back={close}
+          disabled={busy}
+          label="Add garment"
+          submit={add}
+        />
+      </Dialog>
+    );
+  if (choosing)
+    return (
+      <Dialog title="Export" icon={<FolderOutput />} close={close}>
+        {status}{" "}
+        <div className="stack">
+          <p>Choose the format that matches your target rig.</p>
+          {(["native", "fbx"] as const).map((f) => (
+            <Button
+              variant="ghost"
+              key={f}
+              aria-pressed={format === f}
+              className="panelAction format"
+              onPress={() => setFormat(f)}
+            >
+              <span className="tileIcon">
+                {f === "native" ? <Box /> : <Bone />}
+              </span>
+              <span className="grow">
+                <strong>
+                  {f === "native"
+                    ? "MetaHuman wardrobe"
+                    : "Skeletal meshes (.fbx)"}
+                </strong>
+                <small>
+                  {f === "native"
+                    ? "Resizable outfits in a new Unreal project"
+                    : "Original weights on a shared rig"}
+                </small>
+              </span>
+              {format === f ? <CheckCircle2 /> : <Circle />}
+            </Button>
+          ))}
+          <div className="infoBox">
+            <Info />
+            Unreal recalculates weights for resizable outfits. Choose FBX to
+            preserve the painted weights on this body.
+          </div>
+          <div className="dialogActions">
+            <Button variant="secondary" onPress={close}>
+              Cancel
+            </Button>
+            <Button isDisabled={busy} onPress={() => chooseFormat(false)}>
+              Continue
+            </Button>
+          </div>
+        </div>
+      </Dialog>
+    );
+  if (step === "outfit")
+    return (
+      <OutfitChoice
+        view={view}
+        pieces={session.pieces}
+        active={active}
+        layers={layers}
+        visible={visible}
+        outfits={outfits}
+        save={(id) => {
+          wear(id);
+          settings();
+        }}
+        back={settings}
+      />
+    );
+  if (step === "peers")
+    return (
+      <Dialog title="Other characters" icon={<Users />} close={settings}>
+        {status}
+        <p>Include characters from this import in the new Unreal project.</p>
+        <Button
+          size="sm"
+          variant="secondary"
+          onPress={() =>
+            share(
+              wearers.length === session.peers.length
+                ? []
+                : session.peers.map((p) => p.hash),
+            )
+          }
+        >
+          {wearers.length === session.peers.length ? "Clear" : "Select all"}
+        </Button>
+        {session.peers.map((p) => (
+          <AssetCheckbox
+            key={p.hash}
+            name={p.asset.split("/").at(-1) || p.asset}
+            detail={p.asset}
+            disabled={busy}
+            selected={wearers.includes(p.hash)}
+            onChange={(v) =>
+              share(
+                v ? [...wearers, p.hash] : wearers.filter((h) => h !== p.hash),
+              )
+            }
+          />
+        ))}
+        <div className="dialogActions">
+          <Button onPress={settings}>Done</Button>
+        </div>
+      </Dialog>
+    );
+  if (step === "sizes")
+    return (
+      <SavedSizes
+        {...actions}
+        files={sizes}
+        name={session.name}
+        problem={problem}
+        save={(list) => {
+          setSizes(list);
+          settings();
+        }}
+      />
+    );
+  const submit = async () => {
+    if (missing.length) {
+      go("weights");
+      return;
+    }
+    if (native && transparent.length && !opaque) {
+      go("opacity");
+      return;
+    }
+    const folder = await pick(native ? "export" : "exchange");
+    if (!folder) return;
+    if (!native) {
+      run({ type: "exchange", folder, visible_only: visibleOnly });
+      return;
+    }
+    settings();
+    approve("");
+    send(true);
+    run({
+      type: "publish",
+      visible_only: visibleOnly,
+      folder,
+      editable,
+      opaque,
+      wearers,
+      sizes,
+      active: active === "none" ? null : active,
+      second: second === "none" ? null : second,
+    });
+  };
+  const submitLabel = native ? "Create Unreal project" : "Save FBX folder";
+  if (step === "weights" && missing.length)
+    return (
+      <Dialog title="Transfer missing weights" icon={<Bone />} close={settings}>
+        {status}
+        <p>
+          {missing.length === 1
+            ? "One included layer still needs skin weights."
+            : missing.length +
+              " of the included layers still need skin weights."}
+        </p>
+        {missing.map((item) => (
+          <FileRow
+            key={item.id}
+            title={item.name}
+            item={item}
+            view={view}
+            detail={(item.fit ? "Fitted" : "Imported") + "  ·  Missing weights"}
+          >
+            <TriangleAlert />
+          </FileRow>
+        ))}
         <Button
           size="sm"
           variant="secondary"
           isDisabled={busy}
-          onPress={() => run({ type: "reveal", target: "export" })}
+          onPress={async () => {
+            if (
+              await run({
+                type: "transferMissing",
+                distance: 85,
+                visible_only: visibleOnly,
+              })
+            )
+              settings();
+          }}
         >
-          Show Wardrobe.uproject in Explorer
+          <Bone />
+          Transfer missing weights · 85 mm
         </Button>
-        {result.status === "staged" && result.editable && (
-          <div className="projectInfo stack">
-            <h3>Editable copy included</h3>
-            <p>
-              Share the whole project folder. In AssDrip, open
-              Editable/wardrobe.adwardrobe to continue fitting. Choose Export to
-              connect to the included Wardrobe.uproject on another computer.
-            </p>
-            {result.sizes > 1 && (
-              <small>Additional size folders are inside Editable.</small>
-            )}
-          </div>
-        )}
-        <div className="results">
-          {[...result.characters, ...result.wardrobe].map((path) => (
-            <div key={path} className="asset">
-              <strong>{path.split("/").at(-1)}</strong>
-              <small>{path}</small>
-            </div>
-          ))}
-        </div>
-        <p>
-          Open Wardrobe.uproject, then open a character under AssDrip /
-          Characters. Select an outfit in the wardrobe and check it in motion.
-        </p>
-        <p>
-          Use Migrate in the Content Browser to move the character or individual
-          Wardrobe Items and their dependencies to another project on the same
-          engine build.
-        </p>
-        <small>
-          {result.status === "shared"
-            ? "The original wardrobe assets were reused. "
-            : "The exported assets use Unreal’s own weight transfer. "}
-          Test the final assembly and fit for each intended wearer.
-        </small>
-      </div>
+        <ExportActions
+          back={settings}
+          disabled
+          label={submitLabel}
+          submit={submit}
+        />
+      </Dialog>
     );
-  if (choosing && layers.length)
+  if (step === "opacity" && transparent.length)
     return (
-      <div className="stack">
-        <p>Choose the format that matches your target rig.</p>
-        {(["native", "fbx"] as const).map((f) => (
-          <Button
-            variant="ghost"
-            key={f}
-            aria-pressed={format === f}
-            className="panelAction format"
-            onPress={() => setFormat(f)}
-          >
-            <span className="tileIcon">
-              {f === "native" ? <Box /> : <Bone />}
-            </span>
-            <span className="grow">
-              <strong>
-                {f === "native"
-                  ? "MetaHuman wardrobe"
-                  : "Skeletal meshes (.fbx)"}
-              </strong>
-              <small>
-                {f === "native"
-                  ? "Resizable outfits in a new Unreal project"
-                  : "Original weights on a shared rig"}
-              </small>
-            </span>
-            {format === f ? <CheckCircle2 /> : <Circle />}
-          </Button>
+      <Dialog title="Review transparency" icon={<Eye />} close={settings}>
+        {status}
+        <p>
+          The solid preview is what Unreal will receive. Cutouts and translucent
+          areas may appear filled in.
+        </p>
+        {transparent.map((item) => (
+          <FileRow
+            key={item.id}
+            title={item.name}
+            item={item}
+            view={view}
+            detail="Transparency will be removed"
+          />
         ))}
+        <Checkbox
+          className="exportCheck"
+          isSelected={opaque}
+          onChange={(v) => approve(v ? review : "")}
+        >
+          <span>Use the opaque preview for this export</span>
+        </Checkbox>
+        <div className="infoBox caution">
+          <TriangleAlert />
+          Review openings in the viewport before continuing.
+        </div>
+        <ExportActions
+          back={() => {
+            approve("");
+            settings();
+          }}
+          disabled={busy || !opaque}
+          label={submitLabel}
+          submit={submit}
+        />
+      </Dialog>
+    );
+  const selector = (
+    <>
+      <Button
+        size="sm"
+        className="projectPath"
+        variant="secondary"
+        onPress={reset}
+        isDisabled={busy}
+      >
+        {native ? <Box /> : <Bone />}
+        <span>{native ? "MetaHuman wardrobe" : "Skeletal meshes (.fbx)"}</span>
+        <ChevronDown />
+      </Button>
+      <Checkbox
+        className="exportCheck"
+        isSelected={
+          canChoose ? visibleOnly : visible.length === layers.length && !native
+        }
+        isDisabled={busy || !canChoose}
+        onChange={(v) => {
+          setScope(v);
+          wear(initial);
+          approve("");
+        }}
+      >
+        <span>
+          Visible layers only · {visible.length} of {session.pieces.length}
+        </span>
+      </Checkbox>
+    </>
+  );
+  const footer = (
+    <ExportActions
+      backLabel="Cancel"
+      back={close}
+      label={submitLabel}
+      submit={submit}
+      disabled={
+        busy ||
+        (native && layers.length > 0 && !session.clip && !missing.length)
+      }
+    />
+  );
+  if (!native)
+    return (
+      <Dialog
+        title="Export skeletal meshes"
+        icon={<FolderOutput />}
+        close={close}
+      >
+        {status}
+        <p>For a shared rig or projects without MetaHuman Creator.</p>
+        {selector}
+        <Property label="Body">
+          {session.profile?.name || session.name}
+        </Property>
+        <Property label="Skin weights">
+          <span className={missing.length ? "readerWarning" : "exportReady"}>
+            {missing.length ? "Transfer required" : "Preserved"}
+          </span>
+        </Property>
+        <Property label="Material factors">meshes.json</Property>
         <div className="infoBox">
           <Info />
-          Unreal recalculates weights for resizable outfits. Choose FBX to
-          preserve the painted weights on this body.
+          One FBX per garment. Use the same rig and reference pose.
         </div>
-        <div className="dialogActions">
-          <Button variant="secondary" onPress={close}>
-            Cancel
-          </Button>
-          <Button isDisabled={busy} onPress={() => chooseFormat(false)}>
-            Continue
-          </Button>
-        </div>
-      </div>
-    );
-  if (format === "fbx" && layers.length)
-    return (
-      <div className="stack">
-        {selector}
-        <h3>{session.name}</h3>
-        <p>
-          Save one skinned FBX per selected piece. Each uses the current fit,
-          your painted weights and the selected body’s skeleton. No motion clip
-          is required.
-        </p>
-        <small>
-          For projects without MetaHuman Creator or teams using a shared
-          skeleton. These meshes fit this body only. FBX excludes the character
-          and parametric Wardrobe Items.
-        </small>
         {fabricCount > 0 && (
           <small>
-            FBX uses bone motion only. Choose Unreal to include Chaos Cloth or
-            save the wardrobe to keep your movement maps.
+            FBX uses bone motion only. Save the wardrobe to keep movement maps.
           </small>
         )}
-        {transfer}
-        <Button
-          isDisabled={busy || !!missing.length}
-          onPress={async () => {
-            const folder = await pick("exchange");
-            if (folder)
-              run({ type: "exchange", folder, visible_only: visibleOnly });
-          }}
-        >
-          <FolderOutput />
-          Export {layers.length} {layers.length === 1 ? "mesh" : "meshes"}
-        </Button>
-      </div>
+        {footer}
+      </Dialog>
     );
-  if (!session.profile?.project)
+  if (!session.profile?.project) {
+    const engine = installation ?? options?.installation;
     return (
-      <div className="stack">
-        {selector}
-        {session.profile?.canConnect && (
+      <Dialog
+        title="Connect this wardrobe to Unreal"
+        icon={<Plug />}
+        close={reset}
+      >
+        {status}
+        {session.profile?.canConnect ? (
           <>
-            <h3>Connect this wardrobe to Unreal</h3>
             <p>
-              Select Wardrobe.uproject from the shared collection. AssDrip will
-              capture the original character in a private copy and compare the
-              mesh, skeleton and motion before keeping your edits.
+              Choose the original character project. Studio will capture a
+              private copy and compare the body before connecting.
             </p>
-            <small>
-              Keep Editable/Source with the project. Use the matching UE 5.9
-              build and save your connected wardrobe to a new folder.
-            </small>
             <Button
+              className="projectPath"
+              size="sm"
+              variant="secondary"
               isDisabled={busy}
               onPress={async () => {
-                const project = await pick("project");
-                if (project)
-                  run({
-                    type: "reconnect",
-                    project,
-                    installation: installation ?? options?.installation ?? null,
-                  });
+                const p = await pick("project");
+                if (p) link(p);
               }}
             >
-              Connect from Wardrobe.uproject
+              <Folder />
+              <span title={project}>
+                {project ? basename(project) : "Choose Wardrobe.uproject"}
+              </span>
+              <ChevronDown />
             </Button>
-            <div className="row between">
-              <small>
-                {installation ??
-                  options?.installation ??
-                  "Find the installed editor automatically"}
-              </small>
-              <Button
-                variant="ghost"
-                size="sm"
-                isDisabled={busy}
-                onPress={async () => {
-                  const path = await pick("engine");
-                  if (path) setInstallation(path);
-                }}
-              >
-                Change editor
-              </Button>
+            <Button
+              className="projectPath"
+              size="sm"
+              variant="secondary"
+              isDisabled={busy}
+              onPress={async () => {
+                const p = await pick("engine");
+                if (p) setInstallation(p);
+              }}
+            >
+              <Box />
+              <span title={engine ?? undefined}>
+                {engine
+                  ? basename(engine).replace(/^UE_/, "Unreal Engine ")
+                  : "Find the installed editor automatically"}
+              </span>
+              <ChevronDown />
+            </Button>
+            <div className="infoBox">
+              <Info />
+              Save the connected wardrobe in a new folder. Your portable copy
+              stays available.
             </div>
+            <ExportActions
+              back={reset}
+              backLabel="Cancel"
+              label="Connect wardrobe"
+              disabled={!project || busy}
+              submit={() =>
+                run({
+                  type: "reconnect",
+                  project,
+                  installation: engine ?? null,
+                })
+              }
+            />
+          </>
+        ) : (
+          <>
+            <p>
+              Native export needs a character created from a preset or imported
+              from a compatible Unreal project.
+            </p>
+            <ExportActions
+              back={reset}
+              label="Choose a character"
+              disabled={busy}
+              submit={create}
+            />
           </>
         )}
-        {!session.profile?.canConnect && (
-          <p>
-            Native export needs a character created from a preset or imported
-            from a compatible Unreal project.
-          </p>
-        )}
-        <Button variant="secondary" isDisabled={busy} onPress={create}>
-          Choose a character
-        </Button>
-      </div>
+      </Dialog>
     );
+  }
+  const outfit =
+    active === "combined"
+      ? "Visible layers together"
+      : active.startsWith("outfit:")
+        ? active.slice(7) + "   ·   Saved combination"
+        : (layers.find((p) => p.id === active)?.name ??
+          "Keep current selection");
   return (
-    <div className="stack">
-      {selector}
-      <div className="row between">
-        <h3>{session.name}</h3>
-        <Badge size="sm">
-          {layers.length} {layers.length === 1 ? "piece" : "pieces"}
-        </Badge>
-      </div>
-      <p>
-        Build a separate Unreal project with the character and selected items.
-        Your game stays unchanged.
-      </p>
+    <Dialog title="Export wardrobe" icon={<FolderOutput />} close={close}>
+      {status}
+      <p className="nativeExport">{session.name} / Unreal Engine 5.9</p>
       {layers.length > 0 && (
-        <Select
-          value={active}
-          onChange={(v) => wear(String(v))}
-          label="Outfit worn on open"
-          items={[
-            { id: "none", label: "Keep current selection" },
-            ...(visible.length > 1 && !current
-              ? [
-                  {
-                    id: "combined",
-                    label: "Visible layers together (" + visible.length + ")",
-                  },
-                ]
-              : []),
-            ...outfits.map((o) => ({
-              id: "outfit:" + o.name,
-              label: "Outfit · " + o.name + " (" + o.layers.length + ")",
-            })),
-            ...layers.map((l, i) => ({
-              id: l.id,
-              label: i + 1 + " · " + l.name,
-            })),
-          ]}
-        />
-      )}
-      {layers.length > 0 && session.peers.length > 0 && (
-        <div className="stack">
-          <div className="row between">
-            <h3>Fitted sizes · {sizes.length + 1} / 8</h3>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={busy || sizes.length >= 7}
-              onPress={async () => {
-                const file = await pick("size");
-                if (file)
-                  setSizes((old) =>
-                    old.includes(file) ? old : [...old, file],
-                  );
-              }}
-            >
-              Add saved size
-            </Button>
-          </div>
-          <small>
-            One size works across bodies. For a more specific fit, add a
-            wardrobe saved after Change body. Each item keeps all fitted sizes.
-          </small>
-          {sizes.map((path, i) => (
-            <div className="row asset" key={path}>
-              <div>
-                <strong>Size {i + 2}</strong>
-                <small>{path}</small>
-              </div>
-              <Button
-                isDisabled={busy}
-                size="sm"
-                variant="ghost"
-                onPress={() => setSizes((old) => old.filter((f) => f !== path))}
-              >
-                Remove
-              </Button>
-            </div>
-          ))}
-        </div>
-      )}
-      {session.peers.length > 0 && (
         <>
-          <div className="row between">
-            <h3>Other characters in this import</h3>
+          {selector}
+          <h3 className="projectField">Outfit worn on open</h3>
+          <Button
+            size="sm"
+            className="projectPath"
+            variant="secondary"
+            onPress={() => go("outfit")}
+            isDisabled={busy}
+          >
+            <Layers3 />
+            <span>{outfit}</span>
+            <ChevronDown />
+          </Button>
+          <div className="row equal exportMore">
             <Button
               size="sm"
               variant="secondary"
-              onPress={() =>
-                share(
-                  wearers.length === session.peers.length
-                    ? []
-                    : session.peers.map((p) => p.hash),
-                )
-              }
+              isDisabled={busy}
+              onPress={() => go("sizes")}
             >
-              {wearers.length === session.peers.length ? "Clear" : "Select all"}
+              {sizes.length
+                ? countLabel(sizes.length + 1, "saved size")
+                : "Add saved size"}
             </Button>
-          </div>
-          <div className="results stack">
-            {session.peers.map((p) => (
-              <AssetCheckbox
-                key={p.hash}
-                name={p.asset.split("/").at(-1) || p.asset}
-                detail={p.asset}
-                disabled={busy}
-                selected={wearers.includes(p.hash)}
-                onChange={(v) =>
-                  share(
-                    v
-                      ? [...wearers, p.hash]
-                      : wearers.filter((h) => h !== p.hash),
-                  )
-                }
-              />
-            ))}
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={busy || !session.peers.length}
+              onPress={() => go("peers")}
+            >
+              Other characters{wearers.length ? " · " + wearers.length : ""}
+            </Button>
           </div>
         </>
       )}
-      {options && (
-        <Select
+      {!layers.length && session.peers.length > 0 && (
+        <Button variant="secondary" onPress={() => go("peers")}>
+          Other characters
+        </Button>
+      )}
+      <label className="poseMethod exportPreset">
+        <UserRound />
+        <select
+          aria-label="Share this wardrobe with another preset"
           value={second}
-          onChange={(v) => choose(String(v))}
-          label="Share this wardrobe with another preset"
-          items={[
-            { id: "none", label: "No additional character" },
-            ...options.names.map((id) => ({ id, label: id })),
-          ]}
-        />
-      )}
-      {transfer}
-      {outfits.length > 0 && (
-        <p>
-          Saved outfits are included as additional Wardrobe Items. Each
-          combination uses the latest version of its pieces.
-        </p>
-      )}
-      {active === "combined" && (
-        <p>
-          Creates an additional Wardrobe Item with{" "}
-          {visible.map((p) => p.name).join(", ")} worn together. Individual
-          items stay in the collection.
-        </p>
-      )}
+          onChange={(e) => choose(e.target.value)}
+          disabled={busy || !options}
+        >
+          <option value="none">No additional character</option>
+          {options?.names.map((id) => (
+            <option key={id}>{id}</option>
+          ))}
+        </select>
+        <ChevronDown />
+      </label>
+      <Checkbox
+        className="exportCheck"
+        isSelected={editable}
+        isDisabled={busy}
+        onChange={includeSources}
+      >
+        <span title="Includes original garments, edits, skin previews, motion, the source character and its Unreal dependencies.">
+          Include editable AssDrip files
+        </span>
+      </Checkbox>
+
+      <div className="infoBox">
+        <Info />
+        {fabricCount
+          ? countLabel(fabricCount, "piece") +
+            (fabricCount === 1 ? " has" : " have") +
+            " painted movement. Check Chaos Cloth on a rigged character after export."
+          : "Each piece and saved outfit becomes a resizable Wardrobe Item. Unreal recalculates skin weights."}
+      </div>
       {layers.length > 0 && !session.clip && (
         <p>Add a compatible motion clip before export.</p>
       )}
-      {transparent.length > 0 && (
-        <div className="projectInfo stack">
-          <h3>Review transparency</h3>
-          <p>
-            {transparent.map((p) => p.name).join(", ")} · The viewport shows the
-            solid fabric that Unreal will receive. Cutouts and sheer panels may
-            look filled in.
-          </p>
-          <AssetCheckbox
-            name="Use the opaque preview for this export"
-            detail="Drops transparency from the Unreal materials. Original files stay unchanged."
-            disabled={busy}
-            selected={opaque}
-            onChange={(v) => approve(v ? review : "")}
-          />
-        </div>
-      )}
-      <AssetCheckbox
-        name="Include editable AssDrip files"
-        detail="Includes original garments, edits, skin previews, motion, the source character and its Unreal dependencies."
-        disabled={busy}
-        selected={editable}
-        onChange={includeSources}
-      />
-      {fabricCount > 0 && (
-        <small>
-          Chaos Cloth · {fabricCount} {fabricCount === 1 ? "piece" : "pieces"}{" "}
-          with movement. Check the loose areas on a rigged character. MetaHuman
-          Creator skips cloth simulation in previews without Face DNA.
-        </small>
-      )}
-      {!!layers.length && (
-        <small>
-          Unreal recalculates skin weights for resizable outfits. Choose FBX for
-          an exact copy of your painted weights on this body.
-        </small>
-      )}
-      <small>
-        Each piece becomes a separate parametric Wardrobe Item. One outfit can
-        be active in the Outfits slot. Requires the matching UE 5.9 build.
-      </small>
-      <Button
-        isDisabled={
-          busy ||
-          !!missing.length ||
-          (!session.clip && layers.length > 0) ||
-          (transparent.length > 0 && !opaque)
-        }
-        onPress={async () => {
-          const folder = await pick("export");
-          if (folder) {
-            approve("");
-            run({
-              type: "publish",
-              visible_only: visibleOnly,
-              folder,
-              editable,
-              opaque,
-              wearers,
-              sizes,
-              active: active === "none" ? null : active,
-              second: second === "none" ? null : second,
-            });
-          }
-        }}
-      >
-        <FolderOutput />
-        Create Unreal project
-      </Button>
-    </div>
+      {footer}
+    </Dialog>
   );
 }

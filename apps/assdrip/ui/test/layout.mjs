@@ -1,3 +1,4 @@
+import { checkExportScreens } from "./export-layout.mjs";
 import { checkProjectScreens } from "./project-layout.mjs";
 import { checkAreaScreens } from "./area-layout.mjs";
 import { checkPlacementScreens } from "./placement-layout.mjs";
@@ -858,6 +859,7 @@ try {
     checkPlacementScreens,
     checkAreaScreens,
     checkProjectScreens,
+    checkExportScreens,
     checkCharacterScreens,
   ])
     await test({

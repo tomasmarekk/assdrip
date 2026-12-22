@@ -578,6 +578,7 @@ function App() {
         });
       else if (
         current.message &&
+        !["publish", "exchange", "share"].includes(action.type) &&
         (action.type !== "brush" || current.message.startsWith("No "))
       )
         notify(current.message);
@@ -1041,6 +1042,7 @@ function App() {
     (!item || fabricTarget === item.id);
   const standardPanel =
     panel &&
+    panel !== "publish" &&
     panel !== "unreal" &&
     panel !== "imported" &&
     panel !== "clips" &&
@@ -2423,6 +2425,24 @@ function App() {
           item={item}
         />
       )}
+      {panel === "publish" && data && !creating && !issue && !capturing && (
+        <Publish
+          close={() => show(null)}
+          session={data}
+          job={busy}
+          task={task}
+          status={status}
+          error={error}
+          dismiss={() => warn("")}
+          add={() => void choose("garment")}
+          copy={() => requestSave(true)}
+          view={view}
+          run={run}
+          options={options}
+          result={collection}
+          create={() => show("new")}
+        />
+      )}
       {standardPanel && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
@@ -2441,8 +2461,6 @@ function App() {
               <Layers3 />
             ) : panel === "new" || panel === "body" ? (
               <Users />
-            ) : panel === "publish" ? (
-              <FolderOutput />
             ) : panel === "remove" ? (
               <CircleAlert />
             ) : (
@@ -2451,7 +2469,6 @@ function App() {
           }
           title={
             {
-              publish: "Export",
               switchLayer: "Finish the active brush session",
               creator: "Create from Unreal presets",
               fitPreset: "Create a MetaHuman for this wardrobe",
@@ -2571,17 +2588,6 @@ function App() {
                 </Button>
               </div>
             </>
-          )}
-          {panel === "publish" && data && (
-            <Publish
-              close={() => show(null)}
-              session={data}
-              busy={!!busy}
-              run={run}
-              options={options}
-              result={collection}
-              create={() => show("new")}
-            />
           )}
           {(panel === "discard" || panel === "refit") && (
             <>

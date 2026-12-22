@@ -1264,7 +1264,7 @@ impl Workspace {
             }
             Publish { folder, selection } => {
                 result = w.export_scope(selection.visible_only, |view| {
-                    publish::build(view, &folder, &selection, stop, progress)
+                    publish::build(view, &folder, &selection, stop, task)
                 })?;
                 self.exported = Some(folder.join("Wardrobe.uproject"));
                 message = format!(
@@ -2070,7 +2070,7 @@ pub(super) fn export_wardrobe(
             opaque,
         },
         &AtomicBool::new(false),
-        &AtomicUsize::new(0),
+        &TaskProgress::default(),
     )?;
     println!("{result}");
     Ok(())

@@ -1,0 +1,149 @@
+.dialog.py-dialog.py-ui:has(.nativeExport) {
+  width: min(654px, 96vw);
+}
+.dialog.py-dialog.py-ui:has(.savedSizes) {
+  width: min(640px, 96vw);
+}
+.dialog.py-dialog.py-ui:has(.nativeResult) {
+  width: min(670px, 96vw);
+}
+.dialog .exportCheck.py-choice {
+  height: 32px;
+  gap: 10px;
+  font: inherit;
+  white-space: pre-wrap;
+}
+.dialog .exportMore {
+  height: 36px;
+  gap: 8px;
+}
+.dialog .exportMore button {
+  min-width: 0;
+}
+.exportPreset svg {
+  color: var(--muted);
+}
+.exportReady,
+.exportProgress + .summaryRow:has(.lucide-check) :is(small, svg) {
+  color: var(--py-status-success);
+}
+.dialog .exportRow {
+  width: 100%;
+  height: 56px;
+  gap: 10px;
+  padding: 10px;
+  text-align: left;
+  white-space: pre;
+}
+.dialog .exportRow .tileIcon {
+  height: 36px;
+  width: 36px;
+  overflow: hidden;
+}
+.dialog .exportRow .tileIcon:has(.thumb) {
+  background: transparent;
+}
+.exportRow .thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+.exportRow strong,
+.exportRow small {
+  display: block;
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.exportRow strong {
+  font: 500 13px/20px var(--font-sans);
+}
+.exportRow small {
+  font: 400 12px/16px var(--font-sans);
+  color: var(--muted);
+}
+.exportRow svg {
+  color: var(--muted);
+}
+.exportChoices {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 14px;
+  position: relative;
+}
+.exportChoices select {
+  position: absolute;
+  right: 42px;
+  top: 13px;
+  width: 128px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  height: 30px;
+  background: var(--background);
+  color: inherit;
+  font: inherit;
+}
+.exportChoices .exportOption:first-child .grow {
+  padding-right: 135px;
+}
+.dialog .exportOption.py-button {
+  height: 56px;
+  padding: 0;
+  width: 100%;
+  border: none;
+}
+.dialog .exportOption[aria-pressed="true"] {
+  background: var(--default);
+}
+.exportDetails summary {
+  cursor: pointer;
+  list-style: none;
+  border-radius: 10px;
+}
+.exportDetails summary:hover {
+  background: var(--default);
+}
+.exportDetails small {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.exportProgress h3 {
+  font: 500 14px/24px var(--font-sans);
+}
+.exportProgress {
+  display: grid;
+  gap: 8px;
+  padding: 12px;
+  background: var(--default);
+  border-radius: 12px;
+}
+.exportProgress .py-progress {
+  height: 5px;
+}
+.dialog:has(:is(.exportCheck, .exportRow, .exportDetails, .projectPath))
+  .infoBox {
+  font-size: 13px;
+}
+.nativeExport ~ .infoBox {
+  min-height: 56px;
+}
+.dialog.py-dialog:has(
+    .exportCheck,
+    .exportRow,
+    .exportDetails,
+    .exportProgress,
+    .projectPath
+  )
+  .py-heading-panel
+  .tileIcon
+  svg.lucide {
+  width: 18px;
+  height: 18px;
+}
+.dialog .exportRow .tileIcon:not(:has(.thumb)) {
+  width: 32px;
+  height: 32px;
+}
+.dialog .exportOption[aria-pressed="true"] {
+  background: var(--py-surface-hover, #282828);
+}
