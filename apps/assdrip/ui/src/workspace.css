@@ -676,7 +676,8 @@
 .editor .timeline .fabric-toggle.py-button[data-size="s"] {
   box-shadow: none;
   height: 34px;
-  padding-inline: 6px;
+  padding-inline: 10px 6px;
+  justify-content: flex-start;
   white-space: nowrap;
   gap: 8px;
   width: 104px;
@@ -950,7 +951,7 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font: 500 16px/24px var(--font-sans);
+  font: 500 16px/24px var(--assdrip-display);
 }
 /* Keep the Windows scrollbar in the right inset. Overlay scrollbars and
    classic WebView2 scrollbars must leave the same width for controls. */
@@ -968,7 +969,16 @@
 .panelHeading > .py-icon {
   margin-right: -8px;
 }
+.panelHeading .tileIcon {
+  border-radius: 9px;
+}
+.editor .panelHeading .tileIcon svg.lucide {
+  color: var(--foreground);
+  width: 18px;
+  height: 18px;
+}
 .panelHeading small {
+  letter-spacing: 0.03px;
   white-space: pre;
 }
 .panelScroll[data-tab="Fit"] {
@@ -2435,10 +2445,6 @@
   height: 5px;
 }
 
-.maskEditor .panelHeading .tileIcon,
-.maskEditor .panelHeading .tileIcon svg {
-  color: var(--foreground);
-}
 .maskEditor .maskStatus,
 .maskEditor .mintKey,
 .maskEditor .maskPair {

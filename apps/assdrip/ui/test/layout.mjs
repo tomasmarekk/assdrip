@@ -1,3 +1,4 @@
+import { checkLibraryScreens } from "./library-layout.mjs";
 import { checkScanScreens } from "./scan-layout.mjs";
 import { checkOutfitScreens } from "./outfit-layout.mjs";
 import { checkPlaybackScreens } from "./playback-layout.mjs";
@@ -15,7 +16,7 @@ import { installBridge } from "./desktop-fixture.mjs";
 // frame. After npm run build, run npm run test:layout. STUDIO_CAPTURE writes
 // screenshots and measurements locally. For pixel checks set STUDIO_REFERENCES
 // to the directory of 1x Figma PNGs (header.png, 18.01.png to 18.06.png
-// 14.02.png and context-hints.png).
+// the panel frames below, 14.02.png and context-hints.png).
 // Never store character files or design screenshots in the repository.
 const output = process.env.STUDIO_CAPTURE;
 const references = process.env.STUDIO_REFERENCES;
@@ -124,17 +125,46 @@ try {
   };
   const capture = async (id, header = false) => {
     const modal = id === "14.02";
-    if (!output && !(references && (header || modal))) return;
+    const panel = [
+      "01.02",
+      "03.02",
+      "05.02",
+      "07.02",
+      "09.02",
+      "10.05",
+      "14.07",
+      "15.04",
+    ].includes(id);
+    if (panel) {
+      const title = page.locator(".panelHeading:visible h2").first();
+      await title.waitFor();
+      await settle();
+      assert.deepEqual(
+        await title.evaluate((el) => {
+          const font = getComputedStyle(el);
+          return [
+            font.fontFamily.split(",")[0],
+            font.fontWeight,
+            font.fontSize,
+            font.lineHeight,
+            document.fonts.check("500 16px Geist"),
+          ];
+        }),
+        ["Geist", "500", "16px", "24px", true],
+        id + " panel type",
+      );
+    }
+    if (!output && !(references && (header || modal || panel))) return;
     const png = await page.screenshot({
       animations: "disabled",
       ...(header ? { clip: { x: 0, y: 0, width: 1440, height: 64 } } : {}),
     });
     if (output) writeFileSync(join(output, id + ".actual.png"), png);
-    if (!references || !(header || modal)) return;
+    if (!references || !(header || modal || panel)) return;
     const reference = readFileSync(join(references, id + ".png"));
     const scores = await page.evaluate(
-      async ({ pair, modal }) => {
-        const height = modal ? 910 : 64;
+      async ({ pair, modal, panel, fabric }) => {
+        const height = modal || fabric ? 910 : panel ? 130 : 64;
         const images = await Promise.all(
           pair.map(async (data) => {
             const blob = await fetch("data:image/png;base64," + data).then(
@@ -149,9 +179,16 @@ try {
             return ctx.getImageData(0, 0, 1440, height).data;
           }),
         );
-        const regions = ["minimize", "maximize/restore", "close"].map(
-          (name, i) => [name, 1302 + 46 * i, 0, 46, 64],
-        );
+        const regions = panel
+          ? [["panel icon", 1124, 82, 36, 36]]
+          : ["minimize", "maximize/restore", "close"].map((name, i) => [
+              name,
+              1302 + 46 * i,
+              0,
+              46,
+              64,
+            ]);
+        if (fabric) regions.push(["fabric waves", 414, 857, 32, 34]);
         if (modal)
           regions.push(
             ["inactive toolbar", 680, 0, 110, 64],
@@ -163,6 +200,12 @@ try {
             ["motion icon", 477, 413, 32, 32],
           );
         return regions.map(([control, left, top, w, h]) => {
+          // Thin Lucide paths have few solid pixels. Compare the icon in
+          // place against translating just its strokes one pixel each way,
+          // without counting the badge corners or the neighbouring label.
+          const shifts = panel ? [4, -4, 1440 * 4, -1440 * 4] : [];
+          const errors = shifts.map(() => 0);
+          let inkError = 0;
           let total = 0,
             worst = 0,
             flat = 0,
@@ -180,19 +223,60 @@ try {
               // separately from the solid white interior of its 20px square.
               worst = Math.max(worst, delta);
               if (images[1][offset] === 255) flat = Math.max(flat, delta);
+              if (
+                panel &&
+                Math.abs(x - left - w / 2) <= 10 &&
+                Math.abs(y - top - h / 2) <= 10
+              ) {
+                inkError += delta;
+                for (const [i, shift] of shifts.entries()) {
+                  let shifted = 0;
+                  for (let c = 0; c < 3; c++)
+                    shifted = Math.max(
+                      shifted,
+                      Math.abs(
+                        images[0][offset + c + shift] - images[1][offset + c],
+                      ),
+                    );
+                  errors[i] += shifted;
+                }
+              }
               total += delta;
               if (delta > 40) large++;
             }
-          return { control, mean: total / (w * h), large, worst, flat };
+          return {
+            control,
+            mean: total / (w * h),
+            large,
+            worst,
+            flat,
+            ...(panel
+              ? {
+                  shiftError: Number(
+                    (inkError / Math.max(1, Math.min(...errors))).toFixed(3),
+                  ),
+                }
+              : {}),
+          };
         });
       },
-      { pair: [png, reference].map((b) => b.toString("base64")), modal },
+      {
+        pair: [png, reference].map((b) => b.toString("base64")),
+        modal,
+        panel,
+        fabric: id === "01.02",
+      },
     );
     for (const score of scores) {
       metrics.push({ id, ...score });
       // Two rasterizers can disagree on antialiased edge pixels. Fail on
       // shifted strokes, missing icons or a different button background.
-      if (score.control === "checkbox") {
+      if (score.shiftError !== undefined) {
+        // The aligned glyph must be at least twice as close as every
+        // one-pixel shift. Also reject absent or recolored strokes.
+        if (score.shiftError >= 0.5 || score.worst > 90 || score.mean > 3)
+          failures.push([id, score]);
+      } else if (score.control === "checkbox") {
         if (score.flat > 1 || score.worst > 34 || score.mean > 3)
           failures.push([id, score]);
       } else if (score.mean > 1.5 || score.large > 8)
@@ -239,7 +323,8 @@ try {
     ".layerPanelToggle": [1124, 564, 296, 36],
     ".panelFooter button": [1124, 746, 296, 36],
     ".timeline .fabric-toggle": [414, 857, 102, 34],
-    ".timeline .fabric-toggle span": [null, 864, null, 20],
+    ".timeline .fabric-toggle span": [448, 864, null, 20],
+    ".timeline .fabric-toggle svg": [424, 866, 16, 16],
     ".timeline .py-thumb": [530, 868, 14, 14],
     ".timeline .counter": [1211, 857, 106, 34],
     ".timeline .clip-name": [20, 855, 175, 38],
@@ -706,6 +791,7 @@ try {
     checkPlaybackScreens,
     checkOutfitScreens,
     checkScanScreens,
+    checkLibraryScreens,
     checkCharacterScreens,
   ])
     await test({

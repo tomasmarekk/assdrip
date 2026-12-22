@@ -23,6 +23,7 @@ import {
   X,
   ScanLine,
   Box,
+  FileBox,
   Shirt,
   ChevronDown,
   ChevronUp,
@@ -964,7 +965,7 @@ export function Fitting({
     <>
       <aside className="right fitting dock">
         <PanelHeading
-          icon={step === 0 ? <Box /> : step === 1 ? <Shirt /> : <Move3D />}
+          icon={step === 0 ? <FileBox /> : step === 1 ? <Shirt /> : <Move3D />}
           title={
             adjusting
               ? "Adjust fit"
