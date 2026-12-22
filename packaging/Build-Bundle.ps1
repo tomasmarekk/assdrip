@@ -39,6 +39,7 @@ try {
     New-Item -ItemType Directory -Path $release | Out-Null
     Copy-Item -LiteralPath "$cargoTarget\x86_64-pc-windows-msvc\release\assdrip.exe" -Destination $release
     Copy-Item -LiteralPath "$PSScriptRoot\GettingStarted.md" -Destination $release
+    Copy-Item -LiteralPath "$root\LICENSE" -Destination $release
     & "$PSScriptRoot\Setup-Unreal.ps1" -Release $release -Engine $Engine -BuiltPlugin $BuiltPlugin
     $zip = "$dir\$label.zip"
     [IO.Compression.ZipFile]::CreateFromDirectory($release, "$zip.partial", [IO.Compression.CompressionLevel]::Optimal, $true)

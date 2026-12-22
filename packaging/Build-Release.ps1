@@ -22,6 +22,7 @@ $stage = Join-Path $out $label
 New-Item -ItemType Directory -Path $stage | Out-Null
 $files = [ordered]@{
     'assdrip.exe' = $exe.FullName
+    'LICENSE' = "$root/LICENSE"
     'GettingStarted.md' = "$PSScriptRoot/GettingStarted.md"
 }
 $ui = "$root/apps/assdrip/ui"
