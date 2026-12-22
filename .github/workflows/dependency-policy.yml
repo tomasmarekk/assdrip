@@ -1,0 +1,40 @@
+name: Dependency policy
+
+# Keep this check separate from CI. A passing build cannot authorize a bot PR.
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, edited, ready_for_review]
+  push:
+    branches-ignore:
+      - "dependabot/**"
+
+permissions: {}
+
+jobs:
+  policy:
+    name: manual-updates-only
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      # No checkout, dependency installation or write permissions. A maintainer
+      # rerunning the workflow does not change the original PR author's identity.
+      - name: Require independent changes for Dependabot suggestions
+        shell: pwsh
+        run: |
+          $event = Get-Content -Raw -LiteralPath $env:GITHUB_EVENT_PATH | ConvertFrom-Json
+          if ($env:GITHUB_EVENT_NAME -eq 'pull_request') {
+            $author = $event.pull_request.user
+            $branch = $event.pull_request.head.ref
+          } elseif ($env:GITHUB_EVENT_NAME -eq 'push') {
+            $author = $event.sender
+            $branch = $event.ref -replace '^refs/heads/', ''
+          } else {
+            throw 'Unexpected event'
+          }
+          if (!$author.id -or !$author.login -or !$branch) { throw 'Missing author or branch' }
+          if ($author.id -eq 49699333 -or $author.login -eq 'dependabot[bot]' -or
+              $branch -like 'dependabot/*' -or
+              $event.head_commit.author.email -like '*dependabot?bot?@users.noreply.github.com') {
+            throw 'Advisory only. Review the dependency and apply the fix in a separate manual change.'
+          }
+          Write-Output 'Eligible for manual review'
