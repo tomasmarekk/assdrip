@@ -1726,6 +1726,7 @@ fn desktop_embeds_the_studio_entry_point_and_its_dependencies() {
 
 pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
     let state = Studio::default();
+    let preview = state.preview.clone();
     state.current.lock().unwrap().initial = initial;
     state.current.lock().unwrap().initial_clip = initial_clip;
     tauri::Builder::default()
@@ -1749,8 +1750,9 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             live::preview_preset,
             live::close_preview
         ])
-        .run(context())
-        .expect("Could not start the AssDrip workspace");
+        .build(context())
+        .expect("Could not start the AssDrip workspace")
+        .run(move |_, event| preview.on_app_event(&event));
 }
 
 /// Batch entry point for creating a wardrobe through the same validated actions as the desktop.

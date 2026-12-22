@@ -184,6 +184,14 @@ fn read_frame(path: &Path) -> Result<Vec<u8>> {
 }
 
 impl Preview {
+    // Closing the window can tear down the webview before React unmounts.
+    // ExitRequested may still be cancelled by the unsaved changes dialog.
+    pub(super) fn on_app_event(&self, event: &tauri::RunEvent) {
+        if matches!(event, tauri::RunEvent::Exit) {
+            self.close();
+        }
+    }
+
     pub(super) fn close(&self) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         if let Ok(mut worker) = self.worker.lock() {
@@ -251,6 +259,18 @@ fn store_frame(parent: &Path, path: &Path, data: &[u8]) -> Result<()> {
     tmp.write_all(data)?;
     tmp.persist(path).map_err(invalid)?;
     Ok(())
+}
+
+#[test]
+fn only_final_exit_invalidates_pending_preset_requests() {
+    let preview = Preview::default();
+    let epoch = preview.epoch.load(Ordering::SeqCst);
+    preview.on_app_event(&tauri::RunEvent::Ready);
+    assert_eq!(preview.epoch.load(Ordering::SeqCst), epoch);
+    preview.on_app_event(&tauri::RunEvent::Exit);
+    // A queued request must stop before it resolves any engine files.
+    let result = preview.sample(epoch, Path::new("unused"), "Ada", BTreeMap::new());
+    assert_eq!(result.unwrap_err().detail, "Preview closed.");
 }
 
 #[tauri::command]
