@@ -181,7 +181,7 @@
   grid-area: 2/1/4/-1;
   background: var(--background);
 }
-.welcome .stage > :not(.onboard, .overlay, .gpuError) {
+.welcome .stage > :not(.onboard, .overlay, .viewportFeedback, .retryViewport) {
   visibility: hidden;
 }
 .onboard {
@@ -214,10 +214,50 @@
   letter-spacing: -0.21px;
 }
 .onboard p {
-  max-width: 460px;
-  text-wrap: balance;
+  width: min(500px, 92%);
   font: 400 14px/20px var(--font-sans);
-  margin-bottom: 8px;
+  margin: 0;
+  color: var(--muted);
+}
+.onboard .py-progress {
+  width: min(596px, 92%);
+  height: 5px;
+}
+.onboard .startActions {
+  height: 54px;
+}
+.onboard .startActions button:last-child,
+.onboard .startActions button:nth-child(2):not(:last-child) {
+  min-width: 141px;
+}
+.onboard .startActions button:first-child {
+  min-width: 142px;
+}
+.onboard .startActions button:first-child:nth-last-child(2) {
+  min-width: 145px;
+}
+.onboard .tileIcon {
+  color: white;
+  background: var(--surface-secondary);
+}
+.onboard .tileIcon svg.lucide {
+  width: 18px;
+  height: 18px;
+}
+.onboard .py-button[data-size="m"] {
+  height: 36px;
+  min-height: 36px;
+  padding-inline: 12px;
+  gap: 6px;
+}
+.onboard .py-button[data-size="s"] {
+  gap: 8px;
+}
+.onboard .startActions button {
+  max-width: 230px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .dropArea {
   display: flex;
@@ -228,8 +268,8 @@
   background: var(--surface);
   width: min(596px, 92%);
   height: 90px;
-  border-radius: 16px;
-  margin-top: 8px;
+  border-radius: 14px;
+  font-weight: 500;
   color: var(--muted);
 }
 .dropArea:hover,
@@ -578,7 +618,7 @@
 }
 .editor .timeline .counter svg,
 .editor .timeline .clip-name svg:last-child,
-.editor .timeline > .py-button:last-of-type svg {
+.editor .timeline > .py-button:last-of-type[data-kind="ghost"] svg {
   width: 14px;
   height: 14px;
   color: var(--muted);
@@ -635,6 +675,11 @@
   text-overflow: ellipsis;
   display: block;
 }
+.editor .timeline .chooseMotion.py-button[data-size="s"] {
+  width: 139px;
+  gap: 6px;
+  padding-inline: 8px;
+}
 .timeline .track:has(.hint) {
   background: none;
 }
@@ -675,7 +720,13 @@
   min-height: 79px;
   border-bottom: 1px solid var(--border);
 }
+.dialog .py-heading-panel .tileIcon {
+  width: 38px;
+  height: 38px;
+  color: white;
+}
 .dialog .py-heading-panel {
+  gap: 12px;
   font: 400 20px/28px var(--assdrip-display);
 }
 .dialog-scroll {
@@ -1264,13 +1315,35 @@
 .dialog.py-dialog:has(.characterPicker) {
   width: min(670px, 96vw);
 }
+.dialog.py-dialog:has(.characterPicker[data-mode="body"]) {
+  width: min(660px, 96vw);
+}
+.characterPicker.stack {
+  gap: 14px;
+}
+.characterPicker h3 {
+  height: 24px;
+  justify-content: space-between;
+  font-size: 14px;
+}
+.characterPicker .nameOption {
+  color: var(--muted);
+  height: 24px;
+  display: grid;
+  place-items: center;
+  width: 24px;
+}
+.characterPicker .nameOption:hover,
+.characterPicker .nameOption[aria-expanded="true"] {
+  color: white;
+}
 .characterGrid {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 10px;
+  gap: 8px;
   max-height: 38vh;
   overflow: auto;
-  padding: 3px;
+  scrollbar-width: thin;
 }
 .characterGrid button {
   text-align: left;
@@ -1278,7 +1351,12 @@
   gap: 6px;
   min-width: 0;
 }
+.characterGrid button:focus-visible {
+  outline-offset: -3px;
+}
 .characterGrid button strong {
+  font: 500 12px/16px var(--font-sans);
+  color: var(--muted);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1294,6 +1372,10 @@
 }
 .characterGrid button[aria-pressed="true"] :is(img, span) {
   outline: 2px solid currentColor;
+  outline-offset: -2px;
+}
+.characterGrid button[aria-pressed="true"] strong {
+  color: white;
 }
 .characterGrid button:hover {
   opacity: 0.82;
@@ -1302,7 +1384,7 @@
   display: flex;
   justify-content: flex-end;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
   margin: 8px -24px -22px;
   padding: 18px 24px;
   border-top: 1px solid var(--border);
@@ -1388,6 +1470,59 @@
 .dialog .motionRows .grow {
   text-align: left;
 }
+.summaryRow {
+  min-height: 36px;
+  gap: 8px;
+}
+.summaryRow svg,
+.summaryProperty small {
+  color: var(--muted);
+}
+.summaryRow small {
+  max-width: 48%;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+.summaryRow .grow,
+.infoBox {
+  overflow-wrap: anywhere;
+}
+.summaryProperty {
+  min-height: 22px;
+}
+.summaryProperty span {
+  text-align: right;
+  overflow-wrap: anywhere;
+}
+.waitingStep {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  margin-inline: 2px;
+}
+.dialog .folderChoice.py-button {
+  height: 38px;
+}
+.folderChoice span {
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+}
+.infoBox.caution {
+  background: rgb(245 159 10 / 15%);
+}
+.infoBox.caution svg {
+  color: var(--warning);
+}
+.panelScroll.referenceOverview {
+  gap: 12px;
+}
+.referenceOverview > .row:first-child {
+  height: 32px;
+}
 .creating .stage {
   display: none;
 }
@@ -1403,38 +1538,159 @@
 .bodyStage .bodyCaption .notice {
   pointer-events: auto;
 }
-.bodyForm .bodyMeasures,
-.dimensions {
+.bodyStage {
+  container-type: inline-size;
+}
+.bodyStage canvas {
+  height: calc(100% - 40px);
+}
+.bodyStage .bodyCaption {
+  bottom: 54px;
+}
+.editor .right.dock[hidden] {
+  display: none;
+}
+.searchMiss {
+  display: grid;
+  gap: 7px;
+}
+.searchMiss strong {
+  display: block;
+  font: 500 13px/20px var(--font-sans);
+  margin-bottom: 3px;
+}
+.searchMiss small {
+  display: block;
+  line-height: 16px;
+}
+.panelScroll:is(.displayPanel, .orderPanel) {
+  gap: 12px;
+}
+.panelScroll:is(.displayPanel, .orderPanel) > .py-choice {
+  height: 32px;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+  font: 400 13px/20px var(--font-sans);
+}
+.panelScroll:is(.displayPanel, .orderPanel) h3 {
+  height: 24px;
   display: flex;
-  flex-direction: column;
+  align-items: center;
+}
+.panelScroll:is(.displayPanel, .orderPanel) .equal {
+  height: 36px;
+  gap: 8px;
+}
+.displayPanel .hiddenSummary {
+  height: 32px;
+}
+.displayPanel .keyPair {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  height: 22px;
+  font: 400 12px/16px var(--font-sans);
+  color: var(--muted);
+}
+.displayPanel .keyPair span {
+  flex: 1;
+}
+.displayPanel .measureField output {
+  padding: 4px 9px;
+  border: 1px solid var(--border);
+  font: 500 12px/16px var(--font-sans);
+  background: var(--background);
+  border-radius: 6px;
+}
+.displayPanel .dialogItem {
+  background: transparent;
   gap: 10px;
-  align-items: stretch;
+  padding-block: 0;
 }
-.bodyForm .measure {
-  gap: 0;
+.displayPanel .dialogItem button {
+  margin-right: -8px;
 }
-.bodyForm .measureField {
+.displayPanel .dialogItem .portrait,
+.displayPanel .dialogItem img {
+  width: 36px;
+  height: 36px;
+}
+.displayPanel .dialogItem strong,
+.displayPanel .dialogItem small {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.panelScroll.bodyForm {
+  gap: 12px;
+}
+.panelScroll.bodyForm[data-compact="true"] {
+  gap: 10px;
+}
+.bodyForm .py-select-trigger > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.bodyForm .py-select-trigger svg {
+  color: var(--muted);
+}
+:is(.bodyForm, .displayPanel) .measure .py-range-track {
+  width: calc(100% - 12px);
+  margin-inline: 6px;
+}
+:is(.bodyForm, .displayPanel) .measure .py-thumb {
+  height: 13px;
+  width: 13px;
+}
+.bodyForm .infoBox,
+.dialog-scroll:has(.panelAction) .engineHint {
+  min-height: 56px;
+}
+.bodyForm .py-select-trigger.py-field {
+  height: 38px;
+  min-height: 38px;
+}
+:is(.bodyForm, .displayPanel) .measureHeading {
+  height: 24px;
+}
+.measureHeading button {
+  font: 400 12px/16px var(--font-sans);
+  color: var(--muted);
+}
+.measureHeading button:enabled:hover {
+  color: white;
+}
+:is(.bodyForm, .displayPanel) .measure {
+  grid-template-rows: 28px 20px;
+  gap: 2px;
+  height: 52px;
+}
+:is(.bodyForm, .displayPanel) .measureField {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 2px;
 }
-.bodyForm .measure .py-field {
+:is(.bodyForm, .displayPanel) .measureField label {
+  font: 500 13px/20px var(--font-sans);
+}
+:is(.bodyForm, .displayPanel) .measure .py-field {
   min-height: 26px;
   height: 26px;
-  width: 102px;
-  gap: 1px;
-  padding: 0 2px;
+  width: auto;
+  gap: 2px;
+  padding: 0 9px;
   border-radius: 6px;
-}
-.measureField .py-field button.py-button[data-size="s"] {
-  min-height: 22px;
-  width: 22px;
-  padding: 0;
+  font: 500 12px/16px var(--font-sans);
 }
 .measureField .py-field input {
-  text-align: center;
-  width: 50px;
+  text-align: right;
   height: 22px;
+  field-sizing: content;
+  min-width: 2ch;
+  max-width: 10ch;
 }
 .py-ui .measure .py-icon {
   min-height: 26px;
@@ -1443,8 +1699,28 @@
 .py-ui .measure .py-icon svg {
   width: 13px;
 }
-.bodyForm .measure .row {
+:is(.bodyForm, .displayPanel) .measure .row {
   align-items: center;
+}
+.bodyForm p {
+  font: 400 13px/20px var(--font-sans);
+  margin: 0;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.bodyForm .infoBox strong {
+  display: block;
+  font: 500 13px/20px var(--font-sans);
+  margin-bottom: 3px;
+}
+.bodyForm .infoBox small {
+  display: block;
+  line-height: 16px;
+}
+.bodyForm + .panelFooter span {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 .py-ui .dock .py-button.layerPanelToggle:not(:hover) {
   background: none;
@@ -1484,21 +1760,70 @@
   line-height: 17px;
 }
 
-.gpuError {
+.searchMiss .infoBox,
+.displayPanel .infoBox {
+  gap: 10px;
+}
+.displayPanel .infoBox.caution {
+  min-height: 72px;
+}
+.orderPanel p {
+  font: 400 13px/20px var(--font-sans);
+}
+.viewportFeedback {
   position: absolute;
-  inset: 0;
-  display: flex;
+  bottom: 78px;
+  left: calc(50% + 1px);
+  transform: translateX(-50%);
+  display: grid;
+  grid-template-columns: 34px minmax(0, 1fr) 32px;
   align-items: center;
-  justify-content: center;
   gap: 12px;
-  padding: 24px;
+  padding: 16px;
+  background: #2e2e2e;
+  border: 1px solid rgb(255 255 255 / 16%);
+  border-radius: 14px;
+  width: min(442px, 95%);
+  box-shadow: 0 12px 30px #0003;
 }
-.gpuError > div {
-  max-width: 380px;
+.viewportFeedback.gpu,
+.retryViewport {
+  position: absolute;
+  top: calc(50% - 42px);
+  left: calc(50% + 1px);
+  transform: translate(-50%, -50%);
+  bottom: auto;
 }
-.gpuError p {
-  margin-block: 8px 18px;
-  overflow-wrap: anywhere;
+.viewportFeedback .tileIcon {
+  width: 34px;
+  height: 34px;
+  border-radius: 9px;
+  color: white;
+  background: rgb(255 255 255 / 4%);
+}
+.feedbackContent {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+.feedbackContent strong {
+  font: 500 14px/20px var(--font-sans);
+}
+.feedbackContent p {
+  font: 400 13px/20px var(--font-sans);
+  color: var(--muted);
+  max-width: 100%;
+  text-overflow: ellipsis;
+  white-space: pre;
+  overflow: hidden;
+}
+.feedbackContent .py-progress {
+  height: 5px;
+  width: 100%;
+}
+.feedbackContent .py-button {
+  min-width: 78px;
 }
 .layerSummary {
   position: relative;
@@ -1814,6 +2139,9 @@
   .dialog :is(strong, .py-button, .py-field) {
     font-variation-settings: "wght" 400;
     letter-spacing: 0.006em;
+  }
+  .editor :is(.orderPanel, .displayPanel) .py-choice {
+    font-variation-settings: "wght" 310;
   }
   .editor .windowBar .brand {
     font-variation-settings: "wght" 510;

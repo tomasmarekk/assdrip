@@ -3,6 +3,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { preview } from "vite";
 import { chromium } from "playwright-core";
+import { checkCharacterScreens } from "./character-layout.mjs";
 import { installBridge } from "./desktop-fixture.mjs";
 
 // Design coordinates are relative to the content area, excluding the Windows
@@ -367,6 +368,43 @@ try {
   await dialog("01.09", [442, 306, 556, 362], {
     ".dialogItem": [467, 462, 506, 56],
   });
+  await page.getByLabel("Search wardrobe").fill("coat 04");
+  await measure("01.08", {
+    ".searchMiss .infoBox": [12, 365, 236, 63],
+    ".searchMiss strong": [50, 377, null, 20],
+    ".searchMiss button": [12, 435, 236, 32],
+  });
+  await capture("01.08");
+  await button("Clear search").click();
+  assert.equal(await page.locator(".layer").count(), 7);
+  await button("Rename").click();
+  await measure("01.07", {
+    ".orderPanel .segments": [1124, 153, 296, 36],
+    ".orderPanel .py-field": [1124, 237, 296, 40],
+    ".orderPanel .equal": [1124, 325, 296, 36],
+    ".orderPanel .py-choice": [1124, 373, 296, 32],
+    ".orderPanel .panelAction": [1124, 469, 296, 56],
+    ".orderPanel + .panelFooter button": [1124, 746, 296, 36],
+    ".orderPanel + .panelFooter button:last-child": [1124, 790, 296, 32],
+  });
+  await capture("01.07");
+  await page.getByLabel("Garment name").fill("Draft");
+  await button("Move up").click();
+  await button("Cancel").click();
+  assert.equal(
+    await page.evaluate(() => window.actions.some((a) => a.type === "rename")),
+    false,
+  );
+  await button("Rename").click();
+  assert.equal(await page.getByLabel("Garment name").inputValue(), "Jacket");
+  await page.getByLabel("Garment name").fill("Coat");
+  await button("Apply name").click();
+  assert.equal(
+    await page.evaluate(
+      () => window.actions.filter((a) => a.type === "rename").at(-1)?.name,
+    ),
+    "Coat",
+  );
   await button("Layer actions").click();
   await button("Start over").click();
   await dialog("01.10", [442, 306, 556, 362]);
@@ -434,6 +472,17 @@ try {
   });
   await button("Close window").click();
   await dialog("18.07", [442, 320, 556, 334]);
+  await checkCharacterScreens({
+    open: async (scenario) => {
+      await page.close();
+      page = await openStudio(scenario);
+      return page;
+    },
+    button,
+    measure,
+    capture,
+    dialog,
+  });
   if (metrics.length)
     console.table(metrics.map((m) => ({ ...m, mean: m.mean.toFixed(3) })));
   if (output)

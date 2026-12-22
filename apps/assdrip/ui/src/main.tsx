@@ -4,11 +4,13 @@ import { PanelHeading, PanelAction } from "./panels";
 import { WindowBar } from "./window-bar";
 import {
   UIProvider,
+  Badge,
   Tooltip,
   Switch,
   Button,
   Input,
   Spinner,
+  Progress,
 } from "@assdrip/ui";
 import {
   Activity,
@@ -17,6 +19,8 @@ import {
   Users,
   Ellipsis,
   CircleAlert,
+  ArrowLeftRight,
+  Pencil,
   Info,
   Axis3D,
   Mouse,
@@ -84,6 +88,15 @@ import { GarmentLibrary, SaveCopy } from "./garment-library";
 import { Fitting } from "./fitting";
 import { MaskEditor } from "./mask-editor";
 import type { Proposal } from "./coverage";
+import {
+  ViewportFeedback,
+  CaptureProgress,
+  FailureDialog,
+  Property,
+  ReferenceOverview,
+  SaveSummary,
+  type Failure,
+} from "./wardrobe-dialogs";
 import "./style.css";
 import "./garment-library.css";
 import "./workspace.css";
@@ -131,6 +144,7 @@ const jobs: Record<string, string> = {
   fabric: "Updating fabric movement",
   importCaptures: "Importing bodies and motion",
   save: "Saving your wardrobe",
+  saveCopy: "Saving an editable copy",
 };
 function App() {
   const [data, setData] = useState<Session>(),
@@ -152,6 +166,11 @@ function App() {
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
   const [scan, setScan] = useState<{ id: unknown; value: Report }>();
+  const [issue, fail] = useState<Failure>();
+  const [saveFolder, locate] = useState<string>();
+  const [skipRefresh, skip] = useState(false);
+  const [capturing, setCapture] = useState("");
+  const [draftPreset, setPreset] = useState("");
   const [query, filter] = useState(""),
     [name, setName] = useState("");
   const [body, reveal] = useState(true),
@@ -177,6 +196,11 @@ function App() {
   useEffect(() => {
     if (browsing) inspectBody(false);
   }, [browsing]);
+  const [feedbackHidden, hideFeedback] = useState(false);
+  const [savedNotice, confirmSave] = useState<{
+    copy: boolean;
+    detail: string;
+  }>();
   const [gpuError, setGpuError] = useState("");
   const [attempt, retry] = useState(0);
   const [spacing, setSpacing] = useState(false);
@@ -261,25 +285,40 @@ function App() {
     }
   }, [selected]);
   const refs = useRef({
+    issue,
     data,
     selected,
     view,
     panel,
     fitting: fitting || mask,
   });
-  refs.current = { data, selected, view, panel, fitting: fitting || mask };
+  refs.current = {
+    issue,
+    data,
+    selected,
+    view,
+    panel,
+    fitting: fitting || mask,
+  };
   async function run(action: Action, viewport = view) {
     if (running.current) return;
     warn("");
     notify("");
+    hideFeedback(false);
+    confirmSave(undefined);
     resultLayer.current =
       action.type === "solve" || action.type === "neckline"
         ? String(action.id)
         : undefined;
+    if (action.type === "capture") {
+      const request = action.request as { name: string };
+      setCapture(request.name);
+    }
     setBusy(action.type);
     setTask({ stage: "", count: 0 });
     running.current = true;
     const before = refs.current;
+    let dispatched = false;
     try {
       const active = before.data?.brushing;
       if (active && !continuesBrush(active, action)) {
@@ -291,6 +330,7 @@ function App() {
         setData(closed);
       }
       let current = await send(action);
+      dispatched = true;
       if (action.type === "add" && !action.copy) {
         const options = current.result as {
           offer?: string;
@@ -365,6 +405,7 @@ function App() {
           "show",
           "rename",
           "save",
+          "saveCopy",
           "reveal",
           "moveLayer",
           "reorder",
@@ -428,7 +469,12 @@ function App() {
         ].includes(action.type)
       )
         filter("");
-      if (
+      if (action.type === "save" || action.type === "saveCopy")
+        confirmSave({
+          copy: action.type === "saveCopy",
+          detail: current.message,
+        });
+      else if (
         current.message &&
         (action.type !== "brush" || current.message.startsWith("No "))
       )
@@ -505,21 +551,49 @@ function App() {
       }
       return true;
     } catch (e) {
-      warn(String(e));
+      const detail = String(e);
+      if (
+        !dispatched &&
+        (action.type === "save" || action.type === "saveCopy") &&
+        !/cancelled/i.test(detail)
+      )
+        fail({ kind: "save", copy: action.type === "saveCopy", detail });
+      else if (
+        !dispatched &&
+        action.type === "open" &&
+        /\.adwardrobe$/i.test(String(action.path))
+      )
+        fail({ kind: "open", path: String(action.path), detail });
+      else if (
+        !dispatched &&
+        (action.type === "switch" || action.refit) &&
+        /different body topology or bone order/i.test(detail)
+      )
+        fail({ kind: "refit", detail });
+      else warn(detail);
     } finally {
       setBusy("");
+      setCapture("");
       running.current = false;
     }
   }
-  function guard(task: () => void, refit = false) {
+  const [refitTarget, setRefitTarget] = useState("");
+  function guard(task: () => void, refitTarget = "") {
     if (refs.current.data?.dirty) {
       pending.current = task;
-      show(refit ? "refit" : "discard");
+      setRefitTarget(refitTarget);
+      show(refitTarget ? "refit" : "discard");
     } else task();
   }
   function createAction(action: Action) {
     if (action.type === "capture" || action.type === "importProject")
-      guard(() => void run(action), action.refit === true);
+      guard(
+        () => void run(action),
+        action.refit
+          ? (action.request as { name?: string } | undefined)?.name ||
+              "Selected body"
+          : "",
+      );
     else void run(action);
   }
   function open(path: string) {
@@ -529,7 +603,9 @@ function App() {
       void run({ type: "add", path }, refs.current.view);
     else if (/\.json$/i.test(path))
       void run({ type: "motion", path }, refs.current.view);
-    else guard(() => void run({ type: "open", path }, refs.current.view));
+    else if (/\.(adwardrobe|assdrip)$/i.test(path))
+      guard(() => void run({ type: "open", path }, refs.current.view));
+    else fail({ kind: "unsupported" });
   }
   async function choose(kind: string) {
     try {
@@ -542,15 +618,46 @@ function App() {
       warn(String(e));
     }
   }
+  async function chooseEngine() {
+    try {
+      const installation = await pick("engine");
+      if (installation) await run({ type: "presets", installation });
+    } catch (e) {
+      warn(String(e));
+    }
+  }
   function requestSave(copy = false) {
+    locate(undefined);
     if (copy || !refs.current.data?.saved) show(copy ? "copy" : "save");
     else void save();
   }
-  async function save(copy = false) {
+  async function chooseDestination() {
+    try {
+      return await pick("wardrobe");
+    } catch (e) {
+      warn(String(e));
+      return null;
+    }
+  }
+  async function save(copy = false, destination?: string) {
     const folder =
-      copy || !refs.current.data?.saved ? await pick("wardrobe") : null;
+      destination ??
+      (copy || !refs.current.data?.saved ? await chooseDestination() : null);
     if (!folder && (copy || !refs.current.data?.saved)) return;
-    return run({ type: "save", folder }, refs.current.view);
+    return run({ type: copy ? "saveCopy" : "save", folder }, refs.current.view);
+  }
+  async function retryIssue(issue: Failure) {
+    fail(undefined);
+    if (issue.kind === "unsupported") return choose("browse");
+    if (issue.kind === "open") return open(issue.path);
+    if (issue.kind === "refit") return show("body");
+    const next = pending.current;
+    const dest = await chooseDestination();
+    if (!dest || !(await save(issue.copy, dest))) return;
+    const proceed =
+      refs.current.panel === "discard" || refs.current.panel === "refit";
+    show(null);
+    if (proceed && next === pending.current) next();
   }
   function history(redo: boolean) {
     const { selected: id, view } = refs.current;
@@ -559,22 +666,26 @@ function App() {
       void run({ type: "history", id, redo }, view);
   }
   useEffect(() => {
-    let viewport: Viewport;
+    let viewport: Viewport | undefined;
     try {
       viewport = new Viewport(canvas.current!);
+      viewport.onLayerProblem = (problem) =>
+        warn("Could not preview layer spacing. " + problem);
+      viewport.onSpacing = setSpacing;
+      setView(viewport);
     } catch (e) {
       setGpuError(String(e));
-      return;
     }
-    viewport.onLayerProblem = (problem) =>
-      warn("Could not preview layer spacing. " + problem);
-    viewport.onSpacing = setSpacing;
-    setView(viewport);
-    void run({ type: "start" }, viewport);
+    // A renderer retry must not reopen the file, discard edits or repeat startup IPC.
+    if (!refs.current.data) void run({ type: "start" }, viewport);
+    else if (viewport)
+      void viewport.sync(refs.current.data).catch((e) => warn(String(e)));
     const win = getCurrentWindow();
     const drag = win.onDragDropEvent((e) => {
       if (
         !refs.current.fitting &&
+        !refs.current.issue &&
+        !running.current &&
         e.payload.type === "drop" &&
         e.payload.paths[0]
       )
@@ -592,6 +703,7 @@ function App() {
       if (
         refs.current.fitting ||
         refs.current.panel ||
+        refs.current.issue ||
         running.current ||
         e.isComposing ||
         ((e.target as HTMLElement)?.closest(
@@ -602,10 +714,10 @@ function App() {
         return;
       if (e.code === "Space" && !(e.target as HTMLElement)?.closest("button")) {
         e.preventDefault();
-        viewport.toggle();
+        viewport?.toggle();
       }
       if (e.key === "Escape" && !e.defaultPrevented) browse(false);
-      if (e.code === "Home") viewport.frame(undefined, 0);
+      if (e.code === "Home") viewport?.frame(undefined, 0);
       if (
         shortcut(e, "g") &&
         !e.ctrlKey &&
@@ -616,7 +728,7 @@ function App() {
         void closeBrush();
         browse((v) => !v);
       }
-      if (e.key.toLowerCase() === "f") viewport.frame(refs.current.selected);
+      if (e.key.toLowerCase() === "f") viewport?.frame(refs.current.selected);
       if (e.ctrlKey) {
         if (shortcut(e, "s")) {
           e.preventDefault();
@@ -637,7 +749,7 @@ function App() {
       window.removeEventListener("keydown", keys);
       void drag.then((f) => f());
       void close.then((f) => f());
-      viewport.dispose();
+      viewport?.dispose();
     };
   }, [attempt]);
   useEffect(() => {
@@ -691,6 +803,7 @@ function App() {
             "saveToLibrary",
             "tryOn",
             "save",
+            "saveCopy",
           ].includes(busy) && (
             <Button size="sm" variant="secondary" onPress={() => void cancel()}>
               Cancel
@@ -758,10 +871,63 @@ function App() {
     .reverse()
     .filter((p) => p.name.toLowerCase().includes(query.toLowerCase()));
   const title = data?.name || "New wardrobe";
-  const creating = panel === "creator" || panel === "fitPreset";
+  const choosingPreset = panel === "creator" || panel === "fitPreset";
+  const creating = choosingPreset && !!options?.names.length;
+  useEffect(() => {
+    if (panel !== "body") skip(false);
+  }, [panel]);
   const welcome = !creating && !data?.profile && !items.length;
   const locked = !!(mask || fitting || busy || creating || gpuError);
   const [picked, pickCard] = useState("");
+  const [customName, toggleName] = useState(false);
+  const legacy =
+    panel === "body" && data?.profile?.canRefreshAppearance && !skipRefresh;
+  const displaySettings =
+    settings &&
+    !editing &&
+    !mask &&
+    !fitting &&
+    !creating &&
+    !welcome &&
+    !browsing;
+  const hidden =
+    !!data?.profile &&
+    !body &&
+    !items.some((p) => p.visible) &&
+    !editing &&
+    !browsing &&
+    !appearance;
+  const visibility = (
+    <>
+      <Switch isSelected={body} onChange={reveal}>
+        Show body
+      </Switch>
+      {data?.profile?.hair && (
+        <Switch isSelected={hair} onChange={showHair}>
+          Hair and facial hair
+        </Switch>
+      )}
+    </>
+  );
+  const lighting = (
+    <>
+      <h3>Lighting</h3>
+      <div className="measure">
+        <div className="measureField">
+          <span>Key light</span>
+          <output>{Math.round(light * 20)}%</output>
+        </div>
+        <Range
+          label="Key light"
+          value={light}
+          min={0}
+          max={5}
+          step={0.05}
+          change={expose}
+        />
+      </div>
+    </>
+  );
   const cardChoice =
     cards.find(
       (c) =>
@@ -879,7 +1045,7 @@ function App() {
         <div className="crumb">
           <span>Wardrobe</span>
           <ChevronRight />
-          <strong>{title}</strong>
+          <strong>{creating ? "Create character" : title}</strong>
           {data?.dirty && <i aria-label="Unsaved changes" />}
         </div>
         <div className="spacer" />
@@ -1010,7 +1176,7 @@ function App() {
               onPress={() => show("body")}
             >
               <UserRound className="compactPerson" />
-              {portrait || !items.length ? (
+              {!creating && (portrait || !items.length) ? (
                 <div className="portrait">
                   {portrait ? (
                     <img src={"data:image/png;base64," + portrait} alt="" />
@@ -1020,13 +1186,21 @@ function App() {
                 </div>
               ) : null}
               <div className="grow">
-                <strong>{data?.profile ? title : "Choose a body"}</strong>
+                <strong>
+                  {creating
+                    ? draftPreset || options?.names[0]
+                    : data?.profile
+                      ? title
+                      : "Choose a body"}
+                </strong>
                 <small>
-                  {data?.profile
-                    ? reference
-                      ? "FBX reference"
-                      : "MetaHuman"
-                    : "Open body library"}
+                  {creating
+                    ? "Preset preview"
+                    : data?.profile
+                      ? reference
+                        ? "FBX reference"
+                        : "MetaHuman"
+                      : "Open body library"}
                 </small>
               </div>
               <ChevronDown />
@@ -1047,6 +1221,7 @@ function App() {
                   active={appearance}
                   disabled={locked || editing}
                   onPress={() => {
+                    adjust(false);
                     if (!appearance) {
                       browse(false);
                       view?.frameHead();
@@ -1142,25 +1317,38 @@ function App() {
                   {items.filter((p) => p.visible && !p.weighted).length})
                 </Button>
               )}
-            {items.length > 4 && (
+            {(items.length > 4 || !!query) && (
               <Input
                 value={query}
                 onChange={filter}
                 startContent={<Search />}
+                endContent={
+                  query ? (
+                    <Tool label="Reset search" onPress={() => filter("")}>
+                      <X />
+                    </Tool>
+                  ) : undefined
+                }
                 aria-label="Search wardrobe"
                 placeholder="Search wardrobe"
               />
             )}
             <div className="pieces">
               {items.length > 0 && !shown.length && (
-                <div className="empty">
-                  <Search />
-                  <strong>No matching layers</strong>
+                <div className="searchMiss">
+                  <div className="infoBox">
+                    <Info />
+                    <div>
+                      <strong>No layers found</strong>
+                      <small>Try a different layer name.</small>
+                    </div>
+                  </div>
                   <Button
                     size="sm"
                     variant="secondary"
                     onPress={() => filter("")}
                   >
+                    <X />
                     Clear search
                   </Button>
                 </div>
@@ -1180,6 +1368,7 @@ function App() {
                     className="layer-main row"
                     disabled={!!busy}
                     onClick={async () => {
+                      adjust(false);
                       inspectBody(false);
                       if (p.visible && !editing) view?.highlight(p.id);
                       if (mask || fitting || selected === p.id) return;
@@ -1343,7 +1532,7 @@ function App() {
             <Sun />
           </Tool>
         </div>
-        {settings && (
+        {settings && !displaySettings && (
           <div className="lighting">
             <div className="row between">
               <small>Key light</small>
@@ -1367,26 +1556,61 @@ function App() {
             />
           </div>
         )}
-        {gpuError && (
-          <div className="gpuError">
-            <CircleAlert />
-            <div>
-              <strong>Could not start GPU rendering</strong>
-              <p>{gpuError}</p>
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => {
-                  setGpuError("");
-                  retry((n) => n + 1);
-                }}
-              >
-                Retry
-              </Button>
-            </div>
+        {gpuError ? (
+          feedbackHidden ? (
+            <Button
+              className="retryViewport"
+              variant="secondary"
+              isDisabled={!!busy}
+              onPress={() => hideFeedback(false)}
+            >
+              Viewport unavailable
+            </Button>
+          ) : (
+            <ViewportFeedback
+              kind="gpu"
+              error={gpuError}
+              busy={!!busy}
+              dismiss={() => hideFeedback(true)}
+              retry={() => {
+                setGpuError("");
+                retry((n) => n + 1);
+              }}
+            />
+          )
+        ) : (
+          !feedbackHidden &&
+          !panel &&
+          !error &&
+          (busy === "start" && data?.profile ? (
+            <ViewportFeedback
+              kind="loading"
+              name={title}
+              dismiss={() => hideFeedback(true)}
+            />
+          ) : (
+            !busy &&
+            savedNotice && (
+              <ViewportFeedback
+                kind="saved"
+                {...savedNotice}
+                name={title}
+                dismiss={() => confirmSave(undefined)}
+              />
+            )
+          ))
+        )}
+        {welcome && !gpuError && busy === "start" && (
+          <div className="onboard" role="status">
+            <span className="tileIcon">
+              <Spinner />
+            </span>
+            <h1>Opening your workspace</h1>
+            <p>Loading the local character library and viewport.</p>
+            <Progress aria-label="Opening your workspace" isIndeterminate />
           </div>
         )}
-        {welcome && !gpuError && !busy && (
+        {welcome && !gpuError && (!busy || capturing) && (
           <div className="onboard">
             <span className="tileIcon">
               <Shirt />
@@ -1399,7 +1623,7 @@ function App() {
                   " from your installed MetaHuman data, or choose another character."
                 : "Choose a MetaHuman, open an Unreal project or drop a garment into the viewport."}
             </p>
-            <div className="row">
+            <div className="row startActions">
               {starter && (
                 <Button
                   onPress={() =>
@@ -1417,7 +1641,7 @@ function App() {
                 variant={starter ? "secondary" : "primary"}
                 onPress={() => show("new")}
               >
-                <UserRound />
+                <Users />
                 {starter ? "All characters" : "New character"}
               </Button>
               <Button variant="secondary" onPress={() => show("unreal")}>
@@ -1436,7 +1660,9 @@ function App() {
             </Button>
           </div>
         )}
-        {!panel && <div className="overlay">{status}</div>}
+        {!panel && busy !== "start" && !capturing && (
+          <div className="overlay">{status}</div>
+        )}
         <div className="viewLabel">
           <Mouse />
           <span>
@@ -1488,12 +1714,100 @@ function App() {
           />
         ) : (
           <>
-            {appearance && data?.profile ? (
+            {displaySettings && (
               <aside className="right dock">
+                <PanelHeading
+                  icon={<Sun />}
+                  title="View settings"
+                  subtitle="Viewport  /  Display"
+                >
+                  <Tool label="Close settings" onPress={() => adjust(false)}>
+                    <X />
+                  </Tool>
+                </PanelHeading>
+                <div className="panelScroll displayPanel">
+                  <div className="row gap equal">
+                    <Button
+                      variant="secondary"
+                      onPress={() => view?.frame(undefined, 0)}
+                    >
+                      Frame body
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      isDisabled={!item}
+                      onPress={() => view?.frame(selected)}
+                    >
+                      Frame layer
+                    </Button>
+                  </div>
+                  <div className="keyPair">
+                    <kbd>Home</kbd>
+                    <span>Character</span>
+                    <kbd>F</kbd>Selection
+                  </div>
+                  <hr />
+                  <h3>Display</h3>
+                  <Switch isSelected={grid} onChange={toggleGrid}>
+                    Ground grid
+                  </Switch>
+                  <Switch isSelected={wire} onChange={toggleWire}>
+                    Wireframe
+                  </Switch>
+                  {visibility}
+                  {lighting}
+                  <div className="keyPair">
+                    <kbd>Drag</kbd>
+                    <span>Orbit</span>
+                    <kbd>Scroll</kbd>Zoom
+                  </div>
+                  <div className="keyPair">
+                    <kbd>Right drag</kbd>
+                    <span>Pan</span>
+                  </div>
+                </div>
+                <div className="panelFooter">
+                  <Button onPress={() => adjust(false)}>
+                    Back to inspector
+                  </Button>
+                </div>
+              </aside>
+            )}
+            {hidden && !displaySettings && (
+              <aside className="right dock">
+                <PanelHeading
+                  icon={<SlidersHorizontal />}
+                  title="Inspector"
+                  subtitle={title + "  /  Body hidden"}
+                />
+                <div className="panelScroll displayPanel">
+                  <div className="row hiddenSummary">
+                    <Badge tone="neutral">Hidden</Badge>
+                    <small>0 visible layers</small>
+                  </div>
+                  <div className="infoBox caution">
+                    <CircleAlert />
+                    <span>
+                      The body and all garments are hidden. Show the body to see
+                      the character again.
+                    </span>
+                  </div>
+                  {visibility}
+                </div>
+                <div className="panelFooter">
+                  <Button onPress={() => reveal(true)}>
+                    <Eye />
+                    Show body
+                  </Button>
+                </div>
+              </aside>
+            )}
+            {appearance && data?.profile ? (
+              <aside className="right dock" hidden={displaySettings}>
                 <PanelHeading
                   icon={<UserRound />}
                   title="Appearance"
-                  subtitle={title + " / " + bodyLabel}
+                  subtitle={title + "  /  " + bodyLabel}
                 >
                   <Tool
                     label="Back to inspector"
@@ -1502,10 +1816,10 @@ function App() {
                       inspectBody(false);
                     }}
                   >
-                    <X />
+                    <Ellipsis />
                   </Tool>
                 </PanelHeading>
-                <div className="panelScroll">
+                <div className="panelScroll displayPanel">
                   <Button
                     variant="secondary"
                     className="person"
@@ -1522,31 +1836,51 @@ function App() {
                       <strong>{title}</strong>
                       <small>Library appearance</small>
                     </span>
-                    <ChevronDown />
+                    <Check />
                   </Button>
                   <h3>Preview</h3>
-                  <Switch isSelected={body} onChange={reveal}>
-                    Show body
-                  </Switch>
-                  {data.profile.hair && (
-                    <Switch isSelected={hair} onChange={showHair}>
-                      Hair and facial hair
-                    </Switch>
+                  {visibility}
+                  {data.profile.hair &&
+                    (hair ? (
+                      <>
+                        <Property label="Groom">Attached</Property>
+                        <div className="row dialogItem">
+                          <span className="portrait">
+                            {portrait ? (
+                              <img
+                                alt=""
+                                src={"data:image/png;base64," + portrait}
+                              />
+                            ) : (
+                              <UserRound />
+                            )}
+                          </span>
+                          <span className="grow">
+                            <strong>Hair and facial hair</strong>
+                            <small>Groom preview</small>
+                          </span>
+                          <Tool
+                            label="Hide groom"
+                            onPress={() => showHair(false)}
+                          >
+                            <Eye />
+                          </Tool>
+                        </div>
+                        <hr />
+                      </>
+                    ) : (
+                      <div className="infoBox">
+                        <Info />
+                        <span>
+                          The groom stays attached. Turn hair back on to preview
+                          it.
+                        </span>
+                      </div>
+                    ))}
+                  {lighting}
+                  {(!data.profile.hair || hair) && (
+                    <p>Visibility changes affect only the viewport.</p>
                   )}
-                  <hr />
-                  <h3>Lighting</h3>
-                  <div className="row between">
-                    Key light<small>{Math.round(light * 20)}%</small>
-                  </div>
-                  <Range
-                    label="Key light"
-                    value={light}
-                    min={0}
-                    max={5}
-                    step={0.05}
-                    change={expose}
-                  />
-                  <p>Visibility changes affect only the viewport.</p>
                 </div>
                 <div className="panelFooter">
                   <Button
@@ -1570,7 +1904,10 @@ function App() {
                 add={() => void choose("garment")}
               />
             ) : (
-              <aside className={editing ? "right dock editing" : "right dock"}>
+              <aside
+                className={editing ? "right dock editing" : "right dock"}
+                hidden={displaySettings || hidden}
+              >
                 {item && editing ? (
                   <BrushPanel
                     stage={canvas.current?.parentElement}
@@ -1633,6 +1970,12 @@ function App() {
                         passes: 4,
                       })
                     }
+                  />
+                ) : reference ? (
+                  <ReferenceOverview
+                    name={title}
+                    change={() => show("body")}
+                    add={() => void choose("garment")}
                   />
                 ) : (
                   <>
@@ -1734,7 +2077,9 @@ function App() {
         <Character
           status={status}
           busy={!!busy}
-          options={options}
+          options={options!}
+          onPreset={setPreset}
+          chooseEngine={chooseEngine}
           name={panel === "creator" ? name : ""}
           refit={panel === "fitPreset"}
           run={createAction}
@@ -1744,7 +2089,7 @@ function App() {
       {!welcome && (
         <Timeline
           view={view}
-          clip={data?.clip}
+          clip={creating ? null : data?.clip}
           editing={editing}
           hasFabric={
             !!data?.pieces.some((piece) => piece.visible && piece.movement)
@@ -1753,11 +2098,41 @@ function App() {
           disabled={locked}
         />
       )}
-      {panel && !creating && (
+      {issue && (
+        <FailureDialog
+          issue={issue}
+          title={title}
+          close={() => {
+            fail(undefined);
+            show(null);
+          }}
+          retry={() => void retryIssue(issue)}
+          browse={() => {
+            fail(undefined);
+            void choose("open");
+          }}
+        />
+      )}
+      {capturing && (
+        <CaptureProgress
+          name={capturing}
+          stage={task.stage}
+          hide={() => setCapture("")}
+        />
+      )}
+      {panel && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
           icon={
-            panel === "save" || panel === "copy" || panel === "discard" ? (
+            choosingPreset ? (
+              <UserRoundPlus />
+            ) : legacy ? (
+              <UserRound />
+            ) : panel === "refit" ? (
+              <ArrowLeftRight />
+            ) : panel === "copy" ? (
+              <Copy />
+            ) : panel === "save" || panel === "discard" ? (
               <Save />
             ) : panel === "outfits" ? (
               <Layers3 />
@@ -1779,11 +2154,11 @@ function App() {
             {
               publish: "Export",
               outfits: "Saved outfits",
-              creator: "Create a MetaHuman",
+              creator: "Create from Unreal presets",
               fitPreset: "Create a MetaHuman for this wardrobe",
               refit: "Keep the current fit?",
               save: "Save wardrobe",
-              copy: "Portable copy",
+              copy: "Save an editable copy",
               saveLayer: "Save copy",
               new: "New character",
               body: "Change body",
@@ -1796,36 +2171,50 @@ function App() {
           }
         >
           {status}
-          {(panel === "save" || panel === "copy") && (
+          {choosingPreset && (
             <>
               <p>
-                {panel === "copy"
-                  ? "Create an editable copy with the body and available preview textures."
-                  : "Choose a new folder for the wardrobe and its revision files."}
+                Locate Unreal Engine with MetaHuman Creator Core Data installed.
               </p>
-              <div className="row">
-                <span className="portrait">
-                  {portrait ? (
-                    <img alt="" src={"data:image/png;base64," + portrait} />
-                  ) : (
-                    <UserRound />
-                  )}
-                </span>
-                <div className="grow">
-                  <strong>{title}</strong>
-                  <small>
-                    {bodyLabel} · {items.length} layers
-                  </small>
-                </div>
+              <PanelAction
+                icon={<FolderOpen />}
+                title="Choose engine"
+                subtitle="Browse for the installation folder"
+                isDisabled={!!busy}
+                onPress={chooseEngine}
+              />
+              <div className="infoBox engineHint">
+                <Info />
+                The first preview starts a private Unreal Editor. It can take
+                several minutes.
               </div>
-              <div className="row between">
-                Project file<small>wardrobe.adwardrobe</small>
+              <div className="dialogActions">
+                <Button
+                  variant="secondary"
+                  isDisabled={!!busy}
+                  onPress={() => show(panel === "creator" ? "new" : "body")}
+                >
+                  My characters
+                </Button>
+                <Button isDisabled={!!busy} onPress={chooseEngine}>
+                  Choose engine
+                </Button>
               </div>
-              <div className="infoBox">
-                <CircleAlert />
-                Keep the revision folders with this file when moving your
-                wardrobe.
-              </div>
+            </>
+          )}
+          {(panel === "save" || panel === "copy") && data && (
+            <>
+              <SaveSummary
+                data={data}
+                copy={panel === "copy"}
+                body={bodyLabel}
+                portrait={portrait}
+                folder={saveFolder}
+                locate={async () => {
+                  const dest = await chooseDestination();
+                  if (dest) locate(dest);
+                }}
+              />
               <div className="dialogActions">
                 <Button variant="secondary" onPress={() => show(null)}>
                   Cancel
@@ -1833,10 +2222,20 @@ function App() {
                 <Button
                   isDisabled={!!busy}
                   onPress={async () => {
-                    if (await save(panel === "copy")) show(null);
+                    if (
+                      await save(
+                        panel === "copy",
+                        panel === "save" ? saveFolder : undefined,
+                      )
+                    )
+                      show(null);
                   }}
                 >
-                  Choose folder
+                  {panel === "copy"
+                    ? "Choose new folder"
+                    : saveFolder
+                      ? "Save wardrobe"
+                      : "Choose folder"}
                 </Button>
               </div>
             </>
@@ -2001,20 +2400,33 @@ function App() {
               <p>
                 {panel === "refit"
                   ? "Your pieces and outfits will move to the new body. Save this fit first to keep both versions."
-                  : "Save the changes to your wardrobe before continuing?"}
+                  : "Save changes to your wardrobe before continuing?"}
               </p>
-              <div className="row dialogItem">
-                <span className="tileIcon">
-                  <Shirt />
-                </span>
-                <div className="grow">
-                  <strong>{title}</strong>
-                  <small>
-                    {items.length} layers · {data?.outfits.length || 0} saved
-                    outfits
-                  </small>
+              {panel === "refit" ? (
+                <>
+                  <Property label="Current body">
+                    {data?.profile?.name ?? title}
+                  </Property>
+                  <Property label="New body">{refitTarget}</Property>
+                  <Property label="Moving">
+                    {items.length} layers · {data?.outfits.length || 0}{" "}
+                    {data?.outfits.length === 1 ? "outfit" : "outfits"}
+                  </Property>
+                </>
+              ) : (
+                <div className="row dialogItem">
+                  <span className="tileIcon">
+                    <Shirt />
+                  </span>
+                  <div className="grow">
+                    <strong>{title}</strong>
+                    <small>
+                      {items.length} layers · {data?.outfits.length || 0} saved
+                      {data?.outfits.length === 1 ? "outfit" : "outfits"}
+                    </small>
+                  </div>
                 </div>
-              </div>
+              )}
               <Button
                 size="sm"
                 isDisabled={!!busy}
@@ -2033,7 +2445,7 @@ function App() {
                   variant="secondary"
                   onPress={() => show(null)}
                 >
-                  Keep editing
+                  {panel === "refit" ? "Cancel" : "Keep editing"}
                 </Button>
                 <Button
                   isDisabled={!!busy}
@@ -2116,16 +2528,71 @@ function App() {
               </div>
             </>
           )}
-          {(panel === "new" || panel === "body") && (
-            <div className="stack characterPicker">
+          {legacy && (
+            <>
+              <p>An updated preview is available for this character.</p>
+              <div className="row dialogItem">
+                {portrait ? (
+                  <img
+                    className="thumb"
+                    alt=""
+                    src={"data:image/png;base64," + portrait}
+                  />
+                ) : (
+                  <span className="tileIcon">
+                    <UserRound />
+                  </span>
+                )}
+                <div className="grow">
+                  <strong>{title}</strong>
+                  <small>Older appearance</small>
+                </div>
+              </div>
+              <div className="infoBox">
+                <Info />
+                Update the skin and hair from My characters. Your outfit and
+                motion stay in place.
+              </div>
+              <Button
+                variant="secondary"
+                size="sm"
+                isDisabled={!!busy}
+                onPress={() => void run({ type: "refreshAppearance" })}
+              >
+                Use library appearance
+              </Button>
+              <div className="dialogActions">
+                <Button variant="secondary" onPress={() => show(null)}>
+                  Close
+                </Button>
+                <Button onPress={() => skip(true)}>New character</Button>
+              </div>
+            </>
+          )}
+          {!legacy && (panel === "new" || panel === "body") && (
+            <div className="stack characterPicker" data-mode={panel}>
               <p>
                 {panel === "new"
                   ? "Choose a local character, create a MetaHuman, or import from Unreal."
-                  : "Fitted pieces are resized as a new wardrobe. Save first to keep both versions."}
+                  : "Select a compatible body for the current garments and outfits."}
               </p>
               {cards.length > 0 && (
                 <>
-                  <h3>My characters</h3>
+                  <h3>
+                    My characters
+                    {panel === "new" && (
+                      <button
+                        className="nameOption"
+                        type="button"
+                        aria-label="Custom wardrobe name"
+                        title="Custom wardrobe name"
+                        aria-expanded={customName}
+                        onClick={() => toggleName(!customName)}
+                      >
+                        <Pencil />
+                      </button>
+                    )}
+                  </h3>
                   <div className="characterGrid">
                     {cards.map((card) => (
                       <button
@@ -2152,22 +2619,42 @@ function App() {
                             <UserRound />
                           </span>
                         )}
-                        <strong>{card.name}</strong>
+                        <strong>{card.name.replace(/^MHC_/i, "")}</strong>
                       </button>
                     ))}
                   </div>
                 </>
               )}
-              {panel === "new" && cardChoice && (
-                <details>
-                  <summary>Custom wardrobe name</summary>
-                  <Input
-                    aria-label="Character name"
-                    value={name}
-                    onChange={setName}
-                    placeholder={cardChoice.name}
-                  />
-                </details>
+              {panel === "body" && cardChoice && (
+                <div className="row dialogItem">
+                  {cardChoice.thumbnail ? (
+                    <img
+                      className="thumb"
+                      alt=""
+                      src={"data:image/png;base64," + cardChoice.thumbnail}
+                    />
+                  ) : (
+                    <span className="tileIcon">
+                      <UserRound />
+                    </span>
+                  )}
+                  <div className="grow">
+                    <strong>{cardChoice.name}</strong>
+                    <small>
+                      {cardChoice.reference
+                        ? "FBX · Reference mesh"
+                        : "MetaHuman · Full Body"}
+                    </small>
+                  </div>
+                </div>
+              )}
+              {panel === "new" && cardChoice && customName && (
+                <Input
+                  aria-label="Character name"
+                  value={name}
+                  onChange={setName}
+                  placeholder={cardChoice.name}
+                />
               )}
               <Button
                 variant="secondary"
@@ -2181,32 +2668,20 @@ function App() {
                     void run({ type: "presets", installation: null });
                 }}
               >
-                <Plus />
-                Create from Unreal presets
+                <UserRoundPlus />
+                {panel === "new"
+                  ? "Create from Unreal presets"
+                  : "Create a MetaHuman for this wardrobe"}
               </Button>
-              {panel === "body" && data?.profile?.canRefreshAppearance && (
-                <div className="stack">
-                  <small>
-                    This wardrobe has an older preview. Update skin and hair
-                    from this character’s library entry. Clothes and motion stay
-                    in place.
-                  </small>
-                  <Button
-                    size="sm"
-                    isDisabled={!!busy}
-                    onPress={() => void run({ type: "refreshAppearance" })}
-                  >
-                    Use library appearance
-                  </Button>
-                </div>
+              {panel === "new" && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => show("unreal")}
+                >
+                  <Box /> Open Unreal project
+                </Button>
               )}
-              <Button
-                size="sm"
-                variant="secondary"
-                onPress={() => show("unreal")}
-              >
-                <Box /> Open Unreal project
-              </Button>
               <div className="dialogActions">
                 <Button variant="secondary" onPress={() => show(null)}>
                   Cancel
@@ -2226,7 +2701,9 @@ function App() {
                                 }
                               : { type: "switch", hash: cardChoice.hash },
                           ),
-                        panel === "body" && items.length > 0,
+                        panel === "body" && items.length > 0
+                          ? cardChoice.name
+                          : "",
                       )
                     }
                   >

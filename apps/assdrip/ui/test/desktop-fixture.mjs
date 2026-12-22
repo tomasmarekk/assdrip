@@ -4,9 +4,39 @@ export function installBridge(scenario) {
   const callbacks = [],
     listeners = new Map();
   let maximized = false;
-  const emit = (event) =>
-    callbacks[listeners.get(event)]({ event, id: 1, payload: {} });
+  const emit = (event, payload = {}) =>
+    callbacks[listeners.get(event)]({ event, id: 1, payload });
   window.calls = [];
+  window.dropFile = (path) =>
+    emit("tauri://drag-drop", { paths: [path], position: { x: 1, y: 1 } });
+  window.actions = [];
+  const stub = (window.stub = {});
+  // Match the native body preview header, field list, positions and triangle.
+  function preview({ measurements }) {
+    const fields = [
+      ["Height", 172, 140, 200],
+      ["Chest", 91, 70, 120],
+      ["Waist", 72, 45, 115],
+      ["Hip", 96, 70, 120],
+      ["Across Shoulder", 40, 30, 50],
+      ["Inseam", 79, 60, 98],
+      ["Fat", 0.3, 0, 1],
+      ["Masculine/Feminine", 0.5, 0, 1],
+      ["Muscularity", 0.4, 0, 1],
+    ].map((row) => [...row, measurements[row[0]] ?? row[1]]);
+    const header = new TextEncoder().encode(JSON.stringify({ fields }));
+    const mesh = new Uint32Array(15);
+    mesh.set([2, 3, 3]);
+    new Float32Array(mesh.buffer, 12, 9).set([
+      -0.3, 0, 0, 0.3, 0, 0, 0, 1.72, 0,
+    ]);
+    mesh.set([0, 1, 2], 12);
+    const payload = new Uint8Array(4 + header.length + mesh.byteLength);
+    new DataView(payload.buffer).setUint32(0, header.length, true);
+    payload.set(header, 4);
+    payload.set(new Uint8Array(mesh.buffer), 4 + header.length);
+    return payload.buffer;
+  }
   const pieces = Array.from({ length: 7 }, (_, i) => ({
     id: "piece-" + i,
     name: "Layer " + i,
@@ -52,12 +82,26 @@ export function installBridge(scenario) {
     result: null,
   };
   if (scenario) {
-    Object.assign(state, scenario);
+    const { fixture, ...values } = scenario;
+    Object.assign(stub, fixture);
+    Object.assign(state, values);
     state.pieces = scenario.pieces.map((piece, i) => ({
       ...pieces[i],
       ...piece,
     }));
   }
+  if (stub.noGpu) {
+    const context = HTMLCanvasElement.prototype.getContext;
+    HTMLCanvasElement.prototype.getContext = function (type, ...args) {
+      if (stub.noGpu && type.startsWith("webgl")) return null;
+      return context.call(this, type, ...args);
+    };
+  }
+  window.__TAURI_EVENT_PLUGIN_INTERNALS__ = {
+    unregisterListener(event, id) {
+      if (listeners.get(event) === id) listeners.delete(event);
+    },
+  };
   window.__TAURI_INTERNALS__ = {
     metadata: {
       currentWindow: { label: "main" },
@@ -67,6 +111,8 @@ export function installBridge(scenario) {
     invoke: async (key, args) => {
       window.calls.push(key);
       switch (key) {
+        case "plugin:event|unlisten":
+          return;
         case "plugin:event|listen":
           listeners.set(args.event, args.handler);
           return args.handler;
@@ -84,7 +130,26 @@ export function installBridge(scenario) {
           return;
         case "progress":
           return { stage: "", count: 0 };
+        case "pick":
+          return stub[args.kind] ?? null;
+        case "preview_preset":
+          if (stub.previewError) throw Error(stub.previewError);
+          return preview(args);
+        case "close_preview":
+          return;
+        case "stop_task":
+          stub.finish?.();
+          return;
         case "dispatch":
+          window.actions.push(args.action);
+          if (args.action.type === stub.hold)
+            await new Promise((resolve) => {
+              stub.finish = resolve;
+            });
+          if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (args.action.type === "presets")
+            return { ...state, result: stub.presets ?? null };
+
           if (args.action.type === "beginBrush")
             state.brushing = args.action.id;
           if (args.action.type === "endBrush") state.brushing = null;
@@ -98,6 +163,14 @@ export function installBridge(scenario) {
           return data.buffer;
         }
         case "scene_data": {
+          if (stub.hold === "scene_data") {
+            delete stub.hold;
+            await new Promise((resolve) => {
+              stub.finish = resolve;
+            });
+          }
+          if (args.id === "groom")
+            return new Uint8Array([65, 68, 71, 49, 0]).buffer;
           if (args.id === "animation") {
             const data = new Float32Array(state.clip.frames * 16);
             for (let i = 0; i < data.length; i += 16)

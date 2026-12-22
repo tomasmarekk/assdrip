@@ -51,7 +51,7 @@ export function previewScene(canvas: HTMLCanvasElement) {
   renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
   const scene = new T.Scene();
   const camera = new T.PerspectiveCamera(29, 1, 0.02, 20);
-  camera.position.set(0.55, 1.03, 4.35);
+  camera.position.set(0, 0.91, 4.35);
   const orbit = new OrbitControls(camera, canvas);
   orbit.target.set(0, 0.91, 0);
   orbit.zoomToCursor = true;
@@ -107,6 +107,9 @@ export function previewScene(canvas: HTMLCanvasElement) {
       original = frame;
       this.update(frame);
     },
+    restore() {
+      if (original) this.update(original);
+    },
     estimate(targets: Record<string, number>) {
       if (!original) return;
       // Only a transient display deformation while the engine solves all
@@ -142,6 +145,25 @@ export function previewScene(canvas: HTMLCanvasElement) {
         points[i + 2] *= width;
       }
       this.update({ ...original, points });
+    },
+    settings(showGrid: boolean, wire: boolean, light: number) {
+      grid.visible = showGrid;
+      mat.wireframe = wire;
+      sun.intensity = light;
+      draw();
+    },
+    frame() {
+      if (!geometry.getAttribute("position")) return;
+      const bounds = new T.Box3().setFromObject(body);
+      const size = bounds.getSize(new T.Vector3());
+      const direction = camera.position.clone().sub(orbit.target).normalize();
+      const distance =
+        (0.56 * Math.max(size.y, size.x / camera.aspect)) /
+        Math.tan(T.MathUtils.degToRad(camera.fov / 2));
+      bounds.getCenter(orbit.target);
+      camera.position.copy(orbit.target).addScaledVector(direction, distance);
+      orbit.update();
+      draw();
     },
     reset() {
       orbit.reset();

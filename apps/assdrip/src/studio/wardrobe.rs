@@ -1267,6 +1267,32 @@ mod tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj")
     }
     #[test]
+    fn portable_copy_keeps_the_open_wardrobe_and_its_dirty_state() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut ws = Workspace::default();
+        ws.wardrobe.add(Scene::import(&vest(), None)?)?;
+        let path = ws.wardrobe.save(Some(&dir.path().join("source")), &stop)?;
+        ws.wardrobe.add(Scene::import(&vest(), None)?)?;
+        let folder = dir.path().join("copy");
+        let copy = || Action::SaveCopy {
+            folder: folder.clone(),
+        };
+        let state = ws.apply(copy(), &stop, &task)?;
+        assert_eq!(state["saved"], json!(path));
+        assert_eq!(state["dirty"], true);
+        let duplicate = folder.join("wardrobe.adwardrobe");
+        assert_eq!(Wardrobe::open(&duplicate)?.pieces.len(), 2);
+        assert_eq!(Wardrobe::open(&path)?.pieces.len(), 1);
+        assert!(ws.apply(copy(), &stop, &task).is_err());
+        assert!(ws.wardrobe.dirty);
+        ws.wardrobe.pieces.remove(0);
+        assert_eq!(ws.wardrobe.save(None, &stop)?, path);
+        assert_eq!(Wardrobe::open(&duplicate)?.pieces.len(), 2);
+        Ok(())
+    }
+    #[test]
     fn wardrobe_roundtrip_visibility_order_and_revision_conflict() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let root = dir.path().join("Černý šatník");

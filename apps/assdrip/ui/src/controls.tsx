@@ -34,6 +34,7 @@ import {
   Waves,
   Shirt,
   SlidersHorizontal,
+  Plus,
   Layers3,
   Palette,
   Ellipsis,
@@ -115,6 +116,7 @@ export function Dialog({
   );
 }
 export function Range({
+  disabled = false,
   value,
   min,
   max,
@@ -126,11 +128,13 @@ export function Range({
   min: number;
   max: number;
   step?: number;
+  disabled?: boolean;
   label: string;
   change: (n: number) => void;
 }) {
   return (
     <Slider
+      isDisabled={disabled}
       className="range"
       aria-label={label}
       minValue={min}
@@ -287,6 +291,7 @@ export function Timeline({
         <Tool
           active={time.reference}
           label="Reference pose"
+          disabled={!clip || disabled}
           onPress={() => view?.seek(null)}
         >
           <PersonStanding />
@@ -315,6 +320,7 @@ export function Timeline({
         </Tool>
         <Tool
           label="Loop"
+          disabled={!clip || disabled}
           active={loop}
           onPress={() => {
             if (view) view.loop = !loop;
@@ -356,28 +362,35 @@ export function Timeline({
           disabled={disabled}
         />
       ) : (
-        <Button size="sm" variant="secondary" onPress={choose}>
-          + Choose motion
+        <Button
+          className="chooseMotion"
+          size="sm"
+          variant="secondary"
+          onPress={choose}
+        >
+          <Plus /> Choose motion
         </Button>
       )}
-      <Button
-        variant="ghost"
-        size="sm"
-        onPress={() => {
-          const s = speed === 2 ? 0.25 : speed * 2;
-          rate(s);
-          if (view) view.speed = s;
-        }}
-      >
-        {speed}×<ChevronDown />
-      </Button>
-      <small data-fps={time.playing ? time.rate : 0}>
-        {time.playing && time.rate
-          ? time.rate + " FPS"
-          : clip
-            ? clip.fps.toFixed(0) + " fps"
-            : "Paused"}
-      </small>
+      {clip && (
+        <>
+          <Button
+            variant="ghost"
+            size="sm"
+            onPress={() => {
+              const s = speed === 2 ? 0.25 : speed * 2;
+              rate(s);
+              if (view) view.speed = s;
+            }}
+          >
+            {speed}×<ChevronDown />
+          </Button>
+          <small data-fps={time.playing ? time.rate : 0}>
+            {time.playing && time.rate
+              ? time.rate + " FPS"
+              : clip.fps.toFixed(0) + " fps"}
+          </small>
+        </>
+      )}
     </footer>
   );
 }
@@ -461,7 +474,7 @@ export function Inspector({
   }, [item.id, item.revision]);
   useEffect(() => {
     setName(item.name);
-  }, [item.id, item.revision, item.name]);
+  }, [item.id, item.name]);
   const [mode, setMode] = useState<Mode>("translate");
   const [reference, pose] = useState(view?.time.reference ?? true);
   const [numbers, showNumbers] = useState(false);
@@ -529,7 +542,7 @@ export function Inspector({
     | "Follow the body"
   >("Fit");
   const [rename, renaming] = useState(false);
-  const cancelRename = useRef(false);
+
   const [menu, showMenu] = useState(false);
   const index = pieces.findIndex((p) => p.id === item.id);
   const layer =
@@ -553,27 +566,130 @@ export function Inspector({
   const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const triangleCount = view?.detailCount(item.id) ?? item.faces;
   const finishes = useMaterials(item, view);
-  const renameField = (
-    <Input
-      value={name}
-      onChange={setName}
-      autoFocus
-      aria-label="Garment name"
-      onKeyDown={(e) => {
-        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
-        if (e.key === "Escape") {
-          cancelRename.current = true;
-          setName(item.name);
-          renaming(false);
-        }
-      }}
-      onBlur={() => {
-        if (!cancelRename.current && name.trim() && name !== item.name)
-          run({ type: "rename", id: item.id, name });
-        renaming(false);
-      }}
-    />
+  function cancelName() {
+    setName(item.name);
+    renaming(false);
+  }
+  function applyName() {
+    if (!enabled || !name.trim()) return;
+    if (name.trim() !== item.name)
+      run({ type: "rename", id: item.id, name: name.trim() });
+    renaming(false);
+  }
+  const tabs = (
+    <div className="segments">
+      {(["Fit", "Materials", "Layers"] as const).map((t) => (
+        <Button
+          size="sm"
+          variant="ghost"
+          key={t}
+          aria-pressed={t === (rename ? "Layers" : tab)}
+          isDisabled={
+            t !== tab &&
+            (dirty ||
+              finishes.dirty ||
+              !item.visible ||
+              (t === "Materials" && !item.materials.length))
+          }
+          onPress={() => {
+            cancelName();
+            openTab(t);
+          }}
+        >
+          {t}
+        </Button>
+      ))}
+    </div>
   );
+  if (rename)
+    return (
+      <>
+        <PanelHeading
+          icon={<Layers3 />}
+          title={item.name}
+          subtitle="Inspector  /  Layer order"
+        />
+        <div className="panelScroll orderPanel">
+          {tabs}
+          <h3>Name</h3>
+          <Input
+            value={name}
+            onChange={setName}
+            autoFocus
+            aria-label="Garment name"
+            onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
+              if (e.key === "Enter") applyName();
+              if (e.key === "Escape") {
+                e.preventDefault();
+                cancelName();
+              }
+            }}
+          />
+          <div className="row between">
+            <h3>Stack order</h3>
+            <small>
+              {pieces.length - index} of {pieces.length}
+            </small>
+          </div>
+          <div className="row gap equal">
+            <Button
+              variant="secondary"
+              isDisabled={!enabled || index === pieces.length - 1}
+              onPress={() =>
+                run({ type: "moveLayer", id: item.id, down: true })
+              }
+            >
+              Move up
+            </Button>
+            <Button
+              variant="secondary"
+              isDisabled={!enabled || index <= 0}
+              onPress={() =>
+                run({ type: "moveLayer", id: item.id, down: false })
+              }
+            >
+              Move down
+            </Button>
+          </div>
+          <Switch
+            isSelected={isolated}
+            isDisabled={blocked}
+            onChange={toggleIsolation}
+          >
+            Show only
+          </Switch>
+          <p>Drag any layer card to reorder. Outer garments appear first.</p>
+          <PanelAction
+            icon={<Layers3 />}
+            title="Layer spacing"
+            subtitle="Preview only"
+            isDisabled={blocked}
+            onPress={() => {
+              cancelName();
+              openTab("Layers");
+            }}
+          />
+          <Button
+            variant="ghost"
+            size="sm"
+            isDisabled={!enabled}
+            onPress={remove}
+          >
+            <Trash2 />
+            Remove from wardrobe
+          </Button>
+        </div>
+        <div className="panelFooter">
+          <Button isDisabled={!enabled || !name.trim()} onPress={applyName}>
+            Apply name
+          </Button>
+          <Button size="sm" variant="ghost" onPress={cancelName}>
+            Cancel
+          </Button>
+        </div>
+      </>
+    );
   return (
     <>
       <PanelHeading
@@ -660,28 +776,7 @@ export function Inspector({
         </div>
       )}
       <div key={tab} className="panelScroll" data-tab={tab}>
-        {summary && (
-          <div className="segments">
-            {(["Fit", "Materials", "Layers"] as const).map((t) => (
-              <Button
-                size="sm"
-                variant="ghost"
-                key={t}
-                aria-pressed={t === tab}
-                isDisabled={
-                  t !== tab &&
-                  (dirty ||
-                    finishes.dirty ||
-                    !item.visible ||
-                    (t === "Materials" && !item.materials.length))
-                }
-                onPress={() => openTab(t)}
-              >
-                {t}
-              </Button>
-            ))}
-          </div>
-        )}
+        {summary && tabs}
         {tab === "Materials" && (
           <MaterialEditor
             inlineActions={false}
@@ -720,33 +815,30 @@ export function Inspector({
                 {triangleCount === 1 ? "triangle" : "triangles"}
               </small>
             </div>
-            {rename ? (
-              renameField
-            ) : (
-              <div className="row gap equal">
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={
-                    blocked || pieces.filter((p) => p.visible).length <= 1
-                  }
-                  onPress={() => run({ type: "solo", id: item.id })}
-                >
-                  Show only
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  isDisabled={!enabled}
-                  onPress={() => {
-                    cancelRename.current = false;
-                    renaming(true);
-                  }}
-                >
-                  Rename
-                </Button>
-              </div>
-            )}
+            <div className="row gap equal">
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={
+                  blocked || pieces.filter((p) => p.visible).length <= 1
+                }
+                onPress={() => run({ type: "solo", id: item.id })}
+              >
+                Show only
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                isDisabled={!enabled}
+                onPress={() => {
+                  setName(item.name);
+                  showMenu(false);
+                  renaming(true);
+                }}
+              >
+                Rename
+              </Button>
+            </div>
             {item.visible && (
               <>
                 <h3>Fit and movement</h3>

@@ -337,6 +337,9 @@ enum Action {
     Save {
         folder: Option<PathBuf>,
     },
+    SaveCopy {
+        folder: PathBuf,
+    },
     Inspect {
         path: PathBuf,
     },
@@ -1158,6 +1161,10 @@ impl Workspace {
                 let file = w.save(folder.as_deref(), stop)?;
                 message = format!("Wardrobe saved in {}", file.display());
             }
+            SaveCopy { folder } => {
+                let (file, _) = w.write_snapshot(Some(&folder), stop)?;
+                message = format!("Editable copy saved in {}", file.display());
+            }
             Inspect { path } => result = inspect_project(&path, self, stop)?,
             Index { installation } => {
                 let path = self
@@ -1670,6 +1677,20 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
                 .save_file(),
             "project" => dialog
                 .add_filter("Unreal project", &["uproject"])
+                .pick_file(),
+            "browse" => dialog
+                .add_filter(
+                    "Garment, wardrobe or Unreal project",
+                    &[
+                        "glb",
+                        "gltf",
+                        "obj",
+                        "fbx",
+                        "adwardrobe",
+                        "assdrip",
+                        "uproject",
+                    ],
+                )
                 .pick_file(),
             "open" => dialog
                 .add_filter(
