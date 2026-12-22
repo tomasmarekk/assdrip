@@ -1,0 +1,137 @@
+import assert from "node:assert/strict";
+export async function checkImportScreens({ open, button, measure, capture }) {
+  const path = "WI_SpinaAbito.glb";
+  const offer = {
+    offer: "This mesh has 624810 triangles and 384000 points.",
+    original: true,
+    geometry: true,
+  };
+  const page = await open({
+    name: "Sample",
+    pieces: [],
+    dirty: false,
+    outfits: [],
+    fixture: { offer },
+  });
+  const drop = async (value) => {
+    await page.evaluate(
+      ({ path, value }) => {
+        window.stub.offer = value;
+        window.dropFile(path);
+      },
+      { path, value },
+    );
+    await page.locator(".py-dialog").waitFor();
+  };
+  const shot = async (id, box, entries) => {
+    await measure(id, {
+      ".py-dialog": box,
+      ...Object.fromEntries(
+        Object.entries(entries).map(([name, [y, h]]) => [
+          name,
+          [box[0] + 25, y, box[2] - 50, h],
+        ]),
+      ),
+    });
+    const actions = {
+      10.01: [761, 682, 73, 36, 842, 162],
+      10.02: [730, 630, 73, 36, 811, 162],
+      10.03: [736, 613, 73, 36, 817, 156],
+      10.04: [855, 641, 118, 36],
+    }[id];
+    await measure(id, {
+      ".importActions > button": actions.slice(0, 4),
+      ...(actions.length > 4
+        ? {
+            ".importActions > button:last-child": [
+              actions[4],
+              actions[1],
+              actions[5],
+              36,
+            ],
+          }
+        : {}),
+    });
+    await capture(id);
+  };
+  const click = (name) => button(name).click();
+  await page.locator(".stage canvas").waitFor();
+  await drop(offer);
+  assert(await page.getByRole("radio", { name: /Full detail/ }).isChecked());
+  await page.getByText("Working copy", { exact: true }).click();
+  await shot("10.01", [411, 237, 618, 500], {
+    ".importFile": [339, 20],
+    ".importOption": [373, 56],
+    ".importOption+.importOption": [443, 56],
+    ".importTarget": [513, 24],
+    ".importTarget+.segments": [551, 36],
+    ".segments+p": [601, 40],
+  });
+  assert.equal(
+    await page.locator(".importFile").innerText(),
+    path + "  ·  624,810 triangles",
+  );
+  await click("50,000");
+  await page.evaluate(() => {
+    window.stub.hold = "add";
+    window.stub.progress = { stage: "Preparing textures", count: 64 };
+  });
+  await click("Import working copy");
+  await page.getByText("64%").waitFor();
+  await shot("10.04", [442, 279, 556, 417], {
+    ".importProgress": [415, 85],
+    ".importProgress+.summaryRow": [514, 36],
+    ".summaryRow+.summaryRow": [564, 36],
+  });
+  assert.deepEqual(await page.evaluate(() => window.actions.at(-1).quality), {
+    mode: "copy",
+    target: 50000,
+  });
+  await click("Cancel import");
+  await page.locator(".py-dialog").waitFor({ state: "detached" });
+  assert(await page.evaluate(() => window.stub.stopped));
+  await page.evaluate(() => {
+    delete window.stub.hold;
+    delete window.stub.stopped;
+  });
+  const texture = {
+    offer: "Textures need 621 MiB when decoded.",
+    geometry: true,
+    original: false,
+  };
+  await drop(texture);
+  await shot("10.02", [442, 289, 556, 396], {
+    ".importTextures": [425, 40],
+    ".importTarget": [479, 24],
+    ".importTarget+.segments": [517, 36],
+    ".summaryProperty": [567, 22],
+  });
+  assert.equal(await page.getByRole("radio").count(), 0);
+  await click("Cancel");
+  await drop({ ...texture, geometry: false });
+  assert.equal(await page.locator(".importTarget").count(), 0);
+  await page.getByText("Original geometry").waitFor();
+  await page.keyboard.press("Escape");
+  await drop({
+    offer: "Over 2,000,000 triangles. Split this mesh before import.",
+    dense: true,
+  });
+  await shot("10.03", [442, 306, 556, 362], {
+    ".importLimit": [462, 56],
+    ".importLimit+.infoBox": [532, 40],
+  });
+  await click("Choose another file");
+  await page.locator(".py-dialog").waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => window.calls.at(-1)), "pick");
+  await drop(offer);
+  await click("Import full detail");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.quality?.mode === "original",
+  );
+  assert.deepEqual(
+    await page.evaluate(() =>
+      window.actions.filter((a) => a.quality).map((a) => a.quality),
+    ),
+    [{ mode: "copy", target: 50000 }, { mode: "original" }],
+  );
+}

@@ -153,6 +153,10 @@ export function installBridge(scenario) {
             await new Promise((resolve) => {
               stub.finish = resolve;
             });
+          if (args.action.type === "add" && stub.offer) {
+            if (stub.stopped) throw Error("Import cancelled.");
+            if (!args.action.quality) return { ...state, result: stub.offer };
+          }
           if (args.action.type === stub.reject) throw Error(stub.reason);
           if (args.action.type === "show")
             state.pieces.find((p) => p.id === args.action.id).visible =

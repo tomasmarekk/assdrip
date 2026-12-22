@@ -97,10 +97,19 @@ impl Plan {
                         .count();
                     plan.faces += p.indices().map_or(n, |a| a.count()) / 3;
                     plan.positions += n;
-                    checked(
-                        plan.faces <= 2_000_000 && plan.positions <= 2_000_000,
-                        "Select fewer parts before import. Working copies support up to 2 million source triangles and positions.",
-                    )?;
+                    if plan.faces > 2_000_000 || plan.positions > 2_000_000 {
+                        // This traversal stops at the limit. The count is a lower bound,
+                        // not the total number of primitives in the entire file.
+                        let unit = if plan.faces > 2_000_000 {
+                            "triangles"
+                        } else {
+                            "positions"
+                        };
+                        return Err(Error::new(
+                            "AD_SOURCE_DENSE",
+                            format!("Over 2,000,000 {unit}. Split this mesh before import."),
+                        ));
+                    }
                 }
             }
         }
@@ -486,13 +495,31 @@ pub fn working_copy(path: &Path, stop: &AtomicBool) -> Result<Draft> {
     working_copy_at(path, stop, TARGET)
 }
 pub fn working_copy_at(path: &Path, stop: &AtomicBool, target: usize) -> Result<Draft> {
+    working_copy_with_progress(path, stop, target, |_, _| {})
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CopyStage {
+    Geometry,
+    Textures,
+    Validate,
+}
+
+/// Progress is based on completed primitives, image files and validation,
+/// not an estimate of remaining wall time.
+pub fn working_copy_with_progress(
+    path: &Path,
+    stop: &AtomicBool,
+    target: usize,
+    progress: impl FnMut(CopyStage, usize),
+) -> Result<Draft> {
     checked(
         (25_000..=250_000).contains(&target),
         "Choose a target between 25,000 and 250,000 triangles.",
     )?;
     active(stop)?;
     let (files, main) = Resolver::open(path)?;
-    repack(files, main, stop, target, None)
+    repack(files, main, stop, target, None, progress)
 }
 
 /// Build a new project source entirely from the already imported bytes.
@@ -509,6 +536,7 @@ pub fn open_copy(main: &str, draft: &Draft, omit: &[bool], stop: &AtomicBool) ->
         stop,
         0,
         Some(omit),
+        |_, _| {},
     )?;
     checked(
         result.mesh.faces.len() == omit.iter().filter(|&&b| !b).count(),
@@ -602,6 +630,7 @@ fn repack(
     stop: &AtomicBool,
     target: usize,
     omit: Option<&[bool]>,
+    mut progress: impl FnMut(CopyStage, usize),
 ) -> Result<Draft> {
     active(stop)?;
     let ext = main.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
@@ -636,6 +665,11 @@ fn repack(
             scene.as_object_mut().unwrap().remove("extensionsUsed");
         }
     }
+    let primitives: usize = doc.meshes().map(|m| m.primitives().len()).sum();
+    let units = primitives + images.len() + 1;
+    let mut done = 0;
+    progress(CopyStage::Geometry, 0);
+    active(stop)?;
     let mut ranges = PrimitiveRanges::new();
     let budgets = if let Some(mask) = omit {
         ranges = face_ranges(doc, mask.len())?;
@@ -669,6 +703,8 @@ fn repack(
                 } else {
                     pack.primitive(p, &asset, budgets.get(&(mesh.index(), i)).copied(), part)?
                 };
+            done += 1;
+            progress(CopyStage::Geometry, done * 100 / units);
         }
     }
     if omit.is_some() {
@@ -681,8 +717,12 @@ fn repack(
     }
     for (i, img) in images.into_iter().enumerate() {
         active(stop)?;
+        progress(CopyStage::Textures, (primitives + i) * 100 / units);
+        active(stop)?;
         scene["images"][i] = pack_image(&mut pack, img.bytes(), max)?;
     }
+    active(stop)?;
+    progress(CopyStage::Validate, (units - 1) * 100 / units);
     active(stop)?;
     scene["accessors"] = Value::Array(pack.accessors);
     scene["bufferViews"] = Value::Array(pack.views);
@@ -718,6 +758,7 @@ fn repack(
     drop(data);
     let draft = from_inputs(&main, inputs)?;
     active(stop)?;
+    progress(CopyStage::Validate, 100);
     Ok(draft)
 }
 

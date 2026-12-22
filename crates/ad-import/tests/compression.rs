@@ -192,7 +192,22 @@ fn dense_glb_requires_consent_and_reopens_as_a_self_contained_source() {
     let reopened = from_inputs("panel.glb", full.inputs).unwrap();
     assert_eq!(hash, reopened.topology_hash());
     assert!(ad_import::working_copy_at(&path, &AtomicBool::new(false), 0).is_err());
-    let fast = ad_import::working_copy_at(&path, &AtomicBool::new(false), 50000).unwrap();
+    use ad_import::{CopyStage, working_copy_with_progress};
+    let mut updates = vec![];
+    let fast = working_copy_with_progress(&path, &AtomicBool::new(false), 50000, |stage, n| {
+        updates.push((stage, n))
+    })
+    .unwrap();
+    assert_eq!(updates.first(), Some(&(CopyStage::Geometry, 0)));
+    assert_eq!(updates.last(), Some(&(CopyStage::Validate, 100)));
+    assert!(updates.windows(2).all(|p| p[0].1 <= p[1].1));
+    let cancel = AtomicBool::new(false);
+    let interrupted = working_copy_with_progress(&path, &cancel, 50000, |stage, _| {
+        if stage == CopyStage::Validate {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    assert!(interrupted.err().unwrap().detail.contains("cancelled"));
     let draft = working_copy(&path, &AtomicBool::new(false)).unwrap();
     assert_eq!(std::fs::read(&path).unwrap(), glb);
     assert_eq!(draft.parts.len(), 320);
@@ -201,6 +216,15 @@ fn dense_glb_requires_consent_and_reopens_as_a_self_contained_source() {
     assert_eq!(draft.bounds(), (DVec3::ZERO, DVec3::new(320., 1., 0.)));
     assert!(draft.warnings.iter().any(|w| w.contains("Working copy")));
     let hash = draft.topology_hash();
+    let mut over = scene;
+    over["nodes"] = json!(vec![json!({"mesh":0}); 2501]);
+    over["scenes"][0]["nodes"] = json!((0..2501).collect::<Vec<_>>());
+    let mut dense = gltf::binary::Glb::from_slice(&glb).unwrap();
+    dense.json = serde_json::to_vec(&over).unwrap().into();
+    std::fs::write(&path, dense.to_vec().unwrap()).unwrap();
+    let error = ad_import::read(&path).err().unwrap();
+    assert_eq!(error.code, "AD_SOURCE_DENSE");
+    assert!(error.detail.contains("triangles"));
     drop(dir);
     let restored = from_inputs("panel.glb", draft.inputs).unwrap();
     assert_eq!(hash, restored.topology_hash());

@@ -774,7 +774,24 @@ impl Workspace {
                         }
                         ImportQuality::Copy { target } => {
                             task.begin("Preparing a working copy");
-                            ad_import::working_copy_at(&path, stop, target)?
+                            ad_import::working_copy_with_progress(
+                                &path,
+                                stop,
+                                target,
+                                |stage, percent| {
+                                    let mut label =
+                                        task.stage.lock().unwrap_or_else(|e| e.into_inner());
+                                    let text = match stage {
+                                        ad_import::CopyStage::Geometry => "Preparing geometry",
+                                        ad_import::CopyStage::Textures => "Preparing textures",
+                                        ad_import::CopyStage::Validate => "Checking working copy",
+                                    };
+                                    if *label != text {
+                                        *label = text.into();
+                                    }
+                                    task.count.store(percent, Ordering::Relaxed);
+                                },
+                            )?
                         }
                     };
                     Scene::from_draft(&path, w.profile.clone(), draft)
@@ -796,6 +813,9 @@ impl Workspace {
                             ) =>
                     {
                         result = json!({"offer":e.detail,"original":e.code=="AD_COPY","geometry":e.code!="AD_COPY_TEXTURES"});
+                    }
+                    Err(e) if prompt && e.code == "AD_SOURCE_DENSE" => {
+                        result = json!({"offer":e.detail,"dense":true});
                     }
                     other => {
                         let scene = other?;

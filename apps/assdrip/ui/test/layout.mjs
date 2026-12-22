@@ -1,3 +1,4 @@
+import { checkImportScreens } from "./import-layout.mjs";
 import { checkLibraryScreens } from "./library-layout.mjs";
 import { checkScanScreens } from "./scan-layout.mjs";
 import { checkOutfitScreens } from "./outfit-layout.mjs";
@@ -792,6 +793,7 @@ try {
     checkOutfitScreens,
     checkScanScreens,
     checkLibraryScreens,
+    checkImportScreens,
     checkCharacterScreens,
   ])
     await test({

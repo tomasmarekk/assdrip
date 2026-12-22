@@ -802,64 +802,6 @@ small {
   font-size: 11px;
 }
 
-.copyPreview {
-  margin-bottom: 12px;
-  display: flex;
-  gap: 10px;
-  padding: 14px;
-  border: 1px solid #343438;
-  border-radius: 12px;
-  align-items: center;
-  background: #202023;
-  overflow-wrap: anywhere;
-}
-.copyPreview + p {
-  margin-bottom: 10px;
-}
-.copyPreview ~ .row {
-  margin-top: 16px;
-  justify-content: flex-end;
-}
-.importDetail {
-  display: grid;
-  padding: 0;
-  gap: 8px;
-  margin: 16px 0 12px;
-  border: 0;
-}
-.importDetail legend {
-  font-weight: 600;
-  margin-bottom: 8px;
-}
-.importDetail label {
-  cursor: pointer;
-  display: flex;
-  align-items: flex-start;
-  gap: 12px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: 12px;
-}
-.importDetail label:has(:checked) {
-  background: #23272e;
-  border-color: #809cc4;
-}
-.importDetail label:has(:focus-visible) {
-  outline: 2px solid white;
-}
-.importDetail input {
-  margin-top: 4px;
-  accent-color: white;
-  flex-shrink: 0;
-}
-.importDetail small {
-  display: block;
-  margin-top: 3px;
-  line-height: 1.45;
-}
-.copyPreview svg {
-  flex-shrink: 0;
-}
 .fitEase {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

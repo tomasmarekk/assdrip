@@ -88,6 +88,11 @@ import {
 } from "./session";
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary } from "./garment-library";
+import {
+  ImportDetail,
+  ImportProgress,
+  type ImportOffer,
+} from "./import-dialog";
 import { Fitting } from "./fitting";
 import { MaskEditor, CheckingCoverage } from "./mask-editor";
 import { masksToReview, type Proposal } from "./coverage";
@@ -159,13 +164,8 @@ function App() {
     [task, setTask] = useState({ stage: "", count: 0 });
   const [source, setSource] = useState<Project>(),
     [inventory, setInventory] = useState<Inventory>();
-  const [copyOffer, offerCopy] = useState<{
-    path: string;
-    detail: string;
-    original: boolean;
-    geometry: boolean;
-    target: number;
-  }>();
+  const [copyOffer, offerCopy] = useState<ImportOffer>();
+  const [adding, setAdding] = useState<Action>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
   const [transferFailure, setTransferFailure] = useState<{
@@ -376,13 +376,16 @@ function App() {
         });
         setData(closed);
       }
+      if (action.type === "add") setAdding(action);
       let current = await send(action);
+      if (action.type === "add") setAdding(undefined);
       dispatched = true;
       if (action.type === "add" && !action.copy) {
         const options = current.result as {
           offer?: string;
           original?: boolean;
           geometry?: boolean;
+          dense?: boolean;
         } | null;
         const offer = options?.offer;
         if (offer) {
@@ -391,7 +394,7 @@ function App() {
             detail: offer,
             original: !!options?.original,
             geometry: options?.geometry ?? true,
-            target: options?.original ? 0 : 150000,
+            dense: !!options?.dense,
           });
           show("workingCopy");
           return false;
@@ -621,6 +624,8 @@ function App() {
       return true;
     } catch (e) {
       const detail = String(e);
+      if (action.type === "add" && /import cancelled/i.test(detail))
+        return false;
       if (
         !dispatched &&
         (action.type === "save" || action.type === "saveCopy") &&
@@ -660,6 +665,7 @@ function App() {
         show("clips");
       } else warn(detail);
     } finally {
+      setAdding(undefined);
       setCheckingCoverage(false);
       setBusy("");
       setCapture("");
@@ -773,6 +779,7 @@ function App() {
     const drag = win.onDragDropEvent((e) => {
       if (
         !refs.current.fitting &&
+        refs.current.panel !== "workingCopy" &&
         !refs.current.issue &&
         !running.current &&
         e.payload.type === "drop" &&
@@ -852,7 +859,7 @@ function App() {
         void progress().then((t) => {
           if (alive) setTask(t);
         }),
-      500,
+      busy === "add" ? 120 : 500,
     );
     return () => {
       alive = false;
@@ -867,7 +874,7 @@ function App() {
   useEffect(() => expand(false), [note]);
   const status = (
     <>
-      {busy && !checkingCoverage && !quickAction(busy) && (
+      {busy && !adding && !checkingCoverage && !quickAction(busy) && (
         <div className="notice row" role="status" aria-live="polite">
           <Spinner />
           <span className="noticeText">
@@ -994,7 +1001,11 @@ function App() {
     !editing &&
     !hidden &&
     (!item || fabricTarget === item.id);
-  const standardPanel = panel && panel !== "clips" && panel !== "outfits";
+  const standardPanel =
+    panel &&
+    panel !== "clips" &&
+    panel !== "outfits" &&
+    panel !== "workingCopy";
   const playbackActive = playback && playbackAvailable && !!view;
   const visibility = (
     <>
@@ -2321,6 +2332,22 @@ function App() {
           open={() => void choose("motion")}
         />
       )}
+      {adding && (
+        <ImportProgress
+          action={adding}
+          task={task}
+          body={data?.profile?.name}
+        />
+      )}
+      {panel === "workingCopy" && copyOffer && (
+        <ImportDetail
+          key={copyOffer.path}
+          offer={copyOffer}
+          run={run}
+          close={() => show(null)}
+          choose={() => void choose("garment")}
+        />
+      )}
       {standardPanel && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
@@ -2361,7 +2388,6 @@ function App() {
               new: "New character",
               body: "Change body",
               unreal: "Unreal Engine",
-              workingCopy: "Choose import detail",
               discard: "Unsaved changes",
               remove: "Remove " + (victim?.name || "garment") + "?",
             }[panel]
@@ -2496,117 +2522,6 @@ function App() {
               inventory={inventory}
               item={item}
             />
-          )}
-          {panel === "workingCopy" && copyOffer && (
-            <>
-              <div className="copyPreview">
-                <Shirt size={19} />
-                <strong>{copyOffer.path.split(/[\\/]/).at(-1)}</strong>
-              </div>
-              <p>
-                {copyOffer.detail.replace(/\b\d{4,}\b/g, (value) =>
-                  Number(value).toLocaleString("en-US"),
-                )}
-              </p>
-              <fieldset className="importDetail" disabled={!!busy}>
-                <legend>Geometry for your wardrobe and exports</legend>
-                {copyOffer.original && (
-                  <label>
-                    <input
-                      type="radio"
-                      name="mesh-detail"
-                      checked={!copyOffer.target}
-                      onChange={() => offerCopy({ ...copyOffer, target: 0 })}
-                    />
-                    <span>
-                      <strong>Full detail</strong>
-                      <small>
-                        Keep all triangles and original textures. Fitting and
-                        export may take longer and need more memory.
-                      </small>
-                    </span>
-                  </label>
-                )}
-                <label>
-                  <input
-                    type="radio"
-                    name="mesh-detail"
-                    checked={!!copyOffer.target}
-                    onChange={() => offerCopy({ ...copyOffer, target: 150000 })}
-                  />
-                  <span>
-                    <strong>Working copy</strong>
-                    <small>
-                      {copyOffer.geometry
-                        ? "Reduce triangle count for faster editing. Small details can change. Open edges may keep the count above the target."
-                        : "Keep the mesh and reduce texture resolution to fit in memory."}
-                    </small>
-                  </span>
-                </label>
-                {copyOffer.geometry && !!copyOffer.target && (
-                  <div
-                    className="segments"
-                    role="group"
-                    aria-label="Target triangles"
-                  >
-                    {[50000, 150000, 250000].map((n) => (
-                      <Button
-                        key={n}
-                        size="sm"
-                        className="grow"
-                        aria-pressed={copyOffer.target === n}
-                        variant={
-                          copyOffer.target === n ? "primary" : "secondary"
-                        }
-                        onPress={() => offerCopy({ ...copyOffer, target: n })}
-                      >
-                        {n.toLocaleString("en-US")}
-                      </Button>
-                    ))}
-                  </div>
-                )}
-              </fieldset>
-              <small>
-                The source file stays untouched. Add it again to choose a
-                different resolution.
-              </small>
-              <div className="dialogActions">
-                <Button
-                  isDisabled={!!busy}
-                  variant="secondary"
-                  onPress={() => show(null)}
-                >
-                  Cancel
-                </Button>
-                <Button
-                  isDisabled={!!busy}
-                  onPress={() => {
-                    const { path, target } = copyOffer;
-                    show(null);
-                    void run({
-                      type: "add",
-                      path,
-                      copy: !!target,
-                      quality: target
-                        ? { mode: "copy", target }
-                        : { mode: "original" },
-                    });
-                  }}
-                >
-                  {copyOffer.target ? (
-                    <>
-                      <Copy size={15} />
-                      Create working copy
-                    </>
-                  ) : (
-                    <>
-                      <Box size={15} />
-                      Use full detail
-                    </>
-                  )}
-                </Button>
-              </div>
-            </>
           )}
           {(panel === "discard" || panel === "refit") && (
             <>
