@@ -38,10 +38,10 @@ try {
     ignoreDefaultArgs: ["--hide-scrollbars"],
     args: ["--enable-unsafe-swiftshader"],
   });
-  const openStudio = async (scenario) => {
+  const openStudio = async (scenario, deviceScaleFactor = 1) => {
     const current = await browser.newPage({
       viewport: { width: 1440, height: 910 },
-      deviceScaleFactor: 1,
+      deviceScaleFactor,
     });
     current.setDefaultTimeout(6000);
     current.on("pageerror", (err) => errors.push(err.message));
@@ -49,6 +49,21 @@ try {
     await current.goto(server.resolvedUrls.local[0]);
     return current;
   };
+  for (const scale of [1, 1.25, 1.5, 2]) {
+    const sample = await openStudio({ pieces: [] }, scale);
+    const mark = sample.getByRole("img", { name: "AssDrip", exact: true });
+    const dimensions = await mark.evaluate(async (img) => {
+      await img.decode();
+      return [
+        img.naturalWidth,
+        img.naturalHeight,
+        img.currentSrc.startsWith("data:image/svg+xml") ||
+          img.currentSrc.endsWith(".svg"),
+      ];
+    });
+    assert.deepEqual(dimensions, [96, 16, scale !== 1]);
+    await sample.close();
+  }
   const parts = [
     "Trousers",
     "Shirt",
@@ -195,6 +210,7 @@ try {
               46,
               64,
             ]);
+        if (!panel && !modal) regions.push(["wordmark", 20, 16, 100, 32]);
         if (fabric) regions.push(["fabric waves", 414, 857, 32, 34]);
         if (modal)
           regions.push(
@@ -297,6 +313,8 @@ try {
   await page.locator('.timeline .fabric-toggle[aria-pressed="true"]').waitFor();
   assert.equal(await button("Fabric preview").innerText(), "Fabric on");
   await measure("01.02", {
+    ".brand": [20, 16, 100, 32],
+    ".brand img": [22, 24, 96, 16],
     ".fileTools": [157, 16, 217, 32],
     ".crumb": [411, 22, null, 20],
     ".windowBar .compactAction": [905, 16, 86, 32],

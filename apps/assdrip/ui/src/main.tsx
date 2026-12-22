@@ -1,3 +1,5 @@
+import wordmark1x from "./wordmark.png";
+import wordmark from "./wordmark.svg";
 import { createRoot } from "react-dom/client";
 import { useEffect, useRef, useState } from "react";
 import { PanelHeading, PanelAction } from "./panels";
@@ -1059,17 +1061,16 @@ function App() {
     >
       <WindowBar onError={warn}>
         <div className="brand">
-          <svg
-            width="26"
-            height="26"
-            viewBox="0 0 26 26"
-            aria-hidden="true"
-            fill="currentColor"
-          >
-            <path d="M3.45312 20.9219L11.7812 4.46875H15.2344L22.75 20.9219H18.2812L13.2031 9.95312L7.92188 20.9219H3.45312Z" />
-            <circle cx="13.2031" cy="19.0938" r="1.828125" />
-          </svg>
-          Assdrip
+          <picture>
+            <source media="(resolution: 1dppx)" srcSet={wordmark1x} />
+            <img
+              src={wordmark}
+              width="96"
+              height="16"
+              alt="AssDrip"
+              draggable={false}
+            />
+          </picture>
         </div>
         <div className="divider" />
         <div className="row gap fileTools">

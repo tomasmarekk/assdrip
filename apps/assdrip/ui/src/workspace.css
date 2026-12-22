@@ -97,11 +97,13 @@
   flex-shrink: 0;
 }
 .windowBar .brand {
-  font: 600 18px/24px var(--font-sans);
-  gap: 7px;
-  letter-spacing: -0.045px;
-  min-width: 100px;
+  width: 100px;
+  height: 32px;
+  justify-content: center;
   margin-right: 8px;
+}
+.windowBar .brand img {
+  display: block;
 }
 @media (min-width: 1280px) {
   .windowBar .compactAction[aria-label="Export"] {
@@ -2278,7 +2280,6 @@
       h2,
       h3,
       strong,
-      .brand,
       .crumb,
       .py-button,
       .py-choice,
@@ -2296,10 +2297,6 @@
   }
   .editor :is(.orderPanel, .displayPanel) .py-choice {
     font-variation-settings: "wght" 310;
-  }
-  .editor .windowBar .brand {
-    font-variation-settings: "wght" 510;
-    letter-spacing: 0.005em;
   }
 }
 

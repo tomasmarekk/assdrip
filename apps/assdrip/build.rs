@@ -13,6 +13,7 @@ fn npm(args: &[&str]) {
     assert!(status.success(), "Could not build the AssDrip interface");
 }
 fn main() {
+    println!("cargo:rerun-if-changed=icon.ico");
     for file in [
         "src",
         "vendor/ui",
