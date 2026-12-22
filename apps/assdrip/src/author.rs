@@ -18,6 +18,7 @@ pub enum Operation {
     Correct,
     Conform,
     Slide {
+        ease: Option<f64>,
         placement: ad_project::edit::Placement,
         cached: Option<Vec<glam::DVec3>>,
         clip: Option<Arc<ad_interchange::Clip>>,
@@ -123,12 +124,14 @@ impl Request {
             op @ (Operation::Conform | Operation::Slide { .. }) => {
                 let sliding = matches!(op, Operation::Slide { .. });
                 let mut reference_only = false;
-                let gap = self.layout.gap_mm / 1000.;
+                let previous_gap = self.layout.gap_mm / 1000.;
+                let mut gap = previous_gap;
                 let locked: Vec<_> = (0..mesh.positions.len())
                     .map(|i| self.layout.frozen.contains(&i))
                     .collect();
                 let mut points = mesh.positions.clone();
                 if let Operation::Slide {
+                    ease,
                     placement,
                     cached,
                     clip,
@@ -137,9 +140,16 @@ impl Request {
                     if self.layout.solved.is_none() || !self.layout.frozen.is_empty() {
                         return Err(Error::new("AD_FIT", "Select an unfrozen fitted garment."));
                     }
+                    gap = clearance(ease, previous_gap)?;
                     if let Some(preview) = cached {
                         points = preview;
                     } else {
+                        crate::studio::contour::change_clearance(
+                            &profile,
+                            &mut points,
+                            gap - previous_gap,
+                            stop,
+                        )?;
                         crate::studio::contour::reposition(
                             &profile,
                             &mesh,
@@ -693,17 +703,21 @@ impl Default for Workbench {
     }
 }
 fn accept(scene: &mut Scene, mesh: Arc<Mesh>) {
-    accept_placed(scene, mesh, None);
+    accept_placed(scene, mesh, None, None);
 }
 fn accept_placed(
     scene: &mut Scene,
     mesh: Arc<Mesh>,
     placement: Option<ad_project::edit::Placement>,
+    ease: Option<f64>,
 ) {
     let g = scene.edit.as_mut().unwrap();
     g.history.begin();
     if let Some(p) = placement {
         g.history.current.placement = p;
+    }
+    if let Some(mm) = ease {
+        g.history.current.gap_mm = mm;
     }
     g.history.current.solved = Some(Solved(mesh.clone()));
     g.history.commit();
@@ -784,6 +798,7 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
     Ok(())
 }
 pub(super) struct Tailoring {
+    pub placement_only: bool,
     pub cached: Option<Vec<glam::DVec3>>,
     pub dress: bool,
     pub hem: Option<f64>,
@@ -813,6 +828,7 @@ pub(super) fn tailor(
     stop: &AtomicBool,
 ) -> Result<String> {
     let Tailoring {
+        placement_only,
         cached,
         dress,
         hem,
@@ -846,6 +862,9 @@ pub(super) fn tailor(
             "AD_FIT",
             "The placement is invalid or has changed. Reopen placement.",
         ));
+    }
+    if placement_only && pattern.is_none() {
+        return Err(Error::new("AD_FIT", "Choose a pattern for placement only."));
     }
     let (mesh, summary, review) = if let Some(pattern) = pattern {
         if dress
@@ -905,7 +924,15 @@ pub(super) fn tailor(
         };
         let mut mesh = source.clone();
         mesh.positions = points;
-        if pattern.cut == crate::studio::pattern::Cut::Skirt {
+        if placement_only {
+            ad_import::refresh_basis(source, &mut mesh)?;
+            validate_mesh(&mesh)?;
+            (
+                Arc::new(mesh),
+                format!("Placement kept without weight transfer. {summary}"),
+                None,
+            )
+        } else if pattern.cut == crate::studio::pattern::Cut::Skirt {
             mesh.skin = crate::studio::dress::skirt_weights(&profile, &mesh, stop)?;
             ad_import::refresh_basis(source, &mut mesh)?;
             validate_mesh(&mesh)?;
@@ -980,6 +1007,7 @@ pub(super) fn tailor(
         scene,
         mesh,
         (hem.is_none() && pattern.is_none()).then_some(placement),
+        ease,
     );
     Ok(summary)
 }
@@ -993,6 +1021,10 @@ pub fn apply(
         .edit
         .as_ref()
         .ok_or_else(|| Error::new("AD_FIT", "Import a garment"))?;
+    let ease = match &op {
+        Operation::Slide { ease, .. } => *ease,
+        _ => None,
+    };
     let result = Request::new(edit, scene.profile.clone(), op).run_tracked(stop, status)?;
     if let Some(report) = result.findings {
         scene.work.inspection = Some(crate::diagnostics::Panel::new(
@@ -1002,7 +1034,7 @@ pub fn apply(
     }
     if let Some(m) = result.mesh {
         scene.work.pending_review = result.review;
-        accept(scene, m);
+        accept_placed(scene, m, None, ease);
     }
     Ok(result.summary)
 }
@@ -1296,6 +1328,44 @@ mod tests {
     use super::*;
     use ad_project::storage::Directory;
     #[test]
+    fn keeping_placement_commits_geometry_and_clearance_in_one_step() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(p))?;
+        let original = scene.edit.as_ref().unwrap().draft.mesh.positions.clone();
+        let pattern =
+            serde_json::from_str(r#"{"cut":"exact","low":0,"high":0.9,"cuff":0.58}"#).unwrap();
+        let placement = ad_project::edit::Placement {
+            translation_mm: [0., 4., 0.],
+            ..Default::default()
+        };
+        tailor(
+            &mut scene,
+            0,
+            placement,
+            Tailoring {
+                cached: None,
+                placement_only: true,
+                pattern: Some(pattern),
+                hem: None,
+                dress: false,
+                distance: 85.,
+                ease: Some(8.),
+            },
+            &AtomicBool::new(false),
+        )?;
+        let mesh = scene.garment().unwrap();
+        assert_eq!(mesh.skin.bones, 0);
+        assert!((mesh.positions[0].y - original[0].y - 0.004).abs() < 1e-10);
+        let edit = scene.edit.as_mut().unwrap();
+        assert_eq!(edit.history.current.gap_mm, 8.);
+        edit.history.undo();
+        assert_eq!(edit.history.current.gap_mm, 3.);
+        assert!(edit.history.current.solved.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn slide_follows_current_fit_and_preserves_paint_and_history() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
@@ -1305,6 +1375,7 @@ mod tests {
             ..Default::default()
         };
         let slide = |cached| Operation::Slide {
+            ease: None,
             placement: delta,
             cached,
             clip: None,
@@ -1347,6 +1418,25 @@ mod tests {
         batch(&mut scene, slide(Some(preview)))?;
         assert_eq!(scene.garment().unwrap(), &moved);
         assert_eq!(scene.edit.as_ref().unwrap().history.current.movement, mask);
+        let change_gap = |ease| Operation::Slide {
+            ease: Some(ease),
+            placement: Default::default(),
+            cached: None,
+            clip: None,
+        };
+        let original_gap = scene.edit.as_ref().unwrap().history.current.gap_mm;
+        assert!(batch(&mut scene, change_gap(31.)).is_err());
+        assert_eq!(
+            scene.edit.as_ref().unwrap().history.current.gap_mm,
+            original_gap
+        );
+        batch(&mut scene, change_gap(8.))?;
+        let edit = scene.edit.as_mut().unwrap();
+        assert_eq!(edit.history.current.gap_mm, 8.);
+        assert_eq!(edit.history.current.movement, mask);
+        edit.history.undo();
+        assert_eq!(edit.history.current.gap_mm, original_gap);
+        assert_eq!(scene.garment().unwrap(), &moved);
         Ok(())
     }
 

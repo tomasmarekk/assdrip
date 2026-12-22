@@ -37,6 +37,8 @@ pub(crate) struct Pattern {
     pub pose: Option<super::bind_pose::Rotations>,
     #[serde(default, rename = "sleeveWeights")]
     pub sleeve_weights: bool,
+    #[serde(default, rename = "skipCorrection")]
+    pub skip_correction: bool,
 }
 
 // The depth axis can separate the two legs on side-facing exports.
@@ -1048,7 +1050,9 @@ impl Pattern {
             gap,
             pull: sleeve_pull.unwrap_or(1.),
         };
-        contour::conform(profile, mesh, &mut points, target, stop)?;
+        if !self.skip_correction {
+            contour::conform(profile, mesh, &mut points, target, stop)?;
+        }
         contour::reposition(profile, mesh, &mut points, placement, stop)?;
         Ok(points)
     }
@@ -1319,6 +1323,7 @@ mod tests {
             match_rise: false,
             straighten: 0.,
             pose: None,
+            skip_correction: false,
             sleeve_weights: false,
             turns: 0,
         };
@@ -1336,6 +1341,14 @@ mod tests {
         let gap = |v: Vec<DVec3>| {
             v.iter().map(|p| surface.nearest(*p).distance).sum::<f64>() / v.len() as f64
         };
+        let uncorrected = Pattern {
+            skip_correction: true,
+            ..style
+        };
+        assert_eq!(
+            uncorrected.preview(&body, vest, 0.016, &Default::default(), &stop)?,
+            aligned
+        );
         let snug = gap(fit(0.005)?);
         let loose = gap(fit(0.016)?);
         assert!(snug < 0.015 && loose > snug + 0.006, "{snug} {loose}");

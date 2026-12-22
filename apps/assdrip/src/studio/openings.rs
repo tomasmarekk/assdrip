@@ -255,6 +255,7 @@ pub(super) fn build(
         0,
         request.placement,
         author::Tailoring {
+            placement_only: false,
             cached: None,
             dress: false,
             hem: None,

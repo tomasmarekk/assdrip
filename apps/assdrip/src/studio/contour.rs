@@ -113,6 +113,35 @@ pub(crate) fn reposition(
     Slide::new(&skin, points, stop)?.apply(&skin, mesh, points, placement, stop)
 }
 
+/// Change the clearance of an accepted garment before applying its placement.
+/// Smooth the relative offset over nearby panels, leaving loose ends alone.
+/// Rebuild from the accepted mesh for every preview, never from a previous drag.
+pub(crate) fn change_clearance(
+    profile: &Profile,
+    points: &mut [DVec3],
+    delta: f64,
+    stop: &AtomicBool,
+) -> Result<()> {
+    if delta.abs() < 1e-9 {
+        return Ok(());
+    }
+    let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let slide = Slide::new(&skin, points, stop)?;
+    let mut field = vec![DVec3::ZERO; slide.weights.len()];
+    for (sample, &(distance, normal)) in slide.samples.iter().zip(&slide.anchors) {
+        let amount = delta.max(-(distance - 0.0005).max(0.));
+        let near = smooth((0.064 - distance) / 0.043);
+        sample.distribute(&mut field, normal * (amount * near));
+    }
+    for (v, w) in field.iter_mut().zip(slide.weights) {
+        *v /= w.max(1e-6);
+    }
+    for sample in slide.samples {
+        points[sample.index] += sample.delta(&field);
+    }
+    ad_geometry::check(stop).map_err(author::failure)
+}
+
 /// Surface samples and interpolation weights belong to the untransformed
 /// registration. Reuse them for every release, including Undo and Redo.
 struct Slide {

@@ -267,6 +267,8 @@ enum Action {
         distance: f64,
     },
     Tailor {
+        #[serde(default, rename = "placementOnly")]
+        placement_only: bool,
         id: String,
         revision: u64,
         placement: Placement,
@@ -287,6 +289,7 @@ enum Action {
         id: String,
     },
     AdjustFit {
+        ease: Option<f64>,
         #[serde(default)]
         protect: bool,
         id: String,
@@ -958,6 +961,7 @@ impl Workspace {
                 self.fitted = None;
             }
             Tailor {
+                placement_only,
                 id,
                 revision,
                 placement,
@@ -983,7 +987,9 @@ impl Workspace {
                     .map(|fit| fit.points);
                 self.registered = None;
                 self.fitted = None;
-                task.begin(if cached.is_some() {
+                task.begin(if placement_only {
+                    "Checking placement without weights"
+                } else if cached.is_some() {
                     "Checking the fit and binding to the skeleton"
                 } else {
                     "Fitting fabric and binding to the skeleton"
@@ -993,6 +999,7 @@ impl Workspace {
                     revision,
                     placement,
                     author::Tailoring {
+                        placement_only,
                         cached,
                         dress,
                         hem,
@@ -1019,6 +1026,7 @@ impl Workspace {
                 w.dirty = true;
             }
             AdjustFit {
+                ease,
                 id,
                 revision,
                 placement,
@@ -1028,12 +1036,13 @@ impl Workspace {
                 let piece = w.get_mut(&id)?;
                 let g = piece.edit();
                 let mut layout = g.history.current.clone();
+                let gap = author::clearance(ease, layout.gap_mm / 1000.)?;
                 layout.placement = placement;
                 if !piece.visible
                     || g.history.revision.0 != revision
                     || layout.solved.is_none()
                     || !layout.valid(g.draft.parts.len())
-                    || placement == Placement::default()
+                    || (placement == Placement::default() && gap == layout.gap_mm / 1000.)
                 {
                     return Err(invalid("Select a fitted garment and adjust its placement."));
                 }
@@ -1045,7 +1054,7 @@ impl Workspace {
                 let cached = self
                     .fitted
                     .take()
-                    .filter(|f| f.matches(piece, None, None, layout.gap_mm / 1000., &placement))
+                    .filter(|f| f.matches(piece, None, None, gap, &placement))
                     .map(|f| f.points);
                 self.registered = None;
                 task.begin(if clip.is_some() {
@@ -1056,6 +1065,7 @@ impl Workspace {
                 message = author::apply(
                     &mut piece.scene,
                     author::Operation::Slide {
+                        ease,
                         placement,
                         cached,
                         clip,
@@ -1339,6 +1349,7 @@ impl Workspace {
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "canUndo":g.history.can_step(false),"canRedo":g.history.can_step(true),
                 "neckline":p.neckline, "gravity":g.history.current.gravity,"detail":g.history.current.detail,
+                "clearance":g.history.current.gap_mm,
                 "sourceName":g.filename.rsplit(['/', '\\']).next(),
                 "canSeparate":g.history.current.placement==Placement::default() && g.filename.rsplit_once('.').is_some_and(|(_,extension)| extension.eq_ignore_ascii_case("glb")||extension.eq_ignore_ascii_case("gltf")),
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
@@ -1500,7 +1511,7 @@ async fn dress_preview(
         old.store(true, Ordering::Relaxed);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (profile, source, solved, gap, registered) = {
+        let (profile, source, solved, gap, previous_gap, registered) = {
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
             let piece = ws.wardrobe.get(&id).map_err(|e| e.detail)?;
             let g = piece.edit();
@@ -1509,10 +1520,7 @@ async fn dress_preview(
             if g.history.revision.0 != revision
                 || !piece.visible
                 || (layout.solved.is_some()
-                    && (hem.is_some()
-                        || pattern.is_some()
-                        || ease.is_some()
-                        || !layout.frozen.is_empty()))
+                    && (hem.is_some() || pattern.is_some() || !layout.frozen.is_empty()))
                 || !layout.valid(g.draft.parts.len())
             {
                 return Err("Garment changed during placement.".to_owned());
@@ -1529,6 +1537,7 @@ async fn dress_preview(
                 g.draft.clone(),
                 layout.solved.map(|shape| shape.0),
                 gap,
+                g.history.current.gap_mm / 1000.,
                 registered,
             )
         };
@@ -1564,8 +1573,17 @@ async fn dress_preview(
             let points = match (hem, pattern) {
                 (None, None) => solved
                     .as_ref()
-                    .map(|mesh| mesh.positions.clone())
-                    .ok_or_else(|| invalid("Select a fitted garment.")),
+                    .ok_or_else(|| invalid("Select a fitted garment."))
+                    .and_then(|mesh| {
+                        let mut points = mesh.positions.clone();
+                        contour::change_clearance(
+                            &profile,
+                            &mut points,
+                            gap - previous_gap,
+                            &stop,
+                        )?;
+                        Ok(points)
+                    }),
                 (Some(hem), None) => {
                     dress::preview(&profile, &source.mesh, gap, hem, &origin, &stop)
                 }
@@ -2264,6 +2282,7 @@ mod interaction_tests {
             )?;
             ws.apply(
                 Action::Tailor {
+                    placement_only: false,
                     id: id.clone(),
                     revision: 0,
                     placement: Placement::default(),
@@ -2279,6 +2298,7 @@ mod interaction_tests {
                         match_rise: true,
                         straighten: 0.,
                         pose: None,
+                        skip_correction: false,
                         sleeve_weights: false,
                         turns: 0,
                     }),
@@ -2676,6 +2696,7 @@ mod interaction_tests {
                     }
                 } else {
                     Action::Tailor {
+                        placement_only: false,
                         id: id.clone(),
                         revision: 0,
                         placement,
@@ -3107,6 +3128,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                skip_correction: false,
                 sleeve_weights: false,
                 turns: 0,
             };
@@ -3114,6 +3136,7 @@ mod interaction_tests {
             std::fs::write(output.join(format!("{name}-reg.bin")), encode_points(&raw))?;
             let state = ws.apply(
                 Action::Tailor {
+                    placement_only: false,
                     id,
                     revision: 0,
                     placement: Placement::default(),
@@ -3325,6 +3348,7 @@ mod interaction_tests {
         let start = std::time::Instant::now();
         let result = ws.apply(
             Action::Tailor {
+                placement_only: false,
                 id: piece.id.clone(),
                 revision: 0,
                 placement: Placement::default(),
@@ -3340,6 +3364,7 @@ mod interaction_tests {
                     match_rise: true,
                     straighten: 0.,
                     pose: None,
+                    skip_correction: false,
                     sleeve_weights: false,
                     turns: 0,
                 }),
@@ -3418,6 +3443,7 @@ mod interaction_tests {
         println!("{} triangles after explicit import", layer["faces"]);
         let start = std::time::Instant::now();
         let fitted = run(Action::Tailor {
+            placement_only: false,
             id: id.clone(),
             revision: 0,
             placement: Placement::default(),
@@ -3433,6 +3459,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                skip_correction: false,
                 sleeve_weights: false,
                 turns: 0,
             }),
@@ -3504,6 +3531,7 @@ mod interaction_tests {
                 match_rise: true,
                 straighten: 0.,
                 pose: None,
+                skip_correction: false,
                 sleeve_weights: false,
                 turns: 0,
             };
@@ -3604,6 +3632,7 @@ mod interaction_tests {
             let start = std::time::Instant::now();
             let state = workspace.apply(
                 Action::Tailor {
+                    placement_only: false,
                     id: id.clone(),
                     revision: 0,
                     placement: Placement::default(),
@@ -3747,6 +3776,7 @@ mod interaction_tests {
                 (pattern::Cut::Sleeves, 0.465, 0.852)
             };
             let state = run(Action::Tailor {
+                placement_only: false,
                 id: id.clone(),
                 revision: 0,
                 placement: Placement::default(),
@@ -3762,6 +3792,7 @@ mod interaction_tests {
                     match_rise: true,
                     straighten: 0.,
                     pose: None,
+                    skip_correction: false,
                     sleeve_weights: false,
                     turns: 0,
                 }),
@@ -3875,6 +3906,7 @@ mod interaction_tests {
             .map(|s| serde_json::from_str::<[f64; 3]>(&s).map_err(invalid))
             .unwrap_or(Ok([0., 4., 0.]))?;
         let adjust = |revision, y| Action::AdjustFit {
+            ease: None,
             protect: true,
             id: id.clone(),
             revision,
@@ -3915,6 +3947,7 @@ mod interaction_tests {
         assert_eq!(ws.wardrobe.pieces[0].scene.garment().unwrap(), &old);
         let result = ws.apply(
             Action::AdjustFit {
+                ease: None,
                 protect: true,
                 id: id.clone(),
                 revision: rev,
@@ -4159,6 +4192,7 @@ mod interaction_tests {
             std::fs::write(output.join(file), data)?;
         }
         let tailor = |revision, placement| Action::Tailor {
+            placement_only: false,
             id: id.clone(),
             revision,
             placement,
