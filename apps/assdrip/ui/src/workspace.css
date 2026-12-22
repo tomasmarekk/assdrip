@@ -2520,24 +2520,24 @@
 .playbackControls .badFrame svg {
   color: var(--py-status-error);
 }
-.playbackControls .infoBox {
+:is(.playbackControls, .meshDetail) .infoBox {
   font-size: 13px;
   gap: 10px;
 }
 .editor .dock .playbackControls p {
   font: 400 13px/20px var(--font-sans);
 }
-.playbackControls .layerAmount {
+:is(.playbackControls, .meshDetail) .layerAmount {
   height: 52px;
 }
-.playbackControls .layerAmount .row {
+:is(.playbackControls, .meshDetail) .layerAmount .row {
   height: 28px;
 }
-.playbackControls .layerAmount .py-thumb {
+:is(.playbackControls, .meshDetail) .layerAmount .py-thumb {
   width: 12px;
   height: 12px;
 }
-.playbackControls .summaryProperty span {
+:is(.playbackControls, .meshDetail) .summaryProperty span {
   color: var(--muted);
 }
 
@@ -2924,4 +2924,23 @@
 }
 .dialog:has(.importProgress) {
   translate: 0 0.5px;
+}
+
+.panelScroll.meshDetail {
+  gap: 12px;
+}
+.meshDetail .row > output {
+  font-variant-numeric: proportional-nums;
+  min-width: 45px;
+  text-align: center;
+}
+.meshDetail .equal {
+  min-height: 36px;
+  gap: 8px;
+}
+.meshDetail .summaryProperty > span {
+  max-width: 62%;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
 }

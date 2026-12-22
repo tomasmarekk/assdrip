@@ -26,6 +26,7 @@ export type Layering = {
   inward: number;
 };
 export type Piece = {
+  sourceName?: string;
   canSeparate?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;

@@ -134,4 +134,76 @@ export async function checkImportScreens({ open, button, measure, capture }) {
     ),
     [{ mode: "copy", target: 50000 }, { mode: "original" }],
   );
+
+  const editor = await open({
+    name: "Sample",
+    pieces: [
+      {
+        name: "02_Jacket",
+        sourceName: "02_Jacket.glb",
+        weighted: true,
+        fit: true,
+        detail: 100,
+      },
+    ],
+    outfits: [],
+    dirty: false,
+  });
+  await editor.locator(".layer").first().click();
+  const panel = editor
+    .locator(".layerPanelToggle")
+    .filter({ hasText: "Mesh detail" });
+  await panel.click();
+  const slider = editor.getByRole("slider", { name: "Mesh detail" });
+  const apply = button("Apply detail");
+  assert(await apply.isDisabled());
+  await editor.getByText("02_Jacket.glb", { exact: true }).waitFor();
+  await slider.press("Home");
+  await click("Reset");
+  assert.equal(await slider.inputValue(), "100");
+  await slider.evaluate((node) => {
+    Object.getOwnPropertyDescriptor(
+      HTMLInputElement.prototype,
+      "value",
+    ).set.call(node, 75);
+    node.dispatchEvent(new Event("input", { bubbles: true }));
+    node.dispatchEvent(new Event("change", { bubbles: true }));
+    node.blur();
+  });
+  await editor.getByText("75%", { exact: true }).waitFor();
+  await click("Preview");
+  assert(await apply.isEnabled());
+  await measure("10.11", {
+    ".right .panelHeading": [1104, 64, 336, 73],
+    ".meshDetail > .summaryProperty": [1124, 153, 296, 22],
+    ".meshDetail > .summaryProperty + .summaryProperty": [1124, 187, 296, 22],
+    ".meshDetail .layerAmount": [1124, 221, 296, 52],
+    ".meshDetail output": [1375, 222, 45, 26],
+    ".meshDetail .layerAmount + .summaryProperty": [1124, 285, 296, 22],
+    ".meshDetail .infoBox": [1124, 319, 296, 72],
+    ".meshDetail .equal button": [1124, 405, 144, 32],
+    ".meshDetail .equal button:last-child": [1276, 405, 144, 32],
+    ".meshDetail + .panelFooter button": [1124, 746, 296, 36],
+    ".meshDetail + .panelFooter button:last-child": [1124, 790, 296, 32],
+  });
+  await capture("10.11");
+  await click("Cancel");
+  assert.equal(
+    await editor.evaluate(() =>
+      window.actions.some((a) => a.type === "detail"),
+    ),
+    false,
+  );
+  await panel.click();
+  assert.equal(await slider.inputValue(), "100");
+  await slider.press("ArrowLeft");
+  await apply.click();
+  await panel.waitFor();
+  assert.match(await panel.innerText(), /99%/);
+  assert.deepEqual(await editor.evaluate(() => window.actions.at(-1)), {
+    type: "detail",
+    id: "piece-0",
+    revision: 0,
+    value: 99,
+  });
 }

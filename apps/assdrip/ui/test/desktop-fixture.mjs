@@ -189,6 +189,11 @@ export function installBridge(scenario) {
                 Object.assign(piece.materials[index], finish);
             piece.revision++;
           }
+          if (args.action.type === "detail") {
+            const piece = state.pieces.find((p) => p.id === args.action.id);
+            piece.detail = args.action.value;
+            piece.revision++;
+          }
           if (args.action.type === "scan") {
             if (stub.stopped) throw Error("Cancelled");
             return { ...state, result: stub.report };
@@ -230,6 +235,8 @@ export function installBridge(scenario) {
           if (args.action.type === "endBrush") state.brushing = null;
           if (args.action.type === "save") state.dirty = false;
           return structuredClone(state);
+        case "detail_preview":
+          return Uint32Array.of(3, 0, 1, 2).buffer;
         case "dress_preview":
           return new Float32Array([-0.3, 0, 0, 0.3, 0, 0, 0, 1.8, 0]).buffer;
         case "layer_preview": {

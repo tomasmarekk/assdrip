@@ -1339,6 +1339,7 @@ impl Workspace {
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "canUndo":g.history.can_step(false),"canRedo":g.history.can_step(true),
                 "neckline":p.neckline, "gravity":g.history.current.gravity,"detail":g.history.current.detail,
+                "sourceName":g.filename.rsplit(['/', '\\']).next(),
                 "canSeparate":g.history.current.placement==Placement::default() && g.filename.rsplit_once('.').is_some_and(|(_,extension)| extension.eq_ignore_ascii_case("glb")||extension.eq_ignore_ascii_case("gltf")),
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,

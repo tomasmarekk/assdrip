@@ -17,6 +17,7 @@ import { MaterialEditor, useMaterials } from "./material-editor";
 import { placementNumber, validPlacement, type Mode } from "./placement";
 import { useRef, useEffect, useState, type ReactNode } from "react";
 import {
+  Grid2x2,
   Move3D,
   Rotate3D,
   Scaling,
@@ -477,7 +478,7 @@ export function Inspector({
   fabricTarget: (id?: string) => void;
   motion?: Clip | null;
   solve: (mode: string, distance: number) => void;
-  run: (a: Action) => void;
+  run: (a: Action) => Promise<boolean | undefined>;
   report?: Report;
   scanProgress?: number;
   stale?: boolean;
@@ -514,7 +515,17 @@ export function Inspector({
       view.onReference = undefined;
     };
   }, [view]);
-  const editable = enabled && item.visible && !item.fit;
+  const [tab, openTab] = useState<
+    | "Mesh detail"
+    | "Fit"
+    | "Materials"
+    | "Layers"
+    | "Body visibility"
+    | "Scan motion"
+    | "Follow the body"
+  >("Fit");
+  const editable =
+    tab !== "Mesh detail" && enabled && item.visible && !item.fit;
   useEffect(() => {
     if (!view || !editable || !reference) return;
     const tool = view.manipulate(
@@ -552,14 +563,6 @@ export function Inspector({
   const dirty = JSON.stringify(placement) !== JSON.stringify(item.placement);
   const valid = validPlacement(placement);
   const blocked = dirty || !enabled || !item.visible;
-  const [tab, openTab] = useState<
-    | "Fit"
-    | "Materials"
-    | "Layers"
-    | "Body visibility"
-    | "Scan motion"
-    | "Follow the body"
-  >("Fit");
   const [rename, renaming] = useState(false);
 
   const [menu, showMenu] = useState(false);
@@ -649,6 +652,17 @@ export function Inspector({
       ))}
     </div>
   );
+  if (tab === "Mesh detail" && item.visible && view)
+    return (
+      <DetailPanel
+        key={item.id + "@" + item.revision}
+        item={item}
+        view={view}
+        disabled={blocked}
+        run={run}
+        back={back}
+      />
+    );
   if (tab === "Scan motion" && item.weighted && view && motion)
     return (
       <ScanPanel
@@ -1036,13 +1050,27 @@ export function Inspector({
                 </div>
                 <hr />
                 <h3>Inspect</h3>
-                <DetailPanel
-                  key={item.id + "@" + item.revision}
-                  item={item}
-                  view={view}
-                  disabled={blocked}
-                  run={run}
-                />
+                <section className="layerPanel">
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    className="layerPanelToggle"
+                    isDisabled={blocked || !view}
+                    onPress={() => openTab("Mesh detail")}
+                  >
+                    <Grid2x2 />
+                    Mesh detail
+                    <span
+                      title={
+                        (
+                          view?.detailCount(item.id) ?? item.faces
+                        ).toLocaleString("en") + " triangles"
+                      }
+                    >
+                      {item.detail ?? 100}%
+                    </span>
+                  </Button>
+                </section>
                 <Button
                   className="inspectLink"
                   size="sm"

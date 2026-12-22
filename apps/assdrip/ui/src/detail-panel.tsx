@@ -1,26 +1,31 @@
 import { Button, Slider } from "@assdrip/ui";
-import { Grid2x2 } from "lucide-react";
+import { Ellipsis, Grid2x2, Info } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Piece, Action } from "./api";
 import type { Viewport } from "./viewport";
+import { PanelHeading } from "./panels";
+import { Property } from "./wardrobe-dialogs";
+import { Tool } from "./controls";
 
 export function DetailPanel({
   item,
   view,
   disabled,
   run,
+  back,
 }: {
   item: Piece;
-  view?: Viewport;
+  view: Viewport;
   disabled: boolean;
-  run: (a: Action) => void;
+  run: (a: Action) => Promise<boolean | undefined>;
+  back: () => void;
 }) {
   const saved = item.detail ?? 100;
-  const [open, expand] = useState(false);
   const [target, set] = useState(saved);
   const [count, display] = useState<number>();
   const [error, warn] = useState("");
   const [pending, wait] = useState(false);
+  const [options, expand] = useState(false);
   const queue = useRef<number | null>(null);
   const running = useRef(false);
   const alive = useRef(true);
@@ -29,62 +34,74 @@ export function DetailPanel({
     return () => {
       alive.current = false;
       queue.current = null;
-      view?.cancelDetail(item);
+      view.cancelDetail(item);
     };
   }, [view, item.id, item.revision]);
   async function pump() {
-    if (!view || running.current) return;
+    if (running.current) return;
     running.current = true;
-    try {
-      while (queue.current !== null && alive.current) {
-        const value = queue.current;
-        queue.current = null;
+    while (queue.current !== null && alive.current) {
+      const value = queue.current;
+      queue.current = null;
+      try {
         const n = await view.previewDetail(item, value);
-        if (n !== undefined && alive.current) display(n);
+        if (queue.current === null && alive.current) display(n);
+      } catch (e) {
+        if (queue.current === null && alive.current) warn(String(e));
       }
-    } catch (e) {
-      if (alive.current) warn(String(e));
-    } finally {
-      running.current = false;
-      if (alive.current) wait(false);
     }
+    running.current = false;
+    if (alive.current) wait(false);
   }
   function change(value: number) {
     set(value);
+    display(undefined);
     warn("");
     wait(true);
     queue.current = value;
     void pump();
   }
-  function cancel() {
-    queue.current = null;
-    view?.cancelDetail(item);
-    set(saved);
-    display(undefined);
-    warn("");
-    wait(false);
-  }
-  const actual = count ?? view?.detailCount(item.id) ?? item.faces;
+  const current = view.detailCount(item.id) ?? item.faces;
+  const estimate =
+    count ??
+    (target === saved ? current : Math.round((item.faces * target) / 100));
   return (
-    <section className="layerPanel">
-      <Button
-        size="sm"
-        variant="secondary"
-        className="layerPanelToggle"
-        aria-expanded={open}
-        isDisabled={disabled || !view}
-        onPress={() => {
-          if (open) cancel();
-          expand(!open);
-        }}
+    <>
+      <PanelHeading
+        icon={<Grid2x2 />}
+        title="Mesh detail"
+        subtitle={item.name + "  /  Geometry"}
       >
-        <Grid2x2 />
-        Mesh detail<span title={actual.toLocaleString("en")+" triangles"}>{target}%</span>
-      </Button>
-      {open && (
-        <div className="layerOptions stack">
+        <Tool
+          label="Mesh options"
+          active={options}
+          onPress={() => expand(!options)}
+        >
+          <Ellipsis />
+        </Tool>
+      </PanelHeading>
+      <div className="panelScroll meshDetail">
+        {options && (
+          <Button
+            size="sm"
+            variant="secondary"
+            onPress={() => view.frame(item.id)}
+          >
+            Frame mesh
+          </Button>
+        )}
+        <Property label="Current triangles">
+          {current.toLocaleString("en")}
+        </Property>
+        <Property label="Original source">
+          <span title={item.sourceName}>{item.sourceName || item.name}</span>
+        </Property>
+        <div
+          className="layerAmount"
+          title="Open edges and seams can limit reduction. 100% restores the full imported mesh."
+        >
           <div className="row between">
-            <strong>Mesh detail</strong>
+            <span>Detail</span>
             <output>{target}%</output>
           </div>
           <Slider
@@ -97,58 +114,64 @@ export function DetailPanel({
             value={target}
             onChange={(v) => change(Number(v))}
           />
-          <div className="row between">
-            <small>Faster</small>
-            <small>Imported mesh</small>
-          </div>
-          <small aria-live="polite">
-            {pending
-              ? "Updating preview…"
-              : actual.toLocaleString("en") +
-                " of " +
-                item.faces.toLocaleString("en") +
-                " triangles"}
-          </small>
-          <small>
-            Open edges and seams can limit reduction. Apply to the viewport and
-            exports. Brushes always use the full imported surface.
-          </small>
-          {error && <small role="alert">{error}</small>}
-          <div className="row gap">
-            <Button
-              size="sm"
-              isDisabled={
-                disabled ||
-                pending ||
-                !!error ||
-                saved === target ||
-                count === undefined
-              }
-              onPress={() =>
-                run({
-                  type: "detail",
-                  id: item.id,
-                  revision: item.revision,
-                  value: target,
-                })
-              }
-            >
-              Apply
-            </Button>
-            <Button size="sm" variant="ghost" onPress={cancel}>
-              Cancel
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              isDisabled={target === 100 || disabled}
-              onPress={() => change(100)}
-            >
-              100%
-            </Button>
-          </div>
         </div>
-      )}
-    </section>
+        <Property label="Estimated triangles">
+          <span aria-live="polite" aria-busy={pending}>
+            {estimate.toLocaleString("en")}
+          </span>
+        </Property>
+        <div className="infoBox">
+          <Info />
+          Detail changes apply to the viewport and exports. Brushes always use
+          the full imported surface.
+        </div>
+        <div className="row equal">
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={disabled || pending}
+            onPress={() => change(target)}
+          >
+            {pending ? "Updating…" : "Preview"}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={disabled}
+            onPress={() => change(100)}
+          >
+            Reset
+          </Button>
+        </div>
+        {error && <small role="alert">{error}</small>}
+      </div>
+      <div className="panelFooter">
+        <Button
+          isDisabled={
+            disabled ||
+            pending ||
+            !!error ||
+            saved === target ||
+            count === undefined
+          }
+          onPress={async () => {
+            if (
+              await run({
+                type: "detail",
+                id: item.id,
+                revision: item.revision,
+                value: target,
+              })
+            )
+              back();
+          }}
+        >
+          Apply detail
+        </Button>
+        <Button size="sm" variant="ghost" isDisabled={disabled} onPress={back}>
+          Cancel
+        </Button>
+      </div>
+    </>
   );
 }
