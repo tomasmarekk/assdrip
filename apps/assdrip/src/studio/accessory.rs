@@ -174,11 +174,14 @@ fn align(
     let (low, high) = bounds(points.iter().copied());
     let (base, top) = bounds(profile.body.positions.iter().copied());
     let height = top.y - base.y;
-    if spec.turns > 3 || height < 0.1 || (high - low).max_element() < 1e-8 {
+    if height < 0.1 || (high - low).max_element() < 1e-8 {
         return Err(invalid("Check the accessory dimensions."));
     }
     let center = (high + low) * 0.5;
-    let turn = yaw((forward(points, kind, center, high - low) + spec.turns) % 4);
+    let turn = yaw(pattern::source_turns(
+        spec.turns,
+        forward(points, kind, center, high - low),
+    )?);
     let mut out: Vec<_> = points.iter().map(|p| turn * (*p - center)).collect();
     if matches!(kind, Kind::Left | Kind::Right) && spec.turns == 0 {
         // Find the actual sole axis when a boot was exported diagonally.
@@ -488,7 +491,10 @@ fn glove(profile: &Profile, points: &[DVec3], left: bool, spec: Accessory) -> Re
         return Err(invalid_hand());
     }
     let center = ((a + b) * 0.5).with_y(b.y - size.y * 0.24);
-    let turn = yaw((u8::from(size.z > size.x) + spec.turns) % 4);
+    let turn = yaw(pattern::source_turns(
+        spec.turns,
+        u8::from(size.z > size.x),
+    )?);
     let scale = if spec.keep {
         1.
     } else {

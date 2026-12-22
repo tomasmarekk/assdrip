@@ -1049,12 +1049,14 @@
 .panelFooter.setupFooter {
   flex-direction: column-reverse;
 }
-.panelFooter .py-button:first-child,
+.panelFooter:not(.setupFooter) .py-button:first-child,
 .setupFooter .py-button:last-child {
   min-height: 36px;
   font-size: 14px;
 }
 .panelFooter.setupFooter .py-button:first-child {
+  min-height: 32px;
+  font-size: 13px;
   box-shadow: none;
   background: transparent;
 }
@@ -2943,4 +2945,111 @@
   text-overflow: ellipsis;
   overflow: hidden;
   white-space: nowrap;
+}
+
+.rigidChoice {
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+.rigidChoice summary {
+  list-style: none;
+  cursor: pointer;
+  height: 36px;
+  padding-inline: 10px;
+  gap: 10px;
+}
+.rigidChoice svg {
+  color: var(--muted);
+}
+.rigidChoice svg:last-child {
+  margin-left: auto;
+  width: 12px;
+}
+.rigidChoice[open] svg:last-child {
+  transform: rotate(180deg);
+}
+.rigidChoice > :is(small, button) {
+  display: block;
+  width: 100%;
+  padding: 6px 10px;
+}
+.fitting .areaSummary {
+  display: grid;
+  grid-template-columns: 82px minmax(0, 1fr);
+  align-items: center;
+  gap: 14px;
+  min-height: 216px;
+  padding: 10px 14px;
+  background: var(--background);
+  border: 1px solid #ffffff12;
+  border-radius: 12px;
+}
+.areaSummary .areas {
+  height: 194px;
+}
+.areaSummary .areas path[aria-pressed="true"]:not(:hover, :focus-visible) {
+  fill: #c1d5ff;
+}
+.areaTarget {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+.py-ui .areaTarget .py-button[data-size="s"] {
+  justify-content: flex-start;
+  height: 28px;
+  min-height: 28px;
+  padding: 0;
+  gap: 10px;
+  font-size: 14px;
+}
+.areaTarget .py-button svg {
+  width: 22px;
+  height: 22px;
+}
+.editor .fitting .areaTarget small {
+  font: 400 13px/16px var(--font-sans);
+  white-space: pre-wrap;
+}
+.editor .fitting .areaTarget hr ~ small {
+  display: flex;
+  align-items: center;
+  height: 20px;
+  gap: 6px;
+  font-size: 12px;
+}
+.areaTarget hr + small {
+  color: var(--py-status-info);
+}
+.areaTarget small svg {
+  width: 14px;
+  height: 14px;
+}
+.editor .fitting .areaHelp {
+  font: 400 13px/20px var(--font-sans);
+}
+.fitting .directionTitle {
+  line-height: 24px;
+}
+.py-ui .fitting .fitTurns {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 2px;
+  margin: 0;
+  height: 36px;
+  border: none;
+  border-radius: 10px;
+}
+.py-ui .fitTurns .py-button[data-size="s"] {
+  height: 28px;
+  min-height: 28px;
+  border-radius: 7px;
+  padding: 0;
+}
+.fitting .fitEase:is(.fitMethod, .fitTurns) .py-button[aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.fitting .section:has(.areaSummary) > .py-choice {
+  height: 32px;
+  gap: 10px;
 }

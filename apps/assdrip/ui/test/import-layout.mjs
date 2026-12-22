@@ -206,4 +206,58 @@ export async function checkImportScreens({ open, button, measure, capture }) {
     revision: 0,
     value: 99,
   });
+
+  const setup = await open({
+    name: "Sample",
+    pieces: [{ name: "Jacket" }],
+    outfits: [],
+  });
+  await setup.locator(".layer").click();
+  await setup.locator(".fitActions button").first().click();
+  await button("Use Jacket").waitFor();
+  await measure("10.08", {
+    ".rigidChoice": [1124, 566, 296, 38],
+    ".areaHelp": [1124, 616, 296, 40],
+    ".setupFooter button:last-child": [1124, 746, 296, 36],
+    ".setupFooter button:first-child": [1124, 790, 296, 32],
+  });
+  await click("Use Jacket");
+  await button("Position & fit").waitFor();
+  await setup.locator(".fitting .py-spinner").waitFor({ state: "detached" });
+  await measure("10.09", {
+    ".fitMethod": [1124, 170, 296, 36],
+    ".areaSummary": [1124, 218, 296, 216],
+    ".areaSummary .areas": [1139, 229, 82, 194],
+    ".areaTarget": [1235, 257.5, 170, 137],
+    ".areaSummary + .py-choice": [1124, 446, 296, 32],
+    ".directionTitle": [1124, 490, 296, 24],
+    ".fitTurns": [1124, 526, 296, 36],
+    ".fitTurns + .py-choice": [1124, 574, 296, 32],
+    ".setupFooter button:last-child": [1124, 746, 296, 36],
+    ".setupFooter button:first-child": [1124, 790, 296, 32],
+  });
+  await capture("10.09");
+  await button("Screen left Forearm").click();
+  assert.equal(
+    await button("Screen right Forearm").getAttribute("aria-pressed"),
+    "false",
+  );
+  await button("Screen left Forearm").click();
+  await click("0°");
+  await setup.waitForFunction(() => window.stub.lastCut?.turns === 4);
+  await click("270°");
+  await setup.waitForFunction(() => window.stub.lastCut?.turns === 7);
+  await click("Auto");
+  await setup.waitForFunction(() => window.stub.lastCut?.turns === 0);
+  await click("Change garment type");
+  await click("Use Jacket");
+  await click("Position & fit");
+  await button("Fit & wear").waitFor();
+  await click("Body area");
+  await button("Position & fit").waitFor();
+  await setup.getByText("Keep source size", { exact: true }).click();
+  await button("Translate").waitFor();
+  assert(
+    await setup.getByRole("checkbox", { name: "Keep source size" }).isChecked(),
+  );
 }

@@ -70,6 +70,16 @@ fn sideways_legs(sections: &Sections) -> bool {
     votes >= 3
 }
 
+// Values 0..=3 are the existing relative quarter turns. The direction
+// selector sends 4..=7 for absolute source angles, including a forced 0°.
+pub(super) fn source_turns(requested: u8, automatic: u8) -> Result<u8> {
+    match requested {
+        0..=3 => Ok((automatic + requested) % 4),
+        4..=7 => Ok(requested - 4),
+        _ => Err(invalid("Select the garment direction again.")),
+    }
+}
+
 fn turn(p: DVec3, turns: u8) -> DVec3 {
     match turns % 4 {
         1 => DVec3::new(-p.z, p.y, p.x),
@@ -779,7 +789,6 @@ impl Pattern {
         if !(0.0..0.9).contains(&self.low)
             || !(self.low + 0.02..=0.95).contains(&self.high)
             || !(0.4..=0.73).contains(&self.cuff)
-            || self.turns > 3
             || !(-10.0..=10.).contains(&self.straighten)
         {
             return Err(invalid("Select the body area again."));
@@ -799,9 +808,10 @@ impl Pattern {
             let span = hi - lo;
             span.z > span.x * 1.35
         };
-        let turns = (self.turns
-            + u8::from(side_facing || original.as_ref().is_some_and(sideways_legs)))
-            % 4;
+        let turns = source_turns(
+            self.turns,
+            u8::from(side_facing || original.as_ref().is_some_and(sideways_legs)),
+        )?;
         let turned = (turns != 0).then(|| {
             original = None;
             let mut work = mesh.clone();
@@ -1047,6 +1057,21 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn explicit_source_angles_bypass_orientation_detection() {
+        for detected in 0..4 {
+            for angle in 0..4 {
+                assert_eq!(
+                    source_turns(angle, detected).unwrap(),
+                    (detected + angle) % 4
+                );
+                assert_eq!(source_turns(4 + angle, detected).unwrap(), angle);
+            }
+        }
+        assert!(source_turns(8, 1).is_err());
+    }
+
     use crate::scene::Scene;
     use std::path::Path;
 

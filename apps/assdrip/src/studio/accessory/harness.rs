@@ -97,10 +97,10 @@ pub(super) fn place(
     let mid = (a + b) * 0.5;
     let (floor, top) = bounds(profile.body.positions.iter().copied());
     let height = top.y - floor.y;
-    if extent.y < 1e-8 || spec.turns > 3 || height < 0.1 {
+    if extent.y < 1e-8 || height < 0.1 {
         return Err(invalid("Check the backpack dimensions."));
     }
-    let turn = (direction(points, mid, extent) + spec.turns) % 4;
+    let turn = pattern::source_turns(spec.turns, direction(points, mid, extent))?;
     let axis = yaw(turn);
     let front = panel(points, mid, extent, turn);
     let depth = front.gap / extent.y;
