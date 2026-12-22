@@ -1,11 +1,5 @@
-import {
-  Button,
-  Label,
-  Select,
-  ListBox,
-  TextField,
-  Input,
-} from "@heroui/react";
+import { PanelHeading } from "./panels";
+import { Button, Select, Input } from "@assdrip/ui";
 import {
   Undo2,
   Redo2,
@@ -18,11 +12,16 @@ import {
   Sun,
   Layers3,
   Paintbrush,
+  Pin,
+  Wind,
+  Cable,
+  Link2,
+  FoldVertical,
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
 import { shortcut } from "./session";
-import { FabricSwitch, Range, Tool } from "./controls";
+import { Dialog, FabricSwitch, Range, Tool } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import { paintScale, type Options } from "./brush";
@@ -145,10 +144,8 @@ export function BrushPanel({
       ? "Weights"
       : "Sculpt";
   const [simulate, setSimulate] = useState(view?.time.fabric ?? false);
-  useEffect(
-    () => view?.watchTime((time) => setSimulate(time.fabric)),
-    [view],
-  );
+  useEffect(() => view?.watchTime((time) => setSimulate(time.fabric)), [view]);
+  const [discard, askDiscard] = useState(false);
   const [confirm, ask] = useState<boolean | null>(null);
   useEffect(() => {
     ask(null);
@@ -221,7 +218,7 @@ export function BrushPanel({
     );
   }, [view, item, opts, enabled, focus, preview, previewBrush]);
   const buttons = (list: string[][]) => (
-    <div className="row tabs">
+    <div className={fabric ? "fabricTools" : "row tabs"}>
       {list.map(([tool, label]) => (
         <Button
           key={tool}
@@ -239,6 +236,18 @@ export function BrushPanel({
             })
           }
         >
+          {fabric &&
+            (tool === "loosen" ? (
+              <Wind />
+            ) : tool === "pin" ? (
+              <Pin />
+            ) : tool === "cord" ? (
+              <Cable />
+            ) : tool === "pair" ? (
+              <Link2 />
+            ) : (
+              <FoldVertical />
+            ))}
           {label}
         </Button>
       ))}
@@ -287,441 +296,487 @@ export function BrushPanel({
       </small>
     </div>
   );
+  const history = (
+    <div className="row brushHistory">
+      <Tool
+        label="Undo brush edit"
+        disabled={!enabled || !item.canUndo}
+        onPress={() => run({ type: "history", id: item.id, redo: false })}
+      >
+        <Undo2 />
+      </Tool>
+      <Tool
+        label="Redo brush edit"
+        disabled={!enabled || !item.canRedo}
+        onPress={() => run({ type: "history", id: item.id, redo: true })}
+      >
+        <Redo2 />
+      </Tool>
+      <small>Edit history</small>
+      <kbd>Ctrl Z</kbd>
+    </div>
+  );
+  const heading = (
+    <PanelHeading
+      title="Brush"
+      icon={<Paintbrush />}
+      subtitle={item.name + "  /  " + (preview ? "Outfit preview" : section)}
+    >
+      {!preview && toggleFocus && (
+        <Tool
+          label={focus ? "Show other layers" : "Hide other layers"}
+          disabled={!enabled}
+          active={!focus}
+          onPress={toggleFocus}
+        >
+          <Layers3 />
+        </Tool>
+      )}
+    </PanelHeading>
+  );
+  const footer = (
+    <div className="panelFooter">
+      <Button isDisabled={!enabled} onPress={() => close()}>
+        Done
+      </Button>
+      <Button
+        size="sm"
+        variant="ghost"
+        isDisabled={!enabled}
+        onPress={() =>
+          item.canUndo || item.canRedo ? askDiscard(true) : close(true)
+        }
+      >
+        Discard
+      </Button>
+      {discard && (
+        <Dialog title="Discard brush edits?" close={() => askDiscard(false)}>
+          <p>Discard all changes from this brush session on {item.name}?</p>
+          <div className="dialogActions">
+            <Button variant="secondary" onPress={() => askDiscard(false)}>
+              Keep editing
+            </Button>
+            <Button
+              variant="danger"
+              onPress={() => {
+                askDiscard(false);
+                close(true);
+              }}
+            >
+              Discard edits
+            </Button>
+          </div>
+        </Dialog>
+      )}
+    </div>
+  );
   const actions = (
-    <div className="brushHeader">
-      <div className="row gap">
-        <Paintbrush />
-        <h3 className="grow" title={item.name}>
-          <span>{item.name}</span>
-        </h3>
-        {!preview && toggleFocus && (
-          <Tool
-            label={focus ? "Show other layers" : "Hide other layers"}
-            disabled={!enabled}
-            active={!focus}
-            onPress={toggleFocus}
-          >
-            <Layers3 />
-          </Tool>
-        )}
-        <Button size="sm" isDisabled={!enabled} onPress={() => close()}>
-          Done
-        </Button>
-      </div>
-      <div className="row brushHistory">
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!enabled || !item.canUndo}
-          onPress={() => run({ type: "history", id: item.id, redo: false })}
-        >
-          <Undo2 />
-          Undo
-        </Button>
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={!enabled || !item.canRedo}
-          onPress={() => run({ type: "history", id: item.id, redo: true })}
-        >
-          <Redo2 />
-          Redo
-        </Button>
-        <Button
-          size="sm"
-          variant="ghost"
-          isDisabled={!enabled}
-          onPress={() => close(true)}
-        >
-          Discard
-        </Button>
-      </div>
-      <div className="row gap brushView" role="group" aria-label="Brush view">
-        <Button
-          size="sm"
-          isDisabled={!enabled}
-          aria-pressed={!preview}
-          variant={!preview ? "primary" : "secondary"}
-          onPress={() => previewBrush(false)}
-        >
-          Edit
-        </Button>
-        <Button
-          size="sm"
-          isDisabled={!enabled}
-          aria-pressed={preview}
-          variant={preview ? "primary" : "secondary"}
-          onPress={() => previewBrush(true)}
-        >
-          Outfit preview · V
-        </Button>
-      </div>
+    <div className="row gap brushView" role="group" aria-label="Brush view">
+      <Button
+        size="sm"
+        isDisabled={!enabled}
+        aria-pressed={!preview}
+        variant="ghost"
+        onPress={() => previewBrush(false)}
+      >
+        Edit
+      </Button>
+      <Button
+        size="sm"
+        isDisabled={!enabled}
+        aria-pressed={preview}
+        variant="ghost"
+        onPress={() => previewBrush(true)}
+      >
+        Outfit preview · V
+      </Button>
     </div>
   );
   if (preview)
     return (
-      <div className="section brushPanel">
-        {actions}
-        <h3 role="status">
-          {spacing ? "Updating layer spacing…" : "Outfit preview"}
-        </h3>
-        <p>
-          {clip ? `Check the fit in ${clip}. ` : ""}
-          Press V to keep brushing. Done groups all strokes into one undo step.
-        </p>
-        {!!item.movement && physics}
-      </div>
+      <>
+        {heading}
+        <div className="panelScroll brushPanel" data-mode={section}>
+          {actions}
+          <h3 role="status">
+            {spacing ? "Updating layer spacing…" : "Outfit preview"}
+          </h3>
+          <p>
+            {clip ? `Check the fit in ${clip}. ` : ""}
+            Press V to keep brushing. Done groups all strokes into one undo
+            step.
+          </p>
+          {!!item.movement && physics}
+        </div>
+        {footer}
+      </>
     );
   return (
-    <div className="section brushPanel">
-      {actions}
-      <div className="row gap brushModes">
-        {["Sculpt", "Weights", "Fabric"].map((tab) => (
-          <Button
-            size="sm"
-            key={tab}
-            variant={section === tab ? "primary" : "secondary"}
-            className="grow"
-            aria-pressed={section === tab}
-            isDisabled={!enabled || (tab !== "Sculpt" && !item.weighted)}
-            onPress={() => {
-              ask(null);
-              set({
-                ...opts,
-                tool:
-                  tab === "Sculpt"
-                    ? "inflate"
-                    : tab === "Weights"
-                      ? "inspect"
-                      : "loosen",
-                weight: tab === "Fabric" ? 1 : 0.5,
-              });
-            }}
-          >
-            {tab}
-          </Button>
-        ))}
-      </div>
-      {section === "Sculpt" && (
-        <>
-          {view?.reviewFrame !== undefined && (
-            <p>
-              Frame {view.reviewFrame} · Edit the marked area in Reference. Hide
-              the body to reach covered fabric. Scan again after editing.
-            </p>
-          )}
-          <div className="sculptTools">
-            {sculptTools.map(([tool, title, Icon]) => (
-              <Button
-                key={tool}
-                size="sm"
-                isDisabled={!enabled}
-                aria-pressed={tool === opts.tool}
-                variant={tool === opts.tool ? "primary" : "secondary"}
-                onPress={() => set({ ...opts, tool })}
-              >
-                <Icon />
-                {title}
-              </Button>
-            ))}
-          </div>
-          <p>{sculptTools.find(([id]) => id === opts.tool)?.[3]}</p>
-          {!item.weighted && (
-            <p>Transfer weights to enable bone and fabric painting.</p>
-          )}
-        </>
-      )}
-      {fabric && (
-        <>
-          {buttons([
-            ["loosen", "Loosen"],
-            ["pin", "Pin"],
-          ])}
-          {buttons([
-            ["cord", "Strap"],
-            ["pair", "Pair"],
-            ["hem", item.layering?.underCollar ? "Tie tail" : "Hemline"],
-          ])}
-          <p>
-            {opts.tool === "pair"
-              ? "Hover over one strap near its buckle. Click when both lengths light up. Use Strap for a single or sewn-in tie."
-              : opts.tool === "cord"
-                ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
-                : opts.tool === "hem"
-                  ? item.layering?.underCollar
-                    ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
-                    : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
-                  : "Paint loose areas. Pin restores bone motion."}
-          </p>
-          {anchored && (
-            <small>
-              Click lower to move the anchor. Light blue pins the previous
-              section. Shift + click to pin · Ctrl+Z to undo
-            </small>
-          )}
-          <div className="fabricLegend">
-            <WeightScale fabric />
-            <div className="row between">
-              <small>Pinned</small>
-              <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
-                Free swing · 105 mm
-              </small>
-            </div>
-          </div>
-        </>
-      )}
-      {item.weighted && section === "Weights" && (
-        <>
-          <h3>Bone movement</h3>
-          <p>
-            Paint where the cloth follows a body part. Stronger colour means
-            more influence. Use Inspect to sample a point.
-          </p>
-          <div className="row tabs">
-            {(
-              [
-                ["pelvis", "Hips"],
-                ["thigh_l", "Left leg"],
-                ["thigh_r", "Right leg"],
-                ["spine_03", "Chest"],
-              ] as const
-            ).map(([name, label]) => {
-              const bone = names.indexOf(name);
-              return bone >= 0 ? (
-                <Button
-                  key={name}
-                  size="sm"
-                  isDisabled={!enabled}
-                  variant={
-                    painting && bone === opts.bone ? "primary" : "secondary"
-                  }
-                  onPress={() =>
-                    set({ ...opts, tool: "target", bone, weight: 0.8 })
-                  }
-                >
-                  {label}
-                </Button>
-              ) : null;
-            })}
+    <>
+      {heading}
+      <div className="panelScroll brushPanel" data-mode={section}>
+        {actions}
+        <div className="row gap brushModes">
+          {["Sculpt", "Weights", "Fabric"].map((tab) => (
             <Button
               size="sm"
-              isDisabled={!enabled}
-              variant={opts.tool === "inspect" ? "primary" : "secondary"}
+              key={tab}
+              variant="ghost"
+              className="grow"
+              aria-pressed={section === tab}
+              isDisabled={!enabled || (tab !== "Sculpt" && !item.weighted)}
               onPress={() => {
-                inspect([]);
-                set({ ...opts, tool: "inspect" });
+                ask(null);
+                set({
+                  ...opts,
+                  tool:
+                    tab === "Sculpt"
+                      ? "inflate"
+                      : tab === "Weights"
+                        ? "inspect"
+                        : "loosen",
+                  weight: tab === "Fabric" ? 1 : 0.5,
+                });
               }}
             >
-              Inspect
+              {tab}
             </Button>
-          </div>
-          {opts.tool === "inspect" && (
-            <>
-              {!influences.length ? (
-                <p>Click a point on the garment to see its bone weights.</p>
-              ) : (
-                influences.map(([bone, w]) => (
+          ))}
+        </div>
+        {section === "Sculpt" && (
+          <>
+            {view?.reviewFrame !== undefined && (
+              <p>
+                Frame {view.reviewFrame} · Edit the marked area in Reference.
+                Hide the body to reach covered fabric. Scan again after editing.
+              </p>
+            )}
+            <div className="sculptTools">
+              {sculptTools.map(([tool, title, Icon]) => (
+                <Button
+                  key={tool}
+                  size="sm"
+                  isDisabled={!enabled}
+                  aria-pressed={tool === opts.tool}
+                  variant={tool === opts.tool ? "primary" : "secondary"}
+                  onPress={() => set({ ...opts, tool })}
+                >
+                  <Icon />
+                  {title}
+                </Button>
+              ))}
+            </div>
+            <p>{sculptTools.find(([id]) => id === opts.tool)?.[3]}</p>
+            {!item.weighted && (
+              <p>Transfer weights to enable bone and fabric painting.</p>
+            )}
+          </>
+        )}
+        {fabric && (
+          <>
+            {buttons([
+              ["loosen", "Loosen"],
+              ["pin", "Pin"],
+              ["cord", "Strap"],
+              ["pair", "Pair"],
+              ["hem", item.layering?.underCollar ? "Tie tail" : "Hemline"],
+            ])}
+            <p>
+              {opts.tool === "pair"
+                ? "Hover over one strap near its buckle. Click when both lengths light up. Use Strap for a single or sewn-in tie."
+                : opts.tool === "cord"
+                  ? "Click at the buckle or just below it. Check the highlighted length. The buckle stays pinned when the strap underneath is selected."
+                  : opts.tool === "hem"
+                    ? item.layering?.underCollar
+                      ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
+                      : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
+                    : "Paint loose areas. Pin restores bone motion."}
+            </p>
+            {anchored && (
+              <small>
+                Click lower to move the anchor. Light blue pins the previous
+                section. Shift + click to pin · Ctrl+Z to undo
+              </small>
+            )}
+          </>
+        )}
+        {item.weighted && section === "Weights" && (
+          <>
+            <h3>Bone movement</h3>
+            <p>
+              Paint where the cloth follows a body part. Stronger colour means
+              more influence. Use Inspect to sample a point.
+            </p>
+            <div className="row tabs">
+              {(
+                [
+                  ["pelvis", "Hips"],
+                  ["thigh_l", "Left leg"],
+                  ["thigh_r", "Right leg"],
+                  ["spine_03", "Chest"],
+                ] as const
+              ).map(([name, label]) => {
+                const bone = names.indexOf(name);
+                return bone >= 0 ? (
                   <Button
+                    key={name}
                     size="sm"
-                    key={bone}
-                    variant="tertiary"
+                    isDisabled={!enabled}
+                    variant={
+                      painting && bone === opts.bone ? "primary" : "secondary"
+                    }
                     onPress={() =>
-                      set({ ...opts, tool: "target", bone, weight: w })
+                      set({ ...opts, tool: "target", bone, weight: 0.8 })
                     }
                   >
-                    <span className="grow">{names[bone]}</span>
-                    {(w * 100).toFixed(1)}%
+                    {label}
                   </Button>
-                ))
-              )}
-            </>
-          )}
-        </>
-      )}
-      {item.weighted &&
-        section === "Weights" &&
-        !!names.length &&
-        buttons(paint)}
-      {painting && !blend && (
-        <>
-          <TextField value={query} onChange={filter} aria-label="Filter bones">
-            <Input placeholder="Find a bone" />
-          </TextField>
-          <Select
-            fullWidth
-            value={String(opts.bone)}
-            onChange={(v) => set({ ...opts, bone: Number(v) })}
-          >
-            <Label>Bone</Label>
-            <Select.Trigger>
-              <Select.Value />
-              <Select.Indicator />
-            </Select.Trigger>
-            <Select.Popover>
-              <ListBox>
-                {choices.map(({ name, i }) => (
-                  <ListBox.Item key={i} id={String(i)} textValue={name}>
-                    {name}
-                    <ListBox.ItemIndicator />
-                  </ListBox.Item>
-                ))}
-              </ListBox>
-            </Select.Popover>
-          </Select>
-        </>
-      )}
-      {opts.tool !== "inspect" && !anchored && (
-        <>
-          <div className="row tabs brushReach" role="group" aria-label="Brush reach">
-            <Button
-              size="sm"
-              variant={!opts.through && !opts.island ? "primary" : "secondary"}
-              onPress={() => set({ ...opts, through: false, island: false })}
+                ) : null;
+              })}
+              <Button
+                size="sm"
+                isDisabled={!enabled}
+                variant={opts.tool === "inspect" ? "primary" : "secondary"}
+                onPress={() => {
+                  inspect([]);
+                  set({ ...opts, tool: "inspect" });
+                }}
+              >
+                Inspect
+              </Button>
+            </div>
+            {opts.tool === "inspect" && (
+              <>
+                {!influences.length ? (
+                  <p>Click a point on the garment to see its bone weights.</p>
+                ) : (
+                  influences.map(([bone, w]) => (
+                    <Button
+                      size="sm"
+                      key={bone}
+                      variant="secondary"
+                      onPress={() =>
+                        set({ ...opts, tool: "target", bone, weight: w })
+                      }
+                    >
+                      <span className="grow">{names[bone]}</span>
+                      {(w * 100).toFixed(1)}%
+                    </Button>
+                  ))
+                )}
+              </>
+            )}
+          </>
+        )}
+        {item.weighted &&
+          section === "Weights" &&
+          !!names.length &&
+          buttons(paint)}
+        {painting && !blend && (
+          <>
+            <Input
+              value={query}
+              onChange={filter}
+              aria-label="Filter bones"
+              placeholder="Find a bone"
+            />
+
+            <Select
+              value={String(opts.bone)}
+              onChange={(v) => set({ ...opts, bone: Number(v) })}
+              label="Bone"
+              items={choices.map(({ name, i }) => ({
+                id: String(i),
+                label: name,
+              }))}
+            />
+          </>
+        )}
+        {opts.tool !== "inspect" && !anchored && (
+          <>
+            <h3>Brush reach</h3>
+            <div
+              className="row tabs brushReach"
+              role="group"
+              aria-label="Brush reach"
             >
-              Surface
-            </Button>
-            <Button
-              size="sm"
-              variant={opts.through ? "primary" : "secondary"}
-              onPress={() => set({ ...opts, through: true, island: false })}
-            >
-              Through layers
-            </Button>
-            <Button
-              size="sm"
-              variant={opts.island ? "primary" : "secondary"}
-              onPress={() => set({ ...opts, through: false, island: true })}
-            >
-              Connected part
-            </Button>
-          </div>
-          <p>
-            {opts.island
-              ? "Affects the whole connected piece, even behind the body. Check the highlighted points before applying."
-              : opts.through
-                ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
-                : "Follows connected fabric and stops at open seams."}
-          </p>
-          {!opts.island && (
-            <>
-              <small>Radius · {opts.radius} mm　[ / ]</small>
-              <Range
-                label="Brush radius"
-                value={opts.radius}
-                min={2}
-                max={150}
-                change={(radius) => set({ ...opts, radius })}
-              />
-            </>
-          )}
-          {["inflate", "deflate"].includes(opts.tool) && (
-            <>
-              <small>Offset · {opts.amount} mm</small>
-              <Range
-                label="Offset"
-                value={opts.amount}
-                min={0.1}
-                max={15}
-                step={0.1}
-                change={(amount) => set({ ...opts, amount })}
-              />
-            </>
-          )}
-          {(painting ||
-            opts.tool === "smooth" ||
-            opts.tool === "relax" ||
-            opts.tool === "loosen") && (
-            <>
-              <small>
-                {opts.tool === "target"
-                  ? "Target weight"
-                  : opts.tool === "loosen"
-                    ? "Movement"
-                    : "Strength"}{" "}
-                · {Math.round(100 * opts.weight)}%
-              </small>
-              <Range
-                label="Strength"
-                value={opts.weight}
-                min={0}
-                max={1}
-                step={0.01}
-                change={(weight) => set({ ...opts, weight })}
-              />
-            </>
-          )}
-          {painting && (
-            <>
-              <WeightScale />
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-pressed={!opts.through && !opts.island}
+                onPress={() => set({ ...opts, through: false, island: false })}
+              >
+                Surface
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-pressed={opts.through}
+                onPress={() => set({ ...opts, through: true, island: false })}
+              >
+                Through layers
+              </Button>
+              <Button
+                size="sm"
+                variant="secondary"
+                aria-pressed={opts.island}
+                onPress={() => set({ ...opts, through: false, island: true })}
+              >
+                Connected part
+              </Button>
+            </div>
+            {!opts.island && (
+              <>
+                <div className="row between">
+                  Radius<output>{opts.radius} mm</output>
+                </div>
+                <Range
+                  label="Brush radius"
+                  value={opts.radius}
+                  min={2}
+                  max={150}
+                  change={(radius) => set({ ...opts, radius })}
+                />
+              </>
+            )}
+            {["inflate", "deflate"].includes(opts.tool) && (
+              <>
+                <div className="row between">
+                  Offset<output>{opts.amount} mm</output>
+                </div>
+                <Range
+                  label="Offset"
+                  value={opts.amount}
+                  min={0.1}
+                  max={15}
+                  step={0.1}
+                  change={(amount) => set({ ...opts, amount })}
+                />
+              </>
+            )}
+            {(painting ||
+              opts.tool === "smooth" ||
+              opts.tool === "relax" ||
+              opts.tool === "loosen") && (
+              <>
+                <div className="row between">
+                  {opts.tool === "target"
+                    ? "Target weight"
+                    : opts.tool === "loosen"
+                      ? "Movement"
+                      : "Strength"}{" "}
+                  <output>{Math.round(100 * opts.weight)}%</output>
+                </div>
+                <Range
+                  label="Strength"
+                  value={opts.weight}
+                  min={0}
+                  max={1}
+                  step={0.01}
+                  change={(weight) => set({ ...opts, weight })}
+                />
+              </>
+            )}
+            {painting && (
+              <>
+                <WeightScale />
+                <div className="row between">
+                  <small>0%</small>
+                  <small>{names[opts.bone]}</small>
+                  <small>100%</small>
+                </div>
+              </>
+            )}
+            {item.frozen > 0 && (
+              <small>Frozen · {item.frozen} points in cyan</small>
+            )}
+          </>
+        )}
+        {fabric && (
+          <>
+            <div className="fabricLegend">
+              <WeightScale fabric />
               <div className="row between">
-                <small>0%</small>
-                <small>{names[opts.bone]}</small>
-                <small>100%</small>
+                <small>Pinned</small>
+                <small title="Up to 105 mm of swing around the supported shape. Wide hems rest on the hips and follow the knees on contact.">
+                  Free swing · 105 mm
+                </small>
               </div>
-            </>
-          )}
-          {item.frozen > 0 && (
-            <small>Frozen · {item.frozen} points in cyan</small>
-          )}
-          <p>
-            {opts.island && opts.tool !== "move"
-              ? "Click a piece."
-              : "Drag on the surface and release to apply."}{" "}
-            {brushTool(opts.tool, true) !== opts.tool &&
-              `Hold Shift to ${opts.tool === "freeze" ? "unfreeze" : brushTool(opts.tool, true)}. `}
-            Esc cancels a stroke. Ctrl+Z undoes it.
-          </p>
-        </>
-      )}
-      {fabric && (
-        <>
-          {physics}
-          <div className="row gap">
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={!enabled}
-              onPress={() => preset(true)}
-            >
-              Loosen hem
-            </Button>
-            <Button
-              size="sm"
-              variant="ghost"
-              isDisabled={!enabled || !item.movement}
-              onPress={() => preset(false)}
-            >
-              Clear
-            </Button>
-          </div>
-          {confirm !== null && (
-            <>
-              <p>
-                {confirm
-                  ? "Replace your map with a gradual fade towards the hem?"
-                  : "Remove extra movement from this garment?"}{" "}
-                Undo restores this map.
-              </p>
+            </div>
+            {physics}
+            <details>
+              <summary>Movement map</summary>
               <div className="row gap">
                 <Button
                   size="sm"
+                  variant="secondary"
                   isDisabled={!enabled}
-                  onPress={() => preset(confirm)}
+                  onPress={() => preset(true)}
                 >
-                  Confirm
+                  Loosen hem
                 </Button>
-                <Button size="sm" variant="ghost" onPress={() => ask(null)}>
-                  Cancel
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={!enabled || !item.movement}
+                  onPress={() => preset(false)}
+                >
+                  Clear
                 </Button>
               </div>
-            </>
-          )}
-          <small>
-            Gravity affects Studio preview only. 100% = 9.81 m/s². Unreal uses
-            the painted map for Chaos Cloth. FBX keeps bone motion only.
-          </small>
-        </>
-      )}
-    </div>
+              {confirm !== null && (
+                <>
+                  <p>
+                    {confirm
+                      ? "Replace your map with a gradual fade towards the hem?"
+                      : "Remove extra movement from this garment?"}{" "}
+                    Undo restores this map.
+                  </p>
+                  <div className="row gap">
+                    <Button
+                      size="sm"
+                      isDisabled={!enabled}
+                      onPress={() => preset(confirm)}
+                    >
+                      Confirm
+                    </Button>
+                    <Button size="sm" variant="ghost" onPress={() => ask(null)}>
+                      Cancel
+                    </Button>
+                  </div>
+                </>
+              )}
+              <small>
+                Gravity affects Studio preview only. 100% = 9.81 m/s². Unreal
+                uses the painted map for Chaos Cloth. FBX keeps bone motion
+                only.
+              </small>
+            </details>
+          </>
+        )}
+        {history}
+        {opts.tool !== "inspect" && !anchored && (
+          <details>
+            <summary>Brush shortcuts and reach</summary>{" "}
+            <p>
+              {opts.island
+                ? "Affects the whole connected piece, even behind the body. Check the highlighted points before applying."
+                : opts.through
+                  ? "Affects every point in the brush sphere on this garment, including hidden folds and trim."
+                  : "Follows connected fabric and stops at open seams."}
+            </p>
+            <p>
+              {opts.island && opts.tool !== "move"
+                ? "Click a piece."
+                : "Drag on the surface and release to apply."}{" "}
+              {brushTool(opts.tool, true) !== opts.tool &&
+                `Hold Shift to ${opts.tool === "freeze" ? "unfreeze" : brushTool(opts.tool, true)}. `}
+              Esc cancels a stroke. Ctrl+Z undoes it.
+            </p>
+          </details>
+        )}
+      </div>
+      {footer}
+    </>
   );
 }

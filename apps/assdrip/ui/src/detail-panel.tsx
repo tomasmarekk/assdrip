@@ -1,4 +1,4 @@
-import { Button, Slider } from "@heroui/react";
+import { Button, Slider } from "@assdrip/ui";
 import { ChevronDown, ChevronUp, Triangle } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Piece, Action } from "./api";
@@ -69,7 +69,7 @@ export function DetailPanel({
     <section className="layerPanel">
       <Button
         size="sm"
-        variant="tertiary"
+        variant="secondary"
         className="layerPanelToggle"
         aria-expanded={open}
         isDisabled={disabled || !view}
@@ -79,7 +79,7 @@ export function DetailPanel({
         }}
       >
         <Triangle />
-        Triangles<span>{actual.toLocaleString("en")}</span>
+        Mesh detail<span title={actual.toLocaleString("en")+" triangles"}>{target}%</span>
         {open ? <ChevronUp /> : <ChevronDown />}
       </Button>
       {open && (
@@ -97,12 +97,7 @@ export function DetailPanel({
             isDisabled={disabled}
             value={target}
             onChange={(v) => change(Number(v))}
-          >
-            <Slider.Track>
-              <Slider.Fill />
-              <Slider.Thumb />
-            </Slider.Track>
-          </Slider>
+          />
           <div className="row between">
             <small>Faster</small>
             <small>Imported mesh</small>

@@ -12,7 +12,7 @@ export function shortcut(
   return event.code === "Key" + letter.toUpperCase();
 }
 
-// HeroUI keeps focus on a range input after scrubbing. Preserve its own
+// React Aria keeps focus on a range input after scrubbing. Preserve its own
 // cursor keys while routing explicit document commands to Studio.
 export function sliderCommand(
   e: Pick<KeyboardEvent, "ctrlKey" | "altKey" | "key" | "code" | "isComposing">,

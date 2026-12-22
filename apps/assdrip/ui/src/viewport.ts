@@ -678,7 +678,18 @@ export class Viewport {
     this.controls.update();
     this.draw = true;
   }
-  frame(id?: string, angle = 0.12) {
+  frameHead() {
+    const bounds = this.layers.get("body")?.mesh.geometry.boundingBox;
+    if (!bounds) return;
+    const h = bounds.max.y - bounds.min.y;
+    const center = bounds.getCenter(new T.Vector3());
+    center.y = bounds.max.y - h * 0.107;
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).add(new T.Vector3(0, 0, h * 0.52));
+    this.controls.update();
+    this.draw = true;
+  }
+  frame(id?: string, angle = 0) {
     const layer =
       this.layers.get(id ?? "body") ?? this.layers.values().next().value;
     if (!layer) return;

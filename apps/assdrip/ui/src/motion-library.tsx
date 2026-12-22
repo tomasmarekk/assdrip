@@ -1,14 +1,16 @@
 import { useState } from "react";
-import { Button, TextField, Input } from "@heroui/react";
+import { Button, Input } from "@assdrip/ui";
 import { Activity, Check, FolderOpen, Download, Search } from "lucide-react";
 import type { Action, Session } from "./api";
 
 export function MotionLibrary({
+  close,
   data,
   busy,
   run,
   open,
 }: {
+  close: () => void;
   data: Session;
   busy: boolean;
   run: (a: Action) => void;
@@ -28,6 +30,11 @@ export function MotionLibrary({
       .replaceAll("_", " ")
       .includes(query.toLowerCase().trim().replaceAll("_", " "));
   const local = data.clips.filter((c) => visible(c.name));
+  const [picked, pick] = useState("");
+  const choice =
+    local.find((c) => c.path === picked) ??
+    local.find((c) => c.name === data.clip?.name) ??
+    local[0];
   const paths = result?.available?.filter(visible);
   function load(stock: boolean, paths: string[] = []) {
     browse(!stock && paths.length === 0);
@@ -39,13 +46,13 @@ export function MotionLibrary({
     <div className="stack">
       {data.clip && (
         <small>
-          Current · {data.clip.name.replaceAll("_", " ")} · {data.clip.frames}{" "}
-          frames
+          Current clip · {data.clip.name.replaceAll("_", " ")} ·{" "}
+          {data.clip.frames} frames
         </small>
       )}
       {data.profile?.project && (
         <>
-          <div className="row gap">
+          <div className="row gap equal">
             <Button
               variant="secondary"
               size="sm"
@@ -87,19 +94,22 @@ export function MotionLibrary({
           ))}
         </details>
       )}
-      <TextField aria-label="Filter motions" value={query} onChange={filter}>
-        <Input
-          placeholder={
-            project ? "Search project animations" : "Search motion library"
-          }
-        />
-      </TextField>
+      <Input
+        startContent={<Search />}
+        aria-label="Filter motions"
+        value={query}
+        onChange={filter}
+        placeholder={
+          project ? "Search project animations" : "Search motion library"
+        }
+      />
+
       {project && paths ? (
         <>
           <div className="row between">
             <Button
               size="sm"
-              variant="tertiary"
+              variant="secondary"
               onPress={() => {
                 browse(false);
                 filter("");
@@ -151,16 +161,20 @@ export function MotionLibrary({
         <div className="motionRows">
           {local.map((c) => (
             <Button
-              variant={data.clip?.name === c.name ? "secondary" : "ghost"}
+              variant="ghost"
+              aria-pressed={choice?.path === c.path}
               key={c.path}
               isDisabled={busy}
-              onPress={() => run({ type: "motion", path: c.path })}
+              onPress={() => pick(c.path)}
             >
-              <Activity />
+              <span className="tileIcon">
+                <Activity />
+              </span>
               <span className="grow">
                 <strong>{c.name.replaceAll("_", " ")}</strong>
+                <small>{c.frames} frames</small>
               </span>
-              <small>{c.frames} frames</small>
+              {choice?.path === c.path && <Check />}
             </Button>
           ))}
           {!local.length && !busy && (
@@ -168,10 +182,23 @@ export function MotionLibrary({
           )}
         </div>
       )}
-      <Button variant="tertiary" isDisabled={busy} onPress={open}>
+      <Button variant="secondary" isDisabled={busy} onPress={open}>
         <FolderOpen />
         Open motion.json
       </Button>
+      <div className="dialogActions">
+        <Button variant="secondary" onPress={close}>
+          Close
+        </Button>
+        {!(project && paths) && (
+          <Button
+            isDisabled={busy || !choice}
+            onPress={() => choice && run({ type: "motion", path: choice.path })}
+          >
+            Use clip
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

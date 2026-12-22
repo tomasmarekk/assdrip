@@ -1,13 +1,11 @@
+import { PanelHeading } from "./panels";
 import {
-  Button,
-  Input,
-  Label,
-  Select,
-  ListBox,
-  TextField,
   NumberField,
-  Spinner,
-} from "@heroui/react";
+  Label,
+  Group,
+  Input as NumericInput,
+} from "react-aria-components";
+import { Button, Input, Select, Spinner } from "@assdrip/ui";
 import { useEffect, useRef, useState } from "react";
 import {
   FolderOpen,
@@ -29,6 +27,7 @@ function pretty(n: number) {
   return Number(n.toFixed(2));
 }
 export function Character({
+  status,
   options,
   busy,
   run,
@@ -36,6 +35,7 @@ export function Character({
   refit,
   back,
 }: {
+  status: React.ReactNode;
   options?: Options;
   busy: boolean;
   run: (a: Action) => void;
@@ -142,6 +142,7 @@ export function Character({
       <div key={key} className="measure">
         <div className="row between">
           <NumberField
+            className="measureField"
             value={pretty(v)}
             step={0.01}
             minValue={Math.floor(min * 100) / 100}
@@ -154,11 +155,15 @@ export function Character({
               {key}
               {ratio ? "" : " (cm)"}
             </Label>
-            <NumberField.Group>
-              <NumberField.DecrementButton />
-              <NumberField.Input />
-              <NumberField.IncrementButton />
-            </NumberField.Group>
+            <Group className="py-field">
+              <Button variant="ghost" slot="decrement" size="sm">
+                −
+              </Button>
+              <NumericInput />
+              <Button variant="ghost" slot="increment" size="sm">
+                +
+              </Button>
+            </Group>
           </NumberField>
           <Tool
             label={"Reset " + key}
@@ -180,7 +185,7 @@ export function Character({
     );
   }
   return (
-    <div className="bodyEditor">
+    <>
       <div className="bodyStage">
         <canvas ref={canvas} aria-label="MetaHuman body preview" />
         <div className="row between">
@@ -190,9 +195,10 @@ export function Character({
           </Tool>
         </div>
         <div className="bodyCaption">
+          {status}
           {loading && !busy && (
             <div className="row">
-              <Spinner className="taskSpinner" size="sm" />
+              <Spinner />
               {fields.length
                 ? "Preview · updating in Unreal…"
                 : "Loading preset in Unreal…"}
@@ -211,111 +217,111 @@ export function Character({
           )}
         </div>
       </div>
-      <div className="bodyForm">
-        <div className="row between">
-          <small>
-            {options
-              ? options.names.length + " local presets"
-              : "Locate your Unreal Engine installation"}
-          </small>
-          <Button
-            size="sm"
-            isDisabled={busy}
-            variant="secondary"
-            onPress={async () => {
-              const installation = await pick("engine");
-              if (installation) {
-                choose("");
-                reset();
-                update([]);
-                run({ type: "presets", installation });
-              }
-            }}
-          >
-            <FolderOpen />
-            Choose engine
-          </Button>
-        </div>
-        {options && preset && (
-          <>
-            <div className="bodyMeasures">
-              <Select
-                isDisabled={busy}
-                fullWidth
-                value={preset}
-                onChange={(v) => {
-                  if (v && v !== preset) {
-                    choose(String(v));
-                    reset();
-                    update([]);
-                  }
-                }}
-              >
-                <Label>MetaHuman preset</Label>
-                <Select.Trigger>
-                  <Select.Value />
-                  <Select.Indicator />
-                </Select.Trigger>
-                <Select.Popover>
-                  <ListBox>
-                    {options.names.map((n) => (
-                      <ListBox.Item key={n} id={n} textValue={n}>
-                        {n}
-                        <ListBox.ItemIndicator />
-                      </ListBox.Item>
-                    ))}
-                  </ListBox>
-                </Select.Popover>
-              </Select>
-              <TextField value={title} onChange={rename} isDisabled={busy}>
-                <Label>Character name</Label>
-                <Input placeholder={preset} />
-              </TextField>
-            </div>
-            <div className="row between">
-              <h3>Body measurements</h3>
-              <Button
-                size="sm"
-                variant="tertiary"
-                isDisabled={!changed || busy}
-                onPress={reset}
-              >
-                Reset all
-              </Button>
-            </div>
-            {fields.length ? (
-              <div className="dimensions">
-                <p>
-                  Unreal adjusts related measurements as you edit. Reset a value
-                  to let it follow the rest of the body.
-                </p>
-                <div className="bodyMeasures">
-                  {basic
-                    .map((k) => fields.find((f) => f[0] === k))
-                    .filter((v): v is Field => !!v)
-                    .map(field)}
-                </div>
+      <aside className="right dock">
+        <PanelHeading
+          icon={<UserRoundPlus />}
+          title="Create a MetaHuman"
+          subtitle="Unreal Engine  /  Preset"
+        />
+        <div className="panelScroll bodyForm">
+          <div className="row between">
+            <small>
+              {options
+                ? options.names.length + " local presets"
+                : "Locate your Unreal Engine installation"}
+            </small>
+            <Button
+              size="sm"
+              isDisabled={busy}
+              variant="secondary"
+              onPress={async () => {
+                const installation = await pick("engine");
+                if (installation) {
+                  choose("");
+                  reset();
+                  update([]);
+                  run({ type: "presets", installation });
+                }
+              }}
+            >
+              <FolderOpen />
+              Choose engine
+            </Button>
+          </div>
+          {options && preset && (
+            <>
+              <div className="bodyMeasures">
+                <Select
+                  isDisabled={busy}
+
+                  value={preset}
+                  onChange={(v) => {
+                    if (v && v !== preset) {
+                      choose(String(v));
+                      reset();
+                      update([]);
+                    }
+                  }}
+                  label="MetaHuman preset"
+                  items={options.names.map((id) => ({ id, label: id }))}
+                />
+                <Input
+                  value={title}
+                  onChange={rename}
+                  isDisabled={busy}
+                  label="Character name"
+                  placeholder={preset}
+                />
+              </div>
+              <div className="row between">
+                <h3>Body measurements</h3>
                 <Button
                   size="sm"
-                  variant="ghost"
-                  onPress={() => more(!advanced)}
+                  variant="secondary"
+                  isDisabled={!changed || busy}
+                  onPress={reset}
                 >
-                  {advanced ? "Fewer measurements" : "More measurements"} ·{" "}
-                  {fields.length - basic.length}
-                  {advanced ? <ChevronUp /> : <ChevronDown />}
+                  Reset all
                 </Button>
-                {advanced && (
-                  <div className="bodyMeasures">
-                    {fields.filter(([k]) => !basic.includes(k)).map(field)}
-                  </div>
-                )}
               </div>
-            ) : (
-              <p>
-                The first preview starts a private Unreal Editor. You can also
-                create the original preset with its unchanged proportions.
-              </p>
-            )}
+              {fields.length ? (
+                <div className="dimensions">
+                  <p>
+                    Unreal adjusts related measurements as you edit. Reset a
+                    value to let it follow the rest of the body.
+                  </p>
+                  <div className="bodyMeasures">
+                    {basic
+                      .map((k) => fields.find((f) => f[0] === k))
+                      .filter((v): v is Field => !!v)
+                      .map(field)}
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    onPress={() => more(!advanced)}
+                  >
+                    {advanced ? "Fewer measurements" : "More measurements"} ·{" "}
+                    {fields.length - basic.length}
+                    {advanced ? <ChevronUp /> : <ChevronDown />}
+                  </Button>
+                  {advanced && (
+                    <div className="bodyMeasures">
+                      {fields.filter(([k]) => !basic.includes(k)).map(field)}
+                    </div>
+                  )}
+                </div>
+              ) : (
+                <p>
+                  The first preview starts a private Unreal Editor. You can also
+                  create the original preset with its unchanged proportions.
+                </p>
+              )}
+            </>
+          )}
+        </div>
+        <div className="panelFooter">
+          {options && preset && (
             <Button
               isDisabled={busy || !!(changed && (notice || loading))}
               onPress={() =>
@@ -334,12 +340,12 @@ export function Character({
               {refit ? "Create and fit wardrobe to" : "Create"}{" "}
               {title.trim() || preset}
             </Button>
-          </>
-        )}
-        <Button size="sm" isDisabled={busy} variant="ghost" onPress={back}>
-          Back to my characters
-        </Button>
-      </div>
-    </div>
+          )}
+          <Button size="sm" isDisabled={busy} variant="ghost" onPress={back}>
+            Back to my characters
+          </Button>
+        </div>
+      </aside>
+    </>
   );
 }

@@ -1,6 +1,6 @@
 import { countLabel, visibleSelection } from "./selection";
 import { AssetCheckbox, AssetPreview } from "./asset-checkbox";
-import { Button, Checkbox, Chip, Input, Label, TextField } from "@heroui/react";
+import { Button, Checkbox, Badge, Input } from "@assdrip/ui";
 import { useEffect, useState } from "react";
 import { Share } from "./share";
 import {
@@ -167,7 +167,7 @@ export function Projects({
             <div className="stack projectInfo">
               <div className="row between">
                 <h3>{meta?.name}</h3>
-                <Chip size="sm">UE {meta?.association || "custom"}</Chip>
+                <Badge size="sm">UE {meta?.association || "custom"}</Badge>
               </div>
               <small>{source.file}</small>
               {source.installation && (
@@ -257,14 +257,9 @@ export function Projects({
                       )
                     }
                   >
-                    <Checkbox.Content>
-                      <Checkbox.Control>
-                        <Checkbox.Indicator />
-                      </Checkbox.Control>
-                      <Label>
-                        {entry.name} · {countLabel(entry.clips.length, "clip")}
-                      </Label>
-                    </Checkbox.Content>
+                    <span>
+                      {entry.name} · {countLabel(entry.clips.length, "clip")}
+                    </span>
                   </Checkbox>
                 ))}
                 <Button
@@ -281,10 +276,8 @@ export function Projects({
             {item && meta?.paired && meta.plugin && meta.enabled !== false && (
               <div className="stack">
                 <h3>Build a wardrobe item</h3>
-                <TextField value={slug} onChange={name}>
-                  <Label>Asset name</Label>
-                  <Input />
-                </TextField>
+                <Input value={slug} onChange={name} label="Asset name" />
+
                 <Button
                   size="sm"
                   isDisabled={!item.weighted || !slug || busy}
@@ -338,7 +331,7 @@ export function Projects({
             </h3>
             <Button
               size="sm"
-              variant="tertiary"
+              variant="secondary"
               isDisabled={busy}
               onPress={async () => {
                 const installation =
@@ -374,13 +367,13 @@ export function Projects({
                   </Button>
                 ))}
               </div>
-              <TextField
+              <Input
                 aria-label="Filter content"
                 value={query}
                 onChange={filter}
-              >
-                <Input placeholder="Search asset names and folders" />
-              </TextField>
+                placeholder="Search asset names and folders"
+              />
+
               {motion && (
                 <div className="row between">
                   <small>Selected clip · {motion.split("/").at(-1)}</small>
@@ -453,14 +446,7 @@ export function Projects({
                       onChange={useFbx}
                       isDisabled={busy}
                     >
-                      <Checkbox.Content>
-                        <Checkbox.Control>
-                          <Checkbox.Indicator />
-                        </Checkbox.Control>
-                        <Label>
-                          Use the editor’s FBX exporter for the body
-                        </Label>
-                      </Checkbox.Content>
+                      <span>Use the editor’s FBX exporter for the body</span>
                     </Checkbox>
                   )}
                   <small>
@@ -477,7 +463,7 @@ export function Projects({
                 <div className="row between">
                   <Button
                     size="sm"
-                    variant="tertiary"
+                    variant="secondary"
                     isDisabled={busy || !selection.count}
                     onPress={() =>
                       (tab === 0 ? selectPeople : toggle)(selection.toggle())

@@ -15,6 +15,7 @@ fn npm(args: &[&str]) {
 fn main() {
     for file in [
         "src",
+        "vendor/ui",
         "package.json",
         "package-lock.json",
         "index.html",

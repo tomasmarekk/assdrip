@@ -1,4 +1,4 @@
-import { Checkbox, Label } from "@heroui/react";
+import { Checkbox } from "@assdrip/ui";
 
 import { Box, Network, Scissors, Shirt, UserRound } from "lucide-react";
 import type { Asset } from "./api";
@@ -56,16 +56,11 @@ export function AssetCheckbox({
       isSelected={selected}
       onChange={onChange}
     >
-      <Checkbox.Content>
-        <Checkbox.Control>
-          <Checkbox.Indicator />
-        </Checkbox.Control>
-        {asset && <AssetPreview asset={asset} />}
-        <span className="assetDetails">
-          <Label>{name}</Label>
-          <small>{detail}</small>
-        </span>
-      </Checkbox.Content>
+      {asset && <AssetPreview asset={asset} />}
+      <span className="assetDetails">
+        <span>{name}</span>
+        <small>{detail}</small>
+      </span>
     </Checkbox>
   );
 }

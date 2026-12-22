@@ -1,12 +1,11 @@
+import { PanelHeading } from "./panels";
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { Button, Input, Spinner, TextField } from "@heroui/react";
+import { Button, Input, Spinner, Select } from "@assdrip/ui";
 import {
   Archive,
-  ArchiveRestore,
   BookmarkPlus,
   Check,
-  ChevronDown,
   Heart,
   Library,
   Plus,
@@ -113,32 +112,35 @@ function Category({
   filter?: boolean;
 }) {
   return (
-    <label className="categoryPicker">
-      <select
-        aria-label={filter ? "Filter by category" : "Garment category"}
-        value={value}
-        onChange={(e) => change(e.target.value)}
-      >
-        {filter && <option value="">All categories</option>}
-        {categories.map((c) => (
-          <option key={c}>{c}</option>
-        ))}
-      </select>
-      <ChevronDown />
-    </label>
+    <Select
+      aria-label={filter ? "Filter by category" : "Garment category"}
+      items={[
+        ...(filter ? [{ id: "all", label: "All categories" }] : []),
+        ...categories.map((id) => ({ id, label: id })),
+      ]}
+      value={value || "all"}
+      onChange={(v) => change(v === "all" ? "" : (v ?? ""))}
+    />
   );
 }
 
-function SaveCopy({
+export function SaveCopy({
+  initialOpen = false,
+  close,
   item,
   view,
   busy,
   run,
   saved,
-}: Pick<Props, "run" | "view" | "busy"> & { item: Piece; saved: () => void }) {
+}: Pick<Props, "run" | "view" | "busy"> & {
+  item: Piece;
+  saved: () => void;
+  initialOpen?: boolean;
+  close?: () => void;
+}) {
   const [name, rename] = useState(item.name);
   const [category, choose] = useState<string>(suggestedCategory(item.name));
-  const [expanded, expand] = useState(false),
+  const [expanded, expand] = useState(initialOpen),
     [waiting, wait] = useState(false);
   const pending = useRef(false);
   const save = async () => {
@@ -183,7 +185,7 @@ function SaveCopy({
           <Tool
             label="Cancel library copy"
             disabled={busy || waiting}
-            onPress={() => expand(false)}
+            onPress={() => (close ? close() : expand(false))}
           >
             <X />
           </Tool>
@@ -202,14 +204,15 @@ function SaveCopy({
       {!item.visible && <small>Show this layer to save a copy.</small>}
       {expanded && (
         <>
-          <TextField
+          <Input
             aria-label="Name in library"
             value={name}
             onChange={rename}
             isDisabled={busy || waiting}
-          >
-            <Input placeholder="Garment name" maxLength={128} />
-          </TextField>
+            placeholder="Garment name"
+            maxLength={128}
+          />
+
           <div className="row between">
             <Category value={category} change={choose} />
             <Button
@@ -217,11 +220,7 @@ function SaveCopy({
               onPress={() => void save()}
               isDisabled={!name.trim() || busy || waiting}
             >
-              {busy || waiting ? (
-                <Spinner className="taskSpinner" size="sm" />
-              ) : (
-                <Check />
-              )}
+              {busy || waiting ? <Spinner /> : <Check />}
               Save to library
             </Button>
           </div>
@@ -284,64 +283,58 @@ export function GarmentLibrary({
   };
   const go = (card: Card, source = false) =>
     void run({ type: "tryOn", key: card.key, source: source || !card.fitted });
+  const [picked, pick] = useState("");
+  const selected =
+    cards.slice(0, page).find((c) => c.key === picked) ?? cards[0];
+  const hidden = !!selected && archived.has(selected.key);
+  const action = hidden
+    ? "Restore"
+    : !selected?.fitted
+      ? "Set up"
+      : !profile
+        ? "Choose a body"
+        : selected.body === profile
+          ? "Wear"
+          : "Fit & wear";
   return (
-    <aside className="right garmentLibrary">
-      <div className="row between inspectorTitle">
-        <h2>
-          <Library />
-          My garments
-        </h2>
+    <aside className="right garmentLibrary dock">
+      <PanelHeading
+        icon={<Library />}
+        title="My garments"
+        subtitle={"Library  /  " + cards.length + " garments"}
+      >
         <Tool label="Import garment from disk" disabled={busy} onPress={add}>
           <Plus />
         </Tool>
-        <Tool label="Back to inspector" onPress={close}>
-          <X />
-        </Tool>
-      </div>
-      {item && (
-        <SaveCopy
-          key={item.id}
-          {...{ view, item, busy, run }}
-          saved={() => {
-            reset();
-            refresh((s) => s + 1);
-          }}
-        />
-      )}
-      <div className="libraryBrowse">
-        <TextField aria-label="Search garments" value={query} onChange={search}>
-          <div className="librarySearch">
-            <Search />
-            <Input placeholder="Search garments or characters" />
-            {query && (
+      </PanelHeading>
+      <div className="panelScroll libraryBrowse">
+        <Input
+          aria-label="Search garments"
+          value={query}
+          onChange={search}
+          placeholder="Search garments or characters"
+          startContent={<Search />}
+          endContent={
+            query && (
               <Tool label="Clear search" onPress={() => search("")}>
                 <X />
               </Tool>
-            )}
-          </div>
-        </TextField>
-        <div className="row between">
-          <div className="row narrow">
+            )
+          }
+        />
+        <div className="stack">
+          <div className="segments">
             {(["All", "Favorites", "Archive"] as const).map((f) => (
               <Button
                 key={f}
                 size="sm"
-                isIconOnly={f === "Archive"}
+
                 aria-label={f}
                 aria-pressed={filter === f}
                 variant={filter === f ? "secondary" : "ghost"}
                 onPress={() => tab(f)}
               >
-                {f === "Archive" ? (
-                  <Archive />
-                ) : f === "Favorites" ? (
-                  <>
-                    <Heart />
-                    Favorites
-                  </>
-                ) : (
-                  "All"
-                )}
+                {f}
               </Button>
             ))}
           </div>
@@ -355,7 +348,7 @@ export function GarmentLibrary({
             </Button>
           </div>
         ) : !library ? (
-          <Spinner className="taskSpinner" />
+          <Spinner />
         ) : !cards.length ? (
           <div className="libraryEmpty">
             <Shirt />
@@ -364,7 +357,7 @@ export function GarmentLibrary({
                 <strong>Build your garment library</strong>
                 <small>
                   {item
-                    ? "Save the selected layer above. You can try it on another character without finding its source file."
+                    ? "Save the selected layer below. You can try it on another character without finding its source file."
                     : "Import a garment and save a copy here to use across projects."}
                 </small>
                 <Button
@@ -390,7 +383,7 @@ export function GarmentLibrary({
                 </strong>
                 <Button
                   size="sm"
-                  variant="tertiary"
+                  variant="secondary"
                   onPress={() => {
                     reset();
                     if (!category && !query && filter === "All") tab("Archive");
@@ -406,79 +399,19 @@ export function GarmentLibrary({
         ) : (
           <>
             <div className="libraryCards">
-              {cards.slice(0, page).map((c) => {
-                const hidden = archived.has(c.key);
-                const action = hidden
-                  ? "Restore"
-                  : !c.fitted
-                    ? "Set up"
-                    : !profile
-                      ? "Choose a body"
-                      : c.body === profile
-                        ? "Wear"
-                        : "Fit & wear";
-                const toggle = () => archive(c.key);
-                const disabled = busy || (!hidden && c.fitted && !profile);
-                return (
-                  <div key={c.key} className="libraryCard">
-                    <button
-                      type="button"
-                      className="tryOn"
-                      aria-label={action + " " + c.name}
-                      title={
-                        hidden
-                          ? "Return to My garments"
-                          : c.fitted
-                            ? "Add a fitted copy as a new outer layer"
-                            : "Choose body area and fit"
-                      }
-                      disabled={disabled}
-                      onClick={() => (hidden ? toggle() : go(c))}
-                    >
-                      <Preview card={c} />
-                      <strong title={c.name}>{c.name}</strong>
-                      <small>
-                        {c.category}
-                        {c.character ? " · " + c.character : ""}
-                      </small>
-                      <span className="wear">
-                        {hidden ? <ArchiveRestore /> : <Plus />}
-                        {action}
-                      </span>
-                    </button>
-                    <div className="favorite">
-                      <Tool
-                        label={
-                          (favorites.has(c.key) ? "Unfavorite " : "Favorite ") +
-                          c.name
-                        }
-                        active={favorites.has(c.key)}
-                        onPress={() => favorite(c.key)}
-                      >
-                        <Heart
-                          fill={favorites.has(c.key) ? "currentColor" : "none"}
-                        />
-                      </Tool>
-                    </div>
-                    <div className="cardTools">
-                      {!hidden && c.fitted && (
-                        <Tool
-                          label={"Fit from original mesh · " + c.name}
-                          disabled={busy}
-                          onPress={() => go(c, true)}
-                        >
-                          <SlidersHorizontal />
-                        </Tool>
-                      )}
-                      {!hidden && (
-                        <Tool label={"Archive " + c.name} onPress={toggle}>
-                          <Archive />
-                        </Tool>
-                      )}
-                    </div>
-                  </div>
-                );
-              })}
+              {cards.slice(0, page).map((c) => (
+                <button
+                  type="button"
+                  className="libraryCard"
+                  key={c.key}
+                  title={c.name + " · " + c.category}
+                  aria-pressed={selected?.key === c.key}
+                  onClick={() => pick(c.key)}
+                >
+                  <Preview card={c} />
+                  <strong>{c.name}</strong>
+                </button>
+              ))}
             </div>
             {cards.length > page && (
               <Button
@@ -489,16 +422,86 @@ export function GarmentLibrary({
                 Show more ({cards.length - page})
               </Button>
             )}
-            <small>
-              {filter === "Archive"
-                ? "Restore a copy to use it again."
-                : "Select a card to add a new outer layer. Use the sliders to start again from the original mesh."}
-            </small>
+            {selected && (
+              <>
+                <div className="librarySelection row">
+                  <Preview key={selected.key} card={selected} />
+                  <div className="grow">
+                    <strong>{selected.name}</strong>
+                    <small>
+                      {selected.character || selected.category} ·{" "}
+                      {selected.fitted ? "Fitted" : "Source"}
+                      {selected.fabric ? " · Cloth" : ""}
+                    </small>
+                  </div>
+                  <Tool
+                    label={
+                      (favorites.has(selected.key)
+                        ? "Unfavorite "
+                        : "Favorite ") + selected.name
+                    }
+                    onPress={() => favorite(selected.key)}
+                  >
+                    <Heart
+                      fill={
+                        favorites.has(selected.key) ? "currentColor" : "none"
+                      }
+                    />
+                  </Tool>
+                </div>
+                {!hidden && (
+                  <div className="row equal">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onPress={() => archive(selected.key)}
+                    >
+                      <Archive />
+                      Archive
+                    </Button>
+                    {selected.fitted && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        isDisabled={busy}
+                        onPress={() => go(selected, true)}
+                      >
+                        <SlidersHorizontal />
+                        Fit original
+                      </Button>
+                    )}
+                  </div>
+                )}
+              </>
+            )}
           </>
         )}
         {!!library?.unavailable && (
           <small>{library.unavailable} unavailable library entries</small>
         )}
+        {item && (
+          <SaveCopy
+            key={item.id}
+            {...{ view, item, busy, run }}
+            saved={() => {
+              reset();
+              refresh((s) => s + 1);
+            }}
+          />
+        )}
+      </div>
+      <div className="panelFooter">
+        {selected && (
+          <Button
+            isDisabled={busy || (!hidden && selected.fitted && !profile)}
+            onPress={() => (hidden ? archive(selected.key) : go(selected))}
+          >
+            {action}
+          </Button>
+        )}
+        <Button variant="ghost" size="sm" onPress={close}>
+          Back to inspector
+        </Button>
       </div>
     </aside>
   );

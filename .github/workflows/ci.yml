@@ -97,6 +97,9 @@ jobs:
       - name: Type check and build the UI
         working-directory: apps/assdrip/ui
         run: npm run build
+      - name: Exercise the built workspace and window controls in Chrome
+        working-directory: apps/assdrip/ui
+        run: npm run test:studio
       - name: Validate the editor bridge and packaging inputs
         run: ./.github/scripts/Test-Bridge.ps1
 

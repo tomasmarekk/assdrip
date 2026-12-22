@@ -1,13 +1,15 @@
+import { PanelHeading, PanelAction } from "./panels";
 import {
   Button,
+  Badge,
+  Switch,
   Checkbox,
-  Modal,
+  Dialog as StudioDialog,
+  IconButton,
   Slider,
   Tooltip,
-  TextField,
   Input,
-  Label,
-} from "@heroui/react";
+} from "@assdrip/ui";
 import { DetailPanel } from "./detail-panel";
 import { LayerPanel } from "./layering";
 import { shortcut, clipFrame } from "./session";
@@ -27,11 +29,20 @@ import {
   Pause,
   Play,
   Repeat2,
+  Accessibility,
   UserRound,
   Activity,
   Bone,
   Waves,
   Shirt,
+  SlidersHorizontal,
+  Layers3,
+  Palette,
+  Ellipsis,
+  Trash2,
+  ArrowUp,
+  ArrowDown,
+  ScanEye,
 } from "lucide-react";
 import {
   type Clip,
@@ -62,47 +73,45 @@ export function Tool({
   disabled?: boolean;
 }) {
   return (
-    <Tooltip delay={400}>
-      <Button
-        size="sm"
-        isIconOnly
+    <Tooltip content={label}>
+      <IconButton
         aria-label={label}
-        variant={active ? "secondary" : "ghost"}
+        isActive={active}
         isDisabled={disabled}
         onPress={onPress}
       >
         {children}
-      </Button>
-      <Tooltip.Content>{label}</Tooltip.Content>
+      </IconButton>
     </Tooltip>
   );
 }
 export function Dialog({
+  icon,
   title,
   children,
   close,
 }: {
+  icon?: ReactNode;
   title: string;
   children: ReactNode;
   close: () => void;
 }) {
   return (
-    <Modal.Backdrop
+    <StudioDialog
+      className="dialog"
+      title={
+        <>
+          {icon && <span className="tileIcon">{icon}</span>}
+          {title}
+        </>
+      }
       isOpen
       onOpenChange={(open) => {
         if (!open) close();
       }}
     >
-      <Modal.Container size="lg" scroll="inside">
-        <Modal.Dialog className="dialog">
-          <Modal.CloseTrigger />
-          <Modal.Header>
-            <Modal.Heading>{title}</Modal.Heading>
-          </Modal.Header>
-          <Modal.Body>{children}</Modal.Body>
-        </Modal.Dialog>
-      </Modal.Container>
-    </Modal.Backdrop>
+      <div className="dialog-scroll">{children}</div>
+    </StudioDialog>
   );
 }
 export function Range({
@@ -129,12 +138,7 @@ export function Range({
       step={step}
       value={value}
       onChange={(v) => change(Number(v))}
-    >
-      <Slider.Track>
-        <Slider.Fill />
-        <Slider.Thumb />
-      </Slider.Track>
-    </Slider>
+    />
   );
 }
 export function FabricSwitch({
@@ -149,24 +153,28 @@ export function FabricSwitch({
   label?: string;
 }) {
   return (
-    <Tooltip delay={400}>
+    <Tooltip
+      delay={400}
+      content={
+        <>
+          {active
+            ? "Show bone motion only. Pause to compare the same frame."
+            : "Preview movement on painted areas. Pinned points follow bones only."}
+        </>
+      }
+    >
       <Button
         size="sm"
         className="fabric-toggle"
         isDisabled={disabled}
         aria-label={label}
         aria-pressed={active}
-        variant={active ? "secondary" : "tertiary"}
+        variant={active ? "secondary" : "secondary"}
         onPress={() => view?.toggleFabric()}
       >
         {active ? <Waves /> : <Bone />}
         {active ? "Fabric on" : "Fabric off"}
       </Button>
-      <Tooltip.Content>
-        {active
-          ? "Show bone motion only. Pause to compare the same frame."
-          : "Preview movement on painted areas. Pinned points follow bones only."}
-      </Tooltip.Content>
     </Tooltip>
   );
 }
@@ -254,15 +262,16 @@ export function Timeline({
   const frame = Math.round(time.frame),
     last = clip ? clip.frames - 1 : 0;
   return (
-    <footer className="timeline">
+    <footer className="timeline" inert={disabled}>
       <Button
         size="sm"
-        variant="tertiary"
+        variant="secondary"
         onPress={choose}
         className="clip-name"
       >
         <Activity />
-        {clip?.name ?? "Add motion"}
+        <span>{clip?.name ?? "Motion library"}</span>
+        <ChevronDown />
       </Button>
       <div className="row gap">
         <Tool
@@ -270,7 +279,7 @@ export function Timeline({
           label="Reference pose"
           onPress={() => view?.seek(null)}
         >
-          <UserRound />
+          <Accessibility />
         </Tool>
         <Tool
           disabled={!clip || disabled}
@@ -279,19 +288,14 @@ export function Timeline({
         >
           <ChevronLeft />
         </Tool>
-        <Button
-          size="sm"
-          isIconOnly
+        <IconButton
+          variant="circle"
           isDisabled={!clip || disabled}
           aria-label={time.playing ? "Pause" : "Play"}
           onPress={() => view?.toggle()}
         >
-          {time.playing ? (
-            <Pause fill="currentColor" />
-          ) : (
-            <Play fill="currentColor" />
-          )}
-        </Button>
+          {time.playing ? <Pause fill="currentColor" /> : <Play />}
+        </IconButton>
         <Tool
           disabled={!clip || disabled}
           label="Next frame"
@@ -324,7 +328,8 @@ export function Timeline({
           />
         ) : (
           <span className="hint">
-            Choose a captured animation to test the fit.
+            No clip connected. Add a compatible animation to play or scan
+            motion.
           </span>
         )}
       </div>
@@ -337,7 +342,9 @@ export function Timeline({
           disabled={disabled}
         />
       ) : (
-        <small className="counter">Reference</small>
+        <Button size="sm" variant="secondary" onPress={choose}>
+          + Choose motion
+        </Button>
       )}
       <Button
         variant="ghost"
@@ -348,13 +355,13 @@ export function Timeline({
           if (view) view.speed = s;
         }}
       >
-        {speed}×
+        {speed}×<ChevronDown />
       </Button>
       <small data-fps={time.playing ? time.rate : 0}>
         {time.playing && time.rate
           ? time.rate + " FPS"
           : clip
-            ? clip.fps.toFixed(0) + " fps clip"
+            ? clip.fps.toFixed(0) + " fps"
             : "Paused"}
       </small>
     </footer>
@@ -379,7 +386,7 @@ export function Decimal({
     );
   }, [displayed, value]);
   return (
-    <Input
+    <input
       inputMode="decimal"
       value={text}
       onChange={(e) => {
@@ -394,6 +401,11 @@ export function Decimal({
   );
 }
 export function Inspector({
+  adjust,
+  remove,
+  saveCopy,
+  canFit,
+  toggleSpacing,
   pieces,
   previewSpacing,
   item,
@@ -405,6 +417,11 @@ export function Inspector({
   run,
   report,
 }: {
+  adjust: () => void;
+  remove: () => void;
+  saveCopy: () => void;
+  canFit: boolean;
+  toggleSpacing: () => void;
   pieces: Piece[];
   previewSpacing: boolean;
   item: Piece;
@@ -485,610 +502,911 @@ export function Inspector({
   const dirty = JSON.stringify(placement) !== JSON.stringify(item.placement);
   const valid = validPlacement(placement);
   const blocked = dirty || !enabled || !item.visible;
-  const [material, setMaterial] = useState(false);
+  const [tab, openTab] = useState<
+    | "Fit"
+    | "Materials"
+    | "Layers"
+    | "Body visibility"
+    | "Scan motion"
+    | "Follow the body"
+  >("Fit");
+  const [rename, renaming] = useState(false);
+  const cancelRename = useRef(false);
+  const [menu, showMenu] = useState(false);
+  const index = pieces.findIndex((p) => p.id === item.id);
+  const layer =
+    index === pieces.length - 1
+      ? "Outer layer"
+      : index === 0
+        ? "Inner layer"
+        : "Middle layer";
+  const back = () => openTab("Fit");
+  const scan = () => {
+    openTab("Scan motion");
+    run({ type: "scan", id: item.id });
+  };
+  const role =
+    tab === "Fit"
+      ? layer
+      : tab === "Materials"
+        ? item.materials.length + " material slots"
+        : "Outfit preview";
+  const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const finishes = useMaterials(item, view);
+  const renameField = (
+    <Input
+      value={name}
+      onChange={setName}
+      autoFocus
+      aria-label="Garment name"
+      onKeyDown={(e) => {
+        if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+        if (e.key === "Escape") {
+          cancelRename.current = true;
+          setName(item.name);
+          renaming(false);
+        }
+      }}
+      onBlur={() => {
+        if (!cancelRename.current && name.trim() && name !== item.name)
+          run({ type: "rename", id: item.id, name });
+        renaming(false);
+      }}
+    />
+  );
   return (
     <>
-      <div className="section">
-        <TextField
-          value={name}
-          onChange={setName}
-          aria-label="Garment name"
-          onBlur={() => {
-            if (name.trim() && name !== item.name)
-              run({ type: "rename", id: item.id, name });
-          }}
+      <PanelHeading
+        icon={
+          tab === "Materials" ? (
+            <Palette />
+          ) : tab === "Layers" ? (
+            <Layers3 />
+          ) : tab === "Scan motion" ? (
+            <Activity />
+          ) : tab === "Body visibility" ? (
+            <ScanEye />
+          ) : (
+            <SlidersHorizontal />
+          )
+        }
+        title={
+          summary && tab !== "Layers"
+            ? item.name
+            : tab === "Layers"
+              ? "Layer spacing"
+              : tab
+        }
+        subtitle={summary ? "Inspector  /  " + role : item.name}
+      >
+        <Tool
+          label="Layer actions"
+          active={menu}
+          onPress={() => showMenu(!menu)}
         >
-          <Input />
-        </TextField>
-        {item.visible && item.materials.length > 0 && (
-          <>
-            <Button
-              size="sm"
-              variant="tertiary"
-              isDisabled={blocked}
-              onPress={() => {
-                finishes.cancel();
-                setMaterial(!material);
-              }}
-            >
-              <span
-                className="swatch"
-                style={{
-                  background:
-                    "color(srgb-linear " +
-                    finishes.values[0].color.join(" ") +
-                    ")",
-                }}
-              />
-              Materials · {item.materials.length}
-              {material ? <ChevronUp /> : <ChevronDown />}
-            </Button>
-            {material && (
-              <MaterialEditor
-                edit={finishes}
-                disabled={blocked}
-                apply={() => run(finishes.command())}
-              />
-            )}
-          </>
-        )}
-        {item.visible && (
-          <DetailPanel
-            key={item.id + "@" + item.revision}
-            item={item}
-            view={view}
-            disabled={blocked || finishes.dirty}
-            run={run}
-          />
-        )}
-        <LayerPanel
-          item={item}
-          pieces={pieces}
-          preview={previewSpacing}
-          disabled={blocked || finishes.dirty}
-          run={run}
-        />
-        {item.warnings.map((x) => (
-          <small key={x}>{x}</small>
-        ))}
-        {!item.visible ? (
+          <Ellipsis />
+        </Tool>
+      </PanelHeading>
+      {menu && (
+        <div className="row actionMenu">
+          <Tool
+            label="Move layer up"
+            disabled={!enabled || index === pieces.length - 1}
+            onPress={() => run({ type: "moveLayer", id: item.id, down: true })}
+          >
+            <ArrowUp />
+          </Tool>
+          <Tool
+            label="Move layer down"
+            disabled={!enabled || index <= 0}
+            onPress={() => run({ type: "moveLayer", id: item.id, down: false })}
+          >
+            <ArrowDown />
+          </Tool>
           <Button
+            variant="ghost"
             size="sm"
             isDisabled={!enabled}
-            onPress={() => run({ type: "show", id: item.id, visible: true })}
+            onPress={remove}
           >
-            Show garment to edit
+            <Trash2 /> Remove
           </Button>
-        ) : item.fit ? (
-          <>
-            <div className="row between">
-              <h3>
-                <Check />
-                {item.weighted ? "Weights applied" : "Shape edited"}
-              </h3>
-              <Button
-                size="sm"
-                variant="tertiary"
-                isDisabled={!enabled}
-                onPress={() => confirmReset(true)}
-              >
-                Start over
-              </Button>
-            </div>
-            {reset && (
-              <Dialog
-                title="Return to the original shape?"
-                close={() => confirmReset(false)}
-              >
-                <p>
-                  Start over returns to the imported garment at its last
-                  placement. It clears sculpting, fitting, weights, fabric maps
-                  and the body mask. Undo restores those edits.
-                </p>
-                <Button
-                  onPress={() => {
-                    confirmReset(false);
-                    run({
-                      type: "place",
-                      id: item.id,
-                      placement: item.placement,
-                      reset: true,
-                    });
-                  }}
-                >
-                  Reset shape and reposition
-                </Button>
-                <Button variant="ghost" onPress={() => confirmReset(false)}>
-                  Keep edits
-                </Button>
-              </Dialog>
-            )}
-          </>
-        ) : !reference ? (
-          <Button
-            size="sm"
-            variant="secondary"
-            onPress={() => view?.seek(null)}
-          >
-            Return to reference pose to place
-          </Button>
-        ) : (
-          <>
-            <div className="row between">
-              <h3>Place garment</h3>
+        </div>
+      )}
+      <div key={tab} className="panelScroll">
+        {summary && (
+          <div className="segments">
+            {(["Fit", "Materials", "Layers"] as const).map((t) => (
               <Button
                 size="sm"
                 variant="ghost"
-                onPress={() => showNumbers(!numbers)}
+                key={t}
+                aria-pressed={t === tab}
+                isDisabled={
+                  t !== tab &&
+                  (dirty ||
+                    finishes.dirty ||
+                    !item.visible ||
+                    (t === "Materials" && !item.materials.length))
+                }
+                onPress={() => openTab(t)}
               >
-                {" "}
-                {numbers ? "Hide values" : "Exact values"}{" "}
+                {t}
               </Button>
+            ))}
+          </div>
+        )}
+        {tab === "Materials" && (
+          <MaterialEditor
+            inlineActions={false}
+            edit={finishes}
+            disabled={blocked}
+          />
+        )}
+        {tab === "Layers" && (
+          <div className="stack">
+            <Switch isSelected={previewSpacing} onChange={toggleSpacing}>
+              Layer spacing
+            </Switch>
+            {(!item.fit || pieces.length < 2) && (
+              <p>Fit two or more garments to preview spacing between layers.</p>
+            )}
+            <LayerPanel
+              item={item}
+              pieces={pieces}
+              preview={previewSpacing}
+              disabled={blocked}
+              run={run}
+            />
+          </div>
+        )}
+        {tab === "Fit" && (
+          <>
+            <div className="row">
+              <Badge tone={item.weighted ? "success" : "neutral"}>
+                {item.weighted ? "Weighted" : item.fit ? "Fitted" : "Imported"}
+              </Badge>
+              <small>
+                {new Intl.NumberFormat("en", {
+                  notation: "compact",
+                  maximumFractionDigits: 1,
+                }).format(view?.detailCount(item.id) ?? item.faces)}{" "}
+                triangles
+              </small>
             </div>
-            <div className="placeModes">
-              {(
-                [
-                  ["translate", "Move", "W", Move3D],
-                  ["rotate", "Rotate", "E", Rotate3D],
-                  ["scale", "Scale", "R", Scaling],
-                ] as const
-              ).map(([m, label, key, Icon]) => (
-                <Tooltip key={m} delay={300}>
+            {rename ? (
+              renameField
+            ) : (
+              <div className="row gap equal">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={
+                    blocked || pieces.filter((p) => p.visible).length <= 1
+                  }
+                  onPress={() => run({ type: "solo", id: item.id })}
+                >
+                  Show only
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!enabled}
+                  onPress={() => {
+                    cancelRename.current = false;
+                    renaming(true);
+                  }}
+                >
+                  Rename
+                </Button>
+              </div>
+            )}
+            {item.visible && (
+              <>
+                <h3>Fit and movement</h3>
+                <div>
+                  <PanelAction
+                    icon={<Move3D />}
+                    title={item.fit ? "Adjust the fit" : "Guided fit"}
+                    subtitle={
+                      item.frozen
+                        ? "Unfreeze points to reposition"
+                        : "Placement and clearance"
+                    }
+                    isDisabled={
+                      blocked || !canFit || (item.fit && !!item.frozen)
+                    }
+                    onPress={adjust}
+                  />
+                  <PanelAction
+                    icon={<Paintbrush />}
+                    title="Brush"
+                    subtitle="Sculpt, weights and fabric"
+                    isDisabled={blocked}
+                    onPress={brush}
+                  />
+                  <PanelAction
+                    icon={<ScanEye />}
+                    title="Body visibility"
+                    subtitle={
+                      item.masked ? "Mask applied" : "Review the skin mask"
+                    }
+                    isDisabled={blocked || (!item.weighted && !item.masked)}
+                    onPress={() => openTab("Body visibility")}
+                  />
+                </div>
+                <hr />
+                <h3>Inspect</h3>
+                <DetailPanel
+                  key={item.id + "@" + item.revision}
+                  item={item}
+                  view={view}
+                  disabled={blocked}
+                  run={run}
+                />
+                <Button
+                  className="inspectLink"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={blocked}
+                  onPress={() => openTab("Follow the body")}
+                >
+                  <Bone />
+                  Follow the body
+                  <small>{item.weighted ? "Weighted" : "Transfer"}</small>
+                </Button>
+                <Button
+                  className="inspectLink"
+                  size="sm"
+                  variant="ghost"
+                  isDisabled={blocked}
+                  onPress={() => openTab("Layers")}
+                >
+                  <Layers3 />
+                  Layer spacing
+                  <small>{previewSpacing ? "Preview" : "Off"}</small>
+                </Button>
+                {report && (
                   <Button
                     size="sm"
-                    aria-pressed={mode === m}
-                    variant={mode === m ? "primary" : "secondary"}
-                    isDisabled={!enabled}
-                    onPress={() => setMode(m)}
+                    variant="secondary"
+                    onPress={() => openTab("Scan motion")}
                   >
-                    <Icon />
-                    {label}
+                    View scan results
                   </Button>
-                  <Tooltip.Content>
-                    {label} · {key}
-                  </Tooltip.Content>
-                </Tooltip>
-              ))}
-            </div>
-            <p>
-              {mode === "scale"
-                ? "Drag the centre for uniform scale or a coloured handle for one axis."
-                : mode === "rotate"
-                  ? "Drag a ring to turn the garment. Hold Shift for 15° steps."
-                  : "Drag the garment or an arrow. Shift snaps to 10 mm. Alt + drag orbits."}
-            </p>
-            {numbers && (
-              <>
-                {(["translation_mm", "degrees", "factors"] as const).map(
-                  (field) => (
-                    <div key={field}>
-                      <small>
-                        {field === "degrees"
-                          ? "Rotation (°)"
-                          : field === "factors"
-                            ? "Axis scale"
-                            : "Position (mm)"}
-                      </small>
-                      <div className="axes">
-                        {["X", "Y", "Z"].map((axis, i) => (
-                          <TextField
-                            key={axis}
-                            aria-label={field + " " + axis}
-                            className="axis"
-                          >
-                            <Label>{axis}</Label>
-                            <Decimal
-                              scale={field === "factors"}
-                              value={placement[field]?.[i] ?? 1}
-                              change={(v) => {
-                                const next = structuredClone(placement);
-                                (next[field] ??= [1, 1, 1])[i] = v;
-                                setPlacement(next);
-                              }}
-                            />
-                          </TextField>
-                        ))}
-                      </div>
-                    </div>
-                  ),
                 )}
-                <div className="row between">
-                  <small>Uniform scale</small>
-                  <TextField className="mini" aria-label="Scale">
-                    <Decimal
-                      scale
-                      value={placement.scale}
-                      change={(scale) => setPlacement({ ...placement, scale })}
-                    />
-                  </TextField>
-                </div>
               </>
             )}
-            {dirty && (
-              <>
-                {!valid && (
-                  <small>
-                    Use a positive scale and axis factors between 0.01 and 100.
-                  </small>
-                )}
-                <div className="row">
+            <div className="stack">
+              {item.warnings.map((x) => (
+                <small key={x}>{x}</small>
+              ))}
+              {!item.visible ? (
+                <Button
+                  size="sm"
+                  isDisabled={!enabled}
+                  onPress={() =>
+                    run({ type: "show", id: item.id, visible: true })
+                  }
+                >
+                  Show garment to edit
+                </Button>
+              ) : item.fit ? (
+                <>
+                  <div className="row between">
+                    <h3>
+                      <Check />
+                      {item.weighted ? "Weights applied" : "Shape edited"}
+                    </h3>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={!enabled}
+                      onPress={() => confirmReset(true)}
+                    >
+                      Start over
+                    </Button>
+                  </div>
+                  {reset && (
+                    <Dialog
+                      title="Return to the original shape?"
+                      close={() => confirmReset(false)}
+                    >
+                      <p>
+                        Start over returns to the imported garment at its last
+                        placement. It clears sculpting, fitting, weights, fabric
+                        maps and the body mask. Undo restores those edits.
+                      </p>
+                      <Button
+                        onPress={() => {
+                          confirmReset(false);
+                          run({
+                            type: "place",
+                            id: item.id,
+                            placement: item.placement,
+                            reset: true,
+                          });
+                        }}
+                      >
+                        Reset shape and reposition
+                      </Button>
+                      <Button
+                        variant="ghost"
+                        onPress={() => confirmReset(false)}
+                      >
+                        Keep edits
+                      </Button>
+                    </Dialog>
+                  )}
+                </>
+              ) : !reference ? (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => view?.seek(null)}
+                >
+                  Return to reference pose to place
+                </Button>
+              ) : (
+                <>
+                  <div className="row between">
+                    <h3>Place garment</h3>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      onPress={() => showNumbers(!numbers)}
+                    >
+                      {" "}
+                      {numbers ? "Hide values" : "Exact values"}{" "}
+                    </Button>
+                  </div>
+                  <div className="placeModes">
+                    {(
+                      [
+                        ["translate", "Move", "W", Move3D],
+                        ["rotate", "Rotate", "E", Rotate3D],
+                        ["scale", "Scale", "R", Scaling],
+                      ] as const
+                    ).map(([m, label, key, Icon]) => (
+                      <Tooltip
+                        key={m}
+                        delay={300}
+                        content={
+                          <>
+                            {label} · {key}
+                          </>
+                        }
+                      >
+                        <Button
+                          size="sm"
+                          aria-pressed={mode === m}
+                          variant={mode === m ? "primary" : "secondary"}
+                          isDisabled={!enabled}
+                          onPress={() => setMode(m)}
+                        >
+                          <Icon />
+                          {label}
+                        </Button>
+                      </Tooltip>
+                    ))}
+                  </div>
+                  <p>
+                    {mode === "scale"
+                      ? "Drag the centre for uniform scale or a coloured handle for one axis."
+                      : mode === "rotate"
+                        ? "Drag a ring to turn the garment. Hold Shift for 15° steps."
+                        : "Drag the garment or an arrow. Shift snaps to 10 mm. Alt + drag orbits."}
+                  </p>
+                  {numbers && (
+                    <>
+                      {(["translation_mm", "degrees", "factors"] as const).map(
+                        (field) => (
+                          <div key={field}>
+                            <small>
+                              {field === "degrees"
+                                ? "Rotation (°)"
+                                : field === "factors"
+                                  ? "Axis scale"
+                                  : "Position (mm)"}
+                            </small>
+                            <div className="axes">
+                              {["X", "Y", "Z"].map((axis, i) => (
+                                <label
+                                  key={axis}
+                                  aria-label={field + " " + axis}
+                                  className="py-field axis"
+                                >
+                                  <span>{axis}</span>
+                                  <Decimal
+                                    scale={field === "factors"}
+                                    value={placement[field]?.[i] ?? 1}
+                                    change={(v) => {
+                                      const next = structuredClone(placement);
+                                      (next[field] ??= [1, 1, 1])[i] = v;
+                                      setPlacement(next);
+                                    }}
+                                  />
+                                </label>
+                              ))}
+                            </div>
+                          </div>
+                        ),
+                      )}
+                      <div className="row between">
+                        <small>Uniform scale</small>
+                        <label className="py-field mini" aria-label="Scale">
+                          <Decimal
+                            scale
+                            value={placement.scale}
+                            change={(scale) =>
+                              setPlacement({ ...placement, scale })
+                            }
+                          />
+                        </label>
+                      </div>
+                    </>
+                  )}
+                  {dirty && (
+                    <>
+                      {!valid && (
+                        <small>
+                          Use a positive scale and axis factors between 0.01 and
+                          100.
+                        </small>
+                      )}
+                      <div className="row">
+                        <Button
+                          size="sm"
+                          isDisabled={!valid || !enabled}
+                          onPress={() =>
+                            run({ type: "place", id: item.id, placement })
+                          }
+                        >
+                          Apply placement
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onPress={() => setPlacement(item.placement)}
+                        >
+                          Reset
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </>
+              )}
+            </div>
+            {item.neckline && item.fit && item.weighted && (
+              <div className="section">
+                <h3>
+                  <Shirt /> Collar &amp; straps
+                </h3>
+                <div className="row gap">
                   <Button
+                    className="grow"
                     size="sm"
-                    isDisabled={!valid || !enabled}
+                    variant="secondary"
+                    isDisabled={blocked || !view}
+                    onPress={() => view?.inspectNeckline(item.id, false)}
+                  >
+                    Front detail
+                  </Button>
+                  <Button
+                    className="grow"
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={blocked || !view}
+                    onPress={() => view?.inspectNeckline(item.id, true)}
+                  >
+                    Side detail
+                  </Button>
+                </div>
+                <div className="row between">
+                  <span>Strap spacing</span>
+                  <small>
+                    {spacing === 0
+                      ? "Auto"
+                      : Math.abs(spacing) +
+                        " mm " +
+                        (spacing < 0 ? "in" : "out") +
+                        " per side"}
+                  </small>
+                </div>
+                <Range
+                  label="Strap spacing"
+                  value={spacing}
+                  min={-8}
+                  max={12}
+                  change={setSpacing}
+                />
+                <p>
+                  Rebuild the collar, straps and jewelry from the original
+                  dress. Replaces their shape and weights. Keeps your bodice and
+                  skirt.
+                </p>
+                <div className="row gap">
+                  <Button
+                    className="grow"
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={blocked || finishes.dirty}
                     onPress={() =>
-                      run({ type: "place", id: item.id, placement })
+                      run({ type: "neckline", id: item.id, offset: spacing })
                     }
                   >
-                    Apply placement
+                    Refit neckline
                   </Button>
                   <Button
                     size="sm"
                     variant="ghost"
-                    onPress={() => setPlacement(item.placement)}
+                    isDisabled={spacing === 0}
+                    onPress={() => setSpacing(0)}
                   >
-                    Reset
+                    Auto
                   </Button>
                 </div>
-              </>
+              </div>
             )}
+            <details className="advancedFit" open={item.fit ? undefined : true}>
+              <summary>Shape &amp; fit</summary>
+              <div className="section">
+                <h3>
+                  <Shirt />
+                  Shape &amp; fit
+                </h3>
+                {!item.fit && (
+                  <>
+                    <div className="row gap">
+                      <Button
+                        size="sm"
+                        className="grow"
+                        variant={!dress ? "primary" : "secondary"}
+                        onPress={() => setDress(false)}
+                      >
+                        General
+                      </Button>
+                      <Button
+                        size="sm"
+                        className="grow"
+                        variant={dress ? "primary" : "secondary"}
+                        onPress={() => setDress(true)}
+                      >
+                        Dress
+                      </Button>
+                    </div>
+                    {dressMode && (
+                      <Checkbox
+                        isSelected={auto}
+                        onChange={align}
+                        aria-label="Auto-place at shoulders"
+                      >
+                        <span>Auto-place at shoulders</span>
+                      </Checkbox>
+                    )}
+                  </>
+                )}
+                <p>
+                  {dressMode
+                    ? auto
+                      ? "For upright, flared dresses without sleeves. Align the bodice, fit the skirt and add movement in one step."
+                      : "Fit an open dress at its current height. Keep the waist centred around the body."
+                    : item.fit
+                      ? "Hug body draws loose fabric in. Correct clipping pushes tight spots out. Both keep your painted weights."
+                      : "Line up the garment first. Fitting brings fabric toward the skin and corrects tight spots."}
+                </p>
+                <Tooltip
+                  delay={250}
+                  content={
+                    <>
+                      {dressMode
+                        ? "The bodice follows the torso. The skirt follows the hips and legs. Play a clip and brush any tight spots."
+                        : "Pull nearby fabric toward the body. Frozen points stay fixed and painted weights are preserved."}
+                    </>
+                  }
+                >
+                  <Button
+                    size="sm"
+                    variant={item.fit ? "secondary" : "primary"}
+                    isDisabled={blocked}
+                    onPress={() =>
+                      solve(
+                        dressMode
+                          ? auto
+                            ? "dress"
+                            : "dressPlaced"
+                          : "conform",
+                        range,
+                      )
+                    }
+                  >
+                    {item.fit ? "Hug body" : "Fit to body"}
+                  </Button>
+                </Tooltip>
+                {!dressMode && (
+                  <Tooltip
+                    delay={250}
+                    content={
+                      <>
+                        Push tight spots away from the skin without pulling
+                        loose parts inward.
+                      </>
+                    }
+                  >
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={blocked}
+                      onPress={() => solve("fit", range)}
+                    >
+                      Correct clipping
+                    </Button>
+                  </Tooltip>
+                )}
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={blocked}
+                  onPress={brush}
+                >
+                  <Paintbrush />
+                  Sculpt, weights &amp; fabric
+                </Button>
+              </div>
+            </details>
           </>
         )}
-      </div>
-      {item.neckline && item.fit && item.weighted && (
-        <div className="section">
-          <h3>
-            <Shirt /> Collar &amp; straps
-          </h3>
-          <div className="row gap">
-            <Button
-              className="grow"
-              size="sm"
-              variant="tertiary"
-              isDisabled={blocked || !view}
-              onPress={() => view?.inspectNeckline(item.id, false)}
-            >
-              Front detail
-            </Button>
-            <Button
-              className="grow"
-              size="sm"
-              variant="tertiary"
-              isDisabled={blocked || !view}
-              onPress={() => view?.inspectNeckline(item.id, true)}
-            >
-              Side detail
-            </Button>
+        {tab === "Scan motion" && item.weighted && (
+          <div className="section">
+            {report && view && (
+              <Findings
+                report={report}
+                item={item}
+                view={view}
+                enabled={enabled}
+                brush={brush}
+              />
+            )}
+            <details open={!report}>
+              <summary>Scan and repair</summary>
+              <div className="stack">
+                <p>
+                  {motion
+                    ? "Reduce clipping adjusts the shape. Adapt weights keeps the shape and changes how the garment moves."
+                    : "Choose a clip in the timeline to check the garment in motion."}
+                </p>
+                <div className="row tabs">
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    isDisabled={blocked || !motion || finishes.dirty}
+                    onPress={() => run({ type: "scan", id: item.id })}
+                  >
+                    Scan motion
+                  </Button>
+                  <Tooltip
+                    delay={250}
+                    content={
+                      <>
+                        Look for small local edits, then check every frame of
+                        the clip. Frozen points and rigid parts stay fixed. Undo
+                        restores the previous shape.
+                      </>
+                    }
+                  >
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      isDisabled={blocked || !motion || finishes.dirty}
+                      onPress={() => solve("refine", range)}
+                    >
+                      Reduce clipping
+                    </Button>
+                  </Tooltip>
+                </div>
+                <Tooltip
+                  delay={250}
+                  content={
+                    <>
+                      Adjust existing bone weights near moving contact points.
+                      Locked, frozen and fabric-painted points stay fixed. Only
+                      applies if the full clip check improves. Undo restores the
+                      previous weights.
+                    </>
+                  }
+                >
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={blocked || !motion || finishes.dirty}
+                    onPress={() => solve("adaptWeights", range)}
+                  >
+                    <Bone /> Adapt weights
+                  </Button>
+                </Tooltip>
+                <small>
+                  Bone motion only. Check fabric simulation and other layers
+                  separately.
+                </small>
+              </div>
+            </details>
           </div>
-          <div className="row between">
-            <Label>Strap spacing</Label>
+        )}
+        {tab === "Body visibility" && (item.weighted || item.masked) && (
+          <div className="section">
+            <h3>
+              <UserRound />
+              Body visibility {item.masked && " · Masked"}
+            </h3>
+            <p>
+              {item.masked
+                ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
+                : "For close-fitting, opaque clothing, review the covered skin in the reference pose. Check cutouts before applying."}
+            </p>
+            <div className="row gap" style={{ flexWrap: "wrap" }}>
+              <Button
+                size="sm"
+                isDisabled={blocked || !item.weighted}
+                variant="secondary"
+                onPress={() =>
+                  run({
+                    type: "reviewMask",
+                    id: item.id,
+                    automatic: true,
+                    fitted: true,
+                  })
+                }
+              >
+                Fitted areas
+              </Button>
+              <Button
+                size="sm"
+                isDisabled={blocked || !motion || !item.weighted}
+                variant="secondary"
+                onPress={() =>
+                  run({ type: "reviewMask", id: item.id, automatic: true })
+                }
+              >
+                Check clip
+              </Button>
+              <Button
+                size="sm"
+                isDisabled={blocked}
+                variant="secondary"
+                onPress={() =>
+                  run({ type: "reviewMask", id: item.id, automatic: false })
+                }
+              >
+                {item.masked ? "Edit mask" : "Paint mask"}
+              </Button>
+            </div>
             <small>
-              {spacing === 0
-                ? "Auto"
-                : Math.abs(spacing) +
-                  " mm " +
-                  (spacing < 0 ? "in" : "out") +
-                  " per side"}
+              {motion
+                ? "Check clip keeps only areas covered in every frame."
+                : "Choose a motion to check coverage across a clip."}{" "}
+              Masks affect the preview and Unreal export. The source body stays
+              intact.
             </small>
           </div>
-          <Range
-            label="Strap spacing"
-            value={spacing}
-            min={-8}
-            max={12}
-            change={setSpacing}
-          />
-          <p>
-            Rebuild the collar, straps and jewelry from the original dress.
-            Replaces their shape and weights. Keeps your bodice and skirt.
-          </p>
-          <div className="row gap">
-            <Button
-              className="grow"
-              size="sm"
-              variant="secondary"
-              isDisabled={blocked || finishes.dirty}
-              onPress={() =>
-                run({ type: "neckline", id: item.id, offset: spacing })
+        )}
+        {tab === "Follow the body" && (
+          <div className="section">
+            <h3>
+              <Activity />
+              Follow the body
+            </h3>
+            {!!item.movement && (
+              <p>
+                Fabric map · {item.movement.toLocaleString()} points. Use the
+                timeline to compare with bone motion. Scan checks bones only.
+              </p>
+            )}
+            <p>
+              {item.weighted
+                ? "Play a clip to check folds and adjust the influence of individual bones with the brush."
+                : "Copy bone movement from the body so the garment follows your character."}
+            </p>
+            <Tooltip
+              delay={250}
+              content={
+                <>
+                  Match nearby body points and spread their bone influences
+                  along the fabric. Repeating this replaces painted weights.
+                </>
               }
             >
-              Refit neckline
+              <Button
+                size="sm"
+                variant={item.fit && !item.weighted ? "primary" : "secondary"}
+                isDisabled={blocked}
+                onPress={() => solve("transfer", range)}
+              >
+                Transfer weights
+              </Button>
+            </Tooltip>
+            <Button size="sm" variant="ghost" onPress={() => more(!advanced)}>
+              Transfer distance · {range} mm{" "}
+              {advanced ? <ChevronUp /> : <ChevronDown />}
+            </Button>
+            {advanced && (
+              <>
+                <p>
+                  Maximum distance from a body surface for copying weights
+                  directly. Increase it for loose fabric. Too high can attach
+                  sleeves to the torso.
+                </p>
+                <Range
+                  label="Transfer distance"
+                  value={range}
+                  min={1}
+                  max={300}
+                  change={setRange}
+                />
+              </>
+            )}
+            {item.weighted && (
+              <div className="row">
+                <Tooltip
+                  content={
+                    <>
+                      Soften sharp changes in bone weights across neighbouring
+                      points.
+                    </>
+                  }
+                >
+                  <Button
+                    isDisabled={blocked}
+                    variant="secondary"
+                    size="sm"
+                    onPress={() => solve("smooth", range)}
+                  >
+                    Smooth
+                  </Button>
+                </Tooltip>
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+      <div className="panelFooter">
+        {tab === "Fit" ? (
+          <>
+            <Button
+              isDisabled={blocked || !motion || !item.weighted}
+              onPress={scan}
+            >
+              Scan motion
             </Button>
             <Button
               size="sm"
               variant="ghost"
-              isDisabled={spacing === 0}
-              onPress={() => setSpacing(0)}
-            >
-              Auto
-            </Button>
-          </div>
-        </div>
-      )}
-      <div className="section">
-        <h3>
-          <Shirt />
-          Shape &amp; fit
-        </h3>
-        {!item.fit && (
-          <>
-            <div className="row gap">
-              <Button
-                size="sm"
-                className="grow"
-                variant={!dress ? "primary" : "secondary"}
-                onPress={() => setDress(false)}
-              >
-                General
-              </Button>
-              <Button
-                size="sm"
-                className="grow"
-                variant={dress ? "primary" : "secondary"}
-                onPress={() => setDress(true)}
-              >
-                Dress
-              </Button>
-            </div>
-            {dressMode && (
-              <Checkbox
-                isSelected={auto}
-                onChange={align}
-                aria-label="Auto-place at shoulders"
-              >
-                <Checkbox.Content>
-                  <Checkbox.Control>
-                    <Checkbox.Indicator />
-                  </Checkbox.Control>
-                  <Label>Auto-place at shoulders</Label>
-                </Checkbox.Content>
-              </Checkbox>
-            )}
-          </>
-        )}
-        <p>
-          {dressMode
-            ? auto
-              ? "For upright, flared dresses without sleeves. Align the bodice, fit the skirt and add movement in one step."
-              : "Fit an open dress at its current height. Keep the waist centred around the body."
-            : item.fit
-              ? "Hug body draws loose fabric in. Correct clipping pushes tight spots out. Both keep your painted weights."
-              : "Line up the garment first. Fitting brings fabric toward the skin and corrects tight spots."}
-        </p>
-        <Tooltip delay={250}>
-          <Button
-            size="sm"
-            variant={item.fit ? "secondary" : "primary"}
-            isDisabled={blocked}
-            onPress={() =>
-              solve(
-                dressMode ? (auto ? "dress" : "dressPlaced") : "conform",
-                range,
-              )
-            }
-          >
-            {item.fit ? "Hug body" : "Fit to body"}
-          </Button>
-          <Tooltip.Content className="tip">
-            {dressMode
-              ? "The bodice follows the torso. The skirt follows the hips and legs. Play a clip and brush any tight spots."
-              : "Pull nearby fabric toward the body. Frozen points stay fixed and painted weights are preserved."}
-          </Tooltip.Content>
-        </Tooltip>
-        {!dressMode && (
-          <Tooltip delay={250}>
-            <Button
-              size="sm"
-              variant="secondary"
               isDisabled={blocked}
-              onPress={() => solve("fit", range)}
+              onPress={saveCopy}
             >
-              Correct clipping
+              Save copy
             </Button>
-            <Tooltip.Content className="tip">
-              Push tight spots away from the skin without pulling loose parts
-              inward.
-            </Tooltip.Content>
-          </Tooltip>
-        )}
-        <Button
-          size="sm"
-          variant="secondary"
-          isDisabled={blocked}
-          onPress={brush}
-        >
-          <Paintbrush />
-          Sculpt, weights &amp; fabric
-        </Button>
-      </div>
-      {item.weighted && (
-        <div className="section">
-          <h3>
-            <Activity /> Clipping in motion
-          </h3>
-          <p>
-            {motion
-              ? "Reduce clipping adjusts the shape. Adapt weights keeps the shape and changes how the garment moves."
-              : "Choose a clip in the timeline to check the garment in motion."}
-          </p>
-          <div className="row tabs">
-            <Button
-              variant="secondary"
-              size="sm"
-              isDisabled={blocked || !motion || finishes.dirty}
-              onPress={() => run({ type: "scan", id: item.id })}
-            >
-              Scan motion
-            </Button>
-            <Tooltip delay={250}>
-              <Button
-                variant="primary"
-                size="sm"
-                isDisabled={blocked || !motion || finishes.dirty}
-                onPress={() => solve("refine", range)}
-              >
-                Reduce clipping
-              </Button>
-              <Tooltip.Content className="tip">
-                Look for small local edits, then check every frame of the clip.
-                Frozen points and rigid parts stay fixed. Undo restores the
-                previous shape.
-              </Tooltip.Content>
-            </Tooltip>
-          </div>
-          <Tooltip delay={250}>
-            <Button
-              size="sm"
-              variant="secondary"
-              isDisabled={blocked || !motion || finishes.dirty}
-              onPress={() => solve("adaptWeights", range)}
-            >
-              <Bone /> Adapt weights
-            </Button>
-            <Tooltip.Content className="tip">
-              Adjust existing bone weights near moving contact points. Locked,
-              frozen and fabric-painted points stay fixed. Only applies if the
-              full clip check improves. Undo restores the previous weights.
-            </Tooltip.Content>
-          </Tooltip>
-          {report && view && (
-            <Findings
-              report={report}
-              item={item}
-              view={view}
-              enabled={enabled}
-              brush={brush}
-            />
-          )}
-          <small>
-            Bone motion only. Check fabric simulation and other layers
-            separately.
-          </small>
-        </div>
-      )}
-      {(item.weighted || item.masked) && (
-        <div className="section">
-          <h3>
-            <UserRound />
-            Body visibility {item.masked && " · Masked"}
-          </h3>
-          <p>
-            {item.masked
-              ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
-              : "For close-fitting, opaque clothing, review the covered skin in the reference pose. Check cutouts before applying."}
-          </p>
-          <div className="row gap" style={{ flexWrap: "wrap" }}>
-            <Button
-              size="sm"
-              isDisabled={blocked || !item.weighted}
-              variant="secondary"
-              onPress={() =>
-                run({
-                  type: "reviewMask",
-                  id: item.id,
-                  automatic: true,
-                  fitted: true,
-                })
-              }
-            >
-              Fitted areas
-            </Button>
-            <Button
-              size="sm"
-              isDisabled={blocked || !motion || !item.weighted}
-              variant="secondary"
-              onPress={() =>
-                run({ type: "reviewMask", id: item.id, automatic: true })
-              }
-            >
-              Check clip
-            </Button>
-            <Button
-              size="sm"
-              isDisabled={blocked}
-              variant="tertiary"
-              onPress={() =>
-                run({ type: "reviewMask", id: item.id, automatic: false })
-              }
-            >
-              {item.masked ? "Edit mask" : "Paint mask"}
-            </Button>
-          </div>
-          <small>
-            {motion
-              ? "Check clip keeps only areas covered in every frame."
-              : "Choose a motion to check coverage across a clip."}{" "}
-            Masks affect the preview and Unreal export. The source body stays
-            intact.
-          </small>
-        </div>
-      )}
-      <div className="section">
-        <h3>
-          <Activity />
-          Follow the body
-        </h3>
-        {!!item.movement && (
-          <p>
-            Fabric map · {item.movement.toLocaleString()} points. Use the
-            timeline to compare with bone motion. Scan checks bones only.
-          </p>
-        )}
-        <p>
-          {item.weighted
-            ? "Play a clip to check folds and adjust the influence of individual bones with the brush."
-            : "Copy bone movement from the body so the garment follows your character."}
-        </p>
-        <Tooltip delay={250}>
-          <Button
-            size="sm"
-            variant={item.fit && !item.weighted ? "primary" : "secondary"}
-            isDisabled={blocked}
-            onPress={() => solve("transfer", range)}
-          >
-            Transfer weights
-          </Button>
-          <Tooltip.Content className="tip">
-            Match nearby body points and spread their bone influences along the
-            fabric. Repeating this replaces painted weights.
-          </Tooltip.Content>
-        </Tooltip>
-        <Button size="sm" variant="ghost" onPress={() => more(!advanced)}>
-          Transfer distance · {range} mm{" "}
-          {advanced ? <ChevronUp /> : <ChevronDown />}
-        </Button>
-        {advanced && (
-          <>
-            <p>
-              Maximum distance from a body surface for copying weights directly.
-              Increase it for loose fabric. Too high can attach sleeves to the
-              torso.
-            </p>
-            <Range
-              label="Transfer distance"
-              value={range}
-              min={1}
-              max={300}
-              change={setRange}
-            />
           </>
-        )}
-        {item.weighted && (
-          <div className="row">
-            <Tooltip>
-              <Button
-                isDisabled={blocked}
-                variant="tertiary"
-                size="sm"
-                onPress={() => solve("smooth", range)}
-              >
-                Smooth
-              </Button>
-              <Tooltip.Content className="tip">
-                Soften sharp changes in bone weights across neighbouring points.
-              </Tooltip.Content>
-            </Tooltip>
-          </div>
+        ) : tab === "Materials" ? (
+          <>
+            <Button
+              isDisabled={!finishes.dirty || blocked}
+              onPress={() => run(finishes.command())}
+            >
+              Apply materials
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              onPress={() => {
+                finishes.cancel();
+                back();
+              }}
+            >
+              Discard
+            </Button>
+          </>
+        ) : (
+          <Button onPress={back}>Back to inspector</Button>
         )}
       </div>
     </>
@@ -1142,14 +1460,22 @@ function Findings({
         ? f.edge
         : f.fold;
   const max = frames.reduce((top, frame) => Math.max(top, frame[metric]), 1e-8);
-  const x = (i: number) => (100 * i) / Math.max(1, last);
+  // Bucket long clips by peak, so even one bad frame stays visible.
+  const bins = Math.min(96, frames.length);
+  const x = (i: number) => ((i + 0.5) * 100) / bins;
+  const bin = (i: number) => Math.floor((i * bins) / frames.length);
+  const peaks = new Array<number>(bins).fill(0);
+  frames.forEach((frame, i) => {
+    const k = bin(i);
+    peaks[k] = Math.max(peaks[k], frame[metric]);
+  });
   return (
     <div className="stack findings" ref={panel}>
       <h3>
         {affected} of {frames.length} frames with body clipping
       </h3>
       {!item.visible && <p>Show this garment to locate a finding.</p>}
-      <div className="row tabs">
+      <div className="segments metrics">
         {(
           [
             ["depth", worst, frames[worst].depth, "Deepest"],
@@ -1161,18 +1487,18 @@ function Findings({
           <Button
             key={key}
             size="sm"
-            variant={key === metric ? "primary" : "secondary"}
+            variant="ghost"
             aria-pressed={key === metric}
             isDisabled={!active || !available}
             onPress={() => jump(target, key)}
           >
-            {label} · {metrics[key].format(frames[target][key])}
+            {label}
           </Button>
         ))}
       </div>
       <div className="row between">
         <small>{metrics[metric].label}</small>
-        <strong>Frame {index}</strong>
+        <strong>{metrics[metric].format(f[metric])}</strong>
       </div>
       {last > 0 && (
         <>
@@ -1181,24 +1507,30 @@ function Findings({
             preserveAspectRatio="none"
             aria-hidden="true"
           >
-            <polyline
-              points={frames
-                .map((r, i) => x(i) + "," + (28 - (r[metric] * 26) / max))
-                .join(" ")}
-              fill="none"
-              stroke="#fd9674"
-              strokeWidth="1.5"
-              vectorEffect="non-scaling-stroke"
-            />
-            <line
-              x1={x(index)}
-              y1={0}
-              x2={x(index)}
-              y2={30}
-              stroke="currentColor"
-              vectorEffect="non-scaling-stroke"
-            />
+            {peaks.map((v, i) => (
+              <line
+                key={i}
+                x1={x(i)}
+                x2={x(i)}
+                y1={28}
+                y2={27 - (v * 25) / max}
+                strokeWidth={Math.min(1, 65 / bins)}
+                stroke={
+                  i === bin(index)
+                    ? "currentColor"
+                    : v >= 0.65 * max
+                      ? "#f8bc29"
+                      : "#818184"
+                }
+              />
+            ))}
           </svg>
+          <div className="row between">
+            <small>Review frame</small>
+            <span>
+              {index} / {last}
+            </span>
+          </div>
           <Range
             value={index}
             min={0}

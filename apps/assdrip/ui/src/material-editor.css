@@ -6,35 +6,6 @@
   border: 0;
   margin: 0;
 }
-.finishList {
-  display: grid;
-  gap: 4px;
-  max-height: 172px;
-  overflow: auto;
-  scrollbar-width: thin;
-}
-.finishEditor .materialSlot {
-  width: 100%;
-  min-width: 0;
-  text-align: left;
-  border: 1px solid transparent;
-  padding: 7px;
-  border-radius: 12px;
-  cursor: pointer;
-}
-.finishEditor .materialSlot:hover {
-  background: #ffffff09;
-}
-.finishEditor .materialSlot[aria-pressed="true"] {
-  border-color: #ffffff30;
-  background: #ffffff0b;
-}
-.finishEditor .materialSlot span {
-  min-width: 0;
-}
-.finishEditor .materialSlot i {
-  box-shadow: inset 0 0 0 1px #ffffff38;
-}
 .tintValue {
   display: grid;
   grid-template-columns: 30px minmax(0, 1fr) auto;

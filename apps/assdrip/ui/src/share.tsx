@@ -1,12 +1,5 @@
 import { AssetCheckbox } from "./asset-checkbox";
-import {
-  Button,
-  Input,
-  Label,
-  TextField,
-  Select,
-  ListBox,
-} from "@heroui/react";
+import { Button, Input, Select } from "@assdrip/ui";
 import { useEffect, useState } from "react";
 import { ArrowLeft, ArrowRight, FolderOpen, FolderOutput } from "lucide-react";
 import { pick, type Action, type Asset, type Inventory } from "./api";
@@ -37,7 +30,7 @@ function Picker({
         <div className="row gap">
           <Button
             size="sm"
-            variant="tertiary"
+            variant="secondary"
             isDisabled={busy || !found.length}
             onPress={() =>
               choose([...new Set([...checked, ...found.map((a) => a.path)])])
@@ -55,9 +48,13 @@ function Picker({
           </Button>
         </div>
       </div>
-      <TextField aria-label={"Filter " + label} value={query} onChange={search}>
-        <Input placeholder="Search by name or folder" />
-      </TextField>
+      <Input
+        aria-label={"Filter " + label}
+        value={query}
+        onChange={search}
+        placeholder="Search by name or folder"
+      />
+
       <div className="results">
         {found.map((a) => (
           <div className="asset" key={a.path}>
@@ -234,29 +231,15 @@ function Items({
         }}
       />
       <Select
-        fullWidth
         value={wear}
         onChange={(v) => setWear(String(v))}
         isDisabled={busy || !items.length}
-      >
-        <Label>Outfit worn on open</Label>
-        <Select.Trigger>
-          <Select.Value />
-          <Select.Indicator />
-        </Select.Trigger>
-        <Select.Popover>
-          <ListBox>
-            <ListBox.Item id="keep" textValue="Keep current selection">
-              Keep current selection <ListBox.ItemIndicator />
-            </ListBox.Item>
-            {items.map((path) => (
-              <ListBox.Item id={path} key={path} textValue={label(path)}>
-                {label(path)} <ListBox.ItemIndicator />
-              </ListBox.Item>
-            ))}
-          </ListBox>
-        </Select.Popover>
-      </Select>
+        label="Outfit worn on open"
+        items={[
+          { id: "keep", label: "Keep current selection" },
+          ...items.map((id) => ({ id, label: label(id) })),
+        ]}
+      />
       <small>
         Reuses the original assets and weights. Check the fit on each character
         in MetaHuman Creator.

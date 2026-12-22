@@ -1,4 +1,4 @@
-import { Button, Slider } from "@heroui/react";
+import { Button, Slider, Select } from "@assdrip/ui";
 import { RotateCcw, Check } from "lucide-react";
 import { useLayoutEffect, useState } from "react";
 import type { Piece, Finish, Triple } from "./api";
@@ -93,9 +93,11 @@ export function MaterialEditor({
   edit,
   disabled,
   apply,
+  inlineActions = true,
 }: {
   edit: ReturnType<typeof useMaterials>;
   disabled: boolean;
+  inlineActions?: boolean;
   apply?: () => void;
 }) {
   const [index, select] = useState(0);
@@ -107,33 +109,26 @@ export function MaterialEditor({
   const changeColor = (color: Triple) => update(index, { ...current, color });
   return (
     <fieldset disabled={disabled} className="finishEditor">
-      <div className="finishList" role="group" aria-label="Material slots">
-        {slots.map((m, i) => (
-          <button
-            type="button"
-            className="materialSlot"
-            key={i}
-            title={m.name}
-            aria-pressed={i === index}
-            onClick={() => select(i)}
-          >
-            <i style={{ background: hex(values[i].color) }} />
-            <span>
-              <strong>{m.name || "Material " + (i + 1)}</strong>
-              <small>
-                {[
-                  m.base != null ? "Texture" : "Solid color",
-                  m.normal != null ? "Normal" : null,
-                  m.orm != null ? "ORM" : null,
-                  !same(values[i], m.original ?? m) ? "Edited" : null,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")}
-              </small>
-            </span>
-          </button>
-        ))}
-      </div>
+      <Select
+        aria-label="Material slot"
+        isDisabled={disabled}
+        value={String(index)}
+        onChange={(v) => select(Number(v))}
+        items={slots.map((m, i) => ({
+          id: String(i),
+          label:
+            String(i + 1).padStart(2, "0") +
+            "  ·  " +
+            (m.name || "Material") +
+            (same(values[i], m.original ?? m) ? "" : "  · Edited"),
+          icon: (
+            <span
+              className="swatch"
+              style={{ background: hex(values[i].color) }}
+            />
+          ),
+        }))}
+      />
       <div className="row between">
         <strong>{source.base != null ? "Texture tint" : "Base color"}</strong>
         <Button
@@ -145,7 +140,6 @@ export function MaterialEditor({
           <RotateCcw /> Original
         </Button>
       </div>
-      <ColorField key={index} color={current.color} update={changeColor} />
       <div className="tintChips">
         {tints.map(([name, color]) => (
           <button
@@ -159,6 +153,7 @@ export function MaterialEditor({
           />
         ))}
       </div>
+      <ColorField key={index} color={current.color} update={changeColor} />
       {(["roughness", "metallic"] as const).map((field) => {
         const label = field === "roughness" ? "Roughness" : "Metallic";
         return (
@@ -178,22 +173,18 @@ export function MaterialEditor({
               onChange={(v) =>
                 update(index, { ...current, [field]: Number(v) / 100 })
               }
-            >
-              <Slider.Track>
-                <Slider.Fill />
-                <Slider.Thumb />
-              </Slider.Track>
-            </Slider>
+            />
           </div>
         );
       })}
       {source.base != null && (
         <small>White keeps the texture colors. A tint darkens them.</small>
       )}
+      {source.normal != null && <small>Normal map included</small>}
       {source.orm != null && (
         <small>Roughness and metallic scale the texture values.</small>
       )}
-      {dirty && (
+      {dirty && inlineActions && (
         <div className="row gap">
           {apply ? (
             <Button isDisabled={disabled} size="sm" onPress={apply}>

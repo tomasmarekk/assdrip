@@ -1,6 +1,6 @@
 # AssDrip
 
-AssDrip is a native Windows x64 garment authoring tool for MetaHuman Creator. The main editor uses Rust, Tauri, React, HeroUI v3 and a WebGL2 GPU viewport in WebView2. AssDripEditor runs inside the local Unreal Editor for Full Body and motion capture and for building native test wardrobe items.
+AssDrip is a native Windows x64 garment authoring tool for MetaHuman Creator. The main editor uses Rust, Tauri, React, the bundled @assdrip/ui TypeScript library and a WebGL2 GPU viewport in WebView2. AssDripEditor runs inside the local Unreal Editor for Full Body and motion capture and for building native test wardrobe items.
 
 The current version is a development preview. A staged wardrobe item still needs in-engine checks. The parametric path accepts one to eight fitted sizes with one LOD and a captured clip per size. Unreal transfers the weights again. Assembly qualification and independent reuse tests are in progress.
 
@@ -11,6 +11,12 @@ In the advanced single-garment editor (`assdrip.exe --home`), use **Project > Fi
 See [Getting started](packaging/GettingStarted.md) for body setup, garment import, fitting, motion and test export. The desktop and the matching editor plugin ship in the same Windows ZIP. Keep the extracted folder together. Unreal Engine, MetaHuman Creator Core Data, personal bodies and sample garments are separate local inputs.
 
 Use **New character** to create a local MetaHuman from an installed preset. Choose **Unreal Engine** to browse the assets of an existing project using a data-only copy. Save layers together in a wardrobe. **Export** creates a new Unreal project with editable characters and native wardrobe items for review and migration.
+
+## Verify the desktop UI
+
+From `apps/assdrip/ui`, run `npm ci`, `node --test test/*.test.mjs`, `npm run build` and `npm run test:studio`. The last command opens the built UI in headless Chrome with synthetic geometry and a simulated desktop bridge. Set `STUDIO_BROWSER=msedge` to use an installed Edge browser. Verify native window behavior and project data separately in the Windows executable.
+
+The local `vendor/ui` package contains the shared TypeScript components, tokens, styles, fonts and licenses. The frontend build resolves it from the checkout.
 
 ## Build the Windows bundle
 

@@ -1,92 +1,27 @@
-/*
- * HeroUI Theme Customization
- * Add this to your global.css after importing @heroui/styles
- * Only includes variables users need to customize
- * @see https://heroui.com/docs/react/getting-started/theming
- */
-
-:root,
-.light,
-.default,
-[data-theme="light"],
-[data-theme="default"] {
-  /* Theme Colors (Light Mode) */
-  --accent: oklch(0 0 0);
-  --accent-foreground: oklch(99.11% 0 0);
-  --background: oklch(97.02% 0.0000 0.00);
-  --border: oklch(90.00% 0.0000 0.00);
-  --danger: oklch(65.32% 0.2328 355.28);
-  --danger-foreground: oklch(99.11% 0 0);
-  --default: oklch(94.00% 0.0000 0.00);
-  --default-foreground: oklch(21.03% 0.0059 0.00);
-  --field-background: oklch(100.00% 0.0000 0.00);
-  --field-border: transparent;
-  --field-foreground: oklch(21.03% 0.0000 0.00);
-  --field-placeholder: oklch(55.17% 0.0000 0.00);
-  --focus: oklch(0 0 0);
-  --foreground: oklch(21.03% 0.0000 0.00);
-  --muted: oklch(55.17% 0.0000 0.00);
-  --overlay: oklch(100.00% 0.0000 0.00);
-  --overlay-foreground: oklch(21.03% 0.0000 0.00);
-  --scrollbar: oklch(87.10% 0.0000 0.00);
-  --segment: oklch(100.00% 0.0000 0.00);
-  --segment-foreground: oklch(21.03% 0.0000 0.00);
-  --separator: oklch(92.00% 0.0000 0.00);
-  --success: oklch(73.29% 0.1935 120.35);
-  --success-foreground: oklch(21.03% 0.0059 120.35);
-  --surface: oklch(100.00% 0.0000 0.00);
-  --surface-foreground: oklch(21.03% 0.0000 0.00);
-  --surface-secondary: oklch(95.24% 0.0000 0.00);
-  --surface-secondary-foreground: oklch(21.03% 0.0000 0.00);
-  --surface-tertiary: oklch(93.73% 0.0000 0.00);
-  --surface-tertiary-foreground: oklch(21.03% 0.0000 0.00);
-  --warning: oklch(78.19% 0.1585 41.87);
-  --warning-foreground: oklch(21.03% 0.0059 41.87);
-  --accent-soft-foreground: oklch(0 0 0);
-
-  /* Border Radius */
-  --radius: 0.75rem;
-  --field-radius: 0.75rem;
-
-  /* Font Family */
-  /* Make sure to load Public Sans font in your app */
-  --font-sans: "Public Sans", sans-serif;
+/* Shared between the application and portalled dialogs. */
+.py-ui {
+  --foreground:var(--py-text-primary);
+  --muted:var(--py-text-secondary);
+  --background:var(--py-surface-canvas);
+  --surface:var(--py-surface-rail);
+  --surface-secondary:var(--py-surface-raised);
+  --surface-tertiary:var(--py-surface-active);
+  --border:var(--py-line-default);
+  --default:var(--py-surface-hover);
+  --focus:var(--py-line-focus);
+  --danger:var(--py-status-error);
+  --success:var(--py-status-success);
+  --warning:var(--py-status-warning);
+  --accent:var(--py-action-solid);
+  --accent-foreground:var(--py-action-on-solid);
+  --radius:10px;
+  --font-sans:var(--assdrip-sans);
+  scrollbar-color: var(--py-line-strong) transparent;
+  scrollbar-width:thin;
 }
-
-.dark,
-[data-theme="dark"] {
-  color-scheme: dark;
-  /* Theme Colors (Dark Mode) */
-  --accent: oklch(0.9848 0 0);
-  --accent-foreground: oklch(15% 0.0000 0.00);
-  --background: oklch(12.00% 0.0000 0.00);
-  --border: oklch(28.00% 0.0000 0.00);
-  --danger: oklch(59.40% 0.1967 354.17);
-  --danger-foreground: oklch(99.11% 0 0);
-  --default: oklch(27.40% 0.0000 0.00);
-  --default-foreground: oklch(99.11% 0 0);
-  --field-background: oklch(21.03% 0.0000 0.00);
-  --field-border: transparent;
-  --field-foreground: oklch(99.11% 0.0000 0.00);
-  --field-placeholder: oklch(70.50% 0.0000 0.00);
-  --focus: oklch(0.9848 0 0);
-  --foreground: oklch(99.11% 0.0000 0.00);
-  --muted: oklch(70.50% 0.0000 0.00);
-  --overlay: oklch(21.03% 0.0000 0.00);
-  --overlay-foreground: oklch(99.11% 0.0000 0.00);
-  --scrollbar: oklch(70.50% 0.0000 0.00);
-  --segment: oklch(39.64% 0.0000 0.00);
-  --segment-foreground: oklch(99.11% 0.0000 0.00);
-  --separator: oklch(25.00% 0.0000 0.00);
-  --success: oklch(73.29% 0.1935 120.35);
-  --success-foreground: oklch(21.03% 0.0059 120.35);
-  --surface: oklch(21.03% 0.0000 0.00);
-  --surface-foreground: oklch(99.11% 0.0000 0.00);
-  --surface-secondary: oklch(25.70% 0.0000 0.00);
-  --surface-secondary-foreground: oklch(99.11% 0.0000 0.00);
-  --surface-tertiary: oklch(27.21% 0.0000 0.00);
-  --surface-tertiary-foreground: oklch(99.11% 0.0000 0.00);
-  --warning: oklch(82.03% 0.1388 45.88);
-  --warning-foreground: oklch(21.03% 0.0059 45.88);
-  --accent-soft-foreground: oklch(0.9848 0 0);
+:where(button,input,select,textarea,fieldset,h1,h2,h3,kbd,ol,ul,dl,dd) {
+  margin:0;padding:0;border:0;background:none;color:inherit;font:inherit;
 }
+:where(button:not(:disabled), select:not(:disabled),summary) {cursor:pointer}
+:where(input,textarea,select){min-width:0}
+:where(button:disabled){cursor:default}

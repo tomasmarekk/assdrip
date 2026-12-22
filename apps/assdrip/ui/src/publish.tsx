@@ -1,8 +1,15 @@
 import { AssetCheckbox } from "./asset-checkbox";
 import { countLabel, exportLayers } from "./selection";
-import { Button, Label, Select, ListBox, Chip } from "@heroui/react";
+import { Button, Select, Badge } from "@assdrip/ui";
 import { useState } from "react";
-import { FolderOutput } from "lucide-react";
+import {
+  FolderOutput,
+  Box,
+  Bone,
+  CheckCircle2,
+  Circle,
+  Info,
+} from "lucide-react";
 import { pick, type Action, type Session } from "./api";
 import type { Options } from "./character";
 import { worn } from "./outfits";
@@ -31,6 +38,7 @@ export type Collection =
       status: "staged";
     };
 export function Publish({
+  close,
   session,
   options,
   busy,
@@ -38,6 +46,7 @@ export function Publish({
   result,
   create,
 }: {
+  close: () => void;
   session: Session;
   options?: Options;
   busy: boolean;
@@ -73,6 +82,7 @@ export function Publish({
       ? "native"
       : "fbx",
   );
+  const [choosing, chooseFormat] = useState(true);
   const transfer = !!missing.length && (
     <>
       <p>{missing.map((p) => p.name).join(", ")} · missing weights</p>
@@ -94,25 +104,15 @@ export function Publish({
   );
   const selector = layers.length > 0 && (
     <>
-      <Select fullWidth value={format} onChange={(v) => setFormat(String(v))}>
-        <Label>Export format</Label>
-        <Select.Trigger>
-          <Select.Value />
-          <Select.Indicator />
-        </Select.Trigger>
-        <Select.Popover>
-          <ListBox>
-            <ListBox.Item id="native" textValue="MetaHuman wardrobe">
-              MetaHuman wardrobe
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-            <ListBox.Item id="fbx" textValue="Skeletal meshes (.fbx)">
-              Skeletal meshes (.fbx)
-              <ListBox.ItemIndicator />
-            </ListBox.Item>
-          </ListBox>
-        </Select.Popover>
-      </Select>
+      <Button
+        variant="secondary"
+        size="sm"
+        isDisabled={busy}
+        onPress={() => chooseFormat(true)}
+      >
+        Change format ·{" "}
+        {format === "fbx" ? "Skeletal meshes" : "MetaHuman wardrobe"}
+      </Button>
       {canChoose && (
         <AssetCheckbox
           name={`Visible layers only (${visible.length} of ${session.pieces.length})`}
@@ -226,6 +226,51 @@ export function Publish({
         </small>
       </div>
     );
+  if (choosing && layers.length)
+    return (
+      <div className="stack">
+        <p>Choose the format that matches your target rig.</p>
+        {(["native", "fbx"] as const).map((f) => (
+          <Button
+            variant="ghost"
+            key={f}
+            aria-pressed={format === f}
+            className="panelAction format"
+            onPress={() => setFormat(f)}
+          >
+            <span className="tileIcon">
+              {f === "native" ? <Box /> : <Bone />}
+            </span>
+            <span className="grow">
+              <strong>
+                {f === "native"
+                  ? "MetaHuman wardrobe"
+                  : "Skeletal meshes (.fbx)"}
+              </strong>
+              <small>
+                {f === "native"
+                  ? "Resizable outfits in a new Unreal project"
+                  : "Original weights on a shared rig"}
+              </small>
+            </span>
+            {format === f ? <CheckCircle2 /> : <Circle />}
+          </Button>
+        ))}
+        <div className="infoBox">
+          <Info />
+          Unreal recalculates weights for resizable outfits. Choose FBX to
+          preserve the painted weights on this body.
+        </div>
+        <div className="dialogActions">
+          <Button variant="secondary" onPress={close}>
+            Cancel
+          </Button>
+          <Button isDisabled={busy} onPress={() => chooseFormat(false)}>
+            Continue
+          </Button>
+        </div>
+      </div>
+    );
   if (format === "fbx" && layers.length)
     return (
       <div className="stack">
@@ -327,51 +372,39 @@ export function Publish({
       {selector}
       <div className="row between">
         <h3>{session.name}</h3>
-        <Chip size="sm">
+        <Badge size="sm">
           {layers.length} {layers.length === 1 ? "piece" : "pieces"}
-        </Chip>
+        </Badge>
       </div>
       <p>
         Build a separate Unreal project with the character and selected items.
         Your game stays unchanged.
       </p>
       {layers.length > 0 && (
-        <Select fullWidth value={active} onChange={(v) => wear(String(v))}>
-          <Label>Outfit worn on open</Label>
-          <Select.Trigger>
-            <Select.Value />
-            <Select.Indicator />
-          </Select.Trigger>
-          <Select.Popover>
-            <ListBox>
-              <ListBox.Item id="none" textValue="Keep current selection">
-                Keep current selection
-              </ListBox.Item>
-              {visible.length > 1 && !current && (
-                <ListBox.Item id="combined" textValue="Combined outfit">
-                  Visible layers together ({visible.length})
-                  <ListBox.ItemIndicator />
-                </ListBox.Item>
-              )}
-              {outfits.map((o) => (
-                <ListBox.Item
-                  key={"outfit:" + o.name}
-                  id={"outfit:" + o.name}
-                  textValue={o.name}
-                >
-                  Outfit · {o.name} ({o.layers.length}){" "}
-                  <ListBox.ItemIndicator />
-                </ListBox.Item>
-              ))}
-              {layers.map((l, i) => (
-                <ListBox.Item key={l.id} id={l.id} textValue={l.name}>
-                  {i + 1} · {l.name}
-                  <ListBox.ItemIndicator />
-                </ListBox.Item>
-              ))}
-            </ListBox>
-          </Select.Popover>
-        </Select>
+        <Select
+          value={active}
+          onChange={(v) => wear(String(v))}
+          label="Outfit worn on open"
+          items={[
+            { id: "none", label: "Keep current selection" },
+            ...(visible.length > 1 && !current
+              ? [
+                  {
+                    id: "combined",
+                    label: "Visible layers together (" + visible.length + ")",
+                  },
+                ]
+              : []),
+            ...outfits.map((o) => ({
+              id: "outfit:" + o.name,
+              label: "Outfit · " + o.name + " (" + o.layers.length + ")",
+            })),
+            ...layers.map((l, i) => ({
+              id: l.id,
+              label: i + 1 + " · " + l.name,
+            })),
+          ]}
+        />
       )}
       {layers.length > 0 && session.peers.length > 0 && (
         <div className="stack">
@@ -420,7 +453,7 @@ export function Publish({
             <h3>Other characters in this import</h3>
             <Button
               size="sm"
-              variant="tertiary"
+              variant="secondary"
               onPress={() =>
                 share(
                   wearers.length === session.peers.length
@@ -453,26 +486,15 @@ export function Publish({
         </>
       )}
       {options && (
-        <Select fullWidth value={second} onChange={(v) => choose(String(v))}>
-          <Label>Share this wardrobe with another preset</Label>
-          <Select.Trigger>
-            <Select.Value />
-            <Select.Indicator />
-          </Select.Trigger>
-          <Select.Popover>
-            <ListBox>
-              <ListBox.Item id="none" textValue="No additional character">
-                No additional character
-              </ListBox.Item>
-              {options.names.map((n) => (
-                <ListBox.Item key={n} id={n} textValue={n}>
-                  {n}
-                  <ListBox.ItemIndicator />
-                </ListBox.Item>
-              ))}
-            </ListBox>
-          </Select.Popover>
-        </Select>
+        <Select
+          value={second}
+          onChange={(v) => choose(String(v))}
+          label="Share this wardrobe with another preset"
+          items={[
+            { id: "none", label: "No additional character" },
+            ...options.names.map((id) => ({ id, label: id })),
+          ]}
+        />
       )}
       {transfer}
       {outfits.length > 0 && (

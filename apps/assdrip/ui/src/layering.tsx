@@ -1,4 +1,4 @@
-import { Button, Checkbox, Label, Slider } from "@heroui/react";
+import { Button, Checkbox, Slider } from "@assdrip/ui";
 import { ChevronDown, ChevronUp, Layers3 } from "lucide-react";
 import { useState } from "react";
 import type { Action, Layering, Piece } from "./api";
@@ -53,12 +53,7 @@ export function Amount({
           setDraft(undefined);
           if (Number(v) !== value) commit(Number(v));
         }}
-      >
-        <Slider.Track>
-          <Slider.Fill />
-          <Slider.Thumb />
-        </Slider.Track>
-      </Slider>
+      />
     </div>
   );
 }
@@ -76,7 +71,7 @@ export function LayerPanel({
   disabled: boolean;
   run: (action: Action) => void;
 }) {
-  const [expanded, expand] = useState(false);
+  const [expanded, expand] = useState(true);
   const settings = item.layering ?? standard;
   const modified = Object.entries(standard).some(
     ([k, v]) => (settings[k as keyof Layering] ?? false) !== v,
@@ -107,14 +102,9 @@ export function LayerPanel({
         isDisabled={disabled}
         onChange={(v) => change({ [key]: v })}
       >
-        <Checkbox.Content>
-          <Checkbox.Control>
-            <Checkbox.Indicator />
-          </Checkbox.Control>
-          <Label>
-            <span title={hint}>{label}</span>
-          </Label>
-        </Checkbox.Content>
+        <span>
+          <span title={hint}>{label}</span>
+        </span>
       </Checkbox>
     );
   }
@@ -130,7 +120,7 @@ export function LayerPanel({
     <section className="layerPanel">
       <Button
         size="sm"
-        variant="tertiary"
+        variant="secondary"
         aria-expanded={expanded}
         className="layerPanelToggle"
         onPress={() => expand(!expanded)}

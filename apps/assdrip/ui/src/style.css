@@ -1,13 +1,6 @@
-@import "@heroui/styles";
-@import "@fontsource-variable/public-sans";
+@import "@assdrip/ui/fonts.css";
+@import "@assdrip/ui/styles.css";
 @import "./theme.css";
-@source "../node_modules/@heroui/styles/dist";
-
-html.dark {
-  --font-sans: "Public Sans Variable", "Segoe UI", sans-serif;
-  font-family: var(--font-sans);
-  font-size: 15px;
-}
 body {
   margin: 0;
   color: var(--foreground);
@@ -21,15 +14,6 @@ svg.lucide {
   height: 17px;
   stroke-width: 1.75;
   flex-shrink: 0;
-}
-.editor {
-  display: grid;
-  grid-template-columns: clamp(218px, 18vw, 288px) 1fr clamp(260px, 20vw, 320px);
-  grid-template-rows: 62px minmax(0, 1fr) 68px;
-  height: 100dvh;
-  background: var(--background);
-  font-size: 13px;
-  font-weight: 450;
 }
 header,
 .timeline,
@@ -52,21 +36,6 @@ header,
 }
 header {
   border-bottom: 1px solid var(--border);
-}
-.brand {
-  font-size: 18px;
-  letter-spacing: -0.7px;
-  font-weight: 720;
-  gap: 6px;
-  margin-right: 18px;
-}
-.crumb {
-  margin-left: 24px;
-  min-width: 0;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 600;
 }
 .crumb span,
 .crumb svg,
@@ -259,21 +228,8 @@ small {
 .layer.selected {
   background: var(--surface-tertiary);
 }
-.layer .button:hover {
+.layer .py-icon:hover {
   background: #ffffff09;
-}
-.empty {
-  display: flex;
-  text-align: center;
-  align-items: center;
-  flex-direction: column;
-  padding: 22px 10px;
-  gap: 10px;
-}
-.empty svg.lucide {
-  color: var(--muted);
-  width: 32px;
-  height: 32px;
 }
 .stage {
   position: relative;
@@ -291,46 +247,6 @@ small {
   height: 100%;
   display: block;
   outline: none;
-}
-.camera,
-.lighting,
-.viewLabel,
-.overlay,
-.onboard {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-}
-.camera,
-.lighting {
-  top: 16px;
-  gap: 3px;
-  background: #141416ea;
-  box-shadow:
-    0 4px 12px #0002,
-    inset 0 0 0 1px #ffffff12;
-  padding: 5px;
-  border-radius: 16px;
-}
-.lighting {
-  top: 65px;
-  width: 190px;
-  padding: 12px;
-}
-.viewLabel {
-  pointer-events: none;
-  bottom: 15px;
-  font-size: 11px;
-  color: #ddd;
-  white-space: nowrap;
-  text-shadow: 0 1px 4px #0006;
-}
-.overlay {
-  bottom: 42px;
-  width: min(460px, 90%);
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
 }
 .notice {
   background: #1b1b1d;
@@ -356,7 +272,7 @@ small {
   flex: 1;
   min-width: 0;
 }
-.notice > .taskSpinner {
+.notice > .py-spinner {
   flex: 0 0 16px;
   width: 16px;
   height: 16px;
@@ -374,11 +290,6 @@ small {
   min-width: 0;
   padding-inline: 3px;
   gap: 4px;
-}
-@media (max-width: 1350px) {
-  .placeModes svg.lucide {
-    display: none;
-  }
 }
 .placeModes svg.lucide {
   width: 14px;
@@ -419,7 +330,7 @@ small {
 .axis {
   position: relative;
 }
-.axis .label {
+.axis > span {
   position: absolute;
   left: 9px;
   top: 8px;
@@ -470,13 +381,6 @@ small {
   width: 100%;
   gap: 0;
 }
-.range .slider__track {
-  height: 4px;
-}
-.range .slider__thumb {
-  width: 13px;
-  height: 13px;
-}
 .counter {
   min-width: 66px;
   color: var(--foreground);
@@ -503,17 +407,7 @@ small {
 .timeline > small:last-child {
   min-width: 68px;
 }
-.dialog {
-  font-size: 14px;
-  background: var(--surface);
-  border: 1px solid var(--border);
-}
-.dialog .stack,
-.dialog .modal__body {
-  gap: 14px;
-}
-.projectInfo,
-.onboard {
+.projectInfo {
   padding: 16px;
   background: var(--surface-secondary);
   border-radius: var(--radius);
@@ -563,8 +457,7 @@ small {
 .projectInfo small {
   overflow-wrap: anywhere;
 }
-.assetCheckbox,
-.assetCheckbox [data-slot="checkbox-content"] {
+.assetCheckbox {
   width: 100%;
   min-width: 0;
 }
@@ -579,25 +472,6 @@ small {
   color: var(--muted);
   font-size: 11px;
   line-height: 1.4;
-}
-.onboard {
-  top: 44%;
-  max-width: 440px;
-  width: 90%;
-  transform: translate(-50%, -50%);
-  padding: 32px;
-}
-.onboard h1 {
-  font-size: 23px;
-  font-weight: 650;
-  letter-spacing: -0.05em;
-}
-.onboard > .row {
-  justify-content: center;
-  margin-top: 12px;
-}
-.onboard p {
-  margin: 8px 0 22px;
 }
 .results {
   max-height: 260px;
@@ -686,15 +560,6 @@ small {
   flex: 1;
 }
 
-.dialog:has(.bodyEditor) {
-  max-width: 1020px;
-}
-.bodyEditor {
-  display: grid;
-  grid-template-columns: minmax(230px, 1fr) minmax(445px, 1.15fr);
-  gap: 22px;
-  min-height: 0;
-}
 .bodyStage {
   position: relative;
   min-width: 0;
@@ -746,24 +611,6 @@ small {
   color: #ddd;
   text-shadow: 0 1px 5px #000;
 }
-.bodyForm,
-.dimensions {
-  display: flex;
-  flex-direction: column;
-  gap: 12px;
-  min-height: 0;
-}
-.bodyForm {
-  height: clamp(355px, calc(100dvh - 200px), 665px);
-}
-.bodyForm > * {
-  flex-shrink: 0;
-}
-.bodyForm .dimensions {
-  overflow-y: auto;
-  padding-right: 6px;
-  flex: auto;
-}
 .dimensions p {
   margin: 0;
   color: var(--muted);
@@ -783,28 +630,12 @@ small {
   min-width: 0;
   flex: 1;
 }
-.measure .label {
+.measure label {
   font-size: 12px;
 }
 .measure .range {
   padding-inline: 6px;
 }
-.bodyMeasures:has(.measure) {
-  align-items: end;
-  row-gap: 16px;
-}
-@media (max-height: 720px) {
-  .camera {
-    left: auto;
-    right: 10px;
-    transform: none;
-    top: 8px;
-  }
-  .bodyForm {
-    gap: 7px;
-  }
-}
-
 .findings > svg {
   background: var(--background);
   width: 100%;
@@ -816,13 +647,6 @@ small {
   margin-top: 12px;
 }
 
-.editor.setup.withLayers {
-  grid-template-columns: clamp(222px, 19vw, 286px) minmax(0, 1fr) clamp(
-      322px,
-      25vw,
-      390px
-    );
-}
 .layer[data-layer] {
   user-select: none;
   touch-action: none;
@@ -843,38 +667,6 @@ small {
 .right .brushPanel {
   padding: 0 14px 14px;
   gap: 8px;
-}
-.brushHeader {
-  display: grid;
-  gap: 7px;
-  z-index: 4;
-  position: sticky;
-  top: 0;
-  margin: 0 -14px 3px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--border);
-  background: var(--surface);
-}
-.brushHeader h3 span {
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  padding-inline: 5px;
-}
-.brushView button:first-child {
-  flex: 1;
-}
-.brushView button:last-child {
-  flex: 2;
-}
-.brushModes {
-  margin-bottom: 2px;
-}
-.brushModes,
-.brushView {
-  border-radius: var(--radius);
-  padding: 3px;
-  background: var(--background);
 }
 .brushModes button,
 .brushView button,
@@ -913,19 +705,6 @@ small {
 .physicsControls .row {
   gap: 4px;
 }
-.brushHistory {
-  gap: 4px;
-}
-.brushHistory button {
-  flex: 1;
-  padding-inline: 5px;
-  font-size: 12px;
-  gap: 4px;
-}
-.editor.setup {
-  grid-template-columns: minmax(0, 1fr) clamp(322px, 25vw, 390px);
-  grid-template-rows: 56px minmax(0, 1fr) 72px;
-}
 .setup header strong,
 .fitting h3 {
   overflow: hidden;
@@ -941,57 +720,6 @@ small {
     #202329 100%
   );
 }
-.setupSteps {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  grid-column: 1/-1;
-  background: var(--surface);
-  border-top: 1px solid var(--border);
-  padding: 0 18px;
-  gap: 14px;
-}
-.setupSteps ol,
-.setupSteps li {
-  display: flex;
-  align-items: center;
-  gap: 9px;
-}
-.setupSteps li {
-  font-size: 13px;
-  font-weight: 600;
-  color: var(--muted);
-}
-.setupSteps li + li:before {
-  content: "";
-  height: 1px;
-  width: clamp(8px, 3vw, 60px);
-  background: var(--border);
-}
-.setupSteps li span {
-  width: 24px;
-  height: 24px;
-  display: grid;
-  place-items: center;
-  border: 1px solid var(--border);
-  border-radius: 50%;
-  font-size: 12px;
-}
-.setupSteps [aria-current="step"] {
-  color: var(--foreground);
-}
-.setupSteps [aria-current="step"] span {
-  background: var(--accent);
-  color: var(--accent-foreground);
-}
-.setupSteps .done span {
-  color: var(--success);
-}
-.fitting .eyebrow {
-  letter-spacing: 0.13em;
-  font-weight: 650;
-  font-size: 10px;
-}
 .fitting .section {
   gap: 14px;
   padding: 20px;
@@ -1003,57 +731,6 @@ small {
 .fitting .section p {
   line-height: 1.55;
   font-size: 13px;
-}
-.materialSlot,
-.areaGrid {
-  display: grid;
-  align-items: center;
-  gap: 12px;
-  grid-template-columns: 32px minmax(0, 1fr);
-}
-.materialSlot i {
-  height: 32px;
-  border-radius: 8px;
-}
-.materialSlot strong,
-.materialSlot small {
-  display: block;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  overflow: hidden;
-}
-.areaGrid {
-  grid-template-columns: minmax(0, 1fr) minmax(162px, 1.4fr);
-  gap: 12px;
-  background: linear-gradient(110deg, #1a1d22, transparent 52%);
-  border-radius: 12px;
-}
-.areaChoices {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 6px;
-}
-.areaChoices button {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-  min-width: 0;
-  width: 100%;
-  font-size: 11px;
-  height: clamp(46px, 6.4vh, 68px);
-  padding: 4px;
-  border-radius: 9px;
-  border: 1px solid #ffffff0f;
-  background: #222327;
-  color: #c3c6ce;
-}
-.areaChoices button[aria-pressed="true"] {
-  border-color: #8bbffe;
-  color: #bfdaff;
-  background: #203857;
-}
-.areaChoices button:hover {
-  background: #313e51;
 }
 .areas {
   width: 100%;
@@ -1072,30 +749,6 @@ small {
   fill: #e2ecff;
   outline: none;
 }
-@media (max-height: 810px) {
-  .fitting .section {
-    padding: 13px 17px;
-    gap: 9px;
-  }
-  .areaChoices {
-    gap: 3px;
-  }
-  .areas {
-    max-height: 310px;
-  }
-  .fitting h2 {
-    font-size: 18px;
-  }
-}
-@media (max-width: 940px) {
-  .setupSteps li:not([aria-current]) {
-    display: none;
-  }
-  .setupSteps li:before {
-    display: none;
-  }
-}
-
 .layeringHint {
   display: flex;
   flex-direction: column;
@@ -1167,21 +820,6 @@ small {
   font-size: 11px;
 }
 
-.sculptTools {
-  display: grid;
-  grid-template-columns: repeat(6, minmax(0, 1fr));
-  gap: 5px;
-}
-.sculptTools button {
-  grid-column: span 2;
-  height: 56px;
-  width: 100%;
-  border-radius: 11px;
-  flex-direction: column;
-  gap: 4px;
-  padding: 4px 1px;
-  font-size: 12px;
-}
 .copyPreview {
   margin-bottom: 12px;
   display: flex;
@@ -1240,22 +878,6 @@ small {
 .copyPreview svg {
   flex-shrink: 0;
 }
-.sculptTools button:nth-child(n + 4) {
-  grid-column: span 3;
-  height: 36px;
-  flex-direction: row;
-  gap: 7px;
-}
-.sculptTools svg.lucide {
-  width: 20px;
-  height: 20px;
-}
-.taskSpinner {
-  flex: 0 0 16px;
-  width: 16px;
-  height: 16px;
-}
-
 .fitEase {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));

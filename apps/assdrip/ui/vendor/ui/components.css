@@ -1,0 +1,1289 @@
+/* Extensions to the Figma token sheet. Parent and portal surfaces use the same theme. */
+.py-ui {
+  box-sizing: border-box;
+  --py-control-shadow: 0 1px 2px #1018280d;
+  --py-float-shadow: 0 12px 16px -4px #1018281f, 0 24px 48px -12px #10182838;
+}
+.py-ui :where(button, a, label, input, textarea, div, span, article) {
+  min-width: 0;
+}
+.py-ui :where(button, a, [role="button"]) {
+  text-transform: none;
+  letter-spacing: normal;
+}
+.py-ui :where(button) {
+  margin: 0;
+}
+.py-ui :where(strong, b, .py-label, label) {
+  font-weight: 500;
+}
+.py-ui :where(svg.lucide) {
+  flex-shrink: 0;
+}
+.py-ui svg.lucide[width="16"] {
+  width: 16px;
+  height: 16px;
+}
+.py-ui svg.lucide[stroke-width="1.8"] {
+  stroke-width: 1.8;
+}
+.py-ui :where([data-disabled], button:disabled) {
+  cursor: default;
+}
+.py-ui :where(.py-stack, .py-grow, .py-banner, .py-decision, .py-chat) {
+  overflow-wrap: anywhere;
+}
+.py-text {
+  margin: 0;
+}
+.py-editorial-inter-specimen,
+.py-editorial-mono-specimen {
+  font: 500 56px/60px var(--assdrip-sans);
+  letter-spacing: -1.6px;
+}
+.py-editorial-mono-specimen {
+  font-family: var(--assdrip-mono);
+  font-weight: 400;
+}
+.py-muted {
+  color: var(--py-text-secondary);
+}
+.py-line,
+.py-between,
+.py-stack {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.py-between {
+  justify-content: space-between;
+}
+.py-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 3px;
+}
+.py-grow {
+  flex: 1;
+  min-width: 0;
+}
+.py-clip {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  display: block;
+}
+.py-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.py-ui
+  :is(
+    .py-button,
+    .py-icon,
+    .py-chip,
+    .py-nav,
+    .py-menu-item,
+    .py-tab,
+    .py-option,
+    .py-shortcut,
+    .py-reference,
+    .py-review-request,
+    .py-tile,
+    .py-collection-body
+  ):is([data-focus-visible], :focus-visible),
+.py-choice[data-focus-visible] :is(.py-check, .py-dot, .py-switch),
+.py-thumb[data-focus-visible] {
+  outline: 1.5px solid var(--py-line-focus);
+  outline-offset: 2px;
+}
+.py-ui
+  :is(.py-button, .py-icon):is(
+    [data-disabled],
+    [data-pending],
+    [aria-disabled="true"]
+  ) {
+  pointer-events: none;
+}
+.py-ui [data-pending] {
+  cursor: progress;
+}
+.py-ui .py-button:not([data-kind="primary"], [data-kind="ghost"]) {
+  padding-inline: 13px;
+}
+.py-ui
+  .py-button[data-size="s"]:not([data-kind="primary"], [data-kind="ghost"]) {
+  padding-inline: 11px;
+}
+.py-ui
+  .py-button[data-size="l"]:not([data-kind="primary"], [data-kind="ghost"]) {
+  padding-inline: 17px;
+}
+.py-ui .py-button[data-kind="danger"]:not(:disabled):hover {
+  background: var(--py-tint-error);
+}
+.py-ui .py-icon[data-kind="secondary"]:not(:disabled):hover {
+  background: var(--py-surface-hover);
+  box-shadow: inset 0 0 0 1px var(--py-line-strong);
+}
+.py-ui .py-icon[aria-pressed="true"]:not([data-kind="primary"]) {
+  background: var(--py-surface-active);
+}
+.py-spinner {
+  display: inline-flex;
+  animation: ad-spin 0.9s linear infinite;
+}
+@keyframes ad-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.py-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 24px;
+  cursor: pointer;
+}
+.py-link[data-disabled],
+a.py-button[data-disabled],
+.py-control[data-disabled],
+.py-choice[data-disabled],
+.py-range[data-disabled],
+.py-ui
+  [data-disabled]:is(.py-menu-item, .py-reference, .py-option, .py-search) {
+  opacity: 0.46;
+  cursor: default;
+}
+.py-link[data-pressed] {
+  color: var(--py-text-secondary);
+}
+/* Keep the original swatches. Small text on a tinted badge needs one darker step. */
+.py-ui {
+  --py-badge-success: var(--py-status-success);
+  --py-badge-warning: var(--py-status-warning);
+}
+.py-ui[data-theme="light"] {
+  --py-badge-success: var(--assdrip-raw-light-green-800);
+  --py-badge-warning: var(--assdrip-raw-light-amber-800);
+}
+.py-ui .py-badge[data-tone="success"] {
+  color: var(--py-badge-success);
+}
+.py-ui .py-badge[data-tone="warning"] {
+  color: var(--py-badge-warning);
+}
+.py-ui .py-badge {
+  white-space: nowrap;
+}
+.py-badge[data-size="md"] {
+  min-height: 24px;
+  padding-inline: 12px;
+}
+.py-progress,
+.py-range-base {
+  display: block;
+  width: 100%;
+  height: 4px;
+  background: var(--py-line-control);
+  border-radius: 8px;
+  overflow: hidden;
+}
+.py-progress span,
+.py-range-base span {
+  display: block;
+  height: 100%;
+  border-radius: inherit;
+  background: var(--py-action-solid);
+}
+.py-progress[data-indeterminate] span {
+  animation: ad-progress 1.4s ease-in-out infinite alternate;
+}
+@keyframes ad-progress {
+  to {
+    transform: translateX(185%);
+  }
+}
+.py-control {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: start;
+}
+.py-control [data-slot="label"],
+.py-control label {
+  font-weight: 500;
+}
+.py-helper {
+  font: 400 13px/20px var(--assdrip-sans);
+  color: var(--py-text-secondary);
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+.py-helper[data-tone="error"],
+.py-upload [role="alert"] {
+  color: var(--py-status-error);
+}
+.py-helper[data-tone="success"] {
+  color: var(--py-status-success);
+}
+.py-ui .py-field {
+  box-shadow: var(--py-control-shadow);
+}
+.py-ui .py-field > input {
+  appearance: none;
+  line-height: 20px;
+  box-shadow: none;
+  width: 100%;
+  height: 20px;
+}
+.py-field:has(button),
+.py-select-trigger {
+  padding-block: 3px;
+}
+.py-field:has(button) > .py-icon {
+  margin-inline-end: -6px;
+}
+.py-field:not(:disabled, [data-disabled], :has(> input:disabled)):hover,
+.py-textarea:not(:has(> textarea:disabled)):hover {
+  border-color: var(--py-line-strong);
+}
+.py-ui .py-control[data-invalid] :is(.py-field, .py-textarea) {
+  border-color: var(--py-status-error);
+}
+.py-control .py-textarea {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  resize: none;
+}
+.py-ui :is(.py-textarea, .py-brief) > textarea {
+  display: block;
+  flex: 1;
+  min-height: 48px;
+  resize: vertical;
+  appearance: none;
+  width: 100%;
+  font: 400 14px/20px var(--assdrip-sans);
+  margin: 0;
+  border: 0;
+  background: transparent;
+  padding: 0;
+}
+.py-textarea textarea::placeholder,
+.py-brief textarea::placeholder,
+.py-composer input::placeholder {
+  color: var(--py-text-secondary);
+}
+.py-counter {
+  margin-inline-start: auto;
+  color: var(--py-text-secondary);
+  font: 500 12px/16px var(--assdrip-sans);
+}
+.py-select-trigger {
+  justify-content: space-between;
+  text-align: start;
+  cursor: pointer;
+}
+.py-select-trigger [data-placeholder] {
+  color: var(--py-text-secondary);
+}
+.py-field:has(input[readonly]) > input {
+  font-family: var(--assdrip-mono);
+  font-size: 13px;
+}
+.py-search input::-webkit-search-cancel-button {
+  display: none;
+}
+.py-search[data-empty] button,
+.py-search:not([data-empty]) kbd {
+  display: none;
+}
+.py-compact-search {
+  width: min(256px, 100%);
+  height: 32px;
+  min-height: 32px;
+  border-radius: 10px;
+  padding: 0 10px;
+  background: var(--py-surface-hover);
+}
+.py-compact-search > .py-icon,
+.py-chip-wrap > .py-icon {
+  width: 24px;
+  height: 24px;
+  min-height: 24px;
+}
+.py-ui kbd {
+  font: 500 11px/14px var(--assdrip-sans);
+  color: var(--py-text-secondary);
+}
+.py-radio-group {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.py-radio-group[data-orientation="horizontal"] {
+  flex-direction: row;
+  align-items: center;
+  gap: 18px;
+}
+.py-choice {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+  min-height: 20px;
+}
+.py-dot,
+.py-check {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  background: transparent;
+  color: var(--py-text-inverse);
+  border: 1px solid var(--py-line-strong);
+  border-radius: 6px;
+}
+.py-dot {
+  border-radius: 50%;
+}
+.py-choice[data-hovered] :is(.py-dot, .py-check) {
+  border-color: var(--py-text-secondary);
+}
+.py-choice:is([data-selected], [data-indeterminate]) :is(.py-dot, .py-check),
+.py-choice[data-selected] .py-switch {
+  background: var(--py-action-solid);
+  border-color: var(--py-action-solid);
+}
+.py-choice[data-selected] .py-dot:before {
+  content: "";
+  border-radius: 50%;
+  background: var(--py-text-inverse);
+  width: 10px;
+  height: 10px;
+}
+.py-choice[data-selected] .py-switch:before {
+  transform: translateX(16px);
+  background: var(--py-text-inverse);
+}
+.py-choice:dir(rtl)[data-selected] .py-switch:before {
+  transform: translateX(-16px);
+}
+.py-choice[data-disabled] .py-switch {
+  cursor: default;
+}
+.py-range {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.py-range-track {
+  position: relative;
+  height: 20px;
+  width: calc(100% - 14px);
+  margin-inline: 7px;
+  touch-action: none;
+}
+.py-range-base {
+  position: absolute;
+  top: 8px;
+  left: 0;
+}
+.py-thumb {
+  width: 14px;
+  height: 14px;
+  top: 50%;
+  border-radius: 50%;
+  background: var(--py-action-solid);
+  box-shadow: var(--py-control-shadow);
+}
+.py-chip-wrap {
+  display: inline-flex;
+  align-items: center;
+  position: relative;
+}
+.py-chip-wrap[data-kind="tag"] .py-chip {
+  min-height: 26px;
+  font-size: 13px;
+  border-radius: 8px;
+  padding-inline: 8px;
+}
+.py-chip-wrap:has(> .py-icon) .py-chip {
+  padding-inline-end: 30px;
+}
+.py-chip-wrap > .py-icon {
+  position: absolute;
+  inset-inline-end: 3px;
+}
+.py-chip-wrap:has([aria-pressed="true"]) > .py-icon {
+  color: var(--py-text-inverse);
+}
+.py-option {
+  padding: 0 10px;
+  background: none;
+  color: var(--py-text-secondary);
+  border: 1px solid transparent;
+  border-radius: 7px;
+  min-height: 28px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.py-option[aria-pressed="true"] {
+  background: var(--py-surface-canvas);
+  border-color: var(--py-line-default);
+  color: var(--py-text-primary);
+}
+.py-option:not(:disabled):hover {
+  color: var(--py-text-primary);
+}
+.py-ui .py-nav,
+.py-ui .py-menu-item {
+  text-align: start;
+}
+.py-ui .py-rail {
+  flex: none;
+  overflow: auto;
+  max-height: 100%;
+}
+.py-rail nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.py-nav[aria-current="page"] {
+  font-weight: 500;
+}
+.py-workspace,
+.py-rail-footer {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  min-height: 36px;
+  padding: 0 8px;
+  margin-block: 0 8px;
+  font: 500 16px/24px var(--assdrip-sans);
+}
+.py-rail-footer {
+  margin-top: auto;
+  margin-bottom: 0;
+  font: 500 14px/20px var(--assdrip-sans);
+}
+.py-crumb,
+.py-crumb span,
+.py-pages,
+.py-pages > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.py-crumb {
+  min-height: 32px;
+  color: var(--py-text-secondary);
+  font: 500 13px/20px var(--assdrip-sans);
+}
+.py-crumb [aria-current] {
+  color: var(--py-text-primary);
+}
+.py-crumb :is(a, button) {
+  border: 0;
+  padding: 0;
+  color: inherit;
+  background: none;
+  text-decoration: underline transparent;
+  text-underline-offset: 3px;
+}
+.py-crumb :is(a, button:not(:disabled)):hover {
+  text-decoration-color: currentColor;
+  cursor: pointer;
+}
+.py-pages,
+.py-pages > span {
+  gap: 4px;
+}
+.py-pages .py-button[data-size] {
+  min-width: 32px;
+  padding: 0 6px;
+}
+.py-topbar {
+  gap: 12px;
+  min-width: 0;
+}
+.py-topbar > .py-line:last-child {
+  justify-content: flex-end;
+}
+.py-topbar > .py-search {
+  flex: 0 1 256px;
+}
+.py-tab-list,
+.py-segmented {
+  display: flex;
+  max-width: 100%;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+.py-tab,
+.py-option {
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.py-ui .py-tab[data-focus-visible] {
+  outline-offset: -2px;
+}
+.py-tab-panel {
+  padding-block-start: 14px;
+}
+.py-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  max-height: inherit;
+  overflow: auto;
+  outline: none;
+}
+.py-ui.py-popover {
+  z-index: 1100;
+  max-width: calc(100vw - 24px);
+  max-height: min(350px, 60vh);
+  background: var(--py-surface-menu);
+  border: 1px solid var(--py-line-default);
+  color: var(--py-text-primary);
+}
+.py-ui.py-select-pop {
+  width: var(--trigger-width, auto);
+  min-width: 120px;
+}
+.py-menu-pop {
+  width: 272px;
+}
+.py-ui .py-menu-item {
+  flex-shrink: 0;
+  gap: 10px;
+  cursor: pointer;
+  border-radius: 8px;
+  padding: 0 10px;
+  font-weight: 400;
+}
+.py-ui .py-menu-item:is([data-focused], [data-current], [data-selected]) {
+  background: var(--py-surface-active);
+  outline: 0;
+}
+.py-menu-item[data-danger] {
+  color: var(--py-status-error);
+}
+.py-tip.py-ui {
+  border-radius: 8px;
+  background: var(--py-surface-menu);
+  border: 1px solid var(--py-line-control);
+  padding: 6px 10px;
+  max-width: 280px;
+  font: 500 12px/16px var(--assdrip-sans);
+  box-shadow: var(--py-control-shadow);
+  z-index: 1150;
+}
+.py-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 15px 16px;
+  border: 1px solid var(--py-line-default);
+  border-radius: 12px;
+  min-height: 76px;
+  background: var(--py-feedback-bg);
+}
+.py-banner strong {
+  display: block;
+  margin-bottom: 4px;
+}
+.py-banner .py-icon,
+.py-toast .py-icon {
+  margin-block: -6px;
+}
+.py-banner .py-grow > div {
+  color: var(--py-text-secondary);
+}
+.py-ui [data-tone="info"] {
+  --py-feedback: var(--py-status-info);
+  --py-feedback-bg: var(--py-tint-info);
+}
+.py-ui [data-tone="warning"] {
+  --py-feedback: var(--py-status-warning);
+  --py-feedback-bg: var(--py-tint-warning);
+}
+.py-ui [data-tone="success"] {
+  --py-feedback: var(--py-status-success);
+  --py-feedback-bg: var(--py-tint-success);
+}
+.py-ui [data-tone="error"] {
+  --py-feedback: var(--py-status-error);
+  --py-feedback-bg: var(--py-tint-error);
+}
+.py-ui :is(.py-banner, .py-toast) > svg {
+  color: var(--py-feedback);
+  width: 20px;
+  height: 20px;
+}
+.py-backdrop {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: #0009;
+  z-index: 1000;
+}
+.py-dialog.py-ui {
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+  box-shadow: var(--py-float-shadow);
+}
+.py-dialog-body {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  outline: none;
+}
+.py-dialog-body h2 {
+  margin: 0;
+}
+.py-dialog-footer {
+  display: flex;
+  gap: 8px;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+}
+.py-feature-dialog,
+.py-command {
+  width: min(512px, 100%);
+}
+.py-feature-dialog .py-mesh {
+  height: 164px;
+  aspect-ratio: auto;
+}
+.py-options {
+  margin-top: 12px;
+  max-height: 45vh;
+  overflow: auto;
+}
+.py-ui .py-tile,
+.py-ui .py-collection-body,
+.py-ui .py-review-request,
+.py-ui .py-shortcut {
+  background: none;
+  color: inherit;
+  text-align: start;
+  padding: 0;
+  border: 0;
+  cursor: pointer;
+}
+.py-tile,
+.py-collection-body {
+  display: flex;
+  width: 100%;
+  flex-direction: column;
+  gap: 14px;
+  border-radius: 12px;
+}
+.py-tile {
+  max-width: 272px;
+  gap: 10px;
+}
+.py-tile > .py-mesh,
+.py-collection-body > .py-mesh {
+  width: 100%;
+}
+.py-tile .py-mesh {
+  border-radius: 16px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .py-tile .py-mesh,
+  button.py-collection-body .py-mesh {
+    transition: filter var(--assdrip-motion-surface) ease-out;
+  }
+  .py-collection:has(> button.py-collection-body) {
+    transition: border-color var(--assdrip-motion-surface) ease-out;
+  }
+  .py-shortcut::before {
+    transition: background-color var(--assdrip-motion-control) ease-out;
+  }
+}
+.py-collection:has(> button.py-collection-body[data-hovered]) {
+  border-color: var(--py-line-strong);
+}
+.py-ui div.py-collection-body {
+  cursor: default;
+}
+.py-tile[data-hovered] .py-mesh,
+.py-collection-body[data-hovered] .py-mesh {
+  filter: brightness(1.12);
+}
+.py-shortcut {
+  position: relative;
+  isolation: isolate;
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  width: 88px;
+  gap: 8px;
+  min-height: 70px;
+  border-radius: 14px;
+}
+/* Extend the highlight above and below the 88 × 70 content without moving siblings. */
+.py-shortcut::before {
+  content: "";
+  position: absolute;
+  inset: -6px 0;
+  border-radius: inherit;
+  pointer-events: none;
+  z-index: -1;
+}
+.py-shortcut[data-hovered]::before {
+  background-color: var(--py-surface-hover);
+}
+.py-shortcut[data-pressed]::before {
+  background-color: var(--py-surface-active);
+}
+.py-ui .py-shortcut:is(:focus-visible, [data-focus-visible]) {
+  outline: none;
+}
+.py-ui .py-shortcut:is(:focus-visible, [data-focus-visible])::before {
+  outline: 1.5px solid var(--py-line-focus);
+  outline-offset: 2px;
+}
+.py-shortcut span:first-child,
+.py-well,
+.py-initials,
+.py-cover-symbol {
+  display: inline-grid;
+  place-items: center;
+  flex: none;
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  background: var(--py-surface-hover);
+}
+.py-shortcut span:first-child {
+  width: 42px;
+  height: 42px;
+  border-radius: 14px;
+  background-color: var(--py-surface-raised);
+}
+.py-shortcut span:last-child {
+  max-width: 100%;
+  font-size: 13px;
+}
+.py-shortcut[data-hovered] span:first-child {
+  background: var(--py-surface-active);
+}
+.py-shortcut[data-pressed] span:first-child {
+  background: var(--py-surface-pressed);
+}
+.py-shortcut span > svg,
+.py-well > svg {
+  width: 20px !important;
+  height: 20px !important;
+}
+.py-collection {
+  position: relative;
+}
+.py-collection .py-mesh {
+  padding: 14px;
+}
+.py-collection .py-stack {
+  width: 100%;
+  padding-inline-end: 38px;
+}
+.py-cover-symbol {
+  background: #0009;
+  width: 32px;
+  height: 32px;
+}
+.py-collection-actions {
+  position: absolute;
+  inset-inline-end: 12px;
+  bottom: 18px;
+}
+.py-mobile-composer {
+  flex-wrap: wrap;
+  align-content: start;
+  padding: 0 10px 8px;
+  border-radius: 26px;
+  min-height: 106px;
+  row-gap: 0;
+}
+.py-mobile-composer input {
+  order: -1;
+  flex: 0 0 100%;
+  height: 54px;
+  padding: 15px 6px;
+}
+.py-mobile-composer .py-icon:last-child {
+  margin-inline-start: auto;
+}
+.py-brief {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  width: min(700px, 100%);
+  min-height: 166px;
+  background: var(--py-surface-raised);
+  border-radius: 16px;
+  padding: 12px;
+  border: 1px solid var(--py-line-control);
+}
+.py-brief .py-segmented {
+  background: var(--py-surface-active);
+}
+.py-brief > .py-between,
+.py-brief .py-line {
+  flex-wrap: wrap;
+}
+.py-task,
+.py-review-bar,
+.py-review-request,
+.py-member,
+.py-reviewer,
+.py-setting,
+.py-request,
+.py-file-row {
+  font: 400 13px/20px var(--assdrip-sans);
+  align-items: center;
+  flex-wrap: wrap;
+}
+.py-task,
+.py-review-request,
+.py-member,
+.py-reviewer,
+.py-setting,
+.py-request {
+  display: flex;
+  gap: 14px;
+  width: 100%;
+}
+.py-task-state {
+  width: 108px;
+}
+.py-owner {
+  width: 116px;
+}
+.py-task .py-line {
+  min-width: 80px;
+}
+.py-ui .py-task .py-grow,
+.py-ui .py-request .py-grow,
+.py-ui .py-file-row .py-grow,
+.py-ui .py-member .py-grow,
+.py-ui .py-review-bar .py-grow,
+.py-ui .py-reviewer .py-grow,
+.py-ui .py-review-request .py-grow {
+  min-width: min(100%, 140px);
+}
+.py-task .py-label,
+.py-review-bar strong,
+.py-member strong,
+.py-reviewer strong,
+.py-review-request strong,
+.py-file-row strong {
+  font: 500 14px/20px var(--assdrip-sans);
+}
+.py-task[data-state="done"] .py-label {
+  color: var(--py-text-secondary);
+}
+.py-decision .py-line,
+.py-chat .py-between {
+  font-size: 13px;
+}
+.py-initials {
+  width: 28px;
+  height: 28px;
+  font-size: 12px;
+  border-radius: 50%;
+  background: var(--py-surface-active);
+}
+.py-review-bar {
+  padding-block: 12px;
+}
+.py-chat {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 384px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: var(--py-surface-hover);
+}
+.py-reviewer {
+  border: 1px solid var(--py-line-default);
+  padding: 10px 14px;
+  background: var(--py-surface-rail);
+  border-radius: 12px;
+  min-height: 72px;
+}
+.py-reviewer .py-mark {
+  width: 40px;
+  height: 40px;
+  border-radius: 12px;
+}
+.py-ui .py-review-request,
+.py-member {
+  min-height: 60px;
+  padding: 8px 12px;
+  border-radius: 10px;
+}
+.py-member .py-initials,
+.py-review-request .py-well {
+  width: 36px;
+  height: 36px;
+}
+.py-ui .py-review-request:is(:hover, [data-hovered]),
+.py-member:hover,
+.py-file-row[data-selected] {
+  background: var(--py-surface-hover);
+}
+.py-file-row {
+  padding-block: 6px;
+  gap: 12px;
+  color: var(--py-text-secondary);
+}
+.py-ui .py-file-row .py-file-title,
+.py-file-row strong {
+  color: var(--py-text-primary);
+  justify-content: flex-start;
+  padding-inline: 0;
+  text-align: start;
+}
+.py-file-row > .py-mesh {
+  width: 36px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 8px;
+  aspect-ratio: 1;
+  box-shadow: inset 0 0 0 36px #0005;
+}
+.py-row-actions {
+  display: flex;
+  gap: 4px;
+  width: 68px;
+  justify-content: flex-end;
+}
+.py-edited {
+  width: 124px;
+}
+.py-access {
+  width: 92px;
+}
+.py-file-row.py-table-header {
+  min-height: 36px;
+  padding-block: 2px;
+  border-bottom: 1px solid var(--py-line-default);
+  border-radius: 0;
+}
+.py-request {
+  min-height: 48px;
+  padding: 6px 12px;
+  border-bottom: 1px solid var(--py-line-default);
+}
+.py-request time,
+.py-request .py-muted {
+  min-width: 72px;
+}
+.py-ui .py-filter {
+  flex-wrap: wrap;
+}
+.py-filter .py-search {
+  flex: 1;
+  min-width: min(180px, 100%);
+}
+.py-bars {
+  display: flex;
+  align-items: flex-end;
+  gap: 10px;
+  height: 60px;
+}
+.py-bars span {
+  flex: 1;
+  background: var(--py-line-strong);
+  border-radius: 5px;
+}
+.py-bars span:last-child {
+  background: var(--py-text-primary);
+}
+.py-metric {
+  min-height: 210px;
+}
+.py-code {
+  background: var(--py-surface-rail);
+  border-radius: 16px;
+  border: 1px solid var(--py-line-default);
+  overflow: hidden;
+}
+.py-code > .py-between {
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--py-line-default);
+}
+.py-code pre {
+  overflow: auto;
+  padding: 16px;
+  margin: 0;
+}
+.py-code code {
+  font: inherit;
+}
+.py-empty,
+.py-upload,
+.py-reference {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  padding: 24px;
+}
+.py-empty {
+  min-height: 228px;
+}
+.py-empty .py-well {
+  width: 48px;
+  height: 48px;
+  border-radius: 14px;
+}
+.py-loading {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 64px;
+  padding: 12px;
+}
+.py-loading span {
+  display: block;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  background: var(--py-surface-active);
+  animation: ad-pulse 2s infinite alternate;
+}
+.py-loading > span:last-child {
+  width: 32px;
+  height: 32px;
+  border-radius: 100%;
+}
+.py-loading div span {
+  height: 10px;
+  width: 66%;
+}
+.py-loading div span + span {
+  margin-top: 8px;
+  width: 40%;
+}
+@keyframes ad-pulse {
+  to {
+    opacity: 0.38;
+  }
+}
+.py-upload,
+.py-reference {
+  border: 1px dashed var(--py-line-strong);
+  border-radius: 16px;
+}
+.py-upload {
+  min-height: 184px;
+}
+.py-upload .py-progress {
+  max-width: 256px;
+}
+.py-upload[data-drag],
+.py-reference[data-hovered] {
+  background: var(--py-surface-hover);
+  border-color: var(--py-text-primary);
+}
+.py-upload[data-error],
+.py-reference[data-state="error"] {
+  border-color: var(--py-status-error);
+}
+.py-settings {
+  display: flex;
+  flex-direction: column;
+  gap: 20px;
+  max-width: 448px;
+  border: 1px solid var(--py-line-default);
+  border-radius: 16px;
+  padding: 20px;
+}
+.py-settings > .py-between:last-child {
+  padding-top: 16px;
+  border-top: 1px solid var(--py-line-default);
+}
+.py-reference {
+  position: relative;
+  cursor: pointer;
+  isolation: isolate;
+  width: 100%;
+  min-height: 128px;
+  background: transparent;
+  color: var(--py-text-secondary);
+  overflow: hidden;
+  padding: 10px;
+}
+.py-reference[data-state="filled"] {
+  color: white;
+  border-color: transparent;
+  background: #0004;
+}
+.py-reference .py-mesh {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  aspect-ratio: auto;
+  filter: brightness(0.7);
+}
+.py-reference[data-state="error"] svg {
+  color: var(--py-status-error);
+}
+.py-example {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.py-example .py-mesh {
+  display: grid;
+  place-items: center;
+}
+.py-example .py-mesh svg {
+  background: #0009;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  padding: 10px;
+}
+.py-template {
+  max-width: 400px;
+  gap: 20px;
+}
+.py-setting {
+  min-height: 76px;
+  padding: 14px 0;
+  border-bottom: 1px solid var(--py-line-default);
+  font-size: 14px;
+}
+.py-setting .py-control {
+  width: min(190px, 100%);
+}
+.py-setting > .py-grow {
+  min-width: min(180px, 100%);
+}
+.py-plan {
+  max-width: 344px;
+  min-height: 214px;
+  gap: 18px;
+}
+.py-ui
+  :where(
+    .py-setting,
+    .py-review-bar,
+    .py-collection-body,
+    .py-file-row,
+    .py-task,
+    .py-template,
+    .py-settings,
+    .py-dialog,
+    .py-member,
+    .py-review-request
+  ) {
+  overflow-wrap: anywhere;
+}
+@media (width < 640px) {
+  .py-ui .py-topbar {
+    gap: 4px;
+  }
+  .py-topbar > .py-search {
+    flex: 1;
+  }
+  .py-ui .py-task,
+  .py-ui .py-member,
+  .py-ui .py-review-bar,
+  .py-ui .py-reviewer,
+  .py-ui .py-file-row,
+  .py-ui .py-review-request {
+    gap: 8px;
+    padding: 12px;
+  }
+  .py-owner,
+  .py-task-state,
+  .py-edited,
+  .py-access {
+    width: auto;
+  }
+  .py-ui .py-dialog,
+  .py-template {
+    padding: 16px;
+  }
+  .py-task .py-label {
+    flex-basis: 60%;
+  }
+  .py-brief > .py-between {
+    gap: 8px;
+  }
+  .py-task .py-line {
+    min-width: 0;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .py-ui *,
+  .py-ui *:before,
+  .py-ui *:after {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+@media (forced-colors: active) {
+  .py-ui :is(button, .py-check, .py-dot, .py-switch, .py-thumb) {
+    border: 1px solid ButtonText;
+  }
+  .py-choice[data-selected] :is(.py-check, .py-switch:before, .py-dot:before),
+  .py-progress span {
+    forced-color-adjust: none;
+    background: Highlight;
+    color: HighlightText;
+  }
+}
+.py-tab[data-selected] {
+  color: var(--py-text-primary);
+  box-shadow: inset 0 -1px var(--py-text-strong);
+}
+.py-segmented .py-tab[data-selected] {
+  box-shadow: inset 0 0 0 1px var(--py-line-control);
+  background: var(--py-surface-canvas);
+}
+.py-tab[data-disabled] {
+  opacity: 0.5;
+  cursor: default;
+}
+.py-ui .py-segmented {
+  display: inline-flex;
+}
+.py-ui .py-select-trigger {
+  min-height: 40px;
+}
+.py-ui .py-input,
+.py-ui .py-control,
+.py-control > .py-textarea {
+  box-sizing: border-box;
+}
+.py-ui :is(.py-control, .py-field, .py-textarea) input {
+  outline-offset: 0;
+}
+.py-ui .py-chip-wrap[data-kind="tag"] :is(.py-chip, .py-icon) svg {
+  width: 14px;
+  height: 14px;
+}

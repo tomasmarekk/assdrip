@@ -15,7 +15,8 @@
         "minWidth": 970,
         "minHeight": 640,
         "center": true,
-        "backgroundColor": "#141414",
+        "decorations": false,
+        "backgroundColor": "#171717",
         "dragDropEnabled": true
       }
     ],
@@ -29,6 +30,10 @@
           ],
           "permissions": [
             "core:event:default",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-is-maximized",
+            "core:window:allow-start-dragging",
             "core:window:allow-close",
             "core:window:allow-destroy"
           ]
