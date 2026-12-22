@@ -148,7 +148,8 @@ export class Viewport {
     T.BufferGeometry,
     Promise<string | undefined>
   >();
-  thumbnail(id: string) {
+  thumbnail(id: string, part?: { axis: 0 | 2; positive: boolean }) {
+    if (part) return this.captureThumbnail(id, part).catch(() => undefined);
     const layer = this.layers.get(id);
     if (!layer) return;
     const geo = layer.mesh.geometry;
@@ -161,7 +162,10 @@ export class Viewport {
     this.thumbnails.set(geo, pending);
     return pending;
   }
-  private async captureThumbnail(id: string) {
+  private async captureThumbnail(
+    id: string,
+    part?: { axis: 0 | 2; positive: boolean },
+  ) {
     const layer = this.layers.get(id);
     if (!layer) return;
     const geo = layer.mesh.geometry;
@@ -170,8 +174,25 @@ export class Viewport {
     canvas.width = canvas.height = size;
     const ctx = canvas.getContext("2d");
     if (!ctx) return;
-    const box = geo.boundingBox!,
-      center = box.getCenter(new T.Vector3()),
+    let box = geo.boundingBox!;
+    let clip: T.Plane | undefined;
+    if (part) {
+      // The copy command splits at the midpoint of the source bounds.
+      const { axis, positive } = part;
+      const mid = (box.min.getComponent(axis) + box.max.getComponent(axis)) / 2;
+      const vertices = geo.getAttribute("position");
+      const point = new T.Vector3();
+      box = new T.Box3();
+      for (let i = 0; i < vertices.count; i++) {
+        point.fromBufferAttribute(vertices, i);
+        const onPositiveSide = point.getComponent(axis) > mid;
+        if (onPositiveSide === positive) box.expandByPoint(point);
+      }
+      if (box.isEmpty()) return;
+      const sign = positive ? 1 : -1;
+      clip = new T.Plane(new T.Vector3().setComponent(axis, sign), -mid * sign);
+    }
+    const center = box.getCenter(new T.Vector3()),
       extent = box.getSize(new T.Vector3());
     const radius = Math.max(extent.x, extent.y, extent.z, 0.01) * 0.56;
     const camera = new T.OrthographicCamera(
@@ -206,6 +227,7 @@ export class Viewport {
       light,
     );
     const old = this.renderer.getRenderTarget();
+    const planes = this.renderer.clippingPlanes;
     try {
       const pixels = new Uint8Array(size * size * 4),
         img = ctx.createImageData(size, size);
@@ -213,6 +235,7 @@ export class Viewport {
       // frame can render while the GPU finishes copying this small texture.
       let copy;
       try {
+        if (clip) this.renderer.clippingPlanes = [clip];
         this.renderer.setRenderTarget(target);
         this.renderer.render(scene, camera);
         copy = this.renderer.readRenderTargetPixelsAsync(
@@ -224,6 +247,7 @@ export class Viewport {
           pixels,
         );
       } finally {
+        this.renderer.clippingPlanes = planes;
         this.renderer.setRenderTarget(old);
       }
       await copy;

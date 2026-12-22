@@ -235,6 +235,8 @@ export function installBridge(scenario) {
           if (args.action.type === "endBrush") state.brushing = null;
           if (args.action.type === "save") state.dirty = false;
           return structuredClone(state);
+        case "blocked_openings":
+          return stub.blocked ?? 0;
         case "detail_preview":
           return Uint32Array.of(3, 0, 1, 2).buffer;
         case "dress_preview":
@@ -262,6 +264,31 @@ export function installBridge(scenario) {
             const data = new Float32Array(state.clip.frames * 16);
             for (let i = 0; i < data.length; i += 16)
               for (let j = 0; j < 16; j += 5) data[i + j] = 1;
+            return data.buffer;
+          }
+          if (stub.split && args.id === "piece-0") {
+            const data = new Uint32Array(6 + 6 * 12 + 6);
+            data.set([2, 6, 6, 0, 1, 6]);
+            const points = new Float32Array(data.buffer, 24, 72);
+            for (let i = 0; i < 6; i++)
+              points.set(
+                [
+                  (i < 3 ? -1 : 1) * (i % 3 === 0 ? 0.35 : 0.6),
+                  i % 3 === 2 ? 1 : 0,
+                  0,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  0,
+                  0,
+                  i,
+                  0,
+                ],
+                i * 12,
+              );
+            data.set([0, 1, 2, 3, 5, 4], 78);
             return data.buffer;
           }
           // Version 2. Optionally reference the same four influences on all three points.

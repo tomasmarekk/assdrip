@@ -1,3 +1,4 @@
+import { MeshReview } from "./mesh-review";
 import { PanelHeading } from "./panels";
 import { Progress } from "@assdrip/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -261,6 +262,7 @@ export function Fitting({
   const [placement, set] = useState(initial);
   const [ease, allow] = useState(3);
   const [matchRise, setMatchRise] = useState(true);
+  const [review, reviewMesh] = useState<"split" | "open">();
   const [areaStep, showAreas] = useState(false);
   const [options, showOptions] = useState(false);
   const [turns, setTurns] = useState(0);
@@ -316,7 +318,8 @@ export function Fitting({
     editPose(undefined);
     setPose(neutralArms());
   }
-  const editing = manual && !missingBody ? step === 1 && !matching : step === 2;
+  const editing =
+    !review && (manual && !missingBody ? step === 1 && !matching : step === 2);
   const distance =
     weightRange ??
     (manual || style?.cut === "outfit"
@@ -386,7 +389,7 @@ export function Fitting({
       : hem === null && !cut
         ? null
         : JSON.stringify({ revision: item.revision, hem, pattern: cut, ease });
-  const isolated = step === 0;
+  const isolated = step === 0 || review === "split";
   const memo = useRef(new Map<string, Float32Array>());
   const base = useRef(initial);
   const stack = useRef<Placement[]>([]),
@@ -774,6 +777,9 @@ export function Fitting({
     };
   }, [scanKey, scanAccessory]);
   const openings = scanKey && blocked?.key === scanKey ? blocked.count : 0;
+  useEffect(() => {
+    if (!busy && review === "open" && !openings) reviewMesh(undefined);
+  }, [review, busy, openings]);
   const areaMap = (
     <Areas
       selectable={(id) => (shoe ? Math.abs(id) >= 10 : !accessory)}
@@ -1027,6 +1033,46 @@ export function Fitting({
       )}
     </div>
   );
+  const reviewProps = { item, view, busy, back: () => reviewMesh(undefined) };
+  if (review === "open" && openings > 0 && scanKey)
+    return (
+      <MeshReview
+        {...reviewProps}
+        kind="open"
+        count={openings}
+        accept={() =>
+          finish({
+            type: scanAccessory ? "openAccessory" : "openCopy",
+            request: JSON.parse(scanKey),
+            expected: openings,
+            ...(scanAccessory
+              ? { duplicate: shoe && side !== "pair" && duplicate }
+              : { distance }),
+          })
+        }
+      />
+    );
+  if (review === "split" && splitAxis !== undefined)
+    return (
+      <MeshReview
+        {...reviewProps}
+        kind="split"
+        axis={splitAxis}
+        accept={(positive) => {
+          if (positive === undefined) {
+            reviewMesh(undefined);
+            if (step === 0) go(1);
+          } else
+            void run({
+              type: "extractItem",
+              id: item.id,
+              revision: item.revision,
+              axis: splitAxis,
+              positive,
+            });
+        }}
+      />
+    );
   return (
     <>
       <aside className="right fitting dock">
@@ -1115,69 +1161,29 @@ export function Fitting({
             ) : (
               <>
                 {openings > 0 && scanKey && (
-                  <div className="armMatch">
-                    <h3>Possible blocked openings</h3>
-                    <small>
-                      {scanAccessory
-                        ? "An interior panel blocks the opening."
-                        : "Detached panels cross the body."}{" "}
-                      An open copy skips {openings.toLocaleString("en")}{" "}
-                      triangles and hides the original layer. Check the lining
-                      and trim before export.
-                    </small>
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      isDisabled={!ready}
-                      onPress={() =>
-                        finish({
-                          type: scanAccessory ? "openAccessory" : "openCopy",
-                          request: JSON.parse(scanKey),
-                          expected: openings,
-                          ...(scanAccessory
-                            ? {
-                                duplicate: shoe && side !== "pair" && duplicate,
-                              }
-                            : { distance }),
-                        })
-                      }
-                    >
-                      Fit open copy
-                    </Button>
-                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={!ready}
+                    onPress={() => reviewMesh("open")}
+                  >
+                    <TriangleAlert />
+                    Review blocked openings
+                  </Button>
                 )}
                 {step < 2 && splitAxis !== undefined && (
-                  <div className="armMatch">
-                    <h3>Separate items</h3>
-                    <small>
-                      Choose one side for a new copy. The original layer will be
-                      hidden. You can also keep both and continue.
-                    </small>
-                    <div className="row">
-                      {(splitAxis === 2
-                        ? ["Back only", "Front only"]
-                        : ["Left only", "Right only"]
-                      ).map((label, i) => (
-                        <Button
-                          key={label}
-                          size="sm"
-                          isDisabled={busy}
-                          variant="secondary"
-                          onPress={() =>
-                            run({
-                              type: "extractItem",
-                              id: item.id,
-                              revision: item.revision,
-                              axis: splitAxis,
-                              positive: i === 1,
-                            })
-                          }
-                        >
-                          {label}
-                        </Button>
-                      ))}
-                    </div>
-                  </div>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={busy || materials.invalid !== undefined}
+                    onPress={async () => {
+                      if (materials.dirty && !(await run(materials.command())))
+                        return;
+                      reviewMesh("split");
+                    }}
+                  >
+                    Separate items
+                  </Button>
                 )}
                 {!missingBody && (step === 2 || (step === 1 && manual)) && (
                   <p>

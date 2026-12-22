@@ -7,25 +7,34 @@ export function LayerThumb({
   piece,
   view,
   ready,
+  axis,
+  positive,
 }: {
   piece: Piece;
   view?: Viewport;
   ready: boolean;
+  axis?: 0 | 2;
+  positive?: boolean;
 }) {
   const [image, set] = useState<string>();
   useEffect(() => {
     if (!ready || !view || !piece.visible) return;
     let active = true;
     const frame = requestAnimationFrame(() => {
-      void view.thumbnail(piece.id)?.then((next) => {
-        if (active && next) set(next);
-      });
+      void view
+        .thumbnail(
+          piece.id,
+          axis === undefined ? undefined : { axis, positive: !!positive },
+        )
+        ?.then((next) => {
+          if (active && next) set(next);
+        });
     });
     return () => {
       active = false;
       cancelAnimationFrame(frame);
     };
-  }, [view, piece.id, piece.revision, piece.visible, ready]);
+  }, [view, piece.id, piece.revision, piece.visible, ready, axis, positive]);
   return image ? (
     <img draggable={false} src={image} alt="" className="thumb" />
   ) : (

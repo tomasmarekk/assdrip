@@ -3064,3 +3064,58 @@
 .editor .fitting .missingTarget p {
   font: 400 13px/20px var(--font-sans);
 }
+
+.meshReview .infoBox {
+  gap: 10px;
+  font-size: 13px;
+}
+.meshReview .infoBox strong {
+  display: block;
+  line-height: 20px;
+  margin-bottom: 3px;
+}
+.editor .fitting .meshReview p {
+  font: 400 13px/20px var(--font-sans);
+}
+.meshReview .equal {
+  min-height: 36px;
+  gap: 8px;
+}
+.py-ui .meshReview .meshChoice.py-button[data-size="s"] {
+  padding: 10px;
+  height: 56px;
+  border-radius: 10px;
+  text-align: left;
+  gap: 10px;
+}
+.meshReview .meshChoice[aria-pressed="true"] {
+  background: var(--surface-tertiary);
+}
+.meshChoice .grow {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+.meshChoice strong,
+.meshChoice small {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.meshChoice .meshThumb {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  background: var(--background);
+}
+.meshChoice .thumb {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+}
+.meshChoice svg {
+  color: var(--muted);
+}

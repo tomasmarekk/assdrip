@@ -214,7 +214,7 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   });
   await setup.locator(".layer").click();
   await setup.locator(".fitActions button").first().click();
-  await button("Use Jacket").waitFor();
+  await setup.locator(".setupFooter button:last-child:enabled").waitFor();
   await measure("10.08", {
     ".rigidChoice": [1124, 566, 296, 38],
     ".areaHelp": [1124, 616, 296, 40],
@@ -299,4 +299,98 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await empty.locator(".fitActions button").first().click();
   await click("Choose a character");
   await empty.locator(".py-dialog").waitFor();
+
+  const jacket = await open({
+    name: "Sample",
+    pieces: [{ name: "Jacket" }],
+    outfits: [],
+    fixture: { blocked: 14 },
+  });
+  await jacket.locator(".layer").click();
+  await jacket.locator(".fitActions button").first().click();
+  await click("Use Jacket");
+  await click("Position & fit");
+  await click("Review blocked openings");
+  await measure("10.06", {
+    ".meshReview .infoBox": [1124, 170, 296, 95],
+    ".meshReview .meshChoice": [1124, 277, 296, 56],
+    ".meshReview .meshChoice + .meshChoice": [1124, 345, 296, 56],
+    ".meshReview > button:last-child": [1124, 413, 296, 32],
+    ".meshReview + .panelFooter button": [1124, 746, 296, 36],
+    ".meshReview + .panelFooter button:last-child": [1124, 790, 296, 32],
+  });
+  await capture("10.06");
+  await click("Keep original");
+  await button("Fit & wear").waitFor();
+  assert.equal(
+    await jacket.evaluate(() =>
+      window.actions.some((a) => a.type === "openCopy"),
+    ),
+    false,
+  );
+  await click("Review blocked openings");
+  await click("Fit open copy");
+  await jacket.waitForFunction(
+    () => window.actions.at(-1)?.type === "openCopy",
+  );
+  assert.equal(await jacket.evaluate(() => window.actions.at(-1).expected), 14);
+
+  const split = await open({
+    name: "Sample",
+    profile: null,
+    pieces: [{ name: "Set", faces: 2, canSeparate: true }],
+    outfits: [],
+    fixture: { split: true },
+  });
+  await split.locator(".layer").click();
+  await split.locator(".fitActions button").first().click();
+  await click("Review mesh");
+  await click("Separate items");
+  await measure("10.07", {
+    ".meshReview p": [1124, 170, 296, 40],
+    ".meshChoice": [1124, 222, 296, 56],
+    ".meshChoice+.meshChoice": [1124, 290, 296, 56],
+    ".meshChoice+.meshChoice+.meshChoice": [1124, 358, 296, 56],
+    ".meshReview .equal button": [1124, 428, 144, 32],
+    ".meshReview .equal+.equal button:last-child": [1276, 476, 144, 32],
+    ".meshReview + .panelFooter button": [1124, 746, 296, 36],
+    ".meshReview + .panelFooter button:last-child": [1124, 790, 296, 32],
+  });
+  await split.waitForFunction(
+    () => document.querySelectorAll(".meshThumb img").length === 3,
+  );
+  assert.equal(
+    await split
+      .locator(".meshThumb img")
+      .evaluateAll((images) => new Set(images.map((img) => img.src)).size),
+    3,
+  );
+  await capture("10.07");
+  for (const side of ["Front", "Left", "Right", "Back"])
+    await split
+      .locator(".meshReview")
+      .getByRole("button", { name: side, exact: true })
+      .click();
+  await split.locator(".meshChoice").last().click();
+  await click("Fit selected item");
+  await button("Position garment").waitFor();
+  assert.equal(
+    await split.evaluate(() =>
+      window.actions.some((a) => a.type === "extractItem"),
+    ),
+    false,
+  );
+  await click("Separate items");
+  await split.locator(".meshChoice").nth(1).click();
+  await click("Fit selected item");
+  await split.waitForFunction(
+    () => window.actions.at(-1)?.type === "extractItem",
+  );
+  assert.deepEqual(await split.evaluate(() => window.actions.at(-1)), {
+    type: "extractItem",
+    id: "piece-0",
+    revision: 0,
+    axis: 0,
+    positive: true,
+  });
 }

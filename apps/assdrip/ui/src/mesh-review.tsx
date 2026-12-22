@@ -1,0 +1,182 @@
+import { Button, Progress } from "@assdrip/ui";
+import {
+  Check,
+  ChevronRight,
+  Ellipsis,
+  ScanLine,
+  Scissors,
+  Split,
+  TriangleAlert,
+} from "lucide-react";
+import { useState } from "react";
+import type { Piece } from "./api";
+import type { Viewport } from "./viewport";
+import { LayerThumb } from "./layers";
+import { PanelHeading } from "./panels";
+import { Tool } from "./controls";
+
+type Review = {
+  item: Piece;
+  view: Viewport;
+  busy: boolean;
+  back: () => void;
+} & (
+  | { kind: "open"; count: number; accept: () => void }
+  | { kind: "split"; axis: 0 | 2; accept: (positive?: boolean) => void }
+);
+
+export function MeshReview(props: Review) {
+  const { item, view, busy, back } = props;
+  const [choice, select] = useState(props.kind === "open" ? 1 : 0);
+  const [details, expand] = useState(false);
+  const triangles = new Intl.NumberFormat("en", {
+    notation: "compact",
+    maximumFractionDigits: 1,
+  }).format(item.faces);
+  const rows =
+    props.kind === "open"
+      ? [
+          [
+            item.name,
+            "Original  ·  " +
+              triangles +
+              (item.faces === 1 ? " triangle" : " triangles"),
+          ],
+          [item.name + " · Open", "New editable copy"],
+        ]
+      : [
+          [props.axis === 0 ? "Left item" : "Back item", "Separate copy"],
+          [props.axis === 0 ? "Right item" : "Front item", "Separate copy"],
+          [item.name, "Keep both together"],
+        ];
+  const viewButtons = (angle: number, label: string) => (
+    <Button
+      variant="secondary"
+      size="sm"
+      isDisabled={busy}
+      onPress={() => view.frame(item.id, angle)}
+    >
+      {label}
+    </Button>
+  );
+  return (
+    <aside className="right fitting dock">
+      <PanelHeading
+        icon={props.kind === "open" ? <Scissors /> : <Split />}
+        title={props.kind === "open" ? "Review mesh" : "Separate items"}
+        subtitle={
+          "1 / 3    ·    " + (props.kind === "open" ? item.name : "Review mesh")
+        }
+      >
+        <Tool
+          label="Copy details"
+          active={details}
+          onPress={() => expand(!details)}
+        >
+          <Ellipsis />
+        </Tool>
+      </PanelHeading>
+      <div className="panelScroll meshReview">
+        <Progress aria-label="Garment setup" value={33} maxValue={100} />
+        {props.kind === "open" ? (
+          <div className="infoBox caution">
+            <TriangleAlert />
+            <div>
+              <strong>Possible blocked openings</strong>A copy will skip{" "}
+              {props.count.toLocaleString("en")} triangles and hide the original
+              layer. Check the lining and trim before export.
+            </div>
+          </div>
+        ) : (
+          <p>
+            Choose one part to fit as a copy. The original layer will be hidden.
+          </p>
+        )}
+        {details && (
+          <small>
+            The source file stays unchanged. Show the original again from
+            Layers.
+          </small>
+        )}
+        {rows.map(([title, subtitle], i) => (
+          <Button
+            className="meshChoice"
+            variant="ghost"
+            key={i}
+            size="sm"
+            isDisabled={busy}
+            aria-pressed={i === choice}
+            onPress={() => select(i)}
+          >
+            <span className="meshThumb">
+              {props.kind === "open" && i === 1 ? (
+                <Scissors />
+              ) : (
+                <LayerThumb
+                  piece={item}
+                  view={view}
+                  ready={!busy}
+                  axis={
+                    props.kind === "split" && i !== 2 ? props.axis : undefined
+                  }
+                  positive={i === 1}
+                />
+              )}
+            </span>
+            <span className="grow">
+              <strong title={title}>{title}</strong>
+              <small>{subtitle}</small>
+            </span>
+            {i === choice ? (
+              <Check />
+            ) : props.kind === "split" ? (
+              <ChevronRight />
+            ) : null}
+          </Button>
+        ))}
+        {props.kind === "open" ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            isDisabled={busy}
+            onPress={() => view.frame(item.id)}
+          >
+            <ScanLine />
+            Frame mesh
+          </Button>
+        ) : (
+          <>
+            <div className="row equal">
+              {viewButtons(0, "Front")}
+              {viewButtons(Math.PI, "Back")}
+            </div>
+            <div className="row equal">
+              {viewButtons(-Math.PI / 2, "Left")}
+              {viewButtons(Math.PI / 2, "Right")}
+            </div>
+          </>
+        )}
+      </div>
+      <div className="panelFooter">
+        <Button
+          isDisabled={busy}
+          onPress={() => {
+            if (props.kind === "split")
+              props.accept(choice === 2 ? undefined : choice === 1);
+            else if (choice === 1) props.accept();
+            else back();
+          }}
+        >
+          {props.kind === "split"
+            ? "Fit selected item"
+            : choice === 1
+              ? "Fit open copy"
+              : "Continue with original"}
+        </Button>
+        <Button size="sm" variant="ghost" isDisabled={busy} onPress={back}>
+          {props.kind === "open" ? "Keep original" : "Back"}
+        </Button>
+      </div>
+    </aside>
+  );
+}
