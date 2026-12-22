@@ -159,7 +159,10 @@ try {
   };
   await page.locator(".layer").filter({ hasText: "Jacket" }).click();
   await page.locator(".fitActions").waitFor();
+  assert.equal(await button("Fabric preview").innerText(), "Fabric off");
   await button("Fabric preview").click();
+  await page.locator('.timeline .fabric-toggle[aria-pressed="true"]').waitFor();
+  assert.equal(await button("Fabric preview").innerText(), "Fabric on");
   await measure("01.02", {
     ".fileTools": [157, 16, 217, 32],
     ".crumb": [411, 22, null, 20],

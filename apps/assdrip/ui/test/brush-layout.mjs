@@ -131,6 +131,23 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
       pieces: [piece],
       clip: withMotion ? clip : null,
     });
+    if (!withMotion) {
+      assert.equal(await page.locator(".timeline .fabric-toggle").count(), 0);
+    } else if (!piece.movement) {
+      const setup = button("Set up fabric movement");
+      await setup.waitFor();
+      assert.equal(await setup.innerText(), "Fabric off");
+      await button("Materials").click();
+      await page.locator(".finishEditor").waitFor();
+      await page
+        .locator(".timeline .fabric-toggle:is(:disabled, [aria-disabled=true])")
+        .waitFor();
+      await button("Fit").click();
+      await setup.click();
+      await page.locator('.brushPanel[data-mode="Fabric"]').waitFor();
+      assert(await setup.isDisabled());
+      return;
+    }
     await brush();
     await button("Fabric").click();
   };

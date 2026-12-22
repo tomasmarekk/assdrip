@@ -226,7 +226,10 @@ function App() {
   }
   const [focusBrush, setFocusBrush] = useState(true);
   const [brushPreview, previewBrush] = useState(false);
-  function openBrush(id: string) {
+  const [fabricTarget, setFabricTarget] = useState<string>();
+  const [startInFabric, setStartInFabric] = useState(false);
+  function openBrush(id: string, fabric = false) {
+    setStartInFabric(fabric);
     previewBrush(false);
     setFocusBrush(true);
     void run({ type: "beginBrush", id });
@@ -1945,6 +1948,7 @@ function App() {
               >
                 {item && editing ? (
                   <BrushPanel
+                    startInFabric={startInFabric}
                     stage={canvas.current?.parentElement}
                     key={item.id}
                     item={item}
@@ -1995,6 +1999,7 @@ function App() {
                     previewSpacing={separate}
                     view={view}
                     motion={data?.clip}
+                    fabricTarget={setFabricTarget}
                     brush={() => openBrush(item.id)}
                     enabled={!busy && !panel}
                     item={item}
@@ -2135,9 +2140,12 @@ function App() {
         <Timeline
           view={view}
           clip={creating ? null : data?.clip}
-          editing={editing}
-          hasFabric={
-            !!data?.pieces.some((piece) => piece.visible && piece.movement)
+          hasGarments={items.length > 0}
+          hasFabric={items.some((piece) => piece.visible && piece.movement)}
+          setupFabric={
+            !displaySettings && item && fabricTarget === item.id
+              ? () => openBrush(item.id, true)
+              : undefined
           }
           choose={() => show("clips")}
           disabled={locked}

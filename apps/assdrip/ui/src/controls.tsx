@@ -145,36 +145,37 @@ export function Range({
     />
   );
 }
-export function FabricSwitch({
+function FabricSwitch({
   view,
   active,
   disabled,
-  label = "Fabric preview",
+  hasFabric,
+  setupFabric,
 }: {
   view?: Viewport;
   active: boolean;
   disabled: boolean;
-  label?: string;
+  hasFabric: boolean;
+  setupFabric?: () => void;
 }) {
+  const hint = hasFabric
+    ? active
+      ? "Show bone motion only. Pause to compare the same frame."
+      : "Preview movement on painted areas. Pinned points follow bones only."
+    : setupFabric
+      ? "All visible layers are pinned. Open Brush → Fabric to paint movement on the selected layer."
+      : "Select a visible weighted layer and paint movement in Brush → Fabric.";
   return (
-    <Tooltip
-      delay={400}
-      content={
-        <>
-          {active
-            ? "Show bone motion only. Pause to compare the same frame."
-            : "Preview movement on painted areas. Pinned points follow bones only."}
-        </>
-      }
-    >
+    <Tooltip delay={400} content={hint}>
       <Button
         size="sm"
         className="fabric-toggle"
-        isDisabled={disabled}
-        aria-label={label}
-        aria-pressed={active}
+        isDisabled={disabled || (!hasFabric && !setupFabric)}
+        aria-label={hasFabric ? "Fabric preview" : "Set up fabric movement"}
+        aria-description={hint}
+        aria-pressed={hasFabric ? active : undefined}
         variant="secondary"
-        onPress={() => view?.toggleFabric()}
+        onPress={hasFabric ? () => view?.toggleFabric() : setupFabric}
       >
         <Waves />
         <span>{active ? "Fabric on" : "Fabric off"}</span>
@@ -251,14 +252,16 @@ export function Timeline({
   view,
   clip,
   hasFabric,
-  editing,
+  hasGarments,
+  setupFabric,
   choose,
   disabled,
 }: {
   view?: Viewport;
   clip?: Clip | null;
   hasFabric: boolean;
-  editing: boolean;
+  hasGarments: boolean;
+  setupFabric?: () => void;
   choose: () => void;
   disabled: boolean;
 }) {
@@ -330,11 +333,13 @@ export function Timeline({
           <Repeat />
         </Tool>
       </div>
-      {clip && (editing || hasFabric) && (
+      {clip && hasGarments && (
         <FabricSwitch
           view={view}
           active={hasFabric && time.fabric}
-          disabled={disabled || !hasFabric}
+          hasFabric={hasFabric}
+          setupFabric={setupFabric}
+          disabled={disabled}
         />
       )}
       <div className="track">
@@ -441,6 +446,7 @@ export function Inspector({
   view,
   enabled,
   brush,
+  fabricTarget,
   motion,
   solve,
   run,
@@ -463,6 +469,7 @@ export function Inspector({
   view?: Viewport;
   enabled: boolean;
   brush: () => void;
+  fabricTarget: (id?: string) => void;
   motion?: Clip | null;
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => void;
@@ -571,6 +578,22 @@ export function Inspector({
   const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const triangleCount = view?.detailCount(item.id) ?? item.faces;
   const finishes = useMaterials(item, view);
+  // Only offer the timeline shortcut where opening the brush is safe.
+  // Leaving another tab could silently discard a material or layer draft.
+  useEffect(() => {
+    if (blocked || !item.weighted || tab !== "Fit" || rename || finishes.dirty)
+      return;
+    fabricTarget(item.id);
+    return () => fabricTarget(undefined);
+  }, [
+    blocked,
+    item.id,
+    item.weighted,
+    tab,
+    rename,
+    finishes.dirty,
+    fabricTarget,
+  ]);
   function cancelName() {
     setName(item.name);
     renaming(false);
