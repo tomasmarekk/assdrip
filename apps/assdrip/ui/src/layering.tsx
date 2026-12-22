@@ -1,6 +1,9 @@
 import { Button, Checkbox, Slider } from "@assdrip/ui";
 import { useState } from "react";
 import type { Action, Layering, Piece } from "./api";
+import { Info, Eye } from "lucide-react";
+import { LayerThumb } from "./layers";
+import type { Viewport } from "./viewport";
 import "./layering.css";
 
 const standard: Layering = {
@@ -58,12 +61,14 @@ export function Amount({
 }
 
 export function LayerPanel({
+  view,
   item,
   pieces,
   preview,
   disabled,
   run,
 }: {
+  view?: Viewport;
   item: Piece;
   pieces: Piece[];
   preview: boolean;
@@ -71,6 +76,31 @@ export function LayerPanel({
   run: (action: Action) => void;
 }) {
   const settings = item.layering ?? standard;
+  const follow = settings.tuckIn ? 100 - (settings.tuckStrength ?? 100) : 100;
+  if (!preview && item.fit && item.visible)
+    return (
+      <>
+        <div className="infoBox">
+          <Info />
+          Turn on spacing in Layers to see the combined result.
+        </div>
+        <div className="summaryProperty row between">
+          <small>Follow inner layers</small>
+          <span>{follow}%</span>
+        </div>
+        <div className="summaryProperty row between">
+          <small>Fabric thickness</small>
+          <span>{settings.thicknessMm} mm</span>
+        </div>
+        {!pieces.some(
+          (p) =>
+            p.visible &&
+            p.fit &&
+            p.id !== item.id &&
+            p.layering?.enabled !== false,
+        ) && <p>A second visible fitted layer is required.</p>}
+      </>
+    );
   const modified = Object.entries(standard).some(
     ([k, v]) => (settings[k as keyof Layering] ?? false) !== v,
   );
@@ -128,9 +158,7 @@ export function LayerPanel({
               <div className="stack followAmount">
                 <Amount
                   label="Follow inner layers"
-                  value={
-                    settings.tuckIn ? 100 - (settings.tuckStrength ?? 100) : 100
-                  }
+                  value={follow}
                   max={100}
                   disabled={disabled}
                   hint="Reduce the bulk of a shirt under a jacket. Frozen points and rigid layers stay in place."
@@ -174,66 +202,94 @@ export function LayerPanel({
             />
           </div>
         ) : (
-          <small>
-            This piece keeps its fitted shape and leaves the other layers alone.
-          </small>
-        )}
-        <p>
-          Spacing affects the combined outfit in preview and export. Brush edits
-          use the original fitted shape.
-        </p>
-        <details open={settings.underCollar || undefined}>
-          <summary>Layer options</summary>
-          <div className="stack">
-            <div className="row between">
-              <strong>
-                {settings.enabled ? position + " layer" : "Excluded"}
-              </strong>
+          <>
+            <div className="infoBox">
+              <Info />
+              This piece keeps its fitted shape. It leaves the other layers
+              unchanged.
+            </div>
+            <div className="row dialogItem outfitSingle">
+              <span className="outfitThumb">
+                <LayerThumb piece={item} ready={!disabled} view={view} />
+              </span>
+              <div className="grow">
+                <strong>{item.name}</strong>
+                <small>Excluded from spacing</small>
+              </div>
               <Button
                 size="sm"
                 variant="ghost"
-                isDisabled={disabled || !modified}
-                onPress={() => change(standard)}
+                aria-label={"Hide " + item.name + " in preview"}
+                isDisabled={disabled}
+                onPress={() =>
+                  run({ type: "show", id: item.id, visible: false })
+                }
               >
-                Reset
+                <Eye />
               </Button>
             </div>
-            {!preview ? (
-              <small>Turn on Spacing in Layers to see the result.</small>
-            ) : !above.length && !below.length ? (
-              <small>Show a second fitted layer to see the effect.</small>
-            ) : (
-              <small>
-                {!!above.length && (
-                  <span>Under {above.map((p) => p.name).join(", ")}.</span>
+          </>
+        )}
+        {settings.enabled && (
+          <>
+            <p>
+              Spacing affects the combined outfit in preview and export. Brush
+              edits use the original fitted shape.
+            </p>
+            <details open={settings.underCollar || undefined}>
+              <summary>Layer options</summary>
+              <div className="stack">
+                <div className="row between">
+                  <strong>
+                    {settings.enabled ? position + " layer" : "Excluded"}
+                  </strong>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    isDisabled={disabled || !modified}
+                    onPress={() => change(standard)}
+                  >
+                    Reset
+                  </Button>
+                </div>
+                {!preview ? (
+                  <small>Turn on Spacing in Layers to see the result.</small>
+                ) : !above.length && !below.length ? (
+                  <small>Show a second fitted layer to see the effect.</small>
+                ) : (
+                  <small>
+                    {!!above.length && (
+                      <span>Under {above.map((p) => p.name).join(", ")}.</span>
+                    )}
+                    {!!below.length && (
+                      <span>Over {below.map((p) => p.name).join(", ")}.</span>
+                    )}
+                  </small>
                 )}
-                {!!below.length && (
-                  <span>Over {below.map((p) => p.name).join(", ")}.</span>
-                )}
-              </small>
-            )}
-            {settings.enabled && (
-              <>
-                {flag(
-                  "pushOut",
-                  "Push outer layers away",
-                  "Create space for this garment under pieces higher in the Layers list.",
-                )}
+                {settings.enabled && (
+                  <>
+                    {flag(
+                      "pushOut",
+                      "Push outer layers away",
+                      "Create space for this garment under pieces higher in the Layers list.",
+                    )}
 
-                {flag(
-                  "underCollar",
-                  "Under shirt collar",
-                  "Keep neck bands beneath the collar and allow the chest panel to lift over the shirt.",
+                    {flag(
+                      "underCollar",
+                      "Under shirt collar",
+                      "Keep neck bands beneath the collar and allow the chest panel to lift over the shirt.",
+                    )}
+                  </>
                 )}
-              </>
-            )}
-            <small>
-              Lower Follow inner layers to compress the clothes underneath where
-              there is room. Set either flexibility value to 0% to lock that
-              direction.
-            </small>
-          </div>
-        </details>
+                <small>
+                  Lower Follow inner layers to compress the clothes underneath
+                  where there is room. Set either flexibility value to 0% to
+                  lock that direction.
+                </small>
+              </div>
+            </details>
+          </>
+        )}
       </div>
     </section>
   );

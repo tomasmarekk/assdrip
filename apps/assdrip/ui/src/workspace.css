@@ -2058,11 +2058,16 @@
   color: var(--muted);
 }
 
+.outfitRows {
+  display: grid;
+  gap: 14px;
+}
 .outfitRows .asset {
   border: 0;
   padding: 10px;
-  gap: 12px;
-  border-radius: 12px;
+  height: 56px;
+  gap: 10px;
+  border-radius: 10px;
 }
 .outfitRows .asset[data-worn="true"],
 .outfitRows .asset:hover {
@@ -2595,4 +2600,85 @@
   :is(.mismatchActions, .motionChoices ~ .dialogActions)
   button[data-kind="secondary"] {
   min-width: 123px;
+}
+
+.dialog.py-dialog:has(.outfitGrid) {
+  width: min(680px, 96vw);
+}
+.outfitLabel {
+  display: flex;
+  align-items: center;
+  height: 24px;
+}
+.outfitGrid {
+  display: grid;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 8px;
+}
+.outfitGrid > div {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+.outfitGrid small,
+.outfitRows strong,
+.outfitSummary strong,
+.outfitSingle strong {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.outfitThumb {
+  display: grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex: none;
+  border-radius: 8px;
+  overflow: hidden;
+  color: var(--muted);
+  background: var(--default);
+}
+.outfitGrid .outfitThumb {
+  width: 100%;
+  height: 98px;
+}
+.outfitGrid .outfitThumb :is(.thumb, svg) {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.outfitGrid .outfitThumb svg.lucide {
+  width: 30px;
+  height: 30px;
+}
+.outfitSummary .tileIcon {
+  width: 32px;
+  height: 32px;
+}
+.outfitSummary small,
+.outfitSingle small {
+  display: block;
+}
+.outfitRows .asset[data-worn="true"] {
+  background: var(--surface-tertiary);
+}
+@media (hover: hover) {
+  .outfitRows .asset:not(:hover, :focus-within) .outfitDelete {
+    opacity: 0;
+  }
+}
+.outfitSummary:has(.tileIcon) ~ .dialogActions button[data-kind="danger"] {
+  min-width: 120px;
+}
+.outfitSingle ~ .dialogActions button:last-child,
+.outfitGrid ~ .dialogActions button:last-child {
+  min-width: 144px;
+}
+.spacingSettings .infoBox {
+  min-height: 56px;
+}
+.spacingSettings .summaryProperty {
+  height: 22px;
 }

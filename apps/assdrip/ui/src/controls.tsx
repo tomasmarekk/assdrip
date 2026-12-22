@@ -576,16 +576,24 @@ export function Inspector({
     openTab("Scan motion");
     run({ type: "scan", id: item.id });
   };
+  const finishes = useMaterials(item, view);
+  const invalidMaterial = finishes.invalid !== undefined;
   const role =
     tab === "Fit"
       ? layer
       : tab === "Materials"
-        ? item.materials.length +
-          (item.materials.length === 1 ? " material slot" : " material slots")
+        ? invalidMaterial
+          ? "Materials"
+          : finishes.edited
+            ? finishes.edited +
+              (finishes.edited === 1 ? " slot edited" : " slots edited")
+            : item.materials.length +
+              (item.materials.length === 1
+                ? " material slot"
+                : " material slots")
         : "Outfit preview";
   const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const triangleCount = view?.detailCount(item.id) ?? item.faces;
-  const finishes = useMaterials(item, view);
   // Only offer the timeline shortcut where opening the brush is safe.
   // Leaving another tab could silently discard a material or layer draft.
   useEffect(() => {
@@ -631,6 +639,7 @@ export function Inspector({
           isDisabled={
             t !== tab &&
             (dirty ||
+              invalidMaterial ||
               finishes.dirty ||
               !item.visible ||
               (t === "Materials" && !item.materials.length))
@@ -844,7 +853,8 @@ export function Inspector({
         }
         subtitle={
           tab === "Layers"
-            ? item.name + "  /  Outfit preview"
+            ? item.name +
+              (previewSpacing ? "  /  Outfit preview" : "  /  Preview off")
             : tab === "Body visibility"
               ? item.name +
                 "  /  " +
@@ -924,10 +934,11 @@ export function Inspector({
             <Switch isSelected={previewSpacing} onChange={toggleSpacing}>
               Layer spacing
             </Switch>
-            {(!item.fit || pieces.length < 2) && (
+            {(!item.fit || (previewSpacing && pieces.length < 2)) && (
               <p>Fit two or more garments to preview spacing between layers.</p>
             )}
             <LayerPanel
+              view={view}
               item={item}
               pieces={pieces}
               preview={previewSpacing}
@@ -1711,7 +1722,7 @@ export function Inspector({
         ) : tab === "Materials" ? (
           <>
             <Button
-              isDisabled={!finishes.dirty || blocked}
+              isDisabled={invalidMaterial || !finishes.dirty || blocked}
               onPress={() => run(finishes.command())}
             >
               Apply materials
@@ -1725,6 +1736,13 @@ export function Inspector({
               }}
             >
               Discard
+            </Button>
+          </>
+        ) : tab === "Layers" && !previewSpacing ? (
+          <>
+            <Button onPress={toggleSpacing}>Enable spacing</Button>
+            <Button size="sm" variant="ghost" onPress={back}>
+              Back
             </Button>
           </>
         ) : tab === "Body visibility" ? (

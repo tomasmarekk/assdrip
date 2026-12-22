@@ -1,3 +1,4 @@
+import { checkOutfitScreens } from "./outfit-layout.mjs";
 import { checkPlaybackScreens } from "./playback-layout.mjs";
 import { checkMaskScreens } from "./mask-layout.mjs";
 import assert from "node:assert/strict";
@@ -56,9 +57,25 @@ try {
   ];
   let page = await openStudio({
     name: "Sample - Suit",
+    fixture: { swatches: [0xff805030, 0xff00ffff] },
     dirty: false,
     pieces: parts.map((name) => ({
       name,
+      ...(name === "Jacket"
+        ? {
+            materials: [
+              {
+                name: "Outer fabric",
+                color: [1, 1, 1],
+                base: 0,
+                orm: 1,
+                normal: null,
+                roughness: 0.7,
+                metallic: 0,
+              },
+            ],
+          }
+        : {}),
       movement: name === "Jacket" ? 1 : 0,
       canUndo: true,
       weighted: true,
@@ -493,6 +510,7 @@ try {
   await button("Done").click();
   await page.locator(".fitActions").waitFor();
   await button("Materials").click();
+  await page.getByText("Texture tint", { exact: true }).waitFor();
   await measure("13.01", {
     ".finishEditor .py-select-trigger": [1124, 201, 296, 38],
     ".tintChips": [1124, 287, 296, 36],
@@ -620,6 +638,10 @@ try {
     ".fitting .tintValue": [1124, 429, 296, 40],
   });
   await capture("10.05");
+  await page.getByLabel("Hex color", { exact: true }).fill("#fail");
+  assert(await button("Choose area").isDisabled());
+  await page.getByLabel("Hex color", { exact: true }).press("Escape");
+  assert(await button("Choose area").isEnabled());
   await page.close();
 
   page = await openStudio({
@@ -681,6 +703,7 @@ try {
     checkBrushScreens,
     checkMaskScreens,
     checkPlaybackScreens,
+    checkOutfitScreens,
     checkCharacterScreens,
   ])
     await test({

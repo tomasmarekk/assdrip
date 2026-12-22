@@ -969,6 +969,7 @@ function App() {
     !editing &&
     !hidden &&
     (!item || fabricTarget === item.id);
+  const standardPanel = panel && panel !== "clips" && panel !== "outfits";
   const playbackActive = playback && playbackAvailable && !!view;
   const visibility = (
     <>
@@ -2257,6 +2258,16 @@ function App() {
           hide={() => setCapture("")}
         />
       )}
+      {panel === "outfits" && data && !creating && !issue && !capturing && (
+        <Outfits
+          status={status}
+          close={() => show(null)}
+          view={view}
+          session={data}
+          busy={!!busy}
+          run={run}
+        />
+      )}
       {panel === "clips" && data && !creating && !issue && !capturing && (
         <MotionLibrary
           source={motionSource}
@@ -2271,7 +2282,7 @@ function App() {
           open={() => void choose("motion")}
         />
       )}
-      {panel && panel !== "clips" && !creating && !issue && !capturing && (
+      {standardPanel && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
           icon={
@@ -2285,7 +2296,7 @@ function App() {
               <Copy />
             ) : panel === "save" || panel === "discard" ? (
               <Save />
-            ) : panel === "outfits" || panel === "switchLayer" ? (
+            ) : panel === "switchLayer" ? (
               <Layers3 />
             ) : panel === "new" || panel === "body" ? (
               <Users />
@@ -2302,7 +2313,6 @@ function App() {
           title={
             {
               publish: "Export",
-              outfits: "Saved outfits",
               switchLayer: "Finish the active brush session",
               creator: "Create from Unreal presets",
               fitPreset: "Create a MetaHuman for this wardrobe",
@@ -2436,15 +2446,6 @@ function App() {
               run={run}
               initialOpen
               close={() => show(null)}
-            />
-          )}
-          {panel === "outfits" && data && (
-            <Outfits
-              close={() => show(null)}
-              view={view}
-              session={data}
-              busy={!!busy}
-              run={run}
             />
           )}
           {panel === "publish" && data && (

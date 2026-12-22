@@ -148,6 +148,34 @@ export function installBridge(scenario) {
               stub.finish = resolve;
             });
           if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (args.action.type === "saveOutfit")
+            state.outfits.push({
+              name: args.action.name,
+              layers: state.pieces.flatMap((p, i) => (p.visible ? [i] : [])),
+            });
+          if (args.action.type === "forgetOutfit")
+            state.outfits = state.outfits.filter(
+              (o) => o.name !== args.action.name,
+            );
+          if (args.action.type === "wear") {
+            const outfit = state.outfits.find(
+              (o) => o.name === args.action.name,
+            );
+            state.pieces.forEach(
+              (p, i) => (p.visible = outfit.layers.includes(i)),
+            );
+          }
+          if (["setLayering", "setMaterials"].includes(args.action.type)) {
+            const piece = state.pieces.find((p) => p.id === args.action.id);
+            if (args.action.type === "setLayering")
+              piece.layering = args.action.settings;
+            else
+              for (const [index, finish] of Object.entries(
+                args.action.finishes,
+              ))
+                Object.assign(piece.materials[index], finish);
+            piece.revision++;
+          }
           if (args.action.type === "loadMotions") {
             if (stub.stopped) throw Error("Cancelled");
             const { stock, paths, browse } = args.action;
@@ -191,6 +219,8 @@ export function installBridge(scenario) {
           return data.buffer;
         }
         case "scene_data": {
+          if (args.image != null && stub.swatches)
+            return new Uint32Array([1, 1, stub.swatches[args.image]]).buffer;
           if (stub.hold === "scene_data") {
             delete stub.hold;
             await new Promise((resolve) => {

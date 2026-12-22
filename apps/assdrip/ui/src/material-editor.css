@@ -8,12 +8,13 @@
 }
 .tintValue {
   display: grid;
-  grid-template-columns: 30px minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) 16px;
+  height: 40px;
   align-items: center;
   gap: 9px;
-  border: 1px solid #ffffff25;
-  background: #121214;
-  padding: 5px 10px 5px 5px;
+  border: 1px solid var(--border);
+  background: var(--background);
+  padding: 5px 12px;
   border-radius: 12px;
 }
 .tintValue input {
@@ -31,25 +32,42 @@
 .tintValue input[aria-invalid="true"] {
   color: #ffb19a;
 }
-.tintValue input[type="color"] {
-  height: 28px;
+.hexRow {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.hexRow .tintValue {
+  flex: 1;
+  min-width: 0;
+}
+.chooseColor {
+  position: absolute;
+  top: 11px;
+  left: 11px;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  color: var(--muted);
+}
+.chooseColor:focus-within {
+  outline: 1px solid white;
+}
+.chooseColor input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  opacity: 0;
   cursor: pointer;
 }
-.tintValue input::-webkit-color-swatch-wrapper {
-  padding: 0;
-}
-.tintValue input::-webkit-color-swatch {
-  border-radius: 8px;
-  border: 1px solid #ffffff20;
-}
 .tintChips {
-  display: grid;
-  grid-auto-flow: column;
-  grid-auto-columns: minmax(0, 1fr);
+  display: flex;
   gap: 7px;
   padding: 3px 0;
 }
 .tintChips button {
+  flex: 1;
   display: grid;
   place-items: center;
   height: 30px;
@@ -60,6 +78,7 @@
 }
 .tintChips button[aria-pressed="true"] {
   border-color: white;
+  border-width: 2px;
 }
 .tintChips button:focus-visible {
   outline: 1.5px solid white;
@@ -83,4 +102,34 @@
 }
 .finishEditor small {
   line-height: 1.4;
+}
+
+.tintValue button {
+  color: var(--muted);
+  display: grid;
+  place-items: center;
+}
+.tintValue:has([aria-invalid="true"]) {
+  border-color: var(--py-status-danger, #df5959);
+}
+.finishEditor .infoBox.caution {
+  min-height: 56px;
+}
+
+.finishSlot {
+  position: relative;
+  min-width: 0;
+}
+.finishSlot .py-select-trigger {
+  padding-left: 36px;
+}
+.finishSlot .py-select-trigger > span {
+  white-space: pre;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.editor .finishFactor .py-thumb,
+.editor .layerOptions .py-thumb {
+  width: 12px;
+  height: 12px;
 }

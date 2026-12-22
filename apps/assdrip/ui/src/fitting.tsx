@@ -735,6 +735,7 @@ export function Fitting({
   const openings = scanKey && blocked?.key === scanKey ? blocked.count : 0;
   const shown = hover ?? placement;
   async function next() {
+    if (step === 0 && materials.invalid !== undefined) return;
     if (step === 0 && materials.dirty && !(await run(materials.command())))
       return;
     if (step !== 2) {
@@ -1698,7 +1699,11 @@ export function Fitting({
               </Button>
               <Button
                 size="sm"
-                isDisabled={busy || (!ready && step > 0)}
+                isDisabled={
+                  busy ||
+                  (step === 0 && materials.invalid !== undefined) ||
+                  (!ready && step > 0)
+                }
                 onPress={next}
               >
                 {
