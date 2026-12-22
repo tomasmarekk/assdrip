@@ -87,7 +87,7 @@ import {
   sliderCommand,
 } from "./session";
 import { LayerCard, LayerThumb } from "./layers";
-import { GarmentLibrary, SaveCopy } from "./garment-library";
+import { GarmentLibrary } from "./garment-library";
 import { Fitting } from "./fitting";
 import { MaskEditor, CheckingCoverage } from "./mask-editor";
 import { masksToReview, type Proposal } from "./coverage";
@@ -115,7 +115,6 @@ type Panel =
   | "clips"
   | "save"
   | "copy"
-  | "saveLayer"
   | "new"
   | "workingCopy"
   | "discard"
@@ -203,7 +202,8 @@ function App() {
   }, [isolated]);
   const [separate, layering] = useState(true);
   const [expanded, expandWardrobe] = useState(false);
-  const [browsing, browse] = useState(false);
+  const [libraryMode, browse] = useState<boolean | "save">(false);
+  const browsing = !!libraryMode;
   const [appearance, inspectBody] = useState(false);
   useEffect(() => {
     if (browsing) inspectBody(false);
@@ -1576,6 +1576,8 @@ function App() {
               <Button
                 size="sm"
                 variant={browsing ? "secondary" : "ghost"}
+                aria-label="My garments"
+                aria-keyshortcuts="G"
                 aria-pressed={browsing}
                 isDisabled={!!busy}
                 onPress={() => {
@@ -2018,9 +2020,11 @@ function App() {
               </aside>
             ) : browsing ? (
               <GarmentLibrary
+                key={String(libraryMode)}
+                initialSave={libraryMode === "save"}
                 item={item}
                 view={view}
-                profile={data?.profile?.hash}
+                profile={data?.profile ?? undefined}
                 busy={!!busy}
                 run={run}
                 close={() => browse(false)}
@@ -2075,7 +2079,7 @@ function App() {
                       targetRemoval(item.id);
                       show("remove");
                     }}
-                    saveCopy={() => show("saveLayer")}
+                    saveCopy={() => browse("save")}
                     canFit={!!data?.profile}
                     toggleSpacing={() => {
                       view?.layering(!separate);
@@ -2354,7 +2358,6 @@ function App() {
               refit: "Keep the current fit?",
               save: "Save wardrobe",
               copy: "Save an editable copy",
-              saveLayer: "Save copy",
               new: "New character",
               body: "Change body",
               unreal: "Unreal Engine",
@@ -2470,18 +2473,6 @@ function App() {
                 </Button>
               </div>
             </>
-          )}
-          {panel === "saveLayer" && item && (
-            <SaveCopy
-              key={item.id}
-              item={item}
-              view={view}
-              busy={!!busy}
-              saved={() => show(null)}
-              run={run}
-              initialOpen
-              close={() => show(null)}
-            />
           )}
           {panel === "publish" && data && (
             <Publish

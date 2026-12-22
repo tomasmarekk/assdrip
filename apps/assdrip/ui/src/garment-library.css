@@ -1,111 +1,166 @@
-.saveLayer,
-.libraryBrowse {
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
+.editor .dock .libraryBrowse {
   gap: 12px;
 }
-.saveLayer {
-  border-bottom: 1px solid var(--border);
+.libraryBrowse .segments {
+  padding: 4px;
 }
-.saveLayer .grow {
-  display: grid;
-  min-width: 0;
-  gap: 3px;
+.py-ui .libraryBrowse .segments .py-button[data-size="s"] {
+  min-height: 28px;
+  height: 28px;
 }
-.saveLayer strong,
-.libraryCard strong,
-.libraryCard small {
+.py-ui .libraryBrowse .segments .py-button[data-size="s"][aria-pressed="true"] {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+.libraryBrowse .py-select-trigger > span {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.libraryBrowse .py-select-trigger.py-field {
+  min-height: 38px;
+  height: 38px;
+}
+.libraryBrowse .py-field input {
+  font-size: 14px;
+}
+.libraryBrowse h3 {
+  line-height: 24px;
+}
+.editor .dock .libraryBrowse p {
+  font: 400 13px/20px var(--font-sans);
+}
+.libraryBrowse .infoBox {
+  font-size: 13px;
+  gap: 10px;
+}
+.libraryBrowse .libraryFault {
+  background: rgb(239 67 67 / 15%);
+}
+.libraryBrowse .libraryFault svg {
+  color: var(--py-status-error);
+}
+.libraryFault strong {
+  display: block;
+  line-height: 20px;
+  margin-bottom: 3px;
+}
+.libraryBrowse .summaryProperty {
+  height: 22px;
+  color: var(--muted);
+}
+.libraryBrowse .summaryProperty small {
+  font-size: 13px;
+}
+.libraryBrowse .summaryProperty span {
+  max-width: 60%;
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.saveLayer .thumb {
-  width: 40px;
-  height: 44px;
-  background: #ffffff09;
-  object-fit: contain;
-  border-radius: 6px;
+.libraryBrowse [data-match="true"] :is(svg, small) {
+  color: #4ade80;
+}
+.libraryBrowse [data-match="false"] :is(svg, small) {
+  color: var(--warning);
+}
+.libraryBrowse .dialogItem {
+  background: rgb(255 255 255 / 7%);
+}
+.libraryBrowse .dialogItem[data-selected="false"],
+.libraryBrowse .dialogItem[data-hidden] {
+  background: transparent;
+}
+.libraryBrowse .dialogItem .grow {
+  min-width: 0;
+  text-align: left;
+}
+.libraryBrowse .dialogItem .py-icon {
+  margin: -8px;
+}
+.libraryBrowse .dialogItem strong,
+.libraryBrowse .dialogItem small,
+.libraryCard > span:last-child {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.libraryBrowse .dialogItem strong {
+  font: 500 13px/20px var(--font-sans);
+}
+.libraryBrowse .dialogItem small {
+  line-height: 16px;
+  white-space: pre;
 }
 .libraryCards {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 10px;
+  gap: 12px 8px;
 }
 .libraryCard {
   display: grid;
-  gap: 6px;
   grid-template-columns: minmax(0, 1fr);
+  gap: 6px;
   text-align: left;
-  padding: 2px;
+  font: 500 12px/16px var(--font-sans);
+  letter-spacing: 0.03px;
+  color: var(--muted);
 }
-.libraryCard strong {
-  font-size: 12px;
+.libraryCard[aria-pressed="true"] {
+  color: var(--foreground);
 }
 .libraryCard[aria-pressed="true"] .closetPreview {
   outline: 2px solid currentColor;
+  outline-offset: -2px;
 }
 .libraryCard:hover .closetPreview {
   background: var(--surface-secondary);
 }
-.librarySelection {
-  border-radius: 12px;
-  background: var(--surface-tertiary);
-  padding: 10px;
-}
-.librarySelection .closetPreview {
-  width: 38px;
-}
-.librarySelection .closetPreview span {
-  display: none;
-}
-.libraryBrowse .saveLayer {
-  margin-top: auto;
-  padding: 12px 0 0;
-  border-top: 1px solid var(--border);
-  border-bottom: 0;
+.libraryActions {
+  gap: 8px;
+  height: 36px;
 }
 .closetPreview {
   display: grid;
-  position: relative;
-  aspect-ratio: 1;
   place-items: center;
+  position: relative;
   overflow: hidden;
-  border-radius: 10px;
-  background: var(--background);
+  aspect-ratio: 1;
+  border-radius: 9px;
+  background: repeating-conic-gradient(#101010 0 25%, #0a0a0a 0 50%) 0 0 / 20px
+    20px;
+}
+.dialogItem .closetPreview {
+  width: 36px;
+  flex: none;
 }
 .closetPreview img {
+  position: absolute;
+  inset: 0;
   width: 100%;
   height: 100%;
   object-fit: contain;
-  position: absolute;
-  inset: 0;
   filter: drop-shadow(0 6px 6px #0005);
 }
-.closetPreview span {
-  position: absolute;
-  bottom: 8px;
-  left: 8px;
-  padding: 3px 6px;
-  border-radius: 5px;
-  font-size: 10px;
-  letter-spacing: 0.03em;
-  color: #b5eddb;
-  background: #172422de;
-}
-.libraryEmpty {
-  padding: 30px 14px;
-  display: grid;
+
+.libraryBrowse .dialogItem button.row.grow {
+  flex-direction: row;
   gap: 10px;
-  text-align: center;
-  justify-items: center;
+  justify-content: flex-start;
 }
-.libraryEmpty > svg {
-  width: 34px;
-  height: 34px;
+.libraryBrowse .dialogItem[data-hidden] > svg,
+.libraryBrowse .py-field svg.lucide {
   color: var(--muted);
-  margin-bottom: 4px;
 }
-.garmentLibrary small {
-  line-height: 1.5;
+.libraryBrowse .libraryCard .closetPreview {
+  height: round(
+    down,
+    calc((var(--dock-width) - 2 * var(--panel-inset) - 16px) / 3),
+    1px
+  );
+  width: 100%;
+  aspect-ratio: auto;
+}
+.libraryBrowse .dialogItem .lucide-heart[data-favorite="true"] {
+  fill: currentColor;
 }

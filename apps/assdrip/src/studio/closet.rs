@@ -193,6 +193,56 @@ pub(super) fn save(
     Ok(key)
 }
 
+fn open_saved(root: &Path, key: &str) -> Result<(Wardrobe, Card)> {
+    let (dir, mut card) = entry(root, key)?;
+    card.name = validate_name(&card.name)?;
+    let path = dir.join("item");
+    check_entry(&path)?;
+    let file = path.join("wardrobe.adwardrobe");
+    checked_bytes(&file, &card.manifest, 64 << 10)?;
+    let saved = Wardrobe::open(&file)?;
+    if saved.pieces.len() != 1
+        || saved.saved_hash.as_ref() != Some(&card.manifest)
+        || card.body.as_ref() != saved.profile.as_ref().map(|p| &p.hash)
+    {
+        return Err(invalid("This entry is not a single garment."));
+    }
+    Ok((saved, card))
+}
+
+// Only read the saved wardrobe after the user asks to reuse a fit. The
+// active wardrobe is not locked during disk IO and wear rechecks both rigs.
+#[tauri::command]
+pub(super) async fn garment_refit(
+    state: tauri::State<'_, Studio>,
+    key: String,
+    target: String,
+) -> std::result::Result<Value, String> {
+    let current = state.current.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let profile = current
+            .lock()
+            .map_err(|_| "Please restart the editor.")?
+            .wardrobe
+            .profile
+            .clone()
+            .filter(|p| p.hash == target)
+            .ok_or("The selected body changed.")?;
+        let root = catalog::library()
+            .map_err(|e| e.detail)?
+            .with_file_name("Garments");
+        let (saved, card) = open_saved(&root, &key).map_err(|e| e.detail)?;
+        let base = saved
+            .profile
+            .filter(|_| card.fitted)
+            .ok_or("Missing saved fit.")?;
+        let (surface, skeleton) = wardrobe::refit_checks(&base, &profile);
+        Ok(json!({"surface":surface, "skeleton":skeleton}))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 pub(super) fn wear(
     root: &Path,
     w: &mut Wardrobe,
@@ -200,19 +250,8 @@ pub(super) fn wear(
     source: bool,
     stop: &AtomicBool,
 ) -> Result<()> {
-    let (dir, card) = entry(root, key)?;
-    let name = validate_name(&card.name)?;
-    let path = dir.join("item");
-    check_entry(&path)?;
-    let file = path.join("wardrobe.adwardrobe");
-    checked_bytes(&file, &card.manifest, 64 << 10)?;
-    let mut saved = Wardrobe::open(&file)?;
-    if saved.pieces.len() != 1
-        || saved.saved_hash.as_ref() != Some(&card.manifest)
-        || card.body.as_ref() != saved.profile.as_ref().map(|p| &p.hash)
-    {
-        return Err(invalid("This entry is not a single garment."));
-    }
+    let (mut saved, card) = open_saved(root, key)?;
+    let name = card.name;
     let body = w.profile.clone();
     if !source && card.fitted {
         let target = body

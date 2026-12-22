@@ -90,6 +90,18 @@ pub(super) struct Wardrobe {
     pub file: Option<PathBuf>,
     pub saved_hash: Option<String>,
 }
+// Keep the library review and the final resize on identical criteria.
+pub(super) fn refit_checks(base: &Profile, target: &Profile) -> (bool, bool) {
+    (
+        ad_geometry::resize::matching_surface(&base.body, &target.body),
+        base.rig.0.iter().map(|b| (&b.name, b.parent)).eq(target
+            .rig
+            .0
+            .iter()
+            .map(|b| (&b.name, b.parent))),
+    )
+}
+
 pub(super) fn profile_name(p: &Profile) -> String {
     p.meta["source_mesh"]
         .as_str()
@@ -265,13 +277,7 @@ impl Wardrobe {
                     .as_ref()
                     .is_some_and(|m| m.0.skin.bones > 0)
                 {
-                    if !ad_geometry::resize::matching_surface(&base.body, &profile.body)
-                        || base.rig.0.iter().map(|b| (&b.name, b.parent)).ne(profile
-                            .rig
-                            .0
-                            .iter()
-                            .map(|b| (&b.name, b.parent)))
-                    {
+                    if refit_checks(base, &profile) != (true, true) {
                         return Err(invalid(
                             "Different body topology or bone order. The current wardrobe is unchanged.",
                         ));
@@ -1266,6 +1272,20 @@ mod tests {
     fn vest() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj")
     }
+    #[test]
+    fn library_refit_checks_topology_and_bone_order_independently() -> Result<()> {
+        let path = vest().with_file_name("profile.json");
+        let base = ad_interchange::load_profile(&path)?;
+        let mut target = ad_interchange::load_profile(&path)?;
+        assert_eq!(refit_checks(&base, &target), (true, true));
+        target.rig.0[0].name.push_str("_other");
+        assert_eq!(refit_checks(&base, &target), (true, false));
+        target.rig.0[0].name.clone_from(&base.rig.0[0].name);
+        target.body.faces.pop();
+        assert_eq!(refit_checks(&base, &target), (false, true));
+        Ok(())
+    }
+
     #[test]
     fn portable_copy_keeps_the_open_wardrobe_and_its_dirty_state() -> Result<()> {
         let dir = tempfile::tempdir()?;

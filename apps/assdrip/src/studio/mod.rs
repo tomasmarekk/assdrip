@@ -1767,6 +1767,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             detail_preview,
             openings::blocked_openings,
             closet::garment_library,
+            closet::garment_refit,
             closet::garment_thumbnail,
             proximity::body_distances,
             dress_preview,

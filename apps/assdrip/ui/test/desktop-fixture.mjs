@@ -128,6 +128,12 @@ export function installBridge(scenario) {
         case "plugin:window|start_dragging":
         case "plugin:window|destroy":
           return;
+        case "garment_library":
+          if (stub.libraryError) throw Error("Read error");
+          return { cards: stub.garments ?? [], unavailable: 0 };
+        case "garment_refit":
+          if (args.target !== state.profile.hash) throw Error("Stale target");
+          return structuredClone(stub.compatibility);
         case "progress":
           return stub.progress ?? { stage: "", count: 0 };
         case "pick":
@@ -148,6 +154,9 @@ export function installBridge(scenario) {
               stub.finish = resolve;
             });
           if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (args.action.type === "show")
+            state.pieces.find((p) => p.id === args.action.id).visible =
+              args.action.visible;
           if (args.action.type === "saveOutfit")
             state.outfits.push({
               name: args.action.name,
