@@ -1,0 +1,93 @@
+name: Release
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-assdrip
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Check release version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Require main and a new version
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Select main to release."; exit 1; }
+          repo="repos/$GITHUB_REPOSITORY"
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/apps/assdrip/tauri.conf.json?ref=$GITHUB_SHA" | jq -er .version)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          refs=$(gh api "$repo/git/matching-refs/tags/v$version")
+          if jq -e --arg ref "refs/tags/v$version" 'any(.[]; .ref == $ref)' <<< "$refs"; then
+            echo "::error::v$version already exists. Bump the desktop version before publishing."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  validate:
+    needs: check
+    uses: ./.github/workflows/ci.yml
+    with:
+      release_asset: true
+
+  publish:
+    name: Publish v${{ needs.check.outputs.version }}
+    needs: [check, validate]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      # This job never checks out or runs repository code with write access.
+      - name: Publish the checked ZIP with empty release notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.check.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          tag="v$VERSION"
+          zip="AssDrip-$VERSION-win64.zip"
+          gh run download "$GITHUB_RUN_ID" --name windows-release --dir dist
+          test -s "dist/$zip"
+          unzip -tq "dist/$zip"
+          digest="sha256:$(sha256sum "dist/$zip" | cut -d' ' -f1)"
+          require_current() {
+            [[ "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] ||
+              { echo "::error::main changed during release. Run again from its new tip."; exit 1; }
+            refs=$(gh api "$repo/git/matching-refs/tags/$tag")
+            jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)' <<< "$refs" > /dev/null
+          }
+          require_current
+          id=$(gh api "$repo/releases" -f tag_name="$tag" -f name="AssDrip $tag" \
+            -f target_commitish="$GITHUB_SHA" -f body='' -F generate_release_notes=false -F draft=true --jq .id)
+          [[ "$id" =~ ^[0-9]+$ ]]
+          curl --fail-with-body --silent --show-error -o /dev/null \
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' \
+            --data-binary "@dist/$zip" "https://uploads.github.com/$repo/releases/$id/assets?name=$zip"
+          validate_release() {
+            jq -e --arg tag "$tag" --arg zip "$zip" --arg digest "$digest" --argjson draft "$1" '
+              .draft == $draft and .tag_name == $tag and (.body // "") == "" and
+              (.assets | length) == 1 and .assets[0].name == $zip and
+              .assets[0].state == "uploaded" and .assets[0].digest == $digest' > /dev/null
+          }
+          gh api "$repo/releases/$id" | validate_release true
+          require_current
+          gh api --method PATCH "$repo/releases/$id" -F draft=false -f body='' -f make_latest=true | validate_release false
+          [[ "$(gh api "$repo/git/ref/tags/$tag" --jq .object.sha)" == "$GITHUB_SHA" ]]
+          echo "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" >> "$GITHUB_STEP_SUMMARY"
