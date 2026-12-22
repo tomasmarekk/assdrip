@@ -3,6 +3,7 @@ type DepthPass = (wgpu::RenderPipeline, wgpu::BindGroup);
 use eframe::{
     egui::{self, Pos2, Rect, Vec2},
     egui_wgpu::{Callback, CallbackResources, CallbackTrait, RenderState},
+    wgpu,
 };
 use glam::{DVec3, Mat4, Quat, Vec3};
 use wgpu::util::DeviceExt;

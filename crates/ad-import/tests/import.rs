@@ -75,6 +75,31 @@ fn same_panel_in_all_four_formats() {
     }
 }
 #[test]
+fn embedded_gltf_buffer_and_texture_match_external_files() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+
+    let panel = read(&root().join("import/panel.gltf")).unwrap();
+    let source = std::str::from_utf8(&panel.inputs["panel.gltf"]).unwrap();
+    let buffer = STANDARD.encode(&panel.inputs["panel.bin"]);
+    let texture = STANDARD.encode(&panel.inputs["corners.png"]);
+    let load = |data: &str| {
+        let json = source
+            .replace(
+                "panel.bin",
+                &format!("data:application/octet-stream;base64,{data}"),
+            )
+            .replace("corners.png", &format!("data:image/png;base64,{texture}"));
+        from_inputs(
+            "panel.gltf",
+            [("panel.gltf".into(), json.into_bytes().into())].into(),
+        )
+    };
+    let embedded = load(&buffer).unwrap();
+    assert_eq!(embedded.mesh, panel.mesh);
+    assert_eq!(embedded.textures, panel.textures);
+    assert!(load(&format!("{buffer}!")).is_err());
+}
+#[test]
 fn vest_respects_topological_indices() {
     let d = read(&root().join("fixed/data/vest.obj")).unwrap();
     assert_eq!((d.mesh.positions.len(), d.mesh.faces.len()), (48, 64));

@@ -20,8 +20,8 @@ tauri = { version = "2", features = ["custom-protocol"] }
 getrandom = "0.4"
 ad-import.workspace = true
 glam.workspace = true
-eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
-wgpu = { version = "30", default-features = false, features = ["std", "dx12", "wgsl"] }
+# The viewport and eframe's render callbacks must use the same wgpu types.
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts"] }
 bytemuck = { version = "1", features = ["derive"] }
 rfd = "0.18"
 image = { version = "0.25", default-features = false, features = ["png"] }

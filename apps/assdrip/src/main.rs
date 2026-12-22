@@ -28,6 +28,7 @@ use ad_project::motion;
 use eframe::{
     egui::{self, Align2, Color32, FontId, Key, PointerButton, RichText, Stroke, Ui, Vec2},
     egui_wgpu::WgpuSetup,
+    wgpu,
 };
 use scene::Scene;
 use std::sync::mpsc::Receiver;
