@@ -148,6 +148,16 @@ export function installBridge(scenario) {
               stub.finish = resolve;
             });
           if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (args.action.type === "loadMotions") {
+            if (stub.stopped) throw Error("Cancelled");
+            const { stock, paths, browse } = args.action;
+            return {
+              ...state,
+              result: browse
+                ? { sequences: stock ? stub.stock : stub.project }
+                : { imported: paths },
+            };
+          }
           if (args.action.type === "presets")
             return { ...state, result: stub.presets ?? null };
 

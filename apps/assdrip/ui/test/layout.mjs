@@ -1,3 +1,4 @@
+import { checkPlaybackScreens } from "./playback-layout.mjs";
 import { checkMaskScreens } from "./mask-layout.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
@@ -12,7 +13,7 @@ import { installBridge } from "./desktop-fixture.mjs";
 // frame. After npm run build, run npm run test:layout. STUDIO_CAPTURE writes
 // screenshots and measurements locally. For pixel checks set STUDIO_REFERENCES
 // to the directory of 1x Figma PNGs (header.png, 18.01.png to 18.06.png
-// and context-hints.png).
+// 14.02.png and context-hints.png).
 // Never store character files or design screenshots in the repository.
 const output = process.env.STUDIO_CAPTURE;
 const references = process.env.STUDIO_REFERENCES;
@@ -104,58 +105,80 @@ try {
     }
   };
   const capture = async (id, header = false) => {
-    if (!output && !(references && header)) return;
+    const modal = id === "14.02";
+    if (!output && !(references && (header || modal))) return;
     const png = await page.screenshot({
       animations: "disabled",
       ...(header ? { clip: { x: 0, y: 0, width: 1440, height: 64 } } : {}),
     });
     if (output) writeFileSync(join(output, id + ".actual.png"), png);
-    if (!references || !header) return;
+    if (!references || !(header || modal)) return;
     const reference = readFileSync(join(references, id + ".png"));
     const scores = await page.evaluate(
-      async (pair) => {
+      async ({ pair, modal }) => {
+        const height = modal ? 910 : 64;
         const images = await Promise.all(
           pair.map(async (data) => {
             const blob = await fetch("data:image/png;base64," + data).then(
               (r) => r.blob(),
             );
             const bitmap = await createImageBitmap(blob);
-            if (bitmap.width !== 1440 || bitmap.height < 64)
+            if (bitmap.width !== 1440 || bitmap.height < height)
               throw Error("Expected a 1440 px wide frame or toolbar");
-            const ctx = new OffscreenCanvas(1440, 64).getContext("2d");
+            const ctx = new OffscreenCanvas(1440, height).getContext("2d");
             ctx.drawImage(bitmap, 0, 0);
             bitmap.close();
-            return ctx.getImageData(0, 0, 1440, 64).data;
+            return ctx.getImageData(0, 0, 1440, height).data;
           }),
         );
-        return ["minimize", "maximize/restore", "close"].map(
-          (control, index) => {
-            let total = 0,
-              large = 0;
-            const left = 1302 + 46 * index;
-            for (let y = 0; y < 64; y++)
-              for (let x = left; x < left + 46; x++) {
-                const offset = (1440 * y + x) * 4;
-                let delta = 0;
-                for (let c = 0; c < 3; c++)
-                  delta = Math.max(
-                    delta,
-                    Math.abs(images[0][offset + c] - images[1][offset + c]),
-                  );
-                total += delta;
-                if (delta > 40) large++;
-              }
-            return { control, mean: total / (46 * 64), large };
-          },
+        const regions = ["minimize", "maximize/restore", "close"].map(
+          (name, i) => [name, 1302 + 46 * i, 0, 46, 64],
         );
+        if (modal)
+          regions.push(
+            ["inactive toolbar", 680, 0, 110, 64],
+            ["dimmed sidebar", 10, 70, 200, 10],
+            ["dialog border", 442, 316, 10, 340],
+            ["dialog corner", 442, 211, 24, 24],
+            ["selected row", 681, 402, 234, 54],
+            ["checkbox", 943, 419, 20, 20],
+            ["motion icon", 477, 413, 32, 32],
+          );
+        return regions.map(([control, left, top, w, h]) => {
+          let total = 0,
+            worst = 0,
+            flat = 0,
+            large = 0;
+          for (let y = top; y < top + h; y++)
+            for (let x = left; x < left + w; x++) {
+              const offset = (1440 * y + x) * 4;
+              let delta = 0;
+              for (let c = 0; c < 3; c++)
+                delta = Math.max(
+                  delta,
+                  Math.abs(images[0][offset + c] - images[1][offset + c]),
+                );
+              // The tick has only a one-pixel stroke. Measure every edge
+              // separately from the solid white interior of its 20px square.
+              worst = Math.max(worst, delta);
+              if (images[1][offset] === 255) flat = Math.max(flat, delta);
+              total += delta;
+              if (delta > 40) large++;
+            }
+          return { control, mean: total / (w * h), large, worst, flat };
+        });
       },
-      [png, reference].map((b) => b.toString("base64")),
+      { pair: [png, reference].map((b) => b.toString("base64")), modal },
     );
     for (const score of scores) {
       metrics.push({ id, ...score });
       // Two rasterizers can disagree on antialiased edge pixels. Fail on
       // shifted strokes, missing icons or a different button background.
-      if (score.mean > 1.5 || score.large > 8) failures.push([id, score]);
+      if (score.control === "checkbox") {
+        if (score.flat > 1 || score.worst > 34 || score.mean > 3)
+          failures.push([id, score]);
+      } else if (score.mean > 1.5 || score.large > 8)
+        failures.push([id, score]);
     }
   };
   await page.locator(".layer").filter({ hasText: "Jacket" }).click();
@@ -657,6 +680,7 @@ try {
   for (const test of [
     checkBrushScreens,
     checkMaskScreens,
+    checkPlaybackScreens,
     checkCharacterScreens,
   ])
     await test({

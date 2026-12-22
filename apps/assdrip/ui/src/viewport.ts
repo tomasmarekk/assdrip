@@ -380,6 +380,11 @@ export class Viewport {
   };
   speed = 1;
   loop = true;
+  playback(speed: number, loop: boolean) {
+    this.speed = speed;
+    this.loop = loop;
+    this.onTick({ ...this.time });
+  }
   private clocks = new Set<(t: Time) => void>();
   watchTime(tick: (t: Time) => void) {
     this.clocks.add(tick);

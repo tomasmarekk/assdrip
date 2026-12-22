@@ -32,6 +32,58 @@ def stock():
     return result
 
 
+def project_label(path):
+    name = re.sub("[^A-Za-z0-9_]", "_", path.split("/")[-1])[:25]
+    return "Game_" + name + "_" + hashlib.sha256(path.encode()).hexdigest()[:8]
+
+
+def check_pose(path, profile, mesh):
+    """Match the first-pose checks in capture_sequence without writing a clip."""
+    sequence = unreal.load_asset(path)
+    if not isinstance(sequence, unreal.AnimSequence):
+        return "missing"
+    opt = unreal.AnimPoseEvaluationOptions()
+    opt.optional_skeletal_mesh = mesh
+    opt.should_retarget = True
+    opt.extract_root_motion = False
+    opt.incorporate_root_motion_into_pose = True
+    ext = unreal.AnimPoseExtensions
+    pose = ext.get_anim_pose_at_time(sequence, 0.0, opt)
+    if not ext.is_valid(pose):
+        return "invalid"
+    names = [str(n) for n in ext.get_bone_names(pose)]
+    unique = set(names)
+    if len(names) != len(unique):
+        return "invalid"
+    for bone in profile["bone_table"]:
+        if bone["name"] not in unique:
+            return "mismatch"
+        ref = bridge._matrix(ext.get_ref_bone_pose(pose, bone["name"], unreal.AnimPoseSpaces.WORLD))
+        if max(abs(x - y) for x, y in zip(ref, bone["bind_component"])) > 1.e-5:
+            return "mismatch"
+    return "compatible"
+
+
+def browse(capture, choices, existing, stock):
+    # A project may contain thousands of sequences. Avoid loading the entire
+    # game into memory. Unchecked entries are validated on explicit import.
+    probe = stock or len(choices) <= 64
+    if probe:
+        _, profile, _, mesh = bridge._current_source(capture)
+    rows = []
+    for path, label in choices.items():
+        state = "unchecked"
+        if label in existing:
+            state = "existing"
+        elif probe:
+            try:
+                state = check_pose(path, profile, mesh)
+            except Exception as exc:
+                unreal.log_warning(f"AssDrip could not sample {label}: {exc}")
+        rows.append(dict(path=path, name=label if stock else path.split("/")[-1], status=state))
+    return rows
+
+
 def main():
     if (SCRIPT.parent != ROOT or not re.fullmatch(r"motions_[0-9a-f]{32}", SCRIPT.stem)
             or not re.fullmatch("Studio_[a-f0-9]{12}", ROOT.name)):
@@ -47,14 +99,19 @@ def main():
     if req["stock"]:
         choices = stock()
     else:
-        entries = set(sequences("/Game"))
-        if not req["paths"]:
-            result["available"] = sorted(entries)
-        if not set(req["paths"]).issubset(entries):
-            raise RuntimeError("Refresh project motions")
-        choices = {p: "Game_" + re.sub("[^A-Za-z0-9_]", "_", p.split("/")[-1])[:25] + "_"
-                   + hashlib.sha256(p.encode()).hexdigest()[:8] for p in req["paths"]}
-    for path, label in choices.items():
+        choices = {p: project_label(p) for p in sequences("/Game")}
+    paths = req["paths"]
+    if not set(paths).issubset(choices):
+        raise RuntimeError("Refresh the motion list")
+    if req["browse"] or (not req["stock"] and not paths):
+        result["available"] = list(choices)
+        result["sequences"] = browse(capture, choices, req["existing"], req["stock"])
+        paths = []
+    elif req["stock"] and not paths:
+        paths = list(choices)
+    for index, path in enumerate(paths):
+        label = choices[path]
+        bridge._write(SCRIPT.with_suffix(".progress"), dict(index=index, label=label))
         try:
             if label in req["existing"]:
                 continue

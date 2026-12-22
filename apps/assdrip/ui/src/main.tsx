@@ -75,6 +75,7 @@ import { Character, type Options } from "./character";
 import { Publish, type Collection } from "./publish";
 import { Projects } from "./projects";
 import { Outfits, worn } from "./outfits";
+import { PlaybackPanel } from "./playback-panel";
 import { MotionLibrary } from "./motion-library";
 import { BrushPanel } from "./brush-panel";
 import {
@@ -229,6 +230,9 @@ function App() {
   const [focusBrush, setFocusBrush] = useState(true);
   const [brushPreview, previewBrush] = useState(false);
   const [fabricTarget, setFabricTarget] = useState<string>();
+  const [playback, showPlayback] = useState(false);
+  const [motionMismatch, setMotionMismatch] = useState(false);
+  const [motionSource, setMotionSource] = useState<"project" | "stock">();
   const [startInFabric, setStartInFabric] = useState(false);
   function openBrush(id: string, fabric = false) {
     setStartInFabric(fabric);
@@ -252,6 +256,27 @@ function App() {
       : null;
   const editing = !!item?.visible && brushing === item.id;
   const painting = editing && !brushPreview;
+  useEffect(() => {
+    if (!view) return;
+    let reference = view.time.reference;
+    return view.watchTime((time) => {
+      if (reference === time.reference) return;
+      reference = time.reference;
+      showPlayback(
+        !reference && !refs.current.data?.brushing && !refs.current.fitting,
+      );
+    });
+  }, [view]);
+  useEffect(() => {
+    if (panel !== "clips") {
+      setMotionSource(undefined);
+      setMotionMismatch(false);
+    }
+  }, [panel]);
+  useEffect(
+    () => showPlayback(false),
+    [selected, editing, browsing, appearance],
+  );
   useEffect(() => {
     view?.clearMark();
   }, [selected, scan, view]);
@@ -599,7 +624,16 @@ function App() {
         !/cancelled/i.test(detail)
       )
         setTransferFailure({ id: String(action.id), detail });
-      else warn(detail);
+      else if (
+        !dispatched &&
+        action.type === "motion" &&
+        /AD_PROFILE_MISMATCH|Clip belongs to (another profile|a different body)/i.test(
+          detail,
+        )
+      ) {
+        setMotionMismatch(true);
+        show("clips");
+      } else warn(detail);
     } finally {
       setCheckingCoverage(false);
       setBusy("");
@@ -928,6 +962,14 @@ function App() {
     !editing &&
     !browsing &&
     !appearance;
+  const playbackAvailable =
+    !browsing &&
+    !appearance &&
+    !displaySettings &&
+    !editing &&
+    !hidden &&
+    (!item || fabricTarget === item.id);
+  const playbackActive = playback && playbackAvailable && !!view;
   const visibility = (
     <>
       <Switch isSelected={body} onChange={reveal}>
@@ -1402,6 +1444,7 @@ function App() {
                     onClick={async () => {
                       adjust(false);
                       inspectBody(false);
+                      showPlayback(false);
                       if (p.visible && !editing) view?.highlight(p.id);
                       if (mask || fitting || selected === p.id) return;
                       if (editing && (item?.canUndo || item?.canRedo)) {
@@ -1954,7 +1997,7 @@ function App() {
             ) : (
               <aside
                 className={editing ? "right dock editing" : "right dock"}
-                hidden={displaySettings || hidden}
+                hidden={displaySettings || hidden || playbackActive}
               >
                 {item && editing ? (
                   <BrushPanel
@@ -2132,6 +2175,25 @@ function App() {
                 )}
               </aside>
             )}
+            {playbackActive && (
+              <aside className="right dock playbackPanel">
+                <PlaybackPanel
+                  view={view}
+                  clip={data?.clip}
+                  layer={item}
+                  title={title}
+                  enabled={!locked && !panel}
+                  connected={!!data?.profile?.project}
+                  close={() => showPlayback(false)}
+                  choose={(source) => {
+                    setMotionSource(source);
+                    show("clips");
+                  }}
+                  open={() => void choose("motion")}
+                  run={run}
+                />
+              </aside>
+            )}
           </>
         ))}
       {creating && (
@@ -2152,6 +2214,9 @@ function App() {
           view={view}
           clip={creating ? null : data?.clip}
           hasGarments={items.length > 0}
+          chooseMotion={() =>
+            playbackAvailable && !playback ? showPlayback(true) : show("clips")
+          }
           hasFabric={items.some((piece) => piece.visible && piece.movement)}
           setupFabric={
             !displaySettings && item && fabricTarget === item.id
@@ -2192,7 +2257,21 @@ function App() {
           hide={() => setCapture("")}
         />
       )}
-      {panel && !creating && !issue && !capturing && (
+      {panel === "clips" && data && !creating && !issue && !capturing && (
+        <MotionLibrary
+          source={motionSource}
+          close={() => show(null)}
+          data={data}
+          busy={!!busy}
+          run={run}
+          task={task}
+          status={status}
+          mismatch={motionMismatch}
+          back={() => setMotionMismatch(false)}
+          open={() => void choose("motion")}
+        />
+      )}
+      {panel && panel !== "clips" && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
           icon={
@@ -2208,8 +2287,6 @@ function App() {
               <Save />
             ) : panel === "outfits" || panel === "switchLayer" ? (
               <Layers3 />
-            ) : panel === "clips" ? (
-              <Activity />
             ) : panel === "new" || panel === "body" ? (
               <Users />
             ) : panel === "unreal" ? (
@@ -2236,7 +2313,6 @@ function App() {
               new: "New character",
               body: "Change body",
               unreal: "Unreal Engine",
-              clips: "Motion library",
               workingCopy: "Choose import detail",
               discard: "Unsaved changes",
               remove: "Remove " + (victim?.name || "garment") + "?",
@@ -2822,15 +2898,6 @@ function App() {
                 )}
               </div>
             </div>
-          )}
-          {panel === "clips" && data && (
-            <MotionLibrary
-              close={() => show(null)}
-              data={data}
-              busy={!!busy}
-              run={run}
-              open={() => void choose("motion")}
-            />
           )}
         </Dialog>
       )}

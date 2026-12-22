@@ -745,15 +745,24 @@
 }
 .py-backdrop:has(> .dialog) {
   padding-top: 80px;
+  /* Only dim document actions in the title bar. The three 46px caption buttons stay bright. */
+  background:
+    linear-gradient(
+        to right,
+        rgb(5 5 6 / 53%) calc(100% - 138px),
+        transparent 0
+      )
+      top / 100% 64px no-repeat,
+    linear-gradient(transparent 64px, rgb(5 5 6 / 68%) 0);
 }
 .dialog.py-dialog.py-ui {
   max-height: calc(100dvh - 96px);
   width: min(556px, 96vw);
   max-width: 100%;
-  border: 1px solid var(--border);
+  border: 1px solid rgb(255 255 255 / 10%);
   background: var(--surface);
   padding: 0;
-  border-radius: 24px;
+  border-radius: 22px;
   font: 400 13px/20px var(--font-sans);
   overflow: hidden;
 }
@@ -2456,4 +2465,134 @@
 }
 .maskControls > .py-choice {
   font-variation-settings: "wght" 310;
+}
+
+.playbackPanel .playbackControls {
+  gap: 12px;
+}
+.playbackControls .playbackStatus,
+.playbackControls .py-choice {
+  height: 32px;
+  gap: 8px;
+}
+.playbackControls .py-choice {
+  flex-direction: row-reverse;
+  justify-content: space-between;
+}
+.playbackControls .playbackKeys {
+  height: 22px;
+  gap: 6px;
+}
+.playbackControls .playbackLabel {
+  height: 24px;
+}
+.playbackControls .playbackStep {
+  height: 36px;
+  gap: 8px;
+}
+.playbackStep .py-button {
+  flex: 1;
+}
+.playbackControls .py-select-trigger > span {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.playbackControls .py-select-trigger.py-field {
+  min-height: 38px;
+  height: 38px;
+}
+.playbackControls .badFrame {
+  background: rgb(239 67 67 / 15%);
+  min-height: 56px;
+}
+.playbackControls .badFrame svg {
+  color: var(--py-status-error);
+}
+.playbackControls .infoBox {
+  font-size: 13px;
+  gap: 10px;
+}
+.editor .dock .playbackControls p {
+  font: 400 13px/20px var(--font-sans);
+}
+.playbackControls .layerAmount {
+  height: 52px;
+}
+.playbackControls .layerAmount .row {
+  height: 28px;
+}
+.playbackControls .layerAmount .py-thumb {
+  width: 12px;
+  height: 12px;
+}
+.playbackControls .summaryProperty span {
+  color: var(--muted);
+}
+
+.motionRows.motionChoices {
+  gap: 14px;
+}
+.motionSource,
+.motionChoices .grow strong,
+.motionChoices .grow small {
+  display: block;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.motionCheck {
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--background);
+}
+.motionRows button[aria-pressed="true"] .motionCheck {
+  background: white;
+  color: var(--background);
+}
+.dialog .motionChoices .motionCheck svg.lucide {
+  width: 14px;
+  height: 14px;
+}
+
+.dialog .motionRows button {
+  gap: 10px;
+}
+.dialog .motionRows .tileIcon {
+  width: 32px;
+  height: 32px;
+  border-radius: 9px;
+}
+.dialog .motionRows .grow {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 1px;
+}
+.dialog .motionChoices button[data-disabled] {
+  color: var(--foreground);
+}
+.dialog .motionChoices button[data-disabled] > svg {
+  color: var(--muted);
+}
+.dialog .motionProgress strong {
+  font-size: 14px;
+}
+.dialog .motionProgress ~ .dialogActions .py-button {
+  width: auto;
+  min-width: 118px;
+}
+.dialog .motionChoices ~ .dialogActions button:last-child {
+  min-width: 130px;
+}
+.dialog .mismatchActions button:last-child {
+  min-width: 144px;
+}
+.dialog
+  :is(.mismatchActions, .motionChoices ~ .dialogActions)
+  button[data-kind="secondary"] {
+  min-width: 123px;
 }

@@ -206,6 +206,16 @@ pub(super) fn execute(
     script: &str,
     stop: &AtomicBool,
 ) -> Result<()> {
+    execute_with_progress(installation, project, script, stop, || {})
+}
+
+fn execute_with_progress(
+    installation: &Path,
+    project: &Path,
+    script: &str,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(),
+) -> Result<()> {
     let root = project
         .parent()
         .ok_or_else(|| invalid("Invalid authoring project."))?;
@@ -231,6 +241,7 @@ pub(super) fn execute(
                 "Unreal took too long to respond."
             }));
         }
+        progress();
         std::thread::sleep(Duration::from_millis(150));
     }
 }
@@ -625,7 +636,9 @@ pub(super) fn motions(
     profile: &Profile,
     stock: bool,
     paths: &[String],
+    browse: bool,
     stop: &AtomicBool,
+    task: &TaskProgress,
 ) -> Result<Value> {
     let (project, engine) =
         linked(profile).ok_or_else(|| invalid("Reconnect this body to an Unreal studio first."))?;
@@ -635,10 +648,16 @@ pub(super) fn motions(
         .as_str()
         .ok_or_else(|| invalid("No capture."))?;
     let valid = |id: &str| id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit());
+    let prefix = if stock {
+        "/MetaHumanCharacter/Optional/Animation/"
+    } else {
+        "/Game/"
+    };
     if !valid(capture)
+        || (browse && !paths.is_empty())
         || paths
             .iter()
-            .any(|p| !p.starts_with("/Game/") || p.contains(".."))
+            .any(|p| !p.starts_with(prefix) || p.contains(".."))
     {
         return Err(invalid("Invalid motion selection."));
     }
@@ -655,10 +674,20 @@ pub(super) fn motions(
     }
     write_json(
         &root.join(format!("{stem}.request")),
-        &json!({"stock":stock,"paths":paths,"capture":capture,"existing":existing,"hash":profile.hash}),
+        &json!({"stock":stock,"paths":paths,"browse":browse,"capture":capture,"existing":existing,"hash":profile.hash}),
     )?;
     fs::File::create_new(root.join(&script))?.write_all(include_bytes!("motions.py"))?;
-    execute(&engine, &project, &script, stop)?;
+    let progress = root.join(format!("{stem}.progress"));
+    execute_with_progress(&engine, &project, &script, stop, || {
+        if let Ok(status) = read_metadata(&progress)
+            && let Some(index) = status["index"].as_u64()
+            && let Some(label) = status["label"].as_str()
+            && index < paths.len() as u64
+        {
+            task.begin(label);
+            task.count.store(index as usize + 1, Ordering::Relaxed);
+        }
+    })?;
     let result = read_metadata(&report).map_err(|_| {
         invalid(format!(
             "Motion import failed. See {}",
@@ -712,7 +741,7 @@ mod tests {
         }
         let profile = catalog::reopen(&library, &card)?;
         let stop = AtomicBool::new(false);
-        let list = motions(&profile, false, &[], &stop)?;
+        let list = motions(&profile, false, &[], true, &stop, &TaskProgress::default())?;
         assert!(
             list["available"]
                 .as_array()
@@ -720,7 +749,14 @@ mod tests {
                 .contains(&json!(sequence))
         );
         assert!(list["imported"].as_array().unwrap().is_empty());
-        let result = motions(&profile, false, &[sequence], &stop)?;
+        let result = motions(
+            &profile,
+            false,
+            &[sequence],
+            false,
+            &stop,
+            &TaskProgress::default(),
+        )?;
         assert_eq!(result["failed"], json!([]));
         assert_eq!(result["imported"].as_array().unwrap().len(), 1);
         let reopened = catalog::reopen(&library, &card)?;

@@ -136,6 +136,8 @@ enum ImportQuality {
 enum Action {
     Start,
     LoadMotions {
+        #[serde(default)]
+        browse: bool,
         stock: bool,
         paths: Vec<String>,
     },
@@ -521,7 +523,11 @@ impl Workspace {
                 }
                 w.dirty = dirty || changed;
             }
-            LoadMotions { stock, paths } => {
+            LoadMotions {
+                stock,
+                paths,
+                browse,
+            } => {
                 task.begin(if stock {
                     "Reading MetaHuman movements in Unreal"
                 } else {
@@ -533,7 +539,9 @@ impl Workspace {
                         .ok_or_else(|| invalid("Choose a character."))?,
                     stock,
                     &paths,
+                    browse,
                     stop,
+                    task,
                 )?;
             }
             Presets { installation } => {
@@ -2028,12 +2036,56 @@ pub(super) fn export_wardrobe(
 mod interaction_tests {
     use super::*;
     #[test]
+    #[ignore = "Requires a fresh linked QA studio without Run in its library"]
+    fn select_installed_motion() -> Result<()> {
+        let hash = std::env::var("ASSDRIP_QA_HASH").map_err(invalid)?;
+        let (root, card) = library::lookup(&hash)?;
+        let profile = catalog::reopen(&root, &card)?;
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let before = motion::list(&root, &profile)?.len();
+        let list = creator::motions(&profile, true, &[], true, &stop, &task)?;
+        let entries = list["sequences"].as_array().unwrap();
+        println!("{} stock entries", entries.len());
+        let run = entries.iter().find(|e| e["name"] == "Run").unwrap();
+        assert_eq!(run["status"], "compatible");
+        assert!(list["imported"].as_array().unwrap().is_empty());
+        assert_eq!(motion::list(&root, &profile)?.len(), before);
+        let result = creator::motions(
+            &profile,
+            true,
+            &[run["path"].as_str().unwrap().to_owned()],
+            false,
+            &stop,
+            &task,
+        )?;
+        assert_eq!(result["failed"], json!([]));
+        assert_eq!(result["imported"].as_array().unwrap().len(), 1);
+        let clips = motion::list(&root, &profile)?;
+        assert_eq!(clips.len(), before + 1);
+        let entry = clips.iter().find(|x| x.name == "Run").unwrap();
+        let sample = load_clip(&entry.path, &profile)?;
+        println!(
+            "Selected Run reloaded with {} frames",
+            sample.samples.frames()
+        );
+        assert!(sample.samples.frames() > 0);
+        Ok(())
+    }
+    #[test]
     #[ignore = "Requires a linked private UE 5.9 studio with the MetaHuman optional animation pack"]
     fn installed_motions() -> Result<()> {
         let hash = std::env::var("ASSDRIP_QA_HASH").map_err(invalid)?;
         let (root, card) = library::lookup(&hash)?;
         let profile = catalog::reopen(&root, &card)?;
-        let result = creator::motions(&profile, true, &[], &AtomicBool::new(false))?;
+        let result = creator::motions(
+            &profile,
+            true,
+            &[],
+            false,
+            &AtomicBool::new(false),
+            &TaskProgress::default(),
+        )?;
         println!("Motion import {result}");
         let mut names = vec![];
         for entry in motion::list(&root, &profile)? {

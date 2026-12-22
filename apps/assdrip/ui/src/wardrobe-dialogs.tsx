@@ -37,7 +37,7 @@ export function Property({
   );
 }
 
-function SummaryRow({
+export function SummaryRow({
   icon,
   label,
   value,

@@ -254,6 +254,7 @@ export function Timeline({
   clip,
   hasFabric,
   hasGarments,
+  chooseMotion,
   setupFabric,
   choose,
   disabled,
@@ -262,6 +263,7 @@ export function Timeline({
   clip?: Clip | null;
   hasFabric: boolean;
   hasGarments: boolean;
+  chooseMotion: () => void;
   setupFabric?: () => void;
   choose: () => void;
   disabled: boolean;
@@ -273,8 +275,8 @@ export function Timeline({
     fabric: false,
     rate: 0,
   });
-  const [speed, rate] = useState(1),
-    [loop, toggle] = useState(true);
+  const speed = view?.speed ?? 1,
+    loop = view?.loop ?? true;
   useEffect(() => view?.watchTime(tick), [view]);
   const frame = Math.round(time.frame),
     last = clip ? clip.frames - 1 : 0;
@@ -327,8 +329,7 @@ export function Timeline({
           disabled={!clip || disabled}
           active={loop}
           onPress={() => {
-            if (view) view.loop = !loop;
-            toggle(!loop);
+            view?.playback(speed, !loop);
           }}
         >
           <Repeat />
@@ -372,7 +373,7 @@ export function Timeline({
           className="chooseMotion"
           size="sm"
           variant="secondary"
-          onPress={choose}
+          onPress={chooseMotion}
         >
           <Plus /> Choose motion
         </Button>
@@ -384,16 +385,20 @@ export function Timeline({
             size="sm"
             onPress={() => {
               const s = speed === 2 ? 0.25 : speed * 2;
-              rate(s);
-              if (view) view.speed = s;
+              view?.playback(s, loop);
             }}
           >
             {speed}×<ChevronDown />
           </Button>
-          <small data-fps={time.playing ? time.rate : 0}>
-            {time.playing && time.rate
-              ? time.rate + " FPS"
-              : clip.fps.toFixed(0) + " fps"}
+          <small
+            data-fps={time.playing ? time.rate : 0}
+            title={
+              time.playing && time.rate
+                ? time.rate + " FPS · Live preview"
+                : "Clip frame rate"
+            }
+          >
+            {clip.fps.toFixed(0) + " fps"}
           </small>
         </>
       )}
@@ -584,12 +589,20 @@ export function Inspector({
   // Only offer the timeline shortcut where opening the brush is safe.
   // Leaving another tab could silently discard a material or layer draft.
   useEffect(() => {
-    if (blocked || !item.weighted || tab !== "Fit" || rename || finishes.dirty)
+    if (
+      dirty ||
+      !item.visible ||
+      !item.weighted ||
+      tab !== "Fit" ||
+      rename ||
+      finishes.dirty
+    )
       return;
     fabricTarget(item.id);
     return () => fabricTarget(undefined);
   }, [
-    blocked,
+    dirty,
+    item.visible,
     item.id,
     item.weighted,
     tab,
