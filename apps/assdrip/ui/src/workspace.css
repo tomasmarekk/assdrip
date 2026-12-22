@@ -2348,3 +2348,112 @@
 .brushReview .fabricLegend + .infoBox {
   min-height: 72px;
 }
+
+.maskEditor .maskControls {
+  gap: 12px;
+}
+.maskTools .py-button {
+  grid-column: span 6;
+}
+.maskRadius {
+  padding-bottom: 2px;
+}
+.maskRadius .row {
+  height: 28px;
+  margin-bottom: 2px;
+}
+.maskRadius output {
+  padding: 2px 9px;
+  background: var(--background);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: 400 12px/20px var(--font-sans);
+}
+.maskRadius .py-range-track {
+  height: 20px;
+}
+.maskRadius .py-thumb {
+  width: 12px;
+  height: 12px;
+}
+.maskControls .maskStatus,
+.maskControls > .py-choice {
+  min-height: 32px;
+}
+.maskControls .mintKey,
+.maskControls .brushHistory,
+.maskControls .maskPair {
+  min-height: 36px;
+}
+.maskControls .brushHistory {
+  gap: 7px;
+}
+.maskControls .maskPair button {
+  flex: 1;
+}
+.maskControls .maskOptions {
+  display: flex;
+  gap: 8px;
+}
+.editor .dock .maskControls p {
+  font: 400 13px/20px var(--font-sans);
+}
+.maskControls .summaryProperty small {
+  font-size: 13px;
+}
+.maskControls:has(.maskTools) .summaryProperty span {
+  color: var(--muted);
+}
+.maskProgress {
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--default);
+  display: grid;
+  gap: 6px;
+}
+.maskProgress .row {
+  min-height: 24px;
+}
+.maskProgress strong {
+  overflow-wrap: anywhere;
+}
+.maskProgress .py-progress {
+  height: 5px;
+}
+
+.maskEditor .panelHeading .tileIcon,
+.maskEditor .panelHeading .tileIcon svg {
+  color: var(--foreground);
+}
+.maskEditor .maskStatus,
+.maskEditor .mintKey,
+.maskEditor .maskPair {
+  gap: 8px;
+}
+.maskEditor .maskTools .py-button[aria-pressed="false"] {
+  color: var(--muted);
+}
+.maskControls .brushHistory .py-icon {
+  background: #0f0f10;
+  box-shadow: inset 0 0 0 1px var(--border);
+  border-radius: 10px;
+}
+.maskControls .brushHistory small {
+  padding-left: 7px;
+  border-left: 1px solid var(--border);
+}
+.maskControls .infoBox,
+.maskChanged .infoBox {
+  font-size: 13px;
+  gap: 10px;
+}
+.maskChanged .infoBox {
+  min-height: 72px;
+}
+.dialog .maskProgress ~ .dialogActions .py-button {
+  width: 115px;
+  padding-inline: 8px;
+}
+.maskControls > .py-choice {
+  font-variation-settings: "wght" 310;
+}

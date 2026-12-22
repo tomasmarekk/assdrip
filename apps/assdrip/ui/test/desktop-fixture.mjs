@@ -129,7 +129,7 @@ export function installBridge(scenario) {
         case "plugin:window|destroy":
           return;
         case "progress":
-          return { stage: "", count: 0 };
+          return stub.progress ?? { stage: "", count: 0 };
         case "pick":
           return stub[args.kind] ?? null;
         case "preview_preset":
@@ -138,6 +138,7 @@ export function installBridge(scenario) {
         case "close_preview":
           return;
         case "stop_task":
+          stub.stopped = true;
           stub.finish?.();
           return;
         case "dispatch":
@@ -150,6 +151,23 @@ export function installBridge(scenario) {
           if (args.action.type === "presets")
             return { ...state, result: stub.presets ?? null };
 
+          if (args.action.type === "reviewMask") {
+            if (stub.stopped) throw Error("Cancelled");
+            const { id, automatic, fitted } = args.action;
+            const piece = state.pieces.find((p) => p.id === id);
+            return {
+              ...state,
+              result: {
+                id,
+                revision: piece.revision,
+                fitted,
+                frames: automatic && !fitted ? state.clip.frames : 0,
+                spans: automatic || piece.masked ? stub.maskSpans : [],
+              },
+            };
+          }
+          if (stub.maskSpans && args.action.type === "history")
+            state.pieces[0].revision++;
           if (args.action.type === "beginBrush")
             state.brushing = args.action.id;
           if (args.action.type === "endBrush") state.brushing = null;
@@ -169,6 +187,8 @@ export function installBridge(scenario) {
               stub.finish = resolve;
             });
           }
+          if (args.id.startsWith("mask:"))
+            return new Uint16Array(stub.maskSpans.flat()).buffer;
           if (args.id === "groom")
             return new Uint8Array([65, 68, 71, 49, 0]).buffer;
           if (args.id === "animation") {
@@ -204,6 +224,9 @@ export function installBridge(scenario) {
               ],
               i * 12,
             );
+          if (stub.maskSpans && args.id === "body") {
+            for (let i = 0; i < 3; i++) v.set([1.25, 0.25], i * 12 + 6);
+          }
           data.set([0, 1, 2], 42);
           new Float32Array(data.buffer, 45 * 4).set(weights);
           return data.buffer;

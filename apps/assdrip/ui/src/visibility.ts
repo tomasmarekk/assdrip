@@ -241,6 +241,7 @@ export function paintMask(
   window.addEventListener(
     "keydown",
     (e) => {
+      if (document.querySelector('[role="dialog"]')) return;
       if (e.key === "Escape" && active) {
         e.preventDefault();
         finish(true);

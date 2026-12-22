@@ -87,8 +87,8 @@ import {
 import { LayerCard, LayerThumb } from "./layers";
 import { GarmentLibrary, SaveCopy } from "./garment-library";
 import { Fitting } from "./fitting";
-import { MaskEditor } from "./mask-editor";
-import type { Proposal } from "./coverage";
+import { MaskEditor, CheckingCoverage } from "./mask-editor";
+import { masksToReview, type Proposal } from "./coverage";
 import {
   ViewportFeedback,
   CaptureProgress,
@@ -211,6 +211,8 @@ function App() {
   const [attempt, retry] = useState(0);
   const [spacing, setSpacing] = useState(false);
   const [mask, review] = useState<Proposal>();
+  const [checkingCoverage, setCheckingCoverage] = useState(false);
+  const [changedMasks, setChangedMasks] = useState(new Set<string>());
   const [setup, arrange] = useState<{
     id: string;
     added: boolean;
@@ -325,6 +327,9 @@ function App() {
       const request = action.request as { name: string };
       setCapture(request.name);
     }
+    setCheckingCoverage(
+      action.type === "reviewMask" && !!action.automatic && !action.fitted,
+    );
     setBusy(action.type);
     setTask({ stage: "", count: 0 });
     running.current = true;
@@ -374,6 +379,9 @@ function App() {
         return true;
       }
       if (current.starter) setOptions(current.starter);
+      setChangedMasks((previous) =>
+        masksToReview(previous, before.data, current, action),
+      );
       setData(current);
       if (
         action.type === "inspect" ||
@@ -593,6 +601,7 @@ function App() {
         setTransferFailure({ id: String(action.id), detail });
       else warn(detail);
     } finally {
+      setCheckingCoverage(false);
       setBusy("");
       setCapture("");
       running.current = false;
@@ -799,7 +808,7 @@ function App() {
   useEffect(() => expand(false), [note]);
   const status = (
     <>
-      {busy && !quickAction(busy) && (
+      {busy && !checkingCoverage && !quickAction(busy) && (
         <div className="notice row" role="status" aria-live="polite">
           <Spinner />
           <span className="noticeText">
@@ -1726,6 +1735,7 @@ function App() {
             view={view}
             item={item}
             proposal={mask}
+            clip={data?.clip}
             busy={!!busy}
             finish={async (a) => {
               if (!a || (await run(a))) {
@@ -1975,6 +1985,7 @@ function App() {
                   />
                 ) : item ? (
                   <Inspector
+                    coverageChanged={changedMasks.has(item.id)}
                     key={item.id}
                     adjust={() =>
                       arrange({
@@ -2149,6 +2160,14 @@ function App() {
           }
           choose={() => show("clips")}
           disabled={locked}
+        />
+      )}
+      {checkingCoverage && data?.clip && item && (
+        <CheckingCoverage
+          layer={item.name}
+          clip={data.clip}
+          count={task.count}
+          stop={() => void cancel()}
         />
       )}
       {issue && (

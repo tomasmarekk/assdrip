@@ -1,7 +1,13 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { BufferGeometry, Float32BufferAttribute } from "three";
-import { Coverage, pixels, runs, readMask } from "../src/coverage.ts";
+import {
+  Coverage,
+  pixels,
+  runs,
+  readMask,
+  masksToReview,
+} from "../src/coverage.ts";
 
 function geometry() {
   const mesh = new BufferGeometry();
@@ -61,4 +67,34 @@ test("native row spans round-trip at tile borders", () => {
   const data = new Uint16Array(spans.flat());
   assert.deepEqual(runs(readMask(data.buffer)), spans);
   assert.deepEqual(runs(pixels(spans)), spans);
+});
+
+test("coverage reminders follow accepted edits and clear only on the reviewed layer", () => {
+  const snapshot = (revision, brushing = null) => ({
+    brushing,
+    pieces: [
+      { id: "gloves", revision, canUndo: true, masked: true },
+      { id: "hat", revision: 0, masked: true },
+    ],
+  });
+  const old = snapshot(1);
+  const local = snapshot(2, "gloves");
+  const next = snapshot(3);
+  const stale = new Set(["hat"]);
+  const after = (from, to, type, extra = {}) => [
+    ...masksToReview(stale, from, to, { type, id: "gloves", ...extra }),
+  ];
+  assert.deepEqual(after(old, next, "solve"), ["gloves", "hat"]);
+  assert.deepEqual(after(old, next, "rename"), ["hat"]);
+  assert.deepEqual(after(old, local, "brush"), ["hat"]);
+  assert.deepEqual(after(local, next, "endBrush", { discard: true }), ["hat"]);
+  assert.deepEqual(after(local, next, "endBrush", { discard: false }), [
+    "gloves",
+    "hat",
+  ]);
+  assert.deepEqual(after(local, next, "save"), ["gloves", "hat"]);
+  assert.deepEqual(after(old, next, "open"), []);
+  stale.add("gloves");
+  assert.deepEqual(after(old, next, "applyMask"), ["hat"]);
+  assert.deepEqual(after(old, next, "show"), ["gloves", "hat"]);
 });

@@ -1,3 +1,4 @@
+import { checkMaskScreens } from "./mask-layout.mjs";
 import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -653,28 +654,22 @@ try {
   });
   await button("Close window").click();
   await dialog("18.07", [442, 320, 556, 334]);
-  await checkBrushScreens({
-    open: async (scenario) => {
-      await page.close();
-      page = await openStudio(scenario);
-      return page;
-    },
-    button,
-    measure,
-    capture,
-    dialog,
-  });
-  await checkCharacterScreens({
-    open: async (scenario) => {
-      await page.close();
-      page = await openStudio(scenario);
-      return page;
-    },
-    button,
-    measure,
-    capture,
-    dialog,
-  });
+  for (const test of [
+    checkBrushScreens,
+    checkMaskScreens,
+    checkCharacterScreens,
+  ])
+    await test({
+      open: async (scenario) => {
+        await page.close();
+        page = await openStudio(scenario);
+        return page;
+      },
+      button,
+      measure,
+      capture,
+      dialog,
+    });
   if (metrics.length)
     console.table(metrics.map((m) => ({ ...m, mean: m.mean.toFixed(3) })));
   if (output)

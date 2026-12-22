@@ -1,3 +1,4 @@
+import type { Action, Session } from "./api";
 import type { BufferGeometry } from "three";
 
 export const size = 1024;
@@ -109,4 +110,56 @@ export class Coverage {
     }
     idx.needsUpdate = true;
   }
+}
+
+// Keep the accepted mask visible until a replacement is explicitly applied.
+// This reminder tracks changes observed in this open wardrobe only.
+export function masksToReview(
+  previous: ReadonlySet<string>,
+  before: Session | undefined,
+  current: Session,
+  action: Action,
+) {
+  const changed = new Set<string>();
+  if (
+    !before ||
+    ["open", "new", "start", "importProject"].includes(action.type)
+  )
+    return changed;
+  const geometryChanged = [
+    "solve",
+    "place",
+    "tailor",
+    "neckline",
+    "history",
+    "detail",
+    "switch",
+    "transferMissing",
+  ].includes(action.type);
+  for (const piece of current.pieces) {
+    if (
+      !piece.masked ||
+      (action.type === "applyMask" && piece.id === action.id)
+    )
+      continue;
+    const old = before.pieces.find((p) => p.id === piece.id);
+    // A stroke belongs to the local brush history until Done. Closing
+    // implicitly also commits that group, while Discard restores the fit.
+    const committed =
+      before.brushing === piece.id &&
+      !current.brushing &&
+      old?.canUndo &&
+      !(action.type === "endBrush" && action.discard);
+    if (
+      previous.has(piece.id) ||
+      (old?.masked &&
+        (committed ||
+          before.profile?.hash !== current.profile?.hash ||
+          (!current.brushing &&
+            geometryChanged &&
+            old.revision !== piece.revision)))
+    )
+      changed.add(piece.id);
+  }
+  return changed;
 }

@@ -44,6 +44,7 @@ import {
   ArrowUp,
   ArrowDown,
   ScanEye,
+  TriangleAlert,
 } from "lucide-react";
 import {
   type Clip,
@@ -433,6 +434,7 @@ export function Decimal({
   );
 }
 export function Inspector({
+  coverageChanged,
   adjust,
   isolated,
   toggleIsolation,
@@ -454,6 +456,7 @@ export function Inspector({
   transferFailure,
   clearFailure,
 }: {
+  coverageChanged: boolean;
   transferFailure?: string;
   clearFailure: () => void;
   adjust: () => void;
@@ -830,7 +833,13 @@ export function Inspector({
           tab === "Layers"
             ? item.name + "  /  Outfit preview"
             : tab === "Body visibility"
-              ? item.name + "  /  " + (item.masked ? "Masked" : "Weighted")
+              ? item.name +
+                "  /  " +
+                (coverageChanged
+                  ? "Review needed"
+                  : item.masked
+                    ? "Masked"
+                    : "Weighted")
               : summary
                 ? "Inspector  /  " + role
                 : item.name
@@ -980,7 +989,11 @@ export function Inspector({
                     icon={<ScanEye />}
                     title="Body visibility"
                     subtitle={
-                      item.masked ? "Mask applied" : "Review the skin mask"
+                      coverageChanged
+                        ? "Review needed"
+                        : item.masked
+                          ? "Mask applied"
+                          : "Review the skin mask"
                     }
                     isDisabled={blocked || (!item.weighted && !item.masked)}
                     onPress={() => openTab("Body visibility")}
@@ -1494,25 +1507,19 @@ export function Inspector({
             </details>
           </div>
         )}
-        {tab === "Body visibility" && (item.weighted || item.masked) && (
-          <div className="section maskChoices">
-            <h3>Auto visibility</h3>
+        {tab === "Body visibility" && coverageChanged && (
+          <div className="section maskChanged">
+            <div className="infoBox caution">
+              <TriangleAlert />
+              This layer changed after the mask was created. Recheck coverage
+              before export.
+            </div>
+            <div className="row between summaryProperty">
+              <small>Hidden faces</small>
+              <span>{view?.maskCount(item.id).toLocaleString("en")}</span>
+            </div>
             <PanelAction
               icon={<ScanEye />}
-              title="Fitted areas"
-              subtitle="Reference pose only"
-              isDisabled={blocked || !item.weighted}
-              onPress={() =>
-                run({
-                  type: "reviewMask",
-                  id: item.id,
-                  automatic: true,
-                  fitted: true,
-                })
-              }
-            />
-            <PanelAction
-              icon={<Activity />}
               title="Check clip"
               subtitle={
                 motion
@@ -1524,30 +1531,73 @@ export function Inspector({
                 run({ type: "reviewMask", id: item.id, automatic: true })
               }
             />
-            <p>
-              {item.masked
-                ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
-                : "Check clip keeps only areas covered in every frame. The source body stays intact."}
-            </p>
-            <hr />
-            <h3>Manual</h3>
-            <Button
-              size="sm"
+            <PanelAction
+              icon={<Paintbrush />}
+              title="Edit mask"
+              subtitle="Review manually"
               isDisabled={blocked}
-              variant="secondary"
               onPress={() =>
                 run({ type: "reviewMask", id: item.id, automatic: false })
               }
-            >
-              {item.masked ? "Edit mask" : "Paint mask"}
-            </Button>
-            <div className="infoBox">
-              <Info />
-              Review cuffs, cutouts and transparency. Masks affect the preview
-              and Unreal export. Hide a layer to disable its mask.
-            </div>
+            />
           </div>
         )}
+        {tab === "Body visibility" &&
+          !coverageChanged &&
+          (item.weighted || item.masked) && (
+            <div className="section maskChoices">
+              <h3>Auto visibility</h3>
+              <PanelAction
+                icon={<ScanEye />}
+                title="Fitted areas"
+                subtitle="Reference pose only"
+                isDisabled={blocked || !item.weighted}
+                onPress={() =>
+                  run({
+                    type: "reviewMask",
+                    id: item.id,
+                    automatic: true,
+                    fitted: true,
+                  })
+                }
+              />
+              <PanelAction
+                icon={<Activity />}
+                title="Check clip"
+                subtitle={
+                  motion
+                    ? motion.name + "  ·  " + motion.frames + " frames"
+                    : "Choose a motion on the timeline"
+                }
+                isDisabled={blocked || !motion || !item.weighted}
+                onPress={() =>
+                  run({ type: "reviewMask", id: item.id, automatic: true })
+                }
+              />
+              <p>
+                {item.masked
+                  ? "Check this mask after a change of body, fit or motion. Hiding this layer turns its mask off."
+                  : "Check clip keeps only areas covered in every frame. The source body stays intact."}
+              </p>
+              <hr />
+              <h3>Manual</h3>
+              <Button
+                size="sm"
+                isDisabled={blocked}
+                variant="secondary"
+                onPress={() =>
+                  run({ type: "reviewMask", id: item.id, automatic: false })
+                }
+              >
+                {item.masked ? "Edit mask" : "Paint mask"}
+              </Button>
+              <div className="infoBox">
+                <Info />
+                Review cuffs, cutouts and transparency. Masks affect the preview
+                and Unreal export. Hide a layer to disable its mask.
+              </div>
+            </div>
+          )}
         {tab === "Follow the body" && (
           <div className="section">
             <h3>
@@ -1672,7 +1722,7 @@ export function Inspector({
                 run({ type: "reviewMask", id: item.id, automatic: true })
               }
             >
-              Check clip
+              {coverageChanged ? "Recheck coverage" : "Check clip"}
             </Button>
             <Button size="sm" variant="ghost" onPress={back}>
               Back to inspector

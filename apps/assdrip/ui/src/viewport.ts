@@ -49,6 +49,19 @@ export class Viewport {
   private coverage?: Coverage;
   private coverageKey = "";
   private masks: Uint8Array[] = [];
+  private maskIds: string[] = [];
+  private maskCounts = new WeakMap<Uint8Array, number>();
+  maskCount(id: string) {
+    const bits = this.masks[this.maskIds.indexOf(id)];
+    if (!bits || !this.coverage) return 0;
+    const cached = this.maskCounts.get(bits);
+    if (cached !== undefined) return cached;
+    let count = 0;
+    for (let i = 0; i < this.coverage.full.length / 3; i++)
+      if (this.coverage.hidden(bits, i)) count++;
+    this.maskCounts.set(bits, count);
+    return count;
+  }
   reviewMask(proposal: Proposal, stats: (s: PaintStats) => void) {
     const body = this.layers.get("body");
     if (!body) throw Error("Select a body first.");
@@ -616,6 +629,7 @@ export class Viewport {
         masked.map(async (p) => readMask(await buffer("mask:" + p.id))),
       );
       if (gen !== this.generation || this.disposed) return;
+      this.maskIds = masked.map((p) => p.id);
       this.masks = layers;
       this.coverageKey = key;
       (this.coverage ??= new Coverage(geometry)).display(layers);
