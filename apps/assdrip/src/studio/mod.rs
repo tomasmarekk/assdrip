@@ -2681,6 +2681,7 @@ mod interaction_tests {
                         placement: Placement::default(),
                         duplicate: false,
                         accessory: accessory::Accessory {
+                            mount: None,
                             kind: serde_json::from_value(json!(kind)).unwrap(),
                             turns: 0,
                             keep: false,
@@ -2762,6 +2763,7 @@ mod interaction_tests {
                         id: id.clone(),
                         revision: 0,
                         accessory: accessory::Accessory {
+                            mount: None,
                             kind: serde_json::from_value(json!(kind)).unwrap(),
                             turns: 0,
                             keep: false,
@@ -3081,6 +3083,7 @@ mod interaction_tests {
                 };
                 let duplicate = kind == accessory::Kind::Right;
                 let spec = accessory::Accessory {
+                    mount: None,
                     kind,
                     keep: false,
                     under_collar: true,

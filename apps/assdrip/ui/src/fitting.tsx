@@ -1,3 +1,11 @@
+import {
+  Direction,
+  Clearance,
+  DressLength,
+  Option,
+  LimbPlacement,
+  RigidMount,
+} from "./area-settings";
 import { PlacementFields, PlacementIcon } from "./placement-fields";
 import "./placement-fields.css";
 import { MeshReview } from "./mesh-review";
@@ -12,7 +20,7 @@ import {
 } from "./bind-pose";
 import { shortcut } from "./session";
 import { MaterialEditor, useMaterials } from "./material-editor";
-import { Button, Checkbox, Tooltip, Spinner } from "@assdrip/ui";
+import { Button, Spinner } from "@assdrip/ui";
 import {
   Move3D,
   Sun,
@@ -54,74 +62,9 @@ import {
   identity,
 } from "./zones";
 
-const anchors = [
-  "head",
-  "neck_01",
-  "spine_05",
-  "spine_03",
-  "pelvis",
-  "hand_l",
-  "hand_r",
-  "foot_l",
-  "foot_r",
-];
+const mountAnchors = ["head", "neck_01", "spine_05", "spine_03", "pelvis"];
+const anchors = [...mountAnchors, "hand_l", "hand_r", "foot_l", "foot_r"];
 const steps = ["Review mesh", "Body area", "Position & fit"];
-function Option({
-  checked,
-  label,
-  change,
-}: {
-  checked: boolean;
-  label: string;
-  change: (v: boolean) => void;
-}) {
-  return (
-    <Checkbox isSelected={checked} onChange={change} aria-label={label}>
-      <span>{label}</span>
-    </Checkbox>
-  );
-}
-
-function Clearance({
-  ease,
-  allow,
-}: {
-  ease: number;
-  allow: (v: number) => void;
-}) {
-  return (
-    <div className="fitEase" aria-label="Fabric clearance" role="group">
-      {(
-        [
-          [3, "Fitted"],
-          [8, "Regular"],
-          [16, "Relaxed"],
-        ] as const
-      ).map(([v, label]) => (
-        <Tooltip
-          key={v}
-          delay={250}
-          content={
-            <>
-              Aim for {v} mm of space from the body. Seams, folds and the hem
-              can sit farther away.
-            </>
-          }
-        >
-          <Button
-            size="sm"
-            aria-pressed={ease === v}
-            onPress={() => allow(v)}
-            variant="ghost"
-          >
-            {label}
-          </Button>
-        </Tooltip>
-      ))}
-    </div>
-  );
-}
-
 const silhouettes: Record<string, string> = {
   Dress:
     "M9 3Q12 6 15 3L17 4 15 9Q14 11 20 20Q12 23 4 20Q10 11 9 9L7 4Z M9 10H15",
@@ -267,7 +210,7 @@ export function Fitting({
   const [ease, allow] = useState(adjusting ? savedEase : 3);
   const locked = adjusting && !!item.frozen;
   const [confirming, confirmFit] = useState(false);
-  const [showStraighten, enableStraighten] = useState(false);
+  const [showStraighten, enableStraighten] = useState(kind === "Shirt");
   const [matchRise, setMatchRise] = useState(true);
   const [review, reviewMesh] = useState<"split" | "open">();
   const [areaStep, showAreas] = useState(false);
@@ -293,6 +236,19 @@ export function Fitting({
               : kind === "Tie"
                 ? "tie"
                 : null;
+  const [mountJoint, setMountJoint] = useState<string>();
+  const [correctMount, setCorrectMount] = useState<boolean>();
+  const rigid = kind === "Hat" || kind === "Glasses" || kind === "Backpack";
+  const mountJoints = rigid
+    ? mountAnchors.filter((b) => bones.includes(b))
+    : [];
+  const preferred = kind === "Backpack" ? ["spine_03", "spine_05"] : ["head"];
+  const attachment =
+    mountJoint ?? preferred.find((b) => mountJoints.includes(b));
+  const mount =
+    rigid && attachment
+      ? { joint: attachment, correct: correctMount ?? kind === "Backpack" }
+      : undefined;
   const [positionFirst, preferManual] = useState(
     () =>
       !adjusting &&
@@ -348,6 +304,7 @@ export function Fitting({
     !adjusting && !manual && attach
       ? {
           kind: attach,
+          mount,
           turns,
           keep,
           underCollar: kind === "Tie" && underCollar,
@@ -834,10 +791,30 @@ export function Fitting({
   useEffect(() => {
     if (!busy && review === "open" && !openings) reviewMesh(undefined);
   }, [review, busy, openings]);
+  function toggleStraighten(on: boolean) {
+    enableStraighten(on);
+    if (!on) align(0);
+  }
+  const advanced =
+    options ||
+    ![
+      "Pants",
+      "Tie",
+      "Shoes",
+      "Boots",
+      "Gloves",
+      "Hat",
+      "Glasses",
+      "Backpack",
+      "Dress",
+      "Shirt",
+    ].includes(kind);
   const areaMap = (
     <Areas
       selectable={(id) => (shoe ? Math.abs(id) >= 10 : !accessory)}
-      selection={selection}
+      selection={
+        shoe && duplicate && !manual ? selectionFor(kind, "pair") : selection
+      }
       onToggle={(id) => {
         resetPose();
         chooseAnchor(undefined);
@@ -1567,11 +1544,19 @@ export function Fitting({
                           onPress={() => {
                             setTurns(0);
                             align(0);
+                            enableStraighten(name === "Shirt");
+                            setMountJoint(undefined);
+                            setCorrectMount(undefined);
                             resetPose();
                             chooseAnchor(undefined);
                             showAreas(false);
                             pick(name);
-                            select(selectionFor(name, side));
+                            const nextSide =
+                              name === "Gloves" && kind !== name
+                                ? "pair"
+                                : side;
+                            foot(nextSide);
+                            select(selectionFor(name, nextSide));
                           }}
                         >
                           <CutIcon name={name} />
@@ -1607,47 +1592,30 @@ export function Fitting({
                       </Button>
                     </div>
                   )}
+
                 {!choosing && (shoe || gloves) && (
-                  <>
-                    <span>{shoe ? "Feet" : "Hands"} in this file</span>
-                    <div
-                      className="fitEase"
-                      role="group"
-                      aria-label={shoe ? "Foot placement" : "Hand placement"}
-                    >
-                      {(["right", "left", "pair"] as const).map((s) => (
-                        <Button
-                          size="sm"
-                          key={s}
-                          aria-pressed={side === s}
-                          variant="ghost"
-                          onPress={() => {
-                            foot(s);
-                            select(selectionFor(kind, s));
-                          }}
-                        >
-                          {s === "pair"
-                            ? "Both"
-                            : (s === "left" ? "Left " : "Right ") +
-                              (shoe ? "foot" : "hand")}
-                        </Button>
-                      ))}
-                    </div>
-                    {shoe && !manual && side !== "pair" && (
-                      <>
-                        <Option
-                          checked={duplicate}
-                          label="Mirror to other foot"
-                          change={mirrorShoe}
-                        />
-                        <small>
-                          {duplicate
-                            ? "Fit & wear creates a second, editable layer."
-                            : "Add another shoe separately for a different style on each foot."}
-                        </small>
-                      </>
-                    )}
-                  </>
+                  <LimbPlacement
+                    shoe={shoe}
+                    manual={manual}
+                    side={side}
+                    duplicate={duplicate}
+                    mirror={mirrorShoe}
+                    change={(s) => {
+                      foot(s);
+                      select(selectionFor(kind, s));
+                    }}
+                  />
+                )}
+                {targeting && mount && (
+                  <RigidMount
+                    kind={kind}
+                    joint={mount.joint}
+                    joints={mountJoints}
+                    change={setMountJoint}
+                    correct={mount.correct}
+                    toggle={setCorrectMount}
+                    keep={keep}
+                  />
                 )}
                 {targeting && kind === "Tie" && (
                   <>
@@ -1656,64 +1624,18 @@ export function Fitting({
                       label="Under shirt collar"
                       change={tuck}
                     />
-                    <small>
-                      Place the tie above the shirt in Layers. The knot stays at
-                      the neck while the blade clears the shirt.
+                    <small className="areaHelp">
+                      Keep the tie above the shirt. Reduce pressure on the neck
+                      band and let the blade follow the front.
                     </small>
                   </>
                 )}
-                {!choosing && !shoe && !accessory && (
-                  <Option
-                    checked={mirror}
-                    label="Mirror selection"
-                    change={reflect}
+                {targeting && kind === "Dress" && (
+                  <DressLength
+                    selection={selection}
+                    select={select}
+                    manual={() => preferManual(true)}
                   />
-                )}
-                {targeting && (cut || accessory) && (
-                  <>
-                    <h3 className="directionTitle">Garment direction</h3>
-                    <div
-                      className="fitEase fitTurns"
-                      role="group"
-                      aria-label="Garment direction"
-                    >
-                      {[0, 4, 5, 6, 7].map((value) => (
-                        <Tooltip
-                          key={value}
-                          delay={250}
-                          content={
-                            value === 0
-                              ? "Estimate the front from the source shape."
-                              : "Rotate from the original mesh direction without automatic alignment."
-                          }
-                        >
-                          <Button
-                            size="sm"
-                            aria-pressed={turns === value}
-                            onPress={() => setTurns(value)}
-                            variant="ghost"
-                          >
-                            {value === 0 ? "Auto" : (value - 4) * 90 + "°"}
-                          </Button>
-                        </Tooltip>
-                      ))}
-                    </div>
-                  </>
-                )}
-                {targeting && options && cut?.cut === "sleeves" && (
-                  <>
-                    <Range
-                      label={"Straighten front · " + straighten + "°"}
-                      value={straighten}
-                      change={align}
-                      min={-10}
-                      max={10}
-                      step={0.25}
-                    />
-                    <small>
-                      Align the button line without turning the sleeves.
-                    </small>
-                  </>
                 )}
                 {targeting && cut?.cut === "legs" && cut.high <= 0.62 && (
                   <Option
@@ -1722,7 +1644,69 @@ export function Fitting({
                     change={setMatchRise}
                   />
                 )}
-                {!choosing && (
+                {targeting && kind === "Shirt" && cut?.cut === "sleeves" && (
+                  <Option
+                    label="Straighten front"
+                    checked={showStraighten}
+                    change={toggleStraighten}
+                  />
+                )}
+                {!choosing &&
+                  !shoe &&
+                  !accessory &&
+                  (manual ||
+                    options ||
+                    !["Skirt", "Pants", "Dress"].includes(kind)) && (
+                    <Option
+                      checked={mirror}
+                      label="Mirror selection"
+                      change={reflect}
+                    />
+                  )}
+                {targeting &&
+                  (cut || accessory) &&
+                  (advanced || kind === "Pants") && (
+                    <>
+                      {kind !== "Pants" && kind !== "Vest" && (
+                        <h3 className="directionTitle">Garment direction</h3>
+                      )}
+                      <Direction turns={turns} setTurns={setTurns} />
+                    </>
+                  )}
+                {targeting &&
+                  kind === "Pants" &&
+                  cut?.cut === "legs" &&
+                  cut.high <= 0.62 && (
+                    <small className="areaHelp">
+                      {matchRise
+                        ? "Keep back pockets and labels in proportion. The waistband may move slightly."
+                        : "The waistband follows the selected area."}
+                    </small>
+                  )}
+                {targeting && kind === "Shirt" && cut?.cut === "sleeves" && (
+                  <small className="areaHelp">
+                    Keep the sleeves in place while aligning the placket.
+                  </small>
+                )}
+                {targeting &&
+                  options &&
+                  cut?.cut === "sleeves" &&
+                  (kind !== "Shirt" || showStraighten) && (
+                    <>
+                      <Range
+                        label={"Straighten front · " + straighten + "°"}
+                        value={straighten}
+                        change={align}
+                        min={-10}
+                        max={10}
+                        step={0.25}
+                      />
+                      <small>
+                        Align the button line without turning the sleeves.
+                      </small>
+                    </>
+                  )}
+                {!choosing && (manual || advanced) && (
                   <Option
                     checked={keep}
                     label="Keep source size"
@@ -1731,6 +1715,11 @@ export function Fitting({
                       if (v && !accessory) preferManual(true);
                     }}
                   />
+                )}
+                {targeting && kind === "Skirt" && (
+                  <small className="areaHelp">
+                    Check the waistband and hem in motion.
+                  </small>
                 )}
                 {!selection.size && <p>Select at least one body area.</p>}
                 {targeting && options && cut && (
@@ -1746,12 +1735,6 @@ export function Fitting({
                           : cut.cut === "skirt"
                             ? "The waistband follows the hips. The hem stays loose."
                             : "Follows chest and waist. Select Jacket for long sleeves."}
-                  </p>
-                )}
-                {targeting && kind === "Dress" && (
-                  <p>
-                    For flared, sleeveless dresses. Add or remove leg sections
-                    to change skirt length.
                   </p>
                 )}
                 {pending && (
@@ -1820,10 +1803,7 @@ export function Fitting({
                       <Option
                         label="Straighten front"
                         checked={showStraighten || straighten !== 0}
-                        change={(on) => {
-                          enableStraighten(on);
-                          if (!on) align(0);
-                        }}
+                        change={toggleStraighten}
                       />
                       {(showStraighten || straighten !== 0) && (
                         <Range

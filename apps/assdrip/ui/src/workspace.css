@@ -2985,6 +2985,9 @@
 .areaSummary .areas {
   height: 194px;
 }
+.areaSummary .areas path[aria-pressed="false"]:not(:hover, :focus-visible) {
+  fill: #43454d;
+}
 .areaSummary .areas path[aria-pressed="true"]:not(:hover, :focus-visible) {
   fill: #c1d5ff;
 }
@@ -2998,12 +3001,12 @@
   height: 28px;
   min-height: 28px;
   padding: 0;
-  gap: 10px;
+  gap: 8px;
   font-size: 14px;
 }
 .areaTarget .py-button svg {
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
 }
 .editor .fitting .areaTarget small {
   font: 400 13px/16px var(--font-sans);
@@ -3026,24 +3029,35 @@
 .editor .fitting .areaHelp {
   font: 400 13px/20px var(--font-sans);
 }
+.fitting .section:has(.areaSummary) .poseMethod svg {
+  color: var(--muted);
+}
+.fitting .section:has(.areaSummary) .poseMethod svg:last-child {
+  width: 14px;
+  height: 14px;
+}
 .fitting .directionTitle {
   line-height: 24px;
 }
 .py-ui .fitting .fitTurns {
   grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+.py-ui .fitting :is(.fitTurns, .limbPlacement) {
   gap: 2px;
   margin: 0;
   height: 36px;
   border: none;
   border-radius: 10px;
 }
-.py-ui .fitTurns .py-button[data-size="s"] {
+.py-ui :is(.fitTurns, .limbPlacement) .py-button[data-size="s"] {
   height: 28px;
   min-height: 28px;
   border-radius: 7px;
   padding: 0;
 }
-.fitting .fitEase:is(.fitMethod, .fitTurns) .py-button[aria-pressed="true"] {
+.fitting
+  .fitEase:is(.fitMethod, .fitTurns, .limbPlacement)
+  .py-button[aria-pressed="true"] {
   box-shadow: inset 0 0 0 1px var(--border);
 }
 .fitting .section:has(.areaSummary) > .py-choice {

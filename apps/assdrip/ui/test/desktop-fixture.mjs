@@ -254,6 +254,7 @@ export function installBridge(scenario) {
           new Uint32Array(buffer, 16, 3).set([2, 2, 2]);
           return buffer;
         }
+        case "accessory_preview":
         case "dress_preview":
           stub.preview = args;
           stub.lastCut = args.pattern;

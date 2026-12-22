@@ -26,6 +26,37 @@ pub(super) struct Accessory {
     pub turns: u8,
     pub keep: bool,
     pub under_collar: bool,
+    pub mount: Option<Mount>,
+}
+#[derive(Clone, Copy, Deserialize, Debug)]
+#[serde(deny_unknown_fields)]
+pub(super) struct Mount {
+    joint: Joint,
+    correct: bool,
+}
+#[derive(Clone, Copy, Deserialize, Debug)]
+enum Joint {
+    #[serde(rename = "head")]
+    Head,
+    #[serde(rename = "neck_01")]
+    Neck,
+    #[serde(rename = "spine_05")]
+    Chest,
+    #[serde(rename = "spine_03")]
+    MidBack,
+    #[serde(rename = "pelvis")]
+    Pelvis,
+}
+impl Joint {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Neck => "neck_01",
+            Self::Chest => "spine_05",
+            Self::MidBack => "spine_03",
+            Self::Pelvis => "pelvis",
+        }
+    }
 }
 impl Kind {
     fn joint(self) -> &'static str {
@@ -722,6 +753,14 @@ fn register(
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>)> {
     let kind = spec.kind;
+    if let Some(mount) = spec.mount {
+        if !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Backpack) {
+            return Err(invalid(
+                "Only rigid accessories support an attachment joint.",
+            ));
+        }
+        bone(profile, mount.joint.name())?;
+    }
     let (mut out, binding) = layout(profile, source, spec, stop)?;
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
@@ -731,7 +770,7 @@ fn register(
     if !spec.keep && matches!(kind, Kind::Hat | Kind::Glasses) && spec.turns == 0 {
         seat_headwear(profile, source, &mut out, kind, stop)?;
     }
-    if !spec.keep && !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Gloves) {
+    if spec.correct_contact() {
         let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
         let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
         let before = shoe.then(|| out.clone());
@@ -863,6 +902,13 @@ fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
     Ok(skin)
 }
 impl Accessory {
+    fn correct_contact(self) -> bool {
+        !self.keep
+            && self.mount.map_or(
+                !matches!(self.kind, Kind::Hat | Kind::Glasses | Kind::Gloves),
+                |mount| mount.correct,
+            )
+    }
     pub fn settings(self) -> Layering {
         Layering {
             under_collar: self.kind == Kind::Tie && self.under_collar,
@@ -925,17 +971,37 @@ fn bind(scene: &mut Scene, mesh: Mesh, settings: Layering) {
     h.commit();
     scene.dirty = true;
 }
+fn rigid_skin(profile: &Profile, anchor: BoneId, count: usize) -> Skin {
+    Skin {
+        bones: profile.rig.0.len() as u32,
+        offsets: (0..=count as u32).collect(),
+        influences: vec![
+            Influence {
+                bone: anchor,
+                weight: 1.
+            };
+            count
+        ],
+    }
+}
 fn finish(
     profile: &Profile,
     source: &Mesh,
     points: Vec<DVec3>,
     binding: Option<Skin>,
-    kind: Kind,
+    spec: Accessory,
     stop: &AtomicBool,
 ) -> Result<Mesh> {
+    let kind = spec.kind;
     let mut mesh = source.clone();
     mesh.positions = points;
-    mesh.skin = if let Some(binding) = binding {
+    mesh.skin = if let Some(mount) = spec.mount {
+        rigid_skin(
+            profile,
+            bone(profile, mount.joint.name())?.0,
+            mesh.positions.len(),
+        )
+    } else if let Some(binding) = binding {
         binding
     } else if kind == Kind::Gloves {
         let sides = pair_sides(source, true)?;
@@ -1022,17 +1088,7 @@ pub(super) fn rigid(
         }
         *p = transform.transform_point3(*p);
     }
-    mesh.skin = Skin {
-        bones: profile.rig.0.len() as u32,
-        offsets: (0..=mesh.positions.len() as u32).collect(),
-        influences: vec![
-            Influence {
-                bone: anchor,
-                weight: 1.
-            };
-            mesh.positions.len()
-        ],
-    };
+    mesh.skin = rigid_skin(&profile, anchor, mesh.positions.len());
     ad_import::refresh_basis(source, &mut mesh)?;
     ad_interchange::validate_mesh(&mesh)?;
     ad_geometry::check(stop).map_err(author::failure)?;
@@ -1076,7 +1132,7 @@ pub(super) fn wear(
         *p = m.transform_point3(*p);
     }
     let articulated = binding.is_some();
-    let mesh = finish(&profile, source, points, binding, spec.kind, stop)?;
+    let mesh = finish(&profile, source, points, binding, spec, stop)?;
     let name = piece.name.clone();
     let pair = if duplicate {
         let other = spec
@@ -1101,7 +1157,17 @@ pub(super) fn wear(
             })
             .collect();
         draft.reverse_faces(&reverse)?;
-        let mirrored = finish(&profile, &draft.mesh, points, None, other, stop)?;
+        let mirrored = finish(
+            &profile,
+            &draft.mesh,
+            points,
+            None,
+            Accessory {
+                kind: other,
+                ..spec
+            },
+            stop,
+        )?;
         let mut scene = Scene::from_draft(Path::new(&edit.filename), Some(profile.clone()), draft)?;
         let e = scene.edit.as_mut().unwrap();
         e.history.current.reversed_faces = reverse;
@@ -1143,6 +1209,38 @@ pub(super) fn wear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn rigid_mount_keeps_legacy_defaults_and_respects_source_size() {
+        let read = |kind: &str, mount: serde_json::Value| {
+            serde_json::from_value::<Accessory>(serde_json::json!({
+                "kind":kind, "turns":0, "keep":false, "underCollar":false, "mount":mount
+            }))
+        };
+        let mut hat = read("hat", serde_json::json!({"joint":"neck_01","correct":true})).unwrap();
+        assert_eq!(hat.mount.unwrap().joint.name(), "neck_01");
+        assert!(hat.correct_contact());
+        hat.keep = true;
+        assert!(!hat.correct_contact());
+        assert!(
+            !read("hat", serde_json::Value::Null)
+                .unwrap()
+                .correct_contact()
+        );
+        assert!(
+            read("backpack", serde_json::Value::Null)
+                .unwrap()
+                .correct_contact()
+        );
+        assert!(
+            !read(
+                "backpack",
+                serde_json::json!({"joint":"spine_03","correct":false})
+            )
+            .unwrap()
+            .correct_contact()
+        );
+        assert!(read("hat", serde_json::json!({"joint":"unknown","correct":true})).is_err());
+    }
     #[test]
     fn raising_a_low_knot_preserves_the_loop_and_tip() {
         let neck = DVec3::new(0., 1.4, -0.01);
