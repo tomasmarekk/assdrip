@@ -1,5 +1,5 @@
 import { Button, Slider } from "@assdrip/ui";
-import { ChevronDown, ChevronUp, Triangle } from "lucide-react";
+import { Grid2x2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Piece, Action } from "./api";
 import type { Viewport } from "./viewport";
@@ -78,9 +78,8 @@ export function DetailPanel({
           expand(!open);
         }}
       >
-        <Triangle />
+        <Grid2x2 />
         Mesh detail<span title={actual.toLocaleString("en")+" triangles"}>{target}%</span>
-        {open ? <ChevronUp /> : <ChevronDown />}
       </Button>
       {open && (
         <div className="layerOptions stack">

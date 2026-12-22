@@ -1,6 +1,5 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { Minus, Square, Copy, X } from "lucide-react";
 
 export function WindowBar({
   children,
@@ -35,7 +34,7 @@ export function WindowBar({
     };
   }, []);
   const toggle = () => void win.toggleMaximize().catch(fail);
-  const Restore = maximized ? Copy : Square;
+
   return (
     <header
       className="windowBar"
@@ -56,20 +55,61 @@ export function WindowBar({
           aria-label="Minimize"
           onClick={() => void win.minimize().catch(fail)}
         >
-          <Minus />
+          <svg width="16" height="16" aria-hidden="true" fill="currentColor">
+            <rect x="2.5" y="7.5" width="11" height="1" rx=".1" />
+          </svg>
         </button>
         <button
           aria-label={maximized ? "Restore" : "Maximize"}
           onClick={toggle}
         >
-          <Restore />
+          <svg
+            width="16"
+            height="16"
+            aria-hidden="true"
+            stroke="currentColor"
+            fill="none"
+          >
+            {maximized ? (
+              <>
+                <rect x="5" y="3" width="8" height="8" rx="1" />
+                <rect
+                  className="frontWindow"
+                  x="3"
+                  y="5"
+                  width="8"
+                  height="8"
+                  rx="1"
+                />
+              </>
+            ) : (
+              <rect x="3" y="3" width="10" height="10" rx="1" />
+            )}
+          </svg>
         </button>
         <button
           className="closeWindow"
           aria-label="Close window"
           onClick={() => void win.close().catch(fail)}
         >
-          <X />
+          <svg width="16" height="16" aria-hidden="true" fill="currentColor">
+            <rect
+              x="1.25"
+              y="7.55"
+              width="13.5"
+              height=".9"
+              rx=".45"
+              transform="rotate(45 8 8)"
+            />
+            <rect
+              x="1.25"
+              y="7.55"
+              width="13.5"
+              height=".9"
+              rx=".45"
+              transform="rotate(-45 8 8)"
+            />
+          </svg>
         </button>
       </div>
     </header>

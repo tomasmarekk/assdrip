@@ -43,12 +43,12 @@ export function MotionLibrary({
     run({ type: "loadMotions", stock, paths });
   }
   return (
-    <div className="stack">
+    <div className="stack motionLibrary">
       {data.clip && (
-        <small>
+        <span>
           Current clip · {data.clip.name.replaceAll("_", " ")} ·{" "}
           {data.clip.frames} frames
-        </small>
+        </span>
       )}
       {data.profile?.project && (
         <>
@@ -72,11 +72,6 @@ export function MotionLibrary({
               Project motions
             </Button>
           </div>
-          <small>
-            Get the installed UE body tests, walks and runs, or select
-            animations from the linked project copy. Unreal checks the rig
-            before import.
-          </small>
         </>
       )}
       {result?.imported && !project && (
@@ -172,7 +167,12 @@ export function MotionLibrary({
               </span>
               <span className="grow">
                 <strong>{c.name.replaceAll("_", " ")}</strong>
-                <small>{c.frames} frames</small>
+                <small>
+                  {c.frames} frames
+                  {c.name === data.clip?.name && data.clip
+                    ? " · " + data.clip.fps.toFixed(0) + " fps"
+                    : ""}
+                </small>
               </span>
               {choice?.path === c.path && <Check />}
             </Button>
@@ -182,7 +182,7 @@ export function MotionLibrary({
           )}
         </div>
       )}
-      <Button variant="secondary" isDisabled={busy} onPress={open}>
+      <Button size="sm" variant="secondary" isDisabled={busy} onPress={open}>
         <FolderOpen />
         Open motion.json
       </Button>

@@ -706,7 +706,7 @@ export class Viewport {
     }
     const dist =
       Math.max(size.y, Math.max(size.x, size.z) / this.camera.aspect, 0.01) *
-      2.65;
+      (id ? 2.65 : 2.5);
     this.controls.target.copy(center);
     this.camera.position
       .copy(center)

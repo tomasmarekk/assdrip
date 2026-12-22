@@ -100,6 +100,9 @@ jobs:
       - name: Exercise the built workspace and window controls in Chrome
         working-directory: apps/assdrip/ui
         run: npm run test:studio
+      - name: Verify the workspace layout at four window sizes
+        working-directory: apps/assdrip/ui
+        run: npm run test:layout
       - name: Validate the editor bridge and packaging inputs
         run: ./.github/scripts/Test-Bridge.ps1
 

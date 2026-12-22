@@ -1,5 +1,4 @@
 import { Button, Checkbox, Slider } from "@assdrip/ui";
-import { ChevronDown, ChevronUp, Layers3 } from "lucide-react";
 import { useState } from "react";
 import type { Action, Layering, Piece } from "./api";
 import "./layering.css";
@@ -71,7 +70,6 @@ export function LayerPanel({
   disabled: boolean;
   run: (action: Action) => void;
 }) {
-  const [expanded, expand] = useState(true);
   const settings = item.layering ?? standard;
   const modified = Object.entries(standard).some(
     ([k, v]) => (settings[k as keyof Layering] ?? false) !== v,
@@ -118,139 +116,125 @@ export function LayerPanel({
           : "Solo";
   return (
     <section className="layerPanel">
-      <Button
-        size="sm"
-        variant="secondary"
-        aria-expanded={expanded}
-        className="layerPanelToggle"
-        onPress={() => expand(!expanded)}
-      >
-        <Layers3 />
-        Layer spacing
-        <span>{settings.enabled ? settings.thicknessMm + " mm" : "Off"}</span>
-        {expanded ? <ChevronUp /> : <ChevronDown />}
-      </Button>
-      {expanded && (
-        <div className="layerOptions stack">
-          <div className="row between">
-            <strong>
-              {settings.enabled ? position + " layer" : "Excluded"}
-            </strong>
-            <Button
-              size="sm"
-              variant="ghost"
-              isDisabled={disabled || !modified}
-              onPress={() => change(standard)}
-            >
-              Reset
-            </Button>
-          </div>
-          {flag(
-            "enabled",
-            "Include in spacing",
-            "Turn off for accessories that should stay in place without moving other clothing.",
-          )}
-          {settings.enabled ? (
-            <div className="stack layerTuning">
-              {!preview ? (
-                <small>Turn on Spacing in Layers to see the result.</small>
-              ) : !above.length && !below.length ? (
-                <small>Show a second fitted layer to see the effect.</small>
-              ) : (
-                <small>
-                  {!!above.length && (
-                    <span>Under {above.map((p) => p.name).join(", ")}.</span>
-                  )}
-                  {!!below.length && (
-                    <span>Over {below.map((p) => p.name).join(", ")}.</span>
-                  )}
-                </small>
-              )}
-              {(below.length > 0 || settings.tuckIn) && (
-                <div>
-                  <Amount
-                    label="Follow inner layers"
-                    value={
-                      settings.tuckIn
-                        ? 100 - (settings.tuckStrength ?? 100)
-                        : 100
-                    }
-                    max={100}
-                    disabled={disabled}
-                    hint="Reduce the bulk of a shirt under a jacket. Frozen points and rigid layers stay in place."
-                    commit={(follow) =>
-                      change({
-                        tuckIn: follow < 100,
-                        tuckStrength: follow < 100 ? 100 - follow : 100,
-                      })
-                    }
-                  />
-                  <div className="row between">
-                    <small>Closer to body</small>
-                    <small>Keep volume</small>
-                  </div>
-                  <small>
-                    Lower this to compress the clothes underneath where there is
-                    room.
-                  </small>
+      <div className="layerOptions stack">
+        {flag(
+          "enabled",
+          "Include this garment",
+          "Turn off for accessories that should stay in place without moving other clothing.",
+        )}
+        {settings.enabled ? (
+          <div className="stack layerTuning">
+            {(below.length > 0 || settings.tuckIn) && (
+              <div className="stack followAmount">
+                <Amount
+                  label="Follow inner layers"
+                  value={
+                    settings.tuckIn ? 100 - (settings.tuckStrength ?? 100) : 100
+                  }
+                  max={100}
+                  disabled={disabled}
+                  hint="Reduce the bulk of a shirt under a jacket. Frozen points and rigid layers stay in place."
+                  commit={(follow) =>
+                    change({
+                      tuckIn: follow < 100,
+                      tuckStrength: follow < 100 ? 100 - follow : 100,
+                    })
+                  }
+                />
+                <div className="row between">
+                  <small>Closer to body</small>
+                  <small>Keep volume</small>
                 </div>
-              )}
-              <Amount
-                label="Fabric thickness"
-                value={settings.thicknessMm}
-                max={12}
-                disabled={disabled}
-                hint="The target gap is half the combined thickness of two garments."
-                commit={(thicknessMm) => change({ thicknessMm })}
-              />
-              {flag(
-                "pushOut",
-                "Push outer layers away",
-                "Create space for this garment under pieces higher in the Layers list.",
-              )}
-
-              {flag(
-                "underCollar",
-                "Under shirt collar",
-                "Keep neck bands beneath the collar and allow the chest panel to lift over the shirt.",
-              )}
-              <details>
-                <summary>Flexibility</summary>
-                <p>
-                  Expand out lets this layer make room for clothes underneath.
-                  Compress in lets an outer layer tuck it closer to the body.
-                  Set either to 0% to lock that direction.
-                </p>
-                <Amount
-                  label="Expand out"
-                  value={settings.outward}
-                  max={100}
-                  disabled={disabled}
-                  hint="How far this garment can move out when pushed by layers underneath."
-                  commit={(outward) => change({ outward })}
-                />
-                <Amount
-                  label="Compress in"
-                  value={settings.inward}
-                  max={100}
-                  disabled={disabled}
-                  hint="How far this garment can be tucked in by an outer layer."
-                  commit={(inward) => change({ inward })}
-                />
-              </details>
-            </div>
-          ) : (
-            <small>
-              This piece keeps its fitted shape and leaves the other layers
-              alone.
-            </small>
-          )}
+              </div>
+            )}
+            <Amount
+              label="Fabric thickness"
+              value={settings.thicknessMm}
+              max={12}
+              disabled={disabled}
+              hint="The target gap is half the combined thickness of two garments."
+              commit={(thicknessMm) => change({ thicknessMm })}
+            />
+            <h3>Flexibility</h3>
+            <Amount
+              label="Expand out"
+              value={settings.outward}
+              max={100}
+              disabled={disabled}
+              hint="How far this garment can move out when pushed by layers underneath."
+              commit={(outward) => change({ outward })}
+            />
+            <Amount
+              label="Compress in"
+              value={settings.inward}
+              max={100}
+              disabled={disabled}
+              hint="How far this garment can be tucked in by an outer layer."
+              commit={(inward) => change({ inward })}
+            />
+          </div>
+        ) : (
           <small>
-            Saved with this garment. Spacing applies to the combined outfit
-            export.
+            This piece keeps its fitted shape and leaves the other layers alone.
           </small>
-        </div>
-      )}
+        )}
+        <p>
+          Spacing affects the combined outfit in preview and export. Brush edits
+          use the original fitted shape.
+        </p>
+        <details open={settings.underCollar || undefined}>
+          <summary>Layer options</summary>
+          <div className="stack">
+            <div className="row between">
+              <strong>
+                {settings.enabled ? position + " layer" : "Excluded"}
+              </strong>
+              <Button
+                size="sm"
+                variant="ghost"
+                isDisabled={disabled || !modified}
+                onPress={() => change(standard)}
+              >
+                Reset
+              </Button>
+            </div>
+            {!preview ? (
+              <small>Turn on Spacing in Layers to see the result.</small>
+            ) : !above.length && !below.length ? (
+              <small>Show a second fitted layer to see the effect.</small>
+            ) : (
+              <small>
+                {!!above.length && (
+                  <span>Under {above.map((p) => p.name).join(", ")}.</span>
+                )}
+                {!!below.length && (
+                  <span>Over {below.map((p) => p.name).join(", ")}.</span>
+                )}
+              </small>
+            )}
+            {settings.enabled && (
+              <>
+                {flag(
+                  "pushOut",
+                  "Push outer layers away",
+                  "Create space for this garment under pieces higher in the Layers list.",
+                )}
+
+                {flag(
+                  "underCollar",
+                  "Under shirt collar",
+                  "Keep neck bands beneath the collar and allow the chest panel to lift over the shirt.",
+                )}
+              </>
+            )}
+            <small>
+              Lower Follow inner layers to compress the clothes underneath where
+              there is room. Set either flexibility value to 0% to lock that
+              direction.
+            </small>
+          </div>
+        </details>
+      </div>
     </section>
   );
 }

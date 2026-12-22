@@ -17,12 +17,13 @@ import {
   Users,
   Ellipsis,
   CircleAlert,
+  Info,
   Axis3D,
   Mouse,
   FileUp,
   UserRoundPlus,
   Search,
-  Accessibility,
+  PersonStanding,
   Box,
   Bone,
   Check,
@@ -37,8 +38,8 @@ import {
   Focus,
   Grid2x2,
   Layers3,
-  Library,
-  Maximize2,
+  Rows3,
+  Maximize,
   Move3D,
   Plus,
   Redo2,
@@ -783,17 +784,20 @@ function App() {
     >
       <WindowBar onError={warn}>
         <div className="brand">
-          <svg width="26" height="26" viewBox="0 0 128 128" aria-hidden="true">
-            <path
-              fill="currentColor"
-              d="M17 103L58 22H75L112 103H90L65 49L39 103Z"
-            />
-            <circle fill="currentColor" cx="65" cy="94" r="9" />
+          <svg
+            width="26"
+            height="26"
+            viewBox="0 0 26 26"
+            aria-hidden="true"
+            fill="currentColor"
+          >
+            <path d="M3.45312 20.9219L11.7812 4.46875H15.2344L22.75 20.9219H18.2812L13.2031 9.95312L7.92188 20.9219H3.45312Z" />
+            <circle cx="13.2031" cy="19.0938" r="1.828125" />
           </svg>
           Assdrip
         </div>
         <div className="divider" />
-        <div className="row gap">
+        <div className="row gap fileTools">
           <Tool
             disabled={locked}
             label="New character"
@@ -822,9 +826,40 @@ function App() {
           >
             <Copy />
           </Tool>
-        </div>
-        <div className="divider" />
-        <div className="row gap">
+          <button
+            type="button"
+            className="moreFiles"
+            aria-label="More file actions"
+            popoverTarget="fileActions"
+          >
+            <Ellipsis />
+          </button>
+          <div
+            className="fileActions"
+            id="fileActions"
+            popover="auto"
+            onClick={(e) => e.currentTarget.hidePopover()}
+          >
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={locked}
+              onPress={() => show("new")}
+            >
+              <FilePlus2 />
+              New character
+            </Button>
+            <Button
+              size="sm"
+              variant="ghost"
+              isDisabled={locked || welcome}
+              onPress={() => requestSave(true)}
+            >
+              <Copy />
+              Save a copy
+            </Button>
+          </div>
+          <div className="divider" />
           <Tool
             label="Undo"
             disabled={locked || !item || editing || item.canUndo === false}
@@ -889,7 +924,12 @@ function App() {
         </Button>
       </WindowBar>
       {!welcome && (
-        <aside className="left" inert={creating} data-expanded={expanded}>
+        <aside
+          className="left"
+          inert={creating}
+          data-expanded={expanded}
+          data-editing={editing}
+        >
           <div className="railToggle">
             <Tool
               label={expanded ? "Collapse wardrobe" : "Expand wardrobe"}
@@ -942,7 +982,7 @@ function App() {
                 browse(!browsing);
               }}
             >
-              <Library />
+              <Rows3 />
             </Tool>
             <Tool
               label="Motion library"
@@ -969,13 +1009,16 @@ function App() {
               variant="secondary"
               onPress={() => show("body")}
             >
-              <div className="portrait">
-                {portrait ? (
-                  <img src={"data:image/png;base64," + portrait} alt="" />
-                ) : (
-                  <UserRound />
-                )}
-              </div>
+              <UserRound className="compactPerson" />
+              {portrait || !items.length ? (
+                <div className="portrait">
+                  {portrait ? (
+                    <img src={"data:image/png;base64," + portrait} alt="" />
+                  ) : (
+                    <UserRound />
+                  )}
+                </div>
+              ) : null}
               <div className="grow">
                 <strong>{data?.profile ? title : "Choose a body"}</strong>
                 <small>
@@ -988,9 +1031,14 @@ function App() {
               </div>
               <ChevronDown />
             </Button>
-            <div className="row between">
+            <div
+              className={
+                "row between bodyControls" +
+                (item && !appearance ? " secondaryAppearance" : "")
+              }
+            >
               <span className="row subtle bodyType">
-                <Accessibility />
+                <PersonStanding />
                 {bodyLabel}
               </span>
               {data?.profile && (
@@ -1220,7 +1268,7 @@ function App() {
                     size="sm"
                     onPress={() => void choose("garment")}
                   >
-                    Choose a garment
+                    <FolderOpen /> Choose a garment
                   </Button>
                 </div>
               )}
@@ -1239,7 +1287,7 @@ function App() {
                   browse(!browsing);
                 }}
               >
-                <Library /> My garments <kbd>G</kbd>
+                <Rows3 /> My garments <kbd>G</kbd>
               </Button>
               <Button variant="ghost" size="sm" onPress={() => show("clips")}>
                 <Activity />
@@ -1263,7 +1311,7 @@ function App() {
             label="Frame character (Home)"
             onPress={() => view?.frame(undefined, 0)}
           >
-            <Maximize2 />
+            <Maximize />
           </Tool>
           <Tool
             label="Frame selection (F)"
@@ -1272,15 +1320,7 @@ function App() {
           >
             <Focus />
           </Tool>
-          {item?.visible && !fitting && !mask && (
-            <Tool
-              active={!!isolated}
-              label={isolated ? "Exit isolation (Esc)" : "Isolate garment"}
-              onPress={() => isolate(isolated ? "" : item.id)}
-            >
-              <Shirt />
-            </Tool>
-          )}
+          <span className="divider" />
           <Tool
             label="Ground grid"
             active={grid}
@@ -1305,7 +1345,18 @@ function App() {
         </div>
         {settings && (
           <div className="lighting">
-            <small>Key light</small>
+            <div className="row between">
+              <small>Key light</small>
+              {item?.visible && !fitting && !mask && (
+                <Tool
+                  active={!!isolated}
+                  label={isolated ? "Exit isolation (Esc)" : "Isolate garment"}
+                  onPress={() => isolate(isolated ? "" : item.id)}
+                >
+                  <Shirt />
+                </Tool>
+              )}
+            </div>
             <Range
               value={light}
               min={0}
@@ -1396,8 +1447,8 @@ function App() {
                 : isolated
                   ? "Isolated · Esc to return"
                   : painting
-                    ? "Alt + drag to orbit · V to preview · Esc to cancel"
-                    : "Drag to orbit · Scroll to zoom · Right drag to pan"}
+                    ? "Drag to paint     ·     Alt to orbit     ·     [  ]  Radius     ·     V  Preview"
+                    : "Drag to orbit     ·     Scroll to zoom     ·     Right drag to pan"}
           </span>
           <button disabled={!item} onClick={() => view?.frame(selected)}>
             <kbd>F</kbd> Frame selection
@@ -1522,6 +1573,7 @@ function App() {
               <aside className={editing ? "right dock editing" : "right dock"}>
                 {item && editing ? (
                   <BrushPanel
+                    stage={canvas.current?.parentElement}
                     key={item.id}
                     item={item}
                     view={view}
@@ -1551,6 +1603,8 @@ function App() {
                         adjust: item.fit ? item.revision : undefined,
                       })
                     }
+                    isolated={!!isolated}
+                    toggleIsolation={() => isolate(isolated ? "" : item.id)}
                     remove={() => {
                       targetRemoval(item.id);
                       show("remove");
@@ -1564,7 +1618,7 @@ function App() {
                     pieces={items}
                     previewSpacing={separate}
                     view={view}
-                    motion={!!data?.clip}
+                    motion={data?.clip}
                     brush={() => openBrush(item.id)}
                     enabled={!busy && !panel}
                     item={item}
@@ -1691,6 +1745,7 @@ function App() {
         <Timeline
           view={view}
           clip={data?.clip}
+          editing={editing}
           hasFabric={
             !!data?.pieces.some((piece) => piece.visible && piece.movement)
           }
@@ -1736,7 +1791,7 @@ function App() {
               clips: "Motion library",
               workingCopy: "Choose import detail",
               discard: "Unsaved changes",
-              remove: "Remove garment?",
+              remove: "Remove " + (victim?.name || "garment") + "?",
             }[panel]
           }
         >
@@ -1820,6 +1875,7 @@ function App() {
           )}
           {panel === "unreal" && (
             <Projects
+              close={() => show(null)}
               key={source?.file}
               run={createAction}
               busy={!!busy}
@@ -1947,7 +2003,7 @@ function App() {
                   ? "Your pieces and outfits will move to the new body. Save this fit first to keep both versions."
                   : "Save the changes to your wardrobe before continuing?"}
               </p>
-              <div className="row">
+              <div className="row dialogItem">
                 <span className="tileIcon">
                   <Shirt />
                 </span>
@@ -1960,6 +2016,7 @@ function App() {
                 </div>
               </div>
               <Button
+                size="sm"
                 isDisabled={!!busy}
                 variant={panel === "refit" ? "secondary" : "danger"}
                 onPress={() => {
@@ -2001,13 +2058,16 @@ function App() {
           {panel === "remove" && victim && (
             <>
               <div className="stack removalSummary">
-                <p>
-                  Remove <strong>{victim.name}</strong> from this wardrobe? The
-                  original file stays in place.
-                </p>
+                {!affected.length && (
+                  <p>
+                    Remove this layer from the current wardrobe? The other
+                    layers will keep their placement and fit.
+                  </p>
+                )}
                 {affected.length > dropped.length && (
                   <p>
-                    These outfits will still be available without this layer.{" "}
+                    Removing this layer also changes the following saved
+                    outfits.{" "}
                     <strong>
                       {affected
                         .filter((o) => !dropped.includes(o))
@@ -2023,16 +2083,34 @@ function App() {
                     <strong>{dropped.map((o) => o.name).join(", ")}</strong>
                   </p>
                 )}
-                <div className="row end">
+                <div className="row dialogItem">
+                  <LayerThumb piece={victim} view={view} ready={!busy} />
+                  <div className="grow">
+                    <strong>{victim.name}</strong>
+                    <small>
+                      {title} /{" "}
+                      {victim.weighted
+                        ? "Weighted"
+                        : victim.fit
+                          ? "Fitted"
+                          : "Imported"}
+                    </small>
+                  </div>
+                </div>
+                <div className="infoBox">
+                  <Info />
+                  The original mesh and library copy are kept.
+                </div>
+                <div className="dialogActions">
                   <Button variant="ghost" onPress={() => show(null)}>
-                    Cancel
+                    Keep layer
                   </Button>
                   <Button
                     variant="danger"
                     isDisabled={!!busy}
                     onPress={() => void run({ type: "remove", id: victim.id })}
                   >
-                    Remove garment
+                    Remove layer
                   </Button>
                 </div>
               </div>

@@ -1,20 +1,25 @@
 import { Button, Slider, Select } from "@assdrip/ui";
-import { RotateCcw, Check } from "lucide-react";
+import { RotateCcw, Check, Info } from "lucide-react";
 import { useLayoutEffect, useState } from "react";
 import type { Piece, Finish, Triple } from "./api";
 import type { Viewport } from "./viewport";
 import { hex, linear, same, factors, overrides } from "./finish";
 import "./material-editor.css";
 
+const reviewTints = [
+  ["Black", "#161719"],
+  ["Charcoal", "#424041"],
+  ["Brown", "#65443f"],
+  ["Sage", "#5e746c"],
+  ["Ivory", "#eeeeee"],
+] as const;
 const tints = [
   ["White", "#ffffff"],
-  ["Sand", "#f2cea4"],
-  ["Terracotta", "#dc764d"],
-  ["Ruby", "#ae2848"],
-  ["Iris", "#a691ec"],
-  ["Sky", "#64c1fa"],
-  ["Sage", "#71c9a7"],
-  ["Slate", "#49515f"],
+  ["Grey", "#616161"],
+  ["Graphite", "#303037"],
+  ["Espresso", "#221a1a"],
+  ["Wine", "#502733"],
+  ["Pine", "#35443a"],
 ];
 export function useMaterials(item: Piece, view?: Viewport) {
   const [pending, change] = useState<{ revision: number; values: Finish[] }>();
@@ -84,7 +89,6 @@ function ColorField({
           if (e.key === "Enter") e.currentTarget.blur();
         }}
       />
-      <small>sRGB</small>
     </div>
   );
 }
@@ -94,10 +98,12 @@ export function MaterialEditor({
   disabled,
   apply,
   inlineActions = true,
+  review = false,
 }: {
   edit: ReturnType<typeof useMaterials>;
   disabled: boolean;
   inlineActions?: boolean;
+  review?: boolean;
   apply?: () => void;
 }) {
   const [index, select] = useState(0);
@@ -106,6 +112,8 @@ export function MaterialEditor({
   if (!source) return null;
   const current = values[index];
   const base = source.original ?? source;
+  const palette = review ? reviewTints : tints;
+  const activeColor = hex(current.color).toLowerCase();
   const changeColor = (color: Triple) => update(index, { ...current, color });
   return (
     <fieldset disabled={disabled} className="finishEditor">
@@ -129,28 +137,33 @@ export function MaterialEditor({
           ),
         }))}
       />
-      <div className="row between">
-        <strong>{source.base != null ? "Texture tint" : "Base color"}</strong>
-        <Button
-          size="sm"
-          variant="ghost"
-          isDisabled={disabled || same(current, base)}
-          onPress={() => update(index, base)}
-        >
-          <RotateCcw /> Original
-        </Button>
-      </div>
-      <div className="tintChips">
-        {tints.map(([name, color]) => (
+      {!review && (
+        <div className="row between">
+          <strong>{source.base != null ? "Texture tint" : "Base color"}</strong>
+          <small>sRGB</small>
+        </div>
+      )}
+      <div
+        className="tintChips"
+        role="group"
+        aria-label={source.base != null ? "Texture tint" : "Base color"}
+      >
+        {palette.map(([name, color]) => (
           <button
             type="button"
             key={color}
             title={name}
             aria-label={name + " tint"}
-            aria-pressed={hex(current.color) === color}
-            style={{ background: color }}
+            aria-pressed={activeColor === color}
+            style={{
+              background: color,
+              color:
+                color === "#ffffff" || color === "#eeeeee" ? "black" : "white",
+            }}
             onClick={() => changeColor(linear(color)!)}
-          />
+          >
+            {activeColor === color && <Check />}
+          </button>
         ))}
       </div>
       <ColorField key={index} color={current.color} update={changeColor} />
@@ -177,13 +190,24 @@ export function MaterialEditor({
           </div>
         );
       })}
-      {source.base != null && (
-        <small>White keeps the texture colors. A tint darkens them.</small>
-      )}
+      <div className="infoBox">
+        <Info />
+        {source.orm != null
+          ? "Packed ORM channels scale roughness and metallic."
+          : source.base != null
+            ? "White keeps the original texture colors. Use a darker tint to shade the texture."
+            : "Choose a base color. Roughness and metallic control reflections."}
+      </div>
+      <Button
+        size="sm"
+        variant="secondary"
+        isDisabled={disabled || same(current, base)}
+        onPress={() => update(index, base)}
+      >
+        <RotateCcw /> Original
+      </Button>
       {source.normal != null && <small>Normal map included</small>}
-      {source.orm != null && (
-        <small>Roughness and metallic scale the texture values.</small>
-      )}
+
       {dirty && inlineActions && (
         <div className="row gap">
           {apply ? (

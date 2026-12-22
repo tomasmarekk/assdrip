@@ -416,7 +416,7 @@ export function paintSurface(
     });
   }
   function key(ev: KeyboardEvent) {
-    if (ev.key === "Escape") {
+    if (ev.key === "Escape" && !document.querySelector(":popover-open, [role=dialog]")) {
       if (drag) cancel();
       else exit();
     }

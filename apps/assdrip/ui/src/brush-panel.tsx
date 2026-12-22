@@ -1,6 +1,10 @@
+import { createPortal } from "react-dom";
 import { PanelHeading } from "./panels";
-import { Button, Select, Input } from "@assdrip/ui";
+import { Button, Select, Input, Switch } from "@assdrip/ui";
 import {
+  Bone,
+  Search,
+  Crosshair,
   Undo2,
   Redo2,
   Move,
@@ -10,7 +14,7 @@ import {
   Grid2x2,
   Snowflake,
   Sun,
-  Layers3,
+  Ellipsis,
   Paintbrush,
   Pin,
   Wind,
@@ -21,7 +25,7 @@ import {
 import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
 import { shortcut } from "./session";
-import { Dialog, FabricSwitch, Range, Tool } from "./controls";
+import { Dialog, Range, Tool } from "./controls";
 import type { Piece, Action, Profile } from "./api";
 import type { Viewport } from "./viewport";
 import { paintScale, type Options } from "./brush";
@@ -56,7 +60,7 @@ const sculptTools = [
     "inflate",
     "Inflate",
     ArrowUpFromLine,
-    "Push fabric out along its surface normals. Hold Shift to push in.",
+    "Push the surface outward along its normals. Hold Shift to push in.",
   ],
   [
     "deflate",
@@ -96,6 +100,7 @@ const paint = [
   ["blend", "Blend"],
 ];
 export function BrushPanel({
+  stage,
   item,
   profile,
   view,
@@ -109,6 +114,7 @@ export function BrushPanel({
   focus,
   toggleFocus,
 }: {
+  stage?: HTMLElement | null;
   item: Piece;
   profile?: Profile | null;
   view?: Viewport;
@@ -127,8 +133,8 @@ export function BrushPanel({
     tool: view?.reviewFrame !== undefined ? "move" : "inflate",
     through: false,
     island: false,
-    radius: 52,
-    amount: 2,
+    radius: 38,
+    amount: 3,
     weight: 0.5,
     bone: Math.max(0, names.indexOf("spine_03")),
   });
@@ -156,6 +162,7 @@ export function BrushPanel({
   useEffect(() => {
     if (!enabled) return;
     const keys = (event: KeyboardEvent) => {
+      if (document.querySelector(":popover-open, [role=dialog]")) return;
       if (
         event.defaultPrevented ||
         event.metaKey ||
@@ -253,23 +260,21 @@ export function BrushPanel({
       ))}
     </div>
   );
+  const targets = [
+    ["pelvis", "Hips"],
+    ["spine_03", "Chest"],
+    ["thigh_l", "Left leg"],
+    ["thigh_r", "Right leg"],
+  ].filter(([bone]) => names.includes(bone));
   const physics = (
     <div className="physicsControls">
-      <div className="row between">
-        <small role="status">
-          {item.movement
-            ? `${item.movement.toLocaleString()} movable points`
-            : "All pinned"}
-        </small>
-        {!!item.movement && clip && (
-          <FabricSwitch
-            view={view}
-            active={simulate}
-            label="Simulate painted fabric"
-            disabled={!enabled}
-          />
-        )}
-      </div>
+      <Switch
+        isSelected={simulate}
+        isDisabled={!enabled || !item.movement || !clip}
+        onChange={() => view?.toggleFabric()}
+      >
+        Simulate painted fabric
+      </Switch>
       <Amount
         label="Gravity"
         max={200}
@@ -285,19 +290,17 @@ export function BrushPanel({
           })
         }
       />
-      <small>
-        {!item.movement
-          ? "Only painted areas respond to gravity."
-          : !clip
-            ? "Choose a motion to preview this map."
-            : simulate
-              ? "Gravity applies to loose areas only."
-              : "Bone motion only. Switch Fabric on to simulate."}
-      </small>
+      {(!item.movement || !clip) && (
+        <small>
+          {!item.movement
+            ? "All pinned. Paint movement to enable simulation."
+            : "Choose a motion to preview this map."}
+        </small>
+      )}
     </div>
   );
-  const history = (
-    <div className="row brushHistory">
+  const undoRedo = (
+    <>
       <Tool
         label="Undo brush edit"
         disabled={!enabled || !item.canUndo}
@@ -312,27 +315,82 @@ export function BrushPanel({
       >
         <Redo2 />
       </Tool>
+    </>
+  );
+  const history = (
+    <div className="row brushHistory">
+      {undoRedo}
       <small>Edit history</small>
       <kbd>Ctrl Z</kbd>
     </div>
   );
+  const [more, showMore] = useState(false);
+  const activeSculpt = sculptTools.find(([id]) => id === opts.tool);
   const heading = (
-    <PanelHeading
-      title="Brush"
-      icon={<Paintbrush />}
-      subtitle={item.name + "  /  " + (preview ? "Outfit preview" : section)}
-    >
-      {!preview && toggleFocus && (
+    <>
+      {stage &&
+        !preview &&
+        activeSculpt &&
+        createPortal(
+          <div className="activeBrush">
+            <Paintbrush />
+            {activeSculpt[1]}
+          </div>,
+          stage,
+        )}
+      <PanelHeading
+        title="Brush"
+        icon={
+          fabric ? <Waves /> : section === "Weights" ? <Bone /> : <Paintbrush />
+        }
+        subtitle={
+          item.name +
+          "  /  " +
+          (preview
+            ? "Outfit preview"
+            : section === "Sculpt"
+              ? "Reference"
+              : section === "Weights"
+                ? "Bone movement"
+                : section)
+        }
+      >
+        <span className="compactBrushTitle">{item.name}</span>
+        <div className="row compactHistory">{undoRedo}</div>
         <Tool
-          label={focus ? "Show other layers" : "Hide other layers"}
-          disabled={!enabled}
-          active={!focus}
-          onPress={toggleFocus}
+          label="Brush options"
+          active={more}
+          onPress={() => showMore(!more)}
         >
-          <Layers3 />
+          <Ellipsis />
         </Tool>
+      </PanelHeading>
+      {more && (
+        <div className="row actionMenu">
+          {!preview && toggleFocus && (
+            <Button
+              size="sm"
+              variant="secondary"
+              isDisabled={!enabled}
+              onPress={toggleFocus}
+            >
+              {focus ? "Show other layers" : "Hide other layers"}
+            </Button>
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={!enabled}
+            onPress={() => {
+              previewBrush(!preview);
+              showMore(false);
+            }}
+          >
+            {preview ? "Edit" : "Outfit preview"}
+          </Button>
+        </div>
       )}
-    </PanelHeading>
+    </>
   );
   const footer = (
     <div className="panelFooter">
@@ -452,9 +510,10 @@ export function BrushPanel({
               </p>
             )}
             <div className="sculptTools">
-              {sculptTools.map(([tool, title, Icon]) => (
+              {sculptTools.map(([tool, title, Icon, description]) => (
                 <Button
                   key={tool}
+                  aria-description={description}
                   size="sm"
                   isDisabled={!enabled}
                   aria-pressed={tool === opts.tool}
@@ -466,7 +525,7 @@ export function BrushPanel({
                 </Button>
               ))}
             </div>
-            <p>{sculptTools.find(([id]) => id === opts.tool)?.[3]}</p>
+            <p className="sculptHint">{activeSculpt?.[3].split(".")[0]}.</p>
             {!item.weighted && (
               <p>Transfer weights to enable bone and fabric painting.</p>
             )}
@@ -490,7 +549,9 @@ export function BrushPanel({
                     ? item.layering?.underCollar
                       ? "Click just below the knot. Only the highlighted tail will swing. The neck band and knot stay pinned."
                       : "Click where the fabric should start to move. The highlighted area gets looser toward the hem, including the back."
-                    : "Paint loose areas. Pin restores bone motion."}
+                    : opts.tool === "pin"
+                      ? "Restore bone motion on painted areas."
+                      : "Paint movement away from seams."}
             </p>
             {anchored && (
               <small>
@@ -502,53 +563,39 @@ export function BrushPanel({
         )}
         {item.weighted && section === "Weights" && (
           <>
-            <h3>Bone movement</h3>
-            <p>
-              Paint where the cloth follows a body part. Stronger colour means
-              more influence. Use Inspect to sample a point.
-            </p>
-            <div className="row tabs">
-              {(
-                [
-                  ["pelvis", "Hips"],
-                  ["thigh_l", "Left leg"],
-                  ["thigh_r", "Right leg"],
-                  ["spine_03", "Chest"],
-                ] as const
-              ).map(([name, label]) => {
-                const bone = names.indexOf(name);
-                return bone >= 0 ? (
-                  <Button
-                    key={name}
-                    size="sm"
-                    isDisabled={!enabled}
-                    variant={
-                      painting && bone === opts.bone ? "primary" : "secondary"
-                    }
-                    onPress={() =>
-                      set({ ...opts, tool: "target", bone, weight: 0.8 })
-                    }
-                  >
-                    {label}
-                  </Button>
-                ) : null;
-              })}
+            <div className="weightTools">
               <Button
                 size="sm"
                 isDisabled={!enabled}
-                variant={opts.tool === "inspect" ? "primary" : "secondary"}
+                aria-pressed={!painting}
+                variant={!painting ? "primary" : "secondary"}
                 onPress={() => {
                   inspect([]);
                   set({ ...opts, tool: "inspect" });
                 }}
               >
-                Inspect
+                <Search /> Inspect
+              </Button>
+              <Button
+                size="sm"
+                isDisabled={!enabled || !names.length}
+                aria-pressed={painting}
+                variant={painting ? "primary" : "secondary"}
+                onPress={() => set({ ...opts, tool: "target" })}
+              >
+                <Crosshair /> Target
               </Button>
             </div>
             {opts.tool === "inspect" && (
               <>
                 {!influences.length ? (
-                  <p>Click a point on the garment to see its bone weights.</p>
+                  <>
+                    <h3>Inspect influences</h3>
+                    <p>
+                      Click a garment point. Choose an influence to paint that
+                      bone directly.
+                    </p>
+                  </>
                 ) : (
                   influences.map(([bone, w]) => (
                     <Button
@@ -570,9 +617,10 @@ export function BrushPanel({
         )}
         {item.weighted &&
           section === "Weights" &&
+          painting &&
           !!names.length &&
           buttons(paint)}
-        {painting && !blend && (
+        {section === "Weights" && !blend && (
           <>
             <Input
               value={query}
@@ -581,20 +629,54 @@ export function BrushPanel({
               placeholder="Find a bone"
             />
 
-            <Select
-              value={String(opts.bone)}
-              onChange={(v) => set({ ...opts, bone: Number(v) })}
-              label="Bone"
-              items={choices.map(({ name, i }) => ({
-                id: String(i),
-                label: name,
-              }))}
-            />
+            {(painting || !!query) && (
+              <Select
+                value={painting ? String(opts.bone) : ""}
+                onChange={(v) => {
+                  if (v)
+                    set({
+                      ...opts,
+                      tool: painting ? opts.tool : "target",
+                      bone: Number(v),
+                    });
+                }}
+                label="Bone"
+                items={choices.map(({ name, i }) => ({
+                  id: String(i),
+                  label: name,
+                }))}
+              />
+            )}
+            {!painting && !query && !!targets.length && (
+              <>
+                <h3>Quick targets</h3>
+                <div className="quickBones">
+                  {targets.map(([bone, label]) => (
+                    <Button
+                      key={bone}
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={!enabled}
+                      onPress={() =>
+                        set({
+                          ...opts,
+                          tool: "target",
+                          bone: names.indexOf(bone),
+                          weight: 0.8,
+                        })
+                      }
+                    >
+                      {label}
+                    </Button>
+                  ))}
+                </div>
+              </>
+            )}
           </>
         )}
         {opts.tool !== "inspect" && !anchored && (
           <>
-            <h3>Brush reach</h3>
+            {!fabric && <h3 className="reachTitle">Brush reach</h3>}
             <div
               className="row tabs brushReach"
               role="group"
@@ -704,7 +786,7 @@ export function BrushPanel({
               </div>
             </div>
             {physics}
-            <details>
+            <details className="movementMap">
               <summary>Movement map</summary>
               <div className="row gap">
                 <Button
@@ -754,9 +836,27 @@ export function BrushPanel({
             </details>
           </>
         )}
+        {section === "Sculpt" && (
+          <div className="row brushKeys">
+            {brushTool(opts.tool, true) !== opts.tool && (
+              <>
+                <kbd>Shift</kbd>
+                <small>
+                  {
+                    sculptTools.find(
+                      ([id]) => id === brushTool(opts.tool, true),
+                    )?.[1]
+                  }
+                </small>
+              </>
+            )}
+            <kbd>[ ]</kbd>
+            <small>Radius</small>
+          </div>
+        )}
         {history}
-        {opts.tool !== "inspect" && !anchored && (
-          <details>
+        {more && opts.tool !== "inspect" && !anchored && (
+          <details open>
             <summary>Brush shortcuts and reach</summary>{" "}
             <p>
               {opts.island

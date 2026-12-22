@@ -543,10 +543,17 @@ small {
   position: absolute;
   pointer-events: none;
   transform: translate(-50%, -50%);
-  border: 1.5px solid white;
+  border: 1px solid white;
   box-shadow: 0 0 0 1px #0008;
   border-radius: 50%;
   background: #ffffff0d;
+}
+.brushCursor:not([hidden])::before {
+  content:"";
+  position:absolute;
+  inset:24%;
+  border:1px dashed #fff8;
+  border-radius:50%;
 }
 .brushCursor.active {
   background: #ffffff33;
@@ -663,10 +670,6 @@ small {
 }
 .right.editing {
   scroll-padding-top: 132px;
-}
-.right .brushPanel {
-  padding: 0 14px 14px;
-  gap: 8px;
 }
 .brushModes button,
 .brushView button,

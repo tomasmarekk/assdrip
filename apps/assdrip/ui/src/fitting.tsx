@@ -988,7 +988,7 @@ export function Fitting({
             <X />
           </Tool>
         </PanelHeading>
-        <div className="panelScroll">
+        <div className="panelScroll" data-step={step}>
           {!adjusting && (
             <Progress
               aria-label="Garment setup"
@@ -1069,19 +1069,15 @@ export function Fitting({
                     </div>
                   </div>
                 )}
-                {(step !== 1 || manual) && (
+                {(step === 2 || (step === 1 && manual)) && (
                   <p>
-                    {
-                      [
-                        "Rotate and inspect the source before fitting it to your character.",
-                        "Choose an area for a starting position. Move, rotate or scale the original shape before fitting.",
-                        joint
-                          ? "Check the position from each side. The whole accessory will follow one joint without reshaping."
-                          : reviewing
-                            ? "Check the contact before adding animation weights. Back keeps your placement."
-                            : "Adjust the garment in the viewport. Fit & wear adds animation weights.",
-                      ][step]
-                    }
+                    {step === 1
+                      ? "Choose an area for a starting position. Move, rotate or scale the original shape before fitting."
+                      : joint
+                        ? "Check the position from each side. The whole accessory will follow one joint without reshaping."
+                        : reviewing
+                          ? "Check the contact before adding animation weights. Back keeps your placement."
+                          : "Adjust the garment in the viewport. Fit & wear adds animation weights."}
                   </p>
                 )}
               </>
@@ -1090,15 +1086,19 @@ export function Fitting({
           {step === 0 ? (
             <>
               <div className="section">
-                <h3>
-                  <Box />
-                  {item.name}
-                </h3>
-                <small>
-                  {item.faces.toLocaleString("en")} triangles ·{" "}
-                  {item.materials.length} material{" "}
-                  {item.materials.length === 1 ? "slot" : "slots"}
-                </small>
+                <div className="dialogItem row">
+                  <span className="tileIcon">
+                    <Box />
+                  </span>
+                  <span className="grow">
+                    <strong>{item.name}</strong>
+                    <small>
+                      {item.faces.toLocaleString("en")} triangles ·{" "}
+                      {item.materials.length}{" "}
+                      {item.materials.length === 1 ? "slot" : "slots"}
+                    </small>
+                  </span>
+                </div>
                 {item.warnings.map((x) => (
                   <p key={x}>{x}</p>
                 ))}
@@ -1111,9 +1111,16 @@ export function Fitting({
                   Frame mesh
                 </Button>
               </div>
+              <hr />
               <div className="section">
-                <h3>Materials</h3>
-                <MaterialEditor edit={materials} disabled={busy} />
+                <div className="row between">
+                  <h3>Materials</h3>
+                  <small>
+                    {item.materials.length}{" "}
+                    {item.materials.length === 1 ? "slot" : "slots"}
+                  </small>
+                </div>
+                <MaterialEditor review edit={materials} disabled={busy} />
               </div>
             </>
           ) : step === 1 ? (
@@ -1191,9 +1198,6 @@ export function Fitting({
                     Preview fit checks contact where you place the garment.
                   </small>
                 )}
-                {key !== null && !accessory && (
-                  <Clearance ease={ease} allow={allow} />
-                )}
               </div>
               {manual && !matching && placementControls}
               <div className="section">
@@ -1243,9 +1247,12 @@ export function Fitting({
                 </div>
                 {!manual && (
                   <small>
-                    The category sets the initial body areas. Adjust coverage
-                    here or choose Position first to place the original mesh.
+                    The category selects an initial set of body areas. Adjust
+                    them before placing the garment.
                   </small>
+                )}
+                {key !== null && !accessory && (
+                  <Clearance ease={ease} allow={allow} />
                 )}
                 {arms &&
                   (selection.has(2) ||

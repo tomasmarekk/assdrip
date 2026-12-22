@@ -1,7 +1,8 @@
 .editor {
+  --dock-width: 336px;
   display: grid;
   height: 100dvh;
-  grid-template-columns: 260px minmax(0, 1fr) 336px;
+  grid-template-columns: 260px minmax(0, 1fr) var(--dock-width);
   grid-template-rows: 64px minmax(0, 1fr) 72px;
   background: var(--background);
   color: var(--foreground);
@@ -44,7 +45,7 @@
 .editor svg.lucide {
   width: 16px;
   height: 16px;
-  stroke-width: 1.55;
+  stroke-width: 1.8;
 }
 .py-ui .py-field {
   min-width: 0;
@@ -71,9 +72,26 @@
 }
 .windowBar {
   padding: 0 0 0 20px;
+  position: relative;
+  border-bottom: none;
   user-select: none;
   min-width: 0;
   white-space: nowrap;
+}
+.windowBar::after {
+  content: "";
+  position: absolute;
+  inset: auto 0 0;
+  height: 1px;
+  background: var(--border);
+  pointer-events: none;
+}
+.windowBar .row {
+  gap: 4px;
+  margin-inline: 8px;
+}
+.windowBar .row .divider {
+  height: 18px;
 }
 .windowBar > *:not(.spacer, .crumb) {
   flex-shrink: 0;
@@ -81,26 +99,37 @@
 .windowBar .brand {
   font: 600 18px/24px var(--font-sans);
   gap: 7px;
-  letter-spacing: -0.25px;
+  letter-spacing: -0.045px;
+  min-width: 100px;
   margin-right: 8px;
 }
-.brand + .divider {
-  margin-right: 8px;
+@media (min-width: 1280px) {
+  .windowBar .compactAction[aria-label="Export"] {
+    min-width: 86px;
+  }
+  .windowBar .compactAction[aria-label="Unreal Engine"] {
+    min-width: 131px;
+  }
+  .windowBar > .py-button[data-kind="primary"] {
+    min-width: 123px;
+  }
 }
 .windowBar .crumb {
   display: flex;
-  gap: 10px;
+  gap: 9px;
   font-weight: 500;
   min-width: 0;
   margin-inline: 8px;
   overflow: hidden;
 }
 .crumb strong {
+  font-size: 14px;
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.windowBar .crumb svg {
-  width: 12px;
+.editor .windowBar .crumb svg {
+  width: 14px;
+  height: 14px;
 }
 .windowBar .spacer {
   min-width: 20px;
@@ -125,26 +154,27 @@
   place-items: center;
   cursor: default;
 }
+.captionControls .frontWindow {
+  fill: var(--surface);
+}
 .captionControls button:hover {
-  background: var(--surface-tertiary);
+  background: var(--surface-secondary);
+}
+.captionControls button:hover .frontWindow {
+  fill: #ffffff0a;
 }
 .captionControls button:active {
   background: var(--py-surface-pressed);
+  color: rgb(255 255 255 / 77%);
 }
 .captionControls .closeWindow:hover {
   background: #c42b1c;
-  color: white;
 }
 .captionControls .closeWindow:active {
-  background: #a52117;
+  background: #a4281a;
 }
-.windowBar .captionControls svg {
-  width: 14px;
-  stroke-width: 1.6;
-}
-.windowBar[data-active="false"] > :not(.captionControls),
 .windowBar[data-active="false"] .captionControls button:not(:hover) {
-  opacity: 0.6;
+  color: rgb(255 255 255 / 35%);
 }
 
 .editor.welcome .stage {
@@ -220,8 +250,33 @@
   transform: translateX(-50%);
 }
 .camera {
-  top: 8px;
+  top: 7px;
+  margin-left: -4px;
   gap: 4px;
+}
+.activeBrush {
+  position: absolute;
+  top: 65px;
+  left: 21px;
+  pointer-events: none;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  height: 30px;
+  border-radius: 8px;
+  background: rgb(23 23 25 / 92%);
+  border: 1px solid var(--border);
+  font: 500 12px/16px var(--font-sans);
+}
+.editor .activeBrush svg.lucide {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.camera .divider {
+  height: 16px;
+  background: #ffffff52;
 }
 .camera .py-icon[data-kind="ghost"] {
   color: white;
@@ -247,7 +302,7 @@
 .viewLabel button {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   font-size: 12px;
 }
 .viewName,
@@ -274,16 +329,20 @@
   padding-inline: 16px;
   gap: 9px;
 }
+.editor .viewLabel > svg.lucide {
+  width: 14px;
+  height: 14px;
+}
 .viewLabel span {
-  white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  word-spacing: 1px;
+  white-space: pre;
+  line-height: 16px;
 }
 .viewLabel button {
   margin-left: auto;
   white-space: nowrap;
-  gap: 8px;
+  gap: 9px;
 }
 .overlay {
   bottom: 54px;
@@ -299,12 +358,26 @@
     display: none;
   }
 }
+.editor .left,
+.editor .right {
+  border-inline: none;
+}
+.editor .left {
+  box-shadow: inset -1px 0 var(--border);
+}
 .editor .left .section {
   padding: 14px 16px;
   gap: 8px;
 }
 .editor .left .characterCard {
-  padding-bottom: 10px;
+  padding-bottom: 11px;
+}
+.bodyControls,
+.editor .bodyType {
+  gap: 8px;
+}
+.secondaryAppearance:not(:hover, :focus-within) .py-icon:first-of-type {
+  opacity: 0;
 }
 .editor .bodyType {
   flex: 1;
@@ -315,10 +388,17 @@
   justify-content: flex-start;
   background: var(--surface-secondary);
   text-align: left;
-  padding: 10px;
-  gap: 10px;
+  padding: 9px 10px;
+  gap: 11px;
   border-radius: 12px;
   font-size: 14px;
+}
+.editor .left .person.py-button {
+  padding-inline: 11px;
+}
+.editor .left .person .grow,
+.editor .panelHeading .grow {
+  gap: 2px;
 }
 .editor .portrait,
 .editor .portrait img {
@@ -327,31 +407,45 @@
   border-radius: 8px;
   overflow: hidden;
 }
-.editor .shelf {
+.editor .left .section.shelf {
   padding: 10px 12px 0;
+  gap: 7px;
   min-height: 180px;
   border: 0;
 }
 .shelf > div:first-child {
-  padding: 0 4px;
+  padding-left: 4px;
+  padding-right: 4px;
+}
+.shelf h2 {
+  gap: 8px;
+}
+.shelf .py-field input {
+  font: 500 14px/20px var(--font-sans);
 }
 .quantity {
   border-radius: 12px;
-  padding: 0 7px;
+  padding: 0 8px;
   font-size: 12px;
   color: var(--foreground);
 }
 .editor .empty {
   display: flex;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   align-items: center;
   text-align: center;
   background: var(--background);
   padding: 22px 12px;
   border: 1px dashed var(--py-line-strong);
   border-radius: 14px;
-  margin: 18px 4px;
+  min-height: 216px;
+  justify-content: center;
+  margin: 21px 4px;
+}
+.editor .empty .tileIcon svg.lucide {
+  width: 18px;
+  height: 18px;
 }
 .empty .tileIcon {
   width: 42px;
@@ -366,8 +460,23 @@
 }
 .editor .layer {
   height: 48px;
-  margin: 1px 0;
-  gap: 2px;
+  margin: 0 0 1px;
+  padding-inline: 6px;
+  gap: 8px;
+  border-radius: 9px;
+}
+.editor .layer.selected {
+  border: 1px solid #ffffff1a;
+}
+.editor .layer .grip,
+.editor .layer .grip svg {
+  width: 14px;
+}
+.editor .layer .grip svg {
+  height: 14px;
+}
+.editor .layer .thumb {
+  flex: none;
 }
 .editor .layer .layer-main {
   padding: 5px 0;
@@ -390,7 +499,7 @@
   width: 12px;
   height: 12px;
 }
-.layer:not(:hover, :focus-within) > .py-icon:last-child {
+.layer:not(:hover, :has(> .py-icon:focus-visible)) > .py-icon:last-child {
   position: absolute;
   right: 0;
   opacity: 0;
@@ -405,23 +514,35 @@
 .editor .leftBottom {
   display: flex;
   flex-direction: column;
-  padding: 12px;
+  padding: 10px 14px 16px;
   gap: 4px;
 }
-.leftBottom .py-button {
+.editor .leftBottom .py-button[data-size="s"] {
   justify-content: flex-start;
   height: 36px;
+  padding: 0;
+  gap: 9px;
 }
 .leftBottom kbd,
 .leftBottom svg:last-child {
   margin-left: auto;
 }
 .editor .timeline {
+  border: 0;
+  box-shadow: inset 0 1px var(--border);
   padding-inline: 20px;
-  gap: 10px;
+  gap: 14px;
   min-width: 0;
 }
-.timeline .clip-name.py-button {
+.timeline .divider {
+  height: 24px;
+}
+.timeline .row {
+  gap: 4px;
+}
+.editor .timeline .clip-name.py-button[data-size="s"] {
+  padding-inline: 12px;
+  gap: 10px;
   width: 175px;
   height: 38px;
   justify-content: flex-start;
@@ -444,19 +565,69 @@
   border: 1px solid var(--border);
   border-radius: 8px;
   background: var(--background);
-  width: 105px;
+  width: 106px;
+  font-weight: 500;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   color: var(--foreground);
   text-align: center;
   font-size: 12px;
   height: 34px;
 }
+.editor .timeline .counter svg,
+.editor .timeline .clip-name svg:last-child,
+.editor .timeline > .py-button:last-of-type svg {
+  width: 14px;
+  height: 14px;
+  color: var(--muted);
+}
+.editor .timeline .fabric-toggle.py-button[data-size="s"] {
+  box-shadow: none;
+  height: 34px;
+  padding-inline: 6px;
+  white-space: nowrap;
+  gap: 8px;
+  width: 104px;
+  border: 0;
+  background: var(--surface-secondary);
+  border-radius: 8px;
+}
+.editor .timeline .fabric-toggle.py-button[data-size="s"][aria-pressed="true"] {
+  width: 102px;
+}
+.editor .timeline .fabric-toggle[aria-pressed="true"] svg {
+  color: #4ade80;
+}
+.editor .timeline .fabric-toggle:not([aria-pressed="true"]) svg {
+  color: var(--muted);
+}
+.editor .timeline .row .py-icon[aria-pressed="true"] {
+  color: var(--foreground);
+}
+.editor .timeline .row .py-icon:last-child[aria-pressed="true"] {
+  background: transparent;
+  box-shadow: none;
+}
 .timeline .track {
-  background: repeating-linear-gradient(
-      90deg,
-      #ffffff22 0 1px,
-      transparent 1px 38px
-    )
-    left top/100% 3px no-repeat;
+  padding-top: 2px;
+  position: relative;
+}
+.timeline .track:not(:has(.hint))::before {
+  content: "";
+  position: absolute;
+  inset: -1px 6px auto;
+  height: 6px;
+  background:
+    repeating-linear-gradient(90deg, #ffffff29 0 1px, transparent 1px 5%) left
+      bottom/100% 3px no-repeat,
+    repeating-linear-gradient(90deg, #ffffff29 0 1px, transparent 1px 25%) left
+      top/100% 3px no-repeat;
+}
+.timeline .track .py-range-base {
+  inset-inline: -13px;
+  width: auto;
 }
 .timeline .hint {
   overflow: hidden;
@@ -467,14 +638,21 @@
 .timeline .track:has(.hint) {
   background: none;
 }
-.timeline > small:last-child {
-  min-width: auto;
+.editor .timeline > small:last-child {
+  font: 400 13px/20px var(--font-sans);
+  min-width: 40px;
   white-space: nowrap;
 }
-.editor .timeline > button:last-of-type {
+.editor .timeline > .py-button:last-of-type[data-kind="ghost"] {
+  padding: 0;
+  min-width: 35px;
   white-space: nowrap;
+}
+.py-backdrop:has(> .dialog) {
+  padding-top: 80px;
 }
 .dialog.py-dialog.py-ui {
+  max-height: calc(100dvh - 96px);
   width: min(556px, 96vw);
   max-width: 100%;
   border: 1px solid var(--border);
@@ -484,12 +662,17 @@
   font: 400 13px/20px var(--font-sans);
   overflow: hidden;
 }
+.dialog p,
+.overview p {
+  font: 400 13px/20px var(--font-sans);
+}
 .dialog .py-dialog-body {
   gap: 0;
-  max-height: calc(100dvh - 36px);
+  max-height: calc(100dvh - 98px);
 }
 .dialog .py-dialog-body > .py-between {
   padding: 20px 24px;
+  min-height: 79px;
   border-bottom: 1px solid var(--border);
 }
 .dialog .py-heading-panel {
@@ -527,68 +710,96 @@
 .dialog .assetDetails {
   min-width: 0;
 }
-@media (min-width: 1740px) {
-  .editor {
-    grid-template-columns: 288px minmax(0, 1fr) 368px;
-  }
-}
 @media (max-width: 1320px) {
   .editor {
-    grid-template-columns: 228px minmax(0, 1fr) 336px;
+    grid-template-columns: 228px minmax(0, 1fr) var(--dock-width);
   }
   .editor .left .section {
     padding-inline: 12px;
   }
   .windowBar {
-    padding-left: 12px;
-    gap: 6px;
+    padding-left: 14px;
+    gap: 14px;
+  }
+  .windowBar .row,
+  .windowBar .crumb,
+  .windowBar .captionControls,
+  .windowBar .brand {
+    margin: 0;
+  }
+  .windowBar .divider {
+    height: 18px;
   }
   .windowBar .crumb > span,
   .windowBar .crumb svg {
     display: none;
   }
-  .windowBar .captionControls {
-    margin-left: 2px;
-  }
   .windowBar .captionControls:before {
-    margin-right: 4px;
+    margin-right: 14px;
   }
-  .windowBar .captionControls button {
-    width: 42px;
+  .windowBar .spacer {
+    min-width: 0;
   }
-  .windowBar .brand {
-    margin: 0;
+  .windowBar > .py-button + .py-button {
+    margin-left: -4px;
   }
-  .editor .timeline {
-    padding-inline: 12px;
-    gap: 6px;
-  }
+}
+.moreFiles,
+.fileActions:not(:popover-open) {
+  display: none;
+}
+.fileActions {
+  position: fixed;
+  inset: 54px auto auto 190px;
+  margin: 0;
+  display: grid;
+  padding: 6px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--surface);
+  color: var(--foreground);
 }
 @media (max-width: 1130px) {
   .editor {
     grid-template-columns: 206px minmax(0, 1fr) 302px;
   }
-  .windowBar .crumb,
-  .windowBar .divider {
+  .windowBar .fileTools {
+    gap: 14px;
+  }
+  .windowBar .fileTools > .py-icon:is(:first-child, :nth-child(4)) {
     display: none;
   }
-  .windowBar .spacer {
-    min-width: 0;
+  .moreFiles {
+    display: grid;
+    place-items: center;
+    width: 32px;
+    height: 32px;
+    color: var(--muted);
   }
-  .windowBar .row {
-    gap: 0;
+  .moreFiles:hover {
+    background: var(--default);
+    border-radius: 10px;
   }
-  .windowBar .py-button[data-size="s"] {
-    padding-inline: 7px;
+  .windowBar > .py-button + .py-button {
+    margin: 0;
   }
-  .editor .timeline .clip-name {
-    width: 125px;
+  .windowBar .compactAction span {
+    display: none;
   }
-  .editor .timeline .py-icon {
-    width: 28px;
+  .editor .windowBar .compactAction[data-size="s"] {
+    box-shadow: none;
+    padding: 0;
+    width: 32px;
+    min-width: 32px;
+    border: none;
+    background: transparent;
+    color: var(--muted);
   }
   .editor .timeline .track {
     min-width: 55px;
+  }
+  .editor .timeline > small:last-child {
+    display: none;
   }
 }
 @media (max-height: 740px) {
@@ -629,18 +840,73 @@
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-  font: 500 16px/24px var(--assdrip-display);
+  font: 500 16px/24px var(--font-sans);
 }
+/* Keep the Windows scrollbar in the right inset. Overlay scrollbars and
+   classic WebView2 scrollbars must leave the same width for controls. */
 .panelScroll {
+  --panel-inset: 20px;
+  scrollbar-width: thin;
   flex: 1;
   overflow: auto;
   min-width: 0;
-  padding: 16px 20px;
+  padding: 16px 0 16px var(--panel-inset);
   display: flex;
   flex-direction: column;
   gap: 14px;
 }
+.panelHeading > .py-icon {
+  margin-right: -8px;
+}
+.panelHeading small {
+  white-space: pre;
+}
+.panelScroll[data-tab="Fit"] {
+  gap: 10px;
+}
+.panelScroll:is([data-tab="Layers"], [data-tab="Materials"]) {
+  gap: 12px;
+}
+.panelScroll :is(.maskChoices, .spacingSettings) h3 {
+  line-height: 24px;
+}
+.panelScroll .maskChoices p {
+  font: 400 13px/20px var(--font-sans);
+}
+
+:is(.layerOptions, .finishFactor) :is(output, small):last-child {
+  font-size: 12px;
+}
+:is(.layerAmount, .finishFactor) .row > :is(output, small) {
+  padding: 2px 9px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  line-height: 20px;
+  font-size: 12px;
+  color: var(--foreground);
+  background: var(--background);
+}
+.panelScroll .fitStatus {
+  min-height: 32px;
+  gap: 8px;
+}
+.fitStatus + .equal {
+  min-height: 36px;
+  gap: 8px;
+}
+.panelScroll[data-tab="Fit"] > h3,
+.overview h3 {
+  line-height: 24px;
+}
+.fitActions {
+  display: grid;
+  gap: 10px;
+}
+.panelScroll .stack:empty {
+  display: none;
+}
 .panelScroll > * {
+  max-width: min(100%, var(--dock-width) - 2 * var(--panel-inset));
   flex-shrink: 0;
   min-width: 0;
 }
@@ -657,13 +923,13 @@
   display: flex;
   flex-direction: column;
   padding: 16px 20px;
-  gap: 6px;
+  gap: 8px;
   border-top: 1px solid var(--border);
 }
 .panelFooter.setupFooter {
   flex-direction: column-reverse;
 }
-.panelFooter .py-button:first-child:not(:last-child),
+.panelFooter .py-button:first-child,
 .setupFooter .py-button:last-child {
   min-height: 36px;
   font-size: 14px;
@@ -683,12 +949,23 @@
   width: 100%;
   margin: 0;
 }
+.panelScroll.overview {
+  gap: 12px;
+}
 .overview dl {
   display: grid;
-  gap: 14px;
-  padding-bottom: 14px;
+  gap: 12px;
+  padding-bottom: 12px;
+}
+.overview dt {
+  font: 400 12px/16px var(--font-sans);
+}
+.overview dd {
+  color: var(--muted);
 }
 .overview dl > div {
+  min-height: 22px;
+  align-items: center;
   display: flex;
   justify-content: space-between;
   color: var(--muted);
@@ -706,7 +983,7 @@
   text-align: left;
   gap: 10px;
   padding: 8px 10px;
-  min-height: 60px;
+  min-height: 56px;
   font-size: 13px;
 }
 .panelAction .tileIcon {
@@ -723,8 +1000,15 @@
 }
 .editor .dock .person.py-button {
   height: 56px;
+  gap: 10px;
+  box-shadow: none;
   font-size: 13px;
   background: var(--surface-tertiary);
+}
+.dock .person .portrait,
+.dock .person .portrait img {
+  width: 36px;
+  height: 36px;
 }
 .segments,
 .brushModes,
@@ -756,17 +1040,27 @@
   flex: 1;
 }
 .actionMenu {
+  flex-wrap: wrap;
   padding: 6px 20px;
   border-bottom: 1px solid var(--border);
 }
-.panelScroll .py-button.inspectLink,
-.panelScroll .layerPanel .layerPanelToggle {
+.editor .panelScroll .py-button.inspectLink,
+.editor .panelScroll .layerPanel .py-button.layerPanelToggle {
+  min-height: 36px;
+  border: 0;
+  font: 400 13px/20px var(--font-sans);
   width: 100%;
   background: transparent;
   box-shadow: none;
   justify-content: flex-start;
   padding: 0;
   gap: 8px;
+}
+.layerPanelToggle svg {
+  color: var(--muted);
+}
+.layerPanelToggle span {
+  font-size: 12px;
 }
 .inspectLink small {
   margin-left: auto;
@@ -784,16 +1078,21 @@
 .panelScroll .row.tabs {
   flex-wrap: wrap;
 }
-.dock .brushPanel {
-  gap: 10px;
-  padding: 16px 20px;
+.compactBrushTitle,
+.compactHistory,
+.compactPerson {
+  display: none;
+}
+.editor .dock .brushPanel {
+  --tool-gap: 12px;
+  gap: var(--tool-gap);
 }
 .sculptTools,
 .fabricTools,
 .areaChoices {
   display: grid;
   grid-template-columns: repeat(12, minmax(0, 1fr));
-  gap: 6px;
+  gap: var(--tool-gap, 6px) 6px;
 }
 .sculptTools .py-button,
 .fabricTools .py-button,
@@ -827,34 +1126,59 @@
   grid-column: span 6;
 }
 .brushPanel .brushHistory {
-  border-top: 1px solid var(--border);
-  padding-block: 10px;
+  height: 36px;
+  gap: 8px;
+}
+.brushHistory kbd,
+.brushKeys kbd:last-of-type {
+  margin-left: auto;
+}
+.brushKeys {
+  height: 22px;
   gap: 6px;
 }
-.brushHistory kbd {
-  margin-left: auto;
+.brushPanel .reachTitle {
+  line-height: 24px;
 }
 .dock .brushPanel .brushReach {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: 4px;
+  grid-template-columns: 66fr 108fr 112fr;
+  height: 36px;
+  max-width: 296px;
+  gap: 5px;
 }
 .dock .brushReach .py-button[data-size="s"] {
-  font-size: 11px;
+  font-size: 12px;
+  line-height: 16px;
   white-space: normal;
-  padding-inline: 1px;
-  line-height: 14px;
+  padding-inline: 0;
+  color: var(--muted);
+}
+.brushPanel .row:has(> output) {
+  height: 28px;
+  max-width: 296px;
 }
 .brushPanel output {
   display: inline-flex;
   font-size: 12px;
   background: var(--background);
-  padding: 2px 8px;
+  padding: 2px 9px;
   border-radius: 6px;
   border: 1px solid var(--border);
 }
-.brushPanel .range {
-  margin-block: -6px;
+.brushPanel > .py-range {
+  margin-top: calc(2px - var(--tool-gap));
+  margin-bottom: 2px;
+  max-width: 296px;
+}
+.brushPanel > .py-range .py-thumb {
+  width: 12px;
+  height: 12px;
+}
+.editor .brushPanel .sculptHint {
+  margin: 0;
+  font-size: 13px;
+  line-height: 20px;
 }
 .fitting .section.setupIntro:empty {
   display: none;
@@ -868,13 +1192,25 @@
   gap: 12px;
   grid-template-columns: minmax(0, 1fr);
 }
+.editor .fitting .panelScroll,
+.editor .libraryBrowse,
+.libraryBrowse > .stack {
+  gap: 12px;
+}
+.editor .libraryBrowse {
+  padding-inline: var(--panel-inset) 0;
+}
+.fitting .panelScroll[data-step="0"] .section h3 {
+  line-height: 24px;
+}
 .areaChoices {
+  gap: 12px 5px;
   grid-row: 1;
 }
 .areaChoices .py-button[data-size="s"] {
   grid-column: span 4;
   flex-direction: row;
-  min-height: 45px;
+  min-height: 46px;
 }
 .areaChoices .py-button[data-size="s"]:nth-child(n + 16) {
   grid-column: span 6;
@@ -885,8 +1221,9 @@
   box-shadow: inset 0 0 0 1px var(--foreground);
 }
 .areaPicker {
-  padding: 6px 12px;
-  border-radius: 12px;
+  padding: 2px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
   background: var(--background);
 }
 .areaPicker svg.areas {
@@ -922,7 +1259,7 @@
   grid-column: auto;
 }
 .panelScroll .py-progress {
-  height: 4px;
+  height: 5px;
 }
 .dialog.py-dialog:has(.characterPicker) {
   width: min(670px, 96vw);
@@ -966,7 +1303,7 @@
   justify-content: flex-end;
   align-items: center;
   gap: 10px;
-  margin: 6px -24px -22px;
+  margin: 8px -24px -22px;
   padding: 18px 24px;
   border-top: 1px solid var(--border);
 }
@@ -996,9 +1333,9 @@
   .panelFooter button {
     flex: 1;
   }
-  .panelScroll,
-  .dock .brushPanel {
-    padding: 12px 16px;
+  .panelScroll {
+    --panel-inset: 16px;
+    padding-block: 12px;
     gap: 10px;
   }
 }
@@ -1015,13 +1352,33 @@
   background: var(--py-tint-info);
   border-radius: 10px;
   font-size: 12px;
-  line-height: 18px;
+  line-height: 16px;
 }
 .infoBox svg {
   color: var(--py-status-info);
 }
+.motionLibrary .equal {
+  gap: 8px;
+  min-height: 36px;
+}
+.dialogItem {
+  min-height: 56px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--default);
+}
+.dialogItem .thumb {
+  width: 36px;
+  height: 36px;
+  object-fit: cover;
+  border-radius: 8px;
+}
+.removalSummary > p:first-child {
+  min-height: 40px;
+}
 .dialog .motionRows button {
-  padding: 10px;
+  min-height: 56px;
+  padding: 9px 10px;
   justify-content: flex-start;
 }
 .dialog .motionRows button strong {
@@ -1109,9 +1466,18 @@
 .py-ui .fitEase {
   background: var(--default);
 }
-.dock .brushPanel .brushModes button,
-.dock .brushPanel .brushView button {
-  font-size: 12px;
+.py-ui .fitEase.fitMethod {
+  height: 36px;
+  border: 0;
+  border-radius: 10px;
+}
+.py-ui .fitMethod .py-button[data-size="s"] {
+  min-height: 28px;
+  height: 28px;
+  border-radius: 7px;
+}
+.editor .brushPanel :is(.brushModes, .brushView) .py-button[data-size="s"] {
+  font-size: 13px;
 }
 .dock .brushPanel p {
   font-size: 12px;
@@ -1135,38 +1501,99 @@
   overflow-wrap: anywhere;
 }
 .layerSummary {
-  gap: 4px;
-  padding-inline: 4px;
+  position: relative;
+  gap: 8px;
+  min-height: 34px;
 }
-.layerSummary .outfitPicker {
+.editor .layerSummary .outfitPicker[data-size="s"] {
   flex: 1;
   min-width: 0;
   justify-content: flex-start;
-  padding-inline: 4px;
+  padding: 0;
+  gap: 8px;
+}
+.outfitPicker svg {
+  color: var(--muted);
+}
+.editor .outfitPicker svg:last-child {
+  position: absolute;
+  right: 0;
+  width: 14px;
+  height: 14px;
 }
 .outfitPicker span {
   overflow: hidden;
   white-space: nowrap;
   text-overflow: ellipsis;
 }
-.layerSummary .spacingToggle {
+.editor .layerSummary .spacingToggle[data-size="s"] {
   margin-left: auto;
+  margin-right: 22px;
   font-size: 12px;
+  min-height: 20px;
+  height: 20px;
   padding-inline: 8px;
   color: var(--muted);
 }
-.layerSummary .spacingToggle[aria-pressed="true"] {
+.editor .layerSummary .spacingToggle[aria-pressed="true"][data-size="s"] {
   color: var(--foreground);
   background: var(--default);
 }
 .editor .layer {
   position: relative;
 }
-.dock .brushPanel[data-mode="Fabric"] {
-  gap: 7px;
+.editor .dock .brushPanel[data-mode="Fabric"] {
+  --tool-gap: 5px;
 }
 .brushPanel .physicsControls {
-  padding: 8px 12px;
+  padding: 0;
+  background: none;
+}
+.physicsControls .py-choice {
+  height: 32px;
+  flex-direction: row-reverse;
+  justify-content: space-between;
+}
+.brushPanel .layerAmount {
+  height: 52px;
+  gap: 2px;
+}
+.brushPanel .fabricLegend {
+  height: 40px;
+  align-content: center;
+}
+.brushPanel .movementMap {
+  order: 1;
+}
+.dock .brushPanel[data-mode="Fabric"] > p,
+.dock .brushPanel[data-mode="Weights"] > p {
+  font: 400 13px/20px var(--font-sans);
+  margin: 0;
+}
+.brushPanel h3 {
+  line-height: 24px;
+}
+.weightTools,
+.quickBones {
+  display: grid;
+  gap: 6px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+.quickBones {
+  row-gap: 16px;
+  padding-block: 2px;
+}
+.weightTools .py-button[data-size="s"] {
+  flex-direction: column;
+  height: 54px;
+  font-size: 12px;
+  gap: 4px;
+}
+.weightTools .py-button[data-kind="secondary"]:not(:hover) {
+  background: var(--default);
+}
+.brushPanel .py-button[data-kind="secondary"] svg {
+  color: var(--muted);
 }
 
 .outfitRows .asset {
@@ -1209,7 +1636,7 @@
 }
 @media (max-width: 1060px) {
   .editor:has(.left[data-expanded="false"]) {
-    grid-template-columns: 60px minmax(0, 1fr) 336px;
+    grid-template-columns: 60px minmax(0, 1fr) var(--dock-width);
   }
   .left .railToggle,
   .left[data-expanded="false"] .rail {
@@ -1219,9 +1646,10 @@
     gap: 8px;
   }
   .railToggle {
-    padding: 10px 0 8px;
+    padding: 16px 0 10px;
   }
   .left[data-expanded="false"] .rail {
+    gap: 10px;
     flex: 1;
     padding-bottom: 16px;
   }
@@ -1238,19 +1666,157 @@
     border-radius: 10px;
     object-fit: cover;
   }
-  .windowBar .compactAction span {
+  .editor .dock .panelScroll {
+    --panel-inset: 16px;
+  }
+}
+
+@media (max-height: 740px) {
+  .editing .panelHeading {
+    height: 44px;
+    padding: 12px 18px 0;
+    border: 0;
+    gap: 8px;
+  }
+  .editing .panelHeading > .grow,
+  .editing .brushHistory,
+  .editing .sculptHint,
+  .editing .reachTitle {
     display: none;
   }
-  .windowBar .compactAction {
-    width: 34px;
+  .editing .panelHeading .tileIcon {
+    width: 16px;
+    height: 16px;
+    background: none;
   }
-  .windowBar .crumb {
+  .editing .panelHeading > .py-icon {
+    margin: 0;
+  }
+  .compactBrushTitle {
+    display: block;
+    font: 500 14px/20px var(--font-sans);
+    flex: 1;
+    overflow: hidden;
+    white-space: nowrap;
+    text-overflow: ellipsis;
+  }
+  .compactHistory {
     display: flex;
+    gap: 8px;
   }
-  .windowBar .crumb strong {
-    max-width: 145px;
+  .editor .editing .brushPanel {
+    --tool-gap: 10px;
+    --panel-inset: 18px;
+    padding-block: var(--tool-gap);
   }
-  .editor .dock .panelScroll {
-    padding-inline: 16px;
+  .editing .panelFooter {
+    border: 0;
+    gap: 8px;
+    padding: 14px 18px;
+  }
+  .editing .panelFooter .py-button[data-size] {
+    padding-inline: 10px;
+    min-height: 32px;
+    height: 32px;
+    font-size: 13px;
+  }
+  .editing .panelFooter .py-button[data-kind="ghost"] {
+    box-shadow: inset 0 0 0 1px var(--border);
+    background: var(--background);
+  }
+}
+@media (max-width: 1320px) and (min-width: 1061px) and (max-height: 740px) {
+  .left[data-editing="true"] .characterCard > :not(.person),
+  .left[data-editing="true"] .shelf > :is(.layerSummary, .py-control),
+  .left[data-editing="true"] .shelf > .row > .py-icon {
+    display: none;
+  }
+  .editor .left[data-editing="true"] .characterCard {
+    margin: 16px 12px 0;
+    padding: 0 0 10px;
+  }
+  .editor .left[data-editing="true"] .person.py-button {
+    height: 36px;
+    min-height: 36px;
+    background: none;
+    box-shadow: none;
+    border: 0;
+    padding: 0;
+    gap: 8px;
+  }
+  .editor .left[data-editing="true"] .person .compactPerson {
+    display: block;
+  }
+  .editor .left[data-editing="true"] .section.shelf {
+    gap: 10px;
+  }
+  .left[data-editing="true"] .shelf > div:first-child {
+    height: 24px;
+    padding: 0;
+  }
+  .left[data-editing="true"] .shelf h2 {
+    width: 100%;
+    justify-content: space-between;
+  }
+  .left[data-editing="true"] .quantity {
+    color: var(--muted);
+    background: none;
+    padding: 0;
+  }
+  .editor .left[data-editing="true"] .leftBottom {
+    padding: 12px 12px 16px;
+    gap: 10px;
+  }
+}
+@media (max-height: 680px) {
+  .editor .editing .brushPanel {
+    --tool-gap: 7px;
+  }
+  .editing .brushPanel:has(.brushModes) .brushView,
+  .editing .brushKeys {
+    display: none;
+  }
+}
+
+/* Low-density Windows WebView text gains weight through rasterization.
+   Adjust the variable font axis without changing the line boxes. */
+@media (max-resolution: 1.24dppx) {
+  .editor,
+  .dialog,
+  .editor small,
+  .dialog small,
+  .editor p,
+  .dialog p,
+  .editor .viewLabel,
+  .editor .bodyType,
+  .editor .py-button.inspectLink,
+  .editor .py-button.layerPanelToggle {
+    font-variation-settings: "wght" 310;
+    letter-spacing: 0.006em;
+  }
+  .editor
+    :is(
+      h2,
+      h3,
+      strong,
+      .brand,
+      .crumb,
+      .py-button,
+      .py-choice,
+      .py-field,
+      .viewName,
+      kbd,
+      .py-badge,
+      .py-select-trigger,
+      .brushPanel output,
+      .counter
+    ),
+  .dialog :is(strong, .py-button, .py-field) {
+    font-variation-settings: "wght" 400;
+    letter-spacing: 0.006em;
+  }
+  .editor .windowBar .brand {
+    font-variation-settings: "wght" 510;
+    letter-spacing: 0.005em;
   }
 }
