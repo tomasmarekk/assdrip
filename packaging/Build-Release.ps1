@@ -1,5 +1,5 @@
 #Requires -Version 7.2
-# Verified staging archive for the Windows installer.
+# Portable release and verified input for the Windows installer.
 [CmdletBinding()]
 param(
     [string]$Executable = "$PSScriptRoot/../target/x86_64-pc-windows-msvc/release/assdrip.exe",

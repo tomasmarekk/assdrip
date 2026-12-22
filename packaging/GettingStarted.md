@@ -1,10 +1,13 @@
 # AssDrip for Windows
 
-Run the AssDrip Win64 MSI on Windows 11 with DirectX 12 and WebView2. Follow the installer and open **AssDrip** from Start. Setup installs the app and its Unreal plugin for the current Windows user. Close AssDrip before upgrading. Windows **Settings > Apps > Installed apps** lets you uninstall it. Your saved wardrobes are separate from the installed files.
+Use Windows 11 x64 with DirectX 12 and WebView2. Choose one download.
+
+- **Portable ZIP** – Extract the entire folder and run `assdrip.exe`. Keep the plugin and other files beside it.
+- **Setup EXE** – Run the wizard, then open **AssDrip** from Start. Setup installs for the current Windows user. Close AssDrip before updating. To remove an installation, open **Settings > Apps > Installed apps**. Remove the older MSI edition there before installing the EXE edition.
 
 ## Use Unreal Engine
 
-The installer includes the precompiled AssDripEditor plugin. AssDrip sets up the plugin in its own authoring workspace. You don't need Visual Studio, a build script or a manual plugin installation in your game project.
+Both downloads include the precompiled AssDripEditor plugin. AssDrip sets up the plugin in its own authoring workspace. You don't need Visual Studio, a build script or a manual plugin installation in your game project.
 
 For native MetaHuman workflows, install Unreal Engine with MetaHuman Creator Core Data. Use the exact engine version and changelist listed in `bundle.json`. If your editor build differs, select a matching installation or download the AssDrip bundle for that build. To check the extracted files in PowerShell, run `.\assdrip.exe --check-bundle | Out-Host`. Keep `| Out-Host` at the end of other command-line examples in PowerShell to wait for the desktop process and display its output.
 

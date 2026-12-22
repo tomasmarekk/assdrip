@@ -8,51 +8,37 @@ $ErrorActionPreference = 'Stop'
 $zip = & "$PSScriptRoot/Build-Release.ps1" -Executable $Executable -SigningCertificate $SigningCertificate
 $out = Split-Path -Parent $zip
 $label = [IO.Path]::GetFileNameWithoutExtension($zip)
-$source = "$out/verify/$label"
+$source = Join-Path $out "verify\$label"
 $version = (Get-Item "$source/assdrip.exe").VersionInfo.ProductVersion
-$msi = Join-Path $out "$label.msi"
+$setup = Join-Path $out "$label-setup.exe"
 
-# Portable WiX, pinned to the same 3.14.1 binaries as the desktop toolchain.
 $root = Split-Path -Parent $PSScriptRoot
 $tools = "$root/target/setup-tools"
 [void][IO.Directory]::CreateDirectory($tools)
-$archive = "$tools/wix314-binaries.zip"
+$archive = "$tools/nsis-3.13.zip"
 if (!(Test-Path -LiteralPath $archive)) {
-    Invoke-WebRequest 'https://github.com/wixtoolset/wix3/releases/download/wix3141rtm/wix314-binaries.zip' -OutFile $archive -MaximumRetryCount 3
+    Invoke-WebRequest 'https://github.com/tauri-apps/binary-releases/releases/download/nsis-3.13/nsis-3.13.zip' -OutFile $archive -MaximumRetryCount 3
 }
-if ((Get-FileHash $archive).Hash -ne '6AC824E1642D6F7277D0ED7EA09411A508F6116BA6FAE0AA5F2C7DAA2FF43D31') {
-    throw 'WiX 3.14.1 checksum mismatch.'
+if ((Get-FileHash $archive).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C61068DA17E3156D136B7B0B3D8') {
+    throw 'NSIS 3.13 checksum mismatch.'
 }
-$wix = "$out/wix"
-[IO.Compression.ZipFile]::ExtractToDirectory($archive, $wix)
-& "$wix/candle.exe" -nologo -arch x64 "-dVersion=$version" "-dSource=$source" `
-    "-dIcon=$root/apps/assdrip/icon.ico" -out "$out/app.wixobj" "$PSScriptRoot/AssDrip.wxs" | Out-Host
-if ($LASTEXITCODE) { throw 'WiX compilation failed.' }
-& "$wix/light.exe" -nologo -ext "$wix/WixUIExtension.dll" -cultures:en-us -out $msi "$out/app.wixobj" | Out-Host
-if ($LASTEXITCODE) { throw 'MSI linking or validation failed.' }
+[IO.Compression.ZipFile]::ExtractToDirectory($archive, "$out/tools")
+
+# Only remove files we ship. RMDir leaves non-empty directories alone.
+$removeList = Join-Path $out 'remove.nsh'
+$commands = foreach ($item in (Get-ChildItem -LiteralPath $source -Force -Recurse | Sort-Object FullName -Descending)) {
+    $relative = [IO.Path]::GetRelativePath($source, $item.FullName)
+    if ($relative -notmatch '^[a-zA-Z0-9_.\\-]+$') { throw "Unsupported package path $relative" }
+    $op = if ($item.PSIsContainer) { 'RMDir' } else { 'Delete' }
+    '{0} "$INSTDIR\{1}"' -f $op, $relative
+}
+Set-Content -LiteralPath $removeList -Value $commands
+& "$out/tools/nsis-3.13/Bin/makensis.exe" /V2 /WX "/DVERSION=$version" "/DSOURCE=$source" `
+    "/DOUTPUT=$setup" "/DREMOVE_LIST=$removeList" "/DAPPICON=$root\apps\assdrip\icon.ico" "$PSScriptRoot/AssDrip.nsi" | Out-Host
+if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup)) { throw 'NSIS compilation failed.' }
 if ($SigningCertificate) {
-    & "$PSScriptRoot/Sign-Windows.ps1" -Thumbprint $SigningCertificate -Path $msi
+    & "$PSScriptRoot/Sign-Windows.ps1" -Thumbprint $SigningCertificate -Path $setup
 } else {
     Write-Warning 'Unsigned preview installer. Windows may show a SmartScreen warning.'
 }
-
-# An administrative image exercises the embedded cabinet without registering the app.
-$image = Join-Path $out 'image'
-$log = Join-Path $out 'extract.log'
-$process = Start-Process -FilePath "$env:SystemRoot/System32/msiexec.exe" -Wait -PassThru `
-    -WindowStyle Hidden -ArgumentList "/a `"$msi`" /qn /norestart TARGETDIR=`"$image`" /l*v `"$log`""
-if ($process.ExitCode) { throw "MSI extraction failed ($($process.ExitCode)). See $log" }
-$desktop = @(Get-ChildItem -LiteralPath $image -Filter assdrip.exe -Recurse -File)
-if ($desktop.Count -ne 1) { throw 'Expected one installed desktop executable.' }
-$installed = $desktop[0].DirectoryName
-$files = Get-ChildItem $source -Recurse -File
-if (@(Get-ChildItem $installed -Recurse -File).Count -ne $files.Count) { throw 'Unexpected MSI file count.' }
-foreach ($file in $files) {
-    $relative = [IO.Path]::GetRelativePath($source, $file.FullName)
-    if ((Get-FileHash "$installed/$relative").Hash -ne (Get-FileHash $file.FullName).Hash) {
-        throw "MSI changed $relative"
-    }
-}
-& "$installed/assdrip.exe" --check-bundle | Out-Host
-if ($LASTEXITCODE) { throw 'Installed app failed bundle verification.' }
-Write-Output $msi
+[pscustomobject]@{ Portable = $zip; Installer = $setup }

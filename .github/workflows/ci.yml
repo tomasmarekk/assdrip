@@ -84,20 +84,23 @@ jobs:
             }
             Write-Output "$format - $($report[0])"
           }
-      - name: Build and verify the Windows installer with its precompiled Unreal plugin
+      - name: Compare portable ZIP and installed app with the precompiled Unreal plugin
         if: matrix.task == 'release'
         id: package
         run: |
-          $msi = ./packaging/Build-Installer.ps1
-          ./.github/scripts/Test-Installer.ps1 -Installer $msi
-          "path=$msi" >> $env:GITHUB_OUTPUT
-      - name: Hand the tested MSI to the manual release gate
+          $build = ./packaging/Build-Installer.ps1
+          ./.github/scripts/Test-Installer.ps1 -Installer $build.Installer -Portable $build.Portable
+          "setup=$($build.Installer)" >> $env:GITHUB_OUTPUT
+          "zip=$($build.Portable)" >> $env:GITHUB_OUTPUT
+      - name: Hand both tested Windows downloads to the manual release gate
         if: matrix.task == 'release' && inputs.release_asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-release
           overwrite: true
-          path: ${{ steps.package.outputs.path }}
+          path: |
+            ${{ steps.package.outputs.setup }}
+            ${{ steps.package.outputs.zip }}
           if-no-files-found: error
           compression-level: 0
           retention-days: 2
