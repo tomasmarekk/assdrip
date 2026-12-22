@@ -1,8 +1,9 @@
 #Requires -Version 7.2
-# Public archive. Hosted runners and customers need no Unreal build toolchain.
+# Verified staging archive for the Windows installer.
 [CmdletBinding()]
 param(
-    [string]$Executable = "$PSScriptRoot/../target/x86_64-pc-windows-msvc/release/assdrip.exe"
+    [string]$Executable = "$PSScriptRoot/../target/x86_64-pc-windows-msvc/release/assdrip.exe",
+    [string]$SigningCertificate
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -46,6 +47,13 @@ $plugin = "$out/plugin"
 $list = Get-Content "$PSScriptRoot/plugin-files.txt"
 if (@(Get-ChildItem -LiteralPath $plugin -File -Recurse -Force).Count -ne $list.Count) {
     throw 'Unexpected prebuilt editor contents.'
+}
+if ($SigningCertificate) {
+    # Sign staged copies first so the bundle hashes cover the signed bytes.
+    & "$PSScriptRoot/Sign-Windows.ps1" -Thumbprint $SigningCertificate -Path @(
+        "$stage/assdrip.exe", "$plugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll"
+    )
+    $files['assdrip.exe'] = "$stage/assdrip.exe"
 }
 & "$PSScriptRoot/Complete-Bundle.ps1" -Release $stage -BuiltPlugin $plugin `
     -EngineVersion $pin.engine -Changelist $pin.changelist -BuildId $pin.build_id

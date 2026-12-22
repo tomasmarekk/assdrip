@@ -1,6 +1,6 @@
 # Windows release
 
-The public ZIP contains the desktop, the precompiled Win64 editor plugin, a bundle manifest, the quick start and licenses. Customers extract the folder and launch the app. The editor must match the engine version, changelist and module build ID in `bundle.json`.
+The per-user MSI contains the desktop, the precompiled Win64 editor plugin, a bundle manifest, the quick start and licenses. Customers run the installer and launch AssDrip from Start. The editor must match the engine version, changelist and module build ID in `bundle.json`.
 
 ## Refresh the editor build
 
@@ -14,21 +14,16 @@ This runs Unreal Automation Tool in a new directory, checks the extracted bundle
 
 ## Verify and publish
 
-Run **Release** on **main** with **verify_only** selected to build and test an artifact without publishing. For a new desktop version, leave it unchecked to publish after CI passes. The Windows job runs `Build-Release.ps1`, checks the pin and editor metadata, then runs the extracted app with `--check-bundle` and an import fixture. Hosted runners do not launch Unreal. Test the downloaded ZIP with the matching editor on an isolated project before promoting a new plugin build.
+Run **Release** on **main** with **verify_only** selected to test a new installer without publishing. To publish a new desktop version to GitHub Releases, leave the option unchecked. The workflow uploads only the tested MSI. GitHub generates separate source archives.
 
-## Microsoft Store distribution
+The Windows job runs `Build-Installer.ps1`. It builds a staging ZIP with `Build-Release.ps1`, checks the desktop GUI subsystem, editor binaries, source pin and mesh import, then builds an x64 MSI using a checksum-pinned WiX toolset. It extracts the cabinet with Windows Installer, compares every payload file and runs `--check-bundle` again. The install is per user and does not target other Windows profiles. The hosted runner does not launch Unreal.
 
-For Store delivery, use **verify_only** and download the tested `windows-release` artifact. Extract the artifact wrapper and keep the inner AssDrip ZIP intact. Use the same repository revision and a Windows SDK with MakeAppx. CI builds a test package and checks its unpacked files. The test identity is for validation only.
+## Publisher signing
 
-Reserve **AssDrip** as an MSIX app in Partner Center. Copy the three values from **Product identity** exactly. From PowerShell in the repository root, run
+The hosted preview workflow builds unsigned installers. SmartScreen can warn about a new download. For a signed build use the Windows SDK and a publicly trusted code signing certificate available in the signing user's personal certificate store. Run on a trusted signing machine with the release executable built using the path mapping in CI.
 
 ```powershell
-./packaging/Build-Store.ps1 -ReleaseZip (Read-Host 'Path to the tested AssDrip ZIP') `
-    -IdentityName (Read-Host 'Package/Identity/Name') `
-    -Publisher (Read-Host 'Package/Identity/Publisher including CN=') `
-    -PublisherDisplayName (Read-Host 'Package/Properties/PublisherDisplayName')
+./packaging/Build-Installer.ps1 -SigningCertificate (Read-Host 'Code signing certificate thumbprint')
 ```
 
-The Store package uses desktop major plus one and a final zero to meet Store version rules. Desktop 0.2.82 maps to package 1.2.82.0. Upload the resulting `*-store-upload.msix` only to Partner Center. Microsoft signs the package for Store delivery. Keep unsigned MSIX files off public download pages. The separate GitHub ZIP does not inherit Store signing.
-
-The app requires `runFullTrust` for the native Win32 interface, local 3D file access and launching the user's installed Unreal Editor in a separate workspace. Include these reasons and the matching UE build in the certification notes. Test installation, startup, the editor bridge and updates through a Store flight before rollout. Choose **Direct link only** for an unlisted download.
+This signs staged copies of the desktop and editor DLL before generating the bundle manifest. It then signs the MSI and checks the signatures, publisher thumbprint and timestamps. A signing failure stops the build. Keep keys out of Git and do not replace a signed artifact with a separate unsigned CI build. An Authenticode signature identifies the publisher. SmartScreen reputation is determined separately by Windows.

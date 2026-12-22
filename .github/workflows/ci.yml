@@ -84,16 +84,14 @@ jobs:
             }
             Write-Output "$format - $($report[0])"
           }
-      - name: Package and verify the Windows app with its precompiled Unreal plugin
+      - name: Build and verify the Windows installer with its precompiled Unreal plugin
         if: matrix.task == 'release'
         id: package
         run: |
-          $zip = ./packaging/Build-Release.ps1
-          "path=$zip" >> $env:GITHUB_OUTPUT
-      - name: Validate Microsoft Store packaging with a test identity
-        if: matrix.task == 'release'
-        run: ./packaging/Build-Store.ps1 -ReleaseZip "${{ steps.package.outputs.path }}" -TestIdentity
-      - name: Hand the tested ZIP to the manual release gate
+          $msi = ./packaging/Build-Installer.ps1
+          ./.github/scripts/Test-Installer.ps1 -Installer $msi
+          "path=$msi" >> $env:GITHUB_OUTPUT
+      - name: Hand the tested MSI to the manual release gate
         if: matrix.task == 'release' && inputs.release_asset
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

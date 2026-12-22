@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       verify_only:
-        description: Build and verify the ZIP without publishing (allows an existing tag)
+        description: Build and verify the MSI without publishing (allows an existing tag)
         type: boolean
         default: false
 
@@ -59,7 +59,7 @@ jobs:
       contents: write
     steps:
       # This job never checks out or runs repository code with write access.
-      - name: Publish the checked ZIP with empty release notes
+      - name: Publish the checked MSI with empty release notes
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -69,15 +69,11 @@ jobs:
           set -euo pipefail
           repo="repos/$GITHUB_REPOSITORY"
           tag="v$VERSION"
-          zip="AssDrip-$VERSION-win64.zip"
+          msi="AssDrip-$VERSION-win64.msi"
           gh run download "$GITHUB_RUN_ID" --name windows-release --dir dist
-          test -s "dist/$zip"
-          unzip -tq "dist/$zip"
-          unzip -Z1 "dist/$zip" > entries.txt
-          for file in bundle.json AssDripEditor/AssDripEditor.uplugin AssDripEditor/Binaries/Win64/UnrealEditor-AssDripEditor.dll; do
-            grep -Fxq "${zip%.zip}/$file" entries.txt
-          done
-          digest="sha256:$(sha256sum "dist/$zip" | cut -d' ' -f1)"
+          test -s "dist/$msi"
+          [[ "$(od -An -tx1 -N8 "dist/$msi" | tr -d '[:space:]')" == d0cf11e0a1b11ae1 ]]
+          digest="sha256:$(sha256sum "dist/$msi" | cut -d' ' -f1)"
           require_current() {
             [[ "$(gh api "$repo/git/ref/heads/main" --jq .object.sha)" == "$GITHUB_SHA" ]] ||
               { echo "::error::main changed during release. Run again from its new tip."; exit 1; }
@@ -89,12 +85,12 @@ jobs:
             -f target_commitish="$GITHUB_SHA" -f body='' -F generate_release_notes=false -F draft=true --jq .id)
           [[ "$id" =~ ^[0-9]+$ ]]
           curl --fail-with-body --silent --show-error -o /dev/null \
-            -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/zip' \
-            --data-binary "@dist/$zip" "https://uploads.github.com/$repo/releases/$id/assets?name=$zip"
+            -H "Authorization: Bearer $GH_TOKEN" -H 'Content-Type: application/octet-stream' \
+            --data-binary "@dist/$msi" "https://uploads.github.com/$repo/releases/$id/assets?name=$msi"
           validate_release() {
-            jq -e --arg tag "$tag" --arg zip "$zip" --arg digest "$digest" --argjson draft "$1" '
+            jq -e --arg tag "$tag" --arg msi "$msi" --arg digest "$digest" --argjson draft "$1" '
               .draft == $draft and .tag_name == $tag and (.body // "") == "" and
-              (.assets | length) == 1 and .assets[0].name == $zip and
+              (.assets | length) == 1 and .assets[0].name == $msi and
               .assets[0].state == "uploaded" and .assets[0].digest == $digest' > /dev/null
           }
           gh api "$repo/releases/$id" | validate_release true

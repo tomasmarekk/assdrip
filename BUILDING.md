@@ -8,7 +8,7 @@ In the advanced single-garment editor (`assdrip.exe --home`), use **Project > Fi
 
 ## Use the bundle
 
-See [Getting started](packaging/GettingStarted.md) for body setup, garment import, fitting, motion and test export. The desktop and the matching editor plugin ship in the same Windows ZIP. Keep the extracted folder together. Unreal Engine, MetaHuman Creator Core Data, personal bodies and sample garments are separate local inputs.
+See [Getting started](packaging/GettingStarted.md) for body setup, garment import, fitting, motion and test export. The [Windows installer](packaging/README.md) includes the desktop and matching editor plugin. Unreal Engine, MetaHuman Creator Core Data, personal bodies and sample garments are separate local inputs.
 
 Use **New character** to create a local MetaHuman from an installed preset. Choose **Unreal Engine** to browse the assets of an existing project using a data-only copy. Save layers together in a wardrobe. **Export** creates a new Unreal project with editable characters and native wardrobe items for review and migration.
 

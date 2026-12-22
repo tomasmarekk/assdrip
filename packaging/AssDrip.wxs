@@ -1,0 +1,92 @@
+<?xml version="1.0" encoding="utf-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <Product Id="*" Name="AssDrip" Language="1033" Version="$(var.Version)"
+           Manufacturer="AssDrip" UpgradeCode="708F9FA5-875A-40AA-8747-90BAADC892CC">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" InstallPrivileges="limited" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of AssDrip is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <Icon Id="AssDrip.ico" SourceFile="$(var.Icon)" />
+    <Property Id="ARPPRODUCTICON" Value="AssDrip.ico" />
+    <Property Id="WIXUI_INSTALLDIR" Value="INSTALLFOLDER" />
+    <Property Id="INSTALLFOLDER" Secure="yes">
+      <RegistrySearch Id="PreviousLocation" Root="HKCU" Key="Software\AssDrip\Installer"
+                      Name="InstallLocation" Type="raw" Win64="yes" />
+    </Property>
+    <UIRef Id="WixUI_InstallDir" />
+    <UI>
+      <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="99">NOT Installed</Publish>
+      <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="99">1</Publish>
+    </UI>
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramMenuFolder" />
+      <Directory Id="LocalAppDataFolder">
+          <Directory Id="INSTALLFOLDER" Name="AssDrip Studio">
+            <Component Id="Desktop" Guid="433BD638-8D3C-4733-96A7-7AD7F1F4AB64">
+              <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="Desktop" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+              <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="InstallLocation" Type="string" Value="[INSTALLFOLDER]" />
+              <File Id="DesktopExe" Source="$(var.Source)\assdrip.exe" />
+              <File Source="$(var.Source)\bundle.json" />
+              <File Source="$(var.Source)\GettingStarted.md" />
+              <Shortcut Id="LaunchAssDrip" Directory="ProgramMenuFolder" Name="AssDrip"
+                        Target="[#DesktopExe]" WorkingDirectory="INSTALLFOLDER" Icon="AssDrip.ico" />
+              <RemoveFolder Id="RemoveApp" On="uninstall" />
+            </Component>
+            <Directory Id="Licenses" Name="licenses">
+              <Component Id="Notices" Guid="D5EF1AE3-5799-4FAA-8EDE-8FF742CC1F88">
+                <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="Notices" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+                <File Source="$(var.Source)\licenses\Geist.txt" />
+                <File Source="$(var.Source)\licenses\IBM-Plex-Mono.txt" />
+                <File Source="$(var.Source)\licenses\Inter.txt" />
+                <File Source="$(var.Source)\licenses\lucide-react.txt" />
+                <File Source="$(var.Source)\licenses\react.txt" />
+                <File Source="$(var.Source)\licenses\react-dom.txt" />
+                <File Source="$(var.Source)\licenses\react-aria-components.txt" />
+                <File Source="$(var.Source)\licenses\three.txt" />
+                <RemoveFolder Id="RemoveLicenses" On="uninstall" />
+              </Component>
+            </Directory>
+            <Directory Id="Plugin" Name="AssDripEditor">
+              <Component Id="Descriptor" Guid="B2D57D34-830F-4F86-9BA3-43B9B0E8DE44">
+                <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="Plugin" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+                <File Source="$(var.Source)\AssDripEditor\AssDripEditor.uplugin" />
+                <RemoveFolder Id="RemovePlugin" On="uninstall" />
+              </Component>
+              <Directory Id="Binaries" Name="Binaries">
+                <Directory Id="Win64" Name="Win64">
+                  <Component Id="Module" Guid="7AC152A4-9A96-43AA-8B60-5E622132F541">
+                    <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="Module" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+                    <File Source="$(var.Source)\AssDripEditor\Binaries\Win64\UnrealEditor-AssDripEditor.dll" />
+                    <File Source="$(var.Source)\AssDripEditor\Binaries\Win64\UnrealEditor.modules" />
+                    <File Source="$(var.Source)\AssDripEditor\Binaries\Win64\UnrealEditor.uclasses" />
+                    <RemoveFolder Id="RemoveWin64" On="uninstall" />
+                    <RemoveFolder Id="RemoveBinaries" Directory="Binaries" On="uninstall" />
+                  </Component>
+                </Directory>
+              </Directory>
+              <Directory Id="Content" Name="Content">
+                <Directory Id="Python" Name="Python">
+                  <Component Id="Scripts" Guid="92B34D8F-EC82-4DE8-A06D-26B0A771D925">
+                    <RegistryValue Root="HKCU" Key="Software\AssDrip\Installer" Name="Scripts" Type="string" Value="[ProductVersion]" KeyPath="yes" />
+                    <File Source="$(var.Source)\AssDripEditor\Content\Python\assdrip_bodies.py" />
+                    <File Source="$(var.Source)\AssDripEditor\Content\Python\assdrip_bridge.py" />
+                    <File Source="$(var.Source)\AssDripEditor\Content\Python\assdrip_menu.py" />
+                    <File Source="$(var.Source)\AssDripEditor\Content\Python\assdrip_trial.py" />
+                    <File Source="$(var.Source)\AssDripEditor\Content\Python\init_unreal.py" />
+                    <RemoveFolder Id="RemovePython" On="uninstall" />
+                    <RemoveFolder Id="RemoveContent" Directory="Content" On="uninstall" />
+                  </Component>
+                </Directory>
+              </Directory>
+            </Directory>
+          </Directory>
+      </Directory>
+    </Directory>
+    <Feature Id="AssDrip" Title="AssDrip" Level="1">
+      <ComponentRef Id="Desktop" />
+      <ComponentRef Id="Notices" />
+      <ComponentRef Id="Descriptor" />
+      <ComponentRef Id="Module" />
+      <ComponentRef Id="Scripts" />
+    </Feature>
+  </Product>
+</Wix>
