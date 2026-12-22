@@ -1,3 +1,4 @@
+import { AddedGarments } from "./project-dialogs";
 import wordmark1x from "./wordmark.png";
 import wordmark from "./wordmark.svg";
 import { createRoot } from "react-dom/client";
@@ -120,6 +121,7 @@ type Panel =
   | "fitPreset"
   | "refit"
   | "unreal"
+  | "imported"
   | "body"
   | "clips"
   | "save"
@@ -171,6 +173,7 @@ function App() {
   const [copyOffer, offerCopy] = useState<ImportOffer>();
   const [fitJob, setFitJob] = useState<{ name: string; action: Action }>();
   const [fittedItem, showFitResult] = useState<Piece>();
+  const [imported, showImported] = useState<Piece[]>();
   const [adding, setAdding] = useState<Action>();
   const [collection, setCollection] = useState<Collection>();
   const [options, setOptions] = useState<Options>();
@@ -562,6 +565,12 @@ function App() {
         ].includes(action.type)
       )
         filter("");
+      if (action.type === "garments") {
+        const beforeIds = new Set(before.data?.pieces.map((p) => p.id));
+        const added = current.pieces.filter((p) => !beforeIds.has(p.id));
+        showImported(added);
+        show(added.length ? "imported" : null);
+      }
       if (action.type === "save" || action.type === "saveCopy")
         confirmSave({
           copy: action.type === "saveCopy",
@@ -581,7 +590,6 @@ function App() {
           "refreshAppearance",
           "switch",
           "motion",
-          "garments",
           "capture",
           "importProject",
           "importCaptures",
@@ -801,6 +809,7 @@ function App() {
       if (
         !refs.current.fitting &&
         refs.current.panel !== "workingCopy" &&
+        refs.current.panel !== "imported" &&
         !refs.current.issue &&
         !running.current &&
         e.payload.type === "drop" &&
@@ -1032,6 +1041,8 @@ function App() {
     (!item || fabricTarget === item.id);
   const standardPanel =
     panel &&
+    panel !== "unreal" &&
+    panel !== "imported" &&
     panel !== "clips" &&
     panel !== "outfits" &&
     panel !== "workingCopy";
@@ -2387,6 +2398,31 @@ function App() {
           choose={() => void choose("garment")}
         />
       )}
+      {imported && panel === "imported" && !issue && (
+        <AddedGarments
+          pieces={imported}
+          view={view}
+          close={() => show(null)}
+          review={() => {
+            select((imported.find((p) => !p.weighted) ?? imported[0]).id);
+            show(null);
+          }}
+        />
+      )}
+      {panel === "unreal" && !creating && !issue && !capturing && (
+        <Projects
+          close={() => show(null)}
+          key={source?.file}
+          run={createAction}
+          busy={!!busy}
+          reading={busy === "index"}
+          status={status}
+          source={source}
+          studio={data?.profile?.project}
+          inventory={inventory}
+          item={item}
+        />
+      )}
       {standardPanel && !creating && !issue && !capturing && (
         <Dialog
           close={() => show(null)}
@@ -2405,8 +2441,6 @@ function App() {
               <Layers3 />
             ) : panel === "new" || panel === "body" ? (
               <Users />
-            ) : panel === "unreal" ? (
-              <Box />
             ) : panel === "publish" ? (
               <FolderOutput />
             ) : panel === "remove" ? (
@@ -2426,7 +2460,6 @@ function App() {
               copy: "Save an editable copy",
               new: "New character",
               body: "Change body",
-              unreal: "Unreal Engine",
               discard: "Unsaved changes",
               remove: "Remove " + (victim?.name || "garment") + "?",
             }[panel]
@@ -2548,18 +2581,6 @@ function App() {
               options={options}
               result={collection}
               create={() => show("new")}
-            />
-          )}
-          {panel === "unreal" && (
-            <Projects
-              close={() => show(null)}
-              key={source?.file}
-              run={createAction}
-              busy={!!busy}
-              source={source}
-              studio={data?.profile?.project}
-              inventory={inventory}
-              item={item}
             />
           )}
           {(panel === "discard" || panel === "refit") && (

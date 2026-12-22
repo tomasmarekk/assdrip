@@ -1700,6 +1700,9 @@ async fn pick(kind: String) -> std::result::Result<Option<PathBuf>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let dialog = rfd::FileDialog::new();
         match kind.as_str() {
+            "projectParent" => dialog
+                .set_title("Choose a parent folder for a new Unreal project")
+                .pick_folder(),
             "engine" => dialog
                 .set_title("Select the matching Unreal Engine installation")
                 .pick_folder(),

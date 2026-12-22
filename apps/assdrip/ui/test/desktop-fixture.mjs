@@ -153,6 +153,18 @@ export function installBridge(scenario) {
             await new Promise((resolve) => {
               stub.finish = resolve;
             });
+          if (args.action.type === "inspect" && stub.source)
+            return structuredClone({ ...state, result: stub.source });
+          if (args.action.type === "index" && stub.inventory)
+            return structuredClone({ ...state, result: stub.inventory });
+          if (args.action.type === "garments" && stub.imported)
+            state.pieces.push(
+              ...stub.imported.map((piece, i) => ({
+                ...pieces[0],
+                id: "added-" + i,
+                ...piece,
+              })),
+            );
           if (args.action.type === "tailor") {
             if (stub.stopped) throw Error("Fit cancelled.");
             const item = state.pieces.find((p) => p.id === args.action.id);
