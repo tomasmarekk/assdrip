@@ -1,6 +1,16 @@
 # AssDrip for Windows
 
-This local preview includes the native desktop app and its matching Unreal Editor plugin. Unzip the entire folder and keep it together. Use a Windows x64 machine with DirectX 12 and a matching Unreal Engine 5.9 installation with MetaHuman Creator Core Data. Check the exact changelist in `bundle.json`. Installations on a different engine build need a matching plugin build.
+Extract the entire folder to a short writable path on Windows x64 with DirectX 12 and WebView2. Keep the files together. The desktop app is already built.
+
+## Set up Unreal Engine
+
+The GitHub ZIP includes the AssDripEditor source in `unreal/AssDripEditor`. For Unreal workflows, install UE 5.9 with MetaHuman Creator Core Data, the matching Visual Studio C++ game development tools and PowerShell 7.2 or newer. From the extracted folder, run the following command once with your installation path.
+
+```powershell
+pwsh -File .\packaging\Setup-Unreal.ps1 -Engine "C:\Program Files\Epic Games\UE_5.9"
+```
+
+The script uses Unreal Automation Tool to build the plugin, then checks the files with `assdrip.exe --check-bundle`. It does not modify your game project. If your folder already includes `bundle.json` and `AssDripEditor`, skip setup and check the exact engine changelist in `bundle.json`. To switch engine builds, start from a fresh extraction.
 
 ## Start a wardrobe
 
