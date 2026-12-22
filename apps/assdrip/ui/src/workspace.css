@@ -463,6 +463,24 @@
 .secondaryAppearance:not(:hover, :focus-within) .py-icon:first-of-type {
   opacity: 0;
 }
+.editor .characterCard .py-icon svg.lucide-plus,
+.editor .shelf .py-icon svg.lucide-plus {
+  color: var(--foreground);
+}
+.editor .left:has(.empty) .bodyControls .py-icon:has(.lucide-user-round) {
+  color: var(--foreground);
+  background: var(--background);
+  box-shadow: inset 0 0 0 1px #ffffff1a;
+}
+.editor .person.py-button > svg.lucide-chevron-down,
+.editor .leftBottom .py-button svg.lucide {
+  color: var(--muted);
+}
+.editor .leftBottom .py-button svg.lucide-chevron-right {
+  width: 14px;
+  height: 14px;
+  color: rgb(255 255 255 / 53%);
+}
 .editor .bodyType {
   flex: 1;
 }
@@ -497,9 +515,16 @@
   min-height: 180px;
   border: 0;
 }
+.editor .left .section.shelf:has(.empty) {
+  padding-top: 11px;
+  gap: 6px;
+}
 .shelf > div:first-child {
   padding-left: 4px;
   padding-right: 4px;
+}
+.shelf:has(.empty) h2 {
+  gap: 10px;
 }
 .shelf h2 {
   gap: 8px;
@@ -519,9 +544,11 @@
   gap: 12px;
   align-items: center;
   text-align: center;
-  background: var(--background);
-  padding: 22px 12px;
-  border: 1px dashed var(--py-line-strong);
+  background: var(--background)
+    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 228 216' preserveAspectRatio='none'%3E%3Crect x='.5' y='.5' width='227' height='215' rx='13.5' fill='none' stroke='white' stroke-opacity='.16' stroke-dasharray='5 4'/%3E%3C/svg%3E")
+    center / 100% 100% no-repeat border-box;
+  padding: 22px 16px;
+  border: 1px solid transparent;
   border-radius: 14px;
   min-height: 216px;
   justify-content: center;
@@ -1094,8 +1121,14 @@
   gap: 12px;
   padding-bottom: 12px;
 }
+.overview .panelAction .tileIcon {
+  border-radius: 9px;
+}
+.overview dd .ok {
+  color: #4ade80;
+}
 .overview dt {
-  font: 400 12px/16px var(--font-sans);
+  font: 400 13px/16px var(--font-sans);
 }
 .overview dd {
   color: var(--muted);
@@ -1137,6 +1170,7 @@
 }
 .editor .dock .person.py-button {
   height: 56px;
+  border-radius: 10px;
   gap: 10px;
   box-shadow: none;
   font-size: 13px;
@@ -2307,6 +2341,21 @@
   .dialog :is(strong, .py-button, .py-field) {
     font-variation-settings: "wght" 400;
     letter-spacing: 0.006em;
+  }
+  .editor .overview :is(dt, p) {
+    font-variation-settings: "wght" 260;
+    letter-spacing: 0.18px;
+  }
+  .editor .overview dd,
+  .editor .leftBottom .py-button,
+  .editor .overview h3 {
+    font-variation-settings: "wght" 360;
+    letter-spacing: 0.05px;
+  }
+  .editor .bodyType,
+  .editor .empty small {
+    font-variation-settings: "wght" 260;
+    letter-spacing: 0.05px;
   }
   .editor :is(.orderPanel, .displayPanel) .py-choice {
     font-variation-settings: "wght" 310;

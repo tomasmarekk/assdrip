@@ -224,14 +224,15 @@ try {
         id + " panel type",
       );
     }
-    if (
-      !output &&
-      !(
-        references &&
-        (header || modal || panel || pendingMaterials || dialogBox)
-      )
-    )
-      return;
+    const overviewScreen = id === "01.01";
+    const compare =
+      header ||
+      modal ||
+      panel ||
+      pendingMaterials ||
+      dialogBox ||
+      overviewScreen;
+    if (!output && !(references && compare)) return;
     const png = await page.screenshot({
       animations: "disabled",
       ...(id === "header"
@@ -239,18 +240,27 @@ try {
         : {}),
     });
     if (output) writeFileSync(join(output, id + ".actual.png"), png);
-    if (
-      !references ||
-      !(header || modal || panel || pendingMaterials || dialogBox)
-    )
-      return;
+    if (!references || !compare) return;
     // The full Figma frame clips the top corners, whereas Windows rounds
     // them outside the webview. Test every button pixel on the source toolbar.
     const suffix = header && id !== "header" ? ".caption.png" : ".png";
     const reference = readFileSync(join(references, id + suffix));
     const scores = await page.evaluate(
-      async ({ pair, modal, panel, fabric, pendingMaterials, dialogBox }) => {
-        const height = modal || fabric || dialogBox ? 910 : panel ? 130 : 64;
+      async ({
+        pair,
+        modal,
+        panel,
+        fabric,
+        pendingMaterials,
+        dialogBox,
+        overviewScreen,
+      }) => {
+        const height =
+          modal || fabric || dialogBox || overviewScreen
+            ? 910
+            : panel
+              ? 130
+              : 64;
         const images = await Promise.all(
           pair.map(async (data) => {
             const blob = await fetch("data:image/png;base64," + data).then(
@@ -269,7 +279,7 @@ try {
           ? [["dimmed wordmark", 20, 16, 100, 32]]
           : panel
             ? [["panel icon", 1124, 82, 36, 36]]
-            : dialogBox && !modal
+            : (dialogBox && !modal) || overviewScreen
               ? []
               : ["minimize", "maximize/restore", "close"].map((name, i) => [
                   name,
@@ -278,6 +288,41 @@ try {
                   46,
                   64,
                 ]);
+        if (overviewScreen) {
+          // Figma 01.01, centres of stationary glyphs independent of profile data.
+          const icons = [
+            ["New character", 228, 94],
+            ["Body picker", 225, 147],
+            ["Body type", 24, 200],
+            ["Appearance", 188, 200],
+            ["Visibility", 228, 200],
+            ["New layer", 228, 255],
+            ["Empty wardrobe", 130, 342],
+            ["My garments", 22, 764],
+            ["Motion library", 22, 804],
+            ["Motion link", 239, 804],
+            ["Overview", 1142, 100],
+            ["Menu", 1412, 100],
+            ["Character picker", 1402, 181],
+            ["Clip", 1150, 436],
+            ["Clip link", 1402, 436],
+            ["New", 173, 32],
+            ["Open", 209, 32],
+            ["Save", 245, 32],
+            ["Copy", 281, 32],
+            ["Undo", 322, 32],
+            ["Redo", 358, 32],
+          ];
+          for (const [label, x, y] of icons)
+            regions.push([label, x - 15, y - 15, 30, 30]);
+          regions.push(
+            ["Body type text", 39, 190, 85, 20, true],
+            ["Drop hint", 30, 406, 200, 40, true],
+            ["Body heading", 1124, 221, 99, 24, true],
+            ["Hair label", 1124, 325, 132, 22, true],
+            ["Inspector hint", 1124, 525, 296, 40, true],
+          );
+        }
         if (dialogBox) {
           const [x, y, w] = dialogBox;
           regions.push(
@@ -285,7 +330,13 @@ try {
             ["dialog close", x + w - 57, y + 24, 32, 32],
           );
         }
-        if (!panel && !modal && !pendingMaterials && !dialogBox)
+        if (
+          !panel &&
+          !modal &&
+          !pendingMaterials &&
+          !dialogBox &&
+          !overviewScreen
+        )
           regions.push(["wordmark", 20, 16, 100, 32]);
         if (fabric) regions.push(["fabric waves", 414, 857, 32, 34]);
         if (modal)
@@ -298,15 +349,22 @@ try {
             ["checkbox", 943, 419, 20, 20],
             ["motion icon", 477, 413, 32, 32],
           );
-        return regions.map(([control, left, top, w, h]) => {
+        return regions.map(([control, left, top, w, h, text]) => {
           // Thin Lucide paths have few solid pixels. Compare the icon in
           // place against translating just its strokes one pixel each way,
           // without counting the badge corners or the neighbouring label.
           const glyph =
-            panel || control === "dialog icon" || control === "dialog close";
+            (overviewScreen && !text) ||
+            panel ||
+            control === "dialog icon" ||
+            control === "dialog close";
           const shifts = glyph ? [4, -4, 1440 * 4, -1440 * 4] : [];
           const errors = shifts.map(() => 0);
           let inkError = 0;
+          // Labels sit on a uniform surface. Integrate their contrast against
+          // the corner pixel so ClearType fringes don't count as extra stems.
+          const contrast = [0, 0];
+          const origin = (1440 * top + left) * 4;
           let total = 0,
             worst = 0,
             flat = 0,
@@ -320,6 +378,13 @@ try {
                   delta,
                   Math.abs(images[0][offset + c] - images[1][offset + c]),
                 );
+              if (text) {
+                for (let i = 0; i < 2; i++)
+                  for (let c = 0; c < 3; c++)
+                    contrast[i] += Math.abs(
+                      images[i][offset + c] - images[i][origin + c],
+                    );
+              }
               // The tick has only a one-pixel stroke. Measure every edge
               // separately from the solid white interior of its 20px square.
               worst = Math.max(worst, delta);
@@ -351,6 +416,9 @@ try {
             large,
             worst,
             flat,
+            ...(text
+              ? { inkRatio: contrast[0] / Math.max(1, contrast[1]) }
+              : {}),
             ...(glyph
               ? {
                   shiftError: Number(
@@ -368,13 +436,17 @@ try {
         pendingMaterials,
         fabric: id === "01.02",
         dialogBox,
+        overviewScreen,
       },
     );
     for (const score of scores) {
       metrics.push({ id, ...score });
       // Two rasterizers can disagree on antialiased edge pixels. Fail on
       // shifted strokes, missing icons or a different button background.
-      if (score.shiftError !== undefined) {
+      if (score.inkRatio !== undefined) {
+        if (Math.abs(score.inkRatio - 1) > 0.12 || score.mean > 19)
+          failures.push([id, score]);
+      } else if (score.shiftError !== undefined) {
         // The aligned glyph must be at least twice as close as every
         // one-pixel shift. Also reject absent or recolored strokes.
         if (score.shiftError >= 0.5 || score.worst > 90 || score.mean > 3)
@@ -817,6 +889,7 @@ try {
     profile: {
       hash: "sample",
       name: "Sample",
+      hair: true,
       skin: false,
       bones: 1,
       boneNames: ["root"],
@@ -827,11 +900,23 @@ try {
 
   await page.locator(".empty").waitFor();
   const overview = {
+    ".characterCard .bodyControls": [16, 184, 228, 32],
+    ".shelf h2": [16, 245, null, 20],
+    ".shelf .quantity": [71, 245, 24, 20],
+    ".leftBottom kbd": [223, 754, 23, 20],
     ".empty": [16, 298, 228, 216],
+    ".empty small": [33, 407, 194, 40],
     ".empty .tileIcon": [109, 321, 42, 42],
     ".overview .person": [1124, 153, 296, 56],
+    ".overview .person small": [1180, 183.5, 204, 16],
     ".overview h3": [1124, 221, 296, 24],
-    ".overview dl": [1124, 257, 296, null],
+    ".overview dl": [1124, 257, 296, 103],
+    ".overview dl > div:last-child": [1124, 325, 296, 22],
+    ".overview h3:nth-of-type(2)": [1124, 372, 296, 24],
+    ".overview .panelAction": [1124, 408, 296, 56],
+    ".overview .panelAction strong": [1176, 417.5, 208, 20],
+    ".overview .panelAction small": [1176, 438.5, 208, 16],
+    ".overview p": [1124, 525, 296, 40],
     ".panelFooter button": [1124, 786, 296, 36],
     ".timeline .py-thumb": [414, 868, 14, 14],
   };
@@ -869,6 +954,10 @@ try {
     delete document.hasFocus;
     window.dispatchEvent(new Event("focus"));
   });
+
+  await button("Visible").click();
+  await button("Hidden").click();
+  await button("Visible").waitFor();
 
   // Scan the synthetic body's center column. The triangle's base should
   // leave space for footwear above the overlay, which starts at y=750.
