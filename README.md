@@ -5,5 +5,3 @@
 [![AGPL-3.0](https://repo-badges.46.224.229.218.sslip.io/badge/license-AGPL--3.0.svg?variant=secondary&logo=ri%3AFaBalanceScale&valueColor=ffffff)](LICENSE)
 
 This repository is currently in the development phase.
-
-AssDrip is licensed under the [GNU Affero General Public License v3.0 only](LICENSE). Third-party components retain their respective licenses.
