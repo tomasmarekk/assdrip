@@ -1264,8 +1264,7 @@ mod tests {
     }
 
     fn vest() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/vest.obj")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj")
     }
     #[test]
     fn wardrobe_roundtrip_visibility_order_and_revision_conflict() -> Result<()> {

@@ -346,8 +346,7 @@ mod tests {
     use std::fs;
     #[test]
     fn reversed_vest_face_review_cancel_and_reopen_independent_repair() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("vest.obj");
         for name in ["vest.mtl", "base.png"] {

@@ -988,8 +988,7 @@ mod tests {
         assert!(unpack(&u32::MAX.to_le_bytes()).is_err());
     }
     fn pair() -> Result<Wardrobe> {
-        let dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = ad_interchange::load_profile(&dir.join("profile.json"))?;
         let mut w = Wardrobe::from_profile(p, "Pair".into());
         for _ in 0..2 {
@@ -1721,8 +1720,7 @@ mod tests {
 
     #[test]
     fn adjacent_panels_share_clearance_but_frozen_and_distant_points_stay_put() -> Result<()> {
-        let dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let mut mesh = Arc::new(ad_interchange::load_profile(&dir.join("profile.json"))?.body);
         let p = DVec3::new(0.013, 1.005, -0.009);
         let q = p + DVec3::X * 0.001;

@@ -453,8 +453,7 @@ mod tests {
     use super::*;
     use std::sync::Arc;
     fn scene() -> Result<Scene> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = ad_interchange::load_profile(&root.join("profile.json"))?;
         Scene::import(&root.join("vest.obj"), Some(Arc::new(p)))
     }

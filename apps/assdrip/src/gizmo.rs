@@ -408,8 +408,7 @@ mod tests {
     use egui::{Context, Event, RawInput};
     fn panel() -> Result<Scene> {
         Scene::import(
-            &Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../internal_docs/examples/import/panel.obj"),
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import/panel.obj"),
             None,
         )
     }

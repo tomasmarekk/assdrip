@@ -275,7 +275,7 @@ mod tests {
     fn separate_only_across_a_clear_gap() -> Result<()> {
         let mut mesh = ad_interchange::load_profile(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../internal_docs/examples/fixed/data/profile.json"),
+                .join("../../tests/fixtures/fixed/data/profile.json"),
         )?
         .body;
         mesh.positions = vec![DVec3::NEG_Z; 3];
@@ -299,7 +299,7 @@ mod tests {
     fn opening_filter_rejects_main_fabric_and_requires_multiple_hits() -> Result<()> {
         let mut mesh = ad_interchange::load_profile(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../internal_docs/examples/fixed/data/profile.json"),
+                .join("../../tests/fixtures/fixed/data/profile.json"),
         )?
         .body;
         mesh.positions = vec![DVec3::ZERO; 240];

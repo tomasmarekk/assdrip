@@ -161,7 +161,7 @@ pub(super) fn from_project(
 mod tests {
     use super::*;
     fn sample() -> Result<Wardrobe> {
-        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed");
+        let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed");
         let mut job = ad_interchange::load_job(&d.join("manifest.json"))?;
         let mut w = Wardrobe::from_profile(job.sources.remove(0).profile, "Vest".into());
         w.attach_clip(Some(Arc::new(job.clips.remove(0))));

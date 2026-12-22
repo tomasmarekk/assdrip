@@ -1239,8 +1239,7 @@ mod tests {
 
     #[test]
     fn exact_manual_transfer_preserves_placement_and_skips_clearance() -> Result<()> {
-        let base =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let body = ad_interchange::load_profile(&base.join("profile.json"))?;
         let source = Scene::import(&base.join("vest.obj"), None)?;
         let vest = source.garment().unwrap();
@@ -1283,8 +1282,7 @@ mod tests {
 
     #[test]
     fn section_fit_ignores_source_units_and_origin_and_obeys_ease() -> Result<()> {
-        let base =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let body = ad_interchange::load_profile(&base.join("profile.json"))?;
         let source = Scene::import(&base.join("vest.obj"), None)?;
         let vest = source.garment().unwrap();

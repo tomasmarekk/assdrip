@@ -137,7 +137,7 @@ mod tests {
     fn gpu_bind_and_clip_samples_match_reference_lbs() -> Result<()> {
         let job = ad_interchange::load_job(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../internal_docs/examples/fixed/manifest.json"),
+                .join("../../tests/fixtures/fixed/manifest.json"),
         )?;
         let source = &job.sources[0];
         let rig = &source.profile.rig;

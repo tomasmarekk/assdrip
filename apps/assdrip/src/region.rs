@@ -187,7 +187,7 @@ mod tests {
     use author::{Operation, batch};
     use std::sync::Arc;
     fn files() -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples")
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
     }
     fn profile() -> Result<Arc<Profile>> {
         Ok(Arc::new(ad_interchange::load_profile(

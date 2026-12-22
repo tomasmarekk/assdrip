@@ -1,0 +1,64 @@
+{
+  "format": "assdrip.project/1",
+  "project_id": "22222222222222222222222222222222",
+  "name": "Hinge / kontrola pohybu",
+  "revision": 0,
+  "profile": {
+    "path": "data/profile.json",
+    "sha256": "98aa41ed218234ccf59c4a859a42f78aba69a484b48f2e687ff9572694924070",
+    "bytes": 1180
+  },
+  "items": [
+    {
+      "id": "33333333333333333333333333333333",
+      "slug": "Vest",
+      "kind": "top",
+      "input": {
+        "path": "data/vest.obj",
+        "sha256": "1314338a2f4fa368461b4bff2b17ae8db31077725f261dff54e2f3b0c31a2477",
+        "bytes": 11763
+      },
+      "world_from_normalized": [
+        1.0,
+        -0.0,
+        0,
+        0,
+        0.0,
+        1.0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ],
+      "gap_mm": 3,
+      "locked": false,
+      "visible": true,
+      "edits": []
+    }
+  ],
+  "inputs": [
+    {
+      "path": "data/vest.mtl",
+      "sha256": "c4468225fd1b75ec0b0c8ad815cda476510fb1ecd2d84315ff4b95e9ed0a87d0",
+      "bytes": 39
+    },
+    {
+      "path": "data/base.png",
+      "sha256": "e0cb5cd6f6f5f7e60cef6f0f6a544e6856e27a458cc55eec5718df6fe4a80e03",
+      "bytes": 86
+    }
+  ],
+  "tests": [
+    {
+      "path": "data/hinge.json",
+      "sha256": "a77054ebfe8cc4466cd6d542746a92d6c732b09a5322cb4057523318b23d8ec9",
+      "bytes": 399
+    }
+  ]
+}

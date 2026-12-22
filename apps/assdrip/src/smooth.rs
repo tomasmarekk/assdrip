@@ -314,8 +314,7 @@ mod tests {
     }
     #[test]
     fn smoothing_is_one_edit_and_preserves_locks_frozen_points_and_other_panels() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let clip = ad_interchange::load_clip(&root.join("hinge.json"), &p)?;
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;

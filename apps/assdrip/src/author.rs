@@ -1297,8 +1297,7 @@ mod tests {
     use ad_project::storage::Directory;
     #[test]
     fn slide_follows_current_fit_and_preserves_paint_and_history() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
         let delta = ad_project::edit::Placement {
@@ -1353,8 +1352,7 @@ mod tests {
 
     #[test]
     fn fit_undo_clip_and_portable_checkpoint() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
         let initial = scene.garment_points.clone();

@@ -1293,8 +1293,8 @@ mod tests {
     }
     #[test]
     fn cut_and_isolation_pick_the_visible_layer_without_editing_the_mesh() -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/import/panel.obj");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import/panel.obj");
         let mut scene = Scene::import(&path, None)?;
         let initial = scene.snapshot().unwrap();
         let points = scene.garment_points.clone();
@@ -1336,8 +1336,8 @@ mod tests {
     }
     #[test]
     fn brush_reach_can_cross_disconnected_panels_only_on_request() -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/import/panel.obj");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import/panel.obj");
         for (through, island) in [(false, false), (true, false), (false, true)] {
             let mut s = Scene::import(&path, None)?;
             let mesh = s.garment().unwrap();
@@ -1378,8 +1378,8 @@ mod tests {
     }
     #[test]
     fn studio_dabs_use_original_points_discard_stale_edits_and_replay() -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/import/panel.obj");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import/panel.obj");
         let mut scene = Scene::import(&path, None)?;
         let points = scene.garment_points.clone();
         let vertices = scene
@@ -1447,8 +1447,7 @@ mod tests {
     }
     #[test]
     fn strap_pair_is_one_atomic_undoable_stroke() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let temp = tempfile::tempdir()?;
         let path = temp.path().join("two.obj");
@@ -1535,8 +1534,7 @@ mod tests {
     }
     #[test]
     fn studio_paint_normalizes_and_rejects_an_invalid_bone() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut s = Scene::import(&root.join("vest.obj"), Some(p))?;
         author::batch(
@@ -1601,8 +1599,8 @@ mod tests {
 
     #[test]
     fn drag_moves_only_front_badge_and_undo_restores_exact_shape() -> Result<()> {
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/import/panel.obj");
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import/panel.obj");
         let mut scene = Scene::import(&path, None)?;
         let initial = scene.garment_points.clone();
         let ctx = Context::default();
@@ -1639,8 +1637,7 @@ mod tests {
     }
     #[test]
     fn paused_stroke_replays_three_mm_and_leaves_other_vertices_untouched() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let clip = Arc::new(ad_interchange::load_clip(&root.join("hinge.json"), &p)?);
         let mut s = Scene::import(&root.join("vest.obj"), Some(p))?;
@@ -1705,8 +1702,7 @@ mod tests {
     }
     #[test]
     fn add_subtract_and_smooth_use_falloff_and_one_undo_without_moving_points() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut s = Scene::import(&root.join("vest.obj"), Some(p))?;
         author::batch(
@@ -1768,8 +1764,7 @@ mod tests {
     }
     #[test]
     fn locks_and_freeze_survive_retransfer_and_reopen() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p))?;
         let transfer = || author::Operation::Transfer {

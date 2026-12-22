@@ -25,3 +25,10 @@ AGENTS.md
 /apps/assdrip/ui/.studio-build/
 /apps/assdrip/gen/
 *.tsbuildinfo
+
+# Synthetic interoperability fixtures only.
+!/tests/fixtures/fixed/project.assdrip
+!/tests/fixtures/fixed/data/*.admesh
+!/tests/fixtures/fixed/data/hinge.adclip
+!/tests/fixtures/parametric/data/*.admesh
+!/tests/fixtures/parametric/data/hinge.adclip

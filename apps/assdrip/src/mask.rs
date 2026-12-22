@@ -532,7 +532,7 @@ mod tests {
     #[test]
     fn png_roundtrip_rejects_an_unrelated_uv_tile() -> Result<()> {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/profile.json");
+            .join("../../tests/fixtures/fixed/data/profile.json");
         let mut profile = ad_interchange::load_profile(&path)?;
         assert!(body_tile(&profile).is_err());
         // Local fixture for mask rasterization only. No native export is run.

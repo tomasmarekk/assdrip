@@ -312,7 +312,7 @@ mod tests {
     use super::*;
     #[test]
     fn frame_scrub_round_trip_and_static_protection() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
         let mut scene = Scene::open(&root.join("fixed/manifest.json")).unwrap();
         let original = scene.garment_points.clone();
         scene.seek(30).unwrap();

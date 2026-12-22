@@ -1,0 +1,24 @@
+{
+  "format": "assdrip.probe/1",
+  "project_id": "22222222222222222222222222222222",
+  "engine": "5.9.0",
+  "engine_build": "SYNTHETIC_0",
+  "adapter_version": "1.0.0",
+  "adapter_major": 1,
+  "capabilities": {
+    "profile": "unknown",
+    "clip": "unknown",
+    "fixed_mesh": "unknown",
+    "fixed_wi": "unknown",
+    "wardrobe": "unknown",
+    "mask": "unknown",
+    "dataflow": "unknown",
+    "parametric_wi": "unknown",
+    "assembly": "unknown",
+    "verification": "unknown",
+    "packaging": "unknown"
+  },
+  "details": [
+    "Example only. No engine was probed."
+  ]
+}

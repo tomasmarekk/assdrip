@@ -9,7 +9,7 @@ use std::{
 };
 
 fn examples() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 fn data(path: &str) -> Value {
     parse_json(&fs::read(examples().join(path)).unwrap()).unwrap()
@@ -48,6 +48,8 @@ fn skeletal_reference_versions_are_separate_from_creator_profiles() {
 
 #[test]
 fn contracts_match_specification() {
+    // Captured from the approved specification. Ignore checkout line endings only.
+    let hashes = data("contract-hashes.json");
     for k in [
         "job",
         "probe",
@@ -58,9 +60,12 @@ fn contracts_match_specification() {
         "portability",
     ] {
         let file = format!("{k}.schema.json");
+        let source = fs::read_to_string(Path::new("contracts").join(&file)).unwrap();
+        parse_json(source.as_bytes()).unwrap();
         assert_eq!(
-            parse_json(&fs::read(Path::new("contracts").join(&file)).unwrap()).unwrap(),
-            data(&format!("../contracts/{file}"))
+            sha256(source.replace("\r\n", "\n").as_bytes()),
+            hashes[&file],
+            "{file}"
         );
     }
     assert!(Kind::Portability.validate(&Value::Null).is_err());
@@ -211,7 +216,7 @@ fn reference_round_trip() {
 }
 #[test]
 fn mutations() {
-    let cases = data("../qa/Mutations.json");
+    let cases = data("mutations.json");
     let list = cases["cases"].as_array().unwrap();
     assert_eq!(list.len(), 24);
     let valid = load_job(&examples().join("fixed/manifest.json")).unwrap();

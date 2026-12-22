@@ -1,0 +1,81 @@
+{
+  "format": "assdrip.profile/1",
+  "origin": "synthetic",
+  "profile_id": "11111111111111111111111111111111",
+  "engine": "5.9.0",
+  "engine_build": "SYNTHETIC_0",
+  "source_mesh": "/Game/Synthetic/Body.Body",
+  "source_skeleton": "/Game/Synthetic/Rig.Rig",
+  "source_lod": 0,
+  "to_d": [
+    0,
+    -0.01,
+    0,
+    0,
+    0,
+    0,
+    0.01,
+    0,
+    0.01,
+    0,
+    0,
+    0,
+    0,
+    0,
+    0,
+    1
+  ],
+  "mesh": {
+    "path": "body.admesh",
+    "sha256": "961496acdf8045d65b8b7cd2ff8db0cf3f33fd0d16e7779be08d3f579ecae076",
+    "bytes": 13868
+  },
+  "bone_table": [
+    {
+      "name": "root",
+      "parent": -1,
+      "bind_component": [
+        1.0,
+        -0.0,
+        0,
+        0,
+        0.0,
+        1.0,
+        0,
+        0,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    },
+    {
+      "name": "hinge",
+      "parent": 0,
+      "bind_component": [
+        1.0,
+        -0.0,
+        0,
+        0,
+        0.0,
+        1.0,
+        0,
+        1.2,
+        0,
+        0,
+        1,
+        0,
+        0,
+        0,
+        0,
+        1
+      ]
+    }
+  ],
+  "mask_uv": 0,
+  "max_garment_influences": 8
+}

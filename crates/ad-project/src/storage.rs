@@ -388,7 +388,7 @@ mod tests {
         let path = temp.path().join("Příliš žluťoučký kůň");
         let project = Directory::create(&path)?;
         assert!(Directory::open(&path).is_err());
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed");
         let mut job = load_job(&root.join("manifest.json"))?;
         let mut s = Snapshot {
             item_id: new_item_id(),

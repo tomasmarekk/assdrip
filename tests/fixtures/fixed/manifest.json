@@ -1,0 +1,55 @@
+{
+  "format": "assdrip.job/1",
+  "job_id": "44444444444444444444444444444444",
+  "build_id": "B_0123456789abcdef",
+  "garment_slug": "Vest",
+  "revision": 1,
+  "mode": "fixed",
+  "project_id": "22222222222222222222222222222222",
+  "engine": "5.9.0",
+  "origin": "synthetic",
+  "adapter_major": 1,
+  "engine_build": "SYNTHETIC_0",
+  "sources": [
+    {
+      "profile": {
+        "path": "data/profile.json",
+        "sha256": "98aa41ed218234ccf59c4a859a42f78aba69a484b48f2e687ff9572694924070",
+        "bytes": 1180
+      },
+      "lods": [
+        {
+          "path": "data/vest.admesh",
+          "sha256": "1e7a230569d0c02400b30b66f5e3560d9e11af53a15a81b5f6fd87ce1f5f3b66",
+          "bytes": 9828
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "slot": "Canvas",
+      "color_linear": [
+        1,
+        1,
+        1
+      ],
+      "roughness": 0.7,
+      "metallic": 0,
+      "double_sided": true,
+      "base_color": {
+        "path": "data/base.png",
+        "sha256": "e0cb5cd6f6f5f7e60cef6f0f6a544e6856e27a458cc55eec5718df6fe4a80e03",
+        "bytes": 86
+      }
+    }
+  ],
+  "tests": [
+    {
+      "path": "data/hinge.json",
+      "sha256": "a77054ebfe8cc4466cd6d542746a92d6c732b09a5322cb4057523318b23d8ec9",
+      "bytes": 399
+    }
+  ],
+  "authoring_sha256": "1e7a230569d0c02400b30b66f5e3560d9e11af53a15a81b5f6fd87ce1f5f3b66"
+}

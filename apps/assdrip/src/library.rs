@@ -268,8 +268,7 @@ mod tests {
 
     #[test]
     fn separate_body_never_replaces_saved_fit_or_clip() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut garment = Scene::import(&root.join("vest.obj"), None)?;
         let mut first =

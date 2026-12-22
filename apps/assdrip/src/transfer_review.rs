@@ -176,8 +176,7 @@ mod tests {
     use std::sync::{Arc, atomic::AtomicBool};
     #[test]
     fn inspect_transfer_evidence_in_loss_order_and_expire_on_revision() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut s = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
         let pins = [(0, [(BoneId(0), 1.)].into())].into();

@@ -1365,7 +1365,7 @@ mod tests {
     #[test]
     fn motion_clearance_corrects_one_static_shape_and_requires_matching_clip() -> Result<()> {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data");
+            .join("../../tests/fixtures/fixed/data");
         let p = ad_interchange::load_profile(&root.join("profile.json"))?;
         let mut clip = ad_interchange::load_clip(&root.join("hinge.json"), &p)?;
         let stop = AtomicBool::new(false);
@@ -1495,7 +1495,7 @@ mod tests {
         let stop = AtomicBool::new(false);
         let mut mesh = ad_interchange::load_profile(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../../internal_docs/examples/fixed/data/profile.json"),
+                .join("../../tests/fixtures/fixed/data/profile.json"),
         )?
         .body;
         mesh.positions.clear();

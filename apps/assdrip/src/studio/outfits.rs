@@ -154,8 +154,8 @@ mod tests {
     use super::*;
     #[test]
     fn removal_keeps_valid_combinations_and_preserves_existing_names() -> Result<()> {
-        let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/vest.obj");
+        let vest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
         let mut w = Wardrobe::default();
         for _ in 0..4 {
             w.add(Scene::import(&vest, None)?)?;
@@ -182,8 +182,8 @@ mod tests {
 
     #[test]
     fn named_outfits_track_layer_identity_across_reorder_removal_and_save() -> Result<()> {
-        let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/vest.obj");
+        let vest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
         let mut w = Wardrobe::default();
         for n in ["Coat", "Belt", "Top", "Shoes"] {
             w.add(Scene::import(&vest, None)?)?;

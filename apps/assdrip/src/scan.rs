@@ -847,8 +847,7 @@ mod tests {
 
     #[test]
     fn replay_focus_reference_invalidation_and_comparison() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let mut s = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;
         batch(

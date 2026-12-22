@@ -620,8 +620,8 @@ mod tests {
     use super::*;
     #[test]
     fn wardrobe_export_reuses_the_worn_outfit_and_reserves_distinct_asset_names() -> Result<()> {
-        let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/vest.obj");
+        let vest =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
         let mut w = Wardrobe::default();
         for _ in 0..3 {
             w.add(Scene::import(&vest, None)?)?;

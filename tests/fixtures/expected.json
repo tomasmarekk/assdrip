@@ -1,0 +1,48 @@
+{
+  "ue_cm": [
+    10,
+    20,
+    30
+  ],
+  "d_m": [
+    -0.2,
+    0.3,
+    0.1
+  ],
+  "initial_vertex_32": [
+    0.0,
+    1.48,
+    0.21
+  ],
+  "frame30_vertex_32": [
+    -0.14,
+    1.4424871130596428,
+    0.21
+  ],
+  "joint_frame30_translation": [
+    0,
+    1.2,
+    0
+  ],
+  "vertex4_d_m": [
+    0.21,
+    0.9199999999999999,
+    1.2858791391047208e-17
+  ],
+  "pos_tolerance_m": 1e-06,
+  "frame_count": 31,
+  "body_vertices": 50,
+  "body_triangles": 96,
+  "vest_vertices": 48,
+  "vest_triangles": 64,
+  "vest_corners": 192,
+  "vest_influences": 64,
+  "uv_seam_vertex": 0,
+  "uv0_u_values": [
+    0,
+    1
+  ],
+  "garment_boundary_loops": 2,
+  "positive_gap_midface_m": 0.009807852804032305,
+  "expected_engine_response": "AD_SYNTHETIC"
+}

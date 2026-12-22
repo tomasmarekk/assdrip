@@ -365,7 +365,7 @@ mod tests {
     fn synthetic_profiles_never_enter_the_catalog() {
         let folder = tempfile::tempdir().unwrap();
         let p = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/profile.json");
+            .join("../../tests/fixtures/fixed/data/profile.json");
         assert_eq!(
             register(folder.path(), &p, Origin::Creator)
                 .unwrap_err()

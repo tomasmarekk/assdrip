@@ -2,7 +2,7 @@ use super::*;
 use ad_domain::VertexId;
 
 fn wardrobe() -> Result<Wardrobe> {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
     let mut p = ad_interchange::load_profile(&dir.join("profile.json"))?;
     let mut s = Scene::import(
         &dir.join("vest.obj"),
@@ -38,8 +38,8 @@ fn matrix(m: ufbx::Matrix) -> DMat4 {
 #[test]
 fn export_visible_leaves_the_unweighted_source_untouched() -> Result<()> {
     let mut w = wardrobe()?;
-    let vest = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../internal_docs/examples/fixed/data/vest.obj");
+    let vest =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
     w.add(Scene::import(&vest, w.profile.clone())?)?;
     w.pieces[1].visible = false;
     let temp = tempfile::tempdir()?;
@@ -183,8 +183,8 @@ fn cancelled_or_unweighted_export_leaves_no_partial_files() -> Result<()> {
     let out = dir.path().join("export");
     let attempt = |w: &Wardrobe, stop| write(w, &out, &AtomicBool::new(stop), &AtomicUsize::new(0));
     assert!(attempt(&w, true).is_err());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../internal_docs/examples/fixed/data/vest.obj");
+    let path =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
     w.add(Scene::import(&path, w.profile.clone())?)?;
     assert!(attempt(&w, false).is_err());
     assert_eq!(fs::read_dir(dir.path())?.count(), 0);

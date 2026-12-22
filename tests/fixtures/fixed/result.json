@@ -1,0 +1,37 @@
+{
+  "format": "assdrip.result/1",
+  "job_id": "44444444444444444444444444444444",
+  "build_id": "B_0123456789abcdef",
+  "garment_slug": "Vest",
+  "revision": 1,
+  "mode": "fixed",
+  "project_id": "22222222222222222222222222222222",
+  "engine": "5.9.0",
+  "manifest_sha256": "506bfe1dc99e600f1cf3a7a034ef8c9fa06bf5aace0c350423e3c44f97407ff8",
+  "adapter_version": "1.0.0",
+  "engine_build": "SYNTHETIC_0",
+  "origin": "synthetic",
+  "status": "failed",
+  "checks": {
+    "profile_match": "not_run",
+    "asset_reload": "not_run",
+    "wear_remove": "not_run",
+    "assembly": "not_run",
+    "motion": "not_run",
+    "materials": "not_run",
+    "mask": "not_run",
+    "lod": "not_run",
+    "weights": "not_run",
+    "resize": "not_run"
+  },
+  "assets": [],
+  "issues": [
+    {
+      "code": "AD_SYNTHETIC",
+      "severity": "error",
+      "message": "Synthetic profile. Native output disabled.",
+      "action": "Capture an Unreal body profile."
+    }
+  ],
+  "evidence": []
+}

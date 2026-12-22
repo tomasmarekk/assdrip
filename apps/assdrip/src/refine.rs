@@ -881,8 +881,7 @@ mod tests {
 
     #[test]
     fn blended_gradient_predicts_change_in_a_posed_gap() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let profile = ad_interchange::load_profile(&root.join("profile.json"))?;
         let clip = ad_interchange::load_clip(&root.join("hinge.json"), &profile)?;
         let pose = clip.samples.frame(30).unwrap();
@@ -954,8 +953,7 @@ mod tests {
     }
     #[test]
     fn hinge_proposal_preserves_weights_and_freeze_and_undo() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let clip = Arc::new(ad_interchange::load_clip(&root.join("hinge.json"), &p)?);
         let mut scene = Scene::import(&root.join("vest.obj"), Some(p.clone()))?;

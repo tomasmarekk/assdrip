@@ -1,0 +1,16 @@
+{
+  "format": "assdrip.clip/1",
+  "clip_id": "Hinge30",
+  "profile_sha256": "98aa41ed218234ccf59c4a859a42f78aba69a484b48f2e687ff9572694924070",
+  "poses": {
+    "path": "hinge.adclip",
+    "sha256": "6b07902e31ffa4a0dec2057fd219d008343f0392db9c131b9ae576cd23e5afd1",
+    "bytes": 3000
+  },
+  "source": "synthetic",
+  "root": "kept",
+  "frames": 31,
+  "rate_num": 30,
+  "rate_den": 1,
+  "bones": 2
+}

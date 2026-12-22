@@ -2,7 +2,7 @@ use ad_import::{from_inputs, read};
 use glam::{DVec3, Vec3};
 use std::path::{Path, PathBuf};
 fn root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 #[test]
 fn same_panel_in_all_four_formats() {

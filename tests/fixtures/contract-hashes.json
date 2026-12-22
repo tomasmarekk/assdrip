@@ -1,0 +1,9 @@
+{
+  "clip.schema.json": "862c08ec08157be8df2b0a30157ad4bf373b748faa30bbadfccd5e5785fb2631",
+  "job.schema.json": "5fa4e4c382d193e48152fbc059347fff9181b56b42a640ed3ea158f44b0225b9",
+  "portability.schema.json": "fb22e1d2a940589425158825b07e9bffdd04db775b8a3c48d815192e07cf38ff",
+  "probe.schema.json": "ae199f1acc93cc826960b13bbcdc3c32e99a13ba889406c83b9ca8c157d8104f",
+  "profile.schema.json": "b5fb62cfaacb29a33eab3828ac5dea8e9f62d9cba1bf67e867986d0297ba66cb",
+  "project.schema.json": "4810268ced8fc71d00d40759286ffa9f4f51273e0432e21e735fbc82bade5ed7",
+  "result.schema.json": "473f085c331c5e58c58a2e56e19cb2341ad1797764acbd6fee876efbe6d5097e"
+}

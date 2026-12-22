@@ -212,7 +212,7 @@ mod tests {
     #[test]
     fn rebind_by_name_rejects_another_bind_pose_and_handles_reordered_bones() -> Result<()> {
         let file = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../internal_docs/examples/fixed/data/profile.json");
+            .join("../../tests/fixtures/fixed/data/profile.json");
         let profile = load_profile(&file)?;
         let mut mesh = profile.body;
         let original = mesh.skin.clone();

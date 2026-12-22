@@ -308,8 +308,7 @@ mod tests {
         fs::write(&project, br#"{"FileVersion":3}"#)?;
         let stop = AtomicBool::new(false);
         assert!(discover(&project, &stop).is_err());
-        let probe =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/probe.json");
+        let probe = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/probe.json");
         fs::copy(&probe, base.join("probe.json"))?;
         let mut path = base.canonicalize()?.to_string_lossy().to_lowercase();
         if path.starts_with(r"\\?\") {

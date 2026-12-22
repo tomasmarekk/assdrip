@@ -1,0 +1,221 @@
+{
+  "format": "assdrip.qa.mutations/1",
+  "cases": [
+    {
+      "id": "N01",
+      "level": "schema",
+      "file": "fixed/manifest.json",
+      "op": "set",
+      "at": "/sources/0/profile/path",
+      "value": "../profile.json",
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N02",
+      "level": "schema",
+      "file": "fixed/manifest.json",
+      "op": "set",
+      "at": "/sources/0/lods/0/bytes",
+      "value": -1,
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N03",
+      "level": "schema",
+      "file": "fixed/manifest.json",
+      "op": "duplicate",
+      "at": "/sources/0",
+      "value": null,
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N04",
+      "level": "schema",
+      "file": "fixed/manifest.json",
+      "op": "set",
+      "at": "/project_id",
+      "value": "00000000000000000000000000000000",
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N05",
+      "level": "schema",
+      "file": "fixed/data/hinge.json",
+      "op": "set",
+      "at": "/rate_den",
+      "value": 0,
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N06",
+      "level": "schema",
+      "file": "fixed/result.json",
+      "op": "set",
+      "at": "/status",
+      "value": "verified",
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N07",
+      "level": "schema",
+      "file": "fixed/result.json",
+      "op": "set",
+      "at": "/issues",
+      "value": [],
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N08",
+      "level": "schema",
+      "file": "probe.json",
+      "op": "set",
+      "at": "/capabilities/assembly",
+      "value": "yes",
+      "expected": "AD_SCHEMA"
+    },
+    {
+      "id": "N09",
+      "level": "crossfile",
+      "file": "fixed/manifest.json",
+      "op": "set",
+      "at": "/sources/0/lods/0/sha256",
+      "value": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": "AD_FILE_HASH"
+    },
+    {
+      "id": "N10",
+      "level": "profile",
+      "file": "fixed/data/profile.json",
+      "op": "set",
+      "at": "/bone_table/1/parent",
+      "value": 1,
+      "expected": "AD_HIERARCHY"
+    },
+    {
+      "id": "N11",
+      "level": "clip",
+      "file": "fixed/data/hinge.json",
+      "op": "set",
+      "at": "/bones",
+      "value": 3,
+      "expected": "AD_CLIP_SHAPE"
+    },
+    {
+      "id": "N12",
+      "level": "clip",
+      "file": "fixed/data/hinge.json",
+      "op": "set",
+      "at": "/profile_sha256",
+      "value": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": "AD_PROFILE_MISMATCH"
+    },
+    {
+      "id": "N13",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "truncate",
+      "at": 31,
+      "value": null,
+      "expected": "AD_LENGTH"
+    },
+    {
+      "id": "N14",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "hex",
+      "at": 32,
+      "value": "000000000000f87f",
+      "expected": "AD_NONFINITE"
+    },
+    {
+      "id": "N15",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "hex",
+      "at": 1184,
+      "value": "30000000",
+      "expected": "AD_INDEX"
+    },
+    {
+      "id": "N16",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "hex",
+      "at": 9124,
+      "value": "41000000",
+      "expected": "AD_OFFSETS"
+    },
+    {
+      "id": "N17",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "hex",
+      "at": 9316,
+      "value": "02000000",
+      "expected": "AD_BONE_INDEX"
+    },
+    {
+      "id": "N18",
+      "level": "adm1",
+      "file": "fixed/data/vest.admesh",
+      "op": "hex",
+      "at": 9320,
+      "value": "00000000",
+      "expected": "AD_SKIN"
+    },
+    {
+      "id": "N19",
+      "level": "adc1",
+      "file": "fixed/data/hinge.adclip",
+      "op": "hex",
+      "at": 16,
+      "value": "00000000",
+      "expected": "AD_RATE"
+    },
+    {
+      "id": "N20",
+      "level": "adc1",
+      "file": "fixed/data/hinge.adclip",
+      "op": "truncate",
+      "at": 2999,
+      "value": null,
+      "expected": "AD_LENGTH"
+    },
+    {
+      "id": "N21",
+      "level": "asset_job",
+      "file": "fixed/manifest.json",
+      "op": "set",
+      "at": "/mode",
+      "value": "parametric",
+      "expected": "AD_MODE_SKIN"
+    },
+    {
+      "id": "N22",
+      "level": "asset_job",
+      "file": "parametric/manifest.json",
+      "op": "set",
+      "at": "/mode",
+      "value": "fixed",
+      "expected": "AD_MODE_SKIN"
+    },
+    {
+      "id": "N23",
+      "level": "result",
+      "file": "fixed/result.json",
+      "op": "set",
+      "at": "/manifest_sha256",
+      "value": "0000000000000000000000000000000000000000000000000000000000000000",
+      "expected": "AD_JOB_CONFLICT"
+    },
+    {
+      "id": "N24",
+      "level": "schema",
+      "file": "fixed/project.assdrip",
+      "op": "set",
+      "at": "/items/0/gap_mm",
+      "value": 101,
+      "expected": "AD_SCHEMA"
+    }
+  ]
+}

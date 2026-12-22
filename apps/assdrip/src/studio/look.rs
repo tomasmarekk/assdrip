@@ -200,8 +200,7 @@ mod tests {
     use super::*;
     #[test]
     fn layers_keep_all_indices_and_hidden_pieces_stay_separate() -> Result<()> {
-        let dir =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = ad_interchange::load_profile(&dir.join("profile.json"))?;
         let mut w = Wardrobe::from_profile(p, "Body".into());
         for i in 0..3 {

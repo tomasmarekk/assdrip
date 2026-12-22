@@ -1,0 +1,2 @@
+# Fixture manifests contain byte counts and hashes of the source files.
+/tests/fixtures/** -text

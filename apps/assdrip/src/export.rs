@@ -791,8 +791,7 @@ mod tests {
     use super::*;
     #[test]
     fn synthetic_trial_never_writes_to_project() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed/data");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
         let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
         let s = Scene::import(&root.join("vest.obj"), Some(p))?;
         let temp = tempfile::tempdir()?;
@@ -814,7 +813,7 @@ mod tests {
     }
     #[test]
     fn four_size_packet_roundtrips_with_independent_clips_and_static_lods() -> Result<()> {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/fixed");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed");
         let data = root.join("data");
         let fixture = load_job(&root.join("manifest.json"))?;
         let mut meta = fixture.meta;
@@ -923,8 +922,7 @@ mod tests {
     }
     #[test]
     fn working_copy_notice_does_not_block_staging_or_excuse_other_warnings() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import");
         let mut d = ad_import::read(&root.join("panel.glb"))?;
         d.warnings.push(ad_import::WORKING_COPY_NOTICE.to_owned());
         check_materials(&d, false)?;
@@ -939,8 +937,7 @@ mod tests {
 
     #[test]
     fn opaque_export_requires_explicit_review_and_preserves_input_alpha() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import");
         let mut d = ad_import::read(&root.join("panel.glb"))?;
         d.warnings.push(ad_import::ALPHA_WARNING.to_owned());
         d.materials[0].base = Some(d.textures.len());
@@ -966,8 +963,7 @@ mod tests {
 
     #[test]
     fn packed_orm_includes_factors_once() -> Result<()> {
-        let root =
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../internal_docs/examples/import");
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/import");
         let mut d = ad_import::read(&root.join("panel.glb"))?;
         let index = d.textures.len();
         d.textures.push(image::RgbaImage::from_pixel(
