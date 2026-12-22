@@ -1,0 +1,143 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  merge_group:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  native:
+    name: Windows x64 / ${{ matrix.task }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, release]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/assdrip/ui/package-lock.json
+      - name: Install the workspace MSVC toolchain
+        run: |
+          rustup toolchain install 1.97.0 --profile minimal --component rustfmt,clippy
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup override set 1.97.0
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: ${{ matrix.task }}
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check formatting
+        if: matrix.task == 'tests'
+        run: cargo fmt --all -- --check
+      - name: Check all workspace targets
+        if: matrix.task == 'tests'
+        run: cargo check --workspace --all-targets --locked
+      - name: Deny Clippy warnings
+        if: matrix.task == 'tests'
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test the workspace including interchange and mesh fixtures
+        if: matrix.task == 'tests'
+        run: cargo test --workspace --locked
+      - name: Build the release executable
+        if: matrix.task == 'release'
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+      - name: Inspect a garment in all four formats with the built executable
+        if: matrix.task == 'release'
+        run: |
+          $exe = 'target/x86_64-pc-windows-msvc/release/assdrip.exe'
+          foreach ($format in 'obj', 'fbx', 'gltf', 'glb') {
+            $report = & $exe --inspect-mesh "tests/fixtures/import/panel.$format"
+            if ($LASTEXITCODE -or $report[0] -notmatch '6 faces .* 2 parts') {
+              throw "Unexpected $format import result: $report"
+            }
+            Write-Output "$format - $($report[0])"
+          }
+
+  studio:
+    name: Studio UI and editor bridge
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: apps/assdrip/ui/package-lock.json
+      - name: Install locked UI dependencies
+        working-directory: apps/assdrip/ui
+        run: npm ci --no-fund --no-audit
+      - name: Test the viewport and editing tools
+        working-directory: apps/assdrip/ui
+        run: node --test test/*.test.mjs
+      - name: Type check and build the UI
+        working-directory: apps/assdrip/ui
+        run: npm run build
+      - name: Validate the editor bridge and packaging inputs
+        run: ./.github/scripts/Test-Bridge.ps1
+
+  security:
+    name: Workflow and security checks
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - name: Install verified checkers
+        run: ./.github/scripts/Install-Checkers.ps1
+      - name: Lint GitHub Actions
+        run: actionlint -color
+      - name: Scan the commit history for secrets
+        run: gitleaks git --log-opts="HEAD" --redact --no-banner .
+      - name: Check Cargo.lock against RustSec
+        run: cargo audit
+      - name: Check UI dependencies for high and critical vulnerabilities
+        working-directory: apps/assdrip/ui
+        run: npm audit --audit-level=high
+
+  required:
+    name: ci-required
+    if: always()
+    needs: [native, studio, security]
+    runs-on: windows-2025
+    timeout-minutes: 5
+    steps:
+      - name: Require every check
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          $jobs = $env:RESULTS | ConvertFrom-Json -AsHashtable
+          foreach ($job in $jobs.Keys) {
+            if ($jobs[$job].result -ne 'success') { throw "$job did not pass" }
+            Write-Output "$job passed"
+          }
