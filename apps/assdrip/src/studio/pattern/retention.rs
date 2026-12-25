@@ -32,6 +32,7 @@ impl Quality {
             mesh,
             positions,
             positions.len().div_ceil(4096).max(1),
+            0.002,
             stop,
         )
     }
@@ -42,7 +43,16 @@ impl Quality {
         positions: &[DVec3],
         stop: &AtomicBool,
     ) -> Result<Self> {
-        Self::with_stride(skin, mesh, positions, 1, stop)
+        Self::with_stride(skin, mesh, positions, 1, 0.002, stop)
+    }
+
+    pub(in crate::studio) fn sole(
+        skin: &Surface,
+        mesh: &Mesh,
+        positions: &[DVec3],
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        Self::with_stride(skin, mesh, positions, 1, 0.0001, stop)
     }
 
     pub(in crate::studio) fn trapped(&self) -> bool {
@@ -56,11 +66,19 @@ impl Quality {
             && q.farthest <= self.farthest + 0.02
     }
 
+    pub(in crate::studio) fn accepts_sole(&self, q: &Self) -> bool {
+        q.inside <= self.inside
+            && q.stretch <= self.stretch.max(1.75)
+            && q.rms <= self.rms + 0.035
+            && q.farthest <= self.farthest + 0.105
+    }
+
     fn with_stride(
         skin: &Surface,
         mesh: &Mesh,
         positions: &[DVec3],
         stride: usize,
+        tolerance: f64,
         stop: &AtomicBool,
     ) -> Result<Self> {
         let mut scales = Vec::with_capacity(mesh.faces.len() * 3);
@@ -101,7 +119,7 @@ impl Quality {
             let hit = skin.nearest(p);
             farthest = farthest.max(hit.distance);
             sum += hit.distance.powi(2);
-            inside += usize::from(hit.gap(p).is_some_and(|gap| gap < -0.002));
+            inside += usize::from(hit.gap(p).is_some_and(|gap| gap < -tolerance));
             count += 1;
         }
         Ok(Self {

@@ -241,8 +241,11 @@ fn align(
         spec.turns,
         forward(points, kind, center, high - low),
     )?);
+    let mut shaft = false;
     let turn = if !spec.keep && spec.turns < 4 && matches!(kind, Kind::Left | Kind::Right) {
-        yaw(spec.turns) * footwear::orientation(points)
+        let (basis, tall) = footwear::heading(points);
+        shaft = tall && spec.turns == 0;
+        yaw(spec.turns) * basis
     } else if !spec.keep && spec.turns == 0 && matches!(kind, Kind::Glasses | Kind::Hat) {
         headwear::orient(points, center, high - low, kind, turn)
     } else if !spec.keep && spec.turns == 0 && kind == Kind::Hood {
@@ -281,11 +284,24 @@ fn align(
                 return Err(invalid("Cannot locate the selected foot."));
             }
             let length = span.z * 1.165;
+            // Measure the forefoot independently of the cuff on a long,
+            // inclined boot. Otherwise the foot can end up beside its toe.
+            let mut width = size.x;
+            if shaft && size.y > 1.9 * size.z {
+                let (toe, heel) =
+                    bounds(out.iter().copied().filter(|p| p.y - lo.y < 0.32 * size.z));
+                if heel.x - toe.x > 0.18 * size.z {
+                    width = heel.x - toe.x;
+                    for p in &mut out {
+                        p.x -= 0.5 * (toe.x + heel.x);
+                    }
+                }
+            }
             let scale = if spec.keep {
                 DVec3::ONE
             } else {
                 DVec3::new(
-                    (span.x * 1.17 / size.x).max(length / size.z),
+                    (span.x * 1.17 / width).max(length / size.z),
                     length / size.z,
                     length / size.z,
                 )
@@ -297,6 +313,9 @@ fn align(
             );
             for v in &mut out {
                 *v = joint + rotation * (*v * scale + offset);
+            }
+            if shaft {
+                footwear::seat(profile, kind, joint, &mut out, stop)?;
             }
         }
         Kind::Backpack => return Err(invalid("Select the backpack harness.")),
@@ -992,6 +1011,8 @@ fn register(
         let fit = |points: &mut [DVec3]| resolve_contact(profile, source, spec, points, stop);
         if kind == Kind::Hood && spec.turns == 0 {
             hood::drape(profile, source, &mut out, stop, fit)?;
+        } else if matches!(kind, Kind::Pair | Kind::Left | Kind::Right) && spec.turns == 0 {
+            footwear::settle(profile, source, kind, &mut out, stop, fit)?;
         } else {
             fit(&mut out)?;
         }
@@ -1068,20 +1089,34 @@ impl Foot {
         let span = self.axis.length().max(0.001);
         let along = delta.dot(self.axis) / (span * span);
         let height = delta.y / span;
-        let toe = smooth((along - 0.845) / 0.40);
+        // The entire shaft turns with the shin. Even an oversized cuff
+        // extending over the toes should not flex with the ball.
+        let shaft = if self.calf.is_some() {
+            smooth((height - 0.32) / 0.55)
+        } else {
+            0.
+        };
+        let toe = (1. - shaft) * smooth((along - 0.845) / 0.40);
         let cuff = if self.calf.is_some() {
-            smooth(0.5 + (height + 0.03) / 0.46)
-                * (1. - smooth((along - 0.31) / 0.53))
-                * (0.75 + 0.25 * smooth((height - 0.26) / 0.6))
+            shaft
+                + (1. - shaft)
+                    * smooth(0.5 + (height + 0.03) / 0.46)
+                    * (1. - smooth((along - 0.31) / 0.53))
+                    * (0.75 + 0.25 * smooth((height - 0.26) / 0.6))
         } else {
             0.
         };
         (toe as f32, cuff as f32)
     }
+
+    fn above_knee(height: f64, knee: f64) -> f32 {
+        smooth(0.5 + (height - knee) / (knee * 0.36)) as f32
+    }
 }
 
 fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
     let root = bone(profile, kind.joint())?;
+    let mut thigh = None;
     let foot = if matches!(kind, Kind::Left | Kind::Right) {
         let side = if kind == Kind::Left { "l" } else { "r" };
         let (ball, joint) = bone(profile, &format!("ball_{side}"))?;
@@ -1089,6 +1124,14 @@ fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
             .or_else(|_| bone(profile, &format!("calf_{side}")))
             .ok()
             .map(|b| b.0);
+        if let (Ok((_, knee)), Ok((id, hip))) = (
+            bone(profile, &format!("calf_{side}")),
+            bone(profile, &format!("thigh_{side}")),
+        ) && knee.y > root.1.y
+            && hip.y > knee.y
+        {
+            thigh = Some((id, knee.y - root.1.y));
+        }
         Some(Foot {
             ball,
             calf,
@@ -1114,6 +1157,7 @@ fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
     skin.offsets.push(0);
     for p in points {
         if let Some(foot) = &foot {
+            let first = skin.influences.len();
             let (toe, cuff) = foot.weights(*p - root.1);
             let mut add = |bone, weight| {
                 if weight > 0. {
@@ -1123,8 +1167,17 @@ fn skin(profile: &Profile, points: &[DVec3], kind: Kind) -> Result<Skin> {
             add(root.0, 1. - toe - cuff);
             add(foot.ball, toe);
             if let Some(id) = foot.calf {
-                add(id, cuff);
+                if let Some((upper, knee)) = thigh {
+                    let above = cuff * Foot::above_knee(p.y - root.1.y, knee);
+                    add(id, cuff - above);
+                    add(upper, above);
+                } else {
+                    add(id, cuff);
+                }
             }
+            // Thigh and calf can precede the foot in the rig. The CSR
+            // contract requires ascending palette indices at each vertex.
+            skin.influences[first..].sort_unstable_by_key(|i| i.bone);
         } else if spine.len() < 2 {
             skin.influences.push(Influence {
                 bone: root.0,
@@ -1753,6 +1806,14 @@ mod tests {
             assert_eq!(foot.weights(-DVec3::Y * axis.length() * 0.45), (0., 0.));
             assert_eq!(foot.weights(axis * 1.35), (1., 0.));
             assert_eq!(foot.weights(DVec3::Y * axis.length()), (0., 1.));
+            assert_eq!(
+                foot.weights(axis * 1.35 + DVec3::Y * axis.length()),
+                (0., 1.)
+            );
+            let knee = 3. * axis.length();
+            assert_eq!(Foot::above_knee(knee * 0.8, knee), 0.);
+            assert_eq!(Foot::above_knee(knee, knee), 0.5);
+            assert_eq!(Foot::above_knee(knee * 1.2, knee), 1.);
             for i in -50..150 {
                 let p = axis * i as f64 / 100.;
                 let (a, b) = foot.weights(p);

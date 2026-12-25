@@ -1,6 +1,9 @@
 //! A shoe is often scanned on its side. Find the sole and toe in source
 //! coordinates before measuring the target foot or transferring weights.
 use super::*;
+mod shaft;
+mod sole;
+pub(super) use sole::settle;
 
 // Some pairs were exported on their side, or diagonal to all three axes.
 // Rank candidate gaps on a small sample. Verify the full triangles and
@@ -178,6 +181,10 @@ fn score(points: &[DVec3], rotation: DMat3, work: &mut [DVec3]) -> f64 {
 }
 
 pub(super) fn orientation(points: &[DVec3]) -> DMat3 {
+    heading(points).0
+}
+
+pub(super) fn heading(points: &[DVec3]) -> (DMat3, bool) {
     // Bound the search cost even for multi-million vertex scans. The full
     // cloud is used for final scaling and placement in align().
     let sample: Vec<_> = points
@@ -219,8 +226,21 @@ pub(super) fn orientation(points: &[DVec3]) -> DMat3 {
             }
         }
     }
-    best
+    // Keep the fine pitch and roll of an upright, low shoe. The shape
+    // prior above becomes unreliable when the shaft dominates the shoe.
+    if let Some(frame) = shaft::frame(&sample) {
+        let (lo, hi) = bounds(sample.iter().map(|p| frame * *p));
+        if (hi.y - lo.y) > 1.33 * (hi.z - lo.z) || best.row(1).dot(frame.row(1)) < 0.7 {
+            return (frame, true);
+        }
+    }
+    if sole::inverted(&sample, best) {
+        best = DMat3::from_diagonal(DVec3::new(1., -1., -1.)) * best;
+    }
+    (best, false)
 }
+
+pub(super) use shaft::seat;
 
 #[cfg(test)]
 mod tests {

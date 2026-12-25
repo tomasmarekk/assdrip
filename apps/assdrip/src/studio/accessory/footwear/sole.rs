@@ -1,0 +1,200 @@
+//! A flat bind pose can put the heel through a raised insole. Measure
+//! the opening below the arch and lower the seat with a smooth transition
+//! to the ball. Preserve the shaft above the ankle.
+use super::*;
+
+// A large bow can look like a heel in the side silhouette. Check for
+// a missing ground support, a broad, flat ceiling and a narrow opposite
+// end before turning a low shoe back over.
+pub(super) fn inverted(sample: &[DVec3], rotation: DMat3) -> bool {
+    let points = || sample.iter().map(|p| rotation * *p);
+    let (a, b) = bounds(points());
+    let length = b.z - a.z;
+    if length <= 0. || !(0.26..0.64).contains(&((b.y - a.y) / length)) {
+        return false;
+    }
+    let section = |start: f64, end: f64| {
+        bounds(
+            points()
+                .map(|p| (p - a) / length)
+                .filter(|p| (start..end).contains(&p.z)),
+        )
+    };
+    let (back, _) = section(-0.01, 0.12);
+    let (low, high) = section(0.15, 0.40);
+    let (toe, tip) = section(0.60, 0.85);
+    back.y > 0.17
+        && back.is_finite()
+        && low.is_finite()
+        && toe.is_finite()
+        && high.x - low.x > 1.24 * (tip.x - toe.x)
+        && high.y > (b.y - a.y) / length - 0.04
+        && low.y < 0.08
+        && high.y - tip.y > 0.07
+}
+
+fn arch(points: &[DVec3], lo: DVec3, length: f64) -> f64 {
+    let mut profile = [f64::INFINITY; 20];
+    for &p in points {
+        let u = (p - lo) / length;
+        let bin = ((20. * u.z) as usize).min(profile.len() - 1);
+        profile[bin] = profile[bin].min(u.y);
+    }
+    let rear = profile[..5].iter().copied().fold(f64::INFINITY, f64::min);
+    let toe = profile[11..17]
+        .iter()
+        .copied()
+        .fold(f64::INFINITY, f64::min);
+    if rear > 0.1 || toe > 0.1 {
+        return 0.;
+    }
+    // Two neighbouring slices must both clear the ground. A seam or
+    // a missing row of scan points isn't evidence of a heel.
+    let rise = profile[3..10]
+        .windows(2)
+        .filter(|pair| pair[0].is_finite() && pair[1].is_finite())
+        .map(|pair| pair[0].min(pair[1]))
+        .fold(0., f64::max)
+        - toe;
+    if rise < 0.1 {
+        0.
+    } else {
+        (rise + 0.04).min(0.39)
+    }
+}
+
+fn support(profile: &Profile, kind: Kind, points: &mut [DVec3]) -> Result<bool> {
+    let origin = bone(profile, kind.joint())?.1;
+    let toe = bone(
+        profile,
+        if kind == Kind::Left {
+            "ball_l"
+        } else {
+            "ball_r"
+        },
+    )?
+    .1 - origin;
+    let basis = DMat3::from_rotation_y(toe.x.atan2(toe.z));
+    let local: Vec<_> = points
+        .iter()
+        .map(|p| basis.transpose() * (*p - origin))
+        .collect();
+    let (a, b) = bounds(local.iter().copied());
+    let len = b.z - a.z;
+    if len <= 0.01 || (b.x - a.x) > len * 1.25 {
+        return Ok(false);
+    }
+    let rise = arch(&local, a, len);
+    if rise <= 0. {
+        return Ok(false);
+    }
+    for (p, q) in points.iter_mut().zip(local) {
+        let u = (q - a) / len;
+        let shift = rise * (1. - smooth((u.z - 0.09) / 0.61));
+        let lift = 1. - smooth((u.y - 0.48) / 0.80);
+        let mut v = q;
+        v.y -= len * (shift + 0.026) * lift;
+        v.x += 0.1 * v.x * lift;
+        *p = origin + basis * v;
+    }
+    Ok(true)
+}
+
+pub(in crate::studio::accessory) fn settle(
+    profile: &Profile,
+    source: &Mesh,
+    kind: Kind,
+    out: &mut [DVec3],
+    stop: &AtomicBool,
+    fit: impl Fn(&mut [DVec3]) -> Result<()>,
+) -> Result<()> {
+    let mut alt = out.to_vec();
+    let adjusted = if kind == Kind::Pair {
+        let sides = pair_sides(source, false)?;
+        let mut any = false;
+        for (left, foot) in [(true, Kind::Left), (false, Kind::Right)] {
+            ad_geometry::check(stop).map_err(author::failure)?;
+            let indices: Vec<_> = sides
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &s)| (s == left).then_some(i))
+                .collect();
+            let mut half: Vec<_> = indices.iter().map(|&i| out[i]).collect();
+            if support(profile, foot, &mut half)? {
+                for (i, p) in indices.into_iter().zip(half) {
+                    alt[i] = p;
+                }
+                any = true;
+            }
+        }
+        any
+    } else {
+        support(profile, kind, &mut alt)?
+    };
+    fit(out)?;
+    if !adjusted {
+        return Ok(());
+    }
+    let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let hits = |p: &[DVec3]| {
+        skin.crossed_faces_at(source, p, stop)
+            .map(|ids| ids.len())
+            .map_err(author::failure)
+    };
+    let count = hits(out)?;
+    if count == 0 {
+        return Ok(());
+    }
+    fit(&mut alt)?;
+    if hits(&alt)? < count {
+        let quality = |p: &[DVec3]| pattern::Quality::sole(&skin, source, p, stop);
+        if quality(out)?.accepts_sole(&quality(&alt)?) {
+            out.copy_from_slice(&alt);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gap_in_a_flat_sole_does_not_raise_the_heel() {
+        let sole = |arch: f64| {
+            (0..20)
+                .filter(|&i| i != 5)
+                .map(|i| {
+                    DVec3::new(
+                        0.,
+                        if (4..9).contains(&i) { arch } else { 0. },
+                        (i as f64 + 0.5) / 20.,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(arch(&sole(0.), DVec3::ZERO, 1.), 0.);
+        assert_eq!(arch(&sole(0.06), DVec3::ZERO, 1.), 0.);
+        assert!((arch(&sole(0.21), DVec3::ZERO, 1.) - 0.25).abs() < 1e-8);
+        assert_eq!(arch(&sole(0.98), DVec3::ZERO, 1.), 0.39);
+    }
+
+    #[test]
+    fn a_bow_at_the_toe_is_distinct_from_a_grounded_heel() {
+        let mut shoe = vec![];
+        for (z, w, y, top) in [
+            (0., 0.12, 0.28, 0.4),
+            (0.3, 0.22, 0., 0.4),
+            (0.75, 0.14, 0.08, 0.21),
+            (1., 0.1, 0., 0.2),
+        ] {
+            for x in [-w, w] {
+                shoe.push(DVec3::new(x, y, z));
+                shoe.push(DVec3::new(x, top, z));
+            }
+        }
+        assert!(inverted(&shoe, DMat3::IDENTITY));
+        shoe.push(DVec3::ZERO);
+        assert!(!inverted(&shoe, DMat3::IDENTITY));
+    }
+}
