@@ -129,3 +129,53 @@ test("the sleeve fold keeps painted anchors and coarse unsupported edges intact"
     sleeve({ size: 0.025, joint: "hand_r" })(),
   );
 });
+
+test("a sampled sleeve keeps skin support where the arm overlaps the chest beyond its slide", () => {
+  const body = bodyContacts(
+    Float32Array.of(
+      0,
+      0,
+      -0.03,
+      0,
+      0.4,
+      0.916515,
+      0,
+      0,
+      0,
+      1,
+      0,
+      0,
+      0,
+      0,
+      0.03,
+      0,
+      0.4,
+      -0.916515,
+      0,
+      0,
+      1,
+      1,
+      1,
+      0,
+    ),
+    Float32Array.of(0, 1, 1, 1),
+  );
+  const zone = body.shoulderSamples(Int8Array.of(-1, 1));
+  const pose = Float32Array.of(...identity, ...identity);
+  pose[14] = 0.034;
+  pose[30] = -pose[14];
+  body.poseBody(pose);
+  const supported = new Float32Array(3);
+  body.support(supported, 0, 0.007);
+  assert.ok(Math.abs(supported[2]) > 0.005);
+  const sampled = new Float32Array(3);
+  body.support(sampled, 0, 0.007, false, zone, 0.002);
+  assert.deepEqual(sampled, supported);
+  // A shallower pinch leaves room to move both sides away from the seam.
+  pose[14] = 0.031;
+  pose[30] = -pose[14];
+  body.poseBody(pose);
+  sampled.fill(0);
+  assert.equal(body.support(sampled, 0, 0.007, false, zone, 0.002), true);
+  assert.ok(sampled[1] > 0 && sampled[1] < 0.0021);
+});

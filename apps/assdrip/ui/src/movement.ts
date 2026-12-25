@@ -53,15 +53,48 @@ export function skinPoint(
 // occupied rest voxel. Rebuild a shared broad phase once per pose, never
 // once per garment. Contact remains an approximation near tight folds.
 export function bodyContacts(verts: Float32Array, table: Float32Array) {
+  const field = contactField(verts, table, 0.013, 0.025);
+  let fine: ReturnType<typeof contactField> | undefined;
+  let prepared: Float32Array | undefined;
+  return {
+    ...field,
+    poseBody(pose: Float32Array) {
+      field.poseBody(pose);
+      // The animation player can reuse the same palette every frame.
+      prepared = undefined;
+    },
+    // At a fingertip the broad field's 17 mm inset can cross to the
+    // other side. Build a finer field only for detailed hand rigs.
+    // Keep the entire body available when a hand closes on the torso.
+    fingerSupport(pose: Float32Array) {
+      fine ??= contactField(verts, table, 0.01, 0.018);
+      if (prepared !== pose) {
+        fine.poseBody(pose);
+        prepared = pose;
+      }
+      return fine.support;
+    },
+    get bytes() {
+      return field.bytes + (fine?.bytes ?? 0);
+    },
+  };
+}
+
+function contactField(
+  verts: Float32Array,
+  table: Float32Array,
+  pitch: number,
+  radius: number,
+) {
   const samples: number[] = [];
   const cell = (x: number, y: number, z: number) =>
     Math.floor(x) * 1048576 + Math.floor(y) * 1024 + Math.floor(z);
   const seen = new Set<number>();
   for (let i = 0; i < verts.length; i += 12) {
     const k = cell(
-      verts[i] / 0.013,
-      verts[i + 1] / 0.013,
-      verts[i + 2] / 0.013,
+      verts[i] / pitch,
+      verts[i + 1] / pitch,
+      verts[i + 2] / pitch,
     );
     if (seen.has(k)) continue;
     seen.add(k);
@@ -70,10 +103,9 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   const centers = new Float32Array(samples.length * 3);
   const surface = new Float32Array(centers.length);
   const normals = new Float32Array(centers.length);
-  // The 17 mm inset biases each broad-phase box towards the body.
+  // The inset biases each broad-phase box towards the body.
   // Check actual depth and opposing surfaces before applying a lift.
-  const radius = 0.025,
-    width = radius * 2;
+  const width = radius * 2;
   // Reuse a flat hash table on every frame. Aliased buckets only add
   // candidates, the sphere distance below still decides each contact.
   const bits = Math.max(
@@ -335,7 +367,12 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         (surface[m + 1] - y) * normals[m + 1] +
         (surface[m + 2] - z) * normals[m + 2];
       const room = -(depth + other) * 0.5;
-      if (room > -0.007 && room < (fold ? 0.004 : clearance)) {
+      // On a densely sampled sleeve this correction is spread over
+      // many fine triangles. When the two surfaces already overlap
+      // farther than the available slide, centring the fabric there
+      // can bury a whole panel. Keep its original skin support instead.
+      const floor = fold && travel < 0.5 * clearance ? -travel : -0.007;
+      if (room > floor && room < (fold ? 0.004 : clearance)) {
         const across =
           0.5 *
           Math.max(
@@ -756,7 +793,6 @@ export function skinGuard(
   if (!flexible) return;
   const rig = handRig(table, names);
   const glove = rig === "fingers";
-  const radius = glove ? 0.01 : 0.032;
   const rep = new Int32Array(count).fill(-1);
   const points: number[] = [];
   for (let k = 0; k < verts.length; k += 12) {
@@ -781,6 +817,7 @@ export function skinGuard(
   // Keep the full render mesh. On large scans integrate a sparse
   // displacement field, including both ends of every long edge.
   const dense = render.length > 24000;
+  const radius = glove ? (dense ? 0.0095 : 0.01) : 0.032;
   const samples = new Set<number>();
   if (dense) {
     const cells = new Set<number>();
@@ -846,7 +883,7 @@ export function skinGuard(
   }
   const particles = dense ? Int32Array.from(samples) : render;
   const grid = dense
-    ? materialGrid(verts, rep, particles, render, false, glove ? 0.014 : 0.019)
+    ? materialGrid(verts, rep, particles, render, false, glove ? 0.0115 : 0.019)
     : glove
       ? materialGrid(verts, rep, particles, undefined, true, 0.009)
       : materialGrid(verts, rep, particles);
@@ -1091,6 +1128,10 @@ export function skinGuard(
     layered = false,
   ) {
     const coupled = layered && !glove && !dense;
+    const contact =
+      dense && glove
+        ? (body.fingerSupport?.(pose) ?? body.support)
+        : body.support;
     // Only the standalone 7 mm allowance can spend this margin.
     // Layered pieces have their own shared pressure and strain pass.
     const seam =
@@ -1105,7 +1146,7 @@ export function skinGuard(
     active?.fill(0);
     function support(p: number) {
       const fold = seam && zone?.[p / 3] ? seam : undefined;
-      const moved = body.support(offsets, p, clearance, coupled, fold, travel);
+      const moved = contact(offsets, p, clearance, coupled, fold, travel);
       if (moved && active) active[p / 3] = 1;
     }
     for (const p of particles) {
@@ -1125,7 +1166,7 @@ export function skinGuard(
           b = 1 - a;
         for (let j = 0; j < 3; j++)
           mid[j] = a * offsets[u + j] + b * offsets[v + j];
-        body.support(mid, 0, clearance, coupled);
+        contact(mid, 0, clearance, coupled);
         for (let j = 0; j < 3; j++) {
           const d =
             (mid[j] - (a * offsets[u + j] + b * offsets[v + j])) /
