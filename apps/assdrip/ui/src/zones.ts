@@ -501,7 +501,9 @@ export function patternFor(
       turns,
       low: selection.has(4) ? 0.465 : 0.57,
       high: selection.has(1) ? 0.868 : both(5) ? 0.852 : 0.837,
-      cuff: both(6) ? 0.58 : 0.677,
+      // No arm selection describes a bodice. Only an explicit upper arm
+      // without a forearm asks the recovery pass to shorten the sleeve.
+      cuff: both(5) && !both(6) ? 0.677 : 0.58,
     };
   }
   return null;

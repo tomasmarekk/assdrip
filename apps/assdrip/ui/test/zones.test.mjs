@@ -172,6 +172,17 @@ test("sleeve words select upper arms or forearms without changing the preset", (
   assert.equal(cut("Jacket").cut, "sleeves");
 });
 
+test("bodice recovery uses a neutral cuff until a short sleeve is requested", () => {
+  const bodice = selectionFor("Top");
+  const short = switchZone(bodice, 5, true);
+  const long = switchZone(short, 6, true);
+  assert.equal(patternFor(bodice, "Top", false).cut, "upper");
+  assert.equal(patternFor(bodice, "Top", false).cuff, 0.58);
+  assert.equal(patternFor(short, "Top", false).cuff, 0.677);
+  assert.equal(patternFor(long, "Top", false).cuff, 0.58);
+  assert.equal(patternFor(bodice, "Top", true), null);
+});
+
 test("separate shoes, a pair, and a combined outfit get different starting areas", () => {
   const geometry = (xs, height = 1) => {
     const m = new T.BufferGeometry();
