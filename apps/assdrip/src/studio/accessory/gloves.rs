@@ -4,6 +4,7 @@
 use super::*;
 mod landmarks;
 mod pair;
+mod release;
 mod shell;
 mod spread;
 pub(super) use landmarks::settle_shell;
@@ -265,14 +266,21 @@ pub(super) fn clear_hand(
     // Re-sample that contact on the accepted fit, keeping the original
     // shell as the reference for both displacement and seam strain.
     let mut lifted = false;
-    for refine in [false, true] {
-        if refine && before == 0 {
+    for pass in 0..2 {
+        if pass > 0 && before == 0 {
             break;
         }
-        let follow = refine && !lifted;
+        let mode = if pass == 0 {
+            Projection::Seat
+        } else if lifted {
+            Projection::Lift
+        } else {
+            Projection::Follow
+        };
+        let follow = matches!(mode, Projection::Follow);
         let base = if follow { &*points } else { seated };
         let Some(Pressure { mut trial, samples }) =
-            hand_pressure(&surface, base, follow, lifted, before == 0, stop)?
+            hand_pressure(&surface, base, mode, before == 0, stop)?
         else {
             continue;
         };
@@ -288,21 +296,8 @@ pub(super) fn clear_hand(
         }
         // A lower count alone could just mean a tip disappeared completely
         // inside the hand. Verify signed depth on the same material points.
-        let depth = |vertices: &[DVec3]| -> Result<f64> {
-            let mut sum = 0.;
-            for (n, &i) in samples.iter().enumerate() {
-                if n % 512 == 0 {
-                    ad_geometry::check(stop).map_err(author::failure)?;
-                }
-                let p = vertices[i];
-                if let Some(gap) = surface.nearest(p).gap(p) {
-                    sum += gap.min(0.).powi(2);
-                }
-            }
-            Ok(sum)
-        };
-        let old_depth = depth(points)?;
-        let new_depth = depth(&trial)?;
+        let (_, old_depth) = depth(&surface, points, &samples, stop)?;
+        let (_, new_depth) = depth(&surface, &trial, &samples, stop)?;
         if new_depth <= old_depth && (after < before || new_depth < old_depth * 0.8) {
             points.copy_from_slice(&trial);
             before = after;
@@ -312,22 +307,62 @@ pub(super) fn clear_hand(
     Ok(())
 }
 
+fn depth(
+    surface: &ad_geometry::Surface,
+    vertices: &[DVec3],
+    samples: &[usize],
+    stop: &AtomicBool,
+) -> Result<(usize, f64)> {
+    let mut count = 0;
+    let mut sum = 0.;
+    for (n, &i) in samples.iter().enumerate() {
+        if n % 512 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let p = vertices[i];
+        if let Some(gap) = surface.nearest(p).gap(p) {
+            count += usize::from(gap < -0.0001);
+            sum += gap.min(0.).powi(2);
+        }
+    }
+    Ok((count, sum))
+}
+
 struct Pressure {
     trial: Vec<DVec3>,
     samples: Vec<usize>,
 }
 
+enum Projection<'a> {
+    Seat,
+    Lift,
+    Follow,
+    Finish {
+        mesh: &'a Mesh,
+        seated: &'a [DVec3],
+        crossings: &'a [[DVec3; 3]],
+    },
+}
+
 fn hand_pressure(
     surface: &ad_geometry::Surface,
     base: &[DVec3],
-    follow: bool,
-    continue_lift: bool,
+    mode: Projection<'_>,
     clear: bool,
     stop: &AtomicBool,
 ) -> Result<Option<Pressure>> {
     use std::collections::{HashMap, HashSet};
     const STEP: f64 = 0.006;
-    let radius = if follow { 0.003 } else { 0.012 };
+    // The skin-facing side of a finger changes after the first lift.
+    // On the accepted shape build a new, smoother field with smaller
+    // clearance for the web. The combined correction is still measured
+    // against the same seated glove, including every bevel and UV seam.
+    let (radius, clearance, rounds) = match mode {
+        Projection::Seat => (0.012, 0.0025, 1),
+        Projection::Lift => (0.012, 0.0025, 5),
+        Projection::Follow => (0.003, 0.0025, 1),
+        Projection::Finish { .. } => (0.005, 0.0015, 4),
+    };
     let mut cells = HashSet::new();
     let mut nodes = HashMap::new();
     let mut pressure = vec![];
@@ -340,7 +375,12 @@ fn hand_pressure(
         if nodes.len() > 200_000 {
             return Ok(None);
         }
-        if !cells.insert((p / 0.0015).floor().as_i64vec3()) {
+        let cell = if matches!(mode, Projection::Finish { .. }) {
+            0.001
+        } else {
+            0.0015
+        };
+        if !cells.insert((p / cell).floor().as_i64vec3()) {
             continue;
         }
         samples.push(i);
@@ -348,10 +388,24 @@ fn hand_pressure(
         if let Some(gap) = hit.gap(p)
             && gap < 0.004
         {
-            pressure.push((weights, hit.normal, 0.0025 - gap));
+            pressure.push((weights, hit.normal, clearance - gap));
         }
     }
-    if pressure.is_empty() || (clear && pressure.iter().all(|s| s.2 <= 0.0025)) {
+    let (patches, limits) = if let Projection::Finish {
+        mesh,
+        seated,
+        crossings,
+    } = mode
+    {
+        let patches = release::panels(surface, crossings, STEP, &mut nodes, stop)?;
+        let limits = release::limits(mesh, seated, base, STEP, &mut nodes, stop)?;
+        (patches, limits)
+    } else {
+        (vec![], vec![])
+    };
+    if (pressure.is_empty() && patches.is_empty())
+        || (clear && pressure.iter().all(|s| s.2 <= clearance))
+    {
         return Ok(None);
     }
     // Keep the projection order independent of the hash seed.
@@ -365,7 +419,6 @@ fn hand_pressure(
     }
     links.sort_unstable();
     let mut field = vec![DVec3::ZERO; nodes.len()];
-    let rounds = if continue_lift { 5 } else { 1 };
     for round in 0..rounds {
         // Re-evaluate the moving contact in the same rest-space cells.
         // Adding a second independent field to an already strained seam
@@ -383,20 +436,27 @@ fn hand_pressure(
                 if let Some(gap) = hit.gap(p)
                     && gap < 0.004
                 {
-                    pressure.push((weights, hit.normal, 0.0025 - gap + delta.dot(hit.normal)));
+                    pressure.push((weights, hit.normal, clearance - gap + delta.dot(hit.normal)));
                 }
             }
         }
-        let gradient = if follow {
-            0.17
-        } else if round == 0 {
-            0.32
-        } else {
-            0.28
+        let gradient = match mode {
+            Projection::Finish { .. } => 0.15,
+            Projection::Follow => 0.17,
+            _ if round == 0 => 0.32,
+            _ => 0.28,
         };
-        for pass in 0..24 {
+        let (push, relax) = if matches!(mode, Projection::Finish { .. }) {
+            (20, 48)
+        } else {
+            (14, 24)
+        };
+        for pass in 0..relax {
             ad_geometry::check(stop).map_err(author::failure)?;
-            if pass < 14 {
+            if pass < push {
+                for patch in &patches {
+                    patch.push(&mut field, radius);
+                }
                 for &(weights, normal, target) in &pressure {
                     let delta = weights.iter().map(|&(i, w)| field[i] * w).sum::<DVec3>();
                     let need = (target - normal.dot(delta)).clamp(0., 0.004);
@@ -405,8 +465,16 @@ fn hand_pressure(
                     }
                 }
             }
+            for (v, limit) in field.iter_mut().zip(&limits) {
+                *v = v.clamp_length_max(limit.radius);
+            }
             for &(i, j) in &links {
                 let diff = field[j] - field[i];
+                let gradient = if limits.is_empty() {
+                    gradient
+                } else {
+                    limits[i].gradient.min(limits[j].gradient)
+                };
                 let correction = (diff - diff.clamp_length_max(STEP * gradient)) * 0.5;
                 field[i] += correction;
                 field[j] -= correction;

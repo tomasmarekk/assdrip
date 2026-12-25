@@ -435,15 +435,16 @@ pub(in crate::studio::accessory) fn settle_shell(
     } else {
         ShellFit::Unmatched
     };
-    let settle = |p: &mut [DVec3]| -> Result<()> {
+    let settle = |p: &mut [DVec3]| -> Result<Vec<DVec3>> {
         let seated = p.to_vec();
         contour::refine_accessory(profile, mesh, p, 0.009, stop)?;
         bound_correction(&seated, &mesh.faces, p, stop)?;
-        clear_hand(&profile.body, mesh, &seated, p, stop)
+        clear_hand(&profile.body, mesh, &seated, p, stop)?;
+        Ok(seated)
     };
-    settle(points)?;
+    let mut seated = settle(points)?;
     if changed {
-        settle(&mut trial)?;
+        let reference = settle(&mut trial)?;
         let surface = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
         let mut scan = surface.track_crossings(mesh);
         let before = scan(points, stop).map_err(author::failure)?.len();
@@ -467,6 +468,7 @@ pub(in crate::studio::accessory) fn settle_shell(
             };
             if depth(&trial)? <= depth(points)? {
                 points.copy_from_slice(&trial);
+                seated = reference;
                 // The island detector may have matched only one hand.
                 // A spread registration requires both rows and both thumbs.
                 if matched == ShellFit::Unmatched && (kind != Kind::Gloves || registered_pair) {
@@ -475,6 +477,7 @@ pub(in crate::studio::accessory) fn settle_shell(
             }
         }
     }
+    release::finish(&profile.body, mesh, &seated, points, stop)?;
     Ok(matched)
 }
 
