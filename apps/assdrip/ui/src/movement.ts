@@ -633,23 +633,27 @@ export function materialGrid(
 
 // A cuff can include forearm twist joints. A jacket with a few stray
 // finger influences still needs the larger clearance field for its torso.
-function followsFingers(table: Float32Array, names: readonly string[]) {
-  if (!names.length) return false;
+function handRig(table: Float32Array, names: readonly string[]) {
+  if (!names.length) return;
   const region = names.map((name) =>
     /^(thumb|index|middle|ring|pinky)_/i.test(name)
       ? 2
       : /^(hand|lowerarm)_/i.test(name)
         ? 1
-        : 0,
+        : /^wrist_(inner|outer)_[lr]$/i.test(name)
+          ? 3
+          : 0,
   );
-  let fingers = false;
+  let fingers = false,
+    wrist = false;
   for (let i = 0; i < table.length; i += 2) {
     if (!table[i + 1]) continue;
     const joint = region[table[i]];
-    if (!joint) return false;
+    if (!joint) return;
     if (joint === 2) fingers = true;
+    if (joint === 3) wrist = true;
   }
-  return fingers;
+  if (fingers) return wrist ? "wrist" : "fingers";
 }
 
 // An imported suit can contain the same rigid helmet as a standalone
@@ -701,7 +705,8 @@ export function skinGuard(
     if (verts[k + 9] > 1) flexible = true;
   }
   if (!flexible) return;
-  const glove = followsFingers(table, names);
+  const rig = handRig(table, names);
+  const glove = rig === "fingers";
   const radius = glove ? 0.01 : 0.032;
   const rep = new Int32Array(count).fill(-1);
   const points: number[] = [];
@@ -879,6 +884,42 @@ export function skinGuard(
       }
     }
   }
+  // An authored wrist can already have a stretched seam after skinning.
+  // The posed length alone would let a submillimetre bevel open into a
+  // visible slit. Also constrain the final edge against the fitted hand.
+  function relaxFingers() {
+    for (let e = 0; e < nearby.length; e += 3) {
+      const a = nearby[e],
+        b = nearby[e + 1];
+      // The short-edge cache stores half the length in material space.
+      const limit = 1.6 * 2 * nearby[e + 2];
+      const dx = offsets[a] - offsets[b] + posePoints[a] - posePoints[b],
+        dy =
+          offsets[a + 1] -
+          offsets[b + 1] +
+          posePoints[a + 1] -
+          posePoints[b + 1],
+        dz =
+          offsets[a + 2] -
+          offsets[b + 2] +
+          posePoints[a + 2] -
+          posePoints[b + 2];
+      const sq = dx * dx + dy * dy + dz * dz;
+      if (sq <= limit * limit) continue;
+      const gain =
+        (1 - limit / Math.sqrt(sq)) / (free[a / 3] && free[b / 3] ? 2 : 1);
+      if (free[a / 3]) {
+        offsets[a] -= gain * dx;
+        offsets[a + 1] -= gain * dy;
+        offsets[a + 2] -= gain * dz;
+      }
+      if (free[b / 3]) {
+        offsets[b] += gain * dx;
+        offsets[b + 1] += gain * dy;
+        offsets[b + 2] += gain * dz;
+      }
+    }
+  }
   function advance(
     pose: Float32Array,
     body: ReturnType<typeof bodyContacts>,
@@ -928,13 +969,30 @@ export function skinGuard(
       }
     }
     spread(false);
-    if (coupled) {
+    const wrist = rig === "wrist" && !dense && !coupled;
+    if (coupled || wrist) {
       if (pinned)
         for (const p of render) pinned[p / 3] = (0.105 * free[p / 3]) / 255;
+      const local = wrist ? 0.7 : 0.12;
+      const shared = wrist ? 0.43 : 1.01;
       for (const p of render)
         for (let j = p; j < p + 3; j++)
-          offsets[j] = free[p / 3] ? 0.12 * offsets[j] + 1.01 * smooth[j] : 0;
-      for (let pass = 0; pass < 2; pass++) {
+          offsets[j] = free[p / 3]
+            ? local * offsets[j] + shared * smooth[j]
+            : 0;
+      for (let pass = 0; pass < (wrist ? 3 : 2); pass++) {
+        if (wrist && pass === 1) {
+          // A neighbouring finger can push the seam back under the skin.
+          // Recheck with the narrow clearance available in the web.
+          for (const p of render) {
+            if (!free[p / 3]) continue;
+            for (let j = 0; j < 3; j++)
+              mid[j] = posePoints[p + j] + offsets[p + j];
+            body.support(mid, 0, 0.001);
+            for (let j = 0; j < 3; j++)
+              offsets[p + j] = mid[j] - posePoints[p + j];
+          }
+        }
         relaxLayer(edges);
         relaxLayer(nearby);
         if (pinned) {
@@ -942,6 +1000,7 @@ export function skinGuard(
           seamLimits(nearby, pinned);
         }
       }
+      if (wrist) for (let pass = 0; pass < 4; pass++) relaxFingers();
       for (let k = 0; k < verts.length; k += 12) {
         const id = verts[k + 10],
           p = 3 * id;

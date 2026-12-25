@@ -298,6 +298,48 @@ test("opposing fingers move the glove without splitting a 30 micron bevel", () =
   assert.deepEqual(sample(["spine_03", "index_01_r"]), sample());
 });
 
+test("a corrective wrist keeps a finger bevel closed beside a pinned trim", () => {
+  const pose = Float32Array.from([...identity, ...identity]);
+  const edge = 0.000325;
+  const cloth = Float32Array.from([
+    ...vertex(-edge / 2, 0, 0, 0),
+    ...vertex(edge / 2, 0, 0, 1),
+    ...vertex(edge, edge, 0, 2),
+    ...vertex(0.014, 0.001, 0, 3, 1),
+    ...vertex(-edge / 2, 0, 0, 0),
+  ]);
+  const sample = (names) => {
+    const guard = skinGuard(
+      cloth,
+      weights,
+      Uint32Array.of(0, 1, 2, 1, 2, 3),
+      undefined,
+      names,
+    );
+    guard.advance(pose, {
+      support(world, p) {
+        world[p + 2] = Math.max(world[p + 2], world[p] < 0 ? 0.01 : 0.003);
+      },
+    });
+    return guard.result;
+  };
+  for (const side of ["r", "l"]) {
+    for (const bone of ["wrist_inner_", "wrist_outer_"]) {
+      const bent = sample([bone + side, "ring_01_" + side]);
+      assert.ok(bent[2] > 0.002 && bent[5] > 0.002);
+      const length = Math.hypot(
+        edge + bent[3] - bent[0],
+        bent[4] - bent[1],
+        bent[5] - bent[2],
+      );
+      assert.ok(length < 1.6 * edge);
+      assert.deepEqual(bent.slice(0, 3), bent.slice(12));
+      assert.ok(bent.slice(9, 12).every((v) => v === 0));
+    }
+  }
+  assert.deepEqual(sample(["wrist_outer_l", "lowerarm_l"]), sample());
+});
+
 test("dense skinning preview spreads a local correction while preserving frozen vertices", () => {
   const size = 160;
   const cloth = new Float32Array(size * size * 12);
