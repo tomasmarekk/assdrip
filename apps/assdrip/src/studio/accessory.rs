@@ -4,6 +4,7 @@ use super::*;
 use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_project::edit::{Layering, Solved};
 use glam::{DMat3, DVec3};
+mod band;
 pub(super) mod caps;
 mod footwear;
 mod gloves;
@@ -226,6 +227,16 @@ fn align(
         return Err(invalid("Check the accessory dimensions."));
     }
     let center = (high + low) * 0.5;
+    if matches!(kind, Kind::Tie | Kind::Belt)
+        && !spec.keep
+        && spec.turns == 0
+        && let Some(mut band) = band::place(profile, points, kind, low, high, height, stop)?
+    {
+        if kind == Kind::Tie && spec.under_collar {
+            seat_knot(&mut band, bone(profile, "neck_01")?.1, height);
+        }
+        return Ok(band);
+    }
     let turn = yaw(pattern::source_turns(
         spec.turns,
         forward(points, kind, center, high - low),
