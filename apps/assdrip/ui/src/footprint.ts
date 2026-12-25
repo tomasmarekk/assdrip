@@ -387,6 +387,7 @@ export function footprintOverlay(
           return 0;
         }
       }
+      if (reach.tool === "rigid") return previewRegion(false);
       if (anchorTool(reach.tool))
         return previewRegion(reach.tool.startsWith("fix"));
       restoreRegion();

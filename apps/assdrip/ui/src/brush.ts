@@ -114,10 +114,12 @@ export function paintSurface(
 ) {
   const layer = layers.get(item.id);
   if (!layer || !item.visible) return () => {};
+  const rigid = opts.tool === "rigid";
   const weights = ["target", "add", "subtract", "blend"].includes(opts.tool);
   const anchored = anchorTool(opts.tool);
   const fabric = anchored || opts.tool === "loosen" || opts.tool === "pin";
   const clear =
+    rigid ||
     weights ||
     fabric ||
     item.frozen ||
@@ -146,7 +148,7 @@ export function paintSurface(
     .filter((l) => l.mesh.visible)
     .map((l) => ({ object: l.mesh, geo: l.mesh.geometry }));
   const sculpt =
-    overlay && sculpting
+    overlay && sculpting && !rigid
       ? liveSculpt(layer.mesh, overlay.values, draw)
       : undefined;
   let frame = 0,
@@ -290,6 +292,10 @@ export function paintSurface(
           : opts.island
             ? "No editable points"
             : "No editable points · Check radius and freeze");
+      if (rigid && !count) {
+        hint.textContent = "Already frozen · Attach frozen points in Rigid";
+        return;
+      }
       if (tool === "relax" && !count) {
         hint.textContent = "Relax · Move inside the fabric or increase Radius";
         return;

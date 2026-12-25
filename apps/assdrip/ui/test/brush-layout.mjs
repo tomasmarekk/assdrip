@@ -254,4 +254,52 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
     ".brushReview .infoBox": [1124, 331, 296, 72],
     ".brushHistory": [1124, 459, 296, 36],
   });
+  page = await open({
+    ...base,
+    pieces: [
+      {
+        name: "Suit with backpack",
+        weighted: true,
+        fit: true,
+        revision: 7,
+        frozen: 114,
+      },
+    ],
+    fixture: { weights: [4, 0.58, 5, 0.42] },
+  });
+  await brush();
+  await button("Freeze").click();
+  assert.match(await page.locator(".sculptHint").innerText(), /Rigid/);
+  await button("Rigid").click();
+  assert.equal(await page.locator(".brushReach").count(), 0);
+  assert.equal(
+    await page
+      .locator(".brushPanel")
+      .getByRole("button", { name: "Back", exact: true })
+      .getAttribute("aria-pressed"),
+    "true",
+  );
+  await capture("rigid-part");
+  await page.mouse.click(682, 450);
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.stroke?.tool === "rigid",
+  );
+  let stroke = await page.evaluate(() => window.actions.at(-1).stroke);
+  assert.equal(stroke.revision, 7);
+  assert.equal(stroke.island, true);
+  assert.equal(stroke.through, false);
+  assert.equal(stroke.hits.length, 1);
+  assert.equal(stroke.bone, 4);
+  await button("Hips").click();
+  await button("Attach all 114 frozen points").click();
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.stroke?.tool === "rigidFrozen",
+  );
+  stroke = await page.evaluate(() => window.actions.at(-1).stroke);
+  assert.equal(stroke.bone, 1);
+  assert.equal(stroke.island, false);
+  assert.equal(stroke.through, false);
+  assert.deepEqual(stroke.hits, []);
+  await button("Sculpt").click();
+  assert.equal(await button("Surface").getAttribute("aria-pressed"), "true");
 }

@@ -917,6 +917,87 @@ fn repin_above(
     }
 }
 
+// A rigid attachment is an ordinary single-bone skin plus protected points.
+// Prepare everything before opening history so the weight, movement and
+// protection edits travel together through undo, redo and brush cancellation.
+fn make_rigid(
+    s: &mut Scene,
+    bone: usize,
+    part: Option<std::collections::BTreeSet<usize>>,
+) -> Result<String> {
+    let mesh = s.garment().unwrap();
+    let layout = &s.edit.as_ref().unwrap().history.current;
+    let count = mesh.positions.len();
+    if bone >= mesh.skin.bones as usize {
+        return Err(error("Transfer weights and select a bone first."));
+    }
+    let bone = BoneId(bone as u32);
+    let selected = part.as_ref().unwrap_or(&layout.frozen);
+    if selected.is_empty() || selected.last().is_some_and(|&i| i >= count) {
+        return Err(error("Freeze the points to attach first."));
+    }
+    if part.is_some() && selected.len() == count {
+        return Err(error(
+            "This selects the entire garment. Freeze just the points you want to attach.",
+        ));
+    }
+    let locks = lock_table(&layout.weight_locks, count, mesh.skin.bones)
+        .map_err(|_| error("Incompatible locks."))?;
+    let mut changes = Locks::new();
+    let mut movement = layout.movement.to_vec();
+    let mut changed = false;
+    for &i in selected {
+        if locks.get(&i).is_some_and(|row| {
+            row.iter()
+                .any(|(&joint, &value)| joint != bone || value != 1.)
+        }) {
+            return Err(error(
+                "A weight lock prevents this attachment. Unlock it first.",
+            ));
+        }
+        let fixed = mesh.skin.at(VertexId(i as u32))
+            == Some(&[ad_domain::Influence { bone, weight: 1. }][..]);
+        if !fixed {
+            if part.is_some() && layout.frozen.contains(&i) {
+                return Err(error(
+                    "This part contains frozen points with other weights. Use Sculpt > Unfreeze first or attach the frozen selection.",
+                ));
+            }
+            changes.insert(i, [(bone, 1.)].into());
+        }
+        changed |= !layout.frozen.contains(&i);
+        if let Some(value) = movement.get_mut(i) {
+            changed |= *value != 0;
+            *value = 0;
+        }
+    }
+    if !changed && changes.is_empty() {
+        return Ok("Already attached to this bone.".into());
+    }
+    let mut next = mesh.clone();
+    if !changes.is_empty() {
+        next.skin = correct(&mesh.skin, &locks, &changes, max_influences(s))
+            .map_err(|_| error("Cannot assign the selected bone."))?;
+    }
+    ad_interchange::validate_mesh(&next)?;
+    let total = selected.len();
+    let h = &mut s.edit.as_mut().unwrap().history;
+    h.begin();
+    if let Some(part) = part {
+        h.current.frozen.extend(part);
+    }
+    h.current.movement = if movement.iter().any(|&v| v != 0) {
+        movement.into()
+    } else {
+        Default::default()
+    };
+    h.current.solved = Some(Solved(Arc::new(next)));
+    h.commit();
+    s.work.status.clear();
+    s.dirty = true;
+    Ok(format!("Attached and froze {total} points."))
+}
+
 pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<String> {
     let g = s.edit.as_ref().ok_or_else(|| error("Choose a garment."))?;
     let revision = g.history.revision;
@@ -924,15 +1005,22 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
     if revision.0 != request.revision || g.history.preview() || s.clip.is_some() {
         return Err(error("The garment changed. Start a new stroke."));
     }
+    let frozen_only = request.tool == "rigidFrozen";
     if !(1.0..=250.).contains(&request.radius)
         || !(0.1..=25.).contains(&request.amount)
         || !(0.0..=1.).contains(&request.weight)
-        || !(1..=1024).contains(&request.hits.len())
+        || request.hits.len() > 1024
+        || request.hits.is_empty() != frozen_only
+        || (frozen_only && request.through)
+        || (request.tool == "rigid" && !request.island)
         || (request.island && (request.through || request.hits.len() != 1))
         || !delta.is_finite()
         || delta.length() > 0.5
     {
         return Err(error("Invalid brush size or displacement."));
+    }
+    if frozen_only {
+        return make_rigid(s, request.bone, None);
     }
     let paired = matches!(request.tool.as_str(), "pair" | "fixPair");
     let anchored = paired || matches!(request.tool.as_str(), "cord" | "hem" | "fixCord" | "fixHem");
@@ -962,7 +1050,7 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
             Some(Shape::Smooth(request.weight)),
         ),
         "relax" => (Tool::Smooth, Paint::Target, None),
-        "freeze" => (Tool::Freeze, Paint::Target, None),
+        "freeze" | "rigid" => (Tool::Freeze, Paint::Target, None),
         "thaw" => (Tool::Thaw, Paint::Target, None),
         "target" => (Tool::Paint, Paint::Target, None),
         "add" => (Tool::Paint, Paint::Add, None),
@@ -1168,6 +1256,9 @@ pub(crate) fn apply_stroke(s: &mut Scene, request: StudioStroke) -> Result<Strin
                 s.garment_points[i] = s.garment_points[root];
             }
         }
+    }
+    if request.tool == "rigid" {
+        return make_rigid(s, request.bone, Some(samples.into_keys().collect()));
     }
     let stroke = Stroke {
         patch,
@@ -1532,6 +1623,160 @@ mod tests {
         assert!(h.current.movement.is_empty());
         Ok(())
     }
+    #[test]
+    fn rigid_part_joins_seams_respects_locks_and_undoes_in_one_step() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("badge.obj");
+        std::fs::write(
+            &path,
+            concat!(
+                "v -0.07 1.15 0.20\nv -0.07 0.93 0.20\nv -0.06 1.15 0.20\n",
+                "v -0.06 1.15 0.20\nv -0.07 0.93 0.20\nv -0.06 0.93 0.20\n",
+                "v 0.06 1.13 0.20\nv 0.06 0.92 0.20\nv 0.07 1.13 0.20\n",
+                "f 1 2 3\nf 4 5 6\nf 7 8 9\n"
+            ),
+        )?;
+        let mut scene = Scene::import(&path, Some(p))?;
+        author::batch(
+            &mut scene,
+            author::Operation::Transfer {
+                distance_mm: 100.,
+                pin: vec![],
+            },
+        )?;
+        let original = scene.garment().unwrap().clone();
+        assert_eq!(original.positions.len(), 9);
+        let rev = scene.edit.as_ref().unwrap().history.revision.0;
+        let mut request = StudioStroke {
+            through: false,
+            island: true,
+            revision: rev,
+            tool: "rigid".into(),
+            radius: 2.,
+            amount: 1.,
+            bone: 1,
+            weight: 1.,
+            delta: [0.; 3],
+            hits: vec![Dab {
+                vertices: original.faces[0].vertices.map(|v| v.0),
+                bary: [1., 0., 0.],
+            }],
+        };
+        let mut invalid = request.clone();
+        invalid.island = false;
+        assert!(apply_stroke(&mut scene, invalid).is_err());
+        let mut invalid = request.clone();
+        invalid.bone = usize::MAX;
+        assert!(apply_stroke(&mut scene, invalid).is_err());
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        h.current.movement = vec![190; 9].into();
+        h.current.weight_locks = vec![(5, 1, 0.5)];
+        assert!(apply_stroke(&mut scene, request.clone()).is_err());
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        assert_eq!(h.revision.0, rev);
+        assert!(h.current.frozen.is_empty());
+        assert_eq!(&*h.current.movement, &[190; 9]);
+        h.current.weight_locks.clear();
+        apply_stroke(&mut scene, request.clone())?;
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        assert_eq!(h.revision.0, rev + 1);
+        assert_eq!(h.current.frozen, (0..6).collect());
+        assert_eq!(&*h.current.movement, &[0, 0, 0, 0, 0, 0, 190, 190, 190]);
+        let edited = scene.garment().unwrap().clone();
+        assert_eq!(edited.positions, original.positions);
+        for i in 0..6 {
+            assert_eq!(
+                edited.skin.at(VertexId(i)).unwrap(),
+                &[ad_domain::Influence {
+                    bone: BoneId(1),
+                    weight: 1.
+                }]
+            );
+        }
+        for i in 6..9 {
+            assert_eq!(edited.skin.at(VertexId(i)), original.skin.at(VertexId(i)));
+        }
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        h.undo();
+        assert_eq!(h.current.solved.as_ref().unwrap().0.as_ref(), &original);
+        assert!(h.current.frozen.is_empty());
+        assert_eq!(&*h.current.movement, &[190; 9]);
+        h.redo();
+        assert_eq!(h.current.solved.as_ref().unwrap().0.as_ref(), &edited);
+        request.revision = h.revision.0;
+        apply_stroke(&mut scene, request.clone())?;
+        request.bone = 0;
+        assert!(apply_stroke(&mut scene, request.clone()).is_err());
+        request.tool = "rigidFrozen".into();
+        request.island = false;
+        assert!(apply_stroke(&mut scene, request.clone()).is_err());
+        request.hits.clear();
+        apply_stroke(&mut scene, request)?;
+        let h = &scene.edit.as_ref().unwrap().history;
+        assert_eq!(h.current.frozen, (0..6).collect());
+        assert_eq!(weight_at(scene.garment().unwrap(), 5, BoneId(0)), 1.);
+        assert_eq!(
+            scene.garment().unwrap().skin.at(VertexId(6)),
+            original.skin.at(VertexId(6))
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rigid_single_component_requires_an_explicit_frozen_selection() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let p = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("triangle.obj");
+        std::fs::write(
+            &path,
+            "v -0.07 1.15 0.20\nv -0.07 0.93 0.20\nv -0.06 1.15 0.20\nf 1 2 3\n",
+        )?;
+        let mut scene = Scene::import(&path, Some(p))?;
+        author::batch(
+            &mut scene,
+            author::Operation::Transfer {
+                distance_mm: 100.,
+                pin: vec![],
+            },
+        )?;
+        let rev = scene.edit.as_ref().unwrap().history.revision.0;
+        let mut request = StudioStroke {
+            through: false,
+            island: true,
+            revision: rev,
+            tool: "rigid".into(),
+            radius: 2.,
+            amount: 1.,
+            bone: 1,
+            weight: 1.,
+            delta: [0.; 3],
+            hits: vec![Dab {
+                vertices: scene.garment().unwrap().faces[0].vertices.map(|v| v.0),
+                bary: [1., 0., 0.],
+            }],
+        };
+        assert!(apply_stroke(&mut scene, request.clone()).is_err());
+        request.tool = "rigidFrozen".into();
+        request.island = false;
+        request.hits.clear();
+        assert!(apply_stroke(&mut scene, request.clone()).is_err());
+        let h = &mut scene.edit.as_mut().unwrap().history;
+        assert_eq!(h.revision.0, rev);
+        h.current.frozen.insert(0);
+        h.current.weight_locks = vec![(0, 1, 1.)];
+        h.current.movement = vec![200, 0, 0].into();
+        apply_stroke(&mut scene, request)?;
+        let h = &scene.edit.as_ref().unwrap().history;
+        assert!(h.current.movement.is_empty());
+        assert_eq!(h.current.frozen, [0].into());
+        assert_eq!(h.current.weight_locks, [(0, 1, 1.)]);
+        assert_eq!(weight_at(scene.garment().unwrap(), 0, BoneId(1)), 1.);
+        Ok(())
+    }
+
     #[test]
     fn studio_paint_normalizes_and_rejects_an_invalid_bone() -> Result<()> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");

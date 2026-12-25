@@ -86,7 +86,7 @@ const sculptTools = [
     "freeze",
     "Freeze",
     Snowflake,
-    "Protect painted points from later strokes. Hold Shift to release it.",
+    "Lock edits only · Rigid stops bending. Hold Shift to release points.",
   ],
   [
     "thaw",
@@ -148,15 +148,27 @@ export function BrushPanel({
   });
   const [influences, inspect] = useState<[number, number][]>([]);
   const [query, filter] = useState("");
+  const rigid = opts.tool === "rigid";
+  const [mount, chooseMount] = useState(() =>
+    ["spine_04", "spine_03", "spine_02", "pelvis", "head"]
+      .map((joint) => names.indexOf(joint))
+      .find((i) => i >= 0) ?? opts.bone,
+  );
+  function rigidBone(bone: number) {
+    chooseMount(bone);
+    set({ ...opts, bone });
+  }
   const blend = opts.tool === "blend";
   const painting = paint.some(([id]) => id === opts.tool);
   const anchored = anchorTool(opts.tool);
   const fabric = anchored || opts.tool === "pin" || opts.tool === "loosen";
-  const section = fabric
-    ? "Fabric"
-    : painting || opts.tool === "inspect"
-      ? "Weights"
-      : "Sculpt";
+  const section = rigid
+    ? "Rigid"
+    : fabric
+      ? "Fabric"
+      : painting || opts.tool === "inspect"
+        ? "Weights"
+        : "Sculpt";
   const [playing, setPlaying] = useState(view?.time.playing ?? false);
   const [simulate, setSimulate] = useState(view?.time.fabric ?? false);
   useEffect(
@@ -233,6 +245,7 @@ export function BrushPanel({
     spine_01: "Lower back",
     spine_02: "Mid spine",
     spine_03: "Chest",
+    head: "Head",
     pelvis: "Hips",
     thigh_l: "Left leg",
     thigh_r: "Right leg",
@@ -424,18 +437,26 @@ export function BrushPanel({
     <>
       {stage &&
         !preview &&
-        activeSculpt &&
+        (activeSculpt || rigid) &&
         createPortal(
           <div className="activeBrush">
             <Paintbrush />
-            {activeSculpt[1]}
+            {rigid ? "Rigid · " + names[opts.bone] : activeSculpt?.[1]}
           </div>,
           stage,
         )}
       <PanelHeading
         title="Brush"
         icon={
-          fabric ? <Waves /> : section === "Weights" ? <Bone /> : <Paintbrush />
+          rigid ? (
+            <Link2 />
+          ) : fabric ? (
+            <Waves />
+          ) : section === "Weights" ? (
+            <Bone />
+          ) : (
+            <Paintbrush />
+          )
         }
         subtitle={
           item.name +
@@ -707,26 +728,35 @@ export function BrushPanel({
       >
         {actions}
         <div className="row gap brushModes">
-          {["Sculpt", "Weights", "Fabric"].map((tab) => (
+          {["Sculpt", "Weights", "Rigid", "Fabric"].map((tab) => (
             <Button
               size="sm"
               key={tab}
               variant="ghost"
               className="grow"
               aria-pressed={section === tab}
-              isDisabled={!enabled || (tab !== "Sculpt" && !item.weighted)}
+              isDisabled={
+                !enabled ||
+                (tab !== "Sculpt" && !item.weighted) ||
+                (tab === "Rigid" && !names.length)
+              }
               onPress={() => {
                 ask(null);
                 editMap(false);
                 set({
                   ...opts,
                   tool:
-                    tab === "Sculpt"
-                      ? "inflate"
-                      : tab === "Weights"
-                        ? "inspect"
-                        : "loosen",
-                  weight: tab === "Fabric" ? 1 : 0.5,
+                    tab === "Rigid"
+                      ? "rigid"
+                      : tab === "Sculpt"
+                        ? "inflate"
+                        : tab === "Weights"
+                          ? "inspect"
+                          : "loosen",
+                  weight: tab === "Fabric" || tab === "Rigid" ? 1 : 0.5,
+                  bone: tab === "Rigid" ? mount : opts.bone,
+                  island: tab === "Rigid" || (!rigid && opts.island),
+                  through: tab !== "Rigid" && opts.through,
                 });
               }}
             >
@@ -767,7 +797,7 @@ export function BrushPanel({
                 : activeSculpt?.[3].split(".")[0] + "."}
             </p>
             {!item.weighted && (
-              <p>Transfer weights to enable bone and fabric painting.</p>
+              <p>Transfer weights to enable Rigid, Weights and Fabric.</p>
             )}
           </>
         )}
@@ -877,6 +907,105 @@ export function BrushPanel({
                   </div>
                 )}
               </>
+            )}
+          </>
+        )}
+        {rigid && (
+          <>
+            <h3>Keep a part rigid</h3>
+            <p>
+              Hover over a bedroll, buckle or pouch. Click to attach the
+              highlighted part to one bone without bending.
+            </p>
+            <div
+              className="row equal rigidBones"
+              role="group"
+              aria-label="Rigid attachment"
+            >
+              {(
+                [
+                  ["spine_03", "Back"],
+                  ["spine_04", "Upper back"],
+                  ["pelvis", "Hips"],
+                  ["head", "Head"],
+                ] as const
+              ).map(([joint, label]) => {
+                const bone = names.indexOf(joint);
+                return bone < 0 ? null : (
+                  <Button
+                    size="sm"
+                    key={joint}
+                    variant={opts.bone === bone ? "primary" : "secondary"}
+                    isDisabled={!enabled}
+                    aria-pressed={opts.bone === bone}
+                    onPress={() => rigidBone(bone)}
+                  >
+                    {label}
+                  </Button>
+                );
+              })}
+            </div>
+            <Select
+              aria-label="Follow bone"
+              className="paintBone"
+              value={String(opts.bone)}
+              onChange={(v) => {
+                if (v !== null) rigidBone(Number(v));
+              }}
+              items={names.map((name, i) => ({
+                id: String(i),
+                label:
+                  name === "spine_03"
+                    ? "spine_03 · Back"
+                    : name === "spine_04"
+                      ? "spine_04 · Upper back"
+                      : boneHints[name]
+                        ? name + " · " + boneHints[name]
+                        : name,
+                icon: <Bone />,
+              }))}
+            />
+            <small>
+              Replaces weights and fabric motion on this part. Cyan points stay
+              locked. Undo restores the previous motion.
+            </small>
+            {item.frozen > 0 ? (
+              <>
+                <h3>Already used Freeze?</h3>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  isDisabled={!enabled}
+                  onPress={() =>
+                    run({
+                      type: "brush",
+                      id: item.id,
+                      stroke: {
+                        ...opts,
+                        tool: "rigidFrozen",
+                        island: false,
+                        through: false,
+                        revision: item.revision,
+                        hits: [],
+                        delta: [0, 0, 0],
+                      },
+                    })
+                  }
+                >
+                  <Link2 />
+                  Attach all {item.frozen.toLocaleString("en")} frozen points
+                </Button>
+                <small>
+                  This includes every cyan area on this layer, even hidden
+                  points. Unfreeze any areas you want to exclude first.
+                </small>
+              </>
+            ) : (
+              <div className="infoBox">
+                <Info />
+                Joined to the fabric? Paint just the part with Sculpt → Freeze,
+                then return to Rigid.
+              </div>
             )}
           </>
         )}
@@ -1016,7 +1145,7 @@ export function BrushPanel({
             )}
           </>
         )}
-        {opts.tool !== "inspect" && !anchored && !pinned && !reviewing && (
+        {opts.tool !== "inspect" && !rigid && !anchored && !pinned && !reviewing && (
           <>
             {!fabric && !painting && (
               <h3 className="reachTitle">Brush reach</h3>
@@ -1205,7 +1334,7 @@ export function BrushPanel({
             {buttons(paint)}
           </details>
         )}
-        {more && opts.tool !== "inspect" && !anchored && (
+        {more && opts.tool !== "inspect" && !rigid && !anchored && (
           <details open>
             <summary>Brush shortcuts and reach</summary>{" "}
             <p>
