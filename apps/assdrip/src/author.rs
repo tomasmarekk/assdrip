@@ -947,6 +947,11 @@ pub(super) fn tailor(
             }
             Err(e) => return Err(failure(e)),
         };
+        let summary = if pattern.fastening(source, stop)?.is_some() {
+            format!("Auto fit placed a detached detail near the upper edge. Check its position and scale.\n{summary}")
+        } else {
+            summary
+        };
         let mut mesh = source.clone();
         mesh.positions = points;
         if placement_only {
@@ -959,6 +964,9 @@ pub(super) fn tailor(
             )
         } else if pattern.cut == crate::studio::pattern::Cut::Skirt {
             mesh.skin = crate::studio::dress::skirt_weights(&profile, &mesh, stop)?;
+            if let Some(pair) = pattern.stockings(source, stop)? {
+                pair.bind(&profile, &mut mesh, stop)?;
+            }
             ad_import::refresh_basis(source, &mut mesh)?;
             validate_mesh(&mesh)?;
             (Arc::new(mesh), summary, None)

@@ -5,6 +5,8 @@ use ad_domain::Mesh;
 use glam::{DMat3, DVec2, DVec3};
 
 mod arms;
+mod fastening;
+mod hosiery;
 mod retention;
 mod skirt;
 
@@ -1189,6 +1191,13 @@ impl Pattern {
         placement: &ad_project::edit::Placement,
         stop: &AtomicBool,
     ) -> Result<Vec<DVec3>> {
+        if let Some(pair) = self.stockings(mesh, stop)? {
+            let mut points = pair.fit(self, profile, mesh, gap, stop)?;
+            contour::reposition(profile, mesh, &mut points, placement, stop)?;
+            return Ok(points);
+        }
+        let adjusted = self.fastening(mesh, stop)?.map(|repair| repair.apply(mesh));
+        let mesh = adjusted.as_ref().unwrap_or(mesh);
         let (mut points, sleeve_pull) = self.registration(profile, mesh, stop)?;
         if matches!(self.cut, Cut::Placed | Cut::Exact) {
             let transform = placement.matrix(DVec3::ZERO);
