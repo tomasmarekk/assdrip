@@ -10,6 +10,10 @@ struct Links {
 
 impl Links {
     fn new(mesh: &Mesh, points: &[DVec3], stop: &AtomicBool) -> Result<Self> {
+        Self::build(mesh, points, 0.00035, stop)
+    }
+
+    fn build(mesh: &Mesh, points: &[DVec3], slack: f64, stop: &AtomicBool) -> Result<Self> {
         let seam = seam_parents(&mesh.positions);
         let mut edges = Vec::with_capacity(mesh.faces.len() * 3);
         let mut ratios = Vec::new();
@@ -49,7 +53,7 @@ impl Links {
                 });
                 for (u, v, length) in &mut edges {
                     let edge = mesh.positions[*u] - mesh.positions[*v];
-                    *length = *length * scales[edge.abs().max_position()] * 1.65 + 0.00035;
+                    *length = *length * scales[edge.abs().max_position()] * 1.65 + slack;
                 }
             } else {
                 edges.clear();
@@ -85,6 +89,85 @@ impl Links {
         }
         Ok(())
     }
+}
+
+// Contact can pull a stitching detail many times its own length even if
+// the surface moved less than a millimetre. Relax the final drape as well
+// as the initial registration. Freeze only the neighbourhood of any new
+// crossing, keeping useful changes on independent parts of the garment.
+fn finish(skin: &Surface, mesh: &Mesh, points: &mut [DVec3], stop: &AtomicBool) -> Result<()> {
+    let links = Links::build(mesh, points, 0.00001, stop)?;
+    let excessive = |p: &[DVec3]| {
+        links
+            .edges
+            .iter()
+            .any(|&(a, b, d)| p[a].distance_squared(p[b]) > (1.2 * d).powi(2))
+    };
+    if !excessive(points) {
+        return Ok(());
+    }
+    let mut trial = points.to_vec();
+    // Re-apply unilateral skin constraints on every pass so tension also
+    // moves the free endpoint of an edge when its neighbour cannot follow.
+    let mut support = vec![None; points.len()];
+    for _ in 0..12 {
+        links.relax(&mut trial, 2, stop)?;
+        for (i, (&start, p)) in points.iter().zip(&mut trial).enumerate() {
+            if i % 2048 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            if *p == start {
+                continue;
+            }
+            let (n, allowed) = *support[i].get_or_insert_with(|| {
+                let hit = skin.nearest(start);
+                (
+                    hit.normal,
+                    (hit.gap(start).unwrap_or(0.001) - 0.001).max(0.),
+                )
+            });
+            let delta = (*p - start).clamp_length_max(0.012);
+            *p = start + delta + n * (-delta.dot(n) - allowed).max(0.);
+        }
+    }
+    drop(support);
+    let mut scan = skin.track_crossings(mesh);
+    let mut existing = vec![false; mesh.faces.len()];
+    for id in scan(points, stop).map_err(author::failure)? {
+        existing[id.0 as usize] = true;
+    }
+    let mut locked = vec![false; points.len()];
+    for _ in 0..6 {
+        keep_area(mesh, &mut trial, stop)?;
+        let mut blocked = false;
+        for id in scan(&trial, stop).map_err(author::failure)? {
+            if !existing[id.0 as usize] {
+                blocked = true;
+                for v in mesh.faces[id.0 as usize].vertices {
+                    locked[links.seam[v.0 as usize]] = true;
+                }
+            }
+        }
+        if !blocked {
+            let energy = |p: &[DVec3]| -> f64 {
+                links
+                    .edges
+                    .iter()
+                    .map(|&(a, b, d)| (p[a].distance(p[b]) / d - 1.).max(0.).powi(2))
+                    .sum()
+            };
+            if energy(&trial) < energy(points) {
+                points.copy_from_slice(&trial);
+            }
+            break;
+        }
+        for (i, &parent) in links.seam.iter().enumerate() {
+            if locked[parent] {
+                trial[i] = points[i];
+            }
+        }
+    }
+    Ok(())
 }
 
 pub(in crate::studio) fn limit(mesh: &Mesh, points: &mut [DVec3], stop: &AtomicBool) -> Result<()> {
@@ -162,7 +245,8 @@ pub(in crate::studio) fn resolve(
     let mut scan = skin.track_crossings(mesh);
     let mut crossed = scan(points, stop).map_err(author::failure)?;
     if crossed.is_empty() {
-        return Ok(());
+        drop(scan);
+        return finish(&skin, mesh, points, stop);
     }
     let links = Links::new(mesh, points, stop)?;
     let mut best = crossed.len();
@@ -228,7 +312,9 @@ pub(in crate::studio) fn resolve(
             }
         }
     }
-    Ok(())
+    drop(scan);
+    drop(links);
+    finish(&skin, mesh, points, stop)
 }
 
 #[cfg(test)]
@@ -291,6 +377,35 @@ mod tests {
         assert!(limit(&m, &mut p, &AtomicBool::new(true)).is_err());
         Ok(())
     }
+    #[test]
+    fn final_contact_relaxes_stretched_trim_even_on_an_already_clear_panel() -> Result<()> {
+        let body = panel(
+            &[[-0.1, -0.1, 0.], [0.1, -0.1, 0.], [0., 0.1, 0.]],
+            &[[0, 1, 2]],
+        );
+        let cloth = panel(
+            &[
+                [0., 0., 0.003],
+                [0.01, 0., 0.003],
+                [0.01, 0.01, 0.003],
+                [0., 0.01, 0.003],
+                [0.0105, 0., 0.003],
+                [0.0105, 0.01, 0.003],
+            ],
+            &[[0, 1, 2], [0, 2, 3], [1, 4, 5], [1, 5, 2]],
+        );
+        let stop = AtomicBool::new(false);
+        let mut p = cloth.positions.clone();
+        p[4].z += 0.006;
+        p[5].z += 0.006;
+        resolve(&body, &cloth, &mut p, &stop)?;
+        assert!(p[4].distance(p[1]) < 0.001);
+        assert!(p[5].distance(p[2]) < 0.001);
+        assert!(p.iter().all(|v| v.z >= 0.001));
+        assert_eq!(p[0], cloth.positions[0]);
+        Ok(())
+    }
+
     #[test]
     fn collapsed_bevel_recovers_source_side_and_exact_seam() -> Result<()> {
         let cloth = panel(
