@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { preview } from "vite";
 import { chromium } from "playwright-core";
 
+import { checkFoldPreview } from "./fold-preview.mjs";
 import { installBridge } from "./desktop-fixture.mjs";
 
 const server = await preview({
@@ -93,8 +94,9 @@ try {
     window.calls.includes("plugin:window|destroy"),
   );
   assert.deepEqual(errors, []);
+  await checkFoldPreview(browser, server.resolvedUrls.local[0]);
   console.log(
-    "Studio passed at 4 sizes, including setup, export, layer search, outfit selection and window actions.",
+    "Studio passed at 4 sizes, including setup, export, layer search, outfit selection and window actions. Fold rendering passed on cloth and metal.",
   );
 } finally {
   await browser?.close();

@@ -359,6 +359,12 @@ export function installBridge(scenario) {
           return data.buffer;
         }
         case "scene_data": {
+          const binary =
+            stub.buffers?.[
+              args.image == null ? args.id : args.id + "@" + args.image
+            ];
+          if (binary)
+            return Uint8Array.from(atob(binary), (c) => c.charCodeAt(0)).buffer;
           if (args.image != null && stub.swatches)
             return new Uint32Array([1, 1, stub.swatches[args.image]]).buffer;
           if (stub.hold === "scene_data") {
