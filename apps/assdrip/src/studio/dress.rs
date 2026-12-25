@@ -5,6 +5,7 @@ use ad_domain::{BoneId, Mesh, Skin, VertexId};
 use ad_geometry::{Surface, contact::Scanner};
 use glam::{DVec2, DVec3};
 
+pub(super) mod gown;
 mod neckline;
 pub(crate) use neckline::{available as has_neckline, move_hardware, refit as refit_neckline};
 
@@ -445,6 +446,21 @@ fn sample_weights(
     samples: &[DVec3],
     stop: &AtomicBool,
 ) -> Result<Skin> {
+    panel_weights(profile, env, samples, gown::Limbs::default(), stop)
+}
+
+fn panel_weights(
+    profile: &Profile,
+    env: &Envelope,
+    samples: &[DVec3],
+    limbs: gown::Limbs,
+    stop: &AtomicBool,
+) -> Result<Skin> {
+    let direct = limbs
+        .any()
+        .then(|| Surface::build(&profile.body, stop))
+        .transpose()
+        .map_err(author::failure)?;
     let pelvis = profile
         .rig
         .0
@@ -512,6 +528,26 @@ fn sample_weights(
             skirt -= support;
         }
         *weights.entry(BoneId(pelvis as u32)).or_default() += skirt;
+        if let Some(full) = &direct {
+            let blend = limbs.blend(
+                (p.x - env.centre.x) / env.height,
+                (p.y - env.floor) / env.height,
+            );
+            if blend > 0. {
+                let hit = full.nearest(p);
+                let blend = blend * ((0.07 - hit.distance / env.height) / 0.03).clamp(0., 1.);
+                if blend > 0. {
+                    for w in weights.values_mut() {
+                        *w *= 1. - blend;
+                    }
+                    for (bone, w) in
+                        ad_motion::sample(&profile.body, hit).map_err(author::failure)?
+                    {
+                        *weights.entry(bone).or_default() += w * blend;
+                    }
+                }
+            }
+        }
         let (row, _) =
             ad_motion::reduce(&weights, &Default::default(), limit).map_err(author::failure)?;
         skin.influences.extend(row);
@@ -529,15 +565,18 @@ pub(super) fn skirt(
     mesh: &Mesh,
     points: Vec<DVec3>,
     gap: f64,
+    full_length: bool,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
     let env = Envelope::new(profile, stop)?;
     let mut placed = mesh.clone();
     placed.positions = points;
     let mut fitted = shape(&env, &placed, gap.max(0.009), false, 0.226, stop)?;
-    for (p, raw) in fitted.iter_mut().zip(&placed.positions) {
-        let t = (((raw.y - env.floor) / env.height - 0.37) / 0.12).clamp(0., 1.);
-        *p = raw.lerp(*p, t * t * (3. - 2. * t));
+    if !full_length {
+        for (p, raw) in fitted.iter_mut().zip(&placed.positions) {
+            let t = (((raw.y - env.floor) / env.height - 0.37) / 0.12).clamp(0., 1.);
+            *p = raw.lerp(*p, t * t * (3. - 2. * t));
+        }
     }
     contour::conform(
         profile,
@@ -635,11 +674,15 @@ fn solve(
         draft.map_or(0.226, |v| v.0),
         stop,
     )?;
-    if align && let Some(guides) = neckline::Guides::find(mesh) {
-        guides.apply(env, mesh, &mut points, profile, 0., stop)?;
-    }
     if align {
+        let guides = neckline::Guides::find(mesh);
+        if let Some(guides) = &guides {
+            guides.apply(env, mesh, &mut points, profile, 0., stop)?;
+        }
         contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+        if guides.is_none() && draft.is_some_and(|(hem, _)| hem == 0.226) {
+            gown::fit(env, profile, mesh, &mut points, gap, stop)?;
+        }
     }
     if let Some((_, delta)) = draft {
         contour::reposition(profile, mesh, &mut points, delta, stop)?;
@@ -802,7 +845,42 @@ fn bind_with_envelope(
             stop,
         )?
     } else {
-        sample_weights(profile, env, &points, stop)?
+        let limbs = if align {
+            let origin = DVec3::new(env.centre.x, env.floor, env.centre.y);
+            gown::Limbs::detect(&points, origin, env.height)
+        } else {
+            gown::Limbs::default()
+        };
+        // A separate trouser leg and boot need ankle weights as well.
+        // Use the ordinary sleeved garment transfer for the whole suit.
+        if limbs.separate() {
+            let mut attached = mesh.clone();
+            attached.positions.clone_from(&points);
+            let options = ad_motion::Options {
+                distance_m: 0.085,
+                limit: profile.meta["max_garment_influences"]
+                    .as_u64()
+                    .unwrap_or(8)
+                    .min(8) as usize,
+                lining: &[],
+                pinned: &Default::default(),
+            };
+            match ad_motion::transfer_automatic(
+                &profile.body,
+                &attached,
+                options,
+                ad_motion::Registration::Sleeves(&profile.rig),
+                stop,
+            ) {
+                Ok(transfer) => transfer.skin,
+                Err(ad_geometry::Failure::Unassigned(_)) => {
+                    panel_weights(profile, env, &points, limbs, stop)?
+                }
+                Err(e) => return Err(author::failure(e)),
+            }
+        } else {
+            panel_weights(profile, env, &points, limbs, stop)?
+        }
     };
     mesh.positions = points;
     Ok(format!(

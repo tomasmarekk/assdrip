@@ -1274,8 +1274,9 @@ impl Pattern {
         }
         if self.cut == Cut::Skirt {
             contour::strain::limit(mesh, &mut points, stop)?;
-            points = super::dress::skirt(profile, mesh, points, gap, stop)?;
+            points = super::dress::skirt(profile, mesh, points, gap, false, stop)?;
             contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+            skirt::refine(self, profile, mesh, &mut points, gap, stop)?;
             contour::reposition(profile, mesh, &mut points, placement, stop)?;
             return Ok(points);
         }

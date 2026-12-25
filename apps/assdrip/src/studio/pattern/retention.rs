@@ -59,6 +59,13 @@ impl Quality {
         self.inside > 0
     }
 
+    pub(in crate::studio) fn accepts_gown(&self, trial: &Self) -> bool {
+        trial.inside <= self.inside
+            && trial.stretch <= self.stretch.max(1.65)
+            && trial.rms < self.rms + 0.045
+            && trial.farthest < self.farthest + 0.135
+    }
+
     fn accepts_cuffs(&self, q: &Self, hits: usize, new_hits: usize) -> bool {
         new_hits <= hits
             && q.inside <= self.inside
