@@ -83,6 +83,14 @@ impl Quality {
         self.stretch > 3. || self.farthest > 0.30
     }
 
+    fn improves_sleeves(&self, candidate: &Self, hits: usize, new_hits: usize) -> bool {
+        new_hits < hits
+            && candidate.stretch < self.stretch * 0.8
+            && candidate.inside <= self.inside + 2
+            && candidate.rms < 0.065
+            && candidate.farthest < 0.2
+    }
+
     fn accepts(&self, candidate: &Self, current_hits: usize, candidate_hits: usize) -> bool {
         if candidate.farthest > 0.25 || candidate.rms > 0.080 {
             return false;
@@ -127,6 +135,62 @@ fn unsupported(
     Ok(matches!(transfer, Err(ad_geometry::Failure::Unassigned(_))))
 }
 
+// Keep the torso independent of the distance from shoulder to cuff.
+// For close cuts, a small contact field can separate the two sides of
+// an underarm fold that the broader torso field moved together.
+fn sleeve_trial(
+    pattern: Pattern,
+    profile: &Profile,
+    mesh: &Mesh,
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let (a, b) = mesh
+        .positions
+        .iter()
+        .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
+            (a.min(p), b.max(p))
+        });
+    let up = orient(Cut::Sleeves, a, b, &mesh.positions);
+    let span = (up * (b - a)).abs();
+    let turn_count = u8::from(span.z > span.x * 1.35);
+    let oriented = (up != DMat3::IDENTITY || turn_count != 0).then(|| {
+        let mut copy = mesh.clone();
+        for p in &mut copy.positions {
+            *p = turn(up * *p, turn_count);
+        }
+        copy
+    });
+    let Some((mut points, pull)) = arms::register(
+        profile,
+        oriented.as_ref().unwrap_or(mesh),
+        pattern,
+        true,
+        stop,
+    )?
+    else {
+        return Ok(None);
+    };
+    contour::strain::limit(mesh, &mut points, stop)?;
+    contour::conform(
+        profile,
+        mesh,
+        &mut points,
+        contour::Target {
+            cut: Some(Cut::Placed),
+            torso: None,
+            locked: &[],
+            gap,
+            pull,
+        },
+        stop,
+    )?;
+    contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+    contour::refine_accessory(profile, mesh, &mut points, 0.018, stop)?;
+    contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+    Ok(Some(points))
+}
+
 pub(super) fn compare(
     pattern: Pattern,
     profile: &Profile,
@@ -164,6 +228,16 @@ pub(super) fn compare(
             && unsupported(profile, mesh, points, pattern.cut, stop)?)
     {
         *points = other;
+    } else if pattern.cut == Cut::Sleeves && current.stretch > 3. && hits > 0 {
+        drop(other);
+        let Ok(Some(sleeve)) = sleeve_trial(pattern, profile, mesh, gap, stop) else {
+            return ad_geometry::check(stop).map_err(author::failure);
+        };
+        let shape = Quality::measure(&skin, mesh, &sleeve, stop)?;
+        let crossings = scan(&sleeve, stop).map_err(author::failure)?.len();
+        if current.improves_sleeves(&shape, hits, crossings) {
+            *points = sleeve;
+        }
     }
     Ok(())
 }
@@ -171,6 +245,28 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sleeve_projection_requires_less_stretch_and_fewer_intersections() {
+        let current = Quality {
+            stretch: 3.4,
+            rms: 0.035,
+            farthest: 0.15,
+            inside: 3,
+        };
+        let mut candidate = Quality {
+            stretch: 1.75,
+            ..current
+        };
+        assert!(current.improves_sleeves(&candidate, 37, 30));
+        assert!(!current.improves_sleeves(&candidate, 0, 0));
+        assert!(!current.improves_sleeves(&candidate, 37, 61));
+        candidate.farthest = 0.22;
+        assert!(!current.improves_sleeves(&candidate, 37, 30));
+        candidate.farthest = 0.15;
+        candidate.stretch = 3.2;
+        assert!(!current.improves_sleeves(&candidate, 37, 30));
+    }
 
     #[test]
     fn a_smoother_cut_must_still_cover_the_body_without_more_crossings() {

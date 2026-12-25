@@ -125,6 +125,7 @@ pub(super) fn register(
     profile: &Profile,
     mesh: &Mesh,
     pattern: Pattern,
+    extended_only: bool,
     stop: &AtomicBool,
 ) -> Result<Option<(Vec<DVec3>, f64)>> {
     let Some((lo, hi)) = bounds(mesh.positions.iter().copied()) else {
@@ -147,12 +148,11 @@ pub(super) fn register(
     }
     let index = cap.len() * 99 / 100;
     origin.y = *cap.select_nth_unstable_by(index, f64::total_cmp).1;
-    // Keep the full-length, thin sleeves on the existing section solver.
+    // Narrow, full-length sleeves start with the section solver. Permit
+    // the arm tubes as a second drape only if the first one needs repair.
     let hood = (hi.y - origin.y) / half > 0.42;
-    if !hood
-        && (size.y > half * 1.95
-            || ((0.52..0.70).contains(&(size.z / half)) && size.y > half * 1.08))
-    {
+    let extended = (0.52..0.70).contains(&(size.z / half)) && size.y > half * 1.08 && !hood;
+    if extended != extended_only || (!hood && size.y > half * 1.95) {
         return Ok(None);
     }
     let mut points = mesh
@@ -179,7 +179,7 @@ pub(super) fn register(
         .clamp(height * 0.24, height * if hood { 0.35 } else { 0.29 });
     // A slim, extended sleeve can span the full arm despite a narrow torso.
     // Infer its reach separately from the width used for fitting the body.
-    let reach_scale = if size.z < half * 0.52 && !hood {
+    let reach_scale = if (size.z < half * 0.52 && !hood) || extended {
         scale.max(height * 0.315 / (0.5 * (a.length + b.length)))
     } else {
         scale

@@ -960,7 +960,7 @@ impl Pattern {
             ));
         }
         if self.cut == Cut::Sleeves
-            && let Some((points, pull)) = arms::register(profile, mesh, self, stop)?
+            && let Some((points, pull)) = arms::register(profile, mesh, self, false, stop)?
         {
             return Ok((points, Some(pull)));
         }
