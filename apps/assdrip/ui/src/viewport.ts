@@ -18,6 +18,7 @@ import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
 import { layerClearance, layerGuard } from "./layer-guard";
+import { motionRoom } from "./layer-room";
 import {
   previewLayers,
   spacingKey,
@@ -330,6 +331,7 @@ export class Viewport {
     if (this.stackKey === key) return;
     this.stackKey = key;
     this.barriers.clear();
+    this.room = undefined;
     const request = ++this.stackRequest;
     // Offsets belong to the geometry, not its index in the layer list.
     // Keep that surface on screen until the fresh solve arrives. Removed,
@@ -394,6 +396,7 @@ export class Viewport {
           offset += 3 * n;
         }
         this.barriers.clear();
+        this.room = undefined;
         if ((!cached || opening) && !draft) this.spacing.store(key, buf);
         if (!this.time.reference && !this.time.playing && !this.removeMark)
           this.animateFabric(0);
@@ -700,6 +703,7 @@ export class Viewport {
       });
     }
     this.barriers.clear();
+    this.room = undefined;
     this.synced = state.pieces;
     if (
       this.setupLayer &&
@@ -1323,6 +1327,7 @@ export class Viewport {
     this.onTick({ ...this.time });
   }
   private barriers = new Map<string, ((pose: Float32Array) => void)[]>();
+  private room?: ReturnType<typeof motionRoom>;
   bodySupport = true;
   setBodySupport(active: boolean) {
     this.bodySupport = active;
@@ -1342,6 +1347,26 @@ export class Viewport {
     }
     if (!this.fabricCurrent) dt = 0;
     if (!reusePaused) this.fabricCurrent = preview && simulate;
+    if (guardActive && this.pose.separate.value && !this.room) {
+      const worn = this.synced.filter(
+        (p) => p.visible && p.fit && this.layers.get(p.id)?.mesh.visible,
+      );
+      this.room = motionRoom(
+        this.layers.get("body")!.verts,
+        worn.map((piece) => {
+          const layer = this.layers.get(piece.id)!;
+          return {
+            verts: layer.verts,
+            indices: layer.detail.originalIndices(),
+            table: layer.table,
+            stack: layer.mesh.geometry.getAttribute("stackOffset").array,
+            movement: layer.prepareGuard(),
+            settings: piece.layering,
+            thickness: piece.layering?.thicknessMm ?? 3,
+          };
+        }),
+      );
+    }
     let prepared = false;
     const below: FabricLayer[] = [];
     for (const piece of this.synced) {
@@ -1372,6 +1397,8 @@ export class Viewport {
         thickness: piece.layering?.thicknessMm ?? 3,
       };
       if (guard && body) {
+        const room = contacts ? this.room?.get(layer.verts) : undefined;
+        if (room) obstacle.stack = room.stack;
         if (!prepared) body.poseBody(this.pose.values);
         prepared = true;
         // Keep the larger motion reserve on the outside of an outfit.
@@ -1394,7 +1421,8 @@ export class Viewport {
           this.pose.values,
           body,
           this.pose.separate.value ? obstacle.stack : undefined,
-          layerClearance(inner, contacts && below.length > 0),
+          room?.clearance ??
+            layerClearance(inner, contacts && below.length > 0),
         );
         if (contacts && piece.layering?.outward !== 0 && below.length) {
           let barriers = this.barriers.get(piece.id);
@@ -1405,7 +1433,12 @@ export class Viewport {
           }
           for (const protect of barriers) protect(this.pose.values);
         }
-        mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
+        const offset = mesh.geometry.getAttribute(
+          "extraOffset",
+        ) as T.BufferAttribute;
+        offset.array =
+          room?.render(this.pose.values, guard.result) ?? guard.result;
+        offset.needsUpdate = true;
       }
       if (reusePaused || !movement || (!mesh.visible && dt > 0)) {
         if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);

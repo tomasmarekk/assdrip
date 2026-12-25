@@ -5,6 +5,7 @@ import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { bodyContacts, skinGuard, skinPoint } from "../src/movement.ts";
 import { layerClearance, layerGuard } from "../src/layer-guard.ts";
+import { motionRoom } from "../src/layer-room.ts";
 
 const root = process.argv[2];
 const read = (file) => readFileSync(join(root, file));
@@ -71,16 +72,13 @@ await send(Uint32Array.of(ids.length));
 const body = await mesh("body.bin");
 const contacts = bodyContacts(body.verts, body.table);
 const models = [];
-const below = [];
 if (thickness) assert.equal(thickness.length, ids.length);
 for (const id of ids) {
   await send(Uint32Array.of(id));
   const item = await mesh(`item-${id}.bin`);
   const guard = skinGuard(item.verts, item.table, item.indices);
   const offset = guard?.result ?? new Float32Array(item.verts.length / 4);
-  let stack, protect;
-  const outer = below.length > 0;
-  const inner = !!thickness && id < ids.length - 1;
+  let stack;
   if (thickness) {
     const points = new Float32Array(
       Uint8Array.from(read(`stack-${id}.bin`)).buffer,
@@ -91,18 +89,25 @@ for (const id of ids) {
       assert.ok(start + 3 <= points.length);
       stack.set(points.subarray(start, start + 3), i);
     }
-    const layer = { ...item, stack, movement: guard, thickness: thickness[id] };
-    protect = layerGuard(layer, below);
-    below.push(layer);
   }
-  models.push({
-    item,
-    guard,
-    offset,
+  models.push({ item, guard, offset, stack });
+}
+if (thickness) {
+  const layers = models.map(({ item, stack, guard }, id) => ({
+    ...item,
     stack,
-    protect,
-    clearance: layerClearance(inner, outer),
-  });
+    movement: guard,
+    thickness: thickness[id],
+  }));
+  const rooms = motionRoom(body.verts, layers);
+  for (const [i, layer] of layers.entries()) {
+    const model = models[i];
+    model.room = rooms.get(layer.verts);
+    if (model.room) layer.stack = model.room.stack;
+    model.protect = layerGuard(layer, layers.slice(0, i));
+    model.clearance =
+      model.room?.clearance ?? layerClearance(i < layers.length - 1, i > 0);
+  }
 }
 for (const i of clips.keys()) {
   const palette = new Float32Array(
@@ -119,11 +124,19 @@ for (const i of clips.keys()) {
     await send(Uint32Array.of(n));
     await body.pose(pose);
     contacts.poseBody(pose);
-    for (const { item, guard, offset, stack, protect, clearance } of models) {
+    for (const {
+      item,
+      guard,
+      offset,
+      stack,
+      protect,
+      clearance,
+      room,
+    } of models) {
       await item.pose(pose, stack);
-      guard?.advance(pose, contacts, stack, clearance);
+      guard?.advance(pose, contacts, room?.stack ?? stack, clearance);
       protect?.(pose);
-      await send(offset);
+      await send(room?.render(pose, offset) ?? offset);
     }
   }
 }
