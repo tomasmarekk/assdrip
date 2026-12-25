@@ -125,6 +125,21 @@ test("the closer skin wins even when a more distant inset sphere overlaps it", (
   assert.ok(Math.abs(tip[2] - 0.007) < 1e-6);
 });
 
+test("a closing arm shares the narrow gap with the torso", () => {
+  const arm = vertex(0, 0, 0.0025, 1);
+  arm[5] = -1;
+  const body = bodyContacts(
+    Float32Array.from([...vertex(0, 0, -0.0025, 0), ...arm]),
+    weights,
+  );
+  body.poseBody(Float32Array.from([...identity, ...identity]));
+  for (const z of [-0.001, 0.001]) {
+    const point = Float32Array.of(0, 0, z);
+    body.support(point, 0);
+    assert.ok(Math.abs(point[2]) < 1e-6);
+  }
+});
+
 test("the back of a hand cannot pull a clear garment through the palm", () => {
   const palm = vertex(0, 0, 0.012, 0);
   palm[5] = -1;

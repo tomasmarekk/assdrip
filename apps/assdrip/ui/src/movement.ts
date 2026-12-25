@@ -236,12 +236,37 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
       (surface[nearest + 1] - y) * normals[nearest + 1] +
       (surface[nearest + 2] - z) * normals[nearest + 2];
     if (depth > 0.008 && blockedExit(nearest, best, x, y, z)) return;
-    const lift = Math.min(
+    let lift = Math.min(
       depth + clearance,
       0.032,
       3 * (0.042 - Math.sqrt(best)),
     );
     if (lift <= 0) return;
+    // At a closing armpit the usual margin can exceed the entire gap
+    // between the torso and the arm. Limit how far the nearer surface
+    // may push towards the other one, leaving room on both sides.
+    for (
+      let link = buckets[slot(cell(x / width, y / width, z / width))];
+      link >= 0;
+      link = next[link]
+    ) {
+      const j = (link >> 3) * 3;
+      const a = surface[j] - x,
+        b = surface[j + 1] - y,
+        c = surface[j + 2] - z;
+      if (a * a + b * b + c * c > 0.022 ** 2) continue;
+      const facing = -(
+        normals[j] * normals[nearest] +
+        normals[j + 1] * normals[nearest + 1] +
+        normals[j + 2] * normals[nearest + 2]
+      );
+      if (facing < 0.65) continue;
+      const gap = -(a * normals[j] + b * normals[j + 1] + c * normals[j + 2]);
+      if (gap < 0) continue;
+      const limit = gap / facing;
+      if (limit > depth)
+        lift = Math.min(lift, Math.max(0, (limit + depth) / 2));
+    }
     for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
   }
   return {
@@ -694,16 +719,18 @@ export function skinGuard(
         }
       }
     }
-    if (glove) {
-      // Opposite finger normals can pull adjacent points of the same
-      // bevel apart. Project again from a shared displacement and render
-      // only the continuous field, with no raw per-vertex correction.
+    if (glove || !dense) {
+      // The shared field can leave a shoulder or finger inside the skin.
+      // Re-test the disturbed area before spreading the final correction.
       spread(true);
       for (const p of particles) {
         const movable = free[p / 3];
+        const disturbed =
+          glove ||
+          smooth[p] ** 2 + smooth[p + 1] ** 2 + smooth[p + 2] ** 2 > 1e-8;
         for (let j = p; j < p + 3; j++)
           offsets[j] = posePoints[j] + (movable ? smooth[j] : 0);
-        if (movable) body.support(offsets, p, clearance);
+        if (movable && disturbed) body.support(offsets, p, clearance);
       }
     }
     spread(false);
