@@ -366,3 +366,74 @@ test("a tilted skin correction cannot hide a new fold relative to the skinned pa
   assert.ok(offset[8] > 0.0001);
   assert.deepEqual(offset.slice(0, 6), new Float32Array(6));
 });
+
+test("the middle layer keeps a moving shirt under the vest across a seek", () => {
+  const levels = [0.023, 0.033, 0.045];
+  const layers = levels.map(panel);
+  layers.forEach((layer, i) => {
+    layer.table = Float32Array.of(i, 1);
+  });
+  const rooms = motionRoom(panel(0).verts, layers);
+  const panels = layers.map((layer) => {
+    const room = rooms.get(layer.verts);
+    return { ...layer, room, stack: room?.stack ?? layer.stack };
+  });
+  const guards = panels.map((layer, i) =>
+    layerGuard(layer, panels.slice(0, i), rooms.starts.get(layer.verts)),
+  );
+  const eye = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const centerZ = 60 * 3 + 2;
+  const step = (shift, bump) => {
+    const pose = Float32Array.of(...eye, ...eye, ...eye);
+    pose[14] = shift;
+    for (const layer of panels) layer.movement.result.fill(0);
+    // Skinning moves the shirt out. A local skin contact raises its centre further.
+    panels[0].movement.result[centerZ] = bump;
+    for (const [i, layer] of panels.entries()) {
+      guards[i]?.(pose);
+      layer.room?.render(pose, layer.movement.result);
+    }
+    rooms.settle(pose, { support() {} });
+    return panels.map(({ room, movement }, i) => {
+      const dz = (room?.result ?? movement.result)[centerZ];
+      assert.ok(Math.abs(dz) <= (0.105 * movement.mask[60]) / 255 + 1e-7);
+      return levels[i] + (i === 0 ? shift : 0) + dz;
+    });
+  };
+  const rest = step(0, 0);
+  const pressed = step(0.014, 0.016);
+  const [shirt, vest, coat] = pressed;
+  assert.ok(vest > shirt + 0.001 && coat > vest + 0.001);
+  assert.deepEqual(step(0, 0), rest);
+  assert.deepEqual(step(0.014, 0.016), pressed);
+});
+
+test("a loaded long edge responds to a narrow skin ridge between vertices without moving the pin", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.02, 0, 0.03], 0);
+  cloth.verts.set([0.02, 0, 0.03], 12);
+  cloth.verts.set([-0.02, 0.04, 0.03], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask.fill(88, 0, 2);
+  const offset = cloth.movement.result;
+  const start = { before: offset.slice() };
+  const settle = layerPressure(
+    [cloth],
+    new Map(),
+    new Map([[cloth.verts, start]]),
+  );
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  offset[3] = 0.006;
+  settle(pose, {
+    support(world, p) {
+      if (Math.abs(world[p]) < 0.006 && Math.abs(world[p + 1]) < 0.001)
+        world[p + 2] = Math.max(0.038, world[p + 2]);
+    },
+  });
+  // Lift partway instead of stretching the entire triangle over a single contact.
+  const lift = (offset[2] + offset[5]) * 0.5;
+  assert.ok(lift > 0.002 && lift < 0.008);
+  assert.ok(offset[3] - offset[0] < 0.005);
+  assert.deepEqual(offset.slice(6, 9), new Float32Array(3));
+});

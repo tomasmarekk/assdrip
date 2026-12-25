@@ -14,7 +14,13 @@ export const patchSize = 10;
 
 // Bound the difference in displacement across each edge in the *posed*
 // mesh. A short pleat should not receive the full pressure of a sleeve.
-function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
+function strainLimit(
+  layer: FabricLayer,
+  rep: Int32Array,
+  mask: Uint8Array,
+  raw: Float32Array,
+  clearance: number,
+) {
   const { indices, verts } = layer;
   const edges: number[] = [];
   const seen = new Set<number>();
@@ -47,7 +53,8 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
   );
   const narrow = order.findIndex((i) => length[i] < 0.012 ** 2);
   const limits = new Float32Array(order.length);
-  return (world: Float32Array, delta: Float32Array) => {
+  const mid = new Float32Array(3);
+  return (world: Float32Array, delta: Float32Array, body: Skin) => {
     // The posed lengths stay fixed throughout the projection. Reuse
     // them on every sweep, particularly around short triangulated hems.
     for (let j = 0; j < pairs.length; j += 2) {
@@ -58,6 +65,82 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
         ((world[u] - world[v]) ** 2 +
           (world[u + 1] - world[v + 1]) ** 2 +
           (world[u + 2] - world[v + 2]) ** 2);
+      if (!clearance) continue;
+
+      // On a covering layer the skin and the lining have already moved
+      // the endpoints independently. Share half the excess stretch or
+      // compression beyond 4% of the skinned length before limiting shear.
+      const a = pairs[j],
+        b = pairs[j + 1];
+      const rest =
+        (raw[u] - raw[v]) ** 2 +
+        (raw[u + 1] - raw[v + 1]) ** 2 +
+        (raw[u + 2] - raw[v + 2]) ** 2;
+      if (rest < 0.001 ** 2) continue;
+      const x = world[u] - world[v] + delta[a] - delta[b],
+        y = world[u + 1] - world[v + 1] + delta[a + 1] - delta[b + 1],
+        z = world[u + 2] - world[v + 2] + delta[a + 2] - delta[b + 2];
+      const sq = x * x + y * y + z * z;
+      if (sq < 1e-12 || (sq < 1.04 ** 2 * rest && sq > 0.96 ** 2 * rest))
+        continue;
+      const ratio = sq > rest ? 1.04 : 0.96;
+      const k =
+        (1 - ratio * Math.sqrt(rest / sq)) *
+        (mask[a / 3] && mask[b / 3] ? 0.25 : 0.5);
+      if (mask[a / 3]) {
+        delta[a] -= k * x;
+        delta[a + 1] -= k * y;
+        delta[a + 2] -= k * z;
+      }
+      if (mask[b / 3]) {
+        delta[b] += k * x;
+        delta[b + 1] += k * y;
+        delta[b + 2] += k * z;
+      }
+
+      // A stretched edge can cut through a sleeve or collar even when
+      // both endpoints cleared the skin. Recheck only long, moving edges.
+      // The order is fixed at bind time, independent of previous frames.
+      const long = limits[j >> 1] / (0.13 * 0.025) ** 2;
+      if (long <= 1 || j >= 2 * 4096) continue;
+      const travel =
+        delta[a] ** 2 +
+        delta[a + 1] ** 2 +
+        delta[a + 2] ** 2 +
+        delta[b] ** 2 +
+        delta[b + 1] ** 2 +
+        delta[b + 2] ** 2;
+      if (travel <= 0.002 ** 2) continue;
+      for (let d = 0; d < 3; d++)
+        mid[d] =
+          0.5 * (world[u + d] + delta[a + d] + world[v + d] + delta[b + d]);
+      const px = mid[0],
+        py = mid[1],
+        pz = mid[2];
+      body.support(mid, 0, clearance, true);
+      const dx = mid[0] - px,
+        dy = mid[1] - py,
+        dz = mid[2] - pz;
+      const lift = dx * dx + dy * dy + dz * dz;
+      if (lift < 1e-10) continue;
+      // Fade at the thresholds to avoid a visible step on entering contact.
+      const weight = Math.min(
+        1,
+        Math.abs(k) * 65,
+        (travel - 0.002 ** 2) / (0.005 ** 2 - 0.002 ** 2),
+        (long - 1) * 3,
+      );
+      const gain = 0.8 * weight * Math.min(1, 0.007 / Math.sqrt(lift));
+      if (mask[a / 3]) {
+        delta[a] += gain * dx;
+        delta[a + 1] += gain * dy;
+        delta[a + 2] += gain * dz;
+      }
+      if (mask[b / 3]) {
+        delta[b] += gain * dx;
+        delta[b + 1] += gain * dy;
+        delta[b + 2] += gain * dz;
+      }
     }
     for (let pass = 0; pass < (narrow < 0 ? 6 : 12); pass++) {
       let changed = false;
@@ -168,6 +251,7 @@ function panel(
   above: Float32Array,
   raw: Float32Array,
   closing: Float32Array,
+  coversMiddle: boolean,
   start?: LayerStart,
 ) {
   const { verts, table, stack } = layer;
@@ -192,7 +276,13 @@ function panel(
     ) *
       2 >
       ids.length;
-  const limit = strainLimit(layer, rep, mask);
+  const limit = strainLimit(
+    layer,
+    rep,
+    mask,
+    raw,
+    start ? (room ? 0.002 : 0.008) : 0,
+  );
   const protect = faces(layer, mask, raw);
   const grid = room
     ? materialGrid(verts, rep, ids, ids, false, 0.03)
@@ -287,7 +377,13 @@ function panel(
         length > reserve * reserve ? reserve / Math.sqrt(length) : 1;
       // The innermost lining has less space to give up than a middle
       // panel. Fade the new pressure as its fitted skin gap runs out.
-      const share = room ? (start ? 1 : 0.5) * Math.min(1, reserve / 0.02) : 1;
+      // A middle lining cannot yield as much as the only lining in a
+      // two-piece stack. Let its shell take more of the closing motion.
+      const share = room
+        ? (start ? 1 : 0.5) * Math.min(1, reserve / 0.02)
+        : coversMiddle
+          ? 1.25
+          : 1;
       for (let d = 0; d < 3; d++) {
         delta[p + d] = smooth[p + d] * scale + share * closing[i + d];
         point[d] = world[i + d] + delta[p + d];
@@ -328,7 +424,7 @@ function panel(
         shape[i] = world[i] - (offset[i] - reference[i]);
     }
     capChanges(reference);
-    limit(shape, delta);
+    limit(shape, delta, body);
     for (let pass = 0; pass < 8; pass++) {
       capChanges(reference);
       if (!protect(shape, delta)) break;
@@ -365,7 +461,7 @@ export function layerPressure(
   const raw = new Float32Array(world.length);
   const closing = closingPanels(layers, world, raw);
   let start = 0;
-  const panels = layers.map((layer) => {
+  const panels = layers.map((layer, index) => {
     const end = start + layer.verts.length / 4;
     const cloth = panel(
       layer,
@@ -374,6 +470,7 @@ export function layerPressure(
       world.subarray(end),
       raw.subarray(start, end),
       closing.motion.subarray(start, end),
+      index > 1 && rooms.has(layers[index - 1].verts),
       starts?.get(layer.verts),
     );
     start = end;

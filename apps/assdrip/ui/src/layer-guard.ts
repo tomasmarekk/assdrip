@@ -206,14 +206,13 @@ export function layerGuard(
   // The broad thigh envelope is for loose hems. A fitted sleeve or a
   // trouser leg must follow its own side instead of bridging both hips.
   const automatic = !!start && !sample;
+  // A middle panel also yields to the shell above it. Leave an extra
+  // 4 mm over its lining so that pressure cannot spend the same gap twice.
+  const middle = automatic && !!start.render;
+  const allowance = middle ? 0.013 : automatic ? 0.009 : 0.007;
   const barriers = below
     .map((lower) =>
-      fabricBarrier(
-        moving,
-        { ...lower, bones: undefined },
-        false,
-        automatic ? 0.009 : 0.007,
-      ),
+      fabricBarrier(moving, { ...lower, bones: undefined }, false, allowance),
     )
     .filter((fn) => fn !== undefined);
   if (!barriers.length) return;
@@ -233,13 +232,16 @@ export function layerGuard(
   const supports: NonNullable<ReturnType<typeof panelSupport>>[] = [];
   let budget = 1_000_000;
   for (let i = below.length - 1; i >= 0 && budget > 0; i--) {
+    // Let the shell follow the immediately underlying middle panel.
+    // More distant layers still contribute their ordinary support.
+    const adjacent = automatic && i > 0 && i === below.length - 1;
     const patch = panelSupport(
       upper,
       below[i],
       particles,
       rep,
       budget,
-      automatic ? 1.75 : 1.5,
+      adjacent ? 2.4 : automatic ? 1.75 : 1.5,
     );
     if (patch) {
       supports.push(patch);
@@ -269,6 +271,13 @@ export function layerGuard(
     for (const p of particles) {
       const i = 3 * rep[p / 3];
       for (let d = 0; d < 3; d++) delta[p + d] = result[i + d] - base[i + d];
+      // Feather light touches before spreading. A resting crease should
+      // not raise the whole panel by the added allowance.
+      if (middle) {
+        const sq = delta[p] ** 2 + delta[p + 1] ** 2 + delta[p + 2] ** 2;
+        const gain = Math.min(1, Math.sqrt(sq) / 0.008);
+        for (let d = 0; d < 3; d++) delta[p + d] *= gain;
+      }
     }
     grid.smooth(delta, spread);
     for (let i = 0; i < result.length; i += 3) {
