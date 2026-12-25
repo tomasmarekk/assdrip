@@ -6,6 +6,7 @@ use glam::{DMat3, DVec2, DVec3};
 
 mod arms;
 mod fastening;
+mod hem;
 mod hosiery;
 mod retention;
 pub(super) use retention::Quality;

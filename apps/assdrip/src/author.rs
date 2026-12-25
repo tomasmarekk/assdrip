@@ -45,7 +45,7 @@ pub enum Operation {
     Registered {
         distance_mm: f64,
         auto_range: bool,
-        cut: crate::studio::pattern::Cut,
+        pattern: crate::studio::pattern::Pattern,
     },
 }
 struct Request {
@@ -466,13 +466,13 @@ impl Request {
             }
             op @ (Operation::Transfer { .. } | Operation::Registered { .. }) => {
                 use crate::studio::pattern::Cut;
-                let (distance_mm, pin, cut, auto_range) = match op {
+                let (distance_mm, pin, pattern, auto_range) = match op {
                     Operation::Transfer { distance_mm, pin } => (distance_mm, pin, None, false),
                     Operation::Registered {
                         distance_mm,
-                        cut,
+                        pattern,
                         auto_range,
-                    } => (distance_mm, vec![], Some(cut), auto_range),
+                    } => (distance_mm, vec![], Some(pattern), auto_range),
                     _ => unreachable!(),
                 };
                 let mut pinned = std::collections::BTreeMap::new();
@@ -491,7 +491,8 @@ impl Request {
                     pinned: &pinned,
                 };
                 let limit = options.limit;
-                let tx = match cut {
+                let cut = pattern.map(|p| p.binding(&profile, &mesh.positions));
+                let mut tx = match cut {
                     Some(cut) if auto_range => {
                         use ad_motion::Registration;
                         let registration = match cut {
@@ -525,6 +526,11 @@ impl Request {
                     None => ad_motion::transfer(&profile.body, &mesh, options, stop),
                 }
                 .map_err(failure)?;
+                if let Some(pattern) = pattern
+                    && self.layout.lining.is_empty()
+                {
+                    pattern.balance_hem(&profile, &mesh, &mut tx, limit, stop)?;
+                }
                 let significant = tx.loss.iter().filter(|(_, loss)| *loss > 0.02).count();
                 let summary = format!(
                     "{} vertices · {} interpolated · {} linked · {} pinned · {} lost over 2% weight. Check motion before export.",
@@ -990,7 +996,6 @@ pub(super) fn tailor(
             validate_mesh(&mesh)?;
             (Arc::new(mesh), summary, None)
         } else {
-            let cut = pattern.binding(&profile, &mesh.positions);
             let mut transfer = Request::new(
                 edit,
                 Some(profile),
@@ -1002,7 +1007,7 @@ pub(super) fn tailor(
                             crate::studio::pattern::Cut::Placed
                                 | crate::studio::pattern::Cut::Exact
                         ),
-                    cut,
+                    pattern,
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));
