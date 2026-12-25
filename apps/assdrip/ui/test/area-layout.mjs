@@ -11,10 +11,10 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
     faces: 1,
   };
   let page;
-  async function area(kind) {
+  async function area(kind, pairPossible) {
     page = await open({
       name: "Sample",
-      pieces: [{ name: "Jacket" }],
+      pieces: [{ name: "Jacket", pairPossible }],
       profile,
       outfits: [],
       dirty: false,
@@ -92,6 +92,35 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
   await click("Both");
   await screen("12.04", { ...limbs, ".areaHelp": [530, 40] });
   assert.equal((await submit("wearAccessory")).accessory.kind, "pair");
+  await area("Footwear", false);
+  assert.equal(await button("Both").count(), 0);
+  await click("Left");
+  await click("Mirror pair");
+  assert.equal(
+    await button("Mirror pair").getAttribute("aria-pressed"),
+    "true",
+  );
+  assert.match(
+    await page.locator(".limbPlacement + .areaHelp").innerText(),
+    /left shoe/,
+  );
+  const mirrored = await submit("wearAccessory");
+  assert.equal(mirrored.accessory.kind, "left");
+  assert.equal(mirrored.duplicate, true);
+  await area("Footwear", false);
+  await click("Mirror pair");
+  await click("Right");
+  const onlyRight = await submit("wearAccessory");
+  assert.equal(onlyRight.accessory.kind, "right");
+  assert.equal(onlyRight.duplicate, false);
+  await area("Footwear", true);
+  assert.equal(await button("Both").getAttribute("aria-pressed"), "true");
+  assert.equal(await button("Mirror pair").count(), 0);
+  assert.equal((await submit("wearAccessory")).accessory.kind, "pair");
+  await area("Gloves", false);
+  assert.equal(await button("Both").count(), 0);
+  await click("Left");
+  assert.equal((await submit("wearAccessory")).accessory.kind, "gloveLeft");
   await area("Gloves");
   await screen("12.05", { ...limbs, ".areaHelp": [530, 40] });
   assert.equal((await submit("wearAccessory")).accessory.kind, "gloves");

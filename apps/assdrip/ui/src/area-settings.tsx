@@ -113,6 +113,7 @@ export function RigidMount({
 
 export function LimbPlacement({
   shoe,
+  pairPossible,
   side,
   change,
   manual,
@@ -120,6 +121,7 @@ export function LimbPlacement({
   mirror,
 }: {
   shoe: boolean;
+  pairPossible?: boolean;
   side: Foot;
   change: (s: Foot) => void;
   manual: boolean;
@@ -127,23 +129,39 @@ export function LimbPlacement({
   mirror: (on: boolean) => void;
 }) {
   const label = shoe ? "Foot placement" : "Hand placement";
+  const single = !manual && pairPossible === false;
+  const selected = single && shoe && duplicate ? "pair" : side;
   return (
     <>
       <h3 className="directionTitle">{label}</h3>
       <div className="fitEase limbPlacement" role="group" aria-label={label}>
-        {(["left", "right", "pair"] as const).map((s) => (
-          <Button
-            key={s}
-            size="sm"
-            aria-pressed={side === s}
-            variant="ghost"
-            onPress={() => change(s)}
-          >
-            {s === "pair" ? "Both" : s === "left" ? "Left" : "Right"}
-          </Button>
-        ))}
+        {(["left", "right", "pair"] as const).map((s) =>
+          single && !shoe && s === "pair" ? null : (
+            <Button
+              key={s}
+              size="sm"
+              aria-pressed={selected === s}
+              variant="ghost"
+              onPress={() => {
+                if (single && shoe) {
+                  mirror(s === "pair");
+                  if (s === "pair") return;
+                }
+                change(s);
+              }}
+            >
+              {s === "pair"
+                ? single
+                  ? "Mirror pair"
+                  : "Both"
+                : s === "left"
+                  ? "Left"
+                  : "Right"}
+            </Button>
+          ),
+        )}
       </div>
-      {shoe && !manual && side !== "pair" && (
+      {shoe && !manual && !single && side !== "pair" && (
         <Option
           checked={duplicate}
           label="Mirror to other foot"
@@ -152,13 +170,17 @@ export function LimbPlacement({
       )}
       {!manual && (
         <small className="areaHelp">
-          {!shoe
-            ? "Check the thumb and cuff. If the thumb points backward, try the other hand."
-            : side === "pair"
-              ? "Use Both for a file that contains the pair. The ankle follows the lower leg."
-              : duplicate
-                ? "Creates a separate editable layer for each foot."
-                : "Add another shoe separately for a different style on each foot."}
+          {single && shoe
+            ? duplicate
+              ? `Mirror the ${side} shoe to the other foot. Each shoe gets its own layer.`
+              : "One shoe detected. Choose its foot first, then Mirror pair to fit both feet."
+            : !shoe
+              ? "Check the thumb and cuff. If the thumb points backward, try the other hand."
+              : side === "pair"
+                ? "Use Both for a file that contains the pair. The ankle follows the lower leg."
+                : duplicate
+                  ? "Creates a separate editable layer for each foot."
+                  : "Add another shoe separately for a different style on each foot."}
         </small>
       )}
     </>

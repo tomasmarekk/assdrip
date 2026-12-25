@@ -902,6 +902,7 @@ export function Fitting({
         if (shoe) {
           if (Math.abs(id) >= 10) {
             const footSide = id > 0 ? "left" : "right";
+            if (item.pairPossible === false) mirrorShoe(false);
             foot(footSide);
             select(selectionFor(kind, footSide));
           }
@@ -1201,7 +1202,11 @@ export function Fitting({
           if (!manual) return;
           resetPose();
           showOptions(false);
-          if (!hasPreset) chooseKind(kind);
+          if (
+            !hasPreset ||
+            ((shoe || gloves) && side === "pair" && item.pairPossible === false)
+          )
+            chooseKind(kind);
           preferManual(false);
         }}
       >
@@ -1801,6 +1806,7 @@ export function Fitting({
                 {(shoe || gloves) && (
                   <LimbPlacement
                     shoe={shoe}
+                    pairPossible={item.pairPossible}
                     manual={manual}
                     side={side}
                     duplicate={duplicate}
