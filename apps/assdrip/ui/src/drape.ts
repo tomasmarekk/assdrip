@@ -1,5 +1,5 @@
-// A skirt wraps both thighs. A loose hem should mostly follow the pelvis
-// and be carried by a knee only where that knee actually touches the cloth.
+// A skirt wraps both thighs. A flared hem can swing from the pelvis,
+// while a closer cut needs support from the legs even in a quiet pose.
 // Identify the broad band of shared hip/thigh weights produced by dress.rs.
 // Require a front and a back across the middle so two trouser legs, narrow
 // straps and rigs without these joints keep their normal skinning.
@@ -48,6 +48,24 @@ export function skirtSupport(
   }
   if (maxX - minX < 0.35 || front - back < 0.2) return;
   const pelvis = hip * 16;
+  const thighs = [left * 16, right * 16];
+  const axes = [0, 1, 2, 4, 5, 6, 8, 9, 10];
+  const smooth = (fraction: number) => {
+    const t = Math.max(0, Math.min(1, fraction));
+    return t * t * (3 - 2 * t);
+  };
+  // Compare rotations in the same skinning palette. A whole-body turn
+  // must not open the hem. For two rotations the matrix distance is
+  // 2 sqrt(2) sin(angle / 2). Ease into full swing over roughly 19–41°.
+  function stride(pose: Float32Array) {
+    let distance = 0;
+    for (const thigh of thighs) {
+      let sum = 0;
+      for (const i of axes) sum += (pose[pelvis + i] - pose[thigh + i]) ** 2;
+      distance = Math.max(distance, sum);
+    }
+    return smooth((Math.sqrt(distance) - 0.47) / 0.52);
+  }
   const shift = new Float32Array(mask.length * 3);
   // Save the LBS pose. The shader needs the difference from that pose,
   // including stack offsets, while the solver uses the new support point.
@@ -55,7 +73,15 @@ export function skirtSupport(
     target: Float32Array,
     pose: Float32Array,
     stack?: ArrayLike<number>,
+    bodyHeight?: number,
   ) {
+    // Scale by wearer height. A hem spanning a third of the body height
+    // hugs the legs more closely than a full, flared skirt. Without a
+    // leg envelope, retain the original pose-only support.
+    const flare = bodyHeight
+      ? smooth(((maxX - minX) / bodyHeight - 0.34) / 0.1)
+      : 1;
+    const carry = flare === 1 ? 0.75 : 0.15 + 0.6 * flare;
     shift.set(target);
     for (const p of particles) {
       const f = amount[p / 3];
@@ -69,9 +95,12 @@ export function skirtSupport(
         const q = pelvis + j;
         const t =
           pose[q] * x + pose[q + 4] * y + pose[q + 8] * z + pose[q + 12];
-        target[p + j] += 0.75 * f * (t - target[p + j]);
+        target[p + j] += carry * f * (t - target[p + j]);
       }
     }
+    if (flare === 1) return 1;
+    const free = 0.18 + 0.82 * stride(pose);
+    return free + (1 - free) * flare;
   }
   return { pelvis, amount, shift, support };
 }
@@ -250,6 +279,7 @@ export function skirtContacts(
   return {
     build,
     drape,
+    height,
     bytes:
       inner.byteLength + outer.byteLength + 8 * (legs.length + hands.length),
   };

@@ -320,6 +320,33 @@ test("a loose skirt bridges a stride on seek, resets momentum and keeps the wais
   assert.ok(motion.result.every((x, i) => Math.abs(x - paused[i]) < 1e-6));
 });
 
+test("a closer skirt follows quiet legs without locking a broad hem or a stride", () => {
+  // Keep the body envelope away from the test band to measure the
+  // effect of leg motion independently of collision projection.
+  const surface = new Float32Array(24);
+  for (const [i, y] of [0, 1.75].entries())
+    surface.set([0, y, 0, 0, 0, 1, 0, 0, 0, 1, i, 0], i * 12);
+  const body = bodyContacts(surface, Float32Array.of(1, 1));
+  function offset(width, turn, stride) {
+    const { motion, pose } = wideHem({ width });
+    for (const k of [0, 16, 32]) {
+      const angle = turn + (k === 32 ? stride : 0);
+      pose[k] = pose[k + 10] = Math.cos(angle);
+      pose[k + 2] = -Math.sin(angle);
+      pose[k + 8] = Math.sin(angle);
+    }
+    body.poseBody(pose);
+    motion.advance(pose, 0, body);
+    assert.deepEqual([...motion.result.slice(12, 15)], [0, 0, 0]);
+    return Math.hypot(...motion.result.slice(0, 3));
+  }
+  const still = offset(0.52, 0, 0);
+  assert.ok(still > 0 && still < 0.005);
+  assert.ok(Math.abs(offset(0.52, 1, 0) - still) < 1e-6);
+  assert.ok(offset(0.85, 0, 0) > 0.03);
+  assert.ok(offset(0.52, 0, 0.8) > 0.01);
+});
+
 test("narrow strips, independent legs and unknown rigs keep the skinned pose on seek", () => {
   for (const options of [
     { width: 0.065 },

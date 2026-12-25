@@ -310,6 +310,7 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     poseBody,
     travelLimit,
     restId: Symbol(),
+    height: skirt.height,
     pushOut,
     support,
     envelope,
@@ -1227,8 +1228,9 @@ export function fabricMotion(
       sampled = body?.restId;
     }
     const drape = skirt && body?.envelope(pose, skirt.pelvis);
+    let hemFreedom = 1;
     if (skirt) {
-      skirt.support(target, pose, stack);
+      hemFreedom = skirt.support(target, pose, stack, body?.height);
       // On a direct seek there are no preceding substeps. Converge on
       // the new pose without carrying inertia over from a distant frame.
       const passes = initialized || !drape ? 1 : 3;
@@ -1249,7 +1251,10 @@ export function fabricMotion(
     if (seek) {
       anchor.set(target);
       initialized = true;
-      if (skirt) publish(skirt.shift);
+      if (skirt) {
+        blendHem(skirt.shift, hemFreedom);
+        publish(skirt.shift);
+      }
       if (skirt || !body || !grid) return;
     }
     // Bound catch-up work on dense scans. A slow frame must not cause
@@ -1372,10 +1377,21 @@ export function fabricMotion(
     }
     const display = grid ? spread : local;
     anchor.set(target);
-    if (skirt)
+    if (skirt) {
       for (const p of particles)
         for (let j = p; j < p + 3; j++) display[j] += skirt.shift[j];
+      blendHem(display, hemFreedom);
+    }
     publish(display, contactsPending);
+  }
+  // Blend only the skirt. A painted bow on the bodice and subsequent
+  // layer corrections must retain their own response.
+  function blendHem(display: Float32Array, freedom: number) {
+    if (!skirt || freedom === 1) return;
+    for (const p of particles) {
+      if (!skirt.amount[p / 3]) continue;
+      for (let j = p; j < p + 3; j++) display[j] *= freedom;
+    }
   }
   function publish(display: Float32Array, partial = false) {
     // A contact can move the two sides of a UV seam differently.
