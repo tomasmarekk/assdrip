@@ -3,7 +3,12 @@
 import assert from "node:assert/strict";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { bodyContacts, skinGuard, skinPoint } from "../src/movement.ts";
+import {
+  bodyContacts,
+  fabricMotion,
+  skinGuard,
+  skinPoint,
+} from "../src/movement.ts";
 import { layerClearance, layerGuard } from "../src/layer-guard.ts";
 import { motionRoom } from "../src/layer-room.ts";
 
@@ -17,6 +22,31 @@ const boneNames = JSON.parse(read("bones.json"));
 const width = 16 * boneNames.length;
 const stride = Number(process.env.ASSDRIP_QA_STRIDE ?? 1);
 assert.ok(Number.isSafeInteger(stride) && stride > 0 && width > 0);
+// A dynamic run must integrate every intervening frame. Each mask is
+// indexed by the original points, even when render corners are split.
+const fabric = existsSync(join(root, "fabric.json"))
+  ? JSON.parse(read("fabric.json"))
+  : undefined;
+if (fabric) {
+  assert.equal(stride, 1, "Dynamic motion requires every frame");
+  assert.equal(thickness, undefined, "Measure painted panels separately");
+  for (const clip of clips) {
+    const dt = fabric.seconds[clip];
+    assert.ok(Number.isFinite(dt) && dt > 0 && dt <= 0.1);
+  }
+  if ("gravity" in fabric)
+    assert.ok(
+      Number.isFinite(fabric.gravity) &&
+        fabric.gravity >= 0 &&
+        fabric.gravity <= 2,
+    );
+  if ("response" in fabric) {
+    for (const key of ["stiffness", "damping", "inertia"]) {
+      const value = fabric.response[key];
+      assert.ok(Number.isFinite(value) && value >= 0 && value <= 100);
+    }
+  }
+}
 
 function send(values) {
   const buffer = Buffer.from(
@@ -77,14 +107,20 @@ if (thickness) assert.equal(thickness.length, ids.length);
 for (const id of ids) {
   await send(Uint32Array.of(id));
   const item = await mesh(`item-${id}.bin`);
-  const guard = skinGuard(
-    item.verts,
-    item.table,
-    item.indices,
-    undefined,
-    boneNames,
-  );
-  const offset = guard?.result ?? new Float32Array(item.verts.length / 4);
+  const solver = fabric
+    ? fabricMotion(
+        item.verts,
+        item.table,
+        read(`fabric-${id}.bin`),
+        item.indices,
+        boneNames,
+      )
+    : undefined;
+  const guard = fabric
+    ? undefined
+    : skinGuard(item.verts, item.table, item.indices, undefined, boneNames);
+  const offset =
+    solver?.result ?? guard?.result ?? new Float32Array(item.verts.length / 4);
   let stack;
   if (thickness) {
     const points = new Float32Array(
@@ -97,7 +133,7 @@ for (const id of ids) {
       stack.set(points.subarray(start, start + 3), i);
     }
   }
-  models.push({ item, guard, offset, stack });
+  models.push({ item, solver, guard, offset, stack });
 }
 let rooms;
 if (thickness) {
@@ -134,6 +170,15 @@ for (const i of clips.keys()) {
     contacts.poseBody(pose);
     for (const model of models) {
       const { guard, offset, stack, protect, clearance, room } = model;
+      model.solver?.advance(
+        pose,
+        n === 0 ? 0 : fabric.seconds[clips[i]],
+        contacts,
+        undefined,
+        fabric.gravity ?? 1,
+        false,
+        fabric.response,
+      );
       guard?.advance(pose, contacts, room?.stack ?? stack, clearance);
       protect?.(pose);
       model.display = room?.render(pose, offset) ?? offset;
