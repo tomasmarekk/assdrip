@@ -824,6 +824,10 @@ fn outfit(
                 .then_some(offset)
         })
         .unwrap_or(0.);
+    // A long diagonal cloak can extend behind a detached glove. Only
+    // expand the cuff band for sleeves that hang close to both flanks.
+    let hanging_cuffs =
+        grounded && !head && points.iter().all(|v| v.y <= -cuff || v.x.abs() < 0.32);
     let gauntlets = if paired {
         ground::gauntlets(&points, &topology.components, profile)
     } else {
@@ -867,7 +871,7 @@ fn outfit(
             // rotating the skirt, belt or lower sleeves into each other.
             let cuff_band = if *y > -0.18 {
                 0.15
-            } else if grounded && !head && *y < -0.35 && arm.tube.length > 0.30 {
+            } else if hanging_cuffs && *y < -0.35 && arm.tube.length > 0.30 {
                 0.085 + 0.075 * ramp(0.19, 0.22, q.x)
             } else {
                 0.085
