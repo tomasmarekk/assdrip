@@ -159,7 +159,7 @@ pub(in crate::studio::pattern) fn fit(
     mesh: &Mesh,
     pattern: Pattern,
     stop: &AtomicBool,
-) -> Result<Option<Vec<DVec3>>> {
+) -> Result<Option<(Vec<DVec3>, f64)>> {
     let Some((lo, hi)) = bounds(mesh.positions.iter().copied()) else {
         return Ok(None);
     };
@@ -220,6 +220,51 @@ pub(in crate::studio::pattern) fn fit(
     Ok(None)
 }
 
+// A torso can lie several centimetres behind the character origin.
+// Sample the waist and upper chest away from the arms. Preserve the
+// existing loose drape when the nominal mid-plane is already accurate.
+struct Torso {
+    z: f64,
+    width: f64,
+    depth: f64,
+    pull: f64,
+}
+impl Torso {
+    fn new(points: &[DVec3], floor: f64, height: f64, fallback: f64) -> Self {
+        let normal = Self {
+            z: fallback * height,
+            width: 1.,
+            depth: 1.,
+            pull: 0.18,
+        };
+        let centre = |h: f64| {
+            bounds(points.iter().copied().filter(|v| {
+                ((v.y - floor) / height - h).abs() < 0.012 && v.x.abs() < 0.064 * height
+            }))
+        };
+        let (Some((a, b)), Some((c, d))) = (centre(0.62), centre(0.76)) else {
+            return normal;
+        };
+        let z = 0.25 * (a.z + b.z + c.z + d.z);
+        let breadth = (b.z - a.z + d.z - c.z) / (2. * height);
+        if (z - normal.z).abs() < 0.019 * height || !(0.07..0.23).contains(&breadth) {
+            return normal;
+        }
+        // Bound both multipliers. Keep the arm centre lines and length
+        // independent of thickness, then ease the wider panel to the body.
+        let scale = breadth / 0.115;
+        Self {
+            z,
+            width: scale.clamp(0.95, 1.08),
+            depth: scale.clamp(0.92, 1.15),
+            pull: 0.37,
+        }
+    }
+    fn map(&self, v: DVec3) -> DVec3 {
+        v * DVec3::new(self.width, 1., self.depth)
+    }
+}
+
 fn project(
     profile: &Profile,
     mesh: &Mesh,
@@ -227,7 +272,7 @@ fn project(
     sections: &Sections,
     (mut channels, arms): ([Channel; 2], Vec<bool>),
     stop: &AtomicBool,
-) -> Result<Option<Vec<DVec3>>> {
+) -> Result<Option<(Vec<DVec3>, f64)>> {
     let Some((bottom, top)) = bounds(profile.body.positions.iter().copied()) else {
         return Ok(None);
     };
@@ -254,10 +299,11 @@ fn project(
     };
     let chest_z = chest.mid.y * turn.z;
     let scale = height * (pattern.high - pattern.low + 0.035);
+    let torso = Torso::new(&profile.body.positions, bottom.y, height, 0.015);
     let pivot = DVec3::new(
         0.,
         bottom.y + height * (pattern.high + 0.04),
-        0.015 * height - chest_z * scale,
+        torso.z - chest_z * scale * torso.depth,
     );
     let shoulder = DVec3::new(0.23, -0.21, chest_z - 0.037);
     let [a, b] = channels;
@@ -274,9 +320,9 @@ fn project(
         let (limb, sign) = if q.x > 0. { (&right, 1.) } else { (&left, -1.) };
         let reflect = DVec3::new(sign, 1., 1.);
         let v = q * reflect;
-        result.push(limb.place(v, pivot + v * scale, arms.get(i).copied()) * reflect);
+        result.push(limb.place(v, pivot + torso.map(v * scale), arms.get(i).copied()) * reflect);
     }
-    Ok(Some(result))
+    Ok(Some((result, torso.pull)))
 }
 
 // Short cuffs can both end above the underarm. Their opening is tilted,
@@ -288,7 +334,7 @@ fn short(
     sections: &Sections,
     stop: &AtomicBool,
     align: bool,
-) -> Result<Option<Vec<DVec3>>> {
+) -> Result<Option<(Vec<DVec3>, f64)>> {
     let source = || {
         mesh.positions
             .iter()
@@ -375,11 +421,12 @@ fn short(
         DVec3::ONE
     };
     let center = chest.mid.y * turn.z;
+    let torso = Torso::new(&profile.body.positions, bottom.y, height, 0.010);
     let scale = (height * (pattern.high - pattern.low - 0.017)).clamp(0.30 * height, 0.44 * height);
     let pivot = DVec3::new(
         0.,
         bottom.y + height * (pattern.high + 0.015),
-        0.010 * height - center * scale,
+        torso.z - center * scale * torso.depth,
     );
     let shoulder = DVec3::new(0.215, -0.165, center - 0.035);
     let make = |tip: DVec3, sign: f64| {
@@ -406,9 +453,9 @@ fn short(
         let v = q * reflect;
         let weight = ramp(waist - 0.095, waist + 0.091, v.x) * ramp(-0.57, -0.31, v.y);
         let weight = weight.max(cuff.get(i).copied().unwrap_or(0.));
-        result.push((pivot + v * scale).lerp(limb.map(v), weight) * reflect);
+        result.push((pivot + torso.map(v * scale)).lerp(limb.map(v), weight) * reflect);
     }
-    Ok(Some(result))
+    Ok(Some((result, torso.pull)))
 }
 
 // Padded sleeves may overlap the side seams in every horizontal slice.
@@ -591,6 +638,26 @@ fn hems(
 mod tests {
     use super::*;
     use ad_domain::{Face, VertexId};
+
+    #[test]
+    fn chest_centre_follows_the_wearer_without_scaling_length_or_following_arms() {
+        let mut points = vec![];
+        for h in [0.62, 0.76] {
+            for z in [-0.07, 0.07] {
+                points.push(DVec3::new(0., 2. * h, 2. * z));
+                points.push(DVec3::new(0.45, 2. * h, 0.70));
+            }
+        }
+        let default = Torso::new(&points, 0., 2., 0.015);
+        assert_eq!(default.map(DVec3::ONE), DVec3::ONE);
+        for p in &mut points {
+            p.z -= 0.075;
+        }
+        let shifted = Torso::new(&points, 0., 2., 0.015);
+        assert!((shifted.z + 0.075).abs() < 1e-10);
+        assert_eq!(shifted.map(DVec3::ONE), DVec3::new(1.08, 1., 1.15));
+        assert_eq!(Torso::new(&points[..4], 0., 2., 0.015).z, 0.03);
+    }
 
     #[test]
     fn bending_a_vertical_sleeve_does_not_scale_the_cuff_with_the_arm_length() {

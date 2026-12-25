@@ -586,11 +586,11 @@ fn cuff_trial(
     stop: &AtomicBool,
 ) -> Result<Option<Vec<DVec3>>> {
     let alternative = if pattern.cut == Cut::Upper {
-        extended_top(profile, mesh, pattern, stop)?
+        extended_top(profile, mesh, pattern, stop)?.map(|p| (p, 0.37))
     } else {
         arms::hanging::fit(profile, mesh, pattern, stop)?
     };
-    let Some(mut trial) = alternative else {
+    let Some((mut trial, pull)) = alternative else {
         return Ok(None);
     };
     contour::strain::limit(mesh, &mut trial, stop)?;
@@ -603,11 +603,7 @@ fn cuff_trial(
             torso: None,
             locked: &[],
             gap: gap.max(0.007),
-            pull: if pattern.cut == Cut::Upper {
-                0.37
-            } else {
-                0.18
-            },
+            pull,
         },
         stop,
     )?;
