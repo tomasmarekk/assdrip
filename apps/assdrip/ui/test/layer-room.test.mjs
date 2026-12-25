@@ -404,8 +404,13 @@ test("the middle layer keeps a moving shirt under the vest across a seek", () =>
   const pressed = step(0.014, 0.016);
   const [shirt, vest, coat] = pressed;
   assert.ok(vest > shirt + 0.001 && coat > vest + 0.001);
+  // With a larger contact, the shirt reaches the middle panel only
+  // after its own correction has settled. Recheck that displayed pose.
+  const loaded = step(0.014, 0.019);
+  assert.ok(loaded[1] > loaded[0] + 0.0005 && loaded[2] > loaded[1] + 0.001);
   assert.deepEqual(step(0, 0), rest);
   assert.deepEqual(step(0.014, 0.016), pressed);
+  assert.deepEqual(step(0.014, 0.019), loaded);
 });
 
 test("a loaded long edge responds to a narrow skin ridge between vertices without moving the pin", () => {
@@ -436,4 +441,76 @@ test("a loaded long edge responds to a narrow skin ridge between vertices withou
   assert.ok(lift > 0.002 && lift < 0.008);
   assert.ok(offset[3] - offset[0] < 0.005);
   assert.deepEqual(offset.slice(6, 9), new Float32Array(3));
+});
+
+test("the centre of a moving shell catches a ridge clear of its corners and edges", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.03, -0.02, 0.03], 0);
+  cloth.verts.set([0.03, -0.02, 0.03], 12);
+  cloth.verts.set([0, 0.04, 0.03], 24);
+  cloth.movement.mask.fill(0, 3);
+  const offset = cloth.movement.result;
+  const start = {};
+  const settle = layerPressure(
+    [cloth],
+    new Map(),
+    new Map([[cloth.verts, start]]),
+  );
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  function lift(z) {
+    offset[2] = offset[5] = offset[8] = z;
+    start.before = offset.slice();
+    settle(pose, {
+      support(world, p) {
+        if (Math.hypot(world[p], world[p + 1]) < 0.003)
+          world[p + 2] = Math.max(0.046, world[p + 2]);
+      },
+    });
+    assert.equal(offset[2], offset[5]);
+    assert.equal(offset[2], offset[8]);
+    return offset[2];
+  }
+  const raised = lift(0.012);
+  assert.ok(raised > 0.014 && raised < 0.016);
+  assert.equal(lift(0), 0);
+  assert.equal(lift(0.012), raised);
+});
+
+test("a lifted trim just past perpendicular recovers its winding without dropping through the skin", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.02, 0, 0.03], 0);
+  cloth.verts.set([0.02, 0, 0.03], 12);
+  cloth.verts.set([0, 0.0001, 0.03], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[2] = 88;
+  const offset = cloth.movement.result;
+  offset[7] = -0.000115;
+  offset[8] = 0.0002;
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  layerPressure([cloth], new Map())(pose, { support() {} });
+  assert.ok(0.0001 + offset[7] > 0 && offset[8] > 0.00019);
+  assert.deepEqual(offset.slice(0, 6), new Float32Array(6));
+});
+
+test("conflicting area corrections cannot push a rolled hem through its supported edge", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 4, 3, 2, 4);
+  cloth.verts.set([-0.02, 0.0001, 0.03], 0);
+  cloth.verts.set([0.02, 0.0001, 0.03], 12);
+  cloth.verts.set([-0.02, 0, 0.03], 24);
+  cloth.verts.set([0.02, 0, 0.03], 36);
+  cloth.verts.set([0, 0.001, 0.03], 48);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[4] = 88;
+  const offset = cloth.movement.result;
+  // The skin has tucked the tip between two fixed edges 0.1 mm apart.
+  // Restoring 13% of the lower face alone would cross the upper edge.
+  offset[13] = -0.00099;
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  layerPressure([cloth], new Map())(pose, { support() {} });
+  const y = cloth.verts[49] + offset[13];
+  assert.ok(y > 0 && y < cloth.verts[1]);
+  assert.deepEqual(offset.slice(0, 12), new Float32Array(12));
 });

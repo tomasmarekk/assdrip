@@ -6,6 +6,7 @@ import {
 } from "./movement.ts";
 import { Vector3 } from "three";
 import type { LayerStart } from "./layer-guard.ts";
+import { panelClearance } from "./layer-clearance.ts";
 import { closingPanels } from "./layer-closing.ts";
 
 type Skin = Pick<ReturnType<typeof bodyContacts>, "support">;
@@ -54,7 +55,17 @@ function strainLimit(
   const narrow = order.findIndex((i) => length[i] < 0.012 ** 2);
   const limits = new Float32Array(order.length);
   const mid = new Float32Array(3);
-  return (world: Float32Array, delta: Float32Array, body: Skin) => {
+  return (
+    world: Float32Array,
+    delta: Float32Array,
+    body: Skin,
+    recheck = false,
+  ) => {
+    // A second pass after the lining has settled should only soften
+    // severe residual stretch. Reapplying skin lift here would count
+    // pressure at the same long edge twice.
+    const high = recheck ? 1.15 : 1.04,
+      low = recheck ? 0.85 : 0.96;
     // The posed lengths stay fixed throughout the projection. Reuse
     // them on every sweep, particularly around short triangulated hems.
     for (let j = 0; j < pairs.length; j += 2) {
@@ -81,11 +92,12 @@ function strainLimit(
         y = world[u + 1] - world[v + 1] + delta[a + 1] - delta[b + 1],
         z = world[u + 2] - world[v + 2] + delta[a + 2] - delta[b + 2];
       const sq = x * x + y * y + z * z;
-      if (sq < 1e-12 || (sq < 1.04 ** 2 * rest && sq > 0.96 ** 2 * rest))
+      if (sq < 1e-12 || (sq < high ** 2 * rest && sq > low ** 2 * rest))
         continue;
-      const ratio = sq > rest ? 1.04 : 0.96;
+      const ratio = sq > rest ? high : low;
       const k =
         (1 - ratio * Math.sqrt(rest / sq)) *
+        (recheck ? 0.5 : 1) *
         (mask[a / 3] && mask[b / 3] ? 0.25 : 0.5);
       if (mask[a / 3]) {
         delta[a] -= k * x;
@@ -101,6 +113,7 @@ function strainLimit(
       // A stretched edge can cut through a sleeve or collar even when
       // both endpoints cleared the skin. Recheck only long, moving edges.
       // The order is fixed at bind time, independent of previous frames.
+      if (recheck) continue;
       const long = limits[j >> 1] / (0.13 * 0.025) ** 2;
       if (long <= 1 || j >= 2 * 4096) continue;
       const travel =
@@ -186,7 +199,7 @@ function faces(layer: FabricLayer, mask: Uint8Array, raw: Float32Array) {
   const u = new Vector3(),
     v = new Vector3(),
     w = new Vector3();
-  return (world: Float32Array, delta: Float32Array) => {
+  return (world: Float32Array, delta: Float32Array, final = false) => {
     if (!indices) return false;
     let changed = false;
     for (let f = 0; f < indices.length; f += 3) {
@@ -207,10 +220,11 @@ function faces(layer: FabricLayer, mask: Uint8Array, raw: Float32Array) {
       m.crossVectors(b, c);
       let area = n.dot(m);
       let target = 0.6;
+      if (final && area > 0) continue;
       if (area > 0.25 * n.lengthSq()) {
         // A tight skin correction can already have tilted a sliver.
-        // Check the original skinned normal as well, but do not force
-        // a crease back through the protected skin to undo an old flip.
+        // Allow a mild turn past perpendicular to recover, but do
+        // not force a deeply folded crease back through the skin.
         u.fromArray(raw, i);
         v.fromArray(raw, j).sub(u);
         w.fromArray(raw, k).sub(u);
@@ -220,7 +234,7 @@ function faces(layer: FabricLayer, mask: Uint8Array, raw: Float32Array) {
         area = u.dot(m);
         if (
           area > 0.05 * size ||
-          u.dot(n) < 0.1 * Math.sqrt(size * n.lengthSq())
+          u.dot(n) < -0.25 * Math.sqrt(size * n.lengthSq())
         )
           continue;
         n.copy(u);
@@ -252,6 +266,7 @@ function panel(
   raw: Float32Array,
   closing: Float32Array,
   coversMiddle: boolean,
+  pressure?: () => Float32Array | undefined,
   start?: LayerStart,
 ) {
   const { verts, table, stack } = layer;
@@ -318,6 +333,60 @@ function panel(
     }
   }
 
+  // The centre of a large triangle can cut through a bent arm even
+  // when its edges clear the skin. Recheck moving faces on the cover,
+  // feathering at both thresholds to avoid a step between poses.
+  function supportFaces(
+    triangles: Uint32Array,
+    shape: Float32Array,
+    body: Skin,
+  ) {
+    // A shell over a single lining already has room to slide. Reserve
+    // this extra support for larger deflections there.
+    const travel = 3 * (room || coversMiddle ? 0.003 : 0.008) ** 2;
+    const span = 2 * 0.025 ** 2;
+    for (let f = 0; f < triangles.length && f < 3 * 8000; f += 3) {
+      const i = triangles[f] * 3,
+        j = triangles[f + 1] * 3,
+        k = triangles[f + 2] * 3;
+      const u = verts[i * 4 + 10] * 3,
+        v = verts[j * 4 + 10] * 3,
+        w = verts[k * 4 + 10] * 3;
+      let size = 0,
+        moved = 0;
+      for (let d = 0; d < 3; d++) {
+        const x = shape[i + d] + delta[u + d],
+          y = shape[j + d] + delta[v + d],
+          z = shape[k + d] + delta[w + d];
+        size += (x - y) ** 2 + (x - z) ** 2 + (y - z) ** 2;
+        moved +=
+          (x - raw[i + d]) ** 2 + (y - raw[j + d]) ** 2 + (z - raw[k + d]) ** 2;
+        point[d] = (x + y + z) / 3;
+      }
+      if (size < span || moved < travel) continue;
+      const x = point[0],
+        y = point[1],
+        z = point[2];
+      body.support(point, 0, 0.005, true);
+      const dx = point[0] - x,
+        dy = point[1] - y,
+        dz = point[2] - z;
+      const sq = dx * dx + dy * dy + dz * dz;
+      if (sq < 1e-10) continue;
+      const t =
+        Math.min(0.7, 0.004 / Math.sqrt(sq)) *
+        Math.min(1, size / span - 1, moved / travel - 1);
+      for (let e = 0; e < 3; e++) {
+        const idx = verts[12 * triangles[f + e] + 10];
+        if (mask[idx]) {
+          delta[3 * idx] += t * dx;
+          delta[3 * idx + 1] += t * dy;
+          delta[3 * idx + 2] += t * dz;
+        }
+      }
+    }
+  }
+
   function solve(pose: Float32Array, body: Skin) {
     const reference = start?.before ?? offset;
     if (start) start.before = undefined;
@@ -377,12 +446,12 @@ function panel(
         length > reserve * reserve ? reserve / Math.sqrt(length) : 1;
       // The innermost lining has less space to give up than a middle
       // panel. Fade the new pressure as its fitted skin gap runs out.
-      // A middle lining cannot yield as much as the only lining in a
-      // two-piece stack. Let its shell take more of the closing motion.
+      // A middle lining must also clear the layer under it. Where it
+      // cannot retreat, let the shell take up the remaining pressure.
       const share = room
         ? (start ? 1 : 0.5) * Math.min(1, reserve / 0.02)
         : coversMiddle
-          ? 1.25
+          ? 1.75
           : 1;
       for (let d = 0; d < 3; d++) {
         delta[p + d] = smooth[p + d] * scale + share * closing[i + d];
@@ -411,8 +480,8 @@ function panel(
     }
     // Include the guard's displacement in this same strain solve. Using
     // the already lifted shell as the reference would preserve creases
-    // and inversions from an individual contact. Keep the world snapshot
-    // for other layers intact, and consume only this pose's baseline.
+    // and inversions from an individual contact. Consume only this
+    // pose's baseline and publish the result to the next outer layer.
     const shape = reference === offset ? world : original;
     if (reference !== offset) {
       for (const p of ids) {
@@ -423,11 +492,60 @@ function panel(
       for (let i = 0; i < world.length; i++)
         shape[i] = world[i] - (offset[i] - reference[i]);
     }
+    if (start && layer.indices) supportFaces(layer.indices, shape, body);
+    commit(reference, shape, body);
+    // Only move the covering piece. Its lining has just settled and
+    // remains fixed for the rest of the frame. Include this extra lift
+    // in the original total travel, strain and face checks.
+    if (!pressure || reference === offset) return;
+    const extra = pressure();
+    if (!extra) return;
+    let peak = 0;
+    for (const p of ids) {
+      const i = rep[p / 3] * 3;
+      peak = Math.max(
+        peak,
+        extra[i] ** 2 + extra[i + 1] ** 2 + extra[i + 2] ** 2,
+      );
+      for (let d = 0; d < 3; d++)
+        delta[p + d] = offset[i + d] - reference[i + d] + extra[i + d];
+    }
+    // A grazing contact must not re-tension the whole panel. Engage
+    // the second solve gradually over the next two millimetres.
+    if (peak <= 0.001 ** 2) return;
+    commit(
+      reference,
+      shape,
+      body,
+      Math.min(1, (Math.sqrt(peak) - 0.001) / 0.002),
+    );
+  }
+
+  function commit(
+    reference: Float32Array,
+    shape: Float32Array,
+    body: Skin,
+    load = 0,
+  ) {
     capChanges(reference);
-    limit(shape, delta, body);
+    limit(shape, delta, body, load > 0);
+    if (load > 0 && load < 1)
+      for (const p of ids) {
+        const i = rep[p / 3] * 3;
+        for (let d = 0; d < 3; d++) {
+          const previous = offset[i + d] - reference[i + d];
+          delta[p + d] = previous + (delta[p + d] - previous) * load;
+        }
+      }
     for (let pass = 0; pass < 8; pass++) {
       capChanges(reference);
       if (!protect(shape, delta)) break;
+      // On adjacent slivers the skinned and supported normals may be
+      // incompatible. Only an inversion takes priority on the last pass.
+      if (pass === 7) {
+        capChanges(reference);
+        protect(shape, delta, true);
+      }
     }
     for (let i = 0; i < offset.length; i += 3) {
       const id = verts[4 * i + 10];
@@ -442,14 +560,20 @@ function panel(
       offset[i] = x * t;
       offset[i + 1] = y * t;
       offset[i + 2] = z * t;
+      if (pressure) {
+        world[i] = raw[i] + offset[i];
+        world[i + 1] = raw[i + 1] + offset[i + 1];
+        world[i + 2] = raw[i + 2] + offset[i + 2];
+      }
     }
   }
   return { sample, solve };
 }
 
 // All offsets refer to the current frame. The first pass takes an
-// immutable snapshot, so solving a lining cannot depend on the update
-// order of its shell or on the previous frame before a seek.
+// immutable snapshot of the closing pressure. Each lining first sees
+// the uncorrected shell. Shells then follow already settled inner layers,
+// independent of the previous frame or seek direction.
 export function layerPressure(
   layers: readonly FabricLayer[],
   rooms: ReadonlyMap<Float32Array, Room>,
@@ -460,6 +584,7 @@ export function layerPressure(
   );
   const raw = new Float32Array(world.length);
   const closing = closingPanels(layers, world, raw);
+  const clearance = starts?.size ? panelClearance(layers, world) : undefined;
   let start = 0;
   const panels = layers.map((layer, index) => {
     const end = start + layer.verts.length / 4;
@@ -471,6 +596,7 @@ export function layerPressure(
       raw.subarray(start, end),
       closing.motion.subarray(start, end),
       index > 1 && rooms.has(layers[index - 1].verts),
+      clearance?.[index],
       starts?.get(layer.verts),
     );
     start = end;
