@@ -270,6 +270,79 @@ pub(super) fn proper(hand: &HandFrame) -> DMat3 {
     DMat3::from_cols(x, y, x.cross(y))
 }
 
+fn best_row(
+    samples: &[DVec3],
+    adjacent: &[Vec<usize>],
+    axis: DVec3,
+    stop: &AtomicBool,
+) -> Result<Option<Row>> {
+    let mut best: Option<Row> = None;
+
+    for dir in [Some(axis), principal(samples)].into_iter().flatten() {
+        for along in [dir, -dir] {
+            let lo = samples
+                .iter()
+                .map(|v| v.dot(along))
+                .reduce(f64::min)
+                .unwrap();
+            let span = samples
+                .iter()
+                .map(|v| v.dot(along))
+                .reduce(f64::max)
+                .unwrap()
+                - lo;
+            for i in 0..10 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+                if let Some(row) = section(
+                    samples,
+                    adjacent,
+                    along,
+                    lo + span * (0.84 - 0.035 * i as f64),
+                    span,
+                ) && best.as_ref().is_none_or(|old| row.score > old.score)
+                {
+                    best = Some(row);
+                }
+            }
+        }
+    }
+
+    Ok(best)
+}
+
+// A four-finger row and a distinct thumb lobe identify a hand. Signed
+// palm depth distinguishes a left glove from a right glove in its own
+// local frame, even when both were exported at unrelated rotations.
+pub(super) fn palm_depth(samples: &[DVec3], adjacent: &[Vec<usize>], axis: DVec3) -> Option<f64> {
+    let row = best_row(samples, adjacent, axis, &AtomicBool::new(false)).ok()??;
+    if row.score < 0.15 {
+        return None;
+    }
+    let wrist = center(samples.iter().copied().filter(|v| v.dot(row.along) < -0.25));
+    let end = row.digits.iter().map(|d| d.tip).sum::<DVec3>() * 0.25;
+    let base = row.digits.iter().map(|d| d.base).sum::<DVec3>() * 0.25;
+    let y = (wrist - end).try_normalize()?;
+    let z = row.across.cross(y).try_normalize()?;
+    let x = y.cross(z);
+    let pose = DMat3::from_cols(x, y, z).transpose();
+    let palm = || {
+        samples
+            .iter()
+            .map(|v| pose * (*v - base))
+            .filter(|q| (0.0..0.44).contains(&q.y))
+    };
+    let (a, b) = bounds(palm());
+    if !(0.035..0.32).contains(&(b.x + a.x)) {
+        return None;
+    }
+    let thumb = center(palm().filter(|q| q.x > b.x - 0.045));
+    let bend = (end - base).dot(z);
+    if !thumb.is_finite() || bend * thumb.z < -0.0005 {
+        return None;
+    }
+    Some(thumb.z)
+}
+
 fn orient(
     profile: &Profile,
     mesh: &Mesh,
@@ -333,36 +406,12 @@ fn orient(
                 }
             }
         }
-        let mut best: Option<Row> = None;
-        let axis = DVec3::AXES[(b - a).max_position()];
-        for dir in [Some(axis), principal(&samples)].into_iter().flatten() {
-            for along in [dir, -dir] {
-                let lo = samples
-                    .iter()
-                    .map(|v| v.dot(along))
-                    .reduce(f64::min)
-                    .unwrap();
-                let span = samples
-                    .iter()
-                    .map(|v| v.dot(along))
-                    .reduce(f64::max)
-                    .unwrap()
-                    - lo;
-                for i in 0..10 {
-                    ad_geometry::check(stop).map_err(author::failure)?;
-                    if let Some(row) = section(
-                        &samples,
-                        &adjacent,
-                        along,
-                        lo + span * (0.84 - 0.035 * i as f64),
-                        span,
-                    ) && best.as_ref().is_none_or(|old| row.score > old.score)
-                    {
-                        best = Some(row);
-                    }
-                }
-            }
-        }
+        let best = best_row(
+            &samples,
+            &adjacent,
+            DVec3::AXES[(b - a).max_position()],
+            stop,
+        )?;
         let Some(fit) = best.and_then(|row| Registration::new(profile, &hand, left, &samples, row))
         else {
             continue;
@@ -475,6 +524,13 @@ pub(in crate::studio::accessory) fn settle_shell(
             if depth(&trial)? <= depth(points)? {
                 points.copy_from_slice(&trial);
                 if registered_pair {
+                    if let Some(padded) =
+                        reserve::finger_clearance(profile, mesh, sides, points, stop)?
+                        && scan(&padded, stop).map_err(author::failure)?.len() <= after
+                        && depth(&padded)? <= depth(points)?
+                    {
+                        points.copy_from_slice(&padded);
+                    }
                     return Ok(ShellFit::FingerRow);
                 }
                 seated = reference;
@@ -496,13 +552,12 @@ pub(in crate::studio::accessory) fn settle_shell(
             matched = ShellFit::Unmatched;
         } else if let Some(candidate) = coverage::fit(profile, mesh, left, points, stop)? {
             points.copy_from_slice(&candidate);
-        } else {
-            return Ok(matched);
         }
         if wrong_side(profile, points, kind) {
             matched = ShellFit::OppositeHand;
         }
     }
+    reserve::finish(profile, mesh, sides, points, stop)?;
     Ok(matched)
 }
 

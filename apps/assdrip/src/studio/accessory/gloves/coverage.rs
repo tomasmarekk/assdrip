@@ -9,6 +9,7 @@ fn alignment(
     current: &[DVec3],
     skin: &[DVec3],
     sign: f64,
+    detailed: bool,
     stop: &AtomicBool,
 ) -> Result<Option<(DMat3, DVec3)>> {
     let Some(axis) = landmarks::principal(samples) else {
@@ -106,7 +107,14 @@ fn alignment(
     let Some((mut turn, mut shift)) = result else {
         return Ok(None);
     };
-    for step in [0.09, 0.045, 0.0225] {
+    // Refine in smaller increments before accepting either end as
+    // the cuff. A tilted row can be missed by a single broad rotation.
+    let steps: &[f64] = if detailed {
+        &[0.09, 0.06, 0.045, 0.0225, 0.015, 0.0075]
+    } else {
+        &[0.09, 0.045, 0.0225]
+    };
+    for &step in steps {
         ad_geometry::check(stop).map_err(author::failure)?;
         for axis in DVec3::AXES {
             let (base, t) = (turn, shift);
@@ -203,36 +211,55 @@ pub(super) fn fit(
     if skin.len() < 32 {
         return Ok(None);
     }
-    let Some((turn, shift)) = alignment(&coarse, &old, &skin, if left { 1. } else { -1. }, stop)?
-    else {
-        return Ok(None);
-    };
-    let mut seated = Vec::with_capacity(points.len());
-    for (i, &p) in points.iter().enumerate() {
-        if i % 1024 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
+    // Preserve a successful coarse registration. Retry a rejected one
+    // with an intermediate turn and finer adjustments at the cuff.
+    for detailed in [false, true] {
+        let Some((turn, shift)) = alignment(
+            &coarse,
+            &old,
+            &skin,
+            if left { 1. } else { -1. },
+            detailed,
+            stop,
+        )?
+        else {
+            continue;
+        };
+        let mut seated = Vec::with_capacity(points.len());
+        for (i, &p) in points.iter().enumerate() {
+            if i % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            seated.push(hand.root + frame * (turn * source(p) + shift) * hand.length);
         }
-        seated.push(hand.root + frame * (turn * source(p) + shift) * hand.length);
+        let surface = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+        let mut scan = surface.track_crossings(mesh);
+        let before = scan(current, stop).map_err(author::failure)?.len();
+        if before == 0 {
+            continue;
+        }
+        let Some(Pressure { mut trial, samples }) =
+            hand_pressure(&surface, &seated, Projection::Lift, false, stop)?
+        else {
+            continue;
+        };
+        bound_correction(&seated, &mesh.faces, &mut trial, stop)?;
+        if !detailed && scan(&trial, stop).map_err(author::failure)?.len() >= before {
+            continue;
+        }
+        // Compare completed candidates after the same contact pass that
+        // produced the existing fit, including triangle interiors.
+        release::finish(&profile.body, mesh, &seated, &mut trial, stop)?;
+        if scan(&trial, stop).map_err(author::failure)?.len() >= before {
+            continue;
+        }
+        let (n, d) = depth(&surface, current, &samples, stop)?;
+        let (m, e) = depth(&surface, &trial, &samples, stop)?;
+        if m <= n && e <= d {
+            return Ok(Some(trial));
+        }
     }
-    let surface = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
-    let mut scan = surface.track_crossings(mesh);
-    let before = scan(current, stop).map_err(author::failure)?.len();
-    if before == 0 {
-        return Ok(None);
-    }
-    let Some(Pressure { mut trial, samples }) =
-        hand_pressure(&surface, &seated, Projection::Lift, false, stop)?
-    else {
-        return Ok(None);
-    };
-    bound_correction(&seated, &mesh.faces, &mut trial, stop)?;
-    if scan(&trial, stop).map_err(author::failure)?.len() >= before {
-        return Ok(None);
-    }
-    release::finish(&profile.body, mesh, &seated, &mut trial, stop)?;
-    let (n, d) = depth(&surface, current, &samples, stop)?;
-    let (m, e) = depth(&surface, &trial, &samples, stop)?;
-    Ok((m <= n && e <= d).then_some(trial))
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -253,10 +280,22 @@ mod tests {
             .iter()
             .map(|p| DMat3::from_rotation_x(0.6) * *p * 0.6)
             .collect::<Vec<_>>();
-        let (turn, _) = alignment(&tilted, &tilted, &cloud, 1., &stop)?.unwrap();
-        assert!(turn.determinant() > 0.);
-        assert!(alignment(&tilted, &cloud, &cloud, 1., &stop)?.is_none());
-        assert!(alignment(&tilted, &tilted, &cloud, 1., &AtomicBool::new(true)).is_err());
+        for detailed in [false, true] {
+            let (turn, _) = alignment(&tilted, &tilted, &cloud, 1., detailed, &stop)?.unwrap();
+            assert!(turn.determinant() > 0.);
+            assert!(alignment(&tilted, &cloud, &cloud, 1., detailed, &stop)?.is_none());
+            assert!(
+                alignment(
+                    &tilted,
+                    &tilted,
+                    &cloud,
+                    1.,
+                    detailed,
+                    &AtomicBool::new(true)
+                )
+                .is_err()
+            );
+        }
         Ok(())
     }
 }

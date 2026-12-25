@@ -12,6 +12,12 @@ fn side(name: &str) -> Option<bool> {
 }
 
 pub(in crate::studio::accessory) fn named_pair(mesh: &Mesh, parts: &[Part]) -> Option<Vec<bool>> {
+    if let [part] = parts
+        && side(&part.name).is_none()
+        && part.faces == (0..mesh.faces.len())
+    {
+        return islands::split(mesh);
+    }
     if parts.len() < 2 {
         return None;
     }
