@@ -109,6 +109,47 @@ fn upright(cut: Cut, size: DVec3) -> DMat3 {
     DMat3::IDENTITY
 }
 
+// On a thick waistcoat the torso depth can approach its width. A broad
+// hem and a repeated strip of fasteners down the front distinguish a
+// baked Z-up export from a short Y-up top facing sideways. Require the
+// same vote across the chest and waist, not just one badge or buckle.
+fn waistcoat_axis(size: DVec3, center: DVec3, points: &[DVec3]) -> Option<DMat3> {
+    if !(1.12..1.32).contains(&(size.x / size.y)) || !(1.12..2.1).contains(&(size.z / size.x)) {
+        return None;
+    }
+    let mut front = [[0usize; 4]; 2];
+    let mut width = [0_f64; 2];
+    for &p in points {
+        let q = (p - center) / size;
+        if q.z.abs() >= 0.3 {
+            let side = usize::from(q.z > 0.);
+            width[side] = width[side].max(q.x.abs());
+        }
+        if q.x.abs() < 0.22 && q.y.abs() > 0.2 && q.z.abs() < 0.36 {
+            let band = (((q.z + 0.36) / 0.18) as usize).min(3);
+            front[usize::from(q.y > 0.)][band] += 1;
+        }
+    }
+    if width[0] < 0.45 || width[1] < 0.30 || width[0] < width[1] + 0.035 {
+        return None;
+    }
+    for (i, face) in front.iter().enumerate() {
+        let votes = face
+            .iter()
+            .zip(front[1 - i])
+            .filter(|&(&n, other)| n >= 24 && n >= 3 * other)
+            .count();
+        if votes >= 3 {
+            return Some(if i == 1 {
+                DMat3::from_cols(-DVec3::X, DVec3::Z, DVec3::Y)
+            } else {
+                DMat3::from_cols(DVec3::X, -DVec3::Z, DVec3::Y)
+            });
+        }
+    }
+    None
+}
+
 // Axis lengths alone cannot distinguish +Z-up from -Z-up. A rotated
 // export can have either sign. Look for an empty channel between the legs,
 // or for two cuffs descending away from the shoulders. Use extents instead
@@ -116,6 +157,11 @@ fn upright(cut: Cut, size: DVec3) -> DMat3 {
 fn orient(cut: Cut, lo: DVec3, hi: DVec3, points: &[DVec3]) -> DMat3 {
     let up = upright(cut, hi - lo);
     if up == DMat3::IDENTITY {
+        if cut == Cut::Upper
+            && let Some(axis) = waistcoat_axis(hi - lo, (lo + hi) * 0.5, points)
+        {
+            return axis;
+        }
         return up;
     }
     let span = (up * (hi - lo)).abs();
@@ -1170,6 +1216,37 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn thick_z_up_waistcoat_uses_a_continuous_front_and_preserves_winding() {
+        for sign in [-1., 1.] {
+            let size = DVec3::new(0.42, 0.34, 0.56);
+            let center = DVec3::new(-1., 0.4, 0.27);
+            let mut points = vec![];
+            for x in [-1., 1.] {
+                for y in [-0.5, 0.5] {
+                    points.push(center + size * DVec3::new(0.50 * x, y, -0.5));
+                    points.push(center + size * DVec3::new(0.38 * x, y, 0.5));
+                }
+            }
+            let axis = |points: &[DVec3]| {
+                orient(Cut::Upper, center - size * 0.5, center + size * 0.5, points)
+            };
+            for z in [-0.25, -0.08, 0.1, 0.28] {
+                for i in 0..64 {
+                    let x = i as f64 / 640. - 0.05;
+                    points.push(center + size * DVec3::new(x, sign * 0.4, z));
+                }
+                if z == -0.25 {
+                    assert_eq!(axis(&points), DMat3::IDENTITY);
+                }
+            }
+            let up = axis(&points);
+            assert_eq!(up * DVec3::Z, DVec3::Y);
+            assert_eq!(up * (DVec3::Y * sign), DVec3::Z);
+            assert_eq!(up.determinant(), 1.);
+        }
+    }
 
     #[test]
     fn baked_up_axes_are_rotated_without_mirroring_or_stretching() {
