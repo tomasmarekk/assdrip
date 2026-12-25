@@ -5,6 +5,7 @@ use ad_domain::Mesh;
 use glam::{DMat3, DVec2, DVec3};
 
 mod arms;
+mod retention;
 
 const STEPS: usize = 120;
 type Row = Vec<DVec2>;
@@ -1157,6 +1158,9 @@ impl Pattern {
             contour::strain::limit(mesh, &mut points, stop)?;
             contour::conform(profile, mesh, &mut points, target, stop)?;
             contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+            if retention::automatic(self) {
+                retention::compare(self, profile, mesh, gap, &mut points, stop)?;
+            }
         }
         contour::reposition(profile, mesh, &mut points, placement, stop)?;
         Ok(points)
