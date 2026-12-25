@@ -679,7 +679,8 @@ pub(super) fn motions(
     fs::File::create_new(root.join(&script))?.write_all(include_bytes!("motions.py"))?;
     let progress = root.join(format!("{stem}.progress"));
     execute_with_progress(&engine, &project, &script, stop, || {
-        if let Ok(status) = read_metadata(&progress)
+        if !paths.is_empty()
+            && let Ok(status) = read_metadata(&progress)
             && let Some(index) = status["index"].as_u64()
             && let Some(label) = status["label"].as_str()
             && index < paths.len() as u64
@@ -717,6 +718,47 @@ pub(super) fn motions(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "Needs an isolated studio, local body and UE 5.9 template animations"]
+    fn import_stock_motion() -> Result<()> {
+        let env = |name| std::env::var(name).map_err(invalid);
+        let home = PathBuf::from(env("ASSDRIP_QA_ISOLATED_HOME")?).canonicalize()?;
+        let library = catalog::library()?;
+        assert_eq!(library.canonicalize()?, home.join("Bodies"));
+        let hash = env("ASSDRIP_QA_HASH")?;
+        let card = catalog::list(&library)?
+            .into_iter()
+            .find(|c| c.hash == hash)
+            .ok_or_else(|| invalid("Choose the isolated body copy."))?;
+        let profile = catalog::reopen(&library, &card)?;
+        let (project, _) = linked(&profile).ok_or_else(|| invalid("Missing studio."))?;
+        assert!(project.canonicalize()?.starts_with(home.join("Studios")));
+        let result = motions(
+            &profile,
+            true,
+            &[],
+            false,
+            &AtomicBool::new(false),
+            &TaskProgress::default(),
+        )?;
+        println!("{result}");
+        assert_eq!(result["failed"], json!([]));
+        let clips = motion::list(&library, &profile)?;
+        for expected in ["Walk", "Body_ROM", "Face_ROM_Body", "Expression_AngerA"] {
+            let entry = clips
+                .iter()
+                .find(|c| c.name == expected)
+                .ok_or_else(|| invalid(format!("Missing {expected}")))?;
+            assert!(
+                crate::studio::load_clip(&entry.path, &profile)?
+                    .samples
+                    .frames()
+                    > 0
+            );
+        }
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Needs a fresh capture and compatible /Game AnimSequence in an isolated studio"]
     fn import_project_motion() -> Result<()> {

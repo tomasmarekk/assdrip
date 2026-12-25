@@ -10,6 +10,7 @@ ROOT = bridge._saved().parent.parent.resolve()
 SCRIPT = Path(__file__).resolve()
 BASE = "/MetaHumanCharacter/Optional/Animation/"
 LOOPS = BASE + "UEFNAnimPreset/Locomotion"
+TEMPLATES = BASE + "TemplateAnimations"
 
 
 def sequences(folder):
@@ -29,6 +30,17 @@ def stock():
         name = path.split("/")[-1].removeprefix("AS_MH_Neutral_")
         result[path] = {"Walk_Loop_F": "Walk", "Run_Loop_F": "Run",
                         "Stand_Idle_Loop": "Stand"}.get(name, name)
+    # Expression loops also ship a separate, full body performance. Use
+    # only the body track, never the paired face rig or a facial pose.
+    for path in sequences(TEMPLATES):
+        relative = path.removeprefix(TEMPLATES + "/").split("/")
+        if len(relative) != 3 or "_b_" not in relative[-1]:
+            continue
+        group, take, _ = relative
+        if group == "Expression_Loops" and re.fullmatch("[A-Za-z0-9_]{1,29}", take):
+            result[path] = "Expression_" + take
+        elif group == "Technical_Loops" and take == "FaceROM":
+            result[path] = "Face_ROM_Body"
     return result
 
 
@@ -111,10 +123,15 @@ def main():
         paths = list(choices)
     for index, path in enumerate(paths):
         label = choices[path]
-        bridge._write(SCRIPT.with_suffix(".progress"), dict(index=index, label=label))
+        if label in req["existing"]:
+            continue
+        # On Windows the polling reader can hold a sharing lock on the
+        # progress file. A missed progress tick must not abort the capture.
         try:
-            if label in req["existing"]:
-                continue
+            bridge._write(SCRIPT.with_suffix(".progress"), dict(index=index, label=label))
+        except PermissionError as exc:
+            unreal.log_warning(f"AssDrip could not update motion progress: {exc}")
+        try:
             if not re.fullmatch("[A-Za-z][A-Za-z0-9_]{0,39}", label):
                 raise ValueError("Invalid sequence label")
             for value in bridge.capture_sequence(capture, path, label):
