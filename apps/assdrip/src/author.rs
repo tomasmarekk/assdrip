@@ -990,6 +990,7 @@ pub(super) fn tailor(
             validate_mesh(&mesh)?;
             (Arc::new(mesh), summary, None)
         } else {
+            let cut = pattern.binding(&profile, &mesh.positions);
             let mut transfer = Request::new(
                 edit,
                 Some(profile),
@@ -1001,7 +1002,7 @@ pub(super) fn tailor(
                             crate::studio::pattern::Cut::Placed
                                 | crate::studio::pattern::Cut::Exact
                         ),
-                    cut: pattern.weight_cut(),
+                    cut,
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));

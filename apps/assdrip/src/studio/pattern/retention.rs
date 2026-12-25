@@ -515,9 +515,7 @@ pub(super) fn compare(
             (&skin, &current),
             stop,
         )?;
-        if pattern.cut == Cut::Sleeves || vest.is_some() {
-            current = Quality::measure(&skin, mesh, points, stop)?;
-        }
+        current = Quality::measure(&skin, mesh, points, stop)?;
     }
     // Compare against the best accepted drape, including recovery. A
     // candidate with fewer intersections still has to improve the shape.
@@ -531,6 +529,7 @@ pub(super) fn compare(
             let after = scan(&trial, stop).map_err(author::failure)?.len();
             if current.accepts(&q, before, after) {
                 *points = trial;
+                current = q;
             }
         }
         ad_geometry::check(stop).map_err(author::failure)?;
@@ -561,7 +560,7 @@ pub(super) fn compare(
         }
         ad_geometry::check(stop).map_err(author::failure)?;
     }
-    if pattern.cut == Cut::Sleeves && current.stretch > 1.8 {
+    if current.stretch > 1.8 {
         // The extra registration is optional, including on a mesh with
         // too many overlapping sections. Cancellation still ends the fit.
         if let Ok(Some(trial)) = cuff_trial(pattern, profile, mesh, gap, stop) {
@@ -586,7 +585,12 @@ fn cuff_trial(
     gap: f64,
     stop: &AtomicBool,
 ) -> Result<Option<Vec<DVec3>>> {
-    let Some(mut trial) = arms::hanging::fit(profile, mesh, pattern, stop)? else {
+    let alternative = if pattern.cut == Cut::Upper {
+        extended_top(profile, mesh, pattern, stop)?
+    } else {
+        arms::hanging::fit(profile, mesh, pattern, stop)?
+    };
+    let Some(mut trial) = alternative else {
         return Ok(None);
     };
     contour::strain::limit(mesh, &mut trial, stop)?;
@@ -599,7 +603,11 @@ fn cuff_trial(
             torso: None,
             locked: &[],
             gap: gap.max(0.007),
-            pull: 0.18,
+            pull: if pattern.cut == Cut::Upper {
+                0.37
+            } else {
+                0.18
+            },
         },
         stop,
     )?;
@@ -614,6 +622,70 @@ fn cuff_trial(
     contour::ease_sleeves(profile, &mut trial, hi - lo, 0.016, stop)?;
     contour::strain::resolve(&profile.body, mesh, &mut trial, stop)?;
     Ok(Some(trial))
+}
+
+// A top can carry an entire pair of long sleeves even when its label
+// describes only the bodice. Look for an outer band running downwards
+// from each shoulder. A flared hem or a broad neckline is insufficient.
+fn extended_axis(points: &[DVec3], stop: &AtomicBool) -> Result<Option<DMat3>> {
+    let (a, b) = points
+        .iter()
+        .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(lo, hi), &p| {
+            (lo.min(p), hi.max(p))
+        });
+    let up = raised_sleeves(a, b).unwrap_or_else(|| orient(Cut::Upper, a, b, points));
+    let size = (up * (b - a)).abs();
+    if size.x < 1e-8 || size.z > 0.46 * size.x || size.y > size.x || size.y < 0.24 * size.x {
+        return Ok(None);
+    }
+    let mid = up * ((a + b) * 0.5);
+    let mut extents = [[(f64::INFINITY, f64::NEG_INFINITY); 2]; 2];
+    for (i, &p) in points.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let q = (up * p - mid) / size.x;
+        let x = q.x.abs();
+        if (0.25..0.32).contains(&x) || x > 0.415 {
+            let (lo, hi) = &mut extents[usize::from(q.x > 0.)][usize::from(x > 0.415)];
+            *lo = lo.min(q.y);
+            *hi = hi.max(q.y);
+        }
+    }
+    if !extents.iter().all(|&[(lo, hi), (tip, cap)]| {
+        hi > lo && cap - tip > 0.042 && hi - cap > 0.055 && lo + hi - tip - cap > 0.09
+    }) {
+        return Ok(None);
+    }
+    Ok(Some(up))
+}
+
+fn extended_top(
+    profile: &Profile,
+    mesh: &Mesh,
+    pattern: Pattern,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let Some(axis) = extended_axis(&mesh.positions, stop)? else {
+        return Ok(None);
+    };
+    let mut work = mesh.clone();
+    for p in &mut work.positions {
+        *p = axis * *p;
+    }
+    // A bodice has no arm zones. Use the long sleeve target only in
+    // this candidate. An explicit short sleeve uses Cut::Sleeves.
+    let sleeved = Pattern {
+        cut: Cut::Sleeves,
+        high: pattern.high.max(0.852),
+        cuff: 0.58,
+        ..pattern
+    };
+    let mut candidate = arms::register(profile, &work, sleeved, arms::Grade::Standard, stop)?;
+    if candidate.is_none() {
+        candidate = arms::register(profile, &work, sleeved, arms::Grade::Shoulders, stop)?;
+    }
+    Ok(candidate.map(|(p, _)| p))
 }
 
 fn recover(
@@ -674,6 +746,33 @@ fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_outer_bands_must_descend_beyond_the_upper_arm() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let mut points = vec![DVec3::new(0., -0.42, 0.12), DVec3::new(0., 0.07, -0.12)];
+        for side in [-1., 1.] {
+            for (x, y) in [(0.29, -0.1), (0.29, 0.06), (0.47, -0.18), (0.5, -0.3)] {
+                points.push(DVec3::new(x * side, y, 0.));
+            }
+        }
+        assert_eq!(extended_axis(&points, &stop)?, Some(DMat3::IDENTITY));
+        for v in &mut points {
+            *v = (*v + DVec3::Y * 0.15) * 100.;
+        }
+        assert_eq!(extended_axis(&points, &stop)?, Some(DMat3::IDENTITY));
+        // A broad flat panel, or just one real sleeve, is insufficient.
+        for sign in [1., -1.] {
+            for v in &mut points {
+                if v.x * sign > 40. {
+                    v.y += 24.;
+                }
+            }
+            assert!(extended_axis(&points, &stop)?.is_none());
+        }
+        assert!(extended_axis(&points, &AtomicBool::new(true)).is_err());
+        Ok(())
+    }
 
     #[test]
     fn a_cleaner_cuff_cannot_trade_shape_for_new_contacts_or_a_floating_panel() {

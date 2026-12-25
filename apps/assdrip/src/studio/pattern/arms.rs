@@ -119,7 +119,28 @@ impl Arm {
     }
 }
 
-fn joints(profile: &Profile, sign: f64) -> Option<[DVec3; 3]> {
+pub(super) fn covers_forearms(
+    points: &[DVec3],
+    locate: impl Fn(f64) -> Option<[DVec3; 3]>,
+) -> bool {
+    [-1., 1.].into_iter().all(|sign| {
+        let Some([_, elbow, wrist]) = locate(sign) else {
+            return false;
+        };
+        let mid = elbow.lerp(wrist, 0.42);
+        let near = 0.16 * elbow.distance_squared(wrist);
+        // joints mirrors the two arms into a common local frame.
+        let center = mid.with_x(mid.x * sign);
+        points
+            .iter()
+            .filter(|v| v.distance_squared(center) < near)
+            .take(6)
+            .count()
+            == 6
+    })
+}
+
+pub(super) fn joints(profile: &Profile, sign: f64) -> Option<[DVec3; 3]> {
     let suffix = if sign > 0. { "_l" } else { "_r" };
     let joint = |name: &str| {
         let bone = profile
@@ -921,6 +942,17 @@ fn hanging(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_isolated_trim_or_a_single_arm_cannot_trigger_sleeve_weights() {
+        let joint = |_| Some([DVec3::ZERO, DVec3::X * 0.3, DVec3::X * 0.55]);
+        let mut points = vec![DVec3::new(-0.4, 0., 0.); 10];
+        points.push(DVec3::new(0.4, 0., 0.));
+        assert!(!covers_forearms(&points, joint));
+        points.extend((1..=5).map(|i| DVec3::new(0.4, 0.01 * f64::from(i), 0.)));
+        assert!(covers_forearms(&points, joint));
+        assert!(!covers_forearms(&points, |_| None));
+    }
 
     #[test]
     fn a_low_wide_neckline_needs_a_short_panel_and_set_back_sleeves() {

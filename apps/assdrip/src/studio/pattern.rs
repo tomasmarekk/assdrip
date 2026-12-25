@@ -947,6 +947,19 @@ impl UpperArm {
 }
 
 impl Pattern {
+    // A cached fit carries points only. Infer sleeve weights from the
+    // accepted geometry in exactly the same way as for a fresh fit.
+    pub(crate) fn binding(self, profile: &Profile, points: &[DVec3]) -> Cut {
+        if self.cut == Cut::Upper
+            && retention::automatic(self)
+            && arms::covers_forearms(points, |side| arms::joints(profile, side))
+        {
+            Cut::Sleeves
+        } else {
+            self.weight_cut()
+        }
+    }
+
     // Fitting space and skin weighting are independent. Matching the
     // shoulders manually must not disable the armhole blend.
     pub(crate) fn weight_cut(self) -> Cut {
