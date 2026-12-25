@@ -43,6 +43,7 @@ export function readGroom(
   }
   const vertices = new Float32Array(2 * points * 10);
   const indices = new Uint32Array((points - curves) * 6);
+  const scalp = new Uint8Array(2 * points);
   let seed = 6205,
     point = 0,
     index = 0,
@@ -63,6 +64,9 @@ export function readGroom(
         const u = j / (n - 1);
         const width = radius * (1 - 0.94 * u * u * u);
         const amount = brightness * (0.48 + 0.65 * Math.sqrt(u));
+        // ADG1 group 0 is scalp hair. Brows, lashes, moustache and
+        // beard keep their original visibility even under a low brim.
+        if (tag === 0) scalp[2 * point] = scalp[2 * point + 1] = 1;
         for (let side = -1; side <= 1; side += 2) {
           for (let d = 0; d < 12; d += 4)
             vertices[v++] = view.getFloat32(i + d, true);
@@ -101,22 +105,28 @@ export function readGroom(
     "pigment",
     new T.InterleavedBufferAttribute(attr, 3, 7),
   );
+  geometry.setAttribute("scalp", new T.BufferAttribute(scalp, 1));
   geometry.setIndex(new T.BufferAttribute(indices, 1));
+  const brim = new T.Vector4(0, 0, 0, -1);
   const material = new T.ShaderMaterial({
     side: T.DoubleSide,
     uniforms: {
       poses: { value: pose.matrix },
       posing: pose.enabled,
       head: { value: head },
+      brim: { value: brim },
     },
     vertexShader: `
       attribute vec3 direction, pigment;
-      attribute float width;
+      attribute float width,scalp;
+      uniform vec4 brim;
+      varying float coveredHair;
       uniform highp sampler2D poses;
       uniform bool posing;
       uniform int head;
       varying vec3 strand;
       void main() {
+        coveredHair=scalp>0.?dot(brim,vec4(position,1.)):-1.;
         mat4 bone=mat4(1.);
         if(posing) bone=mat4(texelFetch(poses,ivec2(0,head),0), texelFetch(poses,ivec2(1,head),0),
                              texelFetch(poses,ivec2(2,head),0), texelFetch(poses,ivec2(3,head),0));
@@ -133,7 +143,9 @@ export function readGroom(
       }`,
     fragmentShader: `
       varying vec3 strand;
+      varying float coveredHair;
       void main(){
+        if(coveredHair>0.)discard;
         gl_FragColor=vec4(strand,1.);
         #include <tonemapping_fragment>
         #include <colorspace_fragment>
@@ -147,7 +159,8 @@ export function readGroom(
     top,
     gamma,
     mesh,
-    bytes: vertices.byteLength + indices.byteLength,
+    brim,
+    bytes: vertices.byteLength + indices.byteLength + scalp.byteLength,
     dispose() {
       mesh.removeFromParent();
       geometry.dispose();

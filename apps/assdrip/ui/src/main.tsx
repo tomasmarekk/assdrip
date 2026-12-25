@@ -203,6 +203,7 @@ function App() {
     [grid, toggleGrid] = useState(false),
     [wire, toggleWire] = useState(false),
     [hair, showHair] = useState(true),
+    [tuckHair, setTuckHair] = useState(true),
     [light, expose] = useState(2.2),
     [settings, adjust] = useState(false);
   const [view, setView] = useState<Viewport>();
@@ -941,8 +942,8 @@ function App() {
     };
   }, [attempt]);
   useEffect(() => {
-    view?.settings(body, grid, wire, light, hair);
-  }, [body, grid, wire, light, hair, view]);
+    view?.settings(body, grid, wire, light, hair, tuckHair);
+  }, [body, grid, wire, light, hair, tuckHair, view]);
   useEffect(() => {
     if (!busy || quickAction(busy)) return;
     let alive = true;
@@ -1117,9 +1118,18 @@ function App() {
         Show body
       </Switch>
       {data?.profile?.hair && (
-        <Switch isSelected={hair} onChange={showHair}>
-          Hair and facial hair
-        </Switch>
+        <>
+          <Switch isSelected={hair} onChange={showHair}>
+            Hair and facial hair
+          </Switch>
+          <Switch
+            isDisabled={!hair}
+            isSelected={tuckHair}
+            onChange={setTuckHair}
+          >
+            Tuck hair under hats
+          </Switch>
+        </>
       )}
     </>
   );
@@ -1937,6 +1947,11 @@ function App() {
           />
         ) : fitting && item && view ? (
           <Fitting
+            hair={
+              data?.profile?.hair && hair
+                ? { tuck: tuckHair, change: setTuckHair }
+                : undefined
+            }
             unfreeze={() => {
               arrange(undefined);
               openBrush(item.id, "thaw");

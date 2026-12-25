@@ -19,6 +19,7 @@ import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
 import { layerClearance, layerGuard } from "./layer-guard";
+import { HatMask } from "./hat-mask";
 import { ContactFrames } from "./contact-frames";
 import { motionRoom } from "./layer-room";
 import {
@@ -152,6 +153,32 @@ export class Viewport {
   private visibility = true;
   private wire = false;
   private hair = true;
+  private tuckHair = true;
+  private hatMask = new HatMask();
+  private fittingHat?: string;
+  previewHat(id: string) {
+    this.fittingHat = id;
+    this.draw = true;
+    return () => {
+      if (this.fittingHat === id) this.fittingHat = undefined;
+      this.draw = true;
+    };
+  }
+  private coverHair() {
+    const body = this.layers.get("body");
+    if (!body?.brim) return;
+    const value = body.brim;
+    value.set(0, 0, 0, -1);
+    if (!this.hair || !this.tuckHair) return;
+    for (const piece of this.synced) {
+      const layer = this.layers.get(piece.id);
+      if (!layer?.mesh.visible) continue;
+      const draft = this.fittingHat === piece.id;
+      if (!draft && (!piece.weighted || !piece.fit)) continue;
+      const plane = this.hatMask.plane(body.verts, layer, draft);
+      if (plane && (!value.y || plane.w > value.w)) value.copy(plane);
+    }
+  }
   private generation = 0;
   private thumbnails = new WeakMap<
     T.BufferGeometry,
@@ -810,7 +837,9 @@ export class Viewport {
     wire: boolean,
     light: number,
     hair = true,
+    tuckHair = true,
   ) {
+    this.tuckHair = tuckHair;
     this.hair = hair;
     this.visibility = body;
     this.wire = wire;
@@ -1803,6 +1832,7 @@ export class Viewport {
       }
     }
     if (this.draw) {
+      this.coverHair();
       this.renderer.render(this.scene, this.camera);
       if (this.markerPoint) {
         const p = this.markerPoint.clone().project(this.camera);

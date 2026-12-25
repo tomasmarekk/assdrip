@@ -508,6 +508,7 @@ export async function makeMesh(
   return {
     mesh,
     hair: groom?.mesh,
+    brim: groom?.brim,
     detail,
     sourceMaterials: materials,
     pick,

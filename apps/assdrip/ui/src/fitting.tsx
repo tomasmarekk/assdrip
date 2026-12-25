@@ -201,6 +201,7 @@ export type ManualSetup = {
 };
 
 type Props = {
+  hair?: { tuck: boolean; change: (on: boolean) => void };
   unfreeze: () => void;
   run: (a: Action) => Promise<boolean | undefined>;
   item: Piece;
@@ -217,6 +218,7 @@ type Props = {
   finish: (a?: Action, setup?: ManualSetup) => void;
 };
 export function Fitting({
+  hair,
   unfreeze,
   item,
   pieces,
@@ -423,6 +425,9 @@ export function Fitting({
     correct &&
     ["placed", "upper", "sleeves", "legs", "outfit"].includes(cut.cut);
   const isolated = step === 0 || review === "split" || review === "parts";
+  useLayoutEffect(() => {
+    if (kind === "Hat" && !isolated) return view.previewHat(item.id);
+  }, [kind, isolated, view, item.id]);
   const key =
     locked || isolated
       ? null
@@ -1137,6 +1142,18 @@ export function Fitting({
             <>
               <h3>Fabric clearance</h3>
               <Clearance ease={ease} allow={allow} />
+            </>
+          )}
+          {hair && kind === "Hat" && (
+            <>
+              <Option
+                label="Tuck hair under hat"
+                checked={hair.tuck}
+                change={hair.change}
+              />
+              <small>
+                Preview only. Keeps sideburns and facial hair visible.
+              </small>
             </>
           )}
           {!accessory && !manual && !unavailable && (points || adjusting) && (
