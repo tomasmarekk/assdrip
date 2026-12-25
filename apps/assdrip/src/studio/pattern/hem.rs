@@ -64,15 +64,57 @@ fn panels(mesh: &Mesh, points: &[DVec3], stop: &AtomicBool) -> Result<Option<Vec
     Ok(Some(labels.iter().map(|&id| sides[id] == 3).collect()))
 }
 
+// On a full train, a foot may be the nearest surface to a panel over
+// half a metre away. Anchor that part to the waist with some leg swing.
+// A cape has an open front: never transfer this weight to the boots.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Train {
+    Bell,
+    Cape,
+}
+impl Train {
+    fn detect(points: &[DVec3]) -> Option<Self> {
+        let lower = points.iter().copied().filter(|p| p.y < 0.36);
+        let (lo, hi) = arms::bounds(lower)?;
+        if lo.x > -0.25 || hi.x < 0.25 || lo.z > -0.30 {
+            return None;
+        }
+        // Exclude isolated ornaments and straight, wide cuffs. A train
+        // has broad panels behind the wearer at several heights.
+        for y in [0.08, 0.16, 0.24] {
+            let (left, right) = arms::bounds(
+                points
+                    .iter()
+                    .copied()
+                    .filter(|p| (p.y - y).abs() < 0.04 && p.z < -0.11),
+            )?;
+            if left.x > -0.12 || right.x < 0.12 {
+                return None;
+            }
+        }
+        Some(if hi.z > 0.21 { Self::Bell } else { Self::Cape })
+    }
+
+    fn amount(self, p: DVec3) -> f64 {
+        let reach = match self {
+            Self::Bell => p.x.hypot(p.z),
+            Self::Cape => -p.z,
+        };
+        ramp(0.105, 0.175, reach) * ramp(0.50, 0.405, p.y)
+    }
+}
+
 struct Legs {
     // The pair is ordered by bind position, independent of rig handedness.
     pairs: Vec<Option<[BoneId; 2]>>,
     middle: f64,
+    support: Option<[BoneId; 3]>,
 }
 impl Legs {
     fn new(rig: &Skeleton) -> Option<Self> {
         let find = |name: &str| rig.0.iter().position(|b| b.name.eq_ignore_ascii_case(name));
-        let [a, b] = [find("thigh_l")?, find("thigh_r")?].map(|i| rig.0[i].bind.w_axis.x);
+        let left = find("thigh_l")?;
+        let [a, b] = [left, find("thigh_r")?].map(|i| rig.0[i].bind.w_axis.x);
         if (a - b).abs() < 1e-6 {
             return None;
         }
@@ -95,7 +137,9 @@ impl Legs {
                 pairs[j] = pair;
             }
         }
+        let support = pairs[left].and_then(|[a, b]| Some([a, b, BoneId(find("pelvis")? as u32)]));
         Some(Self {
+            support,
             pairs,
             middle: (a + b) * 0.5,
         })
@@ -149,6 +193,9 @@ impl Pattern {
         let Some(joined) = panels(mesh, &points, stop)? else {
             return Ok(());
         };
+        let train = legs
+            .support
+            .and_then(|support| Train::detect(&points).map(|train| (train, support)));
         let mut skin = Skin {
             bones: tx.skin.bones,
             offsets: vec![0],
@@ -164,10 +211,27 @@ impl Pattern {
             }
             let [start, end] = [tx.skin.offsets[i], tx.skin.offsets[i + 1]];
             let row = &tx.skin.influences[start as usize..end as usize];
-            if joined[i] && p.x.abs() < HALF_WIDTH && p.y < 0.5 {
+            let centre = joined[i] && p.x.abs() < HALF_WIDTH && p.y < 0.5;
+            let load = train.map_or(0., |(shape, _)| shape.amount(p));
+            if centre || (joined[i] && load > 0.) {
+                let mut weights = if centre {
+                    legs.share(p, row)
+                } else {
+                    row.iter().map(|w| (w.bone, f64::from(w.weight))).collect()
+                };
+                if let Some((_, [a, b, pelvis])) = train
+                    && load > 0.
+                {
+                    for weight in weights.values_mut() {
+                        *weight *= 1. - load;
+                    }
+                    let right = ramp(-0.16, 0.16, p.x);
+                    *weights.entry(a).or_default() += load * 0.45 * (1. - right);
+                    *weights.entry(b).or_default() += load * 0.45 * right;
+                    *weights.entry(pelvis).or_default() += load * 0.55;
+                }
                 let (reduced, lost) =
-                    ad_motion::reduce(&legs.share(p, row), &Weights::new(), limit)
-                        .map_err(author::failure)?;
+                    ad_motion::reduce(&weights, &Weights::new(), limit).map_err(author::failure)?;
                 loss[i] += (1. - loss[i]) * lost;
                 skin.influences.extend(reduced);
             } else {
@@ -190,6 +254,27 @@ mod tests {
     use super::*;
     use ad_domain::{Bone, Face, VertexId};
     use glam::DMat4;
+
+    #[test]
+    fn trains_need_sustained_width_and_only_closed_gowns_carry_the_front() {
+        let mut points = vec![DVec3::new(0.0, 0.1, 0.14)];
+        for y in [0.08, 0.16, 0.24] {
+            for x in [-0.28, 0.28] {
+                points.push(DVec3::new(x, y, -0.23));
+            }
+        }
+        assert_eq!(Train::detect(&points), None);
+        points.push(DVec3::new(0., 0.02, -0.38));
+        let cape = Train::detect(&points).unwrap();
+        assert_eq!(cape, Train::Cape);
+        let shoe = DVec3::new(0.08, 0.1, 0.14);
+        assert_eq!(cape.amount(shoe), 0.);
+        assert_eq!(cape.amount(points[1]), 1.);
+        points.push(DVec3::new(0., 0.22, 0.27));
+        assert_eq!(Train::detect(&points), Some(Train::Bell));
+        assert_eq!(Train::Bell.amount(points[0].with_y(0.50)), 0.);
+        assert_eq!(Train::Bell.amount(*points.last().unwrap()), 1.);
+    }
 
     #[test]
     fn only_a_wrap_links_the_legs_even_with_separate_boots() -> Result<()> {
