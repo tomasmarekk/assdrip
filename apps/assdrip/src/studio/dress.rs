@@ -232,9 +232,16 @@ fn shape(
         let t = (p.y - lo.y) / h;
         (0.56..0.83).contains(&t)
     }));
-    if h <= 0. || !min.is_finite() {
+    if h <= 0. || (align && !min.is_finite()) {
         return Err(invalid("No bodice found. Use manual placement."));
     }
+    // An already placed skirt need not have any vertices in the bodice
+    // band. A two-ring skirt has a waist and hem only.
+    let (min, max) = if min.is_finite() {
+        (min, max)
+    } else {
+        (lo, hi)
+    };
     let centre = flat(min + max) * 0.5;
     let (a, b) = bounds(
         mesh.positions
@@ -631,6 +638,9 @@ fn solve(
     if align && let Some(guides) = neckline::Guides::find(mesh) {
         guides.apply(env, mesh, &mut points, profile, 0., stop)?;
     }
+    if align {
+        contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+    }
     if let Some((_, delta)) = draft {
         contour::reposition(profile, mesh, &mut points, delta, stop)?;
     }
@@ -667,6 +677,9 @@ fn base_fit(
         ));
     }
     let mut points = shape(env, mesh, gap_fit, align, hem, stop)?;
+    if align {
+        contour::strain::limit(mesh, &mut points, stop)?;
+    }
     contour::conform(
         profile,
         mesh,
@@ -703,14 +716,36 @@ fn bind_with_envelope(
     env: &Envelope,
     stop: &AtomicBool,
 ) -> Result<String> {
-    let mut scan = Scanner::new(&profile.body, mesh, gap, stop).map_err(author::failure)?;
-    let before = scan
-        .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
-        .map_err(author::failure)?;
-    let after = scan
-        .measure(profile.body.positions.clone(), points.clone(), stop)
-        .map_err(author::failure)?;
-    if after.crossings > before.crossings && (!align || before.crossings > 0) {
+    let inspect = || -> std::result::Result<_, ad_geometry::Failure> {
+        let mut scan = Scanner::new(&profile.body, mesh, gap, stop)?;
+        let before = scan.measure(profile.body.positions.clone(), mesh.positions.clone(), stop)?;
+        let after = scan.measure(profile.body.positions.clone(), points.clone(), stop)?;
+        Ok((before, after))
+    };
+    let (before, after, detail) = match inspect() {
+        Ok((a, b)) => (
+            a.crossings,
+            b.crossings,
+            format!(
+                "sample depth {:.2} to {:.2} mm · self-intersections {} to {}.",
+                a.depth_mm, b.depth_mm, a.cloth_pairs, b.cloth_pairs
+            ),
+        ),
+        Err(ad_geometry::Failure::PairLimit) if align => {
+            let skin = Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
+            (
+                skin.crossed_faces(mesh, stop)
+                    .map_err(author::failure)?
+                    .len(),
+                skin.crossed_faces_at(mesh, &points, stop)
+                    .map_err(author::failure)?
+                    .len(),
+                "Self-intersection check incomplete on this dense mesh. Review folds.".to_string(),
+            )
+        }
+        Err(e) => return Err(author::failure(e)),
+    };
+    if after > before && (!align || before > 0) {
         return Err(invalid(
             "This fit would add crossings. Adjust placement first.",
         ));
@@ -727,14 +762,7 @@ fn bind_with_envelope(
     };
     mesh.positions = points;
     Ok(format!(
-        "Dress fitted and weighted. {} body crossings remain. Check the hem in motion.\nBody crossings {} to {} · sample depth {:.2} to {:.2} mm · self-intersections {} to {}.",
-        after.crossings,
-        before.crossings,
-        after.crossings,
-        before.depth_mm,
-        after.depth_mm,
-        before.cloth_pairs,
-        after.cloth_pairs
+        "Dress fitted and weighted. {after} body crossings remain. Check the hem in motion.\nBody crossings {before} to {after} · {detail}"
     ))
 }
 

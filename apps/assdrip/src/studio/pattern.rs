@@ -2,7 +2,7 @@
 //! through actual triangle edges, independent of vertex density and units.
 use super::{AtomicBool, Profile, Result, author, contour, invalid};
 use ad_domain::Mesh;
-use glam::{DVec2, DVec3};
+use glam::{DMat3, DVec2, DVec3};
 
 mod arms;
 
@@ -88,6 +88,76 @@ fn turn(p: DVec3, turns: u8) -> DVec3 {
         2 => DVec3::new(-p.x, p.y, -p.z),
         3 => DVec3::new(p.z, p.y, -p.x),
         _ => p,
+    }
+}
+
+// Some static exports have baked the source application's Z-up (or X-up)
+// frame directly into the vertices. Infer up *before* cutting horizontal
+// sections. A short, wide shirt should not be tipped onto one cuff.
+fn upright(cut: Cut, size: DVec3) -> DMat3 {
+    let tall = matches!(cut, Cut::Legs | Cut::Outfit);
+    if tall && size.x > size.z.max(size.y) * 1.42 {
+        return DMat3::from_cols(DVec3::Y, -DVec3::Z, -DVec3::X);
+    }
+    if (tall && size.z > size.y * 1.32 && size.z > size.x * 0.94)
+        || (matches!(cut, Cut::Sleeves | Cut::Upper | Cut::Skirt)
+            && size.y * 1.32 < size.x.min(size.z))
+    {
+        return DMat3::from_cols(DVec3::X, -DVec3::Z, DVec3::Y);
+    }
+    DMat3::IDENTITY
+}
+
+// Axis lengths alone cannot distinguish +Z-up from -Z-up. A rotated
+// export can have either sign. Look for an empty channel between the legs,
+// or for two cuffs descending away from the shoulders. Use extents instead
+// of vertex counts so decorative seams do not choose the orientation.
+fn orient(cut: Cut, lo: DVec3, hi: DVec3, points: &[DVec3]) -> DMat3 {
+    let up = upright(cut, hi - lo);
+    if up == DMat3::IDENTITY {
+        return up;
+    }
+    let span = (up * (hi - lo)).abs();
+    let center = (lo + hi) * 0.5;
+    let mut middle = [1.0_f64; 2];
+    let mut width = [0.0_f64; 2];
+    let mut arms = [[(1.0_f64, -1.0_f64); 2]; 2];
+    for &p in points {
+        let q = up * (p - center) / span.max(DVec3::splat(1e-12));
+        let x = q.x.abs();
+        let end = usize::from(q.y > 0.);
+        if q.y.abs() >= 0.25 {
+            middle[end] = middle[end].min(x);
+            width[end] = width[end].max(x);
+        }
+        if (0.20..0.28).contains(&x) || x > 0.42 {
+            let band = &mut arms[usize::from(q.x > 0.)][usize::from(x > 0.42)];
+            band.0 = band.0.min(q.y);
+            band.1 = band.1.max(q.y);
+        }
+    }
+    let reverse = if cut == Cut::Outfit && (width[1] - width[0]).abs() > 0.15 {
+        // Wide T-pose arms are a stronger cue than a small gap at the collar.
+        width[1] < width[0]
+    } else if matches!(cut, Cut::Legs | Cut::Outfit)
+        && middle.iter().all(|v| *v < 1.)
+        && (middle[1] - middle[0]).abs() > 0.035
+    {
+        middle[1] > middle[0]
+    } else if cut == Cut::Sleeves
+        && span.x > 1.3 * span.y
+        && arms.iter().flatten().all(|&(a, b)| b >= a)
+    {
+        arms.iter().all(|&[(a, b), (c, d)]| c + d > a + b + 0.16)
+    } else if cut == Cut::Skirt && (width[1] - width[0]).abs() > 0.05 {
+        width[1] > width[0]
+    } else {
+        false
+    };
+    if reverse {
+        DMat3::from_diagonal(DVec3::new(1., -1., -1.)) * up
+    } else {
+        up
     }
 }
 
@@ -797,19 +867,32 @@ impl Pattern {
         }
         // Work in garment space before mapping the pattern. Rotating the
         // fitted result would put a sleeve or trouser leg on the wrong side.
+        let (lo, hi) = mesh
+            .positions
+            .iter()
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
+                (a.min(p), b.max(p))
+            });
+        let up = if self.turns < 4 {
+            orient(self.cut, lo, hi, &mesh.positions)
+        } else {
+            DMat3::IDENTITY
+        };
+        let vertical = (up != DMat3::IDENTITY).then(|| {
+            let mut work = mesh.clone();
+            for p in &mut work.positions {
+                *p = up * *p;
+            }
+            work
+        });
+        let mesh = vertical.as_ref().unwrap_or(mesh);
         let mut original = (self.cut == Cut::Legs)
             .then(|| Sections::new(mesh, stop))
             .transpose()?;
-        let side_facing = self.cut == Cut::Sleeves && self.turns == 0 && {
-            let (lo, hi) = mesh
-                .positions
-                .iter()
-                .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
-                    (a.min(p), b.max(p))
-                });
-            let span = hi - lo;
-            span.z > span.x * 1.35
-        };
+        let span = (up * (hi - lo)).abs();
+        let side_facing = matches!(self.cut, Cut::Sleeves | Cut::Upper | Cut::Outfit)
+            && self.turns == 0
+            && span.z > span.x * 1.35;
         let turns = source_turns(
             self.turns,
             u8::from(side_facing || original.as_ref().is_some_and(sideways_legs)),
@@ -831,6 +914,7 @@ impl Pattern {
         {
             return Ok((points, Some(pull)));
         }
+        let unbent = mesh;
         let aligned = if self.cut == Cut::Sleeves {
             lower_sleeves(mesh)
         } else {
@@ -842,7 +926,21 @@ impl Pattern {
             None => Sections::new(mesh, stop)?,
         };
         let body = Sections::new(&profile.body, stop)?;
-        let mut a = Shape::new(&src, self.cut, false)?;
+        let mut a = match Shape::new(&src, self.cut, false) {
+            Ok(shape) => shape,
+            // Cuffs that end above the armpit or touch the torso do not
+            // supply separate cross sections. Use the intact upper panel
+            // and keep the sleeve weighting policy during motion.
+            Err(_) if self.cut == Cut::Sleeves && self.turns == 0 => {
+                let fallback = Pattern {
+                    cut: Cut::Upper,
+                    turns: 4,
+                    ..self
+                };
+                return fallback.registration(profile, unbent, stop);
+            }
+            Err(e) => return Err(e),
+        };
         let mut b = Shape::new(&body, self.cut, true)?;
         let mut high = self.high;
         if self.cut == Cut::Legs
@@ -1035,7 +1133,9 @@ impl Pattern {
             return Ok(points);
         }
         if self.cut == Cut::Skirt {
+            contour::strain::limit(mesh, &mut points, stop)?;
             points = super::dress::skirt(profile, mesh, points, gap, stop)?;
+            contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
             contour::reposition(profile, mesh, &mut points, placement, stop)?;
             return Ok(points);
         }
@@ -1051,7 +1151,9 @@ impl Pattern {
             pull: sleeve_pull.unwrap_or(1.),
         };
         if !self.skip_correction {
+            contour::strain::limit(mesh, &mut points, stop)?;
             contour::conform(profile, mesh, &mut points, target, stop)?;
+            contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
         }
         contour::reposition(profile, mesh, &mut points, placement, stop)?;
         Ok(points)
@@ -1062,6 +1164,48 @@ impl Pattern {
 mod tests {
     use super::*;
 
+    #[test]
+    fn baked_up_axes_are_rotated_without_mirroring_or_stretching() {
+        for (cut, span, expected) in [
+            (Cut::Legs, DVec3::new(0.42, 0.28, 1.10), DVec3::Z),
+            (Cut::Legs, DVec3::new(1.05, 0.29, 0.49), DVec3::X),
+            (Cut::Sleeves, DVec3::new(1.50, 0.36, 0.71), DVec3::Z),
+            (Cut::Sleeves, DVec3::new(1.50, 0.71, 0.36), DVec3::Y),
+            (Cut::Upper, DVec3::new(0.51, 0.55, 0.26), DVec3::Y),
+        ] {
+            let rotation = upright(cut, span);
+            assert_eq!(rotation * expected, DVec3::Y);
+            assert_eq!(rotation.determinant(), 1.);
+            assert_eq!(rotation.transpose() * rotation, DMat3::IDENTITY);
+        }
+    }
+
+    #[test]
+    fn inverted_baked_axes_use_the_leg_gap_and_both_cuffs() {
+        for sign in [-1., 1.] {
+            let up = DVec3::Z * sign;
+            let legs = [
+                DVec3::new(0., 0., 0.4 * sign),
+                DVec3::new(0.14, 0., -0.4 * sign),
+            ];
+            let extent = DVec3::new(0.22, 0.12, 0.5);
+            assert_eq!(orient(Cut::Legs, -extent, extent, &legs) * up, DVec3::Y);
+            let sleeves = [-1., 1.]
+                .into_iter()
+                .flat_map(|x| {
+                    [
+                        DVec3::new(x * 0.45, 0., sign * 0.34),
+                        DVec3::new(x, 0., -sign * 0.25),
+                    ]
+                })
+                .collect::<Vec<_>>();
+            let extent = DVec3::new(1., 0.24, 0.56);
+            assert_eq!(
+                orient(Cut::Sleeves, -extent, extent, &sleeves) * up,
+                DVec3::Y
+            );
+        }
+    }
     #[test]
     fn explicit_source_angles_bypass_orientation_detection() {
         for detected in 0..4 {

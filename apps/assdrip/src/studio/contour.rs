@@ -9,6 +9,7 @@ use ad_geometry::{
 };
 use glam::{DMat3, DVec3};
 use std::collections::HashMap;
+pub(super) mod strain;
 
 fn smooth(x: f64) -> f64 {
     let x = x.clamp(0., 1.);
@@ -565,7 +566,14 @@ pub(crate) fn conform(
     let desired = target
         .gap
         .max(if torso.is_some() { 0.0033 } else { 0.0045 });
-    for pass in 0..if torso.is_none() { 13 } else { 5 } {
+    let passes = if torso.is_some() {
+        5
+    } else if target.cut == Some(super::pattern::Cut::Upper) {
+        24
+    } else {
+        13
+    };
+    for pass in 0..passes {
         if pass > 0 && torso.is_none() && !preserve {
             indices.clear();
             // Re-sample the field in the current pose. Reusing the initial
@@ -652,6 +660,13 @@ pub(crate) fn conform(
         for s in &samples {
             points[s.index] += s.delta(&field) * s.strength;
         }
+        if pass >= 12
+            && field
+                .iter()
+                .all(|d| d.length_squared() < 0.0001_f64.powi(2))
+        {
+            break;
+        }
     }
     if preserve {
         let placed = points.to_vec();
@@ -710,8 +725,14 @@ pub(crate) fn conform(
         return clear_faces(mesh, points, &skin, &samples, &mut field, stop);
     }
     let full = points.to_vec();
-    if repair(body, mesh, &start, points, &target, stop)? || !target.locked.is_empty() {
-        return Ok(());
+    match repair(body, mesh, &start, points, &target, stop) {
+        Ok(done) if done || !target.locked.is_empty() => return Ok(()),
+        // Dense trim can exhaust the self-contact budget. Fall back to the
+        // full body pass only for initial fitting. A masked edit must keep
+        // its lock and rollback guarantees. Acceptance reports the limit.
+        Ok(_) => {}
+        Err(ad_geometry::Failure::PairLimit) if target.locked.is_empty() => {}
+        Err(e) => return Err(author::failure(e)),
     }
     points.clone_from_slice(&full);
     clear_faces(mesh, points, &skin, &samples, &mut field, stop)
@@ -1213,7 +1234,7 @@ fn patch(
     }
 }
 
-fn seam_parents(source: &[DVec3]) -> Vec<usize> {
+pub(super) fn seam_parents(source: &[DVec3]) -> Vec<usize> {
     let key = |p: DVec3| p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
     let mut duplicates = HashMap::<_, usize>::new();
     let mut shared = (0..source.len()).collect::<Vec<_>>();
@@ -1254,9 +1275,9 @@ pub(super) fn guard_trim(
             } else {
                 guard.visit_changed_pairs(points, stop, visit)
             }
-            .map_err(author::failure)
         },
     )
+    .map_err(author::failure)
 }
 
 fn fit_patches(
@@ -1269,8 +1290,8 @@ fn fit_patches(
     mut inspect: impl FnMut(
         &[DVec3],
         &mut dyn FnMut(ad_domain::FaceId, ad_domain::FaceId),
-    ) -> Result<usize>,
-) -> Result<bool> {
+    ) -> std::result::Result<usize, ad_geometry::Failure>,
+) -> std::result::Result<bool, ad_geometry::Failure> {
     let mut parent = shared.to_vec();
     for _ in 0..12 {
         let mut collision = false;
@@ -1310,11 +1331,11 @@ fn repair(
     points: &mut [DVec3],
     target: &Target,
     stop: &AtomicBool,
-) -> Result<bool> {
+) -> std::result::Result<bool, ad_geometry::Failure> {
     let mut work = mesh.clone();
     work.positions.clone_from_slice(source);
-    let mut guard = SelfGuard::new(&work, stop).map_err(author::failure)?;
-    let mut scanner = Scanner::new(body, &work, target.gap, stop).map_err(author::failure)?;
+    let mut guard = SelfGuard::new(&work, stop)?;
+    let mut scanner = Scanner::new(body, &work, target.gap, stop)?;
     let shared = seam_parents(source);
     let mut best = None;
     let full = points.to_vec();
@@ -1334,15 +1355,9 @@ fn repair(
             points,
             target.locked,
             &shared,
-            |points, visit| {
-                guard
-                    .visit_new_pairs(points, stop, visit)
-                    .map_err(author::failure)
-            },
+            |points, visit| guard.visit_new_pairs(points, stop, visit),
         )?;
-        let result = scanner
-            .measure(body.positions.clone(), points.to_vec(), stop)
-            .map_err(author::failure)?;
+        let result = scanner.measure(body.positions.clone(), points.to_vec(), stop)?;
         let score = (
             result.crossings,
             result.cloth_pairs.saturating_sub(guard.initial()),
@@ -1351,9 +1366,7 @@ fn repair(
             return Ok(true);
         }
         if best.is_none() {
-            let original = scanner
-                .measure(body.positions.clone(), source.to_vec(), stop)
-                .map_err(author::failure)?;
+            let original = scanner.measure(body.positions.clone(), source.to_vec(), stop)?;
             best = Some(((original.crossings, 0), source.to_vec()));
         }
         if best.as_ref().is_some_and(|(prev, _)| score < *prev) {

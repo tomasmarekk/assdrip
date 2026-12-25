@@ -240,7 +240,7 @@ pub(super) fn outfit(
     let unit = b.y - a.y;
     if unit < 1e-8 {
         return Err(super::invalid(
-            "Rotate the outfit upright in Position first.",
+            "Rotate the outfit upright in Self-position.",
         ));
     }
     let mut origin = (a + b) * 0.5;
@@ -328,11 +328,13 @@ pub(super) fn outfit(
                 .map(|p| p.with_x(p.x.abs()))
         };
         let x = side().map(|v| v.x).reduce(f64::max)?;
-        if !(0.205..0.53).contains(&x) {
+        if !(0.205..0.68).contains(&x) {
             return None;
         }
         let end = middle(side().filter(|p| p.x > x - 0.058))?;
-        if end.y > -0.18 {
+        // A T-pose has horizontal cuffs at shoulder level. Require a
+        // substantial reach on both sides before treating these as arms.
+        if end.y > -0.18 && x < 0.30 {
             return None;
         }
         let axis = (end - shoulder).try_normalize()?;
@@ -343,7 +345,7 @@ pub(super) fn outfit(
         let tip = middle(section().filter(|p| (p - shoulder).dot(axis) > reach - 0.044))?;
         let delta = tip - shoulder;
         let length = delta.length();
-        if !(0.18..0.52).contains(&length) {
+        if !(0.18..0.60).contains(&length) {
             return None;
         }
         let direction = delta / length;
@@ -394,8 +396,9 @@ pub(super) fn outfit(
             let q = p.with_x(p.x.abs());
             // Fade toward the centre line and below the cuff rather than
             // rotating the skirt, belt or lower sleeves into each other.
+            let cuff_band = if *y > -0.18 { 0.15 } else { 0.085 };
             let weight = ramp(0.098, 0.158, q.x)
-                * ramp(*y - 0.085, *y - 0.019, q.y)
+                * ramp(*y - cuff_band, *y - cuff_band + 0.066, q.y)
                 * ramp(
                     0.16,
                     0.085,
