@@ -8,6 +8,9 @@
 //! confirm a garment repair. No proposals means this case fails explicitly.
 //! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
 //! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
+//! Set "original": true to import full resolution without the working-copy
+//! fallback. With payloads, "details": [12, 4] writes Studio draw plans for
+//! the original imported corners alongside the fitted surface.
 //! Set ASSDRIP_QA_DEPTH to also count signed vertex contacts in bind pose.
 use super::*;
 use ad_domain::Mesh;
@@ -18,6 +21,10 @@ mod contacts;
 #[derive(Deserialize)]
 struct Case {
     path: PathBuf,
+    #[serde(default)]
+    original: bool,
+    #[serde(default)]
+    details: Vec<u8>,
     action: Option<Value>,
     extract: Option<(usize, bool)>,
     slots: Option<Vec<usize>>,
@@ -308,7 +315,23 @@ fn garment_corpus() -> Result<()> {
         let file = path.parent().unwrap().join(&case.path);
         let mut row = json!({"file":case.path,"profile":profile.hash, "stage":"import"});
         let check = || -> Result<()> {
-            let (draft, copy) = import(&file, &stop)?;
+            let (draft, copy) = if case.original {
+                (ad_import::read_original(&file)?, false)
+            } else {
+                import(&file, &stop)?
+            };
+            if let Some(dir) = &payloads {
+                for &percent in &case.details {
+                    let plan = ad_import::Reduction::new(&draft.mesh, percent)?;
+                    let (groups, indices) = plan.draw_indices();
+                    let mut file = std::fs::File::create_new(
+                        dir.join(format!("detail-{index}-{percent}.bin")),
+                    )?;
+                    file.write_all(bytemuck::cast_slice(groups))?;
+                    file.write_all(bytemuck::cast_slice(indices))?;
+                    row["detail"][percent.to_string()] = json!(indices.len() / 3);
+                }
+            }
             row["copy"] = json!(copy);
             row["faces"] = json!(draft.mesh.faces.len());
             row["pair"] = json!(accessory::supports_pair(&draft));
