@@ -7,8 +7,8 @@ import {
 
 // Leave space between the inside and outside of a layered outfit.
 export function layerClearance(inner: boolean, outer: boolean) {
-  if (inner) return outer ? 0.005 : 0.002;
-  return outer ? 0.01 : 0.007;
+  if (inner) return outer ? 0.004 : 0.002;
+  return outer ? 0.012 : 0.007;
 }
 
 // A fast bend may move a whole inner panel through a gap between the
