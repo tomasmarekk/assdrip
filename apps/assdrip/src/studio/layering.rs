@@ -1,6 +1,7 @@
 //! Compute outfit clearance from bottom to top without baking the result
 //! into individual items. The viewer and combined Wardrobe Item use this pass.
 mod lining;
+mod residual;
 use super::*;
 use ad_domain::Mesh;
 use ad_geometry::Surface;
@@ -299,6 +300,7 @@ fn gap(a: Layering, b: Layering) -> f64 {
 
 struct Obstacle<'a> {
     surface: Surface<'a>,
+    mesh: &'a Mesh,
     lo: DVec3,
     hi: DVec3,
 }
@@ -312,6 +314,7 @@ impl<'a> Obstacle<'a> {
         let margin = DVec3::splat(REACH);
         Ok(Self {
             surface,
+            mesh,
             lo: lo - margin,
             hi: hi + margin,
         })
@@ -694,139 +697,97 @@ fn resolve(
     if prefix.is_empty() {
         fit_collar(profile, &body.skin, layers, &mut meshes, stop)?;
     }
-    for inner in 0..meshes.len() {
-        let layer = &layers[inner];
-        let base = layer.settings;
-        // Finalize this layer before using it as an obstacle for every
-        // subsequent one. A reused prefix already contains the correction.
-        if inner >= prefix.len()
-            && base.enabled
-            && base.outward > 0
-            && let Some(solved) = Arc::get_mut(&mut meshes[inner])
-        {
-            lining::separate(&layer.source, &mut solved.positions, &layer.frozen, stop)
-                .map_err(author::failure)?;
-        }
-        if !(base.enabled && base.push_out) {
+    let neck = profile
+        .rig
+        .0
+        .iter()
+        .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
+        .map(|b| b.bind.w_axis.truncate());
+    // Keep each finished surface available until the entire stack is done.
+    // Pressing a jacket over a belt can reopen a contact with the shirt.
+    let mut below: Vec<(usize, Obstacle)> = Vec::new();
+    for (outer, (layer, mesh)) in layers.iter().zip(&mut meshes).enumerate() {
+        let top = layer.settings;
+        if !top.enabled {
             continue;
         }
-        let first = prefix.len().max(inner + 1);
-        if !layers[first..]
-            .iter()
-            .any(|l| l.settings.enabled && l.settings.outward > 0)
-        {
-            continue;
-        }
-        let (below, above) = meshes.split_at_mut(first);
-        let obstacle = Obstacle::new(&below[inner], stop)?;
-        let surface = &obstacle.surface;
-        let mut folded = layers[inner + 1..first]
-            .iter()
-            .any(|l| l.settings.enabled && l.settings.under_collar && l.settings.push_out);
-        for (layer, mesh) in layers[first..].iter().zip(above) {
-            let top = layer.settings;
-            let over_fold = folded && !top.under_collar;
-            folded |= top.enabled && top.under_collar && top.push_out;
-            if !top.enabled || top.outward == 0 {
-                continue;
-            }
+        if outer >= prefix.len() && top.outward > 0 {
             // The neck band runs beneath a folded collar. Fade the
             // pressure from the layer below over the knot, leaving the
             // hanging panel free to sit above shirt buttons.
-            let neck = profile
-                .rig
-                .0
-                .iter()
-                .find(|b| b.name.eq_ignore_ascii_case("neck_01"))
-                .map(|b| b.bind.w_axis.truncate());
             let collar = neck.filter(|_| top.under_collar);
-            let before = collar.map(|_| mesh.positions.clone());
-            let locked = &layer.frozen;
-            let power = f64::from(top.outward) / 100.;
-            obstacle.displace(&body, mesh, layer, gap(base, top), power, stop)?;
-            // A fold presents two faces. Preserve space for both at the
-            // actual closest point, even when the stand is nearly tangent
-            // to the body and a radial clearance test misses its edge.
-            if let Some(neck) = neck.filter(|_| over_fold) {
-                let reserve = gap(base, top) + f64::from(base.thickness_mm) * 0.001;
-                let mut field = Field::default();
-                for (i, &p) in mesh.positions.iter().enumerate() {
-                    if i % 1024 == 0 {
-                        ad_geometry::check(stop).map_err(author::failure)?;
+            for &(inner, ref obstacle) in &below {
+                let surface = &obstacle.surface;
+                let base = layers[inner].settings;
+                let over_fold = !top.under_collar
+                    && layers[inner + 1..outer].iter().any(|l| {
+                        l.settings.enabled && l.settings.under_collar && l.settings.push_out
+                    });
+                let before = collar.map(|_| mesh.positions.clone());
+                let locked = &layer.frozen;
+                let power = f64::from(top.outward) / 100.;
+                obstacle.displace(&body, mesh, layer, gap(base, top), power, stop)?;
+                // A fold presents two faces. Preserve space for both at the
+                // actual closest point, even when the stand is nearly tangent
+                // to the body and a radial clearance test misses its edge.
+                if let Some(neck) = neck.filter(|_| over_fold) {
+                    let reserve = gap(base, top) + f64::from(base.thickness_mm) * 0.001;
+                    let mut field = Field::default();
+                    for (i, &p) in mesh.positions.iter().enumerate() {
+                        if i % 1024 == 0 {
+                            ad_geometry::check(stop).map_err(author::failure)?;
+                        }
+                        let amount = band_share(p - neck);
+                        if amount <= 0. || locked.contains(&i) {
+                            continue;
+                        }
+                        let hit = surface.nearest(p);
+                        if hit.distance < reserve && hit.distance > 1e-8 {
+                            let dir = (p - hit.point) / hit.distance;
+                            field.push(
+                                p,
+                                dir,
+                                (reserve - hit.distance).min(0.005) * amount * power,
+                            );
+                        }
                     }
-                    let amount = band_share(p - neck);
-                    if amount <= 0. || locked.contains(&i) {
-                        continue;
-                    }
-                    let hit = surface.nearest(p);
-                    if hit.distance < reserve && hit.distance > 1e-8 {
-                        let dir = (p - hit.point) / hit.distance;
-                        field.push(p, dir, (reserve - hit.distance).min(0.005) * amount * power);
-                    }
+                    field.diffuse(stop)?;
+                    field.apply(mesh, locked, stop)?;
                 }
-                field.diffuse(stop)?;
-                field.apply(mesh, locked, stop)?;
-            }
-            // A waistband may pass through a large triangle without hitting
-            // any of its vertices. Check the faces after lifting the panels.
-            // Topology is fixed. Keep the best positions, not an Arc to
-            // every corner and skin weight which would force a deep copy
-            // on the next correction. Recheck only triangles that moved.
-            let mut crossings = surface.track_crossings(&layer.source);
-            let mut best = Vec::new();
-            let mut fewest = usize::MAX;
-            const PASSES: usize = 8;
-            for pass in 0..=PASSES {
-                let crossed = crossings(&mesh.positions, stop).map_err(author::failure)?;
-                if crossed.len() < fewest {
-                    fewest = crossed.len();
-                    if fewest == 0 || pass == PASSES {
-                        best.clear();
-                        break;
+                residual::lift(&body, surface, layer, mesh, stop)?;
+                if let (Some(neck), Some(original)) = (collar, before) {
+                    for (p, &q) in Arc::make_mut(mesh).positions.iter_mut().zip(&original) {
+                        *p = q.lerp(*p, blade_share(q - neck));
                     }
-                    best.clone_from(&mesh.positions);
-                }
-                if pass == PASSES {
-                    break;
-                }
-                let mut field = Field::default();
-                let mut affected = vec![false; mesh.positions.len()];
-                for face in crossed {
-                    for id in mesh.faces[face.0 as usize].vertices {
-                        affected[id.0 as usize] = true;
-                    }
-                }
-                for (i, &p) in mesh.positions.iter().enumerate() {
-                    if i % 1024 == 0 {
-                        ad_geometry::check(stop).map_err(author::failure)?;
-                    }
-                    if affected[i] && !locked.contains(&i) {
-                        field.push(p, body.direction(p), 0.004 * power);
-                    }
-                }
-                if field.0.is_empty() {
-                    break;
-                }
-                field.apply(mesh, locked, stop)?;
-            }
-            if !best.is_empty() {
-                Arc::make_mut(mesh).positions = best;
-            }
-            if let (Some(neck), Some(original)) = (collar, before) {
-                for (p, &q) in Arc::make_mut(mesh).positions.iter_mut().zip(&original) {
-                    let ease = |v: f64| {
-                        let t = v.clamp(0., 1.);
-                        t * t * (3. - 2. * t)
-                    };
-                    let r = q - neck;
-                    let blade = ease((-r.y - 0.032) / 0.045);
-                    let knot = ease((0.025 - r.x.abs()) / 0.012) * ease((r.z - 0.035) / 0.027);
-                    *p = q.lerp(*p, blade.max(knot));
                 }
             }
+            if let Some(solved) = Arc::get_mut(mesh) {
+                lining::separate(&layer.source, &mut solved.positions, &layer.frozen, stop)
+                    .map_err(author::failure)?;
+            }
+            if !below.is_empty() {
+                residual::separate(&body, &below, layer, mesh, collar, stop)?;
+            }
+        }
+        if top.push_out
+            && layers[(outer + 1).max(prefix.len())..]
+                .iter()
+                .any(|l| l.settings.enabled && l.settings.outward > 0)
+        {
+            below.push((outer, Obstacle::new(mesh, stop)?));
         }
     }
     Ok(meshes)
+}
+
+fn blade_share(r: DVec3) -> f64 {
+    let ease = |v: f64| {
+        let t = v.clamp(0., 1.);
+        t * t * (3. - 2. * t)
+    };
+    let blade = ease((-r.y - 0.032) / 0.045);
+    let knot = ease((0.025 - r.x.abs()) / 0.012) * ease((r.z - 0.035) / 0.027);
+    blade.max(knot)
 }
 
 #[tauri::command]
@@ -843,7 +804,35 @@ pub(super) async fn layer_preview(
 struct SetupOrder {
     id: String,
     accessory: Option<accessory::Accessory>,
+    #[serde(default)]
+    rigid: bool,
     pieces: Vec<(String, u64)>,
+}
+
+pub(super) fn rigid(settings: Layering) -> Layering {
+    Layering {
+        inward: 0,
+        outward: 0,
+        ..settings
+    }
+}
+
+struct DraftLayer {
+    id: String,
+    positions: Vec<DVec3>,
+    accessory: Option<accessory::Accessory>,
+    rigid: bool,
+}
+
+impl DraftLayer {
+    fn settings(&self, current: Layering) -> Layering {
+        if self.rigid {
+            rigid(current)
+        } else {
+            self.accessory
+                .map_or(current, accessory::Accessory::settings)
+        }
+    }
 }
 fn unpack(bytes: &[u8]) -> std::result::Result<(SetupOrder, Vec<DVec3>), String> {
     let length = bytes
@@ -883,7 +872,12 @@ pub(super) async fn setup_spacing(
     preview(
         state.inner().clone(),
         order.pieces,
-        Some((order.id, points, order.accessory)),
+        Some(DraftLayer {
+            id: order.id,
+            positions: points,
+            accessory: order.accessory,
+            rigid: order.rigid,
+        }),
     )
     .await
 }
@@ -891,7 +885,7 @@ pub(super) async fn setup_spacing(
 async fn preview(
     state: Studio,
     pieces: Vec<(String, u64)>,
-    mut draft: Option<(String, Vec<DVec3>, Option<accessory::Accessory>)>,
+    mut draft: Option<DraftLayer>,
 ) -> std::result::Result<tauri::ipc::Response, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let (profile, layers) = {
@@ -906,7 +900,7 @@ async fn preview(
                 .filter(|p| {
                     p.visible
                         && (p.edit().history.current.solved.is_some()
-                            || draft.as_ref().is_some_and(|(id, ..)| p.id == *id))
+                            || draft.as_ref().is_some_and(|d| p.id == d.id))
                 })
                 .collect::<Vec<_>>();
             if current.len() != pieces.len()
@@ -921,21 +915,22 @@ async fn preview(
             let layers = current
                 .into_iter()
                 .map(|p| {
-                    if !draft.as_ref().is_some_and(|(id, ..)| p.id == *id) {
+                    if draft.as_ref().is_none_or(|d| p.id != d.id) {
                         return Layer::new(p);
                     }
-                    let (_, positions, spec) = draft.take().unwrap();
+                    let draft = draft.take().unwrap();
                     let layout = &p.edit().history.current;
                     let original = p.scene.garment().unwrap();
-                    if positions.len() != original.positions.len() {
+                    if draft.positions.len() != original.positions.len() {
                         return Err(invalid("Setup geometry changed."));
                     }
                     let mut mesh = original.clone();
-                    mesh.positions = positions;
+                    let settings = draft.settings(layout.layering);
+                    mesh.positions = draft.positions;
                     Ok(Layer {
                         source: Arc::new(mesh),
                         frozen: layout.frozen.clone(),
-                        settings: spec.map_or(layout.layering, accessory::Accessory::settings),
+                        settings,
                     })
                 })
                 .collect::<Result<Vec<_>>>()
@@ -978,6 +973,7 @@ mod tests {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         let (order, points) = unpack(&bytes).unwrap();
+        assert!(!order.rigid);
         assert_eq!(order.id, "coat");
         assert_eq!(order.pieces[1].1, 3);
         assert_eq!(points, [DVec3::new(0.25, 1.25, -0.5)]);
@@ -986,6 +982,27 @@ mod tests {
         bytes[index..].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(unpack(&bytes).is_err());
         assert!(unpack(&u32::MAX.to_le_bytes()).is_err());
+    }
+
+    #[test]
+    fn rigid_setup_preserves_thickness_and_excludes_both_pressure_directions() {
+        let order: SetupOrder = serde_json::from_str(
+            r#"{"id":"badge","rigid":true,"pieces":[["shirt",1],["badge",0]]}"#,
+        )
+        .unwrap();
+        let preview = DraftLayer {
+            id: order.id,
+            positions: Vec::new(),
+            accessory: order.accessory,
+            rigid: order.rigid,
+        };
+        let settings = preview.settings(Layering {
+            thickness_mm: 8,
+            ..Default::default()
+        });
+        assert_eq!((settings.inward, settings.outward), (0, 0));
+        assert_eq!(settings.thickness_mm, 8);
+        assert!(settings.push_out);
     }
     fn pair() -> Result<Wardrobe> {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
@@ -1418,6 +1435,178 @@ mod tests {
         doc["pieces"][1]["layering"]["thicknessMm"] = json!(13);
         std::fs::write(&path, serde_json::to_vec(&doc).unwrap())?;
         assert!(Wardrobe::open(&path).is_err());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Requires ASSDRIP_QA_HASH and a path list of tops in ASSDRIP_QA_LAYERS, inside first"]
+    fn fit_layer_stack() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let mut ws = Workspace::default();
+        ws.apply(
+            Action::New {
+                hash: std::env::var("ASSDRIP_QA_HASH").map_err(invalid)?,
+                name: "Layer QA".into(),
+            },
+            &stop,
+            &task,
+        )?;
+        let files =
+            std::env::var_os("ASSDRIP_QA_LAYERS").ok_or_else(|| invalid("ASSDRIP_QA_LAYERS"))?;
+        for path in std::env::split_paths(&files) {
+            let index = ws.wardrobe.pieces.len();
+            ws.apply(
+                Action::Add {
+                    path,
+                    copy: false,
+                    quality: Some(ImportQuality::Original),
+                },
+                &stop,
+                &task,
+            )?;
+            let piece = &ws.wardrobe.pieces[index];
+            let id = piece.id.clone();
+            let cut = if piece.name.to_lowercase().contains("vest") {
+                pattern::Cut::Upper
+            } else {
+                pattern::Cut::Sleeves
+            };
+            let sleeves = cut == pattern::Cut::Sleeves;
+            let fitted = ws.apply(
+                Action::Tailor {
+                    auto_range: false,
+                    placement_only: false,
+                    id,
+                    revision: 0,
+                    placement: Placement::default(),
+                    dress: false,
+                    hem: None,
+                    distance: if sleeves { 150. } else { 85. },
+                    ease: Some(3.),
+                    pattern: Some(pattern::Pattern {
+                        cut,
+                        low: 0.465,
+                        high: if sleeves { 0.852 } else { 0.837 },
+                        cuff: if sleeves { 0.58 } else { 0.677 },
+                        match_rise: false,
+                        straighten: 0.,
+                        pose: None,
+                        skip_correction: false,
+                        sleeve_weights: false,
+                        turns: 0,
+                    }),
+                },
+                &stop,
+                &task,
+            )?;
+            assert_eq!(fitted["pieces"][index]["weighted"], true);
+        }
+        let wardrobe = &ws.wardrobe;
+        let profile = wardrobe.profile.as_ref().unwrap();
+        let order = wardrobe.visible_layers();
+        assert!(order.len() >= 2);
+        let start = std::time::Instant::now();
+        let meshes = outfit(wardrobe, &order, &stop)?;
+        println!("Spacing took {:?}", start.elapsed());
+        // A fresh ASSDRIP_QA_PAYLOADS directory can be replayed by
+        // preview_body_contacts with the live renderer and stack enabled.
+        let packets = std::env::var_os("ASSDRIP_QA_PAYLOADS").map(PathBuf::from);
+        if let Some(dir) = &packets {
+            std::fs::create_dir(dir)?;
+            std::fs::write(
+                dir.join("body.bin"),
+                stream::surface(&profile.body, &profile.body.positions, None)?,
+            )?;
+            let thickness: Vec<_> = order
+                .iter()
+                .map(|&i| {
+                    wardrobe.pieces[i]
+                        .edit()
+                        .history
+                        .current
+                        .layering
+                        .thickness_mm
+                })
+                .collect();
+            std::fs::write(dir.join("stack.json"), json!(thickness).to_string())?;
+            std::fs::write(
+                dir.join("bones.json"),
+                serde_json::to_vec(&profile.rig.0.iter().map(|b| &b.name).collect::<Vec<_>>())
+                    .unwrap(),
+            )?;
+        }
+        let mut surfaces = vec![Surface::unsigned(&profile.body, &stop).unwrap()];
+        let mut hits = 0;
+        for (i, mesh) in meshes.iter().enumerate() {
+            let piece = &wardrobe.pieces[order[i]];
+            let original = piece.scene.garment().unwrap();
+            let count = |m| {
+                surfaces
+                    .iter()
+                    .map(|s| s.crossed_faces(m, &stop).unwrap().len())
+                    .collect::<Vec<_>>()
+            };
+            let after = count(mesh);
+            hits += after.iter().sum::<usize>();
+            if let Some(dir) = &packets {
+                std::fs::write(
+                    dir.join(format!("item-{i}.bin")),
+                    payload(wardrobe, &piece.id, None)?,
+                )?;
+                let offsets: Vec<_> = mesh
+                    .positions
+                    .iter()
+                    .zip(&original.positions)
+                    .map(|(p, q)| *p - *q)
+                    .collect();
+                std::fs::write(dir.join(format!("stack-{i}.bin")), encode_points(&offsets))?;
+            }
+            println!(
+                "{} ({} triangles), crossed faces against body and each lower layer {:?} -> {after:?}",
+                piece.name,
+                mesh.faces.len(),
+                count(original)
+            );
+            surfaces.push(Surface::unsigned(mesh, &stop).unwrap());
+        }
+        if let Ok(name) = std::env::var("ASSDRIP_QA_CLIP") {
+            let entry = motion::list(&library::for_profile(profile)?, profile)?
+                .into_iter()
+                .find(|c| c.name == name)
+                .ok_or_else(|| invalid("Missing QA clip."))?;
+            let clip = load_clip(&entry.path, profile)?;
+            if let Some(dir) = &packets {
+                std::fs::write(dir.join("clips.json"), json!([name]).to_string())?;
+                std::fs::write(
+                    dir.join("clip-0.bin"),
+                    stream::palette(&clip.samples, &profile.rig)?,
+                )?;
+            }
+            let mut total = (1..=meshes.len()).map(|n| vec![0; n]).collect::<Vec<_>>();
+            for frame in 0..clip.samples.frames() {
+                let pose = clip.samples.frame(frame).unwrap();
+                for (i, mesh) in std::iter::once(&profile.body)
+                    .chain(meshes.iter().map(AsRef::as_ref))
+                    .enumerate()
+                {
+                    let points = mesh.deform(&profile.rig, pose).unwrap();
+                    for (j, surface) in surfaces[..i].iter().enumerate() {
+                        total[i - 1][j] += surface
+                            .crossed_faces_at(mesh, &points, &stop)
+                            .unwrap()
+                            .len();
+                    }
+                    surfaces[i].set_pose(points, &stop).unwrap();
+                }
+            }
+            println!(
+                "LBS {name} {} frames, crossings per layer {total:?}",
+                clip.samples.frames()
+            );
+            hits += total.iter().flatten().sum::<usize>();
+        }
+        assert_eq!(hits, 0);
         Ok(())
     }
 

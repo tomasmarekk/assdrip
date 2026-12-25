@@ -42,6 +42,7 @@ fn store_capture(dir: &Path, file: &str, key: &str, data: &ad_interchange::Encod
 }
 
 pub(super) struct Piece {
+    pub pair_possible: bool,
     pub neckline: bool,
     pub id: String,
     pub scene: Scene,
@@ -66,11 +67,13 @@ impl Piece {
             .to_string_lossy()
             .to_string();
         let neckline = dress::has_neckline(&edit.draft.mesh);
+        let pair_possible = accessory::pair_possible(&edit.draft.mesh);
         let visible = scene.garment_visible;
         scene.clip = None;
         scene.seek(0)?;
         Ok(Self {
             id: new_item_id(),
+            pair_possible,
             neckline,
             name,
             visible,

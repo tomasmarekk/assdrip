@@ -67,20 +67,188 @@ fn separate(
     Some(groups)
 }
 
-fn detect(source: &Mesh, adjacent: &[Vec<usize>], indices: Vec<usize>) -> Option<Glove> {
-    let (a, b) = bounds(indices.iter().map(|&i| source.positions[i]));
+// A glove can be exported lying flat, with the cuff at either end. Keep
+// the source winding even on the opposite hand: use rotations, never
+// reflections. Prefer the larger transverse span for the knuckles.
+fn axes(size: DVec3) -> [DMat3; 2] {
+    let mut basis = [DVec3::Y, DVec3::X, DVec3::Z];
+    basis.sort_by(|a, b| size.dot(*b).total_cmp(&size.dot(*a)));
+    let [y, x, _] = basis;
+    [y, -y].map(|up| DMat3::from_cols(x, up, x.cross(up)).transpose())
+}
+
+// For fused fingers, plated gauntlets and mittens there is no reliable
+// per-digit correspondence. Seat the whole shell around the wrist. Bound
+// the search to anatomical dimensions and score both clearance and excess
+// space, so translating the glove off the hand cannot win.
+pub(super) fn seat(
+    profile: &Profile,
+    points: &[DVec3],
+    root: DVec3,
+    frame: DMat3,
+    length: f64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let (a, b) = bounds(points.iter().copied());
     let size = b - a;
-    if size.y < 1e-8 || !(0.32..0.95).contains(&(size.x.max(size.z) / size.y)) {
+    let span = size.max_element();
+    if span < 1e-8 || size.min_element() < 0.13 * span {
+        return Ok(None);
+    }
+    let body = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let samples = points
+        .iter()
+        .step_by(points.len().div_ceil(192))
+        .copied()
+        .collect::<Vec<_>>();
+    let cost = |rot: DMat3, center: DVec3, offset: DVec3| {
+        let mut sum = 0.;
+        for &p in &samples {
+            let q = root + frame * (rot * (p - center) + offset);
+            let hit = body.nearest(q);
+            let gap = (q - hit.point).dot(hit.normal);
+            let residual = gap - 0.004;
+            sum += if residual < 0. {
+                72. * residual.powi(2)
+            } else {
+                (hit.distance - 0.004).min(0.045).powi(2)
+            };
+        }
+        sum
+    };
+    let mut best = f64::INFINITY;
+    let mut fit = None;
+    for up in axes(size) {
+        let width = (up * size).x.abs() / span;
+        // A forearm gauntlet needs the same palm width as a short cuff.
+        let nominal = (0.94 / width).clamp(1.6, 2.45);
+        for factor in [1., 1.12] {
+            let scale = nominal * factor;
+            // Locate the wrist a hand length above the tips. Use the cuff
+            // section, not the bounding box displaced by the thumb.
+            let wrist = 1.25 / scale - 0.5;
+            let mid = (a + b) * 0.5;
+            let local = |p: &DVec3| up * (*p - mid) / span;
+            let cuff = center(
+                points
+                    .iter()
+                    .map(local)
+                    .filter(|p| (p.y - wrist).abs() < 0.065),
+            );
+            if !cuff.is_finite() {
+                continue;
+            }
+            let pivot = mid + up.transpose() * cuff.with_y(wrist) * span;
+            for quarter in 0..4 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+                let rot = yaw(quarter) * up * (length * scale / span);
+                let offset = DVec3::ZERO;
+                let score = cost(rot, pivot, offset);
+                if score < best {
+                    best = score;
+                    fit = Some((rot, pivot, offset));
+                }
+            }
+        }
+    }
+    let Some((mut rot, pivot, mut offset)) = fit else {
+        return Ok(None);
+    };
+    for step in [0.065, 0.032, 0.016] {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        for axis in [DVec3::X, DVec3::Z, DVec3::Y] {
+            let before = (rot, offset);
+            for delta in [-step, step] {
+                let turn = DMat3::from_axis_angle(axis, delta) * before.0;
+                let shift = before.1 + axis * delta * length;
+                for (r, t) in [(turn, before.1), (before.0, shift)] {
+                    let score = cost(r, pivot, t);
+                    if score < best {
+                        best = score;
+                        (rot, offset) = (r, t);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(
+        points
+            .iter()
+            .map(|&p| root + frame * (rot * (p - pivot) + offset))
+            .collect(),
+    ))
+}
+
+// A few millimetres of contact correction can fold a thin seam back on
+// itself. Limit the *difference* in displacement between neighbours,
+// preserving translations and the scale of each glove independently.
+pub(super) fn bound_correction(
+    seated: &[DVec3],
+    faces: &[ad_domain::Face],
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    if points == seated {
+        return Ok(());
+    }
+    let seams = contour::seam_parents(seated);
+    let mut shift = points
+        .iter()
+        .zip(seated)
+        .map(|(p, q)| *p - *q)
+        .collect::<Vec<_>>();
+    let mut peak: f64 = 0.;
+    for pass in 0..=8 {
+        peak = 0.;
+        for (i, face) in faces.iter().enumerate() {
+            if i % 4096 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let [a, b, c] = face.vertices.map(|v| seams[v.0 as usize]);
+            for (u, v) in [(a, b), (b, c), (c, a)] {
+                let delta = shift[v] - shift[u];
+                let limit = seated[u].distance_squared(seated[v]) * 0.45f64.powi(2);
+                if limit > 0. && delta.length_squared() > limit {
+                    let ratio = (delta.length_squared() / limit).sqrt();
+                    peak = peak.max(ratio);
+                    if pass < 8 {
+                        let relax = delta * (0.5 - 0.5 / ratio);
+                        shift[u] += relax;
+                        shift[v] -= relax;
+                    }
+                }
+            }
+        }
+        if peak == 0. {
+            break;
+        }
+    }
+    // The final read-only pass also covers a very short bevel that did
+    // not converge with the rest of the shell. Keep its change below 60%.
+    let gain = 1. / (peak * 0.75).max(1.);
+    for (i, point) in points.iter_mut().enumerate() {
+        *point = seated[i] + shift[seams[i]] * gain;
+    }
+    Ok(())
+}
+
+fn detect(source: &[DVec3], adjacent: &[Vec<usize>], indices: Vec<usize>) -> Option<Glove> {
+    let (a, b) = bounds(indices.iter().map(|&i| source[i]));
+    let size = b - a;
+    let span = size.max_element();
+    let upright = axes(size);
+    if span < 1e-8 || !(0.32..0.95).contains(&((upright[0] * size).x / span)) {
         return None;
     }
-    let axis = yaw(u8::from(size.z > size.x));
-    let mut local = vec![DVec3::ZERO; source.positions.len()];
-    for &i in &indices {
-        local[i] = axis * (source.positions[i] - (a + b) * 0.5) / size.y;
-    }
-    let digits = [-0.20, -0.23, -0.17, -0.26, -0.14, -0.29, -0.32, -0.11]
-        .into_iter()
-        .find_map(|cut| separate(&local, adjacent, &indices, cut))?;
+    let mut local = vec![DVec3::ZERO; source.len()];
+    let digits = upright.into_iter().find_map(|axis| {
+        for &i in &indices {
+            local[i] = axis * (source[i] - (a + b) * 0.5) / span;
+        }
+        [-0.20, -0.23, -0.17, -0.26, -0.14, -0.29, -0.32, -0.11]
+            .into_iter()
+            .find_map(|cut| separate(&local, adjacent, &indices, cut))
+    })?;
     let mean = |d: usize| center(digits[d].iter().map(|&i| local[i]));
     let x = (mean(1) - mean(4)).with_y(0.).try_normalize()?;
     let z = x.cross(DVec3::Y);
@@ -357,6 +525,18 @@ impl Glove {
     }
 }
 
+// Five disconnected tips can also be formed by seams and metal plates.
+// Validate the candidate before accepting the finger binding. A uniform
+// change of units has no effect on the edge ratios relative to the median.
+fn plausible_registration(edges: &mut [f64]) -> bool {
+    if edges.is_empty() {
+        return false;
+    }
+    let mid = edges.len() / 2;
+    let scale = *edges.select_nth_unstable_by(mid, f64::total_cmp).1;
+    scale > 0. && edges.iter().filter(|&&e| e > 2. * scale).count() * 100 < edges.len()
+}
+
 pub(super) fn fit(
     profile: &Profile,
     mesh: &Mesh,
@@ -386,7 +566,7 @@ pub(super) fn fit(
     }
     let half = |side| {
         detect(
-            mesh,
+            &mesh.positions,
             &adjacent,
             sides
                 .iter()
@@ -395,15 +575,42 @@ pub(super) fn fit(
                 .collect(),
         )
     };
-    let (Some(a), Some(b)) = (half(true), half(false)) else {
-        return Ok(None);
-    };
+    let mut hands = Vec::new();
+    for side in [true, false] {
+        if sides.contains(&side) {
+            let Some(hand) = half(side) else {
+                return Ok(None);
+            };
+            hands.push(hand);
+        }
+    }
+    match hands.as_slice() {
+        [hand] if hand.left != sides[0] => return Ok(None),
+        [a, b] if a.left == b.left => return Ok(None),
+        _ => {}
+    }
     let mut points = mesh.positions.clone();
     let mut weights = vec![[(BoneId(0), 0.); 3]; n];
-    if a.left == b.left
-        || a.place(profile, &mut points, &mut weights).is_none()
-        || b.place(profile, &mut points, &mut weights).is_none()
+    if hands
+        .into_iter()
+        .any(|hand| hand.place(profile, &mut points, &mut weights).is_none())
     {
+        return Ok(None);
+    }
+    let mut edges = Vec::with_capacity(mesh.faces.len() * 3);
+    for (i, face) in mesh.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let [a, b, c] = face.vertices.map(|v| v.0 as usize);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let rest = mesh.positions[u].distance(mesh.positions[v]);
+            if rest > 1e-10 {
+                edges.push(points[u].distance(points[v]) / rest);
+            }
+        }
+    }
+    if !plausible_registration(&mut edges) {
         return Ok(None);
     }
     let mut skin = Skin {
@@ -529,6 +736,76 @@ fn append_binding(skin: &mut Skin, mut w: Binding) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn finger_registration_rejects_stretched_webs_independent_of_units() {
+        for factor in [0.001, 1., 1000.] {
+            let mut edges = [factor; 200];
+            edges[0] = 3. * factor;
+            let mut sparse = edges;
+            assert!(plausible_registration(&mut sparse));
+            edges[1] = 3. * factor;
+            assert!(!plausible_registration(&mut edges));
+        }
+    }
+
+    #[test]
+    fn contact_correction_preserves_tiny_bevels_and_shared_corners() {
+        use ad_domain::{Face, VertexId};
+        let rest = [
+            DVec3::ZERO,
+            DVec3::X * 0.00005,
+            DVec3::Y * 0.01,
+            DVec3::ZERO,
+        ];
+        let mut points = rest;
+        points[1].z += 0.005;
+        let faces = [Face {
+            vertices: [0, 1, 2].map(VertexId),
+            slot: 0,
+        }];
+        bound_correction(&rest, &faces, &mut points, &AtomicBool::new(false)).unwrap();
+        assert_eq!(points[0], points[3]);
+        assert!(points[0].z > 0.);
+        assert!(points[0].distance(points[1]) <= 1.6 * rest[0].distance(rest[1]));
+    }
+
+    #[test]
+    fn fingertip_orientation_preserves_chirality_for_every_export_axis() {
+        let mut points = vec![];
+        let mut adj = vec![vec![]; 41];
+        for (finger, start) in [-0.39, -0.46, -0.50, -0.47, -0.27].into_iter().enumerate() {
+            for i in 0..8 {
+                let id = points.len();
+                let t = i as f64 / 7.;
+                points.push(DVec3::new(
+                    finger as f64 * 0.12,
+                    start + (-0.2 - start) * t,
+                    0.06 * (1. - t),
+                ));
+                if i > 0 {
+                    adj[id].push(id - 1);
+                    adj[id - 1].push(id);
+                }
+            }
+        }
+        points.push(DVec3::new(0.24, 0.5, 0.));
+        for axis in [DVec3::X, DVec3::Y, DVec3::Z] {
+            for turn in 0..4 {
+                let rot = DMat3::from_axis_angle(axis, std::f64::consts::FRAC_PI_2 * turn as f64);
+                for sign in [1., -1.] {
+                    let source = points
+                        .iter()
+                        .map(|p| rot * p.with_z(p.z * sign))
+                        .collect::<Vec<_>>();
+                    let glove = detect(&source, &adj, (0..source.len()).collect()).unwrap();
+                    assert_eq!(glove.left, sign > 0.);
+                    assert_eq!(glove.digits[0][0], 32);
+                    assert_eq!(glove.digits[4][0], 0);
+                }
+            }
+        }
+    }
+
     #[test]
     fn cuff_weights_are_sorted_even_when_the_twist_chain_runs_backwards() {
         let mut skin = Skin {

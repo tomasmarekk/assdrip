@@ -7,6 +7,7 @@ use glam::{DMat3, DVec3};
 pub(super) mod caps;
 mod gloves;
 mod harness;
+mod headwear;
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
@@ -14,6 +15,10 @@ pub(super) enum Kind {
     Right,
     Pair,
     Gloves,
+    GloveLeft,
+    GloveRight,
+    Belt,
+    Hood,
     Backpack,
     Glasses,
     Hat,
@@ -64,7 +69,10 @@ impl Kind {
             Self::Pair | Self::Gloves => unreachable!("a pair has two attachment bones"),
             Self::Left => "foot_l",
             Self::Right => "foot_r",
-            Self::Hat | Self::Glasses => "head",
+            Self::GloveLeft => "hand_l",
+            Self::GloveRight => "hand_r",
+            Self::Belt => "spine_01",
+            Self::Hat | Self::Glasses | Self::Hood => "head",
             Self::Backpack => "spine_05",
             Self::Tie => "spine_05",
         }
@@ -80,6 +88,10 @@ impl Kind {
         match self {
             Self::Pair => "Both shoes",
             Self::Gloves => "Both gloves",
+            Self::GloveLeft => "Left glove",
+            Self::GloveRight => "Right glove",
+            Self::Belt => "Belt",
+            Self::Hood => "Hood",
             Self::Left => "Left",
             Self::Right => "Right",
             Self::Hat => "Head",
@@ -143,6 +155,9 @@ fn yaw(i: u8) -> DMat3 {
     DMat3::from_rotation_y((i as f64) * std::f64::consts::FRAC_PI_2)
 }
 fn forward(points: &[DVec3], kind: Kind, mid: DVec3, size: DVec3) -> u8 {
+    if matches!(kind, Kind::Belt | Kind::Hood) {
+        return u8::from(kind == Kind::Belt && size.z > size.x);
+    }
     let mut d = DVec3::ZERO;
     for &v in points {
         let q = v - mid;
@@ -213,6 +228,11 @@ fn align(
         spec.turns,
         forward(points, kind, center, high - low),
     )?);
+    let turn = if !spec.keep && spec.turns == 0 && matches!(kind, Kind::Glasses | Kind::Hat) {
+        headwear::orient(points, center, high - low, kind, turn)
+    } else {
+        turn
+    };
     let mut out: Vec<_> = points.iter().map(|p| turn * (*p - center)).collect();
     if matches!(kind, Kind::Left | Kind::Right) && spec.turns == 0 {
         // Find the actual sole axis when a boot was exported diagonally.
@@ -245,7 +265,9 @@ fn align(
     let (lo, hi) = bounds(out.iter().copied());
     let size = (hi - lo).max(DVec3::splat(1e-6));
     match kind {
-        Kind::Pair | Kind::Gloves => return Err(invalid("Select an individual foot.")),
+        Kind::Pair | Kind::Gloves | Kind::GloveLeft | Kind::GloveRight => {
+            return Err(invalid("Select an individual foot."));
+        }
         Kind::Left | Kind::Right => {
             let left = kind == Kind::Left;
             let ball = bone(profile, if left { "ball_l" } else { "ball_r" })?.1;
@@ -283,6 +305,43 @@ fn align(
             }
         }
         Kind::Backpack => return Err(invalid("Select the backpack harness.")),
+        Kind::Belt | Kind::Hood => {
+            // Measure the waist without including either wrist. Size a hood
+            // from its crown so a wide shoulder cape cannot shrink the hood.
+            let hood = kind == Kind::Hood;
+            let (a, b) = bounds(profile.body.positions.iter().copied().filter(|p| {
+                if hood {
+                    p.y >= joint.y - height * 0.02
+                } else {
+                    (p.y - joint.y).abs() <= height * 0.016
+                        && (p.x - joint.x).abs() <= height * 0.13
+                }
+            }));
+            let (low, high) = bounds(
+                out.iter()
+                    .copied()
+                    .filter(|p| !hood || p.y >= hi.y - size.y * 0.42),
+            );
+            let span = (high - low).max(size * 0.45);
+            if !a.is_finite() || !(b - a).is_finite() || span.min_element() <= 0. {
+                return Err(invalid("Cannot locate the attachment. Try Self-position."));
+            }
+            let fit = ((b.x - a.x + 0.016) / span.x).max((b.z - a.z + 0.016) / span.z);
+            let scale = if spec.keep {
+                1.
+            } else {
+                fit.min(height * if hood { 0.36 } else { 0.30 } / size.max_element())
+            };
+            let mut dest = (a + b) * 0.5 - (low + high) * 0.5 * scale;
+            dest.y = if hood {
+                top.y + 0.017 - hi.y * scale
+            } else {
+                joint.y
+            };
+            for p in &mut out {
+                *p = dest + *p * scale;
+            }
+        }
         Kind::Glasses => {
             // Size across the temples. The lens plane sits at the upper
             // bridge of the nose, not forward of the tip of the nose.
@@ -296,7 +355,16 @@ fn align(
                     .filter(|p| (p.y - eye).abs() < height * 0.006),
             );
             if !a.is_finite() || b.x - a.x < 0.02 {
-                return Err(invalid("Cannot locate the temples. Try Position first."));
+                return Err(invalid("Cannot locate the temples. Try Self-position."));
+            }
+            if !spec.keep
+                && spec.turns == 0
+                && let Some((scale, position)) = headwear::band(&out, size, a, b, eye)
+            {
+                for p in &mut out {
+                    *p = position + *p * scale;
+                }
+                return Ok(out);
             }
             let scale = if spec.keep {
                 1.
@@ -310,7 +378,7 @@ fn align(
                 let mut local = *p - pivot;
                 // Lift the earpieces, leaving the rigid lenses and bridge
                 // together at a mild pantoscopic angle.
-                if !spec.keep {
+                if !spec.keep && size.z > 0.18 * size.x {
                     let bend = smooth((-local.z / size.z - 0.07) / 0.82);
                     local.y += size.z * 0.187 * bend;
                     local.x *= 1. + 0.065 * bend;
@@ -468,54 +536,82 @@ fn align(
 
 // Split only across a clear lateral gap. No triangle may stretch between
 // the two feet. Keep the original vertex, UV and material indices throughout.
-fn pair_sides(source: &Mesh, gloves: bool) -> Result<Vec<bool>> {
+fn split_axis(source: &Mesh) -> Option<(usize, f64)> {
     let points = &source.positions;
     let (a, b) = bounds(points.iter().copied());
-    let axis = if gloves && b.z - a.z > b.x - a.x {
-        2
+    let axes = if b.z - a.z > b.x - a.x {
+        [2, 0]
     } else {
-        0
+        [0, 2]
     };
-    let mid = (a[axis] + b[axis]) * 0.5;
-    let gap = (b[axis] - a[axis]) * 0.025;
+    axes.into_iter().find_map(|axis| {
+        let mid = (a[axis] + b[axis]) * 0.5;
+        let gap = (b[axis] - a[axis]) * 0.01;
+        if gap <= 0. || points.iter().any(|p| (p[axis] - mid).abs() <= gap) {
+            return None;
+        }
+        let mut count = [0usize; 2];
+        for f in &source.faces {
+            let [i, j, k] = f.vertices.map(|v| points[v.0 as usize][axis] > mid);
+            if i != j || i != k {
+                return None;
+            }
+            count[usize::from(i)] += 1;
+        }
+        // A loose tag or buckle on a single shoe is not a second shoe.
+        (count[0].min(count[1]) * 6 >= source.faces.len()).then_some((axis, mid))
+    })
+}
+
+pub(super) fn pair_possible(source: &Mesh) -> bool {
+    split_axis(source).is_some()
+}
+
+fn pair_sides(source: &Mesh, gloves: bool) -> Result<Vec<bool>> {
+    let points = &source.positions;
+    let (axis,mid) = split_axis(source).ok_or_else(||invalid(
+            "Choose Both for two separate pieces. For one piece, select a side or use Self-position.",
+        ))?;
     let positive = points.iter().map(|p| p[axis] > mid).collect::<Vec<_>>();
-    if gap <= 0.
-        || points.iter().any(|p| (p[axis] - mid).abs() <= gap)
-        || source.faces.iter().any(|f| {
-            let [i, j, k] = f.vertices.map(|v| positive[v.0 as usize]);
-            i != j || i != k
-        })
-    {
-        return Err(invalid(
-            "Choose Both for two separate pieces. For one piece, select a side or use Position first.",
-        ));
-    }
     if gloves {
         return Ok(positive);
     }
     let half = points
         .iter()
         .copied()
-        .filter(|p| p.x > mid)
+        .filter(|p| p[axis] > mid)
         .collect::<Vec<_>>();
     let (low, high) = bounds(half.iter().copied());
-    let reversed = forward(&half, Kind::Left, (low + high) * 0.5, high - low) == 2;
+    let reversed =
+        forward(&half, Kind::Left, (low + high) * 0.5, high - low) == if axis == 0 { 2 } else { 3 };
     Ok(positive.into_iter().map(|side| side != reversed).collect())
 }
 
-fn glove(profile: &Profile, points: &[DVec3], left: bool, spec: Accessory) -> Result<Vec<DVec3>> {
+fn glove(
+    profile: &Profile,
+    points: &[DVec3],
+    left: bool,
+    spec: Accessory,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
     let side = if left { "l" } else { "r" };
     let joint = |name: &str| bone(profile, &format!("{name}_{side}")).map(|(_, x)| x);
     let root = joint("hand")?;
     let finger = joint("middle_03")? - root;
     let across = joint("index_01")? - joint("pinky_01")?;
-    let invalid_hand = || invalid("Check hand landmarks or use Position first.");
+    let invalid_hand = || invalid("Check hand landmarks or use Self-position.");
     let forward = finger.try_normalize().ok_or_else(invalid_hand)?;
     let normal = forward
         .cross(across)
         .try_normalize()
         .ok_or_else(invalid_hand)?;
     let frame = DMat3::from_cols(normal.cross(forward), -forward, normal);
+    if !spec.keep
+        && spec.turns == 0
+        && let Some(fit) = gloves::seat(profile, points, root, frame, finger.length(), stop)?
+    {
+        return Ok(fit);
+    }
     let (a, b) = bounds(points.iter().copied());
     let size = b - a;
     if size.y < 1e-8 {
@@ -617,26 +713,84 @@ fn seat_headwear(
     if best == 0 {
         return Ok(());
     }
+    // Rigid headwear should retain its silhouette. Try a modest uniform
+    // size change before more local corrections to ear guards and straps.
+    // Keep the bridge of the glasses at the nose while freeing the temples.
+    let (a, b) = bounds(points.iter().copied());
+    let pivot = if kind == Kind::Glasses {
+        ((a + b) * 0.5).with_z(b.z)
+    } else {
+        head
+    };
+    let original = points.to_vec();
+    for (scale, lift) in [(1.04, 0.), (1.08, 0.015), (1.12, 0.03), (1.15, 0.04)] {
+        let shift = if kind == Kind::Glasses {
+            DVec3::Z
+        } else {
+            DVec3::Y
+        };
+        for (p, src) in candidate.iter_mut().zip(&original) {
+            *p = pivot + (*src - pivot) * scale + shift * (lift * height);
+        }
+        let score = skin
+            .crossed_faces_at(mesh, &candidate, stop)
+            .map_err(author::failure)?
+            .len();
+        if score < best {
+            points.copy_from_slice(&candidate);
+            best = score;
+            if best == 0 {
+                return Ok(());
+            }
+        }
+    }
+    let start = points.to_vec();
+    for shift in headwear::offsets(&profile.body.positions, &start, head, height, kind) {
+        for (p, src) in candidate.iter_mut().zip(&start) {
+            *p = *src + shift;
+        }
+        let score = skin
+            .crossed_faces_at(mesh, &candidate, stop)
+            .map_err(author::failure)?
+            .len();
+        if score < best {
+            best = score;
+            points.copy_from_slice(&candidate);
+            if best == 0 {
+                return Ok(());
+            }
+        }
+    }
     if kind == Kind::Glasses {
         // Leave the earpieces above the pinnae. Reject adjustments that
         // would move the nose bridge more than a few millimetres.
-        for offset in [
-            DVec3::Y,
-            -DVec3::Z,
-            DVec3::Y - DVec3::Z,
-            DVec3::Y * 2.,
-            DVec3::Y * 2. - DVec3::Z,
+        let current = points.to_vec();
+        let (lo, hi) = bounds(current.iter().copied());
+        let bridge = ((lo + hi) * 0.5).with_z(hi.z);
+        for (angle, lift, depth) in [
+            (0., 0.022, 0.),
+            (0., 0., -0.022),
+            (0., 0.044, -0.022),
+            (0.12, 0., 0.),
+            (-0.12, 0., 0.),
+            (0.16, -0.02, 0.036),
+            (-0.16, 0.02, 0.036),
         ] {
-            for (p, src) in candidate.iter_mut().zip(points.iter()) {
-                *p = *src + offset * (height * 0.022);
+            let rotate = DMat3::from_rotation_x(angle);
+            let dest = bridge + DVec3::new(0., lift, depth) * height;
+            for (p, src) in candidate.iter_mut().zip(&current) {
+                *p = dest + rotate * (*src - bridge);
             }
-            if skin
+            let count = skin
                 .crossed_faces_at(mesh, &candidate, stop)
                 .map_err(author::failure)?
-                .is_empty()
-            {
+                .len();
+            if count < best {
                 points.copy_from_slice(&candidate);
-                break;
+                best = count;
+                if best == 0 {
+                    break;
+                }
             }
         }
     } else {
@@ -668,6 +822,7 @@ fn seat_headwear(
                 },
                 stop,
             )?;
+            contour::strain::limit(mesh, &mut candidate, stop)?;
             let mut score = skin
                 .crossed_faces_at(mesh, &candidate, stop)
                 .map_err(author::failure)?
@@ -711,11 +866,16 @@ fn layout(
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>)> {
     let kind = spec.kind;
-    let gloves = kind == Kind::Gloves;
+    let gloves = matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight);
     let out = if kind == Kind::Backpack {
         harness::place(profile, source, spec, stop)?
     } else if kind == Kind::Pair || gloves {
-        let left = pair_sides(source, gloves)?;
+        let left = match kind {
+            Kind::GloveLeft | Kind::GloveRight => {
+                vec![kind == Kind::GloveLeft; source.positions.len()]
+            }
+            _ => pair_sides(source, gloves)?,
+        };
         if gloves
             && !spec.keep
             && spec.turns == 0
@@ -731,8 +891,11 @@ fn layout(
                 .filter_map(|(i, &s)| (s == side).then_some(i))
                 .collect::<Vec<_>>();
             let points = indices.iter().map(|&i| out[i]).collect::<Vec<_>>();
+            if points.is_empty() {
+                continue;
+            }
             let placed = if gloves {
-                glove(profile, &points, side, spec)?
+                glove(profile, &points, side, spec, stop)?
             } else {
                 align(profile, &points, Accessory { kind, ..spec }, stop)?
             };
@@ -771,6 +934,7 @@ fn register(
         seat_headwear(profile, source, &mut out, kind, stop)?;
     }
     if spec.correct_contact() {
+        contour::strain::limit(source, &mut out, stop)?;
         let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
         let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
         let before = shoe.then(|| out.clone());
@@ -797,9 +961,20 @@ fn register(
                 p.y = p.y.max(floor - 0.004);
             }
             contour::refine_accessory(profile, source, &mut out, 0.013, stop)?;
+            contour::strain::resolve(&profile.body, source, &mut out, stop)?;
             for p in &mut out {
                 p.y = p.y.max(floor - 0.004);
             }
+        } else {
+            contour::strain::resolve(&profile.body, source, &mut out, stop)?;
+        }
+    } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
+        // If digit recognition failed, keep the wrist binding and avoid
+        // dragging fingertips towards an unrelated finger.
+        let seated = (spec.turns == 0).then(|| out.clone());
+        contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
+        if let Some(seated) = seated {
+            gloves::bound_correction(&seated, &source.faces, &mut out, stop)?;
         }
     }
     Ok((out, None))
@@ -905,7 +1080,10 @@ impl Accessory {
     fn correct_contact(self) -> bool {
         !self.keep
             && self.mount.map_or(
-                !matches!(self.kind, Kind::Hat | Kind::Glasses | Kind::Gloves),
+                !matches!(
+                    self.kind,
+                    Kind::Hat | Kind::Glasses | Kind::Gloves | Kind::GloveLeft | Kind::GloveRight
+                ),
                 |mount| mount.correct,
             )
     }
@@ -984,6 +1162,15 @@ fn rigid_skin(profile: &Profile, anchor: BoneId, count: usize) -> Skin {
         ],
     }
 }
+fn contact_notice(count: usize, message: String) -> String {
+    if count == 0 {
+        message
+    } else {
+        format!(
+            "Partial fit · {count} faces cross the body in the reference pose. Adjust placement before export.\n{message}"
+        )
+    }
+}
 fn finish(
     profile: &Profile,
     source: &Mesh,
@@ -1035,7 +1222,7 @@ fn finish(
             output.offsets.push(output.influences.len() as u32);
         }
         output
-    } else if kind == Kind::Tie {
+    } else if matches!(kind, Kind::Tie | Kind::Belt | Kind::Hood) {
         // Use the same spatial binding as the shirt and lapels. A very
         // long loose end may still be outside the transfer radius.
         let opts = ad_motion::Options {
@@ -1047,7 +1234,12 @@ fn finish(
                 .unwrap_or(8)
                 .min(8) as usize,
         };
-        match ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, opts, stop) {
+        let transfer = if kind == Kind::Tie {
+            ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, opts, stop)
+        } else {
+            ad_motion::transfer_registered(&profile.body, &mesh, opts, stop)
+        };
+        match transfer {
             Ok(t) => t.skin,
             Err(ad_geometry::Failure::Unassigned(_)) => skin(profile, &mesh.positions, kind)?,
             Err(e) => return Err(author::failure(e)),
@@ -1091,16 +1283,17 @@ pub(super) fn rigid(
     mesh.skin = rigid_skin(&profile, anchor, mesh.positions.len());
     ad_import::refresh_basis(source, &mut mesh)?;
     ad_interchange::validate_mesh(&mesh)?;
+    let crossings = ad_geometry::Surface::unsigned(&profile.body, stop)
+        .and_then(|surface| surface.crossed_faces(&mesh, stop))
+        .map_err(author::failure)?
+        .len();
     ad_geometry::check(stop).map_err(author::failure)?;
-    let settings = Layering {
-        outward: 0,
-        inward: 0,
-        ..layout.layering
-    };
+    let settings = layering::rigid(layout.layering);
     bind(&mut piece.scene, mesh, settings);
     w.dirty = true;
-    Ok(format!(
-        "Attached to {joint}. Check the placement in motion."
+    Ok(contact_notice(
+        crossings,
+        format!("Attached to {joint}. Check the placement in motion."),
     ))
 }
 
@@ -1133,6 +1326,11 @@ pub(super) fn wear(
     }
     let articulated = binding.is_some();
     let mesh = finish(&profile, source, points, binding, spec, stop)?;
+    let surface = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
+    let mut crossings = surface
+        .crossed_faces(&mesh, stop)
+        .map_err(author::failure)?
+        .len();
     let name = piece.name.clone();
     let pair = if duplicate {
         let other = spec
@@ -1169,6 +1367,10 @@ pub(super) fn wear(
             stop,
         )?;
         let mut scene = Scene::from_draft(Path::new(&edit.filename), Some(profile.clone()), draft)?;
+        crossings += surface
+            .crossed_faces(&mirrored, stop)
+            .map_err(author::failure)?
+            .len();
         let e = scene.edit.as_mut().unwrap();
         e.history.current.reversed_faces = reverse;
         e.history.current.finishes = edit.history.current.finishes.clone();
@@ -1195,20 +1397,67 @@ pub(super) fn wear(
     }
     bind(&mut w.get_mut(id)?.scene, mesh, spec.settings());
     w.dirty = true;
-    Ok(if duplicate {
-        "Both shoes are ready. Each foot has its own layer.".into()
-    } else if articulated {
-        "Both gloves follow the fingers. Check the thumbs and cuffs in motion.".into()
-    } else if spec.kind == Kind::Gloves {
-        "Each glove follows one hand. Individual fingers were not matched.".into()
-    } else {
-        format!("{} attached. Check the fit in motion.", spec.kind.label())
-    })
+    Ok(contact_notice(
+        crossings,
+        if duplicate {
+            "Both shoes attached. Each foot has its own layer.".into()
+        } else if articulated && spec.kind == Kind::Gloves {
+            "Both gloves follow the fingers. Check the thumbs and cuffs in motion.".into()
+        } else if articulated {
+            format!(
+                "{} follows the fingers. Check the thumb and cuff in motion.",
+                spec.kind.label()
+            )
+        } else if matches!(spec.kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
+            "Glove bound to the hand. Individual fingers were not matched.".into()
+        } else {
+            format!("{} attached. Check the fit in motion.", spec.kind.label())
+        },
+    ))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn pair_detection_requires_two_disjoint_substantial_halves() -> Result<()> {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
+        let scene = Scene::import(&fixture, None)?;
+        let mut mesh = scene.garment().unwrap().clone();
+        assert!(!pair_possible(&mesh));
+        let original = mesh.clone();
+        for axis in [0, 2] {
+            mesh = original.clone();
+            let shift = DVec3::AXES[axis];
+            let offset = mesh.positions.len() as u32;
+            mesh.positions
+                .extend(original.positions.iter().map(|&p| p + shift));
+            mesh.faces.extend(original.faces.iter().map(|f| {
+                let mut other = f.clone();
+                for id in &mut other.vertices {
+                    id.0 += offset;
+                }
+                other
+            }));
+            assert_eq!(split_axis(&mesh).unwrap().0, axis);
+            let sides = pair_sides(&mesh, true)?;
+            assert!(sides[..offset as usize].iter().all(|v| !*v));
+            assert!(sides[offset as usize..].iter().all(|v| *v));
+            mesh.faces[0].vertices[0].0 += offset;
+            assert!(!pair_possible(&mesh));
+            mesh.faces[0].vertices[0].0 -= offset;
+            mesh.faces.truncate(original.faces.len() + 1);
+            assert!(!pair_possible(&mesh));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn contact_warning_distinguishes_attachment_from_a_clear_fit() {
+        assert_eq!(contact_notice(0, "Attached".into()), "Attached");
+        assert!(contact_notice(12, "Attached".into()).starts_with("Partial fit · 12 faces"));
+    }
     #[test]
     fn rigid_mount_keeps_legacy_defaults_and_respects_source_size() {
         let read = |kind: &str, mount: serde_json::Value| {

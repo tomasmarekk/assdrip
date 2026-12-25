@@ -1394,9 +1394,10 @@ impl Workspace {
             pieces.push(json!({"id":p.id,"name":p.name,"visible":p.visible,"revision":g.history.revision.0,"weighted":m.skin.bones>0,
                 "canUndo":g.history.can_step(false),"canRedo":g.history.can_step(true),
                 "neckline":p.neckline, "gravity":g.history.current.gravity,"detail":g.history.current.detail,
-                "clearance":g.history.current.gap_mm,
-                "sourceName":g.filename.rsplit(['/', '\\']).next(),
                 "response":g.history.current.response,
+                "clearance":g.history.current.gap_mm,
+                "pairPossible":p.pair_possible,
+                "sourceName":g.filename.rsplit(['/', '\\']).next(),
                 "canSeparate":g.history.current.placement==Placement::default() && g.filename.rsplit_once('.').is_some_and(|(_,extension)| extension.eq_ignore_ascii_case("glb")||extension.eq_ignore_ascii_case("gltf")),
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,
@@ -1429,7 +1430,7 @@ impl Workspace {
             let meta=ad_interchange::read_metadata(&library.join(&card.hash).join("studio.json")).ok();
             json!({"hash":card.hash,"thumbnail":meta.as_ref().and_then(|m|m["thumbnail"].as_str()),"name":meta.as_ref().and_then(|m|m["label"].as_str()).unwrap_or(&card.name),"origin":card.origin,"height_cm":card.height_cm,"engine":card.engine,"studio":meta.is_some(),"reference":card.project.starts_with("reference-")})
         }).collect::<Vec<_>>();
-        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"arms":bind_pose::arms(&p.rig),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"canConnect":reconnect::source_asset(p).is_some(),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"hair":preview::has_hair(w,p),"canRefreshAppearance":preview::upgrade_dir(w).is_some(),"project":creator::linked(p).map(|p|p.0)}));
+        let profile=w.profile.as_ref().map(|p|json!({"hash":p.hash,"bones":p.rig.0.len(),"arms":bind_pose::arms(&p.rig),"jointPositions":p.rig.0.iter().map(|b|(&b.name,b.bind.w_axis.truncate().to_array())).collect::<std::collections::BTreeMap<_,_>>(),"boneNames":p.rig.0.iter().map(|b|&b.name).collect::<Vec<_>>(),"faces":p.body.faces.len(),"name":wardrobe::profile_name(p),"canConnect":reconnect::source_asset(p).is_some(),"skin":w.preview.is_some()||creator::skin_dir(p).is_some(),"hair":preview::has_hair(w,p),"canRefreshAppearance":preview::upgrade_dir(w).is_some(),"project":creator::linked(p).map(|p|p.0)}));
         let clip=w.clip.as_ref().map(|c|json!({"identity":ad_interchange::sha256(&c.original.json),"name":c.id.0,"frames":c.samples.frames(),"fps":c.samples.rate_num as f64/c.samples.rate_den as f64}));
         Ok(
             json!({"profile":profile,"clip":clip,"cards":cards,"clips":clips,"peers":publish::peers(w)}),
