@@ -1,5 +1,6 @@
 //! Private regression suite. ASSDRIP_QA_CASES is a JSON array of {path, action?}.
 //! Paths are relative to the manifest. Omit the studio action for import-only QA.
+//! To exercise a separate user-selected copy first, add "extract": [axis, positive].
 //! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
 //! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
 use super::*;
@@ -12,6 +13,7 @@ mod contacts;
 struct Case {
     path: PathBuf,
     action: Option<Value>,
+    extract: Option<(usize, bool)>,
 }
 
 fn import(path: &Path, stop: &AtomicBool) -> Result<(ad_import::Draft, bool)> {
@@ -56,12 +58,25 @@ fn fit(
     profile: Arc<Profile>,
     scene: Scene,
     mut action: Value,
+    extract: Option<(usize, bool)>,
     stop: &AtomicBool,
 ) -> Result<Workspace> {
     let mut ws = Workspace::default();
     ws.wardrobe.profile = Some(profile);
     ws.wardrobe.add(scene)?;
-    let p = &ws.wardrobe.pieces[0];
+    if let Some((axis, positive)) = extract {
+        let p = &ws.wardrobe.pieces[0];
+        let request = Action::ExtractItem {
+            id: p.id.clone(),
+            revision: p.edit().history.revision.0,
+            axis,
+            positive,
+        };
+        ws.apply(request, stop, &TaskProgress::default())?;
+        assert_eq!(ws.wardrobe.pieces.len(), 2);
+        assert!(!ws.wardrobe.pieces[0].visible);
+    }
+    let p = ws.wardrobe.pieces.last().unwrap();
     action["id"] = json!(p.id);
     action["revision"] = json!(p.edit().history.revision.0);
     if action["placement"].is_null() {
@@ -147,8 +162,11 @@ fn garment_corpus() -> Result<()> {
             };
             row["stage"] = json!("fit");
             let scene = Scene::from_draft(&file, Some(profile.clone()), draft)?;
-            let ws = fit(profile.clone(), scene, action, &stop)?;
-            let piece = &ws.wardrobe.pieces[0];
+            if let Some(side) = case.extract {
+                row["extract"] = json!(side);
+            }
+            let ws = fit(profile.clone(), scene, action, case.extract, &stop)?;
+            let piece = ws.wardrobe.pieces.last().unwrap();
             if let Some(dir) = &payloads {
                 std::fs::write(
                     dir.join(format!("item-{index}.bin")),
@@ -158,6 +176,10 @@ fn garment_corpus() -> Result<()> {
             let mesh = piece.scene.garment().unwrap();
             ad_interchange::validate_mesh(mesh)?;
             let source = &piece.edit().draft.mesh;
+            if case.extract.is_some() {
+                row["extractedFaces"] = json!(source.faces.len());
+                assert!(source.faces.len() < ws.wardrobe.pieces[0].edit().draft.mesh.faces.len());
+            }
             if mesh.skin.bones != profile.body.skin.bones
                 || mesh.positions.len() != source.positions.len()
                 || mesh.faces.len() != source.faces.len()

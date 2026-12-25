@@ -938,6 +938,8 @@ impl Workspace {
                     match (axis, positive) {
                         (0, false) => "Left",
                         (0, true) => "Right",
+                        (1, false) => "Lower",
+                        (1, true) => "Upper",
                         (_, true) => "Front",
                         _ => "Back",
                     }

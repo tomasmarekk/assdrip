@@ -3,9 +3,11 @@ import { armEditor, type ArmPose, type ArmRig } from "./bind-pose";
 import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
 import { decodeDistances, type Field } from "./live-fit";
+import { stretchedEdgePercent } from "./fit-strain";
 import { handles } from "./handles";
 import { placementMatrix, spacingInput, type Mode } from "./placement";
 import { identity, suggest, setupHint } from "./zones";
+import { splitHint, type SplitAxis } from "./split";
 import { placeAttachment, type Joints } from "./attachment";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, necklineView, type Issue } from "./findings";
@@ -150,7 +152,7 @@ export class Viewport {
     T.BufferGeometry,
     Promise<string | undefined>
   >();
-  thumbnail(id: string, part?: { axis: 0 | 2; positive: boolean }) {
+  thumbnail(id: string, part?: { axis: SplitAxis; positive: boolean }) {
     if (part) return this.captureThumbnail(id, part).catch(() => undefined);
     const layer = this.layers.get(id);
     if (!layer) return;
@@ -166,7 +168,7 @@ export class Viewport {
   }
   private async captureThumbnail(
     id: string,
-    part?: { axis: 0 | 2; positive: boolean },
+    part?: { axis: SplitAxis; positive: boolean },
   ) {
     const layer = this.layers.get(id);
     if (!layer) return;
@@ -179,9 +181,10 @@ export class Viewport {
     let box = geo.boundingBox!;
     let clip: T.Plane | undefined;
     if (part) {
-      // The copy command splits at the midpoint of the source bounds.
       const { axis, positive } = part;
-      const mid = (box.min.getComponent(axis) + box.max.getComponent(axis)) / 2;
+      const split = splitHint(geo);
+      if (split?.axis !== axis) return;
+      const mid = split.plane;
       const vertices = geo.getAttribute("position");
       const point = new T.Vector3();
       box = new T.Box3();
@@ -927,6 +930,10 @@ export class Viewport {
       item.pairPossible,
     );
   }
+  separation(id: string) {
+    const geometry = this.layers.get(id)?.mesh.geometry;
+    return geometry && splitHint(geometry);
+  }
   placementFor(
     id: string,
     selection: Set<number>,
@@ -1060,6 +1067,21 @@ export class Viewport {
   }
   private fitGeometry?: T.BufferGeometry;
   private boundPoints?: Float32Array;
+  fitStretch(item: Piece, positions: Float32Array) {
+    const layer = this.layers.get(item.id);
+    if (
+      !layer ||
+      layer.revision !== item.revision ||
+      item.fit ||
+      item.placement.factors?.some((f) => f !== 1)
+    )
+      return;
+    return stretchedEdgePercent(
+      layer.verts,
+      layer.detail.originalIndices(),
+      positions,
+    );
+  }
   pattern(id: string, positions: Float32Array) {
     const layer = this.layers.get(id);
     if (!layer) return;

@@ -13,7 +13,7 @@ export function LayerThumb({
   piece: Piece;
   view?: Viewport;
   ready: boolean;
-  axis?: 0 | 2;
+  axis?: 0 | 1 | 2;
   positive?: boolean;
 }) {
   const [image, set] = useState<string>();

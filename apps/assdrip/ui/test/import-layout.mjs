@@ -434,4 +434,30 @@ export async function checkImportScreens({ open, button, measure, capture }) {
     axis: 0,
     positive: true,
   });
+  const vertical = await open({
+    name: "Sample",
+    profile: null,
+    pieces: [{ name: "Panel", faces: 2, canSeparate: true }],
+    outfits: [],
+    fixture: { split: "vertical" },
+  });
+  await vertical.locator(".layer").click();
+  await vertical.locator(".fitActions button").first().click();
+  await click("Review mesh");
+  await click("Separate items");
+  await vertical.waitForFunction(
+    () => document.querySelectorAll(".meshThumb img").length === 3,
+  );
+  await vertical.getByRole("button", { name: /Upper item/ }).click();
+  await click("Fit selected item");
+  await vertical.waitForFunction(
+    () => window.actions.at(-1)?.type === "extractItem",
+  );
+  assert.deepEqual(await vertical.evaluate(() => window.actions.at(-1)), {
+    type: "extractItem",
+    id: "piece-0",
+    revision: 0,
+    axis: 1,
+    positive: true,
+  });
 }

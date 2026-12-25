@@ -22,13 +22,24 @@ type Review = {
   back: () => void;
 } & (
   | { kind: "open"; count: number; accept: () => void }
-  | { kind: "split"; axis: 0 | 2; accept: (positive?: boolean) => void }
+  | { kind: "split"; axis: 0 | 1 | 2; accept: (positive?: boolean) => void }
 );
 
 export function MeshReview(props: Review) {
   const { item, view, busy, back } = props;
-  const [choice, select] = useState(props.kind === "open" ? 1 : 0);
+  const [split] = useState(() =>
+    props.kind === "split" ? view.separation(item.id) : undefined,
+  );
+  const [choice, select] = useState(
+    props.kind === "open" || (split && split.above > 2 * split.below) ? 1 : 0,
+  );
   const [details, expand] = useState(false);
+  const describe = (faces?: number) =>
+    !faces
+      ? "Separate copy"
+      : faces === 1
+        ? "1 triangle"
+        : faces.toLocaleString("en") + " triangles";
   const triangles = new Intl.NumberFormat("en", {
     notation: "compact",
     maximumFractionDigits: 1,
@@ -45,8 +56,14 @@ export function MeshReview(props: Review) {
           [item.name + " · Open", "New editable copy"],
         ]
       : [
-          [props.axis === 0 ? "Left item" : "Back item", "Separate copy"],
-          [props.axis === 0 ? "Right item" : "Front item", "Separate copy"],
+          [
+            ["Left item", "Lower item", "Back item"][props.axis],
+            describe(split?.below),
+          ],
+          [
+            ["Right item", "Upper item", "Front item"][props.axis],
+            describe(split?.above),
+          ],
           [item.name, "Keep both together"],
         ];
   const viewButtons = (angle: number, label: string) => (

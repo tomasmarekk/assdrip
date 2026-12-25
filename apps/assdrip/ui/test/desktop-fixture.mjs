@@ -343,6 +343,12 @@ export function installBridge(scenario) {
                 i * 12,
               );
             data.set([0, 1, 2, 3, 5, 4], 78);
+            if (stub.split === "vertical") {
+              for (let i = 0; i < 6; i++) {
+                points[i * 12] = i % 3 === 0 ? -0.5 : 0.5;
+                points[i * 12 + 1] = [0, 0, 0.1, 0.3, 0.3, 1][i];
+              }
+            }
             return data.buffer;
           }
           // Version 2. Optionally reference the same four influences on all three points.

@@ -1,6 +1,7 @@
 import * as T from "three";
 import type { Placement } from "./api";
 import { garmentKind } from "./categories.ts";
+import { splitHint, type SplitAxis } from "./split.ts";
 
 // Vertical limits are fractions of standing height. Measure horizontal and
 // depth bounds from this character, excluding unrelated arms and legs.
@@ -168,7 +169,7 @@ export function setupHint(
       : /\bleft\b/i.test(label)
         ? "left"
         : "right";
-  let split: 0 | 2 | undefined;
+  let split: SplitAxis | undefined;
   const box = geometry?.boundingBox;
   if (box) {
     const size = box.getSize(new T.Vector3()),
@@ -194,8 +195,11 @@ export function setupHint(
     )
       side = "pair";
     if (side !== "pair" && pos.count > 0) {
-      if (size.z > 0 && depthGap > size.z * 0.085) split = 2;
-      else if (size.x > 0 && gap > size.x * 0.085) split = 0;
+      if (!geometry.index && pos.count % 3 !== 0) {
+        // Point-only setup previews have no triangle topology to inspect.
+        if (size.z > 0 && depthGap > size.z * 0.085) split = 2;
+        else if (size.x > 0 && gap > size.x * 0.085) split = 0;
+      } else split = splitHint(geometry)?.axis;
     }
     if (
       (kind === "Top" && size.y > 1.3 * width) ||

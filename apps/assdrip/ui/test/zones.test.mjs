@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
+import { splitHint } from "../src/split.ts";
 import {
   selectionFor,
   switchZone,
@@ -230,4 +231,51 @@ test("offer separated variants with a clear gap, keep connected hats whole", () 
   }
   assert.equal(hint(1).split, 2);
   assert.equal(hint(0.06).split, undefined);
+});
+
+test("off-centre split uses the empty interval and counts faces on each side", () => {
+  for (const axis of [0, 1, 2]) {
+    const across = (axis + 1) % 3;
+    const points = [0, 1, 1, 3, 3, 10, 9].map((v, i) =>
+      new T.Vector3()
+        .setComponent(axis, v)
+        .setComponent(across, i % 2)
+        .toArray(),
+    );
+    const g = new T.BufferGeometry();
+    g.setAttribute("position", new T.Float32BufferAttribute(points.flat(), 3));
+    g.setIndex([0, 1, 2, 3, 4, 5, 4, 5, 6]);
+    g.computeBoundingBox();
+    assert.equal(setupHint("Panel", false, g).split, axis);
+    const split = splitHint(g);
+    assert.ok(split.plane > 1 && split.plane < 3);
+    assert.deepEqual([split.below, split.above], [1, 2]);
+    g.setIndex([0, 1, 2, 3, 4, 5, 4, 5, 6, 1, 2, 4]);
+    assert.equal(splitHint(g), undefined);
+  }
+});
+
+test("small or equally plausible off-centre gaps never suggest a cut", () => {
+  for (const spans of [
+    [
+      [0, 1],
+      [4, 6],
+      [9, 10],
+    ],
+    [
+      [0, 1],
+      [1.1, 10],
+    ],
+  ]) {
+    const g = new T.BufferGeometry();
+    g.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(
+        spans.flatMap(([a, b]) => [0, a, 0, 1, a, 0, 0, b, 0]),
+        3,
+      ),
+    );
+    g.computeBoundingBox();
+    assert.equal(splitHint(g), undefined);
+  }
 });

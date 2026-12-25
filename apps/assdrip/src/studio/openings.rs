@@ -160,18 +160,75 @@ pub(super) async fn blocked_openings(
     .map_err(|e| e.to_string())?
 }
 
-fn separate(mesh: &Mesh, axis: usize, positive: bool, stop: &AtomicBool) -> Result<Vec<bool>> {
-    if !matches!(axis, 0 | 2) {
-        return Err(invalid("Choose X or Z."));
+// Match the preview in split.ts. Mark the full projection of every
+// triangle, including long edges whose endpoints straddle an empty strip.
+fn split_plane(mesh: &Mesh, axis: usize, stop: &AtomicBool) -> Result<f64> {
+    if axis > 2 {
+        return Err(invalid("Choose X, Y or Z."));
     }
-    let (a, b) = mesh
-        .positions
-        .iter()
-        .map(|p| p[axis])
-        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), x| {
-            (a.min(x), b.max(x))
-        });
-    let center = (a + b) * 0.5;
+    let no_gap = || invalid("These parts are connected or too close to separate.");
+    let mut lo = DVec3::INFINITY;
+    let mut hi = DVec3::NEG_INFINITY;
+    for (i, face) in mesh.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        for id in face.vertices {
+            let p = mesh.positions[id.0 as usize].as_vec3().as_dvec3();
+            lo = lo.min(p);
+            hi = hi.max(p);
+        }
+    }
+    let size = hi - lo;
+    let span = size[axis];
+    if !span.is_finite() || span <= 0. {
+        return Err(no_gap());
+    }
+    let center = lo[axis] + span * 0.5;
+    let mut centered = true;
+    let mut edges = [0i32; 257];
+    let bin = |v: f64| (((v - lo[axis]) * 256. / span) as usize).min(255);
+    for (i, f) in mesh.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let p = DVec3::from_array(
+            f.vertices
+                .map(|v| f64::from(mesh.positions[v.0 as usize][axis] as f32)),
+        );
+        let (a, b) = (p.min_element(), p.max_element());
+        centered &= b < center - span * 0.08 || a > center + span * 0.08;
+        edges[bin(a)] += 1;
+        edges[bin(b) + 1] -= 1;
+    }
+    if centered {
+        return Ok(center);
+    }
+    let (mut depth, mut run, mut best, mut second) = (0, 0, 0, 0);
+    let mut plane = 0.;
+    for (i, &delta) in edges[..256].iter().enumerate() {
+        depth += delta;
+        if depth == 0 {
+            run += 1;
+        } else {
+            if run > best {
+                second = best;
+                best = run;
+                plane = lo[axis] + (i as f64 - run as f64 * 0.5) * span / 256.;
+            } else {
+                second = second.max(run);
+            }
+            run = 0;
+        }
+    }
+    if best as f64 * span < 25.6 * size.max_element() || second * 5 >= best * 4 {
+        return Err(no_gap());
+    }
+    Ok(plane)
+}
+
+fn separate(mesh: &Mesh, axis: usize, positive: bool, stop: &AtomicBool) -> Result<Vec<bool>> {
+    let center = split_plane(mesh, axis, stop)?;
     let mut skip = Vec::with_capacity(mesh.faces.len());
     for (i, f) in mesh.faces.iter().enumerate() {
         if i % 2048 == 0 {
@@ -180,9 +237,11 @@ fn separate(mesh: &Mesh, axis: usize, positive: bool, stop: &AtomicBool) -> Resu
         let delta = f
             .vertices
             .map(|v| mesh.positions[v.0 as usize][axis] - center);
-        if delta.iter().any(|&d| {
-            d.abs() <= (b - a) * 0.08 || d.is_sign_positive() != delta[0].is_sign_positive()
-        }) {
+        // Check the actual f64 source again before extracting any faces.
+        if delta
+            .iter()
+            .any(|&d| d == 0. || d.is_sign_positive() != delta[0].is_sign_positive())
+        {
             return Err(invalid(
                 "These parts are connected or too close to separate.",
             ));
@@ -295,6 +354,45 @@ mod tests {
         assert!(separate(&mesh, 0, true, &stop).is_err());
         mesh.faces[0].vertices[2] = VertexId(4);
         assert!(separate(&mesh, 2, true, &stop).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn off_center_split_keeps_the_chosen_side_and_rejects_bridges_and_ambiguous_gaps() -> Result<()>
+    {
+        let mut mesh = ad_interchange::load_profile(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fixed/data/profile.json"),
+        )?
+        .body;
+        let stop = AtomicBool::new(false);
+        let panels = |mesh: &mut Mesh, ranges: &[(f64, f64)]| {
+            mesh.faces.clear();
+            mesh.positions.clear();
+            for &(a, b) in ranges {
+                let i = mesh.positions.len() as u32;
+                mesh.positions.extend([
+                    DVec3::new(0., a, 0.),
+                    DVec3::new(1., a, 0.),
+                    DVec3::new(0., b, 0.),
+                ]);
+                mesh.faces.push(Face {
+                    vertices: [i, i + 1, i + 2].map(VertexId),
+                    slot: 0,
+                });
+            }
+        };
+        panels(&mut mesh, &[(0., 1.), (3., 10.)]);
+        assert_eq!(separate(&mesh, 1, true, &stop)?, [true, false]);
+        assert_eq!(separate(&mesh, 1, false, &stop)?, [false, true]);
+        assert!(separate(&mesh, 3, true, &stop).is_err());
+        assert!(separate(&mesh, 1, true, &AtomicBool::new(true)).is_err());
+        mesh.faces[0].vertices[2] = VertexId(4);
+        assert!(separate(&mesh, 1, false, &stop).is_err());
+        panels(&mut mesh, &[(0., 1.), (4., 6.), (9., 10.)]);
+        assert!(separate(&mesh, 1, true, &stop).is_err());
+        panels(&mut mesh, &[(0., 1.), (1.1, 10.)]);
+        assert!(separate(&mesh, 1, true, &stop).is_err());
         Ok(())
     }
 

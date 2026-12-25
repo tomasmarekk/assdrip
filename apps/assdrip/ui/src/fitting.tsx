@@ -48,6 +48,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { Tool, Range } from "./controls";
 import { validPlacement, type Mode } from "./placement";
+import { stretchLimit } from "./fit-strain";
 import { attachmentJoints, suggestedMount, type Joints } from "./attachment";
 import type { Piece, Placement, Action } from "./api";
 import type { Viewport } from "./viewport";
@@ -336,6 +337,7 @@ export function Fitting({
     key: string;
     shape: string;
     points: Float32Array;
+    stretched?: number;
   }>();
   const [failed, fail] = useState<{ key: string; error: string }>();
   const hem = manual ? null : skirtHem;
@@ -506,7 +508,9 @@ export function Fitting({
         frame = requestAnimationFrame(() => accept(points));
         return;
       }
-      received({ key, shape, points });
+      const stretched =
+        manual || adjusting ? undefined : view.fitStretch(item, points);
+      received({ key, shape, points, stretched });
     }
     if (known) {
       accept(known);
@@ -1281,6 +1285,24 @@ export function Fitting({
             </div>
           )}
           <div className="section setupIntro">
+            {step === 2 &&
+              !manual &&
+              !adjusting &&
+              !pending &&
+              !error &&
+              !hover &&
+              placement === identity &&
+              points &&
+              pattern?.stretched !== undefined && (
+                <div className="infoBox caution" role="status">
+                  <TriangleAlert />
+                  <span>
+                    Auto fit stretched {pattern.stretched}% of sampled edges by
+                    more than {stretchLimit}× the typical scale. Check the seams
+                    or try Self-position.
+                  </span>
+                </div>
+              )}
             {!adjusting && (
               <>
                 {openings > 0 && scanKey && (
