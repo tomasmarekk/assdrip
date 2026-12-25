@@ -13,7 +13,7 @@ pub(super) fn automatic(p: Pattern) -> bool {
         && !p.skip_correction
 }
 
-struct Quality {
+pub(in crate::studio) struct Quality {
     stretch: f64,
     rms: f64,
     farthest: f64,
@@ -25,6 +25,42 @@ impl Quality {
         skin: &Surface,
         mesh: &Mesh,
         positions: &[DVec3],
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        Self::with_stride(
+            skin,
+            mesh,
+            positions,
+            positions.len().div_ceil(4096).max(1),
+            stop,
+        )
+    }
+
+    pub(in crate::studio) fn full(
+        skin: &Surface,
+        mesh: &Mesh,
+        positions: &[DVec3],
+        stop: &AtomicBool,
+    ) -> Result<Self> {
+        Self::with_stride(skin, mesh, positions, 1, stop)
+    }
+
+    pub(in crate::studio) fn trapped(&self) -> bool {
+        self.inside > 0
+    }
+
+    pub(in crate::studio) fn accepts_collar(&self, q: &Self) -> bool {
+        q.inside < self.inside
+            && q.stretch <= self.stretch
+            && q.rms <= self.rms + 0.005
+            && q.farthest <= self.farthest + 0.02
+    }
+
+    fn with_stride(
+        skin: &Surface,
+        mesh: &Mesh,
+        positions: &[DVec3],
+        stride: usize,
         stop: &AtomicBool,
     ) -> Result<Self> {
         let mut scales = Vec::with_capacity(mesh.faces.len() * 3);
@@ -58,10 +94,7 @@ impl Quality {
         let mut farthest = 0_f64;
         let mut inside = 0;
         let mut count = 0;
-        for &p in positions
-            .iter()
-            .step_by(positions.len().div_ceil(4096).max(1))
-        {
+        for &p in positions.iter().step_by(stride) {
             if count % 256 == 0 {
                 ad_geometry::check(stop).map_err(author::failure)?;
             }
@@ -491,6 +524,32 @@ mod tests {
         let shift = DVec3::X * 1.33;
         assert!(raised_sleeves(lo - shift, hi - shift).is_none());
         assert!(raised_sleeves(lo + DVec3::Z, hi + DVec3::Z).is_none());
+    }
+
+    #[test]
+    fn collar_correction_must_clear_the_lining_without_stretching_or_floating() {
+        let original = Quality {
+            inside: 5,
+            stretch: 2.,
+            rms: 0.04,
+            farthest: 0.13,
+        };
+        let mut next = Quality {
+            inside: 0,
+            stretch: 1.7,
+            ..original
+        };
+        assert!(original.trapped());
+        assert!(!next.trapped());
+        assert!(original.accepts_collar(&next));
+        next.inside = 5;
+        assert!(!original.accepts_collar(&next));
+        next.inside = 0;
+        next.stretch = 2.01;
+        assert!(!original.accepts_collar(&next));
+        next.stretch = 1.7;
+        next.farthest += 0.03;
+        assert!(!original.accepts_collar(&next));
     }
 
     #[test]

@@ -978,42 +978,11 @@ fn register(
         seat_headwear(profile, source, &mut out, kind, stop)?;
     }
     if spec.correct_contact() {
-        contour::strain::limit(source, &mut out, stop)?;
-        let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
-        let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
-        let before = shoe.then(|| out.clone());
-        // Enforce a minimum clearance without drawing the loose blade or
-        // detached laces back to the body.
-        contour::conform(
-            profile,
-            source,
-            &mut out,
-            contour::Target {
-                cut: None,
-                torso: None,
-                locked: &[],
-                gap: 0.003,
-                pull: 0.,
-            },
-            stop,
-        )?;
-        // An insole that spans the toe box cannot clear the foot on
-        // both sides. Contain any push below the registered outsole.
-        if let (Some(floor), Some(before)) = (sole, before) {
-            for (p, start) in out.iter_mut().zip(before) {
-                *p = start + (*p - start).clamp_length_max(0.025);
-                p.y = p.y.max(floor - 0.004);
-            }
-            contour::refine_accessory(profile, source, &mut out, 0.013, stop)?;
-            contour::strain::resolve(&profile.body, source, &mut out, stop)?;
-            for p in &mut out {
-                p.y = p.y.max(floor - 0.004);
-            }
+        let fit = |points: &mut [DVec3]| resolve_contact(profile, source, spec, points, stop);
+        if kind == Kind::Hood && spec.turns == 0 {
+            hood::drape(profile, source, &mut out, stop, fit)?;
         } else {
-            contour::strain::resolve(&profile.body, source, &mut out, stop)?;
-            if kind == Kind::Hood && spec.turns == 0 && !spec.keep {
-                contour::refine_accessory(profile, source, &mut out, 0.015, stop)?;
-            }
+            fit(&mut out)?;
         }
     } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
         if spec.turns == 0
@@ -1025,6 +994,54 @@ fn register(
         contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
     }
     Ok((out, None, gloves::ShellFit::Unmatched))
+}
+
+fn resolve_contact(
+    profile: &Profile,
+    source: &Mesh,
+    spec: Accessory,
+    out: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let kind = spec.kind;
+    contour::strain::limit(source, out, stop)?;
+    let shoe = matches!(kind, Kind::Left | Kind::Right | Kind::Pair);
+    let sole = shoe.then(|| bounds(out.iter().copied()).0.y);
+    let before = shoe.then(|| out.to_vec());
+    // Enforce a minimum clearance without drawing the loose blade or
+    // detached laces back to the body.
+    contour::conform(
+        profile,
+        source,
+        out,
+        contour::Target {
+            cut: None,
+            torso: None,
+            locked: &[],
+            gap: 0.003,
+            pull: 0.,
+        },
+        stop,
+    )?;
+    // An insole that spans the toe box cannot clear the foot on
+    // both sides. Contain any push below the registered outsole.
+    if let (Some(floor), Some(before)) = (sole, before) {
+        for (p, start) in out.iter_mut().zip(before) {
+            *p = start + (*p - start).clamp_length_max(0.025);
+            p.y = p.y.max(floor - 0.004);
+        }
+        contour::refine_accessory(profile, source, out, 0.013, stop)?;
+        contour::strain::resolve(&profile.body, source, out, stop)?;
+        for p in out {
+            p.y = p.y.max(floor - 0.004);
+        }
+    } else {
+        contour::strain::resolve(&profile.body, source, out, stop)?;
+        if kind == Kind::Hood && spec.turns == 0 && !spec.keep {
+            contour::refine_accessory(profile, source, out, 0.015, stop)?;
+        }
+    }
+    Ok(())
 }
 
 // Support a single shoe across its whole width. Give the toe box the

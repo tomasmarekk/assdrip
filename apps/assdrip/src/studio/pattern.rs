@@ -8,6 +8,7 @@ mod arms;
 mod fastening;
 mod hosiery;
 mod retention;
+pub(super) use retention::Quality;
 mod skirt;
 
 const STEPS: usize = 120;

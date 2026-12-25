@@ -269,10 +269,17 @@ pub(super) fn assemble(
     Ok(Some(out))
 }
 
+#[derive(Clone, Copy)]
+enum Collar {
+    Low,
+    Raised,
+    Neutral,
+}
+
 // A closed poncho flares all the way to its hem, unlike a pointed bib
 // or a back cape. Lift a pointed crown clear of the forehead and open
 // the skirt over the arms before applying local contact constraints.
-fn flare(points: &mut [DVec3], lo: DVec3, hi: DVec3, height: f64) {
+fn flare(points: &mut [DVec3], lo: DVec3, hi: DVec3, height: f64, collar: Collar) -> bool {
     let span = hi - lo;
     let top = bounds(points.iter().copied().filter(|p| p.y > hi.y - span.y * 0.1));
     let hem = bounds(
@@ -284,7 +291,7 @@ fn flare(points: &mut [DVec3], lo: DVec3, hi: DVec3, height: f64) {
     let tip = (top.1.x - top.0.x) / span.x;
     let sweep = hem.1 - hem.0;
     if tip > 0.3 || sweep.x < span.x * 0.85 || sweep.z < span.z * 0.68 {
-        return;
+        return false;
     }
     let centre = (lo + hi) * 0.5;
     let scale = (0.29 * height / span.x).clamp(1., 1.22);
@@ -300,7 +307,76 @@ fn flare(points: &mut [DVec3], lo: DVec3, hi: DVec3, height: f64) {
         // collar with the tip can trap the inner fold inside the jaw.
         let crown = 1. - smooth((t / 0.32).clamp(0., 1.));
         p.y += (0.006 + 0.03 * crown) * height + lateral.abs() * 0.43;
+        match collar {
+            Collar::Low => {
+                // A lower hem must reach further across the forearms.
+                // Keep the crown fixed and blend the extra width below the shoulders.
+                p.y -= 0.01 * height * (1. - crown);
+                p.x += (p.x - centre.x) * 0.15 * open;
+            }
+            Collar::Raised => {
+                p.z -= 0.006 * height;
+                p.y += 0.01 * height * (1. - crown);
+            }
+            Collar::Neutral => {}
+        }
     }
+    true
+}
+
+// When the lining catches a jaw, projecting its nearest points from
+// inside can seal it across the neck. Try sliding that fold below the
+// jaw, then behind it. Each trial starts from the same unstrained shell.
+pub(super) fn drape(
+    profile: &Profile,
+    source: &Mesh,
+    out: &mut [DVec3],
+    stop: &AtomicBool,
+    fit: impl Fn(&mut [DVec3]) -> Result<()>,
+) -> Result<()> {
+    let (low, top) = bounds(profile.body.positions.iter().copied());
+    let height = top.y - low.y;
+    let (lo, hi) = bounds(out.iter().copied());
+    let span = hi - lo;
+    if span.y <= 0.29 * height || span.x <= 0.22 * height {
+        return fit(out);
+    }
+    let aligned = out.to_vec();
+    let closed = flare(out, lo, hi, height, Collar::Low);
+    fit(out)?;
+    if !closed {
+        return Ok(());
+    }
+    let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    let hits = |p: &[DVec3]| {
+        skin.crossed_faces_at(source, p, stop)
+            .map(|faces| faces.len())
+            .map_err(author::failure)
+    };
+    let mut count = hits(out)?;
+    if count == 0 {
+        return Ok(());
+    }
+    let quality = |p: &[DVec3]| pattern::Quality::full(&skin, source, p, stop);
+    let mut current = quality(out)?;
+    for collar in [Collar::Raised, Collar::Neutral] {
+        if count == 0 || !current.trapped() {
+            break;
+        }
+        let mut candidate = aligned.clone();
+        flare(&mut candidate, lo, hi, height, collar);
+        fit(&mut candidate)?;
+        let remaining = hits(&candidate)?;
+        if remaining < count {
+            let alternative = quality(&candidate)?;
+            if current.accepts_collar(&alternative) {
+                out.copy_from_slice(&candidate);
+                current = alternative;
+                count = remaining;
+            }
+        }
+    }
+    Ok(())
 }
 
 // First move the entire shell, preserving seams and folds. A bounded,
@@ -313,7 +389,6 @@ pub(super) fn clearance(profile: &Profile, points: &mut [DVec3], stop: &AtomicBo
     let (lo, hi) = bounds(points.iter().copied());
     let span = hi - lo;
     if span.y > 0.29 * height && span.x > 0.22 * height {
-        flare(points, lo, hi, height);
         return Ok(());
     }
     // A very thick lining may lie inside the skull even with a
@@ -419,14 +494,19 @@ mod tests {
             DVec3::new(0.035, 0.54, 0.),
         ];
         let mut poncho = closed;
-        flare(&mut poncho, lo, hi, 1.74);
+        assert!(flare(&mut poncho, lo, hi, 1.74, Collar::Neutral));
         assert!(poncho[0].x < lo.x && poncho[1].x > hi.x);
         assert_eq!(poncho[2].x, -poncho[3].x);
         assert!(poncho[2].y > hi.y);
+        let mut lowered = closed;
+        assert!(flare(&mut lowered, lo, hi, 1.74, Collar::Low));
+        assert_eq!(lowered[2], poncho[2]);
+        assert!(lowered[0].x < poncho[0].x && lowered[1].x > poncho[1].x);
+        assert!((lowered[0].y - poncho[0].y + 0.0174).abs() < 1e-10);
         let mut cape = closed;
         cape[1].z = lo.z + 0.03;
         let original = cape;
-        flare(&mut cape, lo, hi, 1.74);
+        assert!(!flare(&mut cape, lo, hi, 1.74, Collar::Neutral));
         assert_eq!(cape, original);
     }
 
