@@ -327,6 +327,23 @@ export async function checkCharacterScreens({
   await page.locator(".displayPanel").waitFor({ state: "detached" });
 
   page = await open({
+    ...empty,
+    profile: { ...profile, hair: true },
+    pieces: [{ name: "Hat", fit: true, weighted: true }],
+  });
+  await button("Appearance").click();
+  const tuck = page
+    .locator(".displayPanel .py-choice")
+    .filter({ hasText: "Tuck hair under hats" });
+  await tuck.waitFor();
+  await tuck.click();
+  await page
+    .locator(".displayPanel .py-choice")
+    .filter({ hasText: "Hair and facial hair" })
+    .click();
+  await tuck.waitFor({ state: "detached" });
+
+  page = await open({
     ...populated,
     profile,
     saved: "sample",

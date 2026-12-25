@@ -166,3 +166,12 @@
 .fitResult .fitActions {
   gap: 12px;
 }
+.fitting .fitFeedback {
+  flex: none;
+  gap: 8px;
+  min-height: 36px;
+  padding: 8px 20px;
+  font-size: 13px;
+  border-top: 1px solid var(--border);
+  font-variant-numeric: tabular-nums;
+}

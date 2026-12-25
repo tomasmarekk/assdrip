@@ -217,6 +217,30 @@ type Props = {
   saved?: ManualSetup;
   finish: (a?: Action, setup?: ManualSetup) => void;
 };
+function FitFeedback({ label }: { label: string }) {
+  const [seconds, elapsed] = useState<number>();
+  useEffect(() => {
+    const start = performance.now();
+    const update = () =>
+      elapsed(Math.floor((performance.now() - start) / 1000));
+    const show = setTimeout(update, 160);
+    const timer = setInterval(update, 1000);
+    return () => {
+      clearTimeout(show);
+      clearInterval(timer);
+    };
+  }, []);
+  return seconds === undefined ? null : (
+    <div className="fitFeedback row">
+      <Spinner />
+      <span className="grow" role="status">
+        {label}
+      </span>
+      {seconds > 0 && <small>{seconds} s</small>}
+    </div>
+  );
+}
+
 export function Fitting({
   hair,
   unfreeze,
@@ -387,6 +411,7 @@ export function Fitting({
   const [pattern, received] = useState<{
     key: string;
     shape: string;
+    ease: number;
     points: Float32Array;
     stretched?: number;
   }>();
@@ -565,7 +590,7 @@ export function Fitting({
               points,
               accessory?.kind === "gloves" ? positions : undefined,
             );
-      received({ key, shape, points, stretched });
+      received({ key, shape, points, stretched, ease });
     }
     if (known) {
       accept(known);
@@ -597,7 +622,7 @@ export function Fitting({
             if (current) fail({ key, error: String(e) });
           },
         ),
-      adjusting ? 0 : 60,
+      adjusting ? 32 : 60,
     );
     return () => {
       current = false;
@@ -605,10 +630,23 @@ export function Fitting({
       cancelAnimationFrame(frame);
     };
   }, [key, shape, item.id, item.revision, adjusting]);
+  // Keep the disposable preview and its GPU buffers for compatible solves.
+  // Position changes and clearance edits must not replace the source mesh.
   useLayoutEffect(() => {
-    if (isolated) return;
-    const restore = points ? view.pattern(item.id, points) : undefined;
-    if (session.current === scope) return restore;
+    if (!isolated && points) return view.pattern(item.id, points);
+  }, [view, item.id, item.revision, isolated, !!points, shape]);
+  useLayoutEffect(() => {
+    if (!isolated && points) view.refitted(item.id, points, identity);
+  }, [view, item.id, isolated, points]);
+  useLayoutEffect(() => {
+    const delta =
+      points && pending && !manual && !accessory && automatic && contact
+        ? ease - pattern!.ease
+        : 0;
+    view.previewClearance(delta);
+  }, [view, points, pending, manual, !!accessory, automatic, contact, ease]);
+  useLayoutEffect(() => {
+    if (isolated || session.current === scope) return;
     if (
       session.current &&
       (activeDraft.current.undo.length || activeDraft.current.redo.length)
@@ -634,7 +672,6 @@ export function Fitting({
                 ),
         ),
     );
-    return restore;
   }, [
     scope,
     item.id,
@@ -1209,9 +1246,8 @@ export function Fitting({
               Reset
             </Button>
           </div>
-          {pending && <small role="status">Updating fit…</small>}
           {error && <p role="alert">{error}</p>}
-          {status && status !== "Fit updated" && (
+          {status && status !== "Fit updated" && status !== "Updating fit…" && (
             <small role="status">{status}</small>
           )}
           {options && adjusting && clipName && (
@@ -2027,12 +2063,6 @@ export function Fitting({
                             : "Follows chest and waist. Select Jacket for long sleeves."}
                   </p>
                 )}
-                {pending && (
-                  <div className="row">
-                    <Spinner />
-                    Fitting {kind.toLowerCase()}…
-                  </div>
-                )}
               </div>
             </>
           ) : (
@@ -2154,16 +2184,14 @@ export function Fitting({
                       to nearby limbs.
                     </div>
                   )}
-                  {pending && (
-                    <div className="row">
-                      <Spinner />
-                      Checking contact…
-                    </div>
-                  )}
+
                   {error && <p role="alert">{error}</p>}
-                  {confirming && status && status !== "Fit updated" && (
-                    <small role="status">{status}</small>
-                  )}
+                  {confirming &&
+                    status &&
+                    status !== "Fit updated" &&
+                    status !== "Updating fit…" && (
+                      <small role="status">{status}</small>
+                    )}
                   <Button
                     size="sm"
                     variant="secondary"
@@ -2259,6 +2287,19 @@ export function Fitting({
             </>
           )}
         </div>
+        {!busy && (pending || status === "Updating fit…") && (
+          <FitFeedback
+            label={
+              pending
+                ? points && pattern?.ease !== ease && !accessory
+                  ? "Fitting to " + ease + " mm clearance…"
+                  : adjusting || manual
+                    ? "Checking the fit…"
+                    : "Fitting " + kind.toLowerCase() + "…"
+                : "Checking the new position…"
+            }
+          />
+        )}
         <div className="panelFooter setupFooter">
           {adjusting ? (
             <>

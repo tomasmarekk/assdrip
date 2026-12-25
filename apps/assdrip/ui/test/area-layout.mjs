@@ -205,6 +205,17 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
   });
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
+  await page.waitForFunction(() => window.stub.preview != null);
+  await page.evaluate(() => (window.stub.hold = "dress_preview"));
+  await click("Relaxed");
+  await page.getByText("Fitting to 16 mm clearance…").waitFor();
+  assert(await button("Apply move").isDisabled());
+  await page.evaluate(() => {
+    delete window.stub.hold;
+    window.stub.finish();
+  });
+  await page.locator(".fitFeedback").waitFor({ state: "hidden" });
+  await click("Fitted");
   const x = page.locator(".poseControls .axis input").first();
   await x.fill("3");
   await x.press("Tab");

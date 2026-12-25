@@ -348,6 +348,10 @@ export function installBridge(scenario) {
         case "dress_preview":
           stub.preview = args;
           stub.lastCut = args.pattern;
+          if (stub.hold === "dress_preview")
+            await new Promise((resolve) => {
+              stub.finish = resolve;
+            });
           return new Float32Array([-0.3, 0, 0, 0.3, 0, 0, 0, 1.8, 0]).buffer;
         case "layer_preview": {
           const data = new Uint32Array(args.pieces.length * 10);

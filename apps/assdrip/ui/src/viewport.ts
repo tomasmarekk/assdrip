@@ -2,7 +2,8 @@ import * as T from "three";
 import { armEditor, type ArmPose, type ArmRig } from "./bind-pose";
 import { invoke } from "@tauri-apps/api/core";
 import { paintSurface, type Options } from "./brush";
-import { decodeDistances, type Field } from "./live-fit";
+import { previewMesh, updateFit } from "./fit-mesh";
+import { decodeDistances, type LiveFit, type Field } from "./live-fit";
 import { stretchedEdgePercent } from "./fit-strain";
 import { handles } from "./handles";
 import { placementMatrix, spacingInput, type Mode } from "./placement";
@@ -1181,24 +1182,25 @@ export class Viewport {
       (p === identity && positions === this.boundPoints)
     )
       return;
-    const ids = geo.getAttribute("point"),
-      pos = geo.getAttribute("position");
     const bind = placementMatrix(p);
     this.boundPoints = p === identity ? positions : undefined;
-    this.layers.get(id)?.live?.uniforms.contactBind.value.copy(bind);
-    const inverse = bind.invert(),
-      q = new T.Vector3();
-    for (let i = 0; i < pos.count; i++) {
-      const n = ids.getX(i) * 3;
-      if (n < 0 || n + 2 >= positions.length)
-        throw Error("Fitting preview does not match the garment.");
-      q.fromArray(positions, n).applyMatrix4(inverse);
-      pos.setXYZ(i, q.x, q.y, q.z);
-    }
-    pos.needsUpdate = true;
-    geo.computeVertexNormals();
-    geo.computeBoundingBox();
-    geo.computeBoundingSphere();
+    const live = this.fitLive;
+    live?.uniforms.contactBind.value.copy(bind);
+    const changed = updateFit(
+      geo,
+      positions,
+      p === identity ? undefined : bind.invert(),
+      live?.uniforms.fitPrevious.value ?? 0,
+    );
+    live?.solved(performance.now(), changed && this.animateFit());
+    this.draw = true;
+  }
+  private fitLive?: LiveFit;
+  private animateFit() {
+    return !window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+  }
+  previewClearance(mm: number) {
+    this.fitLive?.clearance(mm, performance.now(), this.animateFit());
     this.draw = true;
   }
   private fitGeometry?: T.BufferGeometry;
@@ -1224,18 +1226,10 @@ export class Viewport {
     if (!layer) return;
     // Keep the source buffer intact so Back and Cancel are lossless.
     const original = layer.mesh.geometry;
-    const geo = original.clone();
-    const points = geo.getAttribute("point"),
-      pos = geo.getAttribute("position");
-    for (let i = 0; i < pos.count; i++) {
-      const n = points.getX(i) * 3;
-      if (n < 0 || n + 2 >= positions.length)
-        throw Error("Fitting preview does not match the garment.");
-      pos.setXYZ(i, positions[n], positions[n + 1], positions[n + 2]);
-    }
-    geo.computeVertexNormals();
-    geo.computeBoundingBox();
-    geo.computeBoundingSphere();
+    const geo = previewMesh(original);
+    const changed = updateFit(geo, positions, undefined, 0, original);
+    this.fitLive = layer.live;
+    this.fitLive?.solved(performance.now(), changed && this.animateFit());
     const covered = this.pose.covered.value;
     const body = this.layers.get("body")?.mesh.geometry.boundingBox;
     const box = geo.boundingBox;
@@ -1256,6 +1250,8 @@ export class Viewport {
     this.draw = true;
     return () => {
       if (this.fitGeometry === geo) {
+        this.fitLive?.solved(performance.now(), false);
+        this.fitLive = undefined;
         this.fitGeometry = undefined;
         this.boundPoints = undefined;
       }
@@ -1794,6 +1790,7 @@ export class Viewport {
     if (this.disposed) return;
     this.request = requestAnimationFrame(this.tick);
     this.controls.update();
+    if (this.fitLive?.tick(now)) this.draw = true;
     if (this.flash) {
       const layer = this.layers.get(this.flash.id);
       const left = Math.max(0, 1 - (now - this.flash.start) / 650);

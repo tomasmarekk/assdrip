@@ -952,7 +952,7 @@ function App() {
         void progress().then((t) => {
           if (alive) setTask(t);
         }),
-      busy === "add" ? 120 : 500,
+      busy === "add" || busy === "tailor" || busy === "adjustFit" ? 120 : 500,
     );
     return () => {
       alive = false;
@@ -985,6 +985,7 @@ function App() {
               "checkOutfit",
               "solve",
               "tailor",
+              "adjustFit",
               "transferMissing",
               "switch",
               "publish",
@@ -1122,13 +1123,11 @@ function App() {
           <Switch isSelected={hair} onChange={showHair}>
             Hair and facial hair
           </Switch>
-          <Switch
-            isDisabled={!hair}
-            isSelected={tuckHair}
-            onChange={setTuckHair}
-          >
-            Tuck hair under hats
-          </Switch>
+          {hair && items.some((p) => p.visible && p.weighted) && (
+            <Switch isSelected={tuckHair} onChange={setTuckHair}>
+              Tuck hair under hats
+            </Switch>
+          )}
         </>
       )}
     </>

@@ -30,7 +30,40 @@ export class LiveFit {
     contactGrid: { value: new T.Vector4() },
     contactBind: { value: new T.Matrix4() },
     contactActive: { value: false },
+    fitPrevious: { value: 0 },
+    fitClearance: { value: 0 },
   };
+  private settle?: number;
+  private lift?: { from: number; to: number; start: number };
+
+  // Only the two uniforms change per frame. The geometry is already the
+  // exact new solve, so cancelling never has to undo an intermediate mesh.
+  solved(now: number, animate: boolean) {
+    this.settle = animate ? now : undefined;
+    this.uniforms.fitPrevious.value = animate ? 1 : 0;
+    this.clearance(0, now, animate);
+  }
+  clearance(mm: number, now: number, animate: boolean) {
+    const from = this.uniforms.fitClearance.value;
+    const to = animate ? T.MathUtils.clamp(mm, -13, 13) / 1000 : 0;
+    this.lift = animate && from !== to ? { from, to, start: now } : undefined;
+    if (!this.lift) this.uniforms.fitClearance.value = to;
+  }
+  tick(now: number) {
+    if (this.settle === undefined && !this.lift) return false;
+    if (this.settle !== undefined) {
+      const t = T.MathUtils.smoothstep(now - this.settle, 0, 210);
+      this.uniforms.fitPrevious.value = 1 - t;
+      if (t === 1) this.settle = undefined;
+    }
+    if (this.lift) {
+      const { from, to, start } = this.lift;
+      const t = T.MathUtils.smoothstep(now - start, 0, to === 0 ? 210 : 130);
+      this.uniforms.fitClearance.value = t === 1 ? to : from + (to - from) * t;
+      if (t === 1) this.lift = undefined;
+    }
+    return true;
+  }
   use(field?: Field) {
     this.uniforms.contactMap.value = field?.map ?? null;
     if (field) this.uniforms.contactGrid.value.copy(field.grid);
@@ -46,6 +79,9 @@ uniform highp sampler3D contactMap;
 uniform vec4 contactGrid;
 uniform mat4 contactBind;
 uniform bool contactActive;
+attribute vec3 fitDelta;
+uniform float fitPrevious;
+uniform float fitClearance;
 float gapAt(vec3 uvw) {
   return (textureLod(contactMap,uvw,0.).r*255. - 128.)*.0005;
 }
@@ -61,7 +97,7 @@ vec3 followBody(vec3 local) {
   vec3 now = (modelMatrix*vec4(local,1.)).xyz;
   vec3 last = (contactBind*vec4(local,1.)).xyz;
   float travel=length(now-last);
-  if(travel<.00001 || travel>.075) return local;
+  if((travel<.00001 && fitClearance==0.) || travel>.075) return local;
   vec3 texel=1./vec3(textureSize(contactMap,0));
   vec3 a=((last-contactGrid.xyz)/contactGrid.w+.5)*texel;
   vec3 b=((now-contactGrid.xyz)/contactGrid.w+.5)*texel;
@@ -84,13 +120,16 @@ vec3 followBody(vec3 local) {
   // Span clearance also matters between sparse vertices. Ease into a small
   // extra margin while moving, leaving the last solved pose untouched.
   lift+=.0020*smoothstep(0.,.012,travel)*strength;
+  // A clearance edit gives immediate feedback while the native fit is in
+  // flight. All copies of the same seam point sample the same direction.
+  lift+=(fitClearance<0.?max(fitClearance,min(0.,.002-current)):fitClearance)*strength;
   vec3 delta=n*lift;
   // At narrow gaps (arm against chest, inner knees) a single outward
   // correction can run into a second surface. Ease back towards the last
   // solved point wherever that happens, without touching loose fabric.
   vec3 endUV=b+delta*texel/contactGrid.w;
   float left=min(gapAt(endUV),gapAt(mix(a,endUV,.55)));
-  float limit=min(gap,.004);
+  float limit=min(gap+min(fitClearance,0.),.004);
   float blocked=smoothstep(.0001,.004,limit-left);
   // Limit sliding on tight turns where the ends of a long triangle
   // would otherwise travel onto opposite sides of a fold.

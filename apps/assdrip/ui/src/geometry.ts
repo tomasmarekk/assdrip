@@ -187,7 +187,9 @@ function skin(
         .replace("void main() {", "void main() { mat4 blend = skinMatrix();")
         .replace(
           "#include <begin_vertex>",
-          "vec3 transformed = (blend*vec4(position+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
+          "vec3 transformed = (blend*vec4(position" +
+            (live ? "+(fitPrevious>0.?fitDelta*fitPrevious:vec3(0.))" : "") +
+            "+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
             (contacts
               ? "if (posing && showFabric) transformed += useMotionGrid ? contactOffset() : extraOffset;"
               : secondary
