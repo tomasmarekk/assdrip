@@ -518,6 +518,27 @@ export function materialGrid(
   };
 }
 
+// A cuff can include forearm twist joints. A jacket with a few stray
+// finger influences still needs the larger clearance field for its torso.
+function followsFingers(table: Float32Array, names: readonly string[]) {
+  if (!names.length) return false;
+  const region = names.map((name) =>
+    /^(thumb|index|middle|ring|pinky)_/i.test(name)
+      ? 2
+      : /^(hand|lowerarm)_/i.test(name)
+        ? 1
+        : 0,
+  );
+  let fingers = false;
+  for (let i = 0; i < table.length; i += 2) {
+    if (!table[i + 1]) continue;
+    const joint = region[table[i]];
+    if (!joint) return false;
+    if (joint === 2) fingers = true;
+  }
+  return fingers;
+}
+
 // Correct small skinning errors without deforming rigid attachments,
 // frozen points or UV seams. The preview offset is separate from LBS.
 export function skinGuard(
@@ -525,6 +546,7 @@ export function skinGuard(
   table: Float32Array,
   indices: Uint32Array,
   result: Float32Array = new Float32Array(verts.length / 4),
+  names: readonly string[] = [],
 ) {
   let count = 0,
     flexible = false;
@@ -533,6 +555,8 @@ export function skinGuard(
     if (verts[k + 9] > 1) flexible = true;
   }
   if (!flexible) return;
+  const glove = followsFingers(table, names);
+  const radius = glove ? 0.01 : 0.032;
   const rep = new Int32Array(count).fill(-1);
   const points: number[] = [];
   for (let k = 0; k < verts.length; k += 12) {
@@ -549,9 +573,8 @@ export function skinGuard(
   const free = new Uint8Array(count);
   for (const p of render) {
     const k = rep[p / 3] * 12;
-    // 88/255 of the layer solver's 105 mm budget covers the 32 mm
-    // projection plus the contact margin from the neighbouring samples.
-    if (!verts[k + 11] && verts[k + 9]) free[p / 3] = 88;
+    // Include the contact margin in the layer solver's 105 mm budget.
+    if (!verts[k + 11] && verts[k + 9]) free[p / 3] = glove ? 28 : 88;
   }
   // Keep the full render mesh. On large scans integrate a sparse
   // displacement field, including both ends of every long edge.
@@ -559,12 +582,13 @@ export function skinGuard(
   const samples = new Set<number>();
   if (dense) {
     const cells = new Set<number>();
+    const pitch = glove ? 0.005 : 0.009;
     for (const p of render) {
       const k = rep[p / 3] * 12;
       const key =
-        Math.floor(verts[k] / 0.009) * 1048576 +
-        Math.floor(verts[k + 1] / 0.009) * 1024 +
-        Math.floor(verts[k + 2] / 0.009);
+        Math.floor(verts[k] / pitch) * 1048576 +
+        Math.floor(verts[k + 1] / pitch) * 1024 +
+        Math.floor(verts[k + 2] / pitch);
       if (cells.has(key)) continue;
       cells.add(key);
       samples.add(p);
@@ -600,7 +624,7 @@ export function skinGuard(
         Math.min(verts[a + 1], verts[b + 1], verts[c + 1]);
       if (height * height < lengthSq * 0.01) continue;
     }
-    if (dense && lengthSq < 0.024 ** 2) continue;
+    if ((dense || glove) && lengthSq < 0.024 ** 2) continue;
     const key = Math.min(u, v) * count + Math.max(u, v);
     if (visited.has(key)) continue;
     visited.add(key);
@@ -620,11 +644,24 @@ export function skinGuard(
   }
   const particles = dense ? Int32Array.from(samples) : render;
   const grid = dense
-    ? materialGrid(verts, rep, particles, render, false, 0.019)
-    : materialGrid(verts, rep, particles);
+    ? materialGrid(verts, rep, particles, render, false, glove ? 0.014 : 0.019)
+    : glove
+      ? materialGrid(verts, rep, particles, undefined, true, 0.009)
+      : materialGrid(verts, rep, particles);
   const edges = Int32Array.from(spans);
   const nearby = Float32Array.from(short);
   const mid = new Float32Array(3);
+  function spread(partial: boolean) {
+    for (const p of particles) {
+      offsets[p] -= posePoints[p];
+      offsets[p + 1] -= posePoints[p + 1];
+      offsets[p + 2] -= posePoints[p + 2];
+      const sq = offsets[p] ** 2 + offsets[p + 1] ** 2 + offsets[p + 2] ** 2;
+      if (sq > radius * radius)
+        for (let j = 0; j < 3; j++) offsets[p + j] *= radius / Math.sqrt(sq);
+    }
+    grid.smooth(offsets, smooth, partial);
+  }
   function advance(
     pose: Float32Array,
     body: ReturnType<typeof bodyContacts>,
@@ -657,15 +694,19 @@ export function skinGuard(
         }
       }
     }
-    for (const p of particles) {
-      offsets[p] -= posePoints[p];
-      offsets[p + 1] -= posePoints[p + 1];
-      offsets[p + 2] -= posePoints[p + 2];
-      const sq = offsets[p] ** 2 + offsets[p + 1] ** 2 + offsets[p + 2] ** 2;
-      if (sq > 0.032 ** 2)
-        for (let j = 0; j < 3; j++) offsets[p + j] *= 0.032 / Math.sqrt(sq);
+    if (glove) {
+      // Opposite finger normals can pull adjacent points of the same
+      // bevel apart. Project again from a shared displacement and render
+      // only the continuous field, with no raw per-vertex correction.
+      spread(true);
+      for (const p of particles) {
+        const movable = free[p / 3];
+        for (let j = p; j < p + 3; j++)
+          offsets[j] = posePoints[j] + (movable ? smooth[j] : 0);
+        if (movable) body.support(offsets, p, clearance);
+      }
     }
-    grid.smooth(offsets, smooth);
+    spread(false);
     // Keep fine buttons and seams from tearing when adjacent points
     // straddle the contact boundary. Never relax a frozen endpoint.
     for (let k = 0; k < nearby.length; k += 3) {
@@ -689,7 +730,7 @@ export function skinGuard(
       const p = 3 * verts[k + 10];
       for (let j = 0; j < 3; j++)
         result[k / 4 + j] = free[p / 3]
-          ? dense
+          ? dense || glove
             ? 1.13 * smooth[p + j]
             : 0.63 * offsets[p + j] + 0.5 * smooth[p + j]
           : 0;

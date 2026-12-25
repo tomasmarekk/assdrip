@@ -500,7 +500,13 @@ export async function makeMesh(
       if (this.movement || !support) return;
       if (this.guard !== null) return this.guard;
       const buffer = geometry.getAttribute("extraOffset").array as Float32Array;
-      this.guard = skinGuard(verts, table, detail.originalIndices(), buffer);
+      this.guard = skinGuard(
+        verts,
+        table,
+        detail.originalIndices(),
+        buffer,
+        boneNames,
+      );
       if (this.guard) this.bytes += this.guard.bytes - buffer.byteLength;
       return this.guard;
     },

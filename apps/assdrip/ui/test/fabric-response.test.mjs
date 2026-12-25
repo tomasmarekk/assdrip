@@ -193,6 +193,37 @@ test("skinning preview samples the inside of a long edge, follows spacing and le
   assert.equal(skinGuard(cloth, Float32Array.of(0, 1), indices), undefined);
 });
 
+test("opposing fingers move the glove without splitting a 30 micron bevel", () => {
+  const pose = Float32Array.from([...identity, ...identity]);
+  const finger = vertex(0.002, 0, -0.002, 1);
+  finger[5] = -1;
+  const body = bodyContacts(
+    Float32Array.from([...vertex(-0.002, 0, 0.002, 0), ...finger]),
+    weights,
+  );
+  body.poseBody(pose);
+  const edge = 0.00003;
+  const cloth = Float32Array.from([
+    ...vertex(-edge / 2, 0, 0, 0),
+    ...vertex(edge / 2, 0, 0, 1),
+    ...vertex(0.012, 0.003, 0, 2),
+    ...vertex(-0.012, 0.003, 0, 3),
+    ...vertex(-edge / 2, 0, 0, 0),
+  ]);
+  const indices = Uint32Array.of(0, 1, 2, 4, 2, 3);
+  const sample = (names) => {
+    const guard = skinGuard(cloth, weights, indices, undefined, names);
+    guard.advance(pose, body);
+    return guard.result;
+  };
+  const result = sample(["hand_r", "index_01_r"]);
+  assert.ok(result[8] < -0.002 && result[11] > 0.002);
+  assert.ok(Math.abs(result[2] - result[5]) < edge);
+  assert.deepEqual(result.slice(0, 3), result.slice(12));
+  // A stray finger weight must not switch a jacket to the hand field.
+  assert.deepEqual(sample(["spine_03", "index_01_r"]), sample());
+});
+
 test("dense skinning preview spreads a local correction while preserving frozen vertices", () => {
   const size = 160;
   const cloth = new Float32Array(size * size * 12);
