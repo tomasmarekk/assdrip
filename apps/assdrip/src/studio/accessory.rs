@@ -629,6 +629,21 @@ fn seat_headwear(
     stop: &AtomicBool,
 ) -> Result<()> {
     let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    adjust_headwear(profile, mesh, points, kind, &skin, stop)?;
+    if kind == Kind::Glasses {
+        headwear::seat_frame(profile, mesh, points, &skin, stop)?;
+    }
+    Ok(())
+}
+
+fn adjust_headwear(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    kind: Kind,
+    skin: &ad_geometry::Surface<'_>,
+    stop: &AtomicBool,
+) -> Result<()> {
     let mut crossed = skin
         .crossed_faces_at(mesh, points, stop)
         .map_err(author::failure)?;

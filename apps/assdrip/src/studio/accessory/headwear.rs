@@ -1,4 +1,6 @@
 use super::*;
+mod visor;
+pub(super) use visor::seat_frame;
 
 // Scans can be baked with any up axis. A hat usually has a closed crown
 // opposite a hollow brim. A pair of glasses has a bridge across the centre
