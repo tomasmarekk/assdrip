@@ -59,12 +59,25 @@ export function skirtSupport(
   // 2 sqrt(2) sin(angle / 2). Ease into full swing over roughly 19–41°.
   function stride(pose: Float32Array) {
     let distance = 0;
+    let bend = 0;
     for (const thigh of thighs) {
       let sum = 0;
-      for (const i of axes) sum += (pose[pelvis + i] - pose[thigh + i]) ** 2;
+      let tilt = 0;
+      for (const i of axes) {
+        const sq = (pose[pelvis + i] - pose[thigh + i]) ** 2;
+        sum += sq;
+        if (i >= 4 && i <= 6) tilt += sq;
+      }
       distance = Math.max(distance, sum);
+      bend = Math.max(bend, tilt);
     }
-    return smooth((Math.sqrt(distance) - 0.47) / 0.52);
+    // The local vertical is insensitive to twisting about the leg. Its
+    // chord length is 2 sin(angle / 2). Release the pull of the pelvis
+    // as a thigh lifts, or the front panel drops behind a raised knee.
+    return {
+      swing: smooth((Math.sqrt(distance) - 0.47) / 0.52),
+      lift: smooth((Math.sqrt(bend) - 0.33) / 0.35),
+    };
   }
   const shift = new Float32Array(mask.length * 3);
   // Save the LBS pose. The shader needs the difference from that pose,
@@ -81,7 +94,8 @@ export function skirtSupport(
     const flare = bodyHeight
       ? smooth(((maxX - minX) / bodyHeight - 0.34) / 0.1)
       : 1;
-    const carry = flare === 1 ? 0.75 : 0.15 + 0.6 * flare;
+    const { swing, lift } = stride(pose);
+    const carry = bodyHeight ? (0.15 + 0.6 * flare) * (1 - lift) : 0.75;
     shift.set(target);
     for (const p of particles) {
       const f = amount[p / 3];
@@ -99,7 +113,7 @@ export function skirtSupport(
       }
     }
     if (flare === 1) return 1;
-    const free = 0.18 + 0.82 * stride(pose);
+    const free = 0.18 + 0.82 * swing;
     return free + (1 - free) * flare;
   }
   return { pelvis, amount, shift, support };
@@ -270,10 +284,23 @@ export function skirtContacts(
         dir = d;
       }
     }
-    const lift = Math.min(depth, 0.15 * f);
+    // A knee entering the skirt from below lifts it up the slope of
+    // the leg. Project onto the local tangent plane using its unscaled
+    // normal (axisX, -slope, axisZ), bounding the entire 3D correction.
+    let slope = 0;
+    if (depth && r > 0 && r + 2 < size) {
+      const k = r * directions + dir;
+      const a = inner[k - directions],
+        b = inner[k + 2 * directions];
+      if (Number.isFinite(a) && Number.isFinite(b))
+        slope = (b - a) / (3 * cell);
+    }
+    const normSq = 1 + slope * slope;
+    const lift = Math.min(depth / normSq, (0.15 * f) / Math.sqrt(normSq));
     offsetX += lift * axisX[dir];
     offsetZ += lift * axisZ[dir];
     world[p] += offsetX * c - offsetZ * s;
+    world[p + 1] -= lift * slope;
     world[p + 2] += offsetX * s + offsetZ * c;
   }
   return {

@@ -1262,6 +1262,7 @@ export function fabricMotion(
     for (let i = 0; i < 8; i++) solveLinks(short, points, 1.3);
   }
   const field = () => new Float32Array(mask.length * 3);
+  const previousHem = skirt ? field() : undefined;
   let sampled: symbol | undefined;
   const radius = new Float32Array(mask.length).fill(
     pairs.length ? 0.105 : 0.045,
@@ -1318,15 +1319,15 @@ export function fabricMotion(
   // An edge can cut through a forearm with both corners clear. Skip
   // virtual bending springs and long diagonals spanning openings.
   function supportEdges(body: ReturnType<typeof bodyContacts>) {
-    for (let e = 0; e < pairs.length; e += 5) {
+    for (let e = 0; e < supported.length; e += 5) {
       if (
-        pairs[e + 2] < 0.019 ||
-        pairs[e + 2] > 0.105 ||
-        pairs[e + 3] + pairs[e + 4] < 0.5
+        supported[e + 2] < 0.019 ||
+        supported[e + 2] > 0.105 ||
+        supported[e + 3] + supported[e + 4] < 0.5
       )
         continue;
-      const a = pairs[e],
-        b = pairs[e + 1];
+      const a = supported[e],
+        b = supported[e + 1];
       for (let j = 0; j < 3; j++)
         contact[j] = 0.5 * (world[a + j] + world[b + j]);
       body.pushOut(contact, 0);
@@ -1393,8 +1394,9 @@ export function fabricMotion(
       anchor.set(target);
       initialized = true;
       if (skirt) {
-        blendHem(skirt.shift, hemFreedom);
-        publish(skirt.shift);
+        spread.set(skirt.shift);
+        finishHem(spread, hemFreedom, 0, body);
+        publish(spread);
       }
       if (skirt || !body || !grid) return;
     }
@@ -1521,18 +1523,62 @@ export function fabricMotion(
     if (skirt) {
       for (const p of particles)
         for (let j = p; j < p + 3; j++) display[j] += skirt.shift[j];
-      blendHem(display, hemFreedom);
+      // The reaction to a change in support trails by at most 35 ms.
+      const memory = (response.inertia / 100) * 0.035;
+      finishHem(
+        display,
+        hemFreedom,
+        memory > 0 ? Math.exp(-seconds / memory) : 0,
+        body,
+      );
     }
     publish(display, contactsPending);
   }
-  // Blend only the skirt. A painted bow on the bodice and subsequent
-  // layer corrections must retain their own response.
-  function blendHem(display: Float32Array, freedom: number) {
-    if (!skirt || freedom === 1) return;
+  // Filter in displacement space. Rigid motion of the wearer must not
+  // pull on the skirt, and layer contacts must not feed back as momentum.
+  function finishHem(
+    display: Float32Array,
+    freedom: number,
+    memory: number,
+    body?: ReturnType<typeof bodyContacts>,
+  ) {
+    if (!skirt || !previousHem) return;
     for (const p of particles) {
       if (!skirt.amount[p / 3]) continue;
-      for (let j = p; j < p + 3; j++) display[j] *= freedom;
+      for (let j = p; j < p + 3; j++) {
+        display[j] *= freedom;
+        if (body && memory) display[j] += (previousHem[j] - display[j]) * memory;
+      }
     }
+    if (body) {
+      // Distribute abrupt changes of support over neighbouring folds.
+      // Here the constrained lengths are differences of offsets, so
+      // these passes leave the underlying skin animation intact.
+      const dense = supported.length > 300_000;
+      const passes = dense ? 2 : 4;
+      for (let i = 0; i < passes; i++) solveLinks(supported, display, 0.35);
+      // Blending can sink a panel back into a bent thigh. Recheck
+      // actual points and edge centres at the displayed pose. Reduce
+      // pressure approaching the pins and couple the shortest seams.
+      for (let pass = 0; pass < (dense ? 1 : 2); pass++) {
+        for (const p of particles) {
+          for (let j = p; j < p + 3; j++)
+            world[j] = target[j] - skirt.shift[j] + display[j];
+          if (skirt.amount[p / 3]) body.pushOut(world, p, undefined, 0.01);
+        }
+        supportEdges(body);
+        for (const p of particles) {
+          const gain = Math.min(1, 3 * skirt.amount[p / 3]);
+          if (!gain) continue;
+          for (let j = p; j < p + 3; j++) {
+            const corrected = world[j] - target[j] + skirt.shift[j];
+            display[j] += gain * (corrected - display[j]);
+          }
+        }
+        for (let i = 0; i < passes; i++) solveLinks(short, display, 0.35);
+      }
+    }
+    previousHem.set(display);
   }
   function publish(display: Float32Array, partial = false) {
     // A contact can move the two sides of a UV seam differently.
@@ -1602,6 +1648,7 @@ export function fabricMotion(
       (proxy?.bytes ?? 0) +
       (lining?.bytes ?? 0) +
       (skirt ? skirt.amount.byteLength + skirt.shift.byteLength : 0) +
+      (previousHem?.byteLength ?? 0) +
       (supported === pairs ? 0 : supported.byteLength) +
       (short === pairs ? 0 : short.byteLength) +
       (grid?.bytes ?? 0) +
