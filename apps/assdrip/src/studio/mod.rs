@@ -2835,7 +2835,7 @@ mod interaction_tests {
                             under_collar: false,
                         },
                     };
-                    let mask = request.mask(&profile, &source.mesh, &stop)?;
+                    let mask = request.mask(&profile, &source, &stop)?;
                     let expected = openings::count(&mask);
                     if expected > 0 {
                         let mut test = Workspace::default();

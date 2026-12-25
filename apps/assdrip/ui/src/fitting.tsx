@@ -543,7 +543,13 @@ export function Fitting({
         return;
       }
       const stretched =
-        manual || adjusting ? undefined : view.fitStretch(item, points);
+        manual || adjusting
+          ? undefined
+          : view.fitStretch(
+              item,
+              points,
+              accessory?.kind === "gloves" ? positions : undefined,
+            );
       received({ key, shape, points, stretched });
     }
     if (known) {

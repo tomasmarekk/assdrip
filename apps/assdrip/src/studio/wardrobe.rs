@@ -67,7 +67,7 @@ impl Piece {
             .to_string_lossy()
             .to_string();
         let neckline = dress::has_neckline(&edit.draft.mesh);
-        let pair_possible = accessory::pair_possible(&edit.draft.mesh);
+        let pair_possible = accessory::supports_pair(&edit.draft);
         let visible = scene.garment_visible;
         scene.clip = None;
         scene.seek(0)?;

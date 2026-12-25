@@ -1,3 +1,5 @@
+import type { Joints } from "./attachment";
+
 export const stretchLimit = 3;
 
 // The immutable render stream repeats points at UV seams. Its point ID
@@ -7,11 +9,28 @@ export function stretchedEdgePercent(
   source: Float32Array,
   indices: Uint32Array,
   fitted: Float32Array,
+  hands?: Joints,
 ): number | undefined {
   if (source.length % 12 || indices.length % 3 || fitted.length % 3) return;
   const faces = indices.length / 3;
   const count = Math.min(faces, 1024);
   const ratios = new Float64Array(count * 3);
+  // Both gloves can be exported on the same origin in different units.
+  // Classify by the fitted wrists, never by the magnitude of the change.
+  // Keep the original metric if the two parts cannot be separated safely.
+  const left = hands?.hand_l;
+  const right = hands?.hand_r;
+  let paired = !!left && !!right;
+  const sides: number[][] = [[], []];
+  const side = (i: number) => {
+    const distance = ([x, y, z]: number[]) =>
+      (fitted[i] - x) ** 2 +
+      (fitted[i + 1] - y) ** 2 +
+      (fitted[i + 2] - z) ** 2;
+    const a = distance(left!);
+    const b = distance(right!);
+    return 2 * a < b ? 0 : 2 * b < a ? 1 : -1;
+  };
   let n = 0;
   for (let i = 0; i < count; i++) {
     // Sample one face per stratum with a deterministic offset. A fixed
@@ -27,17 +46,30 @@ export function stretchedEdgePercent(
       const before = length(source, a, b);
       const after = length(fitted, 3 * u, 3 * v);
       if (!Number.isFinite(before) || !Number.isFinite(after)) return;
-      if (before > 1e-10) ratios[n++] = after / before;
+      if (before > 1e-10) {
+        const ratio = after / before;
+        ratios[n++] = ratio;
+        if (paired) {
+          const hand = side(3 * u);
+          if (hand < 0 || hand !== side(3 * v)) paired = false;
+          else sides[hand].push(ratio);
+        }
+      }
     }
   }
   // Avoid extrapolating from a single bad triangle or a collapsed source.
   if (n < 96 || n < ratios.length * 0.75) return;
-  const ordered = ratios.subarray(0, n).sort();
-  const median = ordered[Math.floor(n / 2)];
-  if (median <= 0) return;
   let severe = 0;
-  while (severe < n && ordered[n - 1 - severe] > stretchLimit * median)
-    severe++;
+  const groups =
+    paired && sides.every((s) => s.length >= 96 && s.length >= n / 4)
+      ? sides.map((s) => Float64Array.from(s))
+      : [ratios.subarray(0, n)];
+  for (const group of groups) {
+    const ordered = group.sort();
+    const median = ordered[Math.floor(ordered.length / 2)];
+    if (median <= 0) return;
+    for (const ratio of ordered) if (ratio > stretchLimit * median) severe++;
+  }
   if (severe >= 6 && severe * 100 >= n) return Math.round((100 * severe) / n);
 }
 

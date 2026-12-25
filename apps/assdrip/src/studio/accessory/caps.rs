@@ -175,11 +175,18 @@ impl Request {
     pub(in crate::studio) fn mask(
         &self,
         profile: &Profile,
-        mesh: &Mesh,
+        draft: &ad_import::Draft,
         stop: &AtomicBool,
     ) -> Result<Vec<bool>> {
-        let (points, binding) = layout(profile, mesh, self.accessory, stop)?;
+        let hands = gloves::sides(draft, self.accessory.kind)?;
+        let mesh = &draft.mesh;
+        let (points, binding) = layout(profile, mesh, self.accessory, hands.as_deref(), stop)?;
         if self.accessory.kind == Kind::Gloves && binding.is_none() {
+            if let Some(hands) = hands
+                && let Some(spread) = gloves::spread_pair(profile, mesh, &hands, stop)?
+            {
+                return find(profile, mesh, &spread, self.accessory.kind, stop);
+            }
             return Ok(vec![]);
         }
         find(profile, mesh, &points, self.accessory.kind, stop)
@@ -205,7 +212,7 @@ pub(in crate::studio) async fn blocked_accessory(
             )
         };
         request
-            .mask(&profile, &draft.mesh, &AtomicBool::new(false))
+            .mask(&profile, &draft, &AtomicBool::new(false))
             .map(|m| super::super::openings::count(&m))
             .map_err(|e| e.detail)
     })
@@ -227,7 +234,7 @@ pub(in crate::studio) fn open(
         .profile
         .as_ref()
         .ok_or_else(|| invalid("Select a body."))?;
-    let mask = request.mask(profile, &p.edit().draft.mesh, stop)?;
+    let mask = request.mask(profile, &p.edit().draft, stop)?;
     if expected == 0 || super::super::openings::count(&mask) != expected {
         return Err(invalid("Check the opening count again."));
     }

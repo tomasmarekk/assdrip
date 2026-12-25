@@ -110,9 +110,8 @@ impl Shell {
 
 pub(in crate::studio::accessory) fn shell_binding(
     profile: &Profile,
-    source: &Mesh,
     points: &[DVec3],
-    kind: Kind,
+    sides: &[bool],
     fit: ShellFit,
     stop: &AtomicBool,
 ) -> Result<Option<Skin>> {
@@ -121,18 +120,13 @@ pub(in crate::studio::accessory) fn shell_binding(
     if profile.meta["max_garment_influences"].as_u64().unwrap_or(8) < 8 {
         return Ok(None);
     }
-    let sides = match kind {
-        Kind::Gloves => pair_sides(source, true)?,
-        Kind::GloveLeft | Kind::GloveRight => vec![kind == Kind::GloveLeft; points.len()],
-        _ => return Ok(None),
-    };
     let hands = [false, true].map(|side| Shell::new(profile, side, fit));
     let mut skin = Skin {
         bones: profile.rig.0.len() as u32,
         offsets: vec![0],
         influences: Vec::with_capacity(points.len() * 4),
     };
-    for (i, (&p, left)) in points.iter().zip(sides).enumerate() {
+    for (i, (&p, &left)) in points.iter().zip(sides).enumerate() {
         if i % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
         }

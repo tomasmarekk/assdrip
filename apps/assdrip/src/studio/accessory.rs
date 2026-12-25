@@ -550,8 +550,17 @@ fn split_plane(source: &Mesh) -> Option<(DVec3, f64)> {
         .or_else(|| footwear::separation(source))
 }
 
-pub(super) fn pair_possible(source: &Mesh) -> bool {
+fn pair_possible(source: &Mesh) -> bool {
     split_plane(source).is_some()
+}
+
+pub(super) fn supports_pair(draft: &ad_import::Draft) -> bool {
+    gloves::named_pair(&draft.mesh, &draft.parts).is_some() || pair_possible(&draft.mesh)
+}
+
+#[cfg(test)]
+pub(super) fn named_glove_sides(draft: &ad_import::Draft) -> Option<Vec<bool>> {
+    gloves::named_pair(&draft.mesh, &draft.parts)
 }
 
 fn pair_sides(source: &Mesh, gloves: bool) -> Result<Vec<bool>> {
@@ -863,6 +872,7 @@ fn layout(
     profile: &Profile,
     source: &Mesh,
     spec: Accessory,
+    hands: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>)> {
     let kind = spec.kind;
@@ -870,16 +880,17 @@ fn layout(
     let out = if kind == Kind::Backpack {
         harness::place(profile, source, spec, stop)?
     } else if kind == Kind::Pair || gloves {
-        let left = match kind {
-            Kind::GloveLeft | Kind::GloveRight => {
-                vec![kind == Kind::GloveLeft; source.positions.len()]
-            }
-            _ => pair_sides(source, gloves)?,
+        let feet;
+        let left = if let Some(hands) = hands {
+            hands
+        } else {
+            feet = pair_sides(source, false)?;
+            &feet
         };
         if gloves
             && !spec.keep
             && spec.turns == 0
-            && let Some((points, skin)) = gloves::fit(profile, source, &left, stop)?
+            && let Some((points, skin)) = gloves::fit(profile, source, left, stop)?
         {
             return Ok((points, Some(skin)));
         }
@@ -913,6 +924,7 @@ fn register(
     profile: &Profile,
     source: &Mesh,
     spec: Accessory,
+    hands: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>, gloves::ShellFit)> {
     let kind = spec.kind;
@@ -924,7 +936,7 @@ fn register(
         }
         bone(profile, mount.joint.name())?;
     }
-    let (mut out, binding) = layout(profile, source, spec, stop)?;
+    let (mut out, binding) = layout(profile, source, spec, hands, stop)?;
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
         gloves::ease_palms(profile, source, &mut out, stop)?;
@@ -969,8 +981,10 @@ fn register(
             contour::strain::resolve(&profile.body, source, &mut out, stop)?;
         }
     } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
-        if spec.turns == 0 {
-            let matched = gloves::settle_shell(profile, source, kind, &mut out, stop)?;
+        if spec.turns == 0
+            && let Some(hands) = hands
+        {
+            let matched = gloves::settle_shell(profile, source, kind, hands, &mut out, stop)?;
             return Ok((out, None, matched));
         }
         contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
@@ -1130,8 +1144,15 @@ pub(super) async fn accessory_preview(
                 p.edit().draft.clone(),
             )
         };
-        let (points, _, _) = register(&profile, &source.mesh, accessory, &AtomicBool::new(false))
-            .map_err(|e| e.detail)?;
+        let hands = gloves::sides(&source, accessory.kind).map_err(|e| e.detail)?;
+        let (points, _, _) = register(
+            &profile,
+            &source.mesh,
+            accessory,
+            hands.as_deref(),
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| e.detail)?;
         Ok(tauri::ipc::Response::new(encode_points(&points)))
     })
     .await
@@ -1194,6 +1215,7 @@ fn finish(
     points: Vec<DVec3>,
     binding: Option<Skin>,
     spec: Accessory,
+    hands: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<Mesh> {
     let kind = spec.kind;
@@ -1208,15 +1230,15 @@ fn finish(
     } else if let Some(binding) = binding {
         binding
     } else if kind == Kind::Gloves {
-        let sides = pair_sides(source, true)?;
+        let sides = hands.ok_or_else(|| invalid("Choose the hand for each glove."))?;
         let l = bone(profile, "hand_l")?.0;
         let r = bone(profile, "hand_r")?.0;
         Skin {
             bones: profile.rig.0.len() as u32,
             offsets: (0..=sides.len() as u32).collect(),
             influences: sides
-                .into_iter()
-                .map(|side| Influence {
+                .iter()
+                .map(|&side| Influence {
                     bone: if side { l } else { r },
                     weight: 1.,
                 })
@@ -1333,7 +1355,9 @@ pub(super) fn wear(
         return Err(invalid("Check accessory position."));
     }
     let source = &edit.draft.mesh;
-    let (mut points, binding, matched) = register(&profile, source, spec, stop)?;
+    let assignment = gloves::sides(&edit.draft, spec.kind)?;
+    let hands = assignment.as_deref();
+    let (mut points, binding, matched) = register(&profile, source, spec, hands, stop)?;
     let articulated = binding.is_some();
     let binding = if let Some(skin) = binding {
         Some(gloves::surface_binding(
@@ -1341,9 +1365,9 @@ pub(super) fn wear(
         )?)
     } else if !spec.keep
         && spec.turns == 0
-        && matches!(spec.kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight)
+        && let Some(hands) = hands
     {
-        gloves::shell_binding(&profile, source, &points, spec.kind, matched, stop)?
+        gloves::shell_binding(&profile, &points, hands, matched, stop)?
     } else {
         None
     };
@@ -1352,7 +1376,7 @@ pub(super) fn wear(
     for p in &mut points {
         *p = m.transform_point3(*p);
     }
-    let mesh = finish(&profile, source, points, binding, spec, stop)?;
+    let mesh = finish(&profile, source, points, binding, spec, hands, stop)?;
     let surface = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
     let mut crossings = surface
         .crossed_faces(&mesh, stop)
@@ -1391,6 +1415,7 @@ pub(super) fn wear(
                 kind: other,
                 ..spec
             },
+            None,
             stop,
         )?;
         let mut scene = Scene::from_draft(Path::new(&edit.filename), Some(profile.clone()), draft)?;

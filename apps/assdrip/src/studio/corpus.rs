@@ -1,6 +1,8 @@
 //! Private regression suite. ASSDRIP_QA_CASES is a JSON array of {path, action?}.
 //! Paths are relative to the manifest. Omit the studio action for import-only QA.
 //! To exercise a separate user-selected copy first, add "extract": [axis, positive].
+//! An explicit openAccessory action uses the same accessory options as
+//! wearAccessory and checks the Studio opening count before applying it.
 //! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
 //! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
 //! Set ASSDRIP_QA_DEPTH to also count signed vertex contacts in bind pose.
@@ -34,10 +36,13 @@ fn import(path: &Path, stop: &AtomicBool) -> Result<(ad_import::Draft, bool)> {
 
 // Absolute scales vary by orders of magnitude. Report local stretch relative
 // to the median edge scale, keeping decoration and seam vertices in the test.
-fn strain(source: &Mesh, fitted: &Mesh) -> Result<Value> {
+fn strain(source: &Mesh, fitted: &Mesh, hand: Option<(&[bool], bool)>) -> Result<Value> {
     let mut ratios = Vec::new();
     for f in &source.faces {
         let v = f.vertices.map(|i| i.0 as usize);
+        if hand.is_some_and(|(sides, left)| sides[v[0]] != left) {
+            continue;
+        }
         for (i, j) in [(0, 1), (1, 2), (2, 0)] {
             let length = |m: &Mesh| m.positions[v[i]].distance(m.positions[v[j]]);
             let before = length(source);
@@ -107,6 +112,41 @@ fn fit(
         assert!(!ws.wardrobe.pieces[0].visible);
     }
     let p = ws.wardrobe.pieces.last().unwrap();
+    if action["type"] == "openAccessory" {
+        let request = accessory::caps::Request {
+            id: p.id.clone(),
+            revision: p.edit().history.revision.0,
+            accessory: serde_json::from_value(action["accessory"].take()).map_err(invalid)?,
+        };
+        let mask = request.mask(ws.wardrobe.profile.as_ref().unwrap(), &p.edit().draft, stop)?;
+        let expected = openings::count(&mask);
+        let before = p.edit().draft.mesh.faces.len();
+        let id = p.id.clone();
+        ws.apply(
+            Action::OpenAccessory {
+                request,
+                expected,
+                duplicate: false,
+            },
+            stop,
+            &TaskProgress::default(),
+        )?;
+        assert!(expected > 0 && !ws.wardrobe.get(&id)?.visible);
+        assert_eq!(
+            ws.wardrobe
+                .pieces
+                .last()
+                .unwrap()
+                .edit()
+                .draft
+                .mesh
+                .faces
+                .len()
+                + expected,
+            before
+        );
+        return Ok(ws);
+    }
     action["id"] = json!(p.id);
     action["revision"] = json!(p.edit().history.revision.0);
     if action["placement"].is_null() {
@@ -185,7 +225,7 @@ fn garment_corpus() -> Result<()> {
             let (draft, copy) = import(&file, &stop)?;
             row["copy"] = json!(copy);
             row["faces"] = json!(draft.mesh.faces.len());
-            row["pair"] = json!(accessory::pair_possible(&draft.mesh));
+            row["pair"] = json!(accessory::supports_pair(&draft));
             row["size"] = json!((draft.bounds().1 - draft.bounds().0).to_array());
             let Some(action) = case.action else {
                 return Ok(());
@@ -195,6 +235,7 @@ fn garment_corpus() -> Result<()> {
             if let Some(side) = case.extract {
                 row["extract"] = json!(side);
             }
+            let opened = action["type"] == "openAccessory";
             let ws = fit(profile.clone(), scene, action, case.extract, &stop)?;
             let piece = ws.wardrobe.pieces.last().unwrap();
             if let Some(dir) = &payloads {
@@ -206,6 +247,10 @@ fn garment_corpus() -> Result<()> {
             let mesh = piece.scene.garment().unwrap();
             ad_interchange::validate_mesh(mesh)?;
             let source = &piece.edit().draft.mesh;
+            if opened {
+                row["openedFaces"] =
+                    json!(row["faces"].as_u64().unwrap() - source.faces.len() as u64);
+            }
             if case.extract.is_some() {
                 row["extractedFaces"] = json!(source.faces.len());
                 assert!(source.faces.len() < ws.wardrobe.pieces[0].edit().draft.mesh.faces.len());
@@ -216,7 +261,15 @@ fn garment_corpus() -> Result<()> {
             {
                 return Err(invalid("Incomplete skin or changed topology"));
             }
-            row["strain"] = strain(source, mesh)?;
+            row["strain"] = strain(source, mesh, None)?;
+            // A pair exported in different units can have two entirely
+            // different median scales. Keep the aggregate measurement too.
+            if let Some(sides) = accessory::named_glove_sides(&piece.edit().draft) {
+                row["handStrain"] = json!({
+                    "left":strain(source, mesh, Some((&sides,true)))?,
+                    "right":strain(source, mesh, Some((&sides,false)))?
+                });
+            }
             row["stage"] = json!("reference");
             let crossed = surface
                 .crossed_faces(mesh, &stop)

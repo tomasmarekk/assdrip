@@ -3,9 +3,13 @@
 //! Ambiguous or fused fingers use a continuous field across the palm.
 use super::*;
 mod landmarks;
+mod pair;
 mod shell;
+mod spread;
 pub(super) use landmarks::settle_shell;
+pub(super) use pair::{named_pair, sides};
 pub(super) use shell::shell_binding;
+pub(super) use spread::place as spread_pair;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ShellFit {
@@ -728,6 +732,35 @@ fn plausible_registration(edges: &mut [f64]) -> bool {
     scale > 0. && edges.iter().filter(|&&e| e > 2. * scale).count() * 100 < edges.len()
 }
 
+// A pair may have independent source units. Keep the same stretch limit
+// on each hand, so a large neighbour cannot mask a torn web either.
+fn validate_digits(
+    mesh: &Mesh,
+    points: &[DVec3],
+    sides: &[bool],
+    stop: &AtomicBool,
+) -> Result<bool> {
+    let mut edges = [Vec::new(), Vec::new()];
+    for (i, face) in mesh.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let [a, b, c] = face.vertices.map(|v| v.0 as usize);
+        if sides[a] != sides[b] || sides[a] != sides[c] {
+            return Ok(false);
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let rest = mesh.positions[u].distance(mesh.positions[v]);
+            if rest > 1e-10 {
+                edges[usize::from(sides[a])].push(points[u].distance(points[v]) / rest);
+            }
+        }
+    }
+    Ok([false, true].into_iter().all(|left| {
+        !sides.contains(&left) || plausible_registration(&mut edges[usize::from(left)])
+    }))
+}
+
 pub(super) fn fit(
     profile: &Profile,
     mesh: &Mesh,
@@ -737,11 +770,11 @@ pub(super) fn fit(
     let n = mesh.positions.len();
     let mut adjacent = vec![vec![]; n];
     // UV and normal seams split a finger into strips. Share only exact
-    // positions for detection, leaving the mesh and its corners intact.
+    // positions within one glove, leaving the mesh and its corners intact.
     let mut seams = std::collections::HashMap::new();
     for (i, p) in mesh.positions.iter().enumerate() {
         let key = p.to_array().map(|v| if v == 0. { 0 } else { v.to_bits() });
-        if let Some(j) = seams.insert(key, i) {
+        if let Some(j) = seams.insert((sides[i], key), i) {
             adjacent[i].push(j);
             adjacent[j].push(i);
         }
@@ -788,20 +821,7 @@ pub(super) fn fit(
     {
         return Ok(None);
     }
-    let mut edges = Vec::with_capacity(mesh.faces.len() * 3);
-    for (i, face) in mesh.faces.iter().enumerate() {
-        if i % 2048 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
-        let [a, b, c] = face.vertices.map(|v| v.0 as usize);
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let rest = mesh.positions[u].distance(mesh.positions[v]);
-            if rest > 1e-10 {
-                edges.push(points[u].distance(points[v]) / rest);
-            }
-        }
-    }
-    if !plausible_registration(&mut edges) {
+    if !validate_digits(mesh, &points, sides, stop)? {
         return Ok(None);
     }
     let mut skin = Skin {
@@ -1009,6 +1029,42 @@ mod tests {
             edges[1] = 3. * factor;
             assert!(!plausible_registration(&mut edges));
         }
+    }
+
+    #[test]
+    fn fingers_use_each_hands_scale_and_reject_damage_on_either_side() -> Result<()> {
+        use ad_domain::{Face, VertexId};
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
+        let mut mesh = ad_import::read(&fixture)?.mesh;
+        let stop = &AtomicBool::new(false);
+        let mut hands = Vec::new();
+        let mut fitted = Vec::new();
+        mesh.positions.clear();
+        mesh.faces.clear();
+        for i in 0..10 {
+            let left = i < 4;
+            let unit = if left { 1. } else { 86. };
+            let start = hands.len() as u32;
+            mesh.faces.push(Face {
+                vertices: [start, start + 1, start + 2].map(VertexId),
+                slot: 0,
+            });
+            for p in [DVec3::ZERO, DVec3::X, DVec3::Y] {
+                mesh.positions.push(p * unit);
+                fitted.push(p * 0.01 + DVec3::X * if left { -0.5 } else { 0.5 });
+                hands.push(left);
+            }
+        }
+        assert!(validate_digits(&mesh, &fitted, &hands, stop)?);
+        for i in [1, 13] {
+            let mut torn = fitted.clone();
+            torn[i].x += 0.04;
+            assert!(!validate_digits(&mesh, &torn, &hands, stop)?);
+        }
+        hands[0] = false;
+        assert!(!validate_digits(&mesh, &fitted, &hands, stop)?);
+        Ok(())
     }
 
     #[test]

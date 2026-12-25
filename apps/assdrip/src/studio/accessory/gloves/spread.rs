@@ -1,0 +1,354 @@
+//! A textured scan can split the same finger into thousands of islands.
+//! Match a row of four cross-sections and the lateral thumb independently
+//! of those seams. Reject a closed fist, a mitten or an ambiguous export.
+use super::*;
+use std::collections::HashMap;
+
+struct Row {
+    fingers: [DVec3; 4],
+    thumb: DVec3,
+}
+
+fn row(cloud: &[DVec3]) -> Option<Row> {
+    let (a, b) = bounds(cloud.iter().copied());
+    let thumb = center(cloud.iter().copied().filter(|p| p.x > b.x - 0.032));
+    let pinky = center(cloud.iter().copied().filter(|p| p.x < a.x + 0.032));
+    if !(-0.22..0.02).contains(&thumb.y) || thumb.y < pinky.y + 0.046 {
+        return None;
+    }
+    let mut best = None;
+    for i in 0..15 {
+        let cut = -0.19 - i as f64 * 0.006;
+        let mut slice = cloud
+            .iter()
+            .copied()
+            .filter(|p| (p.y - cut).abs() < 0.007)
+            .collect::<Vec<_>>();
+        slice.sort_by(|a, b| a.x.total_cmp(&b.x));
+        let mut digits = Vec::new();
+        let mut start = 0;
+        for end in 1..=slice.len() {
+            if end == slice.len() || slice[end].x - slice[end - 1].x > 0.009 {
+                if end - start > 12 && slice[end - 1].x - slice[start].x > 0.04 {
+                    digits.push(center(slice[start..end].iter().copied()));
+                }
+                start = end;
+            }
+        }
+        let Ok(fingers) = <[DVec3; 4]>::try_from(digits) else {
+            continue;
+        };
+        if fingers
+            .windows(2)
+            .all(|s| (0.10..0.22).contains(&(s[1].x - s[0].x)))
+            && fingers[3].x < thumb.x - 0.13
+            && fingers[0].x - pinky.x < 0.12
+        {
+            best = Some(Row { fingers, thumb });
+            if cut < -0.23 {
+                break;
+            }
+        }
+    }
+    best
+}
+
+struct Map {
+    pivot: DVec3,
+    scale: f64,
+    support: Vec<(DVec3, DVec3)>,
+}
+
+impl Map {
+    fn shift(&self, q: DVec3) -> DVec3 {
+        let mut shift = DVec3::ZERO;
+        let mut z = 0.;
+        let mut weight: f64 = 0.;
+        for &(src, delta) in &self.support {
+            let r = q - src;
+            let w = (-(r.x * r.x + r.y * r.y + r.z * r.z * 0.4) / 0.145_f64.powi(2)).exp();
+            shift += w * delta;
+            z += w * src.z;
+            weight += w;
+        }
+        let norm = weight.max(0.003);
+        shift /= norm;
+        shift.z += (q.z - z / norm) * 0.28 * smooth((0.2 - q.y) / 0.42);
+        shift
+    }
+
+    // Solve the large movements on a hand-sized lattice first. An abrupt
+    // change in the closest digit should not make one bevel throttle every
+    // finger. A 0.25 slope per axis keeps the combined gradient below 0.45
+    // on convergence. Check every original edge separately after sampling.
+    fn field(
+        &self,
+        nodes: &HashMap<glam::I64Vec3, usize>,
+        stop: &AtomicBool,
+    ) -> Result<Vec<DVec3>> {
+        let mut offsets = vec![DVec3::ZERO; nodes.len()];
+        let mut links = vec![];
+        for (&cell, &i) in nodes {
+            offsets[i] = self.shift(cell.as_dvec3() * STEP);
+            for axis in glam::I64Vec3::AXES {
+                if let Some(&j) = nodes.get(&(cell + axis)) {
+                    links.push((i, j));
+                }
+            }
+        }
+        links.sort_unstable();
+        let limit = STEP * 0.25;
+        for _ in 0..128 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+            let mut largest: f64 = 0.;
+            for &(i, j) in &links {
+                let delta = offsets[i] - offsets[j];
+                let length = delta.length_squared();
+                if length > limit * limit {
+                    largest = largest.max(length);
+                    let correction = delta * (0.5 - 0.5 * limit / length.sqrt());
+                    offsets[i] -= correction;
+                    offsets[j] += correction;
+                }
+            }
+            if largest <= (limit * 1.001).powi(2) {
+                break;
+            }
+        }
+        Ok(offsets)
+    }
+}
+
+const STEP: f64 = 0.05;
+
+fn anchors(
+    profile: &Profile,
+    hand: &HandFrame,
+    frame: DMat3,
+    left: bool,
+    sample: &[DVec3],
+    row: Row,
+) -> Option<Map> {
+    let side = if left { "l" } else { "r" };
+    let local = |p: DVec3| frame.transpose() * (p - hand.root) / hand.length;
+    let body = profile
+        .body
+        .positions
+        .iter()
+        .map(|&p| local(p))
+        .filter(|p| p.length_squared() < 1.38_f64.powi(2))
+        .collect::<Vec<_>>();
+    // Measure the reach to the surface past the final joint for each
+    // digit, including the thumb. All other lengths use that hand's scale.
+    let mut chains = Vec::new();
+    for name in ["pinky", "ring", "middle", "index", "thumb"] {
+        let at = |i| Some(local(bone(profile, &format!("{name}_0{i}_{side}")).ok()?.1));
+        let (a, b, c) = (at(1)?, at(2)?, at(3)?);
+        let axis = (c - b).try_normalize()?;
+        let reach = body
+            .iter()
+            .map(|p| *p - c)
+            .filter(|p| p.cross(axis).length() < 0.066)
+            .map(|p| p.dot(axis))
+            .filter(|&d| d > 0. && d < 0.24)
+            .reduce(f64::max)?;
+        let tip = c + axis * (reach + 0.030);
+        if !(a.y > b.y && b.y > c.y && c.y > tip.y) {
+            return None;
+        }
+        chains.push([a, b, c, tip]);
+    }
+    let slice = |y: f64| center(sample.iter().copied().filter(|p| (p.y - y).abs() < 0.025));
+    let reach = (-chains[2][3].y + 0.038).clamp(1.17, 1.27);
+    let scale = reach / 0.81;
+    let wrist = 0.31;
+    let pivot = slice(wrist).with_y(wrist);
+    if !pivot.is_finite() {
+        return None;
+    }
+    let base = |p: DVec3| (p - pivot) * scale;
+    let mut support = Vec::new();
+    for (i, [a, b, c, tip]) in chains.into_iter().enumerate() {
+        let target = |y: f64| {
+            let (s, t) = if y > b.y {
+                (a, b)
+            } else if y > c.y {
+                (b, c)
+            } else {
+                (c, tip)
+            };
+            s.lerp(t, ((y - s.y) / (t.y - s.y)).clamp(0., 1.))
+        };
+        if i == 4 {
+            let p = base(row.thumb);
+            // The outermost thumb section lies in the rounded tip rather
+            // than at its end. Carry it part of the remaining distance to
+            // the measured fingertip, keeping the proximal joint seated.
+            let end = (target(p.y) - p).with_y((tip.y - p.y) * 0.60);
+            support.push((p, end));
+            let root = p * 0.60;
+            support.push((root, (target(root.y) - root).with_y(0.)));
+            continue;
+        }
+        let mut anchor = |p: DVec3| support.push((p, (target(p.y) - p).with_y(0.)));
+        let branch = row.fingers[i];
+        anchor(base(branch));
+        for h in [0.07, 0.14, 0.21] {
+            let p =
+                center(sample.iter().copied().filter(|p| {
+                    (p.y - branch.y + h).abs() < 0.025 && (p.x - branch.x).abs() < 0.095
+                }));
+            if p.is_finite() {
+                anchor(base(p));
+            }
+        }
+    }
+    for y in [0.2, 0., -0.25, -0.43] {
+        let p = base(slice(y / scale + wrist));
+        let to = center(
+            body.iter()
+                .copied()
+                .filter(|v| (v.y - y).abs() < 0.045 && v.x.abs() < 0.16),
+        );
+        if !p.is_finite() || !to.is_finite() {
+            continue;
+        }
+        for x in [-0.16, 0., 0.16] {
+            support.push((p + DVec3::X * x, (to - p).with_y(0.)));
+        }
+    }
+    Some(Map {
+        pivot,
+        scale,
+        support,
+    })
+}
+
+pub(in crate::studio::accessory) fn place(
+    profile: &Profile,
+    mesh: &Mesh,
+    sides: &[bool],
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let mut points = mesh.positions.clone();
+    let mut rigid = points.clone();
+    for left in [false, true] {
+        let Some(hand) = HandFrame::new(profile, left) else {
+            return Ok(None);
+        };
+        let frame = landmarks::proper(&hand);
+        let ids = sides
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &s)| (s == left).then_some(i))
+            .collect::<Vec<_>>();
+        if ids.len() < 2500 {
+            return Ok(None);
+        }
+        let (a, b) = bounds(ids.iter().map(|&i| mesh.positions[i]));
+        let mid = (a + b) * 0.5;
+        let size = b - a;
+        let span = size.max_element();
+        if span < 1e-8 || size.min_element() / span < 0.13 {
+            return Ok(None);
+        }
+        let mut fit = None;
+        for axis in axes(size) {
+            for clockwise in [false, true] {
+                let turn = if clockwise {
+                    DMat3::from_diagonal(DVec3::new(-1., 1., -1.)) * axis
+                } else {
+                    axis
+                };
+                let sample = ids
+                    .iter()
+                    .step_by(ids.len().div_ceil(48000))
+                    .map(|&i| turn * (mesh.positions[i] - mid) / span)
+                    .collect::<Vec<_>>();
+                if let Some(row) = row(&sample)
+                    && let Some(map) = anchors(profile, &hand, frame, left, &sample, row)
+                {
+                    fit = Some((turn, map));
+                    break;
+                }
+            }
+            if fit.is_some() {
+                break;
+            }
+        }
+        let Some((turn, map)) = fit else {
+            return Ok(None);
+        };
+        let mut nodes = HashMap::new();
+        let local = |i: usize| (turn * (mesh.positions[i] - mid) / span - map.pivot) * map.scale;
+        for (n, &i) in ids.iter().enumerate() {
+            if n % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            contour::stencil(local(i), STEP, &mut nodes);
+        }
+        let field = map.field(&nodes, stop)?;
+        for (n, &i) in ids.iter().enumerate() {
+            if n % 1024 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let q = local(i);
+            let shift = contour::stencil(q, STEP, &mut nodes)
+                .into_iter()
+                .map(|(i, w)| field[i] * w)
+                .sum::<DVec3>();
+            rigid[i] = hand.root + frame * q * hand.length;
+            points[i] = hand.root + frame * (q + shift) * hand.length;
+        }
+    }
+    bound_correction(&rigid, &mesh.faces, &mut points, stop)?;
+    Ok(Some(points))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn neighbouring_digits_cannot_tear_a_web_and_still_move_opposite_ways() {
+        let map = Map {
+            pivot: DVec3::ZERO,
+            scale: 1.,
+            support: [-1., 1.]
+                .map(|s| (DVec3::X * s * 0.14, DVec3::Z * s * 0.16))
+                .into(),
+        };
+        let nodes = (-4..=4)
+            .enumerate()
+            .map(|(i, x)| (glam::I64Vec3::X * x, i))
+            .collect();
+        let offsets = map.field(&nodes, &AtomicBool::new(false)).unwrap();
+        assert!(
+            offsets
+                .windows(2)
+                .all(|p| p[0].distance(p[1]) <= 0.251 * STEP)
+        );
+        assert!(offsets[0].z < -0.035 && offsets[8].z > 0.035);
+        assert!(map.field(&nodes, &AtomicBool::new(true)).is_err());
+    }
+
+    #[test]
+    fn a_spread_scan_requires_both_four_distal_branches_and_a_shorter_thumb() {
+        let mut cloud = Vec::new();
+        for x in [-0.33, -0.18, -0.03, 0.12] {
+            for i in 0..21 {
+                cloud.push(DVec3::new(x + i as f64 * 0.004, -0.23, 0.));
+            }
+        }
+        assert!(row(&cloud).is_none());
+        cloud.push(DVec3::new(0.38, -0.11, -0.1));
+        let wrist = row(&cloud).unwrap();
+        assert!(wrist.fingers[0].x < wrist.fingers[3].x);
+        assert!(wrist.thumb.x > wrist.fingers[3].x);
+        // A web filling a gap cannot be treated as two independent tips.
+        for i in 0..24 {
+            cloud.push(DVec3::new(-0.25 + i as f64 * 0.003, -0.23, 0.));
+        }
+        assert!(row(&cloud).is_none());
+    }
+}

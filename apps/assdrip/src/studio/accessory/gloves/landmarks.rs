@@ -264,7 +264,7 @@ impl Registration {
     }
 }
 
-fn proper(hand: &HandFrame) -> DMat3 {
+pub(super) fn proper(hand: &HandFrame) -> DMat3 {
     let x = hand.frame.x_axis;
     let y = hand.frame.y_axis;
     DMat3::from_cols(x, y, x.cross(y))
@@ -415,16 +415,20 @@ pub(in crate::studio::accessory) fn settle_shell(
     profile: &Profile,
     mesh: &Mesh,
     kind: Kind,
+    sides: &[bool],
     points: &mut [DVec3],
     stop: &AtomicBool,
 ) -> Result<ShellFit> {
-    let sides = if kind == Kind::Gloves {
-        pair_sides(mesh, true)?
+    let pair = if kind == Kind::Gloves {
+        spread::place(profile, mesh, sides, stop)?
     } else {
-        vec![kind == Kind::GloveLeft; points.len()]
+        None
     };
-    let mut trial = points.to_vec();
-    orient(profile, mesh, &sides, &mut trial, stop)?;
+    let registered_pair = pair.is_some();
+    let mut trial = pair.unwrap_or_else(|| points.to_vec());
+    if !registered_pair {
+        orient(profile, mesh, sides, &mut trial, stop)?;
+    }
     let changed = trial != points;
     let mut matched = if changed && wrong_side(profile, &trial, kind) {
         ShellFit::OppositeHand
@@ -463,9 +467,9 @@ pub(in crate::studio::accessory) fn settle_shell(
             };
             if depth(&trial)? <= depth(points)? {
                 points.copy_from_slice(&trial);
-                // A pair may have produced landmarks on only one hand.
-                // Keep both conservative unless the match is unambiguous.
-                if matched == ShellFit::Unmatched && kind != Kind::Gloves {
+                // The island detector may have matched only one hand.
+                // A spread registration requires both rows and both thumbs.
+                if matched == ShellFit::Unmatched && (kind != Kind::Gloves || registered_pair) {
                     matched = ShellFit::FingerRow;
                 }
             }
