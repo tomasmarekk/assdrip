@@ -94,7 +94,8 @@ impl Request {
         self.run_tracked(stop, &|_| {})
     }
     fn run_tracked(self, stop: &AtomicBool, status: &dyn Fn(&str)) -> Result<Outcome> {
-        let mut mesh = if let Some(current) = &self.layout.solved {
+        ad_geometry::check(stop).map_err(failure)?;
+        let mesh = if let Some(current) = &self.layout.solved {
             current.0.as_ref().clone()
         } else {
             let mut m = self.source.mesh.clone();
@@ -109,6 +110,15 @@ impl Request {
             );
             m
         };
+        self.run_with_mesh(mesh, stop, status)
+    }
+
+    fn run_with_mesh(
+        self,
+        mut mesh: Mesh,
+        stop: &AtomicBool,
+        status: &dyn Fn(&str),
+    ) -> Result<Outcome> {
         if let Operation::Inspect = self.op {
             let report = diagnosis::inspect(&mesh, stop).map_err(failure)?;
             return Ok(Outcome {
@@ -128,12 +138,10 @@ impl Request {
             op @ (Operation::Conform | Operation::Slide { .. }) => {
                 let sliding = matches!(op, Operation::Slide { .. });
                 let mut reference_only = false;
+                let mut checked = None;
                 let previous_gap = self.layout.gap_mm / 1000.;
                 let mut gap = previous_gap;
-                let locked: Vec<_> = (0..mesh.positions.len())
-                    .map(|i| self.layout.frozen.contains(&i))
-                    .collect();
-                let mut points = mesh.positions.clone();
+                let mut points;
                 if let Operation::Slide {
                     ease,
                     placement,
@@ -146,8 +154,16 @@ impl Request {
                     }
                     gap = clearance(ease, previous_gap)?;
                     if let Some(preview) = cached {
+                        if preview.len() != mesh.positions.len() {
+                            return Err(Error::new(
+                                "AD_FIT",
+                                "The preview no longer matches the garment.",
+                            ));
+                        }
                         points = preview;
                     } else {
+                        status("Moving the fitted garment");
+                        points = mesh.positions.clone();
                         crate::studio::contour::change_clearance(
                             &profile,
                             &mut points,
@@ -163,6 +179,7 @@ impl Request {
                         )?;
                     }
                     let keep_trim = |points: &mut [glam::DVec3]| {
+                        status("Keeping seams and trim together");
                         crate::studio::dress::move_hardware(
                             &self.source.mesh,
                             &mesh.positions,
@@ -170,12 +187,12 @@ impl Request {
                             &profile.body,
                             stop,
                         )?;
-                        crate::studio::contour::preserve_trim(&mesh, points, stop)
+                        crate::studio::contour::checked_trim(&mesh, points, None, stop)
                     };
                     // A dense crease can prevent the additional pose correction.
                     // Retry the user's original slide with exactly the same checks.
-                    let mut accepted = false;
                     if let Some(clip) = clip {
+                        status("Checking clearance in sample poses");
                         let mut corrected = points.clone();
                         crate::studio::contour::protect_motion(
                             &profile,
@@ -184,49 +201,66 @@ impl Request {
                             &clip,
                             stop,
                         )?;
-                        if keep_trim(&mut corrected)? {
+                        checked = keep_trim(&mut corrected)?;
+                        if checked.is_some() {
                             points = corrected;
-                            accepted = true;
                         } else {
                             reference_only = true;
                         }
                     }
-                    if !accepted && !keep_trim(&mut points)? {
+                    if checked.is_none() {
+                        checked = keep_trim(&mut points)?;
+                    }
+                    if checked.is_none() {
                         return Err(Error::new(
                             "AD_FIT",
                             "Could not keep overlapping trim together. Try a smaller move.",
                         ));
                     }
-                } else if crate::studio::dress::flared(&points) {
-                    crate::studio::dress::tighten(
-                        &profile,
-                        &mesh,
-                        &mut points,
-                        &locked,
-                        gap,
-                        stop,
-                    )?;
                 } else {
-                    crate::studio::contour::conform(
-                        &profile,
-                        &mesh,
-                        &mut points,
-                        crate::studio::contour::Target {
-                            cut: None,
-                            torso: None,
-                            locked: &locked,
+                    let locked: Vec<_> = (0..mesh.positions.len())
+                        .map(|i| self.layout.frozen.contains(&i))
+                        .collect();
+                    points = mesh.positions.clone();
+                    if crate::studio::dress::flared(&points) {
+                        crate::studio::dress::tighten(
+                            &profile,
+                            &mesh,
+                            &mut points,
+                            &locked,
                             gap,
-                            pull: 1.,
-                        },
-                        stop,
-                    )?;
+                            stop,
+                        )?;
+                    } else {
+                        crate::studio::contour::conform(
+                            &profile,
+                            &mesh,
+                            &mut points,
+                            crate::studio::contour::Target {
+                                cut: None,
+                                torso: None,
+                                locked: &locked,
+                                gap,
+                                pull: 1.,
+                            },
+                            stop,
+                        )?;
+                    }
                 }
-                let mut scanner =
-                    ad_geometry::contact::Scanner::new(&profile.body, &mesh, gap, stop)
-                        .map_err(failure)?;
+                if sliding {
+                    status("Checking the previous fit");
+                }
+                let mut scanner = match checked {
+                    Some(guard) => guard.into_scanner(&profile.body, gap, stop),
+                    None => ad_geometry::contact::Scanner::new(&profile.body, &mesh, gap, stop),
+                }
+                .map_err(failure)?;
                 let before = scanner
                     .measure(profile.body.positions.clone(), mesh.positions.clone(), stop)
                     .map_err(failure)?;
+                if sliding {
+                    status("Checking the adjusted fit");
+                }
                 let after = scanner
                     .measure(profile.body.positions.clone(), points.clone(), stop)
                     .map_err(failure)?;
@@ -252,6 +286,9 @@ impl Request {
                         "AD_FIT",
                         "Tightening would add intersections. Kept the previous shape.",
                     ));
+                }
+                if sliding {
+                    status("Updating normals and validating the mesh");
                 }
                 let changed = mesh.positions != points;
                 mesh.positions = points;
@@ -927,9 +964,9 @@ pub(super) fn tailor(
         // and never turn an incomplete check into a clean report.
         let inspect = || -> std::result::Result<_, Failure> {
             let mut scanner = ad_geometry::contact::Scanner::new(&profile.body, source, gap, stop)?;
+            let initial = scanner.cloth_pairs(stop);
             let after = scanner.measure(profile.body.positions.clone(), points.clone(), stop)?;
-            let initial = ad_geometry::contact::SelfGuard::new(source, stop)?.initial();
-            Ok((after, initial))
+            Ok((after, initial?))
         };
         let summary = match inspect() {
             Ok((after, initial)) => {
@@ -996,7 +1033,7 @@ pub(super) fn tailor(
             validate_mesh(&mesh)?;
             (Arc::new(mesh), summary, None)
         } else {
-            let mut transfer = Request::new(
+            let transfer = Request::new(
                 edit,
                 Some(profile),
                 Operation::Registered {
@@ -1010,8 +1047,7 @@ pub(super) fn tailor(
                     pattern,
                 },
             );
-            transfer.layout.solved = Some(Solved(Arc::new(mesh)));
-            let weighted = transfer.run(stop)?;
+            let weighted = transfer.run_with_mesh(mesh, stop, &|_| {})?;
             let summary = if let Some((count, reach)) =
                 weighted.review.as_ref().and_then(|r| r.extended)
             {
@@ -1124,6 +1160,8 @@ pub fn apply(
         request.layout.gap_mm = mm;
     }
     let result = request.run_tracked(stop, status)?;
+    // Cancellation during the last normal update must not publish the mesh.
+    ad_geometry::check(stop).map_err(failure)?;
     if let Some(report) = result.findings {
         scene.work.inspection = Some(crate::diagnostics::Panel::new(
             edit.history.revision,
@@ -1598,6 +1636,33 @@ mod tests {
             &delta,
             &stop,
         )?;
+        // The studio's Cancel action flips this same flag from a different task.
+        // Interrupt both through the preview cache and during the final checks.
+        let revision = scene.edit.as_ref().unwrap().history.revision;
+        for stage in [
+            "Keeping seams and trim together",
+            "Checking the previous fit",
+            "Checking the adjusted fit",
+            "Updating normals and validating the mesh",
+        ] {
+            let cancelled = AtomicBool::new(false);
+            let result = apply(
+                &mut scene,
+                slide(Some(preview.clone())),
+                &cancelled,
+                &|message| {
+                    if message == stage {
+                        cancelled.store(true, Ordering::Relaxed);
+                    }
+                },
+            );
+            assert!(cancelled.load(Ordering::Relaxed), "{stage}");
+            assert!(result.unwrap_err().detail.contains("Cancelled"));
+            assert_eq!(scene.garment().unwrap(), &before);
+            let history = &scene.edit.as_ref().unwrap().history;
+            assert_eq!(history.revision, revision);
+            assert_eq!(history.current.movement, mask);
+        }
         batch(&mut scene, slide(Some(preview)))?;
         assert_eq!(scene.garment().unwrap(), &moved);
         assert_eq!(scene.edit.as_ref().unwrap().history.current.movement, mask);

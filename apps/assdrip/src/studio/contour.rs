@@ -129,19 +129,7 @@ pub(crate) fn change_clearance(
     }
     let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
     let slide = Slide::new(&skin, points, stop)?;
-    let mut field = vec![DVec3::ZERO; slide.weights.len()];
-    for (sample, &(distance, normal)) in slide.samples.iter().zip(&slide.anchors) {
-        let amount = delta.max(-(distance - 0.0005).max(0.));
-        let near = smooth((0.064 - distance) / 0.043);
-        sample.distribute(&mut field, normal * (amount * near));
-    }
-    for (v, w) in field.iter_mut().zip(slide.weights) {
-        *v /= w.max(1e-6);
-    }
-    for sample in slide.samples {
-        points[sample.index] += sample.delta(&field);
-    }
-    ad_geometry::check(stop).map_err(author::failure)
+    slide.clearance(points, delta, stop)
 }
 
 /// Surface samples and interpolation weights belong to the untransformed
@@ -166,6 +154,15 @@ impl PlacementBasis {
             .map_err(author::failure)?;
         let slide = Slide::new(&skin.view(), points, stop)?;
         Ok(Self { skin, slide })
+    }
+
+    pub(crate) fn clearance(
+        &self,
+        points: &mut [DVec3],
+        delta: f64,
+        stop: &AtomicBool,
+    ) -> Result<()> {
+        self.slide.clearance(points, delta, stop)
     }
 
     pub(crate) fn apply(
@@ -353,6 +350,26 @@ pub(crate) fn protect_motion(
 }
 
 impl Slide {
+    fn clearance(&self, points: &mut [DVec3], delta: f64, stop: &AtomicBool) -> Result<()> {
+        if points.len() != self.anchors.len() {
+            return Err(super::invalid("Clearance does not match the garment."));
+        }
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let mut field = vec![DVec3::ZERO; self.weights.len()];
+        for (sample, &(distance, normal)) in self.samples.iter().zip(&self.anchors) {
+            let amount = delta.max(-(distance - 0.0005).max(0.));
+            let near = smooth((0.064 - distance) / 0.043);
+            sample.distribute(&mut field, normal * (amount * near));
+        }
+        for (v, w) in field.iter_mut().zip(&self.weights) {
+            *v /= w.max(1e-6);
+        }
+        for sample in &self.samples {
+            points[sample.index] += sample.delta(&field);
+        }
+        ad_geometry::check(stop).map_err(author::failure)
+    }
+
     fn new(skin: &Surface, points: &[DVec3], stop: &AtomicBool) -> Result<Self> {
         let (samples, node_count) = slide_grid(points, stop)?;
         let mut weights = vec![0.; node_count];
@@ -1291,9 +1308,18 @@ pub(super) fn guard_trim(
     fixed: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<bool> {
+    Ok(checked_trim(mesh, positions, fixed, stop)?.is_some())
+}
+
+pub(crate) fn checked_trim<'a>(
+    mesh: &'a Mesh,
+    positions: &mut [DVec3],
+    fixed: Option<&[bool]>,
+    stop: &AtomicBool,
+) -> Result<Option<SelfGuard<'a>>> {
     let desired = positions.to_vec();
     let mut guard = SelfGuard::new(mesh, stop).map_err(author::failure)?;
-    fit_patches(
+    let checked = fit_patches(
         mesh,
         &mesh.positions,
         &desired,
@@ -1308,7 +1334,8 @@ pub(super) fn guard_trim(
             }
         },
     )
-    .map_err(author::failure)
+    .map_err(author::failure)?;
+    Ok(checked.then_some(guard))
 }
 
 fn fit_patches(

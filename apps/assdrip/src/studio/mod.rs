@@ -43,9 +43,18 @@ fn invalid(message: impl ToString) -> Error {
 }
 // Keep the full precision solution inside Rust. A preview from a different
 // project, source mesh, body, revision or placement must never be accepted.
+// Retain at most one placement field per workspace, including dense
+// garments. Larger imports still use the same uncached calculation.
+const MAX_ANCHORS: usize = 500_000;
+#[derive(Clone)]
+enum FitBasis {
+    Solved(Arc<contour::PlacementBasis>),
+    Registered(Arc<contour::PlacementBasis>),
+}
+
 struct CachedFit {
-    solved: Option<std::sync::Weak<ad_domain::Mesh>>,
-    basis: Option<Arc<contour::PlacementBasis>>,
+    solved: Option<(std::sync::Weak<ad_domain::Mesh>, f64)>,
+    basis: Option<FitBasis>,
     placement: Placement,
     source: std::sync::Weak<ad_import::Draft>,
     body: std::sync::Weak<Profile>,
@@ -68,7 +77,10 @@ impl CachedFit {
         let edit = piece.edit();
         let same_shape = match (&self.solved, &edit.history.current.solved) {
             (None, None) => true,
-            (Some(cached), Some(current)) => cached.ptr_eq(&Arc::downgrade(&current.0)),
+            (Some((cached, prior)), Some(current)) => {
+                cached.ptr_eq(&Arc::downgrade(&current.0))
+                    && *prior == edit.history.current.gap_mm / 1000.
+            }
             _ => false,
         };
         same_shape
@@ -1095,17 +1107,18 @@ impl Workspace {
                         "Unfreeze the garment before moving the entire fit.",
                     ));
                 }
-                let cached = self
-                    .fitted
+                let fit = if placement == Placement::default() {
+                    &mut self.registered
+                } else {
+                    &mut self.fitted
+                };
+                let cached = fit
                     .take()
                     .filter(|f| f.matches(piece, None, None, gap, &placement))
                     .map(|f| f.points);
                 self.registered = None;
-                task.begin(if clip.is_some() {
-                    "Checking clearance in sample poses"
-                } else {
-                    "Checking the adjusted fit"
-                });
+                self.fitted = None;
+                task.begin("Preparing the adjustment");
                 message = author::apply(
                     &mut piece.scene,
                     author::Operation::Slide {
@@ -1115,7 +1128,7 @@ impl Workspace {
                         clip,
                     },
                     stop,
-                    &|_| {},
+                    &|label| task.begin(label),
                 )?;
                 w.dirty = true;
             }
@@ -1571,7 +1584,45 @@ async fn dress_preview(
         old.store(true, Ordering::Relaxed);
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let (profile, source, solved, gap, previous_gap, registered) = {
+        FitPreview {
+            id,
+            revision,
+            hem,
+            pattern,
+            ease,
+            placement,
+        }
+        .run(&current, &stop)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+struct FitPreview {
+    id: String,
+    revision: u64,
+    hem: Option<f64>,
+    pattern: Option<pattern::Pattern>,
+    ease: Option<f64>,
+    placement: Placement,
+}
+
+impl FitPreview {
+    fn run(
+        self,
+        current: &Mutex<Workspace>,
+        stop: &AtomicBool,
+    ) -> std::result::Result<tauri::ipc::Response, String> {
+        let Self {
+            id,
+            revision,
+            hem,
+            pattern,
+            ease,
+            placement,
+        } = self;
+        let origin = Placement::default();
+        let (profile, source, solved, gap, previous_gap, registered, mut basis) = {
             let ws = current.lock().map_err(|_| "Please restart the editor.")?;
             let piece = ws.wardrobe.get(&id).map_err(|e| e.detail)?;
             let g = piece.edit();
@@ -1587,11 +1638,39 @@ async fn dress_preview(
             }
             let gap =
                 author::clearance(ease, g.history.current.gap_mm / 1000.).map_err(|e| e.detail)?;
-            let registered = ws
+
+            if stop.load(Ordering::Relaxed) {
+                return Err("Garment changed during placement.".into());
+            }
+            let exact = if placement == origin {
+                &ws.registered
+            } else {
+                &ws.fitted
+            };
+            if let Some(hit) = exact
+                .as_ref()
+                .filter(|fit| fit.matches(piece, hem, pattern, gap, &placement))
+            {
+                return Ok(tauri::ipc::Response::new(encode_points(&hit.points)));
+            }
+            // Only anchors on the immutable accepted shape survive a change
+            // of clearance. Registered points depend on the exact gap.
+            let previous = ws
                 .registered
                 .as_ref()
-                .filter(|fit| fit.matches(piece, hem, pattern, gap, &Placement::default()))
-                .map(|fit| (fit.points.clone(), fit.basis.clone()));
+                .filter(|fit| fit.matches(piece, hem, pattern, fit.gap, &origin));
+            let registered = previous
+                .filter(|fit| fit.gap == gap)
+                .map(|fit| fit.points.clone());
+            let basis = previous.and_then(|fit| {
+                if fit.gap == gap
+                    || (layout.solved.is_some() && matches!(fit.basis, Some(FitBasis::Solved(_))))
+                {
+                    fit.basis.clone()
+                } else {
+                    None
+                }
+            });
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
                 g.draft.clone(),
@@ -1599,10 +1678,13 @@ async fn dress_preview(
                 gap,
                 g.history.current.gap_mm / 1000.,
                 registered,
+                basis,
             )
         };
         let cache = |placement, points, basis| CachedFit {
-            solved: solved.as_ref().map(Arc::downgrade),
+            solved: solved
+                .as_ref()
+                .map(|mesh| (Arc::downgrade(mesh), previous_gap)),
             basis,
             placement,
             source: Arc::downgrade(&source),
@@ -1613,65 +1695,75 @@ async fn dress_preview(
             gap,
             points,
         };
-        let origin = Placement::default();
-        // Revisiting a preset retained in the UI can miss the Rust cache
-        // even on a translated request. Always begin at rest.
-        let mut new_base = None;
-        let placed = pattern.filter(|p| {
+
+        let manual = pattern.filter(|p| {
             matches!(p.cut, pattern::Cut::Placed | pattern::Cut::Exact) && hem.is_none()
         });
-        let (mut points, basis) = if let Some(manual) = placed {
-            (
-                manual
-                    .preview(&profile, &source.mesh, gap, &placement, &stop)
-                    .map_err(|e| e.detail)?,
-                None,
-            )
-        } else if let Some(existing) = registered {
-            existing
+        let delta = gap - previous_gap;
+        let shifted = solved.is_some() && delta.abs() >= 1e-9;
+        let reused = registered.is_some();
+        let mut points = if let Some(cut) = manual {
+            cut.preview(&profile, &source.mesh, gap, &placement, stop)
+                .map_err(|e| e.detail)?
+        } else if let Some(points) = registered {
+            points
         } else {
-            let points = match (hem, pattern) {
+            match (hem, pattern) {
                 (None, None) => solved
                     .as_ref()
                     .ok_or_else(|| invalid("Select a fitted garment."))
                     .and_then(|mesh| {
                         let mut points = mesh.positions.clone();
-                        contour::change_clearance(
-                            &profile,
-                            &mut points,
-                            gap - previous_gap,
-                            &stop,
-                        )?;
+                        if shifted {
+                            if let Some(FitBasis::Solved(anchors)) = &basis {
+                                anchors.clearance(&mut points, delta, stop)?;
+                            } else if points.len() <= MAX_ANCHORS {
+                                let anchors = Arc::new(contour::PlacementBasis::prepare(
+                                    profile.clone(),
+                                    &points,
+                                    stop,
+                                )?);
+                                anchors.clearance(&mut points, delta, stop)?;
+                                basis = Some(FitBasis::Solved(anchors));
+                            } else {
+                                contour::change_clearance(&profile, &mut points, delta, stop)?;
+                            }
+                        }
                         Ok(points)
                     }),
                 (Some(hem), None) => {
-                    dress::preview(&profile, &source.mesh, gap, hem, &origin, &stop)
+                    dress::preview(&profile, &source.mesh, gap, hem, &origin, stop)
                 }
-                (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &origin, &stop),
+                (None, Some(cut)) => cut.preview(&profile, &source.mesh, gap, &origin, stop),
                 _ => Err(invalid("Choose one garment style.")),
             }
-            .map_err(|e| e.detail)?;
-            // Bound retained interpolation data on dense imports. The
-            // uncached path computes the same projection on demand.
-            let basis = if points.len() <= 150_000 {
-                Some(Arc::new(
-                    contour::PlacementBasis::prepare(profile.clone(), &points, &stop)
+            .map_err(|e| e.detail)?
+        };
+        let mut new_base = None;
+        if manual.is_none() && placement != origin {
+            // Build interpolation data only on first use. A registered
+            // shape and an accepted mesh can require different anchors.
+            if points.len() <= MAX_ANCHORS
+                && (basis.is_none() || (shifted && matches!(basis, Some(FitBasis::Solved(_)))))
+            {
+                let anchors = Arc::new(
+                    contour::PlacementBasis::prepare(profile.clone(), &points, stop)
                         .map_err(|e| e.detail)?,
-                ))
-            } else {
-                None
-            };
-            if placement != origin {
+                );
+                basis = Some(if solved.is_some() && !shifted {
+                    FitBasis::Solved(anchors)
+                } else {
+                    FitBasis::Registered(anchors)
+                });
+            }
+            if !reused {
                 new_base = Some(cache(origin, points.clone(), basis.clone()));
             }
-            (points, basis)
-        };
-        if placed.is_none() && placement != origin {
             let mesh = solved.as_deref().unwrap_or(&source.mesh);
-            if let Some(basis) = &basis {
-                basis.apply(mesh, &mut points, &placement, &stop)
+            if let Some(FitBasis::Registered(anchors) | FitBasis::Solved(anchors)) = &basis {
+                anchors.apply(mesh, &mut points, &placement, stop)
             } else {
-                contour::reposition(&profile, mesh, &mut points, &placement, &stop)
+                contour::reposition(&profile, mesh, &mut points, &placement, stop)
             }
             .map_err(|e| e.detail)?;
         }
@@ -1679,7 +1771,11 @@ async fn dress_preview(
         let cache = cache(
             placement,
             points,
-            if placement == origin { basis } else { None },
+            if placement == origin {
+                basis.clone()
+            } else {
+                None
+            },
         );
         let mut ws = current.lock().map_err(|_| "Restart the editor.")?;
         if stop.load(Ordering::Relaxed)
@@ -1695,13 +1791,20 @@ async fn dress_preview(
         } else {
             if let Some(base) = new_base {
                 ws.registered = Some(base);
+            } else if reused
+                && ws.registered.as_ref().is_some_and(|base| {
+                    ws.wardrobe
+                        .get(&id)
+                        .is_ok_and(|p| base.matches(p, hem, pattern, gap, &origin))
+                })
+                && let Some(base) = &mut ws.registered
+            {
+                base.basis = basis;
             }
             ws.fitted = Some(cache);
         }
         Ok(response)
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    }
 }
 fn encode_points(points: &[glam::DVec3]) -> Vec<u8> {
     points
@@ -2139,6 +2242,101 @@ pub(super) fn export_wardrobe(
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn clearance_reuses_only_the_accepted_surface_and_repositions_without_drift() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let body = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let mut scene = Scene::import(&root.join("vest.obj"), Some(body.clone()))?;
+        author::batch(&mut scene, author::Operation::Fit)?;
+        let mut ws = Workspace::default();
+        ws.wardrobe.profile = Some(body.clone());
+        ws.wardrobe.add(scene)?;
+        let piece = &ws.wardrobe.pieces[0];
+        let id = piece.id.clone();
+        let revision = piece.edit().history.revision.0;
+        let old = piece.edit().history.current.gap_mm;
+        let original = piece
+            .edit()
+            .history
+            .current
+            .solved
+            .as_ref()
+            .unwrap()
+            .0
+            .clone();
+        let current = Mutex::new(ws);
+        let stop = AtomicBool::new(false);
+        let request = |mm, y| FitPreview {
+            id: id.clone(),
+            revision,
+            hem: None,
+            pattern: None,
+            ease: Some(mm),
+            placement: Placement {
+                translation_mm: [0., y, 0.],
+                ..Default::default()
+            },
+        };
+        let run = |mm, y| -> Result<()> {
+            let mut expected = original.positions.clone();
+            contour::change_clearance(&body, &mut expected, mm / 1000. - old / 1000., &stop)?;
+            let p = request(mm, y);
+            contour::reposition(&body, &original, &mut expected, &p.placement, &stop)?;
+            let _ = p.run(&current, &stop).map_err(invalid)?;
+            let ws = current.lock().unwrap();
+            let fit = if y == 0. { &ws.registered } else { &ws.fitted };
+            assert_eq!(fit.as_ref().unwrap().points, expected);
+            Ok(())
+        };
+        let accepted = || {
+            let ws = current.lock().unwrap();
+            let Some(FitBasis::Solved(a)) = &ws.registered.as_ref().unwrap().basis else {
+                panic!("missing accepted shape");
+            };
+            a.clone()
+        };
+        run(old + 1., 0.)?;
+        let initial = accepted();
+        run(old + 2., 0.)?;
+        assert!(Arc::ptr_eq(&accepted(), &initial));
+        run(old + 2., 2.)?;
+        run(old + 2., 4.)?;
+        run(old + 2., 4.)?;
+        run(old + 1., 0.)?;
+        assert!(!Arc::ptr_eq(&accepted(), &initial));
+        let mut stale = request(old + 1., 0.);
+        stale.revision += 1;
+        assert!(stale.run(&current, &stop).is_err());
+        assert!(
+            request(old + 1., 0.)
+                .run(&current, &AtomicBool::new(true))
+                .is_err()
+        );
+        let mut ws = current.lock().unwrap();
+        let fit = ws.registered.take().unwrap();
+        let piece = &mut ws.wardrobe.pieces[0];
+        let matches = |piece: &wardrobe::Piece| {
+            fit.matches(piece, None, None, fit.gap, &Placement::default())
+        };
+        assert!(matches(piece));
+        piece.scene.edit.as_mut().unwrap().history.current.gap_mm += 1.;
+        assert!(!matches(piece));
+        piece.scene.edit.as_mut().unwrap().history.current.gap_mm = old;
+        piece
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .solved
+            .as_mut()
+            .unwrap()
+            .0 = Arc::new((*original).clone());
+        assert!(!matches(piece));
+        Ok(())
+    }
+
     #[test]
     #[ignore = "Requires a fresh linked QA studio without Run in its library"]
     fn select_installed_motion() -> Result<()> {

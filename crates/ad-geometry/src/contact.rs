@@ -4,6 +4,59 @@
 use super::*;
 use ad_domain::{Skeleton, VertexId};
 use glam::DMat4;
+use std::sync::atomic::AtomicUsize;
+
+fn workers(n: usize) -> usize {
+    if n < 32_768 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(8)
+    }
+}
+
+// Workers take independent ranges as they become available. Collect
+// in input order so downstream constraints remain deterministic.
+fn ordered_jobs<T: Send>(
+    workers: usize,
+    n: usize,
+    run: impl Fn(usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        let mut work = Vec::new();
+        for _ in 0..workers {
+            work.push(
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, || -> Result<_> {
+                        let mut out = Vec::new();
+                        loop {
+                            let i = next.fetch_add(1, Ordering::Relaxed);
+                            if i >= n {
+                                break;
+                            }
+                            match run(i) {
+                                Ok(value) => out.push((i, value)),
+                                Err(error) => {
+                                    next.store(n, Ordering::Relaxed);
+                                    return Err(error);
+                                }
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .map_err(|_| Failure::NoConvergence)?,
+            );
+        }
+        let mut results = Vec::with_capacity(n);
+        for worker in work {
+            results.extend(worker.join().map_err(|_| Failure::NoConvergence)??);
+        }
+        results.sort_unstable_by_key(|(i, _)| *i);
+        Ok(results.into_iter().map(|(_, value)| value).collect())
+    })
+}
 
 const TOUCH: f64 = 1e-8;
 // Bound pathological overlaps while allowing the same per-face work
@@ -120,16 +173,18 @@ fn coplanar_overlap(a: Tri, b: Tri) -> bool {
 }
 
 impl Surface<'_> {
-    /// Walk unordered BVH node pairs exactly once, including pairs in the same leaf.
-    pub(super) fn self_intersections(
+    /// Partition the same ordered walk for both serial and parallel scans.
+    /// A zero cut visits leaf pairs, a positive cut hands whole subtrees
+    /// to the next walk without reordering or skipping a candidate.
+    fn pair_ranges(
         &self,
+        root: (usize, usize),
+        cut: usize,
         stop: &AtomicBool,
-        mut found: impl FnMut(FaceId, FaceId, bool),
+        mut visit: impl FnMut(usize, usize) -> Result<()>,
     ) -> Result<()> {
-        let mut stack = vec![(0, 0)];
+        let mut stack = vec![root];
         let mut visited = 0;
-        let limit = pair_limit(self.mesh.faces.len());
-        let mut tests = 0;
         while let Some((l, r)) = stack.pop() {
             if visited % 512 == 0 {
                 check(stop)?;
@@ -137,6 +192,10 @@ impl Surface<'_> {
             visited += 1;
             let (a, b) = (&self.nodes[l], &self.nodes[r]);
             if Bounds(a.low, a.high).gap_sq(Bounds(b.low, b.high)) > TOUCH * TOUCH {
+                continue;
+            }
+            if cut > 0 && a.range.len().max(b.range.len()) <= cut {
+                visit(l, r)?;
                 continue;
             }
             if l == r
@@ -155,6 +214,22 @@ impl Surface<'_> {
                 stack.extend([(l, i), (l, j)]);
                 continue;
             }
+
+            visit(l, r)?;
+        }
+        Ok(())
+    }
+
+    fn self_batch(
+        &self,
+        root: (usize, usize),
+        stop: &AtomicBool,
+        mut found: impl FnMut(FaceId, FaceId, bool),
+    ) -> Result<usize> {
+        let limit = pair_limit(self.mesh.faces.len());
+        let mut tests = 0;
+        self.pair_ranges(root, 0, stop, |l, r| {
+            let (a, b) = (&self.nodes[l], &self.nodes[r]);
             for &i in &self.order[a.range.clone()] {
                 let t = self.tri(i);
                 let bb = Bounds::new(t);
@@ -174,6 +249,70 @@ impl Surface<'_> {
                     if crossing || coplanar_overlap(t, u) {
                         found(FaceId(i.min(j) as u32), FaceId(i.max(j) as u32), !crossing);
                     }
+                }
+            }
+
+            Ok(())
+        })?;
+        Ok(tests)
+    }
+
+    /// Every point in an overlap is significant, even across a shared
+    /// edge. Process independent node pairs concurrently on large meshes
+    /// and replay their findings in the exact original order for repair.
+    pub(super) fn self_intersections(
+        &self,
+        stop: &AtomicBool,
+        mut found: impl FnMut(FaceId, FaceId, bool),
+    ) -> Result<()> {
+        let n = self.mesh.faces.len();
+        let workers = workers(n);
+        if workers == 1 {
+            return self.self_batch((0, 0), stop, found).map(|_| ());
+        }
+        let mut jobs = Vec::new();
+        self.pair_ranges((0, 0), n.div_ceil(16 * workers), stop, |l, r| {
+            jobs.push((l, r));
+            Ok(())
+        })?;
+        let limit = pair_limit(n);
+        let tests = AtomicUsize::new(0);
+        // Keep buffering bounded even on heavily overlapping input. Once
+        // full, stream the remaining ranges sequentially in the same order.
+        let buffered = AtomicUsize::new(0);
+        const MAX_HITS: usize = 262_144;
+        let batches = ordered_jobs(workers, jobs.len(), |i| {
+            if buffered.load(Ordering::Relaxed) >= MAX_HITS {
+                return Ok(None);
+            }
+            let mut pairs = Vec::new();
+            let count = self.self_batch(jobs[i], stop, |a, b, flat| {
+                if pairs.len() < MAX_HITS {
+                    pairs.push((a, b, flat));
+                }
+            })?;
+            if pairs.len() >= MAX_HITS
+                || buffered.fetch_add(pairs.len(), Ordering::Relaxed) + pairs.len() > MAX_HITS
+            {
+                buffered.store(MAX_HITS, Ordering::Relaxed);
+                return Ok(None);
+            }
+            if tests.fetch_add(count, Ordering::Relaxed) + count > limit {
+                return Err(Failure::PairLimit);
+            }
+            Ok(Some(pairs))
+        })?;
+        let mut tested = tests.into_inner();
+        for (root, batch) in jobs.into_iter().zip(batches) {
+            check(stop)?;
+            if let Some(pairs) = batch {
+                for (a, b, flat) in pairs {
+                    found(a, b, flat);
+                }
+            } else {
+                tested += self.self_batch(root, stop, &mut found)?;
+                if tested > limit {
+                    return Err(Failure::PairLimit);
                 }
             }
         }
@@ -305,6 +444,48 @@ impl Surface<'_> {
         last: &[DVec3],
         work: &mut [FaceWork],
     ) -> Result<Vec<FaceId>> {
+        let n = other.faces.len();
+        let workers = workers(n);
+        // A tracked scan owns mutable per-face state. Do not share that
+        // state between jobs. Only split independent one-shot checks.
+        if workers == 1 || !work.is_empty() || !last.is_empty() {
+            return self
+                .scan_range(other, points, stop, last, work, 0..n)
+                .map(|(hits, _, _)| hits);
+        }
+        let width = n.div_ceil(4 * workers);
+        let limit = pair_limit(n);
+        let visited = AtomicUsize::new(0);
+        let tests = AtomicUsize::new(0);
+        let batches = ordered_jobs(workers, n.div_ceil(width), |i| {
+            let first = i * width;
+            let (hits, v, t) = self.scan_range(
+                other,
+                points,
+                stop,
+                &[],
+                &mut [],
+                first..(first + width).min(n),
+            )?;
+            if visited.fetch_add(v, Ordering::Relaxed) + v > 4 * limit
+                || tests.fetch_add(t, Ordering::Relaxed) + t > limit
+            {
+                return Err(Failure::PairLimit);
+            }
+            Ok(hits)
+        })?;
+        Ok(batches.into_iter().flatten().collect())
+    }
+
+    fn scan_range(
+        &self,
+        other: &Mesh,
+        points: &[DVec3],
+        stop: &AtomicBool,
+        last: &[DVec3],
+        work: &mut [FaceWork],
+        range: std::ops::Range<usize>,
+    ) -> Result<(Vec<FaceId>, usize, usize)> {
         check(stop)?;
         if points.len() != other.positions.len() {
             return Err(Failure::InvalidInput);
@@ -314,7 +495,8 @@ impl Surface<'_> {
         let mut visited = 0;
         let limit = pair_limit(other.faces.len());
         let mut tested = 0;
-        for (i, face) in other.faces.iter().enumerate() {
+        for i in range {
+            let face = &other.faces[i];
             if face
                 .vertices
                 .iter()
@@ -390,7 +572,7 @@ impl Surface<'_> {
                 };
             }
         }
-        Ok(found)
+        Ok((found, visited, tested))
     }
 
     /// Candidate face IDs for repeated local edits within a bounded distance
@@ -479,7 +661,8 @@ pub struct SelfGuard<'a> {
 }
 impl<'a> SelfGuard<'a> {
     pub fn new(mesh: &'a Mesh, stop: &AtomicBool) -> Result<Self> {
-        let surface = Surface::build(mesh, stop)?;
+        // Self-intersection checks use triangle positions only.
+        let surface = Surface::unsigned(mesh, stop)?;
         if surface.order.len() != mesh.faces.len() {
             return Err(Failure::InvalidInput);
         }
@@ -488,6 +671,12 @@ impl<'a> SelfGuard<'a> {
         allowed.sort_unstable();
         Ok(Self { surface, allowed })
     }
+    /// Transfer the immutable face partition to a full check. The next
+    /// measure refits every face and validates the supplied positions anew.
+    pub fn into_scanner(self, body: &'a Mesh, gap: f64, stop: &AtomicBool) -> Result<Scanner<'a>> {
+        Scanner::from_indices(Surface::build(body, stop)?, self.surface, gap)
+    }
+
     pub fn initial(&self) -> usize {
         self.allowed.len()
     }
@@ -568,11 +757,18 @@ pub struct Scanner<'a> {
 }
 impl<'a> Scanner<'a> {
     pub fn new(body: &'a Mesh, garment: &'a Mesh, gap: f64, stop: &AtomicBool) -> Result<Self> {
+        // Signed samples come exclusively from the body.
+        Self::from_indices(
+            Surface::build(body, stop)?,
+            Surface::unsigned(garment, stop)?,
+            gap,
+        )
+    }
+
+    fn from_indices(body: Surface<'a>, garment: Surface<'a>, gap: f64) -> Result<Self> {
         if !(0.0..=1.).contains(&gap) {
             return Err(Failure::InvalidInput);
         }
-        let body = Surface::build(body, stop)?;
-        let garment = Surface::build(garment, stop)?;
         for surface in [&body, &garment] {
             if surface.order.len() != surface.mesh.faces.len() {
                 let f = surface
@@ -597,6 +793,15 @@ impl<'a> Scanner<'a> {
             stretched,
         })
     }
+    /// Count all overlaps at the current position. Before the first
+    /// measure on a fresh scanner this is the input garment.
+    pub fn cloth_pairs(&self, stop: &AtomicBool) -> Result<usize> {
+        let mut count = 0;
+        self.garment
+            .self_intersections(stop, |_, _, _| count += 1)?;
+        Ok(count)
+    }
+
     pub fn crossing_faces(&self) -> &[FaceId] {
         &self.crossing_faces
     }
@@ -842,6 +1047,99 @@ mod tests {
     const X: DVec3 = DVec3::X;
     const Y: DVec3 = DVec3::Y;
     const Z: DVec3 = DVec3::Z;
+    #[test]
+    fn large_scans_keep_pair_order_and_face_ids_across_subtrees() {
+        let stop = AtomicBool::new(false);
+        let mut cloth = mesh([ZERO, X, Y]);
+        cloth.positions.clear();
+        cloth.faces.clear();
+        // Non-coplanar crossings and coplanar trim on alternating tiles.
+        for i in 0..16_384u32 {
+            let at = X * (i as f64 * 2.);
+            let second = if i % 2 == 0 {
+                [0.25 * X - Z, 0.25 * X + Z, Y + Z]
+            } else {
+                [ZERO, X, Y]
+            };
+            for tri in [[ZERO, X, Y], second] {
+                let base = cloth.positions.len() as u32;
+                cloth.positions.extend(tri.map(|p| at + p));
+                cloth.faces.push(Face {
+                    vertices: [base, base + 1, base + 2].map(VertexId),
+                    slot: 0,
+                });
+            }
+        }
+        let surface = Surface::unsigned(&cloth, &stop).unwrap();
+        let mut serial = Vec::new();
+        surface
+            .self_batch((0, 0), &stop, |a, b, flat| serial.push((a, b, flat)))
+            .unwrap();
+        let mut parallel = Vec::new();
+        surface
+            .self_intersections(&stop, |a, b, flat| parallel.push((a, b, flat)))
+            .unwrap();
+        assert_eq!(serial.len(), 16_384);
+        assert!(serial.iter().any(|pair| pair.2));
+        assert!(serial.iter().any(|pair| !pair.2));
+        assert_eq!(parallel, serial);
+
+        let expected = surface
+            .scan_range(
+                &cloth,
+                &cloth.positions,
+                &stop,
+                &[],
+                &mut [],
+                0..cloth.faces.len(),
+            )
+            .unwrap()
+            .0;
+        assert_eq!(surface.crossed_faces(&cloth, &stop).unwrap(), expected);
+        assert_eq!(expected.len(), 16_384);
+        let cancelled = AtomicBool::new(true);
+        assert_eq!(
+            surface.self_intersections(&cancelled, |_, _, _| unreachable!()),
+            Err(Failure::Cancelled)
+        );
+        assert_eq!(
+            surface.crossed_faces(&cloth, &cancelled),
+            Err(Failure::Cancelled)
+        );
+    }
+
+    #[test]
+    fn transferred_trim_index_rechecks_the_current_pose_and_rejects_collapses() {
+        let stop = AtomicBool::new(false);
+        let body = mesh([ZERO, X, Y]);
+        let cloth = mesh([Z, X + Z, Y + Z]);
+        let mut guard = SelfGuard::new(&cloth, &stop).unwrap();
+        let crossing = vec![0.2 * X + 0.2 * Y - Z, 0.2 * X + 0.2 * Y + Z, Y + Z];
+        guard
+            .visit_changed_pairs(&crossing, &stop, |_, _| unreachable!())
+            .unwrap();
+        let mut scanner = guard.into_scanner(&body, 0.003, &stop).unwrap();
+        assert_eq!(scanner.cloth_pairs(&stop), Ok(0));
+        assert_eq!(
+            scanner
+                .measure(body.positions.clone(), cloth.positions.clone(), &stop)
+                .unwrap()
+                .crossings,
+            0
+        );
+        assert_eq!(
+            scanner
+                .measure(body.positions.clone(), crossing, &stop)
+                .unwrap()
+                .crossings,
+            1
+        );
+        assert!(matches!(
+            scanner.measure(body.positions.clone(), vec![Z; 3], &stop),
+            Err(Failure::CollapsedFace(_))
+        ));
+    }
+
     #[test]
     fn cached_surface_retains_bind_pose_across_independent_edits() {
         let stop = AtomicBool::new(false);
