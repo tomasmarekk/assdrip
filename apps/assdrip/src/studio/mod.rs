@@ -2,6 +2,8 @@ mod accessory;
 mod bind_pose;
 mod closet;
 pub(crate) mod contour;
+#[cfg(test)]
+mod corpus;
 mod creator;
 pub(crate) mod dress;
 mod fbx;

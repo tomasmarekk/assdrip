@@ -1,0 +1,216 @@
+//! Private regression suite. ASSDRIP_QA_CASES is a JSON array of {path, action?}.
+//! Paths are relative to the manifest. Omit the studio action for import-only QA.
+//! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
+//! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
+use super::*;
+use ad_domain::Mesh;
+use ad_geometry::Surface;
+use std::io::Write;
+mod contacts;
+
+#[derive(Deserialize)]
+struct Case {
+    path: PathBuf,
+    action: Option<Value>,
+}
+
+fn import(path: &Path, stop: &AtomicBool) -> Result<(ad_import::Draft, bool)> {
+    match ad_import::read(path) {
+        Ok(d) => Ok((d, false)),
+        Err(e)
+            if matches!(
+                e.code,
+                "AD_COPY" | "AD_COPY_BOTH" | "AD_COPY_GEOMETRY" | "AD_REPAIR" | "AD_COPY_TEXTURES"
+            ) =>
+        {
+            Ok((ad_import::working_copy_at(path, stop, 50_000)?, true))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+// Absolute scales vary by orders of magnitude. Report local stretch relative
+// to the median edge scale, keeping decoration and seam vertices in the test.
+fn strain(source: &Mesh, fitted: &Mesh) -> Result<Value> {
+    let mut ratios = Vec::new();
+    for f in &source.faces {
+        let v = f.vertices.map(|i| i.0 as usize);
+        for (i, j) in [(0, 1), (1, 2), (2, 0)] {
+            let length = |m: &Mesh| m.positions[v[i]].distance(m.positions[v[j]]);
+            let before = length(source);
+            if before > 1e-10 {
+                ratios.push(length(fitted) / before);
+            }
+        }
+    }
+    ratios.sort_unstable_by(f64::total_cmp);
+    if ratios.is_empty() || ratios[ratios.len() / 2] <= 0. {
+        return Err(invalid("Collapsed mesh"));
+    }
+    let median = ratios[ratios.len() / 2];
+    let q = |i| ratios[ratios.len() * i / 100] / median;
+    Ok(json!({"scale": median, "p01": q(1), "p99": q(99), "max":ratios.last().unwrap()/median}))
+}
+
+fn fit(
+    profile: Arc<Profile>,
+    scene: Scene,
+    mut action: Value,
+    stop: &AtomicBool,
+) -> Result<Workspace> {
+    let mut ws = Workspace::default();
+    ws.wardrobe.profile = Some(profile);
+    ws.wardrobe.add(scene)?;
+    let p = &ws.wardrobe.pieces[0];
+    action["id"] = json!(p.id);
+    action["revision"] = json!(p.edit().history.revision.0);
+    if action["placement"].is_null() {
+        action["placement"] = json!(Placement::default());
+    }
+    let request = serde_json::from_value(action).map_err(invalid)?;
+    if !matches!(
+        request,
+        Action::Tailor { .. } | Action::WearAccessory { .. } | Action::AttachRigid { .. }
+    ) {
+        return Err(invalid("Expected a fit or attachment action"));
+    }
+    ws.apply(request, stop, &TaskProgress::default())?;
+    Ok(ws)
+}
+
+#[test]
+#[ignore = "Requires a local garment manifest, registered body and optional motion library"]
+fn garment_corpus() -> Result<()> {
+    let env = |name| std::env::var(name).map_err(invalid);
+    let path = PathBuf::from(env("ASSDRIP_QA_CASES")?);
+    let cases: Vec<Case> = serde_json::from_slice(&std::fs::read(&path)?).map_err(invalid)?;
+    assert!(!cases.is_empty());
+    let root = catalog::library()?;
+    let hash = env("ASSDRIP_QA_HASH")?;
+    let card = catalog::list(&root)?
+        .into_iter()
+        .find(|c| c.hash == hash)
+        .ok_or_else(|| invalid("Unknown profile"))?;
+    let profile = Arc::new(catalog::reopen(&root, &card)?);
+    let stride: Option<std::num::NonZeroUsize> = std::env::var_os("ASSDRIP_QA_STRIDE")
+        .map(|s| s.to_string_lossy().parse().map_err(invalid))
+        .transpose()?;
+    let payloads = std::env::var_os("ASSDRIP_QA_PAYLOADS").map(PathBuf::from);
+    if let Some(dir) = &payloads {
+        std::fs::create_dir(dir)?;
+        std::fs::write(
+            dir.join("bones.json"),
+            json!(profile.rig.0.iter().map(|b| &b.name).collect::<Vec<_>>()).to_string(),
+        )?;
+        std::fs::write(
+            dir.join("body.bin"),
+            stream::surface(&profile.body, &profile.body.positions, None)?,
+        )?;
+    }
+    let mut clips = Vec::new();
+    if stride.is_some() || payloads.is_some() {
+        for entry in motion::list(&root, &profile)? {
+            let clip = load_clip(&entry.path, &profile)?;
+            if let Some(dir) = &payloads {
+                std::fs::write(
+                    dir.join(format!("clip-{}.bin", clips.len())),
+                    stream::palette(&clip.samples, &profile.rig)?,
+                )?;
+            }
+            clips.push(clip);
+        }
+        assert!(!clips.is_empty());
+        if let Some(dir) = &payloads {
+            std::fs::write(
+                dir.join("clips.json"),
+                json!(clips.iter().map(|c| &c.id.0).collect::<Vec<_>>()).to_string(),
+            )?;
+        }
+    }
+    let stop = AtomicBool::new(false);
+    let surface = Surface::build(&profile.body, &stop).map_err(author::failure)?;
+    let mut posed = Surface::unsigned(&profile.body, &stop).map_err(author::failure)?;
+    let mut output = std::fs::File::create_new(env("ASSDRIP_QA_REPORT")?)?;
+    let mut failed = 0;
+    for (index, case) in cases.into_iter().enumerate() {
+        let start = std::time::Instant::now();
+        let file = path.parent().unwrap().join(&case.path);
+        let mut row = json!({"file":case.path,"profile":profile.hash, "stage":"import"});
+        let check = || -> Result<()> {
+            let (draft, copy) = import(&file, &stop)?;
+            row["copy"] = json!(copy);
+            row["faces"] = json!(draft.mesh.faces.len());
+            row["pair"] = json!(accessory::pair_possible(&draft.mesh));
+            row["size"] = json!((draft.bounds().1 - draft.bounds().0).to_array());
+            let Some(action) = case.action else {
+                return Ok(());
+            };
+            row["stage"] = json!("fit");
+            let scene = Scene::from_draft(&file, Some(profile.clone()), draft)?;
+            let ws = fit(profile.clone(), scene, action, &stop)?;
+            let piece = &ws.wardrobe.pieces[0];
+            if let Some(dir) = &payloads {
+                std::fs::write(
+                    dir.join(format!("item-{index}.bin")),
+                    payload(&ws.wardrobe, &piece.id, None)?,
+                )?;
+            }
+            let mesh = piece.scene.garment().unwrap();
+            ad_interchange::validate_mesh(mesh)?;
+            let source = &piece.edit().draft.mesh;
+            if mesh.skin.bones != profile.body.skin.bones
+                || mesh.positions.len() != source.positions.len()
+                || mesh.faces.len() != source.faces.len()
+            {
+                return Err(invalid("Incomplete skin or changed topology"));
+            }
+            row["strain"] = strain(source, mesh)?;
+            row["stage"] = json!("reference");
+            let crossed = surface
+                .crossed_faces(mesh, &stop)
+                .map_err(author::failure)?
+                .len();
+            row["crossed"] = json!(crossed);
+            let mut peak = crossed;
+            if let Some(stride) = stride {
+                row["stage"] = json!("motion");
+                for clip in &clips {
+                    let mut hits = vec![];
+                    let n = clip.samples.frames();
+                    for i in (0..n).filter(|i| i % stride.get() == 0 || i + 1 == n) {
+                        let globals = clip.samples.frame(i).unwrap();
+                        let deform = |mesh: &Mesh| {
+                            mesh.deform(&profile.rig, globals)
+                                .ok_or_else(|| invalid("Incompatible pose"))
+                        };
+                        posed
+                            .set_pose(deform(&profile.body)?, &stop)
+                            .map_err(author::failure)?;
+                        let count = posed
+                            .crossed_faces_at(mesh, &deform(mesh)?, &stop)
+                            .map_err(author::failure)?
+                            .len();
+                        hits.push([i, count]);
+                        peak = peak.max(count);
+                    }
+                    row["clips"][&clip.id.0] = json!(hits);
+                }
+            }
+            if peak > 0 {
+                return Err(invalid(format!("{peak} crossing faces at worst")));
+            }
+            Ok(())
+        };
+        if let Err(e) = check() {
+            failed += 1;
+            row["error"] = json!([e.code, e.detail]);
+        }
+        row["ms"] = json!(start.elapsed().as_millis());
+        writeln!(output, "{row}")?;
+    }
+    assert_eq!(
+        failed, 0,
+        "Inspect ASSDRIP_QA_REPORT for individual failures"
+    );
+    Ok(())
+}

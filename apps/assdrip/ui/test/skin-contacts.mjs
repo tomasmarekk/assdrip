@@ -1,0 +1,129 @@
+// Binary producer for the ignored Rust preview_body_contacts regression.
+// Stream a frame at a time, keeping private profiles and clips off disk.
+import assert from "node:assert/strict";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { bodyContacts, skinGuard, skinPoint } from "../src/movement.ts";
+import { layerClearance, layerGuard } from "../src/layer-guard.ts";
+
+const root = process.argv[2];
+const read = (file) => readFileSync(join(root, file));
+const clips = JSON.parse(read("clips.json"));
+const thickness = existsSync(join(root, "stack.json"))
+  ? JSON.parse(read("stack.json"))
+  : undefined;
+const width = 16 * JSON.parse(read("bones.json")).length;
+const stride = Number(process.env.ASSDRIP_QA_STRIDE ?? 1);
+assert.ok(Number.isSafeInteger(stride) && stride > 0 && width > 0);
+
+function send(values) {
+  const buffer = Buffer.from(
+    values.buffer,
+    values.byteOffset,
+    values.byteLength,
+  );
+  return new Promise((resolve, reject) =>
+    process.stdout.write(buffer, (error) =>
+      error ? reject(error) : resolve(),
+    ),
+  );
+}
+
+async function mesh(file) {
+  const data = Uint8Array.from(read(file)).buffer;
+  const [version, n, size, total, slots] = new Uint32Array(data, 0, 5);
+  assert.ok([2, 3].includes(version) && size % 3 === 0);
+  const verts = new Float32Array(data, (5 + slots) * 4, n * 12);
+  const indices = new Uint32Array(
+    data,
+    verts.byteOffset + verts.byteLength,
+    size,
+  );
+  const table = new Float32Array(
+    data,
+    indices.byteOffset + indices.byteLength,
+    total * 2,
+  );
+  const positions = new Float32Array(3 * n);
+  await send(Uint32Array.of(n, size / 3));
+  for (let i = 0; i < n; i++)
+    positions.set(verts.subarray(12 * i, 12 * i + 3), 3 * i);
+  await send(positions);
+  await send(indices);
+  return {
+    verts,
+    indices,
+    table,
+    pose(palette, stack) {
+      for (let i = 0; i < n; i++)
+        skinPoint(verts, table, palette, i, positions, i * 3, 0, stack);
+      return send(positions);
+    },
+  };
+}
+
+const ids = readdirSync(root)
+  .flatMap((file) => /^item-(\d+)\.bin$/.exec(file)?.slice(1) ?? [])
+  .map(Number)
+  .sort((a, b) => a - b);
+assert.ok(ids.length > 0);
+await send(Uint32Array.of(ids.length));
+const body = await mesh("body.bin");
+const contacts = bodyContacts(body.verts, body.table);
+const models = [];
+const below = [];
+if (thickness) assert.equal(thickness.length, ids.length);
+for (const id of ids) {
+  await send(Uint32Array.of(id));
+  const item = await mesh(`item-${id}.bin`);
+  const guard = skinGuard(item.verts, item.table, item.indices);
+  const offset = guard?.result ?? new Float32Array(item.verts.length / 4);
+  let stack, protect;
+  const outer = below.length > 0;
+  const inner = !!thickness && id < ids.length - 1;
+  if (thickness) {
+    const points = new Float32Array(
+      Uint8Array.from(read(`stack-${id}.bin`)).buffer,
+    );
+    stack = new Float32Array(offset.length);
+    for (let i = 0; i < stack.length; i += 3) {
+      const start = 3 * item.verts[i * 4 + 10];
+      assert.ok(start + 3 <= points.length);
+      stack.set(points.subarray(start, start + 3), i);
+    }
+    const layer = { ...item, stack, movement: guard, thickness: thickness[id] };
+    protect = layerGuard(layer, below);
+    below.push(layer);
+  }
+  models.push({
+    item,
+    guard,
+    offset,
+    stack,
+    protect,
+    clearance: layerClearance(inner, outer),
+  });
+}
+for (const i of clips.keys()) {
+  const palette = new Float32Array(
+    Uint8Array.from(read(`clip-${i}.bin`)).buffer,
+  );
+  const count = palette.length / width;
+  assert.ok(Number.isInteger(count) && count > 0);
+  const frames = Array.from({ length: count }, (_, n) => n).filter(
+    (n) => n % stride === 0 || n + 1 === count,
+  );
+  await send(Uint32Array.of(frames.length));
+  for (const n of frames) {
+    const pose = palette.subarray(width * n, width * (n + 1));
+    await send(Uint32Array.of(n));
+    await body.pose(pose);
+    contacts.poseBody(pose);
+    for (const { item, guard, offset, stack, protect, clearance } of models) {
+      await item.pose(pose, stack);
+      guard?.advance(pose, contacts, stack, clearance);
+      protect?.(pose);
+      await send(offset);
+    }
+  }
+}
