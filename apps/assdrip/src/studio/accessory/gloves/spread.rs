@@ -56,7 +56,18 @@ fn row(cloud: &[DVec3]) -> Option<Row> {
 struct Map {
     pivot: DVec3,
     scale: f64,
+    turn: DMat3,
     support: Vec<(DVec3, DVec3)>,
+}
+
+// A splayed thumb often points away from the plane of the knuckles.
+// Share its roll with the palm before solving for the individual digits.
+// Much less of the in-plane angle is common to the other four fingers.
+fn palm_turn(p: DVec3, tip: DVec3) -> DMat3 {
+    let roll = (p.z * tip.x - p.x * tip.z).atan2(p.x * tip.x + p.z * tip.z);
+    let bend = (p.x * tip.y - p.y * tip.x).atan2(p.x * tip.x + p.y * tip.y);
+    DMat3::from_rotation_z((0.14 * bend).clamp(-0.06, 0.06))
+        * DMat3::from_rotation_y((0.60 * roll).clamp(-0.35, 0.35))
 }
 
 impl Map {
@@ -73,7 +84,13 @@ impl Map {
         }
         let norm = weight.max(0.003);
         shift /= norm;
-        shift.z += (q.z - z / norm) * 0.28 * smooth((0.2 - q.y) / 0.42);
+        // A flat scan has to pass over the round wrist before seating
+        // on the forearm. Ease the opening out and back towards the
+        // wrist, fading to zero before the finger roots. These offsets
+        // go through the same lattice and edge bounds as the fingers.
+        let cuff = smooth((q.y + 0.42) / 0.62);
+        shift += (q.with_y(0.) * 0.20 - DVec3::Y * 0.065) * cuff;
+        shift.z += (q.z - z / norm) * 0.20 * smooth((0.2 - q.y) / 0.42);
         shift
     }
 
@@ -89,7 +106,10 @@ impl Map {
         let mut offsets = vec![DVec3::ZERO; nodes.len()];
         let mut links = vec![];
         for (&cell, &i) in nodes {
-            offsets[i] = self.shift(cell.as_dvec3() * STEP);
+            // Constrain the residual, not the rigid turn. A pure rotation
+            // preserves lengths even when its displacement changes rapidly.
+            let p = cell.as_dvec3() * STEP;
+            offsets[i] = self.shift(p) + p - self.turn * p;
             for axis in glam::I64Vec3::AXES {
                 if let Some(&j) = nodes.get(&(cell + axis)) {
                     links.push((i, j));
@@ -167,6 +187,8 @@ fn anchors(
         return None;
     }
     let base = |p: DVec3| (p - pivot) * scale;
+    let thumb = base(row.thumb);
+    let turn = palm_turn(thumb, chains[4][3]);
     let mut support = Vec::new();
     for (i, [a, b, c, tip]) in chains.into_iter().enumerate() {
         let target = |y: f64| {
@@ -180,17 +202,24 @@ fn anchors(
             s.lerp(t, ((y - s.y) / (t.y - s.y)).clamp(0., 1.))
         };
         if i == 4 {
-            let p = base(row.thumb);
-            // The outermost thumb section lies in the rounded tip rather
-            // than at its end. Carry it part of the remaining distance to
-            // the measured fingertip, keeping the proximal joint seated.
-            let end = (target(p.y) - p).with_y((tip.y - p.y) * 0.60);
-            support.push((p, end));
-            let root = p * 0.60;
+            // The outside of the rounded tip is wider than its centre.
+            // Use the lateral position at the section, then follow the
+            // chain in depth as the tip moves towards its full reach.
+            let end = DVec3::new(
+                target(thumb.y).x - thumb.x,
+                (tip.y - thumb.y) * 0.90,
+                target(thumb.y + 0.65 * (tip.y - thumb.y)).z - thumb.z,
+            );
+            support.push((thumb, end));
+            let root = thumb * 0.60;
             support.push((root, (target(root.y) - root).with_y(0.)));
             continue;
         }
-        let mut anchor = |p: DVec3| support.push((p, (target(p.y) - p).with_y(0.)));
+        // The short little finger has fewer distal samples than its
+        // neighbour. Compensate its pull towards the ring finger without
+        // increasing the lattice or edge strain limits.
+        let gain = if i == 0 { 1.75 } else { 1. };
+        let mut anchor = |p: DVec3| support.push((p, (target(p.y) - p).with_y(0.) * gain));
         let branch = row.fingers[i];
         anchor(base(branch));
         for h in [0.07, 0.14, 0.21] {
@@ -220,6 +249,7 @@ fn anchors(
     Some(Map {
         pivot,
         scale,
+        turn,
         support,
     })
 }
@@ -297,8 +327,9 @@ pub(in crate::studio::accessory) fn place(
                 .into_iter()
                 .map(|(i, w)| field[i] * w)
                 .sum::<DVec3>();
-            rigid[i] = hand.root + frame * q * hand.length;
-            points[i] = hand.root + frame * (q + shift) * hand.length;
+            let turned = map.turn * q;
+            rigid[i] = hand.root + frame * turned * hand.length;
+            points[i] = hand.root + frame * (turned + shift) * hand.length;
         }
     }
     bound_correction(&rigid, &mesh.faces, &mut points, stop)?;
@@ -310,10 +341,42 @@ mod tests {
     use super::*;
 
     #[test]
+    fn thumb_roll_is_a_rigid_turn_on_both_hands() {
+        for side in [-1., 1.] {
+            let src = DVec3::new(0.60, -0.62, side * 0.06);
+            let tip = DVec3::new(0.37, -0.80, side * 0.30);
+            let turn = palm_turn(src, tip);
+            let rolled = turn * src;
+            assert!(rolled.distance(tip) < src.distance(tip));
+            assert!(rolled.z * side > 0.20);
+            assert!((turn.determinant() - 1.).abs() < 1e-12);
+            let bevel = src + DVec3::X * 0.0002;
+            assert!((rolled.distance(turn * bevel) - src.distance(bevel)).abs() < 1e-12);
+            assert_eq!(palm_turn(src, src), DMat3::IDENTITY);
+        }
+    }
+
+    #[test]
+    fn wrist_ease_keeps_the_cuff_centered_and_stops_before_the_fingers() {
+        let map = Map {
+            pivot: DVec3::ZERO,
+            scale: 1.,
+            turn: DMat3::IDENTITY,
+            support: Vec::new(),
+        };
+        let l = map.shift(DVec3::new(-0.2, 0.2, 0.));
+        let r = map.shift(DVec3::new(0.2, 0.2, 0.));
+        assert!(l.x < 0. && r.x > 0. && (l.x + r.x).abs() < 1e-12);
+        assert!(l.y < 0. && l.y == r.y);
+        assert_eq!(map.shift(DVec3::new(0.2, -0.5, 0.)), DVec3::ZERO);
+    }
+
+    #[test]
     fn neighbouring_digits_cannot_tear_a_web_and_still_move_opposite_ways() {
         let map = Map {
             pivot: DVec3::ZERO,
             scale: 1.,
+            turn: DMat3::IDENTITY,
             support: [-1., 1.]
                 .map(|s| (DVec3::X * s * 0.14, DVec3::Z * s * 0.16))
                 .into(),

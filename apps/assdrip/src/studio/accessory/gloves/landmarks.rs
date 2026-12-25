@@ -445,6 +445,12 @@ pub(in crate::studio::accessory) fn settle_shell(
     let mut seated = settle(points)?;
     if changed {
         let reference = settle(&mut trial)?;
+        // A registered thumb can still be pressed into the web until
+        // the panel pass. Compare the finished spread candidate, keeping
+        // the original limits on both crossings and penetration depth.
+        if registered_pair {
+            release::finish(&profile.body, mesh, &reference, &mut trial, stop)?;
+        }
         let surface = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
         let mut scan = surface.track_crossings(mesh);
         let before = scan(points, stop).map_err(author::failure)?.len();
@@ -468,10 +474,13 @@ pub(in crate::studio::accessory) fn settle_shell(
             };
             if depth(&trial)? <= depth(points)? {
                 points.copy_from_slice(&trial);
+                if registered_pair {
+                    return Ok(ShellFit::FingerRow);
+                }
                 seated = reference;
                 // The island detector may have matched only one hand.
                 // A spread registration requires both rows and both thumbs.
-                if matched == ShellFit::Unmatched && (kind != Kind::Gloves || registered_pair) {
+                if matched == ShellFit::Unmatched && kind != Kind::Gloves {
                     matched = ShellFit::FingerRow;
                 }
             }
