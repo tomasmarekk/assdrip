@@ -241,6 +241,22 @@ pub(in crate::studio) fn resolve(
     points: &mut [DVec3],
     stop: &AtomicBool,
 ) -> Result<()> {
+    resolve_stage(body, mesh, points, Stage::Final, stop)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub(in crate::studio) enum Stage {
+    BeforeRefinement,
+    Final,
+}
+
+pub(in crate::studio) fn resolve_stage(
+    body: &Mesh,
+    mesh: &Mesh,
+    points: &mut [DVec3],
+    stage: Stage,
+    stop: &AtomicBool,
+) -> Result<()> {
     keep_area(mesh, points, stop)?;
     let skin = Surface::build(body, stop).map_err(author::failure)?;
     let mut scan = skin.track_crossings(mesh);
@@ -317,7 +333,7 @@ pub(in crate::studio) fn resolve(
     drop(links);
     finish(&skin, mesh, points, stop)?;
     if best > 0 {
-        contact::relieve(body, &skin, mesh, points, stop)?;
+        contact::relieve(body, &skin, mesh, points, stage, stop)?;
     }
     Ok(())
 }
@@ -375,13 +391,45 @@ mod tests {
         let skin = Surface::build(&body, &stop).unwrap();
         let mut p = cloth.positions.clone();
         assert_eq!(skin.crossed_faces(&cloth, &stop).unwrap().len(), 1);
-        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        contact::relieve(&body, &skin, &cloth, &mut p, Stage::Final, &stop)?;
         assert!(p.iter().all(|q| q.z > 0.));
         assert_eq!(p[2], p[3]);
         assert!(skin.crossed_faces_at(&cloth, &p, &stop).unwrap().is_empty());
         let clear = p.clone();
-        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        contact::relieve(&body, &skin, &cloth, &mut p, Stage::Final, &stop)?;
         assert_eq!(p, clear);
+        Ok(())
+    }
+
+    #[test]
+    fn a_thin_bevel_does_not_veto_the_clearance_of_the_entire_panel() -> Result<()> {
+        let body = panel(
+            &[[-0.1, -0.1, 0.], [0.1, -0.1, 0.], [0., 0.1, 0.]],
+            &[[0, 1, 2]],
+        );
+        // The middle of the long trim sits just below its end points.
+        // Moving it with the pressure at the crossing would flip it.
+        let cloth = panel(
+            &[
+                [-0.008, -0.008, -0.001],
+                [0.008, -0.008, 0.001],
+                [0., 0.008, 0.001],
+                [-0.049, 0., 0.0061],
+                [0.049, 0., 0.0061],
+                [0., 0., 0.006],
+                [0., 0., 0.006],
+            ],
+            &[[0, 1, 2], [3, 4, 5]],
+        );
+        let stop = AtomicBool::new(false);
+        let skin = Surface::build(&body, &stop).unwrap();
+        let mut p = cloth.positions.clone();
+        contact::relieve(&body, &skin, &cloth, &mut p, Stage::BeforeRefinement, &stop)?;
+        assert_eq!(p, cloth.positions);
+        contact::relieve(&body, &skin, &cloth, &mut p, Stage::Final, &stop)?;
+        assert!(skin.crossed_faces_at(&cloth, &p, &stop).unwrap().is_empty());
+        assert!(p[5].z < (p[3].z + p[4].z) * 0.5);
+        assert_eq!(p[5], p[6]);
         Ok(())
     }
 
@@ -403,9 +451,19 @@ mod tests {
         let skin = Surface::build(&body, &stop).unwrap();
         let mut p = cloth.positions.clone();
         assert_eq!(skin.crossed_faces(&cloth, &stop).unwrap().len(), 1);
-        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        contact::relieve(&body, &skin, &cloth, &mut p, Stage::Final, &stop)?;
         assert_eq!(p, cloth.positions);
-        assert!(contact::relieve(&body, &skin, &cloth, &mut p, &AtomicBool::new(true)).is_err());
+        assert!(
+            contact::relieve(
+                &body,
+                &skin,
+                &cloth,
+                &mut p,
+                Stage::Final,
+                &AtomicBool::new(true)
+            )
+            .is_err()
+        );
         assert_eq!(p, cloth.positions);
         Ok(())
     }

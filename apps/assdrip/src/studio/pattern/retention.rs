@@ -271,7 +271,15 @@ fn sleeve_trial(
             });
         contour::ease_sleeves(profile, &mut points, hi - lo, 0.016, stop)?;
     }
-    contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
+    // Keep the first pass local. Moving the trim before refinement
+    // changes which side of a folded cuff the next pass follows.
+    contour::strain::resolve_stage(
+        &profile.body,
+        mesh,
+        &mut points,
+        contour::strain::Stage::BeforeRefinement,
+        stop,
+    )?;
     contour::refine_accessory(profile, mesh, &mut points, 0.018, stop)?;
     contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
     Ok(Some(points))

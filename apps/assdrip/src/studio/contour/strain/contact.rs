@@ -77,6 +77,7 @@ pub(super) fn relieve(
     skin: &Surface,
     mesh: &Mesh,
     points: &mut [DVec3],
+    stage: Stage,
     stop: &AtomicBool,
 ) -> Result<()> {
     let mut scan = skin.track_crossings(mesh);
@@ -97,6 +98,9 @@ pub(super) fn relieve(
     let mut push = vec![DVec3::ZERO; nodes.len()];
     let mut weight = vec![0.; nodes.len()];
     let mut best = hits.len();
+    let mut attempted = best;
+    let mut softened = Vec::new();
+    let mut roots = None;
     let mut support = vec![None; points.len()];
     for pass in 0..10 {
         push.fill(DVec3::ZERO);
@@ -161,10 +165,96 @@ pub(super) fn relieve(
         if hits.len() < best && safe(skin, mesh, &start, &trial, stop)? {
             points.copy_from_slice(&trial);
             best = hits.len();
+        } else if stage == Stage::Final && hits.len() < best && hits.len() < attempted {
+            // The field can clear a panel but fold a thin strip of trim.
+            // Retry only when this proposal clears more faces. Keep the
+            // original search independent of the constrained displacement.
+            attempted = hits.len();
+            softened.clone_from(&trial);
+            let seam = roots.get_or_insert_with(|| seam_parents(&start));
+            share_pressure(mesh, seam, &start, &mut softened, stop)?;
+            let count = scan(&softened, stop).map_err(author::failure)?.len();
+            if count < best && safe(skin, mesh, &start, &softened, stop)? {
+                points.copy_from_slice(&softened);
+                best = count;
+            }
         }
-        if hits.is_empty() || (pass >= 2 && hits.len() > best * 2) {
+        if best == 0 || hits.is_empty() || (pass >= 2 && hits.len() > best * 2) {
             break;
         }
+    }
+    Ok(())
+}
+
+// Bound the change of displacement along two orthogonal directions in
+// the original face. Edge lengths alone miss a bevel flipping across
+// its long edge. Spread the excess over the three points in proportion
+// to their contribution to the altitude, leaving translations unchanged.
+fn share_pressure(
+    mesh: &Mesh,
+    seam: &[usize],
+    base: &[DVec3],
+    trial: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    // Leave room for adjacent faces to pull on a shared edge. The final
+    // acceptance check still uses all three edges and the actual normal.
+    const LIMIT: f64 = 0.17;
+    for _ in 0..8 {
+        let mut changed = false;
+        for (i, face) in mesh.faces.iter().enumerate() {
+            if i % 2048 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let [a, b, c] = face.vertices.map(|v| seam[v.0 as usize]);
+            if base[a] == trial[a] && base[b] == trial[b] && base[c] == trial[c] {
+                continue;
+            }
+            let ab = base[a].distance_squared(base[b]);
+            let ac = base[a].distance_squared(base[c]);
+            let bc = base[b].distance_squared(base[c]);
+            let (a, b, c) = if ab >= ac && ab >= bc {
+                (a, b, c)
+            } else if ac >= bc {
+                (a, c, b)
+            } else {
+                (b, c, a)
+            };
+            let edge = base[b] - base[a];
+            if edge.length_squared() < 1e-28 {
+                continue;
+            }
+            let step = trial[b] - trial[a] - edge;
+            let cap = LIMIT * edge.length();
+            if step.length_squared() > cap * cap {
+                let correction = 0.5 * (step - step.clamp_length_max(cap));
+                trial[a] += correction;
+                trial[b] -= correction;
+                changed = true;
+            }
+            let t = ((base[c] - base[a]).dot(edge) / edge.length_squared()).clamp(0., 1.);
+            let height = base[c] - base[a].lerp(base[b], t);
+            let step = trial[c] - trial[a].lerp(trial[b], t) - height;
+            let cap = LIMIT * height.length();
+            if step.length_squared() > cap * cap {
+                let correction =
+                    (step - step.clamp_length_max(cap)) / (1. + t * t + (1. - t) * (1. - t));
+                trial[a] += correction * (1. - t);
+                trial[b] += correction * t;
+                trial[c] -= correction;
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    for (i, &parent) in seam.iter().enumerate() {
+        trial[i] = if i == parent {
+            base[i] + (trial[i] - base[i]).clamp_length_max(0.012)
+        } else {
+            trial[parent]
+        };
     }
     Ok(())
 }
