@@ -42,7 +42,7 @@ pub(super) fn separation(mesh: &Mesh) -> Option<(DVec3, f64)> {
         }
     }
     candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-    candidates.into_iter().take(6).find_map(|(_, axis)| {
+    let oblique = candidates.into_iter().take(6).find_map(|(_, axis)| {
         let (a, b) = extent(points, axis);
         let mid = (a + b) * 0.5;
         let gap = (b - a) * 0.003;
@@ -70,7 +70,71 @@ pub(super) fn separation(mesh: &Mesh) -> Option<(DVec3, f64)> {
             count[usize::from(i)] += 1;
         }
         (count[0].min(count[1]) * 3 >= mesh.faces.len()).then_some((axis, mid))
-    })
+    });
+    oblique.or_else(|| close_pair(mesh))
+}
+
+// Two boots can stand almost sole to sole. A turned toe or a spur can
+// also shift their separation away from the middle of the bounding box.
+// Mark whole projected triangles, including their interiors. A vacant
+// interval then separates complete pieces even on a very coarse scan.
+fn close_pair(mesh: &Mesh) -> Option<(DVec3, f64)> {
+    const BINS: usize = 1024;
+    let (a, b) = bounds(mesh.positions.iter().copied());
+    for axis in [0, 2, 1] {
+        let length = b[axis] - a[axis];
+        if length < 0.35 * (b - a).max_element() || length <= 0. {
+            continue;
+        }
+        let step = 0.32 * length / BINS as f64;
+        let origin = a[axis] + 0.34 * length;
+        let bin = |x: f64| ((x - origin) / step).floor().clamp(-1., BINS as f64) as isize;
+        let mut delta = [0i32; BINS + 1];
+        for f in &mesh.faces {
+            let [x, y, z] = f.vertices.map(|i| mesh.positions[i.0 as usize][axis]);
+            let lo = bin(x.min(y).min(z));
+            let hi = bin(x.max(y).max(z));
+            if lo < BINS as isize && hi >= 0 {
+                delta[lo.max(0) as usize] += 1;
+                delta[(hi + 1).min(BINS as isize) as usize] -= 1;
+            }
+        }
+        let (mut depth, mut run, mut longest, mut center) = (0, 0, 0, 0.);
+        for (i, &change) in delta[..BINS].iter().enumerate() {
+            depth += change;
+            run = if depth == 0 { run + 1 } else { 0 };
+            if run > longest {
+                longest = run;
+                center = origin + (i as f64 + 1. - 0.5 * run as f64) * step;
+            }
+        }
+        if longest == 0 {
+            continue;
+        }
+        let mut low = [DVec3::INFINITY; 2];
+        let mut high = [DVec3::NEG_INFINITY; 2];
+        let mut count = [0usize; 2];
+        for f in &mesh.faces {
+            let tri = f.vertices.map(|i| mesh.positions[i.0 as usize]);
+            let side = usize::from(tri[0][axis] > center);
+            for p in tri {
+                low[side] = low[side].min(p);
+                high[side] = high[side].max(p);
+            }
+            count[side] += 1;
+        }
+        let spans = [high[0] - low[0], high[1] - low[1]];
+        let overlap = high[0].min(high[1]) - low[0].max(low[1]);
+        if count[0].min(count[1]) * 3 >= mesh.faces.len()
+            && high[0][axis] < center
+            && low[1][axis] > center
+            && (0.77..=1.30).contains(&(spans[0].length() / spans[1].length()))
+            && (0..3).all(|i| i == axis || overlap[i] >= 0.60 * spans[0][i].max(spans[1][i]))
+        {
+            return Some((DVec3::AXES[axis], center));
+        }
+    }
+    None
 }
 
 // Use the silhouette, not the vertex centroid. The number of vertices on
@@ -161,6 +225,38 @@ pub(super) fn orientation(points: &[DVec3]) -> DMat3 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_narrow_or_offset_gap_never_splits_a_triangle() -> Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/fixed/data/vest.obj");
+        let original = ad_import::read(&path)?.mesh;
+        let (a, b) = bounds(original.positions.iter().copied());
+        for width in [1., 1.35] {
+            let mut mesh = original.clone();
+            let first = mesh.positions.len() as u32;
+            mesh.positions.extend(
+                original
+                    .positions
+                    .iter()
+                    .map(|p| p.with_x(b.x + (p.x - a.x) * width + (b.x - a.x) * 0.002)),
+            );
+            mesh.faces
+                .extend(original.faces.iter().cloned().map(|mut f| {
+                    for id in &mut f.vertices {
+                        id.0 += first;
+                    }
+                    f
+                }));
+            let (axis, cut) = close_pair(&mesh).unwrap();
+            assert_eq!(axis, DVec3::X);
+            assert!(mesh.positions[..first as usize].iter().all(|p| p.x < cut));
+            assert!(mesh.positions[first as usize..].iter().all(|p| p.x > cut));
+            mesh.faces[0].vertices[0].0 += first;
+            assert!(close_pair(&mesh).is_none());
+        }
+        Ok(())
+    }
 
     #[test]
     fn a_rotated_shoe_has_the_toe_in_front_and_heel_under_the_shaft() {
