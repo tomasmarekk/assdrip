@@ -5,6 +5,7 @@ use ad_domain::{BoneId, Influence, Mesh, Skin};
 use ad_project::edit::{Layering, Solved};
 use glam::{DMat3, DVec3};
 pub(super) mod caps;
+mod footwear;
 mod gloves;
 mod harness;
 mod headwear;
@@ -228,38 +229,18 @@ fn align(
         spec.turns,
         forward(points, kind, center, high - low),
     )?);
-    let turn = if !spec.keep && spec.turns == 0 && matches!(kind, Kind::Glasses | Kind::Hat) {
+    let turn = if !spec.keep && spec.turns < 4 && matches!(kind, Kind::Left | Kind::Right) {
+        yaw(spec.turns) * footwear::orientation(points)
+    } else if !spec.keep && spec.turns == 0 && matches!(kind, Kind::Glasses | Kind::Hat) {
         headwear::orient(points, center, high - low, kind, turn)
     } else {
         turn
     };
     let mut out: Vec<_> = points.iter().map(|p| turn * (*p - center)).collect();
-    if matches!(kind, Kind::Left | Kind::Right) && spec.turns == 0 {
-        // Find the actual sole axis when a boot was exported diagonally.
-        let mut m = DVec3::ZERO;
-        let mut cov = DVec3::ZERO;
-        let mut count = 0.;
-        let threshold = (high.y - low.y) * (-0.3);
-        for p in out.iter().filter(|p| p.y < threshold) {
-            count += 1.;
-            let d = *p - m;
-            m += d / count;
-            let q = *p - m;
-            cov += DVec3::new(d.x * q.x, d.x * q.z, d.z * q.z);
-        }
-        let angle = 0.5 * (2. * cov.y).atan2(cov.z - cov.x);
-        if count > 6.
-            && (0.18..0.74).contains(&angle.abs())
-            && (cov.z - cov.x).hypot(2. * cov.y) > (cov.x + cov.z) * 0.45
-        {
-            let turn = DMat3::from_rotation_y(-angle);
-            for p in &mut out {
-                *p = turn * *p;
-            }
-            let (a, b) = bounds(out.iter().copied());
-            for p in &mut out {
-                *p -= (a + b) * 0.5;
-            }
+    if matches!(kind, Kind::Left | Kind::Right) {
+        let (a, b) = bounds(out.iter().copied());
+        for p in &mut out {
+            *p -= (a + b) * 0.5;
         }
     }
     let (lo, hi) = bounds(out.iter().copied());
@@ -563,27 +544,31 @@ fn split_axis(source: &Mesh) -> Option<(usize, f64)> {
     })
 }
 
+fn split_plane(source: &Mesh) -> Option<(DVec3, f64)> {
+    split_axis(source)
+        .map(|(axis, mid)| (DVec3::AXES[axis], mid))
+        .or_else(|| footwear::separation(source))
+}
+
 pub(super) fn pair_possible(source: &Mesh) -> bool {
-    split_axis(source).is_some()
+    split_plane(source).is_some()
 }
 
 fn pair_sides(source: &Mesh, gloves: bool) -> Result<Vec<bool>> {
     let points = &source.positions;
-    let (axis,mid) = split_axis(source).ok_or_else(||invalid(
+    let (axis,mid) = split_plane(source).ok_or_else(||invalid(
             "Choose Both for two separate pieces. For one piece, select a side or use Self-position.",
         ))?;
-    let positive = points.iter().map(|p| p[axis] > mid).collect::<Vec<_>>();
+    let positive = points.iter().map(|p| p.dot(axis) > mid).collect::<Vec<_>>();
     if gloves {
         return Ok(positive);
     }
     let half = points
         .iter()
         .copied()
-        .filter(|p| p[axis] > mid)
+        .filter(|p| p.dot(axis) > mid)
         .collect::<Vec<_>>();
-    let (low, high) = bounds(half.iter().copied());
-    let reversed =
-        forward(&half, Kind::Left, (low + high) * 0.5, high - low) == if axis == 0 { 2 } else { 3 };
+    let reversed = (footwear::orientation(&half) * axis).x < 0.;
     Ok(positive.into_iter().map(|side| side != reversed).collect())
 }
 
@@ -1450,6 +1435,33 @@ mod tests {
             mesh.faces[0].vertices[0].0 -= offset;
             mesh.faces.truncate(original.faces.len() + 1);
             assert!(!pair_possible(&mesh));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_pair_rotated_off_axis_keeps_each_triangle_on_one_side() -> Result<()> {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/vest.obj");
+        let scene = Scene::import(&fixture, None)?;
+        let first = scene.garment().unwrap();
+        let offset = first.positions.len() as u32;
+        for shift in [DVec3::Y, DVec3::new(0.35, 0., 0.35)] {
+            let mut pair = first.clone();
+            pair.positions
+                .extend(first.positions.iter().map(|p| *p + shift));
+            pair.faces.extend(first.faces.iter().cloned().map(|mut f| {
+                for id in &mut f.vertices {
+                    id.0 += offset;
+                }
+                f
+            }));
+            assert!(split_axis(&pair).is_none());
+            let sides = pair_sides(&pair, false)?;
+            assert!(sides[..offset as usize].iter().all(|s| *s == sides[0]));
+            assert!(sides[offset as usize..].iter().all(|s| *s != sides[0]));
+            pair.faces[0].vertices[0].0 += offset;
+            assert!(!pair_possible(&pair));
         }
         Ok(())
     }
