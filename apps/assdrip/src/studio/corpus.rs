@@ -3,6 +3,8 @@
 //! To exercise a separate user-selected copy first, add "extract": [axis, positive].
 //! An explicit openAccessory action uses the same accessory options as
 //! wearAccessory and checks the Studio opening count before applying it.
+//! Use openCopy with tailor's pattern, ease and distance to review and
+//! confirm a garment repair. No proposals means this case fails explicitly.
 //! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
 //! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
 //! Set ASSDRIP_QA_DEPTH to also count signed vertex contacts in bind pose.
@@ -38,6 +40,7 @@ fn import(path: &Path, stop: &AtomicBool) -> Result<(ad_import::Draft, bool)> {
 // to the median edge scale, keeping decoration and seam vertices in the test.
 fn strain(source: &Mesh, fitted: &Mesh, hand: Option<(&[bool], bool)>) -> Result<Value> {
     let mut ratios = Vec::new();
+    let mut peak = (0., [0usize; 2], 0., 0.);
     for f in &source.faces {
         let v = f.vertices.map(|i| i.0 as usize);
         if hand.is_some_and(|(sides, left)| sides[v[0]] != left) {
@@ -47,7 +50,12 @@ fn strain(source: &Mesh, fitted: &Mesh, hand: Option<(&[bool], bool)>) -> Result
             let length = |m: &Mesh| m.positions[v[i]].distance(m.positions[v[j]]);
             let before = length(source);
             if before > 1e-10 {
-                ratios.push(length(fitted) / before);
+                let after = length(fitted);
+                let ratio = after / before;
+                ratios.push(ratio);
+                if ratio > peak.0 {
+                    peak = (ratio, [v[i], v[j]], before, after);
+                }
             }
         }
     }
@@ -57,7 +65,47 @@ fn strain(source: &Mesh, fitted: &Mesh, hand: Option<(&[bool], bool)>) -> Result
     }
     let median = ratios[ratios.len() / 2];
     let q = |i| ratios[ratios.len() * i / 100] / median;
-    Ok(json!({"scale": median, "p01": q(1), "p99": q(99), "max":ratios.last().unwrap()/median}))
+    let (max, edge, rest, actual) = peak;
+    Ok(json!({
+        "scale": median, "p01": q(1), "p99": q(99), "max": max / median,
+        "maxEdge": edge, "maxRestMm": rest * median * 1000., "maxFittedMm": actual * 1000.
+    }))
+}
+
+#[test]
+fn peak_edge_uses_the_same_median_scale_and_hand_as_the_report() -> Result<()> {
+    use ad_domain::{Face, VertexId};
+    use glam::DVec3;
+
+    let mut source = ad_interchange::load_profile(
+        &Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data/profile.json"),
+    )?
+    .body;
+    source.positions = [DVec3::ZERO, DVec3::X, DVec3::Y].repeat(2);
+    source.faces = [0, 3]
+        .map(|i| Face {
+            vertices: [i, i + 1, i + 2].map(VertexId),
+            slot: 0,
+        })
+        .into();
+    let mut fitted = source.clone();
+    for p in &mut fitted.positions {
+        *p *= 2.;
+    }
+    fitted.positions[4] *= 3.;
+    let all = strain(&source, &fitted, None)?;
+    assert_eq!(all["maxEdge"], json!([3, 4]));
+    assert_eq!(all["maxRestMm"], 2000.);
+    assert_eq!(all["maxFittedMm"], 6000.);
+    assert_eq!(all["max"], 3.);
+    let left = strain(
+        &source,
+        &fitted,
+        Some((&[true, true, true, false, false, false], true)),
+    )?;
+    assert_eq!(left["maxEdge"], json!([0, 1]));
+    assert_eq!(left["max"], 1.);
+    Ok(())
 }
 
 // A panel entirely under the skin may have no intersecting edges.
@@ -112,7 +160,12 @@ fn fit(
         assert!(!ws.wardrobe.pieces[0].visible);
     }
     let p = ws.wardrobe.pieces.last().unwrap();
-    if action["type"] == "openAccessory" {
+    action["id"] = json!(p.id);
+    action["revision"] = json!(p.edit().history.revision.0);
+    if action["placement"].is_null() {
+        action["placement"] = json!(Placement::default());
+    }
+    let opening = if action["type"] == "openAccessory" {
         let request = accessory::caps::Request {
             id: p.id.clone(),
             revision: p.edit().history.revision.0,
@@ -120,37 +173,69 @@ fn fit(
         };
         let mask = request.mask(ws.wardrobe.profile.as_ref().unwrap(), &p.edit().draft, stop)?;
         let expected = openings::count(&mask);
-        let before = p.edit().draft.mesh.faces.len();
-        let id = p.id.clone();
-        ws.apply(
+        Some((
             Action::OpenAccessory {
                 request,
                 expected,
                 duplicate: false,
             },
-            stop,
-            &TaskProgress::default(),
-        )?;
-        assert!(expected > 0 && !ws.wardrobe.get(&id)?.visible);
+            expected,
+        ))
+    } else if action["type"] == "openCopy" {
+        let request: openings::Request = serde_json::from_value(action.clone()).map_err(invalid)?;
+        let distance = serde_json::from_value(action["distance"].take()).map_err(invalid)?;
+        let profile = ws.wardrobe.profile.as_ref().unwrap();
+        let source = &p.edit().draft;
+        let gap = request.ease / 1000.;
+        let points =
+            request
+                .pattern
+                .preview(profile, &source.mesh, gap, &request.placement, stop)?;
+        let detection = openings::find(profile, &source.mesh, &points, request.pattern.cut, stop)?;
+        let expected = openings::count(&detection.mask);
+        let cache = CachedFit {
+            solved: None,
+            basis: None,
+            placement: request.placement,
+            source: Arc::downgrade(source),
+            body: Arc::downgrade(profile),
+            revision: request.revision,
+            hem: None,
+            pattern: Some(request.pattern),
+            gap,
+            points,
+        };
+        if request.placement == Placement::default() {
+            ws.registered = Some(cache);
+        } else {
+            ws.fitted = Some(cache);
+        }
+        Some((
+            Action::OpenCopy {
+                request,
+                expected,
+                distance,
+            },
+            expected,
+        ))
+    } else {
+        None
+    };
+    if let Some((request, expected)) = opening {
+        if expected == 0 {
+            return Err(invalid("No blocked openings were found."));
+        }
+        let id = p.id.clone();
+        let source = p.edit().draft.clone();
+        ws.apply(request, stop, &TaskProgress::default())?;
+        let original = ws.wardrobe.get(&id)?;
+        let copy = ws.wardrobe.pieces.last().unwrap();
+        assert!(!original.visible && copy.visible && Arc::ptr_eq(&source, &original.edit().draft));
         assert_eq!(
-            ws.wardrobe
-                .pieces
-                .last()
-                .unwrap()
-                .edit()
-                .draft
-                .mesh
-                .faces
-                .len()
-                + expected,
-            before
+            copy.edit().draft.mesh.faces.len() + expected,
+            source.mesh.faces.len()
         );
         return Ok(ws);
-    }
-    action["id"] = json!(p.id);
-    action["revision"] = json!(p.edit().history.revision.0);
-    if action["placement"].is_null() {
-        action["placement"] = json!(Placement::default());
     }
     let request = serde_json::from_value(action).map_err(invalid)?;
     if !matches!(
@@ -235,7 +320,7 @@ fn garment_corpus() -> Result<()> {
             if let Some(side) = case.extract {
                 row["extract"] = json!(side);
             }
-            let opened = action["type"] == "openAccessory";
+            let opened = action["type"] == "openAccessory" || action["type"] == "openCopy";
             let ws = fit(profile.clone(), scene, action, case.extract, &stop)?;
             let piece = ws.wardrobe.pieces.last().unwrap();
             if let Some(dir) = &payloads {
@@ -248,8 +333,9 @@ fn garment_corpus() -> Result<()> {
             ad_interchange::validate_mesh(mesh)?;
             let source = &piece.edit().draft.mesh;
             if opened {
+                let original = &ws.wardrobe.pieces[ws.wardrobe.pieces.len() - 2];
                 row["openedFaces"] =
-                    json!(row["faces"].as_u64().unwrap() - source.faces.len() as u64);
+                    json!(original.edit().draft.mesh.faces.len() - source.faces.len());
             }
             if case.extract.is_some() {
                 row["extractedFaces"] = json!(source.faces.len());

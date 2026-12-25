@@ -141,6 +141,31 @@ fn triangle(mesh: &Mesh, points: &[DVec3], id: FaceId) -> [DVec3; 3] {
         .map(|v| points[v.0 as usize])
 }
 
+fn normal([a, b, c]: [DVec3; 3]) -> DVec3 {
+    (b - a).cross(c - a).normalize_or_zero()
+}
+
+// A body can end at an open neck seam, making the sign on the bone
+// ambiguous. Require a deeply buried chord on this very triangle and
+// an unobstructed segment to it inside the clearance sphere.
+fn inside(surface: &Surface, point: DVec3, path: Path, [a, b, c]: [DVec3; 3]) -> bool {
+    let hit = surface.nearest(point);
+    if let Some(gap) = hit.gap(point) {
+        return gap < -0.012;
+    }
+    path.region == "Neck"
+        && hit.distance > 0.012
+        && [a, b, c]
+            .into_iter()
+            .all(|p| surface.nearest(p).gap(p).is_some_and(|d| d >= 0.))
+        && [(a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5]
+            .into_iter()
+            .any(|mid| {
+                point.distance(mid) < hit.distance
+                    && surface.nearest(mid).gap(mid).is_some_and(|d| d < -0.012)
+            })
+}
+
 fn fraction(mesh: &Mesh, points: &[DVec3], mask: &[bool]) -> f64 {
     if mask.is_empty() {
         return 0.;
@@ -197,8 +222,7 @@ fn fan(
     hits: &[FaceId],
     seed: FaceId,
 ) -> Vec<FaceId> {
-    let [a, b, c] = triangle(mesh, points, seed);
-    let axis = (b - a).cross(c - a).normalize_or_zero();
+    let axis = normal(triangle(mesh, points, seed));
     let mut stack = vec![seed];
     let mut fan = Vec::new();
     while let Some(id) = stack.pop() {
@@ -207,7 +231,7 @@ fn fan(
         }
         let tri = triangle(mesh, points, id);
         let [a, b, c] = tri;
-        if (b - a).cross(c - a).normalize_or_zero().dot(axis) < 0.70
+        if normal(tri).dot(axis) < 0.70
             || tri
                 .iter()
                 .any(|&p| surface.nearest(p).gap(p).is_some_and(|d| d < -0.001))
@@ -219,8 +243,11 @@ fn fan(
             return Vec::new();
         }
         for (u, v) in [(a, b), (b, c), (c, a)] {
-            let mid = (u + v) * 0.5;
-            if surface.nearest(mid).gap(mid).is_none_or(|d| d >= -0.002) {
+            // A long diagonal can cross the opening well off centre.
+            if ![0.5, 0.25, 0.75].into_iter().any(|t| {
+                let p = u.lerp(v, t);
+                surface.nearest(p).gap(p).is_some_and(|d| d < -0.002)
+            }) {
                 continue;
             }
             for &next in hits {
@@ -235,6 +262,76 @@ fn fan(
         }
     }
     fan
+}
+
+// Compare the two piercing points in author coordinates too. A poor fit
+// can pull unrelated panels together, even across a very short segment.
+fn rest_hit(mesh: &Mesh, points: &[DVec3], id: FaceId, p: DVec3) -> (DVec3, f64) {
+    let weights = ad_geometry::project(triangle(mesh, points, id), p);
+    let [a, b, c] = triangle(mesh, &mesh.positions, id);
+    let span = a.distance(b).max(b.distance(c)).max(c.distance(a));
+    (a * weights.x + b * weights.y + c * weights.z, span)
+}
+
+// Two crossings normally indicate a misplaced sleeve. The narrow exception
+// is a lined cap, with neighbouring, opposing skins in *both* the source and
+// preview. Never combine distant entry/exit points or repeated accessories
+// occupying exactly the same space.
+fn cap(
+    surface: &Surface,
+    mesh: &Mesh,
+    points: &[DVec3],
+    hits: &[FaceId],
+    path: Path,
+) -> Vec<FaceId> {
+    let mut seeds = hits.iter().filter_map(|&id| {
+        let tri = triangle(mesh, points, id);
+        let p = pierces(tri, path)?;
+        inside(surface, p, path, tri).then_some((id, p))
+    });
+    let Some((first, p)) = seeds.next() else {
+        return Vec::new();
+    };
+    let mut panel = fan(surface, mesh, points, hits, first);
+    if panel.is_empty() {
+        return panel;
+    }
+    if let Some((second, q)) = seeds.find(|(id, _)| !panel.contains(id)) {
+        let opposed = |positions: &[DVec3]| {
+            normal(triangle(mesh, positions, first)).dot(normal(triangle(mesh, positions, second)))
+        };
+        let reach = surface.nearest(p).distance.min(surface.nearest(q).distance);
+        let (a, span_a) = rest_hit(mesh, points, first, p);
+        let (b, span_b) = rest_hit(mesh, points, second, q);
+        if p.distance(q) > (2. * reach).min(0.06)
+            || a.distance(b) > span_a.max(span_b)
+            || opposed(&mesh.positions) > -0.90
+            || opposed(points) > -0.70
+        {
+            return Vec::new();
+        }
+        let lining = fan(surface, mesh, points, hits, second);
+        if lining.is_empty() || panel.len() + lining.len() < 3 || panel.len() + lining.len() > 64 {
+            return Vec::new();
+        }
+        panel.extend(lining);
+        if seeds.any(|(id, _)| !panel.contains(&id)) {
+            return Vec::new();
+        }
+    }
+    // Sharing a seam is normal. Entire coincident triangles can be
+    // duplicated instances with missing transforms, not a rim.
+    for (i, &id) in panel.iter().enumerate() {
+        let source = triangle(mesh, &mesh.positions, id);
+        if panel[..i].iter().any(|&other| {
+            triangle(mesh, &mesh.positions, other)
+                .iter()
+                .all(|p| source.contains(p))
+        }) {
+            return Vec::new();
+        }
+    }
+    panel
 }
 
 #[derive(Default)]
@@ -261,18 +358,14 @@ pub(super) fn find(
     let mut patches = vec![];
     for path in paths(profile, cut) {
         ad_geometry::check(stop).map_err(author::failure)?;
-        let mut seeds = hits.iter().copied().filter(|&id| {
-            pierces(triangle(mesh, points, id), path)
-                .is_some_and(|p| surface.nearest(p).gap(p).is_some_and(|d| d < -0.012))
-        });
-        let Some(seed) = seeds.next() else { continue };
-        let panel = fan(&surface, mesh, points, &hits, seed);
-        // Two separate intersections along the limb usually mean that
-        // the arm is outside its sleeve. Cutting holes cannot fix that.
-        if panel.len() < 2 || seeds.any(|id| !panel.contains(&id)) {
+        let panel = cap(&surface, mesh, points, &hits, path);
+        if panel.len() < 2 {
             continue;
         }
-        patches.push((path, panel, detached.get(seed.0 as usize) == Some(&true)));
+        let separate = panel
+            .iter()
+            .all(|id| detached.get(id.0 as usize) == Some(&true));
+        patches.push((path, panel, separate));
     }
     let mut mask = vec![false; mesh.faces.len()];
     let mut regions = vec![];
@@ -633,18 +726,19 @@ mod tests {
     use ad_domain::{Face, FaceId, VertexId};
     use std::sync::Arc;
 
-    #[test]
-    fn only_a_small_seal_on_the_rim_can_be_opened() -> Result<()> {
+    fn face(ids: [u32; 3]) -> Face {
+        Face {
+            vertices: ids.map(VertexId),
+            slot: 0,
+        }
+    }
+
+    fn tube_fixture() -> Result<(Profile, Mesh)> {
         let mut profile = ad_interchange::load_profile(
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                 .join("../../tests/fixtures/fixed/data/profile.json"),
         )?;
-        let stop = AtomicBool::new(false);
         let mut mesh = profile.body.clone();
-        let face = |ids: [u32; 3]| Face {
-            vertices: ids.map(VertexId),
-            slot: 0,
-        };
         let tube = |mesh: &mut Mesh, radius: f64, start: f64, end: f64| {
             mesh.faces.clear();
             mesh.positions.clear();
@@ -683,6 +777,13 @@ mod tests {
             })
             .into();
         tube(&mut mesh, 0.075, -0.8, 0.);
+        Ok((profile, mesh))
+    }
+
+    #[test]
+    fn only_a_small_seal_on_the_rim_can_be_opened() -> Result<()> {
+        let (profile, mut mesh) = tube_fixture()?;
+        let stop = AtomicBool::new(false);
         let mut copy = mesh.clone();
         mesh.faces.extend([face([64, 66, 65]), face([64, 67, 66])]);
         mesh.corners.extend_from_within(0..6);
@@ -712,6 +813,69 @@ mod tests {
             p.x += 0.002;
         }
         assert!(scan(&mesh, Cut::Upper)?.mask.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_off_center_cap_can_span_the_neck_near_one_end_of_its_diagonal() -> Result<()> {
+        let (profile, mut mesh) = tube_fixture()?;
+        for p in &mut mesh.positions {
+            p.x = p.x.signum() * 0.11 + 0.055;
+            p.z = p.z.signum() * 0.11 + 0.055;
+        }
+        mesh.faces.extend([face([64, 66, 65]), face([64, 67, 66])]);
+        mesh.corners.extend_from_within(0..6);
+        let stop = AtomicBool::new(false);
+        let mid = (mesh.positions[64] + mesh.positions[66]) * 0.5;
+        let skin = Surface::build(&profile.body, &stop).map_err(author::failure)?;
+        assert!(skin.nearest(mid).distance > 0.01);
+        let detected = find(&profile, &mesh, &mesh.positions, Cut::Upper, &stop)?;
+        assert_eq!(detected.regions, ["Neck"]);
+        assert_eq!(count(&detected.mask), 2);
+        Ok(())
+    }
+
+    #[test]
+    fn lined_caps_require_nearby_opposing_sides_and_reject_coincident_repeats() -> Result<()> {
+        let (profile, mut mesh) = tube_fixture()?;
+        let stop = AtomicBool::new(false);
+        for p in &mut mesh.positions {
+            p.y *= 1.25;
+        }
+        for p in &mut mesh.positions[60..64] {
+            p.y = -0.008;
+        }
+        mesh.faces.extend([face([64, 66, 65]), face([64, 67, 66])]);
+        mesh.corners.extend_from_within(0..6);
+        let scan = |m: &Mesh| find(&profile, m, &m.positions, Cut::Upper, &stop);
+        let mut repeated = mesh.clone();
+        repeated.faces.extend_from_within(128..130);
+        repeated.corners.extend_from_within(0..6);
+        assert!(scan(&repeated)?.mask.is_empty());
+        mesh.faces.extend([face([60, 61, 62]), face([60, 62, 63])]);
+        mesh.corners.extend_from_within(0..6);
+        let detected = scan(&mesh)?;
+        assert_eq!(detected.regions, ["Neck"]);
+        assert_eq!(count(&detected.mask), 4);
+        assert!(detected.mask[128..].iter().all(|&b| b));
+        let mut parallel = mesh.clone();
+        for f in &mut parallel.faces[130..] {
+            f.vertices.swap(0, 1);
+        }
+        assert!(scan(&parallel)?.mask.is_empty());
+        let mut distant = mesh.clone();
+        for p in &mut distant.positions[60..64] {
+            p.x += 1.;
+        }
+        assert!(
+            find(&profile, &distant, &mesh.positions, Cut::Upper, &stop)?
+                .mask
+                .is_empty()
+        );
+        for p in &mut mesh.positions[60..64] {
+            p.y = -0.085;
+        }
+        assert!(scan(&mesh)?.mask.is_empty());
         Ok(())
     }
 
