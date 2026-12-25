@@ -203,6 +203,54 @@ fn targets(parts: &[PartSize], limit: usize) -> Vec<usize> {
     goals
 }
 
+// A smooth tube can collapse to two distant rings when UV seams or
+// small decorations consume most of a panel's budget. Retain intermediate
+// samples to let the elbows and knees bend. Only retry if the new mesh
+// contains very long edges that were absent from the source.
+fn panel_anchors(positions: &[[f32; 3]], ids: &[u32], reduced: &[u32]) -> Option<Vec<u8>> {
+    if ids.len() < 90000 || reduced.len() >= ids.len() {
+        return None;
+    }
+    let point = |i: u32| Vec3::from_array(positions[i as usize]);
+    let (a, b) = ids.iter().fold(
+        (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY)),
+        |(lo, hi), &i| (lo.min(point(i)), hi.max(point(i))),
+    );
+    let mut sides = (b - a).to_array();
+    sides.sort_by(f32::total_cmp);
+    let span = sides[2];
+    // Long edges on broad, nearly round panels (e.g. hat brims) are
+    // often intentional. Only protect elongated garment panels.
+    if sides[0] > 0.32 * span || sides[1] > 0.85 * span {
+        return None;
+    }
+    let long = |tri: &[u32], ratio: f32| {
+        (0..3).any(|j| {
+            point(tri[j]).distance_squared(point(tri[(j + 1) % 3])) > (span * ratio).powi(2)
+        })
+    };
+    if span <= 0.
+        || reduced
+            .chunks_exact(3)
+            .filter(|tri| long(tri, 0.30))
+            .nth(7)
+            .is_none()
+        || !reduced.chunks_exact(3).any(|tri| long(tri, 0.35))
+        || ids.chunks_exact(3).any(|tri| long(tri, 0.15))
+    {
+        return None;
+    }
+    let mut cells = std::collections::HashSet::new();
+    let mut lock = vec![0; positions.len()];
+    for &id in ids {
+        let cell = ((point(id) - a) * (37. / span)).as_ivec3();
+        if cells.insert(cell) {
+            lock[id as usize] = meshoptimizer::SIMPLIFY_VERTEX_LOCK;
+        }
+    }
+    Some(lock)
+}
+
 impl Plan {
     fn budgets(
         &self,
@@ -457,28 +505,35 @@ impl Pack {
                 if dense {
                     flags |= meshoptimizer::SIMPLIFY_PERMISSIVE;
                 }
-                let count = meshoptimizer::simplify_with_attributes(
-                    &mut out,
-                    &ids,
-                    ids.len(),
-                    positions.as_flattened(),
-                    n,
-                    12,
-                    &attr,
-                    20,
-                    &[0.04, 0.04, 0.04, 0.4, 0.4],
-                    5,
-                    None,
-                    goal,
-                    0.05,
-                    flags,
-                    None,
-                )
-                .map_err(bad)?;
-                checked(
-                    count > 0 && count.is_multiple_of(3) && count <= ids.len(),
-                    "Could not preserve a garment part",
-                )?;
+                let simplify = |out: &mut [u32], lock: Option<&[u8]>| -> Result<usize> {
+                    let count = meshoptimizer::simplify_with_attributes(
+                        out,
+                        &ids,
+                        ids.len(),
+                        positions.as_flattened(),
+                        n,
+                        12,
+                        &attr,
+                        20,
+                        &[0.04, 0.04, 0.04, 0.4, 0.4],
+                        5,
+                        lock,
+                        goal,
+                        0.05,
+                        flags,
+                        None,
+                    )
+                    .map_err(bad)?;
+                    checked(
+                        count > 0 && count.is_multiple_of(3) && count <= ids.len(),
+                        "Could not preserve a garment part",
+                    )?;
+                    Ok(count)
+                };
+                let mut count = simplify(&mut out, None)?;
+                if let Some(lock) = panel_anchors(&positions, &ids, &out[..count]) {
+                    count = simplify(&mut out, Some(&lock))?;
+                }
                 out.truncate(count);
                 ids = out;
                 remove_degenerate(&mut ids, &positions, world);
@@ -884,6 +939,35 @@ fn repack(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_retry_after_stretching_a_dense_panel_across_several_sections() {
+        let mut positions = Vec::new();
+        let mut ids = Vec::new();
+        for row in 0..=100 {
+            for x in 0..=150 {
+                let i = positions.len() as u32;
+                positions.push([x as f32 / 150., row as f32 / 200., 0.]);
+                if x < 150 && row < 100 {
+                    ids.extend([i, i + 1, i + 151, i + 1, i + 152, i + 151]);
+                }
+            }
+        }
+        let mut sparse = Vec::new();
+        for y in 0..24 {
+            let start = 151 * y;
+            sparse.extend([start, start + 100, start + 151]);
+        }
+        let lock = panel_anchors(&positions, &ids, &sparse).unwrap();
+        assert_eq!(lock[0], meshoptimizer::SIMPLIFY_VERTEX_LOCK);
+        assert!(lock.iter().filter(|&&b| b != 0).count() < 1000);
+        assert!((70..80).any(|i| lock[i] != 0));
+        assert!(panel_anchors(&positions, &ids, &ids[..300]).is_none());
+        assert!(panel_anchors(&positions, &ids[..300], &sparse).is_none());
+        // Long, intentional edges in the original are not a collapse.
+        ids[..3].copy_from_slice(&sparse[..3]);
+        assert!(panel_anchors(&positions, &ids, &sparse).is_none());
+    }
+
     #[test]
     fn removing_variants_retains_parent_transforms_and_primitive_slots() {
         let mut scene = json!({"meshes":[{"primitives":[null]},{"primitives":[null,{"material":4}]}],
