@@ -193,18 +193,29 @@ impl Request {
     }
 }
 
+// The scan can run on a spread hand or an uncorrected shoe. Send the
+// original point IDs so the overlay follows the exact fitted preview.
+fn marked_faces(faces: &[ad_domain::Face], mask: &[bool]) -> Vec<[u32; 3]> {
+    faces
+        .iter()
+        .zip(mask)
+        .filter(|(_, marked)| **marked)
+        .map(|(f, _)| f.vertices.map(|v| v.0))
+        .collect()
+}
+
 #[tauri::command]
 pub(in crate::studio) async fn blocked_accessory(
     state: tauri::State<'_, Studio>,
     request: Request,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<Vec<[u32; 3]>, String> {
     let current = state.current.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (profile, draft) = {
             let ws = current.lock().map_err(|_| "Restart the editor.")?;
             let piece = ws.wardrobe.get(&request.id).map_err(|e| e.detail)?;
             if request.eligible(piece).is_err() {
-                return Ok(0);
+                return Ok(Vec::new());
             }
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
@@ -213,7 +224,7 @@ pub(in crate::studio) async fn blocked_accessory(
         };
         request
             .mask(&profile, &draft, &AtomicBool::new(false))
-            .map(|m| super::super::openings::count(&m))
+            .map(|m| marked_faces(&draft.mesh.faces, &m))
             .map_err(|e| e.detail)
     })
     .await
@@ -264,6 +275,19 @@ pub(in crate::studio) fn open(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_uses_source_point_ids_without_reordering_the_winding() {
+        let faces = [[0, 1, 2], [6, 3, 5], [2, 1, 3]].map(|ids| ad_domain::Face {
+            vertices: ids.map(ad_domain::VertexId),
+            slot: 0,
+        });
+        assert_eq!(
+            marked_faces(&faces, &[false, true, true]),
+            [[6, 3, 5], [2, 1, 3]]
+        );
+        assert!(marked_faces(&faces, &[]).is_empty());
+    }
+
     #[test]
     fn finite_limb_segment_only_detects_a_panel_across_the_limb() {
         let face = [-DVec3::X - DVec3::Y, DVec3::X - DVec3::Y, DVec3::Y];

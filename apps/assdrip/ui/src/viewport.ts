@@ -820,6 +820,27 @@ export class Viewport {
     );
     this.draw = true;
   }
+  inspectOpening(center: T.Vector3, span: number, normal: T.Vector3) {
+    const target = this.controls.target.clone();
+    const eye = this.camera.position.clone();
+    const bounds = this.layers.get("body")?.mesh.geometry.boundingBox;
+    const origin = bounds?.getCenter(new T.Vector3()) ?? target;
+    const look = normal.clone();
+    if (look.dot(center.clone().sub(origin)) < 0) look.negate();
+    // Include the surrounding rim even for tiny, horizontal wrist plugs.
+    look.z += 0.3;
+    const distance = Math.max(0.18, (span * 3) / Math.min(1, this.camera.aspect));
+    this.controls.target.copy(center);
+    this.camera.position.copy(center).addScaledVector(look.normalize(), distance);
+    this.controls.update();
+    this.draw = true;
+    return () => {
+      this.controls.target.copy(target);
+      this.camera.position.copy(eye);
+      this.controls.update();
+      this.draw = true;
+    };
+  }
   // The native preview reports the exact world-space triangles of the
   // proposed copy. Keep them legible even when the body covers the cap.
   showOpenings(triangles: number[][]) {

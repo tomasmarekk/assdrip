@@ -8,7 +8,8 @@ import {
 } from "./area-settings";
 import { PlacementFields, PlacementIcon } from "./placement-fields";
 import "./placement-fields.css";
-import { MeshReview, type OpeningReview } from "./mesh-review";
+import { MeshReview } from "./mesh-review";
+import { accessoryReview, type OpeningReview } from "./opening-review";
 import { PanelHeading } from "./panels";
 import { Badge, Progress } from "@assdrip/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -838,20 +839,23 @@ export function Fitting({
     proposal?: OpeningReview;
   }>();
   useEffect(() => {
-    if (!scanKey) return;
+    if (!scanKey || !points) return;
     let active = true;
     const timer = setTimeout(() => {
-      void invoke<number | OpeningReview>(
+      void invoke<number | OpeningReview | number[][]>(
         scanAccessory ? "blocked_accessory" : "blocked_openings",
         { request: JSON.parse(scanKey) },
       )
         .then((result) => {
-          if (active)
-            found(
-              typeof result === "number"
-                ? { key: scanKey, count: result }
-                : { key: scanKey, count: result.count, proposal: result },
-            );
+          if (!active) return;
+          if (typeof result === "number") {
+            found({ key: scanKey, count: result });
+            return;
+          }
+          const proposal = Array.isArray(result)
+            ? accessoryReview(result, points, gloves)
+            : result;
+          found({ key: scanKey, count: proposal?.count ?? 0, proposal });
         })
         .catch(() => {
           if (active) found(undefined);
@@ -861,7 +865,7 @@ export function Fitting({
       active = false;
       clearTimeout(timer);
     };
-  }, [scanKey, scanAccessory]);
+  }, [scanKey, scanAccessory, points, gloves]);
   const openings = scanKey && blocked?.key === scanKey ? blocked.count : 0;
   useEffect(() => {
     if (!busy && review === "open" && !openings) reviewMesh(undefined);

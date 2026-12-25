@@ -304,6 +304,8 @@ export function installBridge(scenario) {
           return structuredClone(state);
         case "blocked_openings":
           return stub.blocked ?? 0;
+        case "blocked_accessory":
+          return stub.accessoryFaces ?? [];
         case "detail_preview":
           return Uint32Array.of(3, 0, 1, 2).buffer;
         case "body_distances": {

@@ -8,19 +8,13 @@ import {
   Split,
   TriangleAlert,
 } from "lucide-react";
-import { useLayoutEffect, useState } from "react";
+import { useLayoutEffect, useMemo, useState } from "react";
 import type { Piece } from "./api";
 import type { Viewport } from "./viewport";
 import { LayerThumb } from "./layers";
 import { PanelHeading } from "./panels";
 import { Tool } from "./controls";
-
-export type OpeningReview = {
-  count: number;
-  regions: string[];
-  percent: number;
-  triangles: number[][];
-};
+import { openingViews, type OpeningReview } from "./opening-review";
 
 type Review = {
   item: Piece;
@@ -28,7 +22,12 @@ type Review = {
   busy: boolean;
   back: () => void;
 } & (
-  | { kind: "open"; count: number; proposal?: OpeningReview; accept: () => void }
+  | {
+      kind: "open";
+      count: number;
+      proposal?: OpeningReview;
+      accept: () => void;
+    }
   | { kind: "split"; axis: 0 | 1 | 2; accept: (positive?: boolean) => void }
 );
 
@@ -42,6 +41,17 @@ export function MeshReview(props: Review) {
   );
   const [details, expand] = useState(false);
   const proposal = props.kind === "open" ? props.proposal : undefined;
+  const areas = useMemo(
+    () => openingViews(proposal?.triangles ?? []),
+    [proposal],
+  );
+  const [index, inspect] = useState(-1);
+  const focus = areas[index];
+  const next = index + 1 < areas.length ? index + 1 : 0;
+  useLayoutEffect(() => {
+    if (focus)
+      return view.inspectOpening(focus.center, focus.span, focus.normal);
+  }, [focus, view]);
   useLayoutEffect(() => {
     if (proposal && choice === 1) return view.showOpenings(proposal.triangles);
   }, [proposal, choice, view]);
@@ -93,7 +103,9 @@ export function MeshReview(props: Review) {
         icon={props.kind === "open" ? <Scissors /> : <Split />}
         title={props.kind === "open" ? "Review mesh" : "Separate items"}
         subtitle={
-          "1 / 3    ·    " + (props.kind === "open" ? item.name : "Review mesh")
+          props.kind === "open"
+            ? "3 / 3    ·    " + item.name
+            : "1 / 3    ·    Review mesh"
         }
       >
         <Tool
@@ -105,7 +117,11 @@ export function MeshReview(props: Review) {
         </Tool>
       </PanelHeading>
       <div className="panelScroll meshReview">
-        <Progress aria-label="Garment setup" value={33} maxValue={100} />
+        <Progress
+          aria-label="Garment setup"
+          value={props.kind === "open" ? 100 : 33}
+          maxValue={100}
+        />
         {props.kind === "open" ? (
           <div className="infoBox caution">
             <TriangleAlert />
@@ -113,8 +129,11 @@ export function MeshReview(props: Review) {
               {proposal ? (
                 <>
                   <strong>{proposal.regions.join(" · ")}</strong>
-                  The copy removes {props.count.toLocaleString("en")} triangles
-                  ({proposal.percent.toFixed(2)}% of the fitted surface).{" "}
+                  The copy removes {props.count.toLocaleString("en")}{" "}
+                  {props.count === 1 ? "triangle" : "triangles"}
+                  {proposal.percent !== undefined &&
+                    ` (${proposal.percent.toFixed(2)}% of the fitted surface)`}
+                  .{" "}
                   {choice === 1
                     ? "Inspect the orange areas before fitting."
                     : "Select the copy to see the areas in orange."}{" "}
@@ -123,8 +142,8 @@ export function MeshReview(props: Review) {
               ) : (
                 <>
                   <strong>Possible blocked openings</strong>A copy will skip{" "}
-                  {props.count.toLocaleString("en")} triangles and hide the original
-                  layer. Check the lining and trim before export.
+                  {props.count.toLocaleString("en")} triangles and hide the
+                  original layer. Check the lining and trim before export.
                 </>
               )}
             </div>
@@ -176,15 +195,28 @@ export function MeshReview(props: Review) {
             ) : null}
           </Button>
         ))}
+        {areas.length > 0 && (areas.length > 1 || !focus) && (
+          <Button
+            variant="secondary"
+            size="sm"
+            isDisabled={busy}
+            onPress={() => inspect(next)}
+          >
+            <ScanLine />
+            {areas.length > 1
+              ? `Inspect area ${next + 1} of ${areas.length}`
+              : "Inspect opening"}
+          </Button>
+        )}
         {props.kind === "open" ? (
           <Button
             variant="secondary"
             size="sm"
             isDisabled={busy}
-            onPress={() => view.frame(item.id)}
+            onPress={() => (focus ? inspect(-1) : view.frame(item.id))}
           >
             <ScanLine />
-            Frame mesh
+            {focus ? "Return to overview" : "Frame mesh"}
           </Button>
         ) : (
           <>

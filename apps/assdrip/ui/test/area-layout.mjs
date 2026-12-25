@@ -95,6 +95,23 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
   await area("Gloves");
   await screen("12.05", { ...limbs, ".areaHelp": [530, 40] });
   assert.equal((await submit("wearAccessory")).accessory.kind, "gloves");
+  await area("Gloves");
+  await page.evaluate(() => (window.stub.accessoryFaces = [[2, 0, 1]]));
+  await click("Position & fit");
+  await click("Review blocked openings");
+  const notice = await page.locator(".meshReview .infoBox").innerText();
+  assert.match(notice, /Wrist openings/);
+  assert.match(notice, /1 triangle\./);
+  assert.doesNotMatch(notice, /%/);
+  await click("Inspect opening");
+  await click("Return to overview");
+  await click("Fit open copy");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.type === "openAccessory",
+  );
+  const opened = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(opened.expected, 1);
+  assert.equal(opened.request.accessory.kind, "gloves");
   for (const [kind, side, expected] of [
     ["Gloves", "Left", "gloveLeft"],
     ["Gloves", "Right", "gloveRight"],

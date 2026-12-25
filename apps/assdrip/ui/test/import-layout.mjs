@@ -403,11 +403,21 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   const warning = vest.locator(".meshReview .infoBox");
   assert.match(await warning.innerText(), /Armholes/);
   assert.match(await warning.innerText(), /2 triangles.*2\.15%/);
+  assert.match(
+    await vest.locator(".fitting .panelHeading").innerText(),
+    /3 \/ 3/,
+  );
+  await click("Inspect area 1 of 2");
+  await click("Inspect area 2 of 2");
+  await click("Return to overview");
+  await button("Frame mesh").waitFor();
   await vest.locator(".meshReview .meshChoice").first().click();
   assert.match(await warning.innerText(), /Select the copy/);
   await click("Continue with original");
   assert.equal(
-    await vest.evaluate(() => window.actions.some((a) => a.type === "openCopy")),
+    await vest.evaluate(() =>
+      window.actions.some((a) => a.type === "openCopy"),
+    ),
     false,
   );
   await click("Review blocked openings");
