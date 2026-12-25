@@ -48,10 +48,12 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { Tool, Range } from "./controls";
 import { validPlacement, type Mode } from "./placement";
+import { attachmentJoints, suggestedMount, type Joints } from "./attachment";
 import type { Piece, Placement, Action } from "./api";
 import type { Viewport } from "./viewport";
 import {
   presets,
+  initialSelection,
   selectionFor,
   switchZone,
   keysFor,
@@ -63,7 +65,15 @@ import {
 } from "./zones";
 
 const mountAnchors = ["head", "neck_01", "spine_05", "spine_03", "pelvis"];
-const anchors = [...mountAnchors, "hand_l", "hand_r", "foot_l", "foot_r"];
+const accessories: Record<string, string> = {
+  Backpack: "backpack",
+  Glasses: "glasses",
+  Hat: "hat",
+  Tie: "tie",
+  Belt: "belt",
+  Hood: "hood",
+};
+const gloveKinds = { left: "gloveLeft", right: "gloveRight", pair: "gloves" };
 const steps = ["Review mesh", "Body area", "Position & fit"];
 const silhouettes: Record<string, string> = {
   Dress:
@@ -78,9 +88,8 @@ const silhouettes: Record<string, string> = {
   Skirt: "M7 5H17L21 19Q12 22 3 19Z M7 8H17 M10 9L8 20 M14 9L16 20",
   Pants: "M6 3H18L19 21H14L12 10 10 21H5Z M6 6H18 M12 6V8",
   Belt: "M2 9Q12 11 22 9V15Q12 17 2 15Z M9 10V16H15V10Z M13 13H16",
-  Boots:
-    "M5 3H13L12 12 15 15 20 17Q22 18 21 21H4L5 15Z M4 18H20 M9 8H13 M9 11H12",
-  Shoes:
+  Accessories: "M4 3Q4 14 12 15Q20 14 20 3 M8 15L12 11 16 15 12 21Z",
+  Footwear:
     "M3 11Q7 14 10 7L15 12 21 14Q23 15 21 18H3Q1 14 3 11Z M3 15H21 M12 10L10 12",
   Gloves:
     "M8 21L7 17 3 11Q3 8 7 11V5Q8 3 10 5V3Q11 1 13 3V5Q15 3 16 5V7Q19 5 19 8V13L17 18V21Z M8 18H17",
@@ -172,6 +181,7 @@ type Props = {
   added: boolean;
   arms?: ArmRig | null;
   bones: string[];
+  positions?: Joints;
   clipName?: string;
   chooseCharacter?: () => void;
   finish: (a?: Action) => void;
@@ -184,6 +194,7 @@ export function Fitting({
   busy,
   added,
   bones,
+  positions,
   arms,
   clipName,
   chooseCharacter,
@@ -195,10 +206,13 @@ export function Fitting({
   const [protect, setProtect] = useState(true);
   const [step, go] = useState(adjusting ? 2 : added ? 0 : 1);
   const [hint] = useState(() => view.setupHint(item));
-  const [kind, pick] = useState(hint.kind);
+  const [kind, pick] = useState<string>(hint.kind);
   const splitAxis =
     item.canSeparate && !item.weighted && !item.frozen ? hint.split : undefined;
-  const [selection, select] = useState(() => selectionFor(kind, hint.side));
+  const label = item.name + " " + (item.sourceName ?? "");
+  const [selection, select] = useState(() =>
+    initialSelection(kind, hint.side, label),
+  );
   const [anchor, chooseAnchor] = useState<string>();
   const [mirror, reflect] = useState(true),
     [keep, preserve] = useState(false);
@@ -220,22 +234,11 @@ export function Fitting({
   const [side, foot] = useState<"left" | "right" | "pair">(hint.side);
   const [duplicate, mirrorShoe] = useState(false);
   const [underCollar, tuck] = useState(true);
-  const shoe = kind === "Shoes" || kind === "Boots";
+  const shoe = kind === "Footwear";
   const gloves = kind === "Gloves";
-  const attach =
-    kind === "Backpack"
-      ? "backpack"
-      : kind === "Glasses"
-        ? "glasses"
-        : gloves && side === "pair"
-          ? "gloves"
-          : shoe
-            ? side
-            : kind === "Hat"
-              ? "hat"
-              : kind === "Tie"
-                ? "tie"
-                : null;
+  const custom = kind === "Accessories";
+  const joints = attachmentJoints(bones);
+  const attach = shoe ? side : gloves ? gloveKinds[side] : accessories[kind];
   const [mountJoint, setMountJoint] = useState<string>();
   const [correctMount, setCorrectMount] = useState<boolean>();
   const rigid = kind === "Hat" || kind === "Glasses" || kind === "Backpack";
@@ -261,15 +264,22 @@ export function Fitting({
     ? null
     : patternFor(selection, kind, false, matchRise, turns);
   const skirtHem = adjusting ? null : dressHem(selection, kind, false);
-  const hasPreset = !!attach || !!style || skirtHem !== null;
+  const suggestedJoint = custom
+    ? suggestedMount(label, bones)
+    : defaultAnchor(kind, selection);
+  const selectedJoint =
+    anchor ??
+    (suggestedJoint && bones.includes(suggestedJoint) ? suggestedJoint : "");
+  const hasPreset =
+    !!attach ||
+    !!style ||
+    skirtHem !== null ||
+    (custom && !!positions?.[selectedJoint]);
   const missingBody = !!chooseCharacter;
   const manual = !adjusting && (missingBody || positionFirst || !hasPreset);
   const choosing = step === 1 && !manual && !areaStep;
   const targeting = step === 1 && !manual && areaStep;
-  const suggestedJoint = defaultAnchor(kind, selection);
-  const joint = manual
-    ? (anchor ?? (bones.includes(suggestedJoint) ? suggestedJoint : ""))
-    : "";
+  const joint = !adjusting && (manual || custom) ? selectedJoint : "";
   const reviewing = !missingBody && manual && step === 2;
   const [correct, correctContact] = useState(true);
   const [pose, setPose] = useState<ArmPose>(neutralArms);
@@ -356,34 +366,35 @@ export function Fitting({
     accessory,
     placement: manual ? placement : undefined,
   });
-  const key = locked
-    ? null
-    : adjusting
-      ? JSON.stringify({
-          revision: item.revision,
-          ease: ease === savedEase ? undefined : ease,
-        })
-      : manual
-        ? reviewing && !joint
-          ? JSON.stringify({
-              revision: item.revision,
-              hem,
-              pattern: cut,
-              ease,
-              placement,
-            })
-          : null
-        : accessory
-          ? shape
-          : hem === null && !cut
-            ? null
-            : JSON.stringify({
+  const isolated = step === 0 || review === "split";
+  const key =
+    locked || isolated
+      ? null
+      : adjusting
+        ? JSON.stringify({
+            revision: item.revision,
+            ease: ease === savedEase ? undefined : ease,
+          })
+        : manual
+          ? reviewing && !joint
+            ? JSON.stringify({
                 revision: item.revision,
                 hem,
                 pattern: cut,
                 ease,
-              });
-  const isolated = step === 0 || review === "split";
+                placement,
+              })
+            : null
+          : accessory
+            ? shape
+            : hem === null && !cut
+              ? null
+              : JSON.stringify({
+                  revision: item.revision,
+                  hem,
+                  pattern: cut,
+                  ease,
+                });
   const memo = useRef(new Map<string, Float32Array>());
   const base = useRef(initial);
   const stack = useRef<Placement[]>([]),
@@ -396,11 +407,12 @@ export function Fitting({
     key !== null && pattern?.shape === shape ? pattern.points : undefined;
   const error = key !== null && failed?.key === key ? failed.error : undefined;
   const session = useRef<string>(undefined);
+  const manualDraft = useRef(initial);
   const scope = manual
-    ? JSON.stringify(["manual", item.revision, kind, keep, ...selection])
+    ? "manual"
     : adjusting || points
       ? shape
-      : JSON.stringify([item.revision, keep, ...selection]);
+      : JSON.stringify([item.revision, kind, joint, keep, ...selection]);
   useLayoutEffect(() => {
     if (
       !manual &&
@@ -538,24 +550,25 @@ export function Fitting({
     if (isolated) return;
     const restore = points ? view.pattern(item.id, points) : undefined;
     if (session.current === scope) return restore;
-    const resume =
-      manual && session.current === undefined && positionFirst && !added;
+    if (session.current === "manual") manualDraft.current = prev.current;
     session.current = scope;
-    const p =
-      missingBody || resume
-        ? initial
-        : adjusting || points
-          ? identity
-          : view.placementFor(
-              item.id,
-              selection,
-              manual && keep,
-              kind,
-              initial,
-            );
+    const p = manual
+      ? manualDraft.current
+      : adjusting || points
+        ? identity
+        : view.placementFor(
+            item.id,
+            selection,
+            keep,
+            kind,
+            initial,
+            joint,
+            positions,
+          );
     stack.current = [];
     undo.current = [];
-    base.current = prev.current = p;
+    base.current = manual ? initial : p;
+    prev.current = p;
     set(p);
     read(undefined);
     return restore;
@@ -594,7 +607,7 @@ export function Fitting({
       tool.current = undefined;
       handles?.dispose();
     };
-  }, [view, item, mode, step, editing, busy, points, selection, keep]);
+  }, [view, item, mode, step, editing, busy, points, selection, keep, scope]);
   useLayoutEffect(() => {
     if (validPlacement(placement)) tool.current?.update(placement);
   }, [placement]);
@@ -669,14 +682,14 @@ export function Fitting({
         e.altKey ||
         e.metaKey ||
         (e.target as HTMLElement)?.closest(
-          "input,textarea,[contenteditable=true]",
+          "input,textarea,select,[contenteditable=true]",
         )
       )
         return;
       if (e.ctrlKey) {
-        if (shortcut(e, "z")) {
+        if (shortcut(e, "z") || shortcut(e, "y")) {
           e.preventDefault();
-          history(e.shiftKey);
+          history(e.shiftKey || shortcut(e, "y"));
         }
         return;
       }
@@ -712,7 +725,7 @@ export function Fitting({
     let frame = 0;
     const timer = setTimeout(function settle() {
       if (tool.current?.dragging()) frame = requestAnimationFrame(settle);
-      else view.setupSpacing(item.id, accessory);
+      else view.setupSpacing(item.id, accessory, !!joint);
     }, 75);
     return () => {
       clearTimeout(timer);
@@ -721,6 +734,7 @@ export function Fitting({
   }, [
     manual,
     reviewing,
+    joint,
     isolated,
     busy,
     error,
@@ -743,7 +757,7 @@ export function Fitting({
   // Fit & wear path never edits topology, even if an opening looks sealed.
   const scanAccessory =
     !!accessory &&
-    (gloves || shoe) &&
+    ((gloves && side === "pair") || shoe) &&
     !keep &&
     turns === 0 &&
     placement === identity;
@@ -800,14 +814,16 @@ export function Fitting({
     ![
       "Pants",
       "Tie",
-      "Shoes",
-      "Boots",
+      "Footwear",
       "Gloves",
       "Hat",
       "Glasses",
       "Backpack",
       "Dress",
       "Shirt",
+      "Belt",
+      "Hood",
+      "Accessories",
     ].includes(kind);
   const areaMap = (
     <Areas
@@ -829,14 +845,32 @@ export function Fitting({
     />
   );
   const shown = hover ?? placement;
+  function chooseKind(name: string) {
+    setTurns(0);
+    align(0);
+    enableStraighten(name === "Shirt");
+    setMountJoint(undefined);
+    setCorrectMount(undefined);
+    resetPose();
+    chooseAnchor(undefined);
+    showAreas(false);
+    showOptions(false);
+    mirrorShoe(false);
+    pick(name);
+    const nextSide =
+      name === hint.kind
+        ? hint.side
+        : item.pairPossible ||
+            (item.pairPossible === undefined && name === "Gloves")
+          ? "pair"
+          : "right";
+    foot(nextSide);
+    select(initialSelection(name, nextSide, label));
+  }
   async function next(placementOnly = false) {
     showOptions(false);
     if (matching) {
       editPose(undefined);
-      return;
-    }
-    if (choosing) {
-      showAreas(true);
       return;
     }
     if (step === 0 && materials.invalid !== undefined) return;
@@ -898,6 +932,9 @@ export function Fitting({
       ease: key === null ? null : ease,
       dress: !manual && kind === "Dress",
       distance,
+      ...(!manual && weightRange === undefined && cut && cut.cut !== "skirt"
+        ? { autoRange: true }
+        : {}),
     });
   }
   const placementControls = (
@@ -936,10 +973,10 @@ export function Fitting({
         choose={choose}
         placement={placement}
         shown={shown}
-        change={change}
+        change={(p) => change(tool.current?.numeric(p) ?? p)}
         disabled={busy || locked}
-        compact={adjusting || unavailable}
-        extra={options || manual || !!accessory}
+        compact={adjusting || unavailable || (manual && !matched)}
+        extra={options || (manual && mode === "scale") || !!accessory}
         unavailable={unavailable}
       />
       {matched && (
@@ -1062,11 +1099,14 @@ export function Fitting({
         size="sm"
         variant="ghost"
         aria-pressed={!manual}
-        isDisabled={!hasPreset}
+        isDisabled={
+          busy || (custom && !hasPreset && !positions?.[suggestedJoint ?? ""])
+        }
         onPress={() => {
           preserve(false);
           resetPose();
           showOptions(false);
+          if (!hasPreset) chooseKind(kind);
           preferManual(false);
         }}
       >
@@ -1076,12 +1116,13 @@ export function Fitting({
         size="sm"
         variant="ghost"
         aria-pressed={manual}
+        isDisabled={busy}
         onPress={() => {
           showOptions(false);
           preferManual(true);
         }}
       >
-        Position first
+        Self-position
       </Button>
     </div>
   );
@@ -1167,7 +1208,11 @@ export function Fitting({
                   ? "Adjust the fit"
                   : confirming
                     ? "Before applying"
-                    : steps[step]
+                    : choosing
+                      ? "Choose garment"
+                      : step === 1 && manual && !missingBody
+                        ? "Self-position"
+                        : steps[step]
           }
           subtitle={
             matching
@@ -1184,13 +1229,13 @@ export function Fitting({
                     (step === 1
                       ? missingBody
                         ? "Select a character"
-                        : targeting
-                          ? kind
-                          : "Select a garment type"
+                        : choosing
+                          ? item.name
+                          : kind
                       : step === 0
                         ? item.name
                         : reviewing
-                          ? "Position first"
+                          ? "Self-position"
                           : kind)
           }
         >
@@ -1265,11 +1310,12 @@ export function Fitting({
                 )}
                 {!posePanel &&
                   !missingBody &&
-                  ((step === 2 && !!joint) || (step === 1 && manual)) && (
+                  step === 2 &&
+                  !!joint &&
+                  manual && (
                     <p>
-                      {step === 1
-                        ? "Choose an area for a starting position. Move, rotate or scale the original shape before fitting."
-                        : "Check the position from each side. The whole accessory will follow one joint without reshaping."}
+                      Check the position from each side. The whole accessory
+                      will follow one joint without reshaping.
                     </p>
                   )}
               </>
@@ -1337,7 +1383,7 @@ export function Fitting({
                     aria-pressed={true}
                     onPress={() => void next()}
                   >
-                    Position first
+                    Self-position
                   </Button>
                 </div>
                 <div className="infoBox caution">
@@ -1427,36 +1473,84 @@ export function Fitting({
                 {method}
                 {error && (
                   <p role="alert">
-                    {error} Try Position first to bypass automatic shaping.
+                    {error} Try Self-position to keep the original shape.
                   </p>
                 )}
-                {manual && bones.length > 0 && (
+                {manual && (
                   <label className="attachMode">
-                    Movement after fitting
+                    Garment type
+                    <select
+                      value={kind}
+                      onChange={(e) => chooseKind(e.target.value)}
+                    >
+                      {Object.keys(presets).map((name) => (
+                        <option key={name}>{name}</option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {manual && !hasPreset && (
+                  <small>
+                    {custom
+                      ? "Choose an attachment joint with a bind position to enable Auto fit."
+                      : "This area combination needs Self-position. Auto fit restores the default areas."}
+                  </small>
+                )}
+                {(manual || custom) && joints.length > 0 && (
+                  <label className="attachMode">
+                    {custom ? "Attach to" : "Movement after fitting"}
                     <select
                       value={joint}
                       onChange={(e) => {
                         resetPose();
                         chooseAnchor(e.target.value);
+                        if (!e.target.value) preferManual(true);
                       }}
                     >
                       <option value="">Fit to body · skin weights</option>
                       <optgroup label="Rigid attachment">
-                        {bones
-                          .filter((b) => anchors.includes(b))
-                          .map((b) => (
-                            <option key={b} value={b}>
-                              Rigid · {b}
-                            </option>
-                          ))}
+                        {joints.map(([id, name]) => (
+                          <option key={id} value={id}>
+                            {name} · {id}
+                          </option>
+                        ))}
                       </optgroup>
                     </select>
                   </label>
                 )}
-                {!hasPreset && !joint && (
-                  <small>
-                    Preview fit checks contact where you place the garment.
-                  </small>
+                {manual && (
+                  <div className="row equal">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      isDisabled={busy || !selection.size}
+                      onPress={() =>
+                        change(
+                          view.placementFor(
+                            item.id,
+                            selection,
+                            keep,
+                            kind,
+                            initial,
+                            joint,
+                            positions,
+                          ),
+                        )
+                      }
+                    >
+                      <ScanLine />
+                      {joint && positions?.[joint]
+                        ? "Place at joint"
+                        : "Place on area"}
+                    </Button>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onPress={() => view.frame(item.id, 0)}
+                    >
+                      Frame mesh
+                    </Button>
+                  </div>
                 )}
               </div>
               {manual && placementControls}
@@ -1506,70 +1600,43 @@ export function Fitting({
                         {areaMap}
                       </details>
                     ) : (
-                      <details className="rigidChoice">
-                        <summary className="row">
-                          <Bone />
-                          Rigid attachment
-                          <ChevronDown />
-                        </summary>
-                        {bones.some((b) => anchors.includes(b)) ? (
-                          bones
-                            .filter((b) => anchors.includes(b))
-                            .map((b) => (
-                              <Button
-                                key={b}
-                                variant="ghost"
-                                size="sm"
-                                onPress={() => {
-                                  resetPose();
-                                  chooseAnchor(b);
-                                  preferManual(true);
-                                }}
-                              >
-                                {b}
-                              </Button>
-                            ))
-                        ) : (
-                          <small>No attachment bones available.</small>
-                        )}
-                      </details>
+                      <div
+                        className="areaChoices"
+                        role="group"
+                        aria-label="Garment type"
+                      >
+                        {Object.keys(presets).map((name) => (
+                          <Button
+                            size="sm"
+                            key={name}
+                            variant="secondary"
+                            aria-pressed={kind === name}
+                            onPress={() => chooseKind(name)}
+                          >
+                            <CutIcon name={name} />
+                            {name}
+                          </Button>
+                        ))}
+                      </div>
                     )}
-                    <div className="areaChoices">
-                      {Object.keys(presets).map((name) => (
-                        <Button
-                          size="sm"
-                          key={name}
-                          variant="secondary"
-                          aria-pressed={kind === name}
-                          onPress={() => {
-                            setTurns(0);
-                            align(0);
-                            enableStraighten(name === "Shirt");
-                            setMountJoint(undefined);
-                            setCorrectMount(undefined);
-                            resetPose();
-                            chooseAnchor(undefined);
-                            showAreas(false);
-                            pick(name);
-                            const nextSide =
-                              name === "Gloves" && kind !== name
-                                ? "pair"
-                                : side;
-                            foot(nextSide);
-                            select(selectionFor(name, nextSide));
-                          }}
-                        >
-                          <CutIcon name={name} />
-                          {name}
-                        </Button>
-                      ))}
-                    </div>
+                    {choosing && !custom && (
+                      <Button
+                        className="customizeFit"
+                        variant="secondary"
+                        size="sm"
+                        onPress={() => showAreas(true)}
+                      >
+                        <PersonStanding />
+                        Body areas & options
+                      </Button>
+                    )}
                   </div>
                 )}
                 {choosing && (
                   <small className="areaHelp">
-                    The category selects an initial set of body areas. Adjust
-                    them before placing the garment.
+                    {custom
+                      ? "Check the size and position before attaching. The accessory moves with the selected joint."
+                      : "Preview the suggested fit, then adjust the position before wearing."}
                   </small>
                 )}
                 {(manual || options) &&
@@ -1593,7 +1660,7 @@ export function Fitting({
                     </div>
                   )}
 
-                {!choosing && (shoe || gloves) && (
+                {(shoe || gloves) && (
                   <LimbPlacement
                     shoe={shoe}
                     manual={manual}
@@ -1601,6 +1668,7 @@ export function Fitting({
                     duplicate={duplicate}
                     mirror={mirrorShoe}
                     change={(s) => {
+                      chooseAnchor(undefined);
                       foot(s);
                       select(selectionFor(kind, s));
                     }}
@@ -1827,10 +1895,27 @@ export function Fitting({
                   <div className="weightSearch">
                     <div
                       className="row between"
-                      title="Maximum distance for copying movement from the body. A larger search can reach loose panels but may also pick up nearby limbs."
+                      title={
+                        !manual && weightRange === undefined
+                          ? `Starts at ${distance} mm. Only panels without a body sample can search up to 300 mm. Move the slider to set a hard limit.`
+                          : "Maximum distance for copying movement from the body. A larger search can reach loose panels but may also pick up nearby limbs."
+                      }
                     >
                       <h3>Weight search</h3>
-                      <output>{distance} mm</output>
+                      {!manual && weightRange !== undefined && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onPress={() => range(undefined)}
+                        >
+                          Use auto
+                        </Button>
+                      )}
+                      <output>
+                        {!manual && weightRange === undefined
+                          ? `Auto · ${distance}–300 mm`
+                          : `${distance} mm`}
+                      </output>
                     </div>
                     <Range
                       label="Weight search (mm)"
@@ -1886,7 +1971,7 @@ export function Fitting({
                     </Button>
                   )}
                 </div>
-              ) : joint ? (
+              ) : joint && manual ? (
                 <div className="section">
                   <h3>Rigid · {joint}</h3>
                   <Button size="sm" variant="secondary" onPress={() => go(1)}>
@@ -1905,10 +1990,16 @@ export function Fitting({
                   </h3>
                   <p>
                     {joint
-                      ? "Attach & wear binds every point to the selected joint. Contact correction is off."
+                      ? "Attach & wear keeps the shape and follows " +
+                        joint +
+                        ". Check clearance before attaching."
                       : accessory
                         ? gloves
-                          ? "Auto fit follows individual fingers when it can identify both gloves. Otherwise each glove moves with its hand. Check the thumbs in motion."
+                          ? side === "pair"
+                            ? "Auto fit follows individual fingers when it can identify both gloves. Otherwise each glove moves with its hand. Check the thumbs in motion."
+                            : "The glove follows the " +
+                              side +
+                              " hand. Check the thumb and cuff in motion."
                           : shoe
                             ? side === "pair"
                               ? "Both shoes stay on one layer. Each follows its own foot."
@@ -1916,12 +2007,16 @@ export function Fitting({
                                 ? "Fit both feet as separate layers. Adjust the second shoe independently after fitting."
                                 : "This shoe will follow the " + side + " foot."
                             : kind === "Backpack"
-                              ? "Check both shoulder straps and the back panel. Position first keeps the original strap shape."
+                              ? "Check both shoulder straps and the back panel. Self-position keeps the original strap shape."
                               : kind === "Glasses"
                                 ? "Check the nose bridge and temples from the side. The frame moves with the head."
                                 : kind === "Hat"
                                   ? "The crown and brim move together with the head."
-                                  : "The tie follows the spine and neck. Use Fabric to loosen the tip if needed."
+                                  : kind === "Belt"
+                                    ? "Check the buckle and clearance around the waist."
+                                    : kind === "Hood"
+                                      ? "Check the face opening and the shoulders when turning the head."
+                                      : "The tie follows the spine and neck. Use Fabric to loosen the tip if needed."
                         : kind === "Dress"
                           ? "The bodice follows the torso. The skirt follows the hips and legs, keeping the hem free."
                           : "Check the alignment first. Fitting adjusts the surface and adds animation weights."}
@@ -1979,7 +2074,10 @@ export function Fitting({
                     finish(undefined);
                     return;
                   }
-                  showAreas(step === 2);
+                  if (targeting) {
+                    showAreas(false);
+                    return;
+                  }
                   if (step) go(step - 1);
                   else
                     finish(added ? { type: "remove", id: item.id } : undefined);
@@ -1991,18 +2089,22 @@ export function Fitting({
                     ? "Cancel"
                     : reviewing
                       ? "Back to placement"
-                      : step
-                        ? step === 1
-                          ? "Review mesh"
-                          : "Body area"
-                        : "Cancel import"}
+                      : targeting
+                        ? "Garment type"
+                        : step
+                          ? step === 1
+                            ? "Review mesh"
+                            : areaStep
+                              ? "Body area"
+                              : "Garment type"
+                          : "Cancel import"}
               </Button>
               <Button
                 size="sm"
                 isDisabled={
                   busy ||
                   (step === 0 && materials.invalid !== undefined) ||
-                  (!ready && step > 0 && !choosing)
+                  (!ready && step > 0)
                 }
                 onPress={() => void next()}
               >
@@ -2013,13 +2115,11 @@ export function Fitting({
                       ? "Move garment"
                       : missingBody
                         ? "Position garment"
-                        : joint
+                        : joint && manual
                           ? "Review attachment"
                           : manual
                             ? "Preview fit"
-                            : targeting
-                              ? "Position & fit"
-                              : "Use " + kind,
+                            : "Position & fit",
                     missingBody
                       ? "Save placement"
                       : joint

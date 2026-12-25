@@ -6,6 +6,7 @@ import { decodeDistances, type Field } from "./live-fit";
 import { handles } from "./handles";
 import { placementMatrix, spacingInput, type Mode } from "./placement";
 import { identity, suggest, setupHint } from "./zones";
+import { placeAttachment, type Joints } from "./attachment";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, necklineView, type Issue } from "./findings";
 import { Coverage, readMask, type Proposal } from "./coverage";
@@ -283,11 +284,12 @@ export class Viewport {
     id: string;
     key: number;
     accessory?: unknown;
+    rigid: boolean;
     inverse: T.Matrix3;
     points: Float32Array;
   };
   // Keep the draft out of the committed stack and out of its cache.
-  setupSpacing(id: string, accessory?: unknown) {
+  setupSpacing(id: string, accessory?: unknown, rigid = false) {
     const mesh = this.layers.get(id)?.mesh;
     if (!mesh || !this.synced.some((p) => p.visible && p.id !== id && p.fit))
       return;
@@ -298,6 +300,7 @@ export class Viewport {
       inverse,
       points,
       accessory,
+      rigid,
     };
     this.stack(this.synced);
   }
@@ -343,6 +346,7 @@ export class Viewport {
               id: draft.id,
               pieces: order,
               accessory: draft.accessory,
+              rigid: draft.rigid,
             }),
           );
           const bytes = new Uint8Array(
@@ -902,6 +906,8 @@ export class Viewport {
       item.name,
       item.dress,
       this.layers.get(item.id)?.mesh.geometry,
+      item.sourceName,
+      item.pairPossible,
     );
   }
   placementFor(
@@ -910,11 +916,14 @@ export class Viewport {
     keep: boolean,
     kind: string,
     initial: Placement,
+    joint?: string,
+    positions?: Joints,
   ) {
     const mesh = this.layers.get(id)?.mesh,
       body = this.layers.get("body")?.mesh.geometry;
     if (!mesh || !body) return identity;
     let bounds = mesh.geometry.boundingBox!;
+    let inverse: T.Matrix4 | undefined;
     if (
       initial.scale !== 1 ||
       initial.translation_mm.some(Boolean) ||
@@ -923,8 +932,8 @@ export class Viewport {
     ) {
       // A reopened placement is already in world space. Recover the exact
       // source bounds, including after a rotation or a nonuniform scale.
-      const inverse = placementMatrix(initial).invert(),
-        q = new T.Vector3();
+      inverse = placementMatrix(initial).invert();
+      const q = new T.Vector3();
       const positions = mesh.geometry.getAttribute("position");
       bounds = new T.Box3();
       for (let i = 0; i < positions.count; i++)
@@ -932,6 +941,20 @@ export class Viewport {
           q.fromBufferAttribute(positions, i).applyMatrix4(inverse),
         );
     }
+    if (joint && positions?.[joint])
+      return placeAttachment(
+        body.boundingBox!,
+        bounds,
+        joint,
+        positions,
+        keep,
+        mesh.geometry,
+        body,
+        inverse,
+        kind === "Gloves"
+          ? kind
+          : (this.items.get(id)?.sourceName ?? this.items.get(id)?.name),
+      );
     return suggest(
       body,
       bounds,

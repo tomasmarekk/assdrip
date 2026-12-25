@@ -45,4 +45,9 @@ test("category defaults are editable hints from filename tokens", () => {
   assert.equal(suggestedCategory("revice_camo_jeans"), "Bottoms");
   assert.equal(suggestedCategory("Black_Jacket"), "Outerwear");
   assert.equal(suggestedCategory("address"), "Other");
+  assert.equal(suggestedCategory("Dress shoe"), "Footwear");
+  assert.equal(suggestedCategory("Hiking boots"), "Footwear");
+  assert.equal(suggestedCategory("Back pack"), "Accessories");
+  assert.equal(suggestedCategory("Ring"), "Accessories");
+  assert.equal(suggestedCategory("Necklace"), "Accessories");
 });

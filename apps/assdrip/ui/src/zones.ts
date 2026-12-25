@@ -1,5 +1,6 @@
 import * as T from "three";
 import type { Placement } from "./api";
+import { garmentKind } from "./categories.ts";
 
 // Vertical limits are fractions of standing height. Measure horizontal and
 // depth bounds from this character, excluding unrelated arms and legs.
@@ -82,33 +83,30 @@ export const zones = [
   ],
 ] as const;
 export const presets: Record<string, number[]> = {
-  Dress: [1, 2, 3, 4, 8, 9],
   Top: [2, 3],
   Shirt: [2, 3, 4, 5, 6],
-  Tie: [1, 2, 3],
-  Jacket: [2, 3, 4, 5, 6],
   Vest: [2, 3, 4],
-  Skirt: [4, 8, 9],
+  Jacket: [2, 3, 4, 5, 6],
+  Dress: [1, 2, 3, 4, 8, 9],
+  "Full body": [1, 2, 3, 4, 5, 6, 8, 9, 10, 11],
   Pants: [4, 8, 9, 10, 11],
-  Belt: [4],
-  Boots: [10, 11, 12],
-  Shoes: [11, 12],
-  Gloves: [7],
+  Skirt: [4, 8, 9],
+  Footwear: [11, 12],
   Hat: [0],
   Hood: [0, 1, 2],
-  Backpack: [2, 3],
   Glasses: [0],
-  "Full body": [1, 2, 3, 4, 5, 6, 8, 9, 10, 11],
+  Tie: [1, 2, 3],
+  Belt: [4],
+  Gloves: [7],
+  Backpack: [2, 3],
+  Accessories: [2],
 };
 export const keysFor = (index: number) =>
   index < 5 ? [index] : [index, -index];
 export type Foot = "left" | "right" | "pair";
 export function selectionFor(preset: string, side: Foot = "pair") {
   const keys = presets[preset].flatMap(keysFor);
-  if (
-    (preset === "Boots" || preset === "Shoes" || preset === "Gloves") &&
-    side !== "pair"
-  )
+  if ((preset === "Footwear" || preset === "Gloves") && side !== "pair")
     return new Set(keys.filter((id) => (side === "left" ? id > 0 : id < 0)));
   return new Set(keys);
 }
@@ -158,9 +156,18 @@ export function setupHint(
   name: string,
   flared = false,
   geometry?: T.BufferGeometry,
+  sourceName = "",
+  pairPossible?: boolean,
 ) {
-  let kind = initialStyle(name, flared);
-  let side: Foot = "right";
+  let kind = garmentKind(name) ?? initialStyle(sourceName, flared);
+  const label = (name + " " + sourceName).replace(/[_-]/g, " ");
+  const paired = kind === "Footwear" || kind === "Gloves";
+  let side: Foot =
+    paired && pairPossible
+      ? "pair"
+      : /\bleft\b/i.test(label)
+        ? "left"
+        : "right";
   let split: 0 | 2 | undefined;
   const box = geometry?.boundingBox;
   if (box) {
@@ -180,14 +187,10 @@ export function setupHint(
       if (pos.getY(i) < box.min.y + size.y * 0.25) lower = Math.max(lower, x);
     }
     if (
-      (kind === "Shoes" || kind === "Boots") &&
-      size.x > 0 &&
-      gap > size.x * 0.05
-    )
-      side = "pair";
-    if (
-      kind === "Gloves" &&
-      (size.z > size.x ? depthGap > size.z * 0.05 : gap > size.x * 0.05)
+      paired &&
+      pairPossible === undefined &&
+      ((size.x > 0 && gap > size.x * 0.05) ||
+        (kind === "Gloves" && size.z > size.x && depthGap > size.z * 0.05))
     )
       side = "pair";
     if (side !== "pair" && pos.count > 0) {
@@ -203,14 +206,28 @@ export function setupHint(
         /\b(tank|top|shirt)\b/i.test(name.replace(/[_-]/g, " ")))
     )
       kind = "Full body";
-    if (
-      (kind === "Top" || kind === "Full body") &&
-      width > size.y * 1.14 &&
-      width > size.z * 2.35
-    )
+    if (kind === "Top" && width > size.y * 1.14 && width > size.z * 2.35)
       kind = "Jacket";
+    if (
+      (kind === "Top" || kind === "Jacket") &&
+      /\bt ?shirt\b/i.test(label) &&
+      !/\b(jacket|sleeveless)\b/i.test(label)
+    )
+      kind = "Shirt";
   }
   return split === undefined ? { kind, side } : { kind, side, split };
+}
+
+export function initialSelection(kind: string, side: Foot, name: string) {
+  const areas = selectionFor(kind, side);
+  if (
+    kind === "Shirt" &&
+    /\b(t ?shirt|short sleeves?)\b/i.test(name.replace(/[_-]/g, " "))
+  ) {
+    areas.delete(6);
+    areas.delete(-6);
+  }
+  return areas;
 }
 
 export function defaultAnchor(kind: string, selection: Set<number>) {
@@ -218,6 +235,8 @@ export function defaultAnchor(kind: string, selection: Set<number>) {
   if (kind === "Backpack") return "spine_05";
   if (kind === "Gloves" && selection.has(7) !== selection.has(-7))
     return selection.has(7) ? "hand_l" : "hand_r";
+  if (kind === "Footwear" && selection.has(12) !== selection.has(-12))
+    return selection.has(12) ? "foot_l" : "foot_r";
   return "";
 }
 
@@ -324,36 +343,7 @@ export function suggest(
 // A label only suggests a starting point. The selected zones and the
 // actual geometry drive the solver, even on an unnamed import.
 export function initialStyle(name: string, flared = false) {
-  const hint = name.toLowerCase().replace(/[_-]/g, " ");
-  if (
-    /\b(armor|armour|costume|outfit)\b/.test(hint) ||
-    /\bhoodie and skirt\b/.test(hint)
-  )
-    return "Full body";
-  if (/\b(backpack|rucksack)\b/.test(hint)) return "Backpack";
-  if (/\b(glasses|sunglasses|goggles)\b/.test(hint)) return "Glasses";
-  if (/\bhood\b/.test(hint)) return "Hood";
-  if (/\b(jeans|pants|trousers|leggings)\b/.test(hint)) return "Pants";
-  if (/\b(jacket|blazer|sweater|coat|hoodie|long sleeve)\b/.test(hint))
-    return "Jacket";
-  if (/\b(skirt|miniskirt)\b/.test(hint)) return "Skirt";
-  if (/\b(necktie|tie|cravat)\b/.test(hint)) return "Tie";
-  if (
-    /\b(oxfords?|shoes?|sneakers?|trainers?|loafers?|jordan|new balance)\b/.test(
-      hint,
-    )
-  )
-    return "Shoes";
-  if (/\bboots?\b/.test(hint)) return "Boots";
-  if (/\b(fedora|cap|hat|trilby|beanie|helmet)\b/.test(hint)) return "Hat";
-  if (/\b(shirt|blouse)\b/.test(hint) && !/\bt shirt\b/.test(hint))
-    return "Shirt";
-  if (flared || /\b(dress|gown)\b/.test(hint)) return "Dress";
-  return (
-    ["Boots", "Shoes", "Gloves", "Hat", "Vest", "Belt"].find((k) =>
-      hint.split(" ").includes(k.toLowerCase()),
-    ) ?? "Top"
-  );
+  return garmentKind(name) ?? (flared ? "Dress" : "Top");
 }
 
 export function patternFor(

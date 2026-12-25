@@ -28,6 +28,7 @@ export type Layering = {
 export type Piece = {
   clearance?: number;
   sourceName?: string;
+  pairPossible?: boolean;
   canSeparate?: boolean;
   canUndo?: boolean;
   canRedo?: boolean;
@@ -68,6 +69,7 @@ export type Profile = {
   bones: number;
   arms?: import("./bind-pose").ArmRig | null;
   boneNames: string[];
+  jointPositions?: Record<string, Triple>;
   faces: number;
 };
 export type Card = {

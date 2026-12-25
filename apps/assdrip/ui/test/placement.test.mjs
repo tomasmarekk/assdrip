@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
 import {
+  aroundPivot,
   placementMatrix,
   placementNumber,
   readPivot,
@@ -17,6 +18,24 @@ const initial = {
 };
 const anchor = new T.Vector3(-0.032, 0.64, 0.08);
 const world = placementMatrix(initial);
+test("numeric scale and rotation preserve the same garment pivot as the handles", () => {
+  const pivot = anchor.clone().applyMatrix4(world);
+  const next = {
+    ...initial,
+    degrees: [-90, 0, 0],
+    factors: [1, 0.75, 1],
+    scale: 0.025,
+  };
+  const p = aroundPivot(initial, next, anchor);
+  assert.deepEqual(p.degrees, next.degrees);
+  assert.deepEqual(p.factors, next.factors);
+  assert.equal(p.scale, next.scale);
+  assert.ok(
+    anchor.clone().applyMatrix4(placementMatrix(p)).distanceTo(pivot) < 1e-10,
+  );
+  const moved = { ...p, translation_mm: [0, -20, 0] };
+  assert.deepEqual(aroundPivot(p, moved, anchor), moved);
+});
 function makePivot() {
   const p = new T.Object3D();
   world.decompose(p.position, p.quaternion, p.scale);

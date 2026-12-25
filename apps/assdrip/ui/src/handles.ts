@@ -3,6 +3,7 @@ import { TransformControls } from "three/examples/jsm/controls/TransformControls
 import type { Placement } from "./api";
 import {
   type Mode,
+  aroundPivot,
   placementMatrix,
   validPlacement,
   readPivot,
@@ -199,6 +200,7 @@ export function handles(
   window.addEventListener("blur", blur, { signal: listeners.signal });
   return {
     update,
+    numeric: (p: Placement) => aroundPivot(value, p, anchor),
     dragging: () => active !== undefined,
     dispose() {
       listeners.abort();

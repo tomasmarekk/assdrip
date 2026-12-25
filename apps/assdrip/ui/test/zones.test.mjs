@@ -1,11 +1,17 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
-import { selectionFor, switchZone, dressHem, suggest } from "../src/zones.ts";
+import {
+  selectionFor,
+  switchZone,
+  dressHem,
+  suggest,
+  initialSelection,
+} from "../src/zones.ts";
 test("single shoe targets the wearer's foot while prebuilt pairs keep both", () => {
-  assert.deepEqual([...selectionFor("Shoes", "right")], [-11, -12]);
-  assert.deepEqual([...selectionFor("Boots", "left")], [10, 11, 12]);
-  assert.equal(selectionFor("Shoes", "pair").size, 4);
+  assert.deepEqual([...selectionFor("Footwear", "right")], [-11, -12]);
+  assert.deepEqual([...selectionFor("Footwear", "left")], [11, 12]);
+  assert.equal(selectionFor("Footwear", "pair").size, 4);
   assert.deepEqual(selectionFor("Shirt", "left"), selectionFor("Shirt"));
 });
 test("hem follows lowest selected area and mirror is optional", () => {
@@ -77,7 +83,18 @@ test("outfit pieces select the appropriate fitter, including side-facing formal 
     ["02_Jacket", "Jacket"],
     ["05_Tie", "Tie"],
     ["06_Fedora", "Hat"],
-    ["07_Oxford", "Shoes"],
+    ["07_Oxford", "Footwear"],
+    ["Armor_Boots", "Footwear"],
+    ["Dress_Shoe_Left", "Footwear"],
+    ["Armor_Glove", "Gloves"],
+    ["Hood_Armor", "Hood"],
+    ["Back_Pack", "Backpack"],
+    ["Waistcoat", "Vest"],
+    ["Denim Jeans Skirt", "Skirt"],
+    ["Full_Outfit", "Full body"],
+    ["Ring", "Accessories"],
+    ["Diamond_Necklace", "Accessories"],
+    ["Shoulder Bag", "Accessories"],
     ["04_Trousers", "Pants"],
     ["T-shirt", "Top"],
   ]) {
@@ -110,6 +127,28 @@ test("separate shoes, a pair, and a combined outfit get different starting areas
   );
   assert.equal(setupHint("boot", false, geometry([-1, 0, 1])).side, "right");
   assert.equal(
+    setupHint("T-shirt", false, geometry([-0.5, 0, 0.5])).kind,
+    "Shirt",
+  );
+  const tee = initialSelection("Shirt", "pair", "T-shirt");
+  assert(tee.has(5) && tee.has(-5) && !tee.has(6) && !tee.has(-6));
+  assert.equal(
+    setupHint("Layer 3", false, undefined, "Left_Boot.glb").side,
+    "left",
+  );
+  assert.equal(
+    setupHint("Layer 3", false, undefined, "Left_Boot.glb").kind,
+    "Footwear",
+  );
+  assert.equal(
+    setupHint("gloves", false, geometry([-1, 0, 1]), "", true).side,
+    "pair",
+  );
+  assert.equal(
+    setupHint("gloves", false, geometry([-1, -0.5, 0.5, 1]), "", false).side,
+    "right",
+  );
+  assert.equal(
     setupHint("jeans_w_tank", false, geometry([-1, 0, 1], 4)).kind,
     "Full body",
   );
@@ -118,6 +157,10 @@ test("separate shoes, a pair, and a combined outfit get different starting areas
   assert.equal(defaultAnchor("Glasses", new Set()), "head");
   assert.equal(defaultAnchor("Gloves", new Set([-7])), "hand_r");
   assert.equal(defaultAnchor("Gloves", new Set([-7, 7])), "");
+  assert.equal(
+    defaultAnchor("Footwear", selectionFor("Footwear", "left")),
+    "foot_l",
+  );
 });
 test("manual placement preserves source proportions across units and offsets", () => {
   const m = new T.BufferGeometry();

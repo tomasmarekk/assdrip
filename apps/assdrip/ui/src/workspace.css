@@ -3003,32 +3003,13 @@
   white-space: nowrap;
 }
 
-.rigidChoice {
-  background: var(--background);
-  border: 1px solid var(--border);
-  border-radius: 10px;
+.areaGrid .customizeFit.py-button[data-size="s"] {
+  min-height: 38px;
 }
-.rigidChoice summary {
-  list-style: none;
-  cursor: pointer;
-  height: 36px;
-  padding-inline: 10px;
-  gap: 10px;
-}
-.rigidChoice svg {
-  color: var(--muted);
-}
-.rigidChoice svg:last-child {
-  margin-left: auto;
-  width: 12px;
-}
-.rigidChoice[open] svg:last-child {
-  transform: rotate(180deg);
-}
-.rigidChoice > :is(small, button) {
-  display: block;
+.fitting .attachMode select {
   width: 100%;
-  padding: 6px 10px;
+  min-width: 0;
+  font-size: 13px;
 }
 .fitting .areaSummary {
   display: grid;

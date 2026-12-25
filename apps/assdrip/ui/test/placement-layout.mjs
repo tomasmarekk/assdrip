@@ -22,7 +22,6 @@ export async function checkPlacementScreens({
     await page.locator(".layer").click();
     await page.locator(".fitActions button").first().click();
     if (!piece.fit) {
-      await click("Use Jacket");
       await click("Position & fit");
     }
     await button("Translate").waitFor();
@@ -90,6 +89,12 @@ export async function checkPlacementScreens({
     ".weightSearch": [1124, 441, 296, 52],
     ".fitReview > button": [1124, 505, 296, 32],
   });
+  const search = page.locator(".weightSearch");
+  assert.match(await search.locator("output").innerText(), /Auto .*300 mm/);
+  await search.getByRole("slider").press("ArrowLeft");
+  assert.doesNotMatch(await search.locator("output").innerText(), /Auto/);
+  await click("Use auto");
+  assert.match(await search.locator("output").innerText(), /Auto .*300 mm/);
   await click("Edit placement");
   assert.equal(await axis(2).inputValue(), "-4");
   await click("Preview fit");
@@ -145,6 +150,7 @@ export async function checkPlacementScreens({
   assert.deepEqual(action.placement.translation_mm, [0, 12, -4]);
   assert.equal(action.ease, 8);
   assert.equal(action.pattern.skipCorrection, true);
+  assert.equal(action.autoRange, true);
   assert(!action.placementOnly);
 
   page = await open({
@@ -155,9 +161,11 @@ export async function checkPlacementScreens({
   });
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
-  await click("Use Jacket");
-  await click("Position first");
+  await click("Self-position");
   await axis(0).fill("12");
+  await click("Auto fit");
+  await click("Self-position");
+  assert.equal(await axis(0).inputValue(), "12");
   await click("Preview fit");
   await page.locator(".poseMethod select").selectOption("exact");
   await page.waitForFunction(() => window.stub.lastCut?.cut === "exact");
@@ -219,8 +227,7 @@ export async function checkPlacementScreens({
   });
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
-  await click("Use Jacket");
-  await click("Position first");
+  await click("Self-position");
   await click("Match arm pose");
   await click("Setup options");
   await click("T-pose");

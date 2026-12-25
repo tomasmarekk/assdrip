@@ -55,9 +55,9 @@ try {
     await fits();
     await click("Fit");
     await page.locator(".panelAction").first().click();
-    await page.getByText("Position first", { exact: true }).waitFor();
+    await page.getByText("Self-position", { exact: true }).waitFor();
     await fits();
-    await click("Position first");
+    await click("Self-position");
     for (const mode of ["Translate", "Rotate", "Scale"]) {
       const target = page.getByRole("button", { name: mode, exact: true });
       await target.click();

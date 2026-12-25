@@ -1916,6 +1916,7 @@ function App() {
             }}
             arms={data?.profile?.arms}
             bones={data?.profile?.boneNames ?? []}
+            positions={data?.profile?.jointPositions}
             clipName={item.weighted ? data?.clip?.name : undefined}
             run={run}
             finish={async (a) => {

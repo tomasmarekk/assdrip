@@ -855,7 +855,7 @@ try {
   });
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
-  await button("Position first").waitFor();
+  await button("Self-position").waitFor();
   await measure("10.08", {
     ".fitting .py-progress": [1124, 153, 296, 5],
     ".fitMethod": [1124, 170, 296, 36],

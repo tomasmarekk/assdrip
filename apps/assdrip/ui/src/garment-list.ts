@@ -1,3 +1,5 @@
+import { garmentKind } from "./categories.ts";
+
 export type Card = {
   key: string;
   name: string;
@@ -20,20 +22,14 @@ export const categories = [
 ] as const;
 export type Filter = "All" | "Favorites" | "Archive";
 export function suggestedCategory(name: string) {
-  const text = name.replaceAll("_", " ");
-  if (/\b(dress|gown|sundress)\b/i.test(text)) return "Dresses";
-  if (
-    /\b(sweater|shirt|top|blouse|tshirt|tank|hoodie|jumper|vest)\b/i.test(text)
-  )
-    return "Tops";
-  if (/\b(jacket|blazer|coat|parka|outerwear)\b/i.test(text))
-    return "Outerwear";
-  if (/\b(pants|jeans|trousers|skirt|shorts|leggings)\b/i.test(text))
-    return "Bottoms";
-  if (/\b(shoes?|boots?|sneakers?|sandals?)\b/i.test(text)) return "Footwear";
-  if (/\b(choker|tie|gloves?|scarf|bag|belt|hat|cap)\b/i.test(text))
-    return "Accessories";
-  return "Other";
+  const kind = garmentKind(name);
+  if (!kind || kind === "Full body") return "Other";
+  if (kind === "Dress") return "Dresses";
+  if (kind === "Skirt" || kind === "Pants") return "Bottoms";
+  if (kind === "Jacket") return "Outerwear";
+  if (kind === "Footwear") return kind;
+  if (kind === "Top" || kind === "Shirt" || kind === "Vest") return "Tops";
+  return "Accessories";
 }
 const normalize = (value: string) =>
   value

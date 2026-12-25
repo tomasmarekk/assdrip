@@ -26,7 +26,7 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
       .locator(".areaChoices")
       .getByRole("button", { name: kind, exact: true })
       .click();
-    await click("Use " + kind);
+    await click("Body areas & options");
     await button("Position & fit").waitFor();
   }
   async function screen(id, boxes) {
@@ -73,7 +73,7 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
   await toggle("Under shirt collar");
   assert.equal((await submit("wearAccessory")).accessory.underCollar, false);
   const limbs = { ...title, ".limbPlacement": [482, 36] };
-  await area("Shoes");
+  await area("Footwear");
   await click("Left");
   await toggle("Mirror to other foot");
   await screen("12.03", {
@@ -88,13 +88,87 @@ export async function checkAreaScreens({ open, button, measure, capture }) {
   const shoe = await submit("wearAccessory");
   assert.equal(shoe.accessory.kind, "left");
   assert.equal(shoe.duplicate, true);
-  await area("Boots");
+  await area("Footwear");
   await click("Both");
   await screen("12.04", { ...limbs, ".areaHelp": [530, 40] });
   assert.equal((await submit("wearAccessory")).accessory.kind, "pair");
   await area("Gloves");
   await screen("12.05", { ...limbs, ".areaHelp": [530, 40] });
   assert.equal((await submit("wearAccessory")).accessory.kind, "gloves");
+  for (const [kind, side, expected] of [
+    ["Gloves", "Left", "gloveLeft"],
+    ["Gloves", "Right", "gloveRight"],
+    ["Belt", null, "belt"],
+    ["Hood", null, "hood"],
+  ]) {
+    await area(kind);
+    if (side) await click(side);
+    assert.equal((await submit("wearAccessory")).accessory.kind, expected);
+    assert.equal(
+      await page.evaluate(() => window.stub.preview.accessory.kind),
+      expected,
+    );
+  }
+  const ringProfile = {
+    ...profile,
+    boneNames: [...profile.boneNames, "ring_01_l", "ring_01_r"],
+    jointPositions: {
+      ring_01_l: [0.35, 1, 0],
+      ring_01_r: [-0.35, 1, 0],
+    },
+  };
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Ring" }],
+    profile: ringProfile,
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  assert.equal(
+    await button("Accessories").getAttribute("aria-pressed"),
+    "true",
+  );
+  assert.equal(await button("Boots").count(), 0);
+  assert.equal(await button("Shoes").count(), 0);
+  assert.equal(await page.getByLabel("Attach to").inputValue(), "ring_01_r");
+  await page.getByLabel("Attach to").selectOption("ring_01_l");
+  await click("Position & fit");
+  await button("Translate").waitFor();
+  await click("Attach & wear");
+  await page.waitForFunction(
+    () => window.actions.at(-1)?.type === "attachRigid",
+  );
+  const ring = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(ring.joint, "ring_01_l");
+  assert.equal(ring.placement.translation_mm[0], 350);
+  assert(ring.placement.scale > 0 && ring.placement.scale < 1);
+  assert.equal(
+    await page.evaluate(() => window.calls.includes("dress_preview")),
+    false,
+  );
+  // Moving an existing attachment edits the fitted mesh. Its name must not
+  // trigger a second attachment to a newly suggested joint.
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Ring", fit: true, weighted: true, revision: 4 }],
+    profile: ringProfile,
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  const x = page.locator(".poseControls .axis input").first();
+  await x.fill("3");
+  await x.press("Tab");
+  await click("Apply move");
+  await page.locator(".fitActions").waitFor();
+  const moved = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(moved.type, "adjustFit");
+  assert.equal(moved.revision, 4);
+  assert.deepEqual(moved.placement.translation_mm, [3, 0, 0]);
+  assert.equal(moved.joint, undefined);
   for (const [id, kind, joint] of [
     ["12.06", "Hat", "neck_01"],
     ["12.07", "Glasses", "head"],

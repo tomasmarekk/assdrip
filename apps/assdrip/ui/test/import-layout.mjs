@@ -258,12 +258,12 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await setup.locator(".fitActions button").first().click();
   await setup.locator(".setupFooter button:last-child:enabled").waitFor();
   await measure("10.08", {
-    ".rigidChoice": [1124, 566, 296, 38],
+    ".customizeFit": [1124, 566, 296, 38],
     ".areaHelp": [1124, 616, 296, 40],
     ".setupFooter button:last-child": [1124, 746, 296, 36],
     ".setupFooter button:first-child": [1124, 790, 296, 32],
   });
-  await click("Use Jacket");
+  await click("Body areas & options");
   await button("Position & fit").waitFor();
   await setup.locator(".fitting .py-spinner").waitFor({ state: "detached" });
   await measure("10.09", {
@@ -292,7 +292,7 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await click("Auto");
   await setup.waitForFunction(() => window.stub.lastCut?.turns === 0);
   await click("Change garment type");
-  await click("Use Jacket");
+  await click("Body areas & options");
   await click("Position & fit");
   await button("Preview fit").waitFor();
   await click("Body area");
@@ -350,7 +350,6 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   });
   await jacket.locator(".layer").click();
   await jacket.locator(".fitActions button").first().click();
-  await click("Use Jacket");
   await click("Position & fit");
   await click("Review blocked openings");
   await measure("10.06", {

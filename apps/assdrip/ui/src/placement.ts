@@ -49,6 +49,32 @@ export function placementNumber(n: number, scale = false) {
   return value === 0 ? 0 : value;
 }
 
+// Numeric rotation and scale use the same local pivot as a viewport drag.
+// The stored translation is still measured from the source origin.
+export function aroundPivot(
+  previous: Placement,
+  next: Placement,
+  anchor: T.Vector3,
+) {
+  if (
+    !validPlacement(next) ||
+    next.translation_mm.some((n, i) => n !== previous.translation_mm[i])
+  )
+    return next;
+  const delta = anchor
+    .clone()
+    .applyMatrix4(placementMatrix(previous))
+    .sub(anchor.clone().applyMatrix4(placementMatrix(next)));
+  return {
+    ...next,
+    translation_mm: previous.translation_mm.map((n, i) =>
+      Math.abs(delta.getComponent(i)) < 1e-12
+        ? n
+        : n + 1000 * delta.getComponent(i),
+    ) as Triple,
+  };
+}
+
 // Rust places original points about the world origin. Drag handles instead
 // operate about a point in the garment, even for an off-centre source file.
 export function readPivot(
