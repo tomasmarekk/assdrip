@@ -7,6 +7,7 @@ use glam::DMat3;
 pub(super) mod dropped;
 pub(super) mod ensemble;
 mod ground;
+pub(super) mod hanging;
 mod mixed;
 
 fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {

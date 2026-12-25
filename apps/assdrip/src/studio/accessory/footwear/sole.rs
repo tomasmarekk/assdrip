@@ -223,7 +223,7 @@ pub(in crate::studio::accessory) fn settle(
     }
     fit(&mut alt)?;
     if hits(&alt)? < count {
-        let quality = |p: &[DVec3]| pattern::Quality::sole(&skin, source, p, stop);
+        let quality = |p: &[DVec3]| pattern::Quality::precise(&skin, source, p, stop);
         if quality(out)?.accepts_sole(&quality(&alt)?) {
             out.copy_from_slice(&alt);
         }

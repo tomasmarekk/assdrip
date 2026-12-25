@@ -46,7 +46,7 @@ impl Quality {
         Self::with_stride(skin, mesh, positions, 1, 0.002, stop)
     }
 
-    pub(in crate::studio) fn sole(
+    pub(in crate::studio) fn precise(
         skin: &Surface,
         mesh: &Mesh,
         positions: &[DVec3],
@@ -57,6 +57,14 @@ impl Quality {
 
     pub(in crate::studio) fn trapped(&self) -> bool {
         self.inside > 0
+    }
+
+    fn accepts_cuffs(&self, q: &Self, hits: usize, new_hits: usize) -> bool {
+        new_hits <= hits
+            && q.inside <= self.inside
+            && q.stretch < (self.stretch * 0.9).min(2.)
+            && q.rms <= self.rms + 0.012
+            && q.farthest < 0.16
     }
 
     pub(in crate::studio) fn accepts_collar(&self, q: &Self) -> bool {
@@ -541,11 +549,64 @@ pub(super) fn compare(
             let after = scan(&trial, stop).map_err(author::failure)?.len();
             if current.accepts_shoulders(&q, before, after) {
                 *points = trial;
+                current = q;
+            }
+        }
+        ad_geometry::check(stop).map_err(author::failure)?;
+    }
+    if pattern.cut == Cut::Sleeves && current.stretch > 1.8 {
+        // The extra registration is optional, including on a mesh with
+        // too many overlapping sections. Cancellation still ends the fit.
+        if let Ok(Some(trial)) = cuff_trial(pattern, profile, mesh, gap, stop) {
+            let q = Quality::precise(&skin, mesh, &trial, stop)?;
+            let prior = Quality::precise(&skin, mesh, points, stop)?;
+            let mut scan = skin.track_crossings(mesh);
+            let before = scan(points, stop).map_err(author::failure)?.len();
+            let after = scan(&trial, stop).map_err(author::failure)?.len();
+            if prior.accepts_cuffs(&q, before, after) {
+                *points = trial;
             }
         }
         ad_geometry::check(stop).map_err(author::failure)?;
     }
     Ok(())
+}
+
+fn cuff_trial(
+    pattern: Pattern,
+    profile: &Profile,
+    mesh: &Mesh,
+    gap: f64,
+    stop: &AtomicBool,
+) -> Result<Option<Vec<DVec3>>> {
+    let Some(mut trial) = arms::hanging::fit(profile, mesh, pattern, stop)? else {
+        return Ok(None);
+    };
+    contour::strain::limit(mesh, &mut trial, stop)?;
+    contour::conform(
+        profile,
+        mesh,
+        &mut trial,
+        contour::Target {
+            cut: Some(Cut::Placed),
+            torso: None,
+            locked: &[],
+            gap: gap.max(0.007),
+            pull: 0.18,
+        },
+        stop,
+    )?;
+    let (lo, hi) = profile
+        .body
+        .positions
+        .iter()
+        .map(|q| q.y)
+        .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), y| {
+            (a.min(y), b.max(y))
+        });
+    contour::ease_sleeves(profile, &mut trial, hi - lo, 0.016, stop)?;
+    contour::strain::resolve(&profile.body, mesh, &mut trial, stop)?;
+    Ok(Some(trial))
 }
 
 fn recover(
@@ -606,6 +667,30 @@ fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cleaner_cuff_cannot_trade_shape_for_new_contacts_or_a_floating_panel() {
+        let original = Quality {
+            stretch: 5.,
+            rms: 0.02,
+            farthest: 0.08,
+            inside: 0,
+        };
+        let mut trial = Quality {
+            stretch: 1.5,
+            ..original
+        };
+        assert!(original.accepts_cuffs(&trial, 20, 0));
+        assert!(!original.accepts_cuffs(&trial, 0, 1));
+        trial.inside = 1;
+        assert!(!original.accepts_cuffs(&trial, 20, 0));
+        trial.inside = 0;
+        trial.farthest = 0.25;
+        assert!(!original.accepts_cuffs(&trial, 20, 0));
+        trial.farthest = 0.08;
+        trial.stretch = 3.8;
+        assert!(!original.accepts_cuffs(&trial, 20, 0));
+    }
 
     #[test]
     fn a_thick_vest_needs_two_armholes_and_a_clear_torso() {
