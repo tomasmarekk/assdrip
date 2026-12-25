@@ -1,0 +1,239 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import {
+  bodyContacts,
+  cotton,
+  fabricMotion,
+  skinGuard,
+} from "../src/movement.ts";
+
+const identity = Float32Array.of(
+  1,
+  0,
+  0,
+  0,
+  0,
+  1,
+  0,
+  0,
+  0,
+  0,
+  1,
+  0,
+  0,
+  0,
+  0,
+  1,
+);
+const weights = Float32Array.of(0, 0.6, 1, 0.4);
+const vertex = (x, y, z, id, frozen = 0) => [
+  x,
+  y,
+  z,
+  0,
+  0,
+  1,
+  0,
+  0,
+  0,
+  2,
+  id,
+  frozen,
+];
+
+function swing(fps, tuning = {}) {
+  const points = [],
+    indices = [],
+    mask = [];
+  for (let i = 0; i < 16; ++i) {
+    const a = i * 2;
+    for (let j = 0; j < 2; j++) {
+      points.push(...vertex(0.04 * j, -0.02 * i, 0, a + j));
+      mask.push(i ? 255 : 0);
+    }
+    if (i) indices.push(a - 2, a - 1, a, a, a - 1, a + 1);
+  }
+  const motion = fabricMotion(
+    Float32Array.from(points),
+    weights,
+    Uint8Array.from(mask),
+    Uint32Array.from(indices),
+  );
+  const pose = Float32Array.from([...identity, ...identity]);
+  const samples = [];
+  let peak = 0,
+    residual = 0;
+  for (let i = 0; i <= fps; i++) {
+    const now = i / fps;
+    pose[14] = pose[30] =
+      now < 0.4 ? 0.04 * Math.sin(now * 2.5 * Math.PI) ** 2 : 0;
+    motion.advance(pose, 1 / fps, undefined, undefined, 1, false, {
+      ...cotton,
+      ...tuning,
+    });
+    const z = motion.result.at(-1);
+    assert.ok(motion.result.subarray(0, 6).every((x) => x === 0));
+    peak = Math.max(peak, Math.abs(z));
+    if (now >= 0.6) residual = Math.max(residual, Math.abs(z));
+    if (i % (fps / 5) === 0) samples.push(z);
+  }
+  return { samples, peak, residual };
+}
+
+test("the same pulse at 15–240 fps agrees within 1.5 mm at common times", () => {
+  const { samples } = swing(120);
+  assert.ok(samples[1] < -0.015 && samples[2] > 0.02);
+  for (const rate of [15, 30, 60, 240]) {
+    const actual = swing(rate).samples;
+    for (let i = 0; i < actual.length; i++) {
+      assert.ok(Math.abs(samples[i] - actual[i]) < 0.0015);
+    }
+  }
+});
+
+test("fabric controls change trailing motion, stiffness and settling independently", () => {
+  assert.ok(swing(60, { inertia: 0 }).peak < 1e-6);
+  assert.ok(
+    swing(60, { stiffness: 100 }).peak < 0.6 * swing(60, { stiffness: 0 }).peak,
+  );
+  assert.ok(
+    swing(60, { damping: 100 }).residual <
+      0.25 * swing(60, { damping: 0 }).residual,
+  );
+});
+
+test("a step behind an inset sample still projects toward the outer surface", () => {
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, 0, 0)), weights);
+  const pose = Float32Array.from([...identity, ...identity]);
+  body.poseBody(pose);
+  for (const z of [-0.017, -0.021]) {
+    const tip = Float32Array.of(0, 0, z);
+    body.pushOut(tip, 0);
+    assert.ok(tip[2] > 0.002);
+  }
+});
+
+test("the closer skin wins even when a more distant inset sphere overlaps it", () => {
+  const body = bodyContacts(
+    Float32Array.from([...vertex(0, 0, 0, 0), ...vertex(0, 0, 0.022, 1)]),
+    weights,
+  );
+  const pose = Float32Array.from([...identity, ...identity]);
+  body.poseBody(pose);
+  const tip = Float32Array.of(0, 0.012, 0.006);
+  body.support(tip, 0);
+  assert.ok(Math.abs(tip[2] - 0.007) < 1e-6);
+});
+
+test("the back of a hand cannot pull a clear garment through the palm", () => {
+  const palm = vertex(0, 0, 0.012, 0);
+  palm[5] = -1;
+  const body = bodyContacts(
+    Float32Array.from([...palm, ...vertex(0, 0, 0.034, 1)]),
+    weights,
+  );
+  body.poseBody(Float32Array.from([...identity, ...identity]));
+  const tip = Float32Array.of(0, 0, 0);
+  body.support(tip, 0);
+  assert.equal(tip[2], 0);
+  tip[2] = 0.031;
+  body.support(tip, 0);
+  assert.ok(tip[2] > 0.034);
+});
+
+test("a seek clears a painted panel immediately and preserves the pinned row", () => {
+  const cloth = Float32Array.from([
+    ...vertex(0, 0.05, 0, 0),
+    ...vertex(0.01, 0.05, 0, 1),
+    ...vertex(0, 0, -0.003, 2),
+    ...vertex(0.01, 0, -0.003, 3),
+  ]);
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, 0, 0)), weights);
+  const pose = Float32Array.from([...identity, ...identity]);
+  const motion = fabricMotion(
+    cloth,
+    weights,
+    Uint8Array.of(0, 0, 255, 255),
+    Uint32Array.of(0, 2, 1, 1, 2, 3),
+  );
+  body.poseBody(pose);
+  motion.advance(pose, 0, body);
+  assert.ok(motion.result[8] > 0.003 && motion.result[11] > 0.003);
+  assert.ok(motion.result.subarray(0, 6).every((v) => v === 0));
+  const paused = motion.result.slice();
+  for (let i = 0; i < 10; i++) motion.advance(pose, 1 / 60, body);
+  motion.advance(pose, 0, body);
+  assert.deepEqual(motion.result, paused);
+});
+
+test("skinning preview samples the inside of a long edge, follows spacing and leaves rigid mounts alone", () => {
+  const cloth = Float32Array.from([
+    ...vertex(-0.04, 0, -0.004, 0),
+    ...vertex(0.04, 0, -0.004, 1),
+    ...vertex(0, 0.06, 0, 2, 1),
+    ...vertex(-0.04, 0, -0.004, 0),
+  ]);
+  const indices = Uint32Array.of(0, 1, 2);
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, 0, 0)), weights);
+  const pose = Float32Array.from([...identity, ...identity]);
+  const seed = cloth.slice();
+  const guard = skinGuard(cloth, weights, indices);
+  body.poseBody(pose);
+  guard.advance(pose, body);
+  assert.ok(guard.result[2] + guard.result[5] > 0.008);
+  assert.deepEqual(guard.result.slice(0, 3), guard.result.slice(9));
+  assert.ok(guard.result.slice(6, 9).every((x) => x === 0));
+  assert.deepEqual(cloth, seed);
+  const stack = Float32Array.from(guard.result, (_, i) =>
+    i % 3 === 2 ? 0.024 : 0,
+  );
+  guard.advance(pose, body, stack);
+  assert.ok(guard.result.every((x) => Math.abs(x) < 1e-7));
+  for (let i = 9; i < cloth.length; i += 12) cloth[i] = 1;
+  assert.equal(skinGuard(cloth, Float32Array.of(0, 1), indices), undefined);
+});
+
+test("dense skinning preview spreads a local correction while preserving frozen vertices", () => {
+  const size = 160;
+  const cloth = new Float32Array(size * size * 12);
+  const indices = [];
+  for (let i = 0; i < size * size; i++) {
+    const x = i % size,
+      y = Math.floor(i / size);
+    cloth.set(
+      vertex(x / 1000, y / 1000, -0.003, i, x === 80 && y === 80 ? 1 : 0),
+      i * 12,
+    );
+    if (x && y) indices.push(i - size - 1, i - size, i, i - size - 1, i, i - 1);
+  }
+  const guard = skinGuard(cloth, weights, Uint32Array.from(indices));
+  const body = bodyContacts(
+    Float32Array.from(vertex(0.08, 0.08, 0, 0)),
+    weights,
+  );
+  const pose = Float32Array.from([...identity, ...identity]);
+  body.poseBody(pose);
+  guard.advance(pose, body);
+  const centre = 3 * (80 * size + 80) + 2;
+  assert.equal(guard.result[centre], 0);
+  assert.ok(guard.result[centre + 3] > 0.003);
+  assert.equal(guard.result[2], 0);
+  assert.ok(guard.result.every(Number.isFinite));
+  const outer = guard.result[centre + 3];
+  guard.advance(pose, body, undefined, 0.003);
+  assert.ok(guard.result[centre + 3] < outer);
+});
+
+test("a torso-spanning diagonal cannot pull clear endpoints through the waist", () => {
+  const cloth = Float32Array.from([
+    ...vertex(-0.12, 0, -0.003, 0),
+    ...vertex(0.12, 0, -0.003, 1),
+    ...vertex(0, 0.2, 0, 2),
+  ]);
+  const guard = skinGuard(cloth, weights, Uint32Array.of(0, 1, 2));
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, 0, 0)), weights);
+  const pose = Float32Array.from([...identity, ...identity]);
+  body.poseBody(pose);
+  guard.advance(pose, body);
+  assert.ok(guard.result.every((x) => x === 0));
+});

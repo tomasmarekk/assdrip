@@ -1,6 +1,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { continuesBrush, brushRefresh, quickAction, shortcut, sliderCommand, clipFrame } from "../src/session.ts";
+import {
+  continuesBrush,
+  brushRefresh,
+  quickAction,
+  shortcut,
+  sliderCommand,
+  clipFrame,
+} from "../src/session.ts";
 
 test("Windows letter shortcuts work without a scan code or during layout changes", () => {
   const match = (key, code, isComposing = false) =>
@@ -14,19 +21,35 @@ test("Windows letter shortcuts work without a scan code or during layout changes
 });
 
 test("scrubbing keeps document shortcuts without stealing text edits or slider keys", () => {
-  const key = { ctrlKey: true, altKey: false, key: "s", code: "", isComposing: false };
+  const key = {
+    ctrlKey: true,
+    altKey: false,
+    key: "s",
+    code: "",
+    isComposing: false,
+  };
   const range = { type: "range" };
   for (const letter of ["s", "S", "O", "z", "y"])
     assert.equal(sliderCommand({ ...key, key: letter }, range), true);
-  assert.equal(sliderCommand({ ...key, key: "Unidentified", code: "KeyZ" }, range), true);
+  assert.equal(
+    sliderCommand({ ...key, key: "Unidentified", code: "KeyZ" }, range),
+    true,
+  );
   for (const type of ["number", "text", "search", "textarea"])
     assert.equal(sliderCommand(key, { type }), false);
-  for (const changes of [{ key: "Home" }, { key: "ArrowLeft" }, { ctrlKey: false }, { altKey: true }, { isComposing: true }])
+  for (const changes of [
+    { key: "Home" },
+    { key: "ArrowLeft" },
+    { ctrlKey: false },
+    { altKey: true },
+    { isComposing: true },
+  ])
     assert.equal(sliderCommand({ ...key, ...changes }, range), false);
 });
 
 test("frame entry accepts exact indices only and never wraps to a different pose", () => {
-  for (const n of [0, 170, 202, 847]) assert.equal(clipFrame(String(n), 847), n);
+  for (const n of [0, 170, 202, 847])
+    assert.equal(clipFrame(String(n), 847), n);
   assert.equal(clipFrame("0", 0), 0);
   for (const text of ["", " ", "-1", "3e2", "1.5", "848", "0x12"])
     assert.equal(clipFrame(text, 847), null);
@@ -97,7 +120,14 @@ test("Done reuses the accepted brush surface, Discard restores from Rust", () =>
 });
 
 test("changing gravity after painting keeps the brush group and revision alive", () => {
-  for (const type of ["brush", "fabric", "gravity", "history", "endBrush"]) {
+  for (const type of [
+    "brush",
+    "fabric",
+    "gravity",
+    "setFabricResponse",
+    "history",
+    "endBrush",
+  ]) {
     assert.equal(continuesBrush("tie", { type, id: "tie", revision: 3 }), true);
     assert.equal(
       continuesBrush("tie", { type, id: "shirt", revision: 3 }),
@@ -105,6 +135,7 @@ test("changing gravity after painting keeps the brush group and revision alive",
     );
   }
   assert.equal(quickAction("gravity"), true);
+  assert.equal(quickAction("setFabricResponse"), true);
   for (const type of ["save", "setLayering", "detail", "remove", "open"]) {
     assert.equal(continuesBrush("tie", { type, id: "tie" }), false);
   }

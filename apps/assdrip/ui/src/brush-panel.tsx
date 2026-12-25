@@ -30,6 +30,7 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useState } from "react";
 import { Amount } from "./layering";
+import { FabricSettings } from "./fabric-settings";
 import { shortcut } from "./session";
 import { Dialog, Range, Tool } from "./controls";
 import type { Clip, Piece, Action, Profile } from "./api";
@@ -613,6 +614,9 @@ export function BrushPanel({
             </>
           )}
           {history}
+          {!!item.movement && (
+            <FabricSettings piece={item} enabled={enabled} run={run} />
+          )}
         </div>
         {footer}
       </>
@@ -1168,6 +1172,9 @@ export function BrushPanel({
           </div>
         )}
         {history}
+        {fabric && !pinned && !reviewing && (
+          <FabricSettings piece={item} enabled={enabled} run={run} />
+        )}
         {painting && !more && (
           <details className="paintModes">
             <summary>

@@ -4,7 +4,7 @@ import { detailView } from "./detail";
 import { invoke } from "@tauri-apps/api/core";
 import { LiveFit, contactShader } from "./live-fit";
 import { FabricPreview, samplePose } from "./playback";
-import { bodyContacts, fabricMap } from "./movement";
+import { bodyContacts, fabricMap, skinGuard } from "./movement";
 import { buffer, type Piece, type Clip } from "./api";
 
 function floats(
@@ -27,6 +27,7 @@ export class Pose {
   covered = { value: false };
   separate = { value: true };
   fabric = new FabricPreview();
+  guard = { value: false };
   clip: Clip | null = null;
   constructor(bones: number) {
     this.values = new Float32Array(16 * Math.max(1, bones));
@@ -145,12 +146,13 @@ function skin(
   pose: Pose,
   weights: T.DataTexture,
   body: boolean,
-  secondary = false,
+  secondary: { value: boolean } | undefined,
   highlight?: { value: number },
   live?: LiveFit,
 ) {
   m.customProgramCacheKey = () =>
     (live ? "contact-" : "") +
+    (secondary === pose.guard ? "guard-" : "") +
     (body
       ? m.userData.tiles
         ? "profile-skin-v1"
@@ -168,7 +170,7 @@ function skin(
     shader.uniforms.poses = { value: pose.matrix };
     shader.uniforms.posing = pose.enabled;
     shader.uniforms.separateLayers = pose.separate;
-    if (secondary) shader.uniforms.showFabric = pose.fabric;
+    if (secondary) shader.uniforms.showFabric = secondary;
     shader.vertexShader =
       (secondary
         ? "attribute vec3 extraOffset;\nuniform bool showFabric;\n"
@@ -338,10 +340,15 @@ export async function makeMesh(
   const movement = piece?.movement
     ? fabricMap(verts, new Uint8Array(await buffer("movement:" + id)))
     : null;
-  if (movement)
+  const support = piece?.fit && piece.weighted ? pose.guard : undefined;
+  const secondary = movement ? pose.fabric : support;
+  if (secondary)
     geometry.setAttribute(
       "extraOffset",
-      new T.BufferAttribute(movement.result, 3).setUsage(T.DynamicDrawUsage),
+      new T.BufferAttribute(
+        movement?.result ?? new Float32Array(3 * n),
+        3,
+      ).setUsage(T.DynamicDrawUsage),
     );
   geometry.setAttribute(
     "stackOffset",
@@ -438,7 +445,7 @@ export async function makeMesh(
       pose,
       weights,
       !piece && i === 0,
-      !!movement,
+      secondary,
       piece ? highlight : undefined,
       live,
     );
@@ -458,13 +465,13 @@ export async function makeMesh(
     depthPacking: T.RGBADepthPacking,
     side: T.DoubleSide,
   });
-  skin(depth, pose, weights, false, !!movement, undefined, live);
+  skin(depth, pose, weights, false, secondary, undefined, live);
   mesh.customDepthMaterial = depth;
   const pick = new T.MeshBasicMaterial({
     side: T.DoubleSide,
     toneMapped: false,
   });
-  skin(pick, pose, weights, false, !!movement, undefined, live);
+  skin(pick, pose, weights, false, secondary, undefined, live);
   const contacts = piece ? undefined : bodyContacts(verts, table);
   let bytes =
     (groom?.bytes ?? 0) +
@@ -473,7 +480,7 @@ export async function makeMesh(
     (plan ? plan.byteLength + indices.byteLength : 0) +
     12 * n +
     table.byteLength +
-    (movement?.bytes ?? 0);
+    (movement?.bytes ?? (support ? 12 * n : 0));
   for (const t of textures.values())
     bytes += Math.ceil(((t.image.data?.byteLength ?? 0) * 4) / 3);
   return {
@@ -488,6 +495,15 @@ export async function makeMesh(
     verts,
     boneNames,
     movement,
+    guard: null as ReturnType<typeof skinGuard> | null,
+    prepareGuard() {
+      if (this.movement || !support) return;
+      if (this.guard !== null) return this.guard;
+      const buffer = geometry.getAttribute("extraOffset").array as Float32Array;
+      this.guard = skinGuard(verts, table, detail.originalIndices(), buffer);
+      if (this.guard) this.bytes += this.guard.bytes - buffer.byteLength;
+      return this.guard;
+    },
     prepareFabric() {
       const map = this.movement;
       if (!map || map.current) return map?.current;
@@ -525,13 +541,16 @@ export async function makeMesh(
             pose,
             weights,
             false,
-            !!next,
+            next ? pose.fabric : support,
             m === depth || m === pick ? undefined : highlight,
             live,
           );
           m.needsUpdate = true;
         }
       }
+      if (this.guard)
+        this.bytes -= this.guard.bytes - this.guard.result.byteLength;
+      this.guard = null;
       this.movement = next;
       this.bytes +=
         (next?.bytes ?? offset?.array.byteLength ?? 0) -

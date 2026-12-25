@@ -45,6 +45,7 @@ export type Piece = {
   movement?: number;
   faces: number;
   gravity?: number;
+  response?: import("./movement").FabricResponse;
   detail?: number;
   placement: Placement;
   warnings: string[];

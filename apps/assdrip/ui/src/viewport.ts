@@ -15,6 +15,7 @@ import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
+import { layerClearance, layerGuard } from "./layer-guard";
 import {
   previewLayers,
   spacingKey,
@@ -271,10 +272,18 @@ export class Viewport {
   private separate = true;
   onLayerProblem?: (problem: string) => void;
   onSpacing?: (pending: boolean) => void;
+  private updateSeparation() {
+    // Both painting and scan markers address the original fitted mesh.
+    // A spacing change during review takes effect when the marker closes.
+    this.pose.separate.value =
+      this.separate && !this.exitBrush && !this.removeMark;
+  }
   layering(enabled: boolean) {
     this.barriers.clear();
     this.separate = enabled;
-    this.pose.separate.value = enabled && !this.exitBrush;
+    this.updateSeparation();
+    if (!this.time.reference && !this.time.playing && !this.removeMark)
+      this.animateFabric(0);
     this.draw = true;
   }
   private synced: Piece[] = [];
@@ -708,6 +717,14 @@ export class Viewport {
     // Brush editing shows unspaced sources. Resolve the accepted group
     // once on exit instead of queuing an invisible solve on every stroke.
     if (!state.brushing) this.stack(state.pieces, ready);
+    if (
+      !this.time.reference &&
+      !this.time.playing &&
+      !this.removeMark &&
+      !this.pose.fabric.value &&
+      this.bodySupport
+    )
+      this.animateFabric(0);
     if (changed || initial) this.frame();
     this.draw = true;
   }
@@ -1151,6 +1168,7 @@ export class Viewport {
     if (!this.removeMark) return;
     this.removeMark();
     this.removeMark = undefined;
+    this.updateSeparation();
     this.reviewFrame = undefined;
     this.markerPoint = undefined;
     this.pin.hidden = true;
@@ -1183,6 +1201,7 @@ export class Viewport {
     );
     if (!info) return false;
     this.removeMark = marker(this.scene, info, true);
+    this.updateSeparation();
     this.markerPoint = info.center.clone();
     this.pin.querySelector("span > span")!.textContent = label;
     if (!reference) return true;
@@ -1244,7 +1263,7 @@ export class Viewport {
         if (mesh)
           mesh.visible = this.synced.some((v) => v.id === p.id && v.visible);
       }
-      this.pose.separate.value = this.separate;
+      this.updateSeparation();
       cleanup();
       detail?.edit(false);
       this.draw = true;
@@ -1254,11 +1273,12 @@ export class Viewport {
       this.previewBrush();
       preview();
     };
-    this.pose.separate.value = false;
+    this.updateSeparation();
     return restore;
   }
   private fabricCurrent = false;
   resetFabric() {
+    this.barriers.clear();
     this.pose.fabric.reset();
     this.fabricCurrent = false;
     if (this.time.fabric) {
@@ -1271,32 +1291,48 @@ export class Viewport {
   // while disabled, start at this frame without replaying old momentum.
   toggleFabric() {
     if (!this.pose.clip) return;
+    this.barriers.clear();
     if (!this.time.reference) this.clearMark();
     this.time.fabric = this.pose.fabric.toggle();
-    if (this.time.fabric && !this.fabricCurrent && !this.time.reference)
-      this.animateFabric(0);
+    // Unpainted shells may have received motion from a painted lining.
+    // Recompute their contacts even when reusing the paused simulation.
+    if (!this.time.reference) this.animateFabric(0, true, this.fabricCurrent);
     this.draw = true;
     this.onTick({ ...this.time });
   }
   private barriers = new Map<string, ((pose: Float32Array) => void)[]>();
-  private animateFabric(dt: number, preview = true) {
-    if (!this.pose.fabric.value) {
-      this.fabricCurrent = false;
+  bodySupport = true;
+  setBodySupport(active: boolean) {
+    this.bodySupport = active;
+    this.barriers.clear();
+    if (!this.time.reference && !this.removeMark) this.animateFabric(0);
+    this.draw = true;
+    this.onTick({ ...this.time });
+  }
+  private animateFabric(dt: number, preview = true, reusePaused = false) {
+    const body = this.layers.get("body")?.contacts;
+    const guardActive = preview && !!body && this.bodySupport;
+    this.pose.guard.value = guardActive;
+    const simulate = this.pose.fabric.value;
+    if (!simulate && !guardActive) {
+      if (!reusePaused) this.fabricCurrent = false;
       return;
     }
     if (!this.fabricCurrent) dt = 0;
-    this.fabricCurrent = preview;
-    const body = this.layers.get("body")?.contacts;
+    if (!reusePaused) this.fabricCurrent = preview && simulate;
     let prepared = false;
     const below: FabricLayer[] = [];
     for (const piece of this.synced) {
       const layer = this.layers.get(piece.id);
       if (!layer) continue;
       const { mesh } = layer;
-      const movement =
-        preview && mesh.visible
+      const movement = !simulate
+        ? undefined
+        : preview && mesh.visible && !reusePaused
           ? layer.prepareFabric()
           : layer.movement?.current;
+      const guard =
+        guardActive && mesh.visible ? layer.prepareGuard() : undefined;
       const contacts =
         preview &&
         this.pose.separate.value &&
@@ -1306,13 +1342,50 @@ export class Viewport {
         piece.layering?.enabled !== false;
       const obstacle: FabricLayer = {
         verts: layer.verts,
+        indices: layer.detail.originalIndices(),
         table: layer.table,
         bones: layer.boneNames,
         stack: mesh.geometry.getAttribute("stackOffset").array,
-        movement: movement ?? undefined,
+        movement: movement ?? guard,
         thickness: piece.layering?.thicknessMm ?? 3,
       };
-      if (!movement || (!mesh.visible && dt > 0)) {
+      if (guard && body) {
+        if (!prepared) body.poseBody(this.pose.values);
+        prepared = true;
+        // Keep the larger motion reserve on the outside of an outfit.
+        // Lifting the lining by the same amount can pierce a close jacket.
+        const inner =
+          contacts &&
+          piece.layering?.pushOut !== false &&
+          this.synced
+            .slice(this.synced.indexOf(piece) + 1)
+            .some(
+              (upper) =>
+                upper.visible &&
+                upper.fit &&
+                upper.weighted &&
+                upper.layering?.enabled !== false &&
+                upper.layering?.outward !== 0 &&
+                this.layers.get(upper.id)?.mesh.visible,
+            );
+        guard.advance(
+          this.pose.values,
+          body,
+          this.pose.separate.value ? obstacle.stack : undefined,
+          layerClearance(inner, contacts && below.length > 0),
+        );
+        if (contacts && piece.layering?.outward !== 0 && below.length) {
+          let barriers = this.barriers.get(piece.id);
+          if (!barriers) {
+            const protect = layerGuard(obstacle, below);
+            barriers = protect ? [protect] : [];
+            this.barriers.set(piece.id, barriers);
+          }
+          for (const protect of barriers) protect(this.pose.values);
+        }
+        mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
+      }
+      if (reusePaused || !movement || (!mesh.visible && dt > 0)) {
         if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
         continue;
       }
@@ -1342,9 +1415,9 @@ export class Viewport {
               obstacle,
               {
                 verts: upper.verts,
+                indices: upper.detail.originalIndices(),
                 table: upper.table,
                 stack: upper.mesh.geometry.getAttribute("stackOffset").array,
-                movement: upper.movement ?? undefined,
                 thickness: next.layering?.thicknessMm ?? 3,
               },
               true,
@@ -1354,8 +1427,7 @@ export class Viewport {
           this.barriers.set(piece.id, barriers);
         }
       }
-      if (!preview || (dt <= 0 && (!movement.draped || !mesh.visible)))
-        movement.reset();
+      if (!preview || !mesh.visible) movement.reset();
       else {
         if (!prepared) body?.poseBody(this.pose.values);
         prepared = true;
@@ -1368,6 +1440,7 @@ export class Viewport {
             : undefined,
           (piece.gravity ?? 100) / 100,
           !!barriers?.length,
+          piece.response,
         );
       }
       if (barriers?.length) {
@@ -1392,7 +1465,7 @@ export class Viewport {
     // A diagnostic marker must refer to the unmodified bone pose. Resume
     // the selected display on the next normal seek or playback.
     this.time.fabric = this.pose.fabric.showPose(!preview && n !== null);
-    this.animateFabric(0, n !== null);
+    this.animateFabric(0, preview && n !== null);
     this.draw = true;
     this.onTick({ ...this.time });
   }

@@ -38,7 +38,14 @@ export function clipFrame(text: string, last: number) {
 export function continuesBrush(active: string, action: Action) {
   return (
     action.id === active &&
-    ["brush", "fabric", "gravity", "history", "endBrush"].includes(action.type)
+    [
+      "brush",
+      "fabric",
+      "gravity",
+      "setFabricResponse",
+      "history",
+      "endBrush",
+    ].includes(action.type)
   );
 }
 
@@ -80,6 +87,7 @@ export function quickAction(type: string) {
     "beginBrush",
     "endBrush",
     "gravity",
+    "setFabricResponse",
     "reorder",
     "show",
     "moveLayer",

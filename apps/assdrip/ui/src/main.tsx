@@ -654,6 +654,7 @@ function App() {
         current,
         action.type === "setMaterials" ||
           action.type === "setLayering" ||
+          action.type === "setFabricResponse" ||
           action.type === "gravity"
           ? {
               id: String(action.id),

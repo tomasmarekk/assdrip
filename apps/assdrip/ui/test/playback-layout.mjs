@@ -116,6 +116,46 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
       (a) => a.type === "gravity" && a.value === 101 && a.id === "piece-0",
     ),
   );
+  const settings = page.locator(".playbackControls .fabricSettings");
+  assert.match(
+    await settings.locator(".py-select-trigger").innerText(),
+    /Cotton/,
+  );
+  await settings.locator(".py-select-trigger").click();
+  await page.getByRole("option", { name: /Silk/ }).click();
+  await page.waitForFunction(() =>
+    window.actions.some(
+      (a) =>
+        a.type === "setFabricResponse" &&
+        a.id === "piece-0" &&
+        a.settings.stiffness === 16 &&
+        a.settings.damping === 22 &&
+        a.settings.inertia === 96,
+    ),
+  );
+  await settings.getByText("Tune movement").click();
+  const damping = settings.getByRole("slider", { name: "Damping" });
+  await settings
+    .locator(".py-select-trigger")
+    .filter({ hasText: /Silk/ })
+    .waitFor();
+  assert.equal(Number(await damping.inputValue()), 22);
+  await damping.press("ArrowRight");
+  await settings
+    .locator(".py-select-trigger")
+    .filter({ hasText: /Custom/ })
+    .waitFor();
+  const updates = await page.evaluate(() =>
+    window.actions.filter((a) => a.type === "setFabricResponse"),
+  );
+  assert.equal(updates.length, 2);
+  assert.equal(updates[1].revision, updates[0].revision + 1);
+  assert.deepEqual(updates[1].settings, {
+    stiffness: 16,
+    damping: 23,
+    inertia: 96,
+  });
+  assert.equal(Number(await damping.inputValue()), 23);
   await side("Back to inspector").click();
   await page.locator(".fitActions").waitFor();
   assert(await timeline("Pause").isVisible());

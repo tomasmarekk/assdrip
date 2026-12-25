@@ -227,6 +227,13 @@ export function installBridge(scenario) {
                 Object.assign(piece.materials[index], finish);
             piece.revision++;
           }
+          if (args.action.type === "setFabricResponse") {
+            const piece = state.pieces.find((p) => p.id === args.action.id);
+            if (piece.revision !== args.action.revision)
+              throw Error("Stale fabric settings");
+            piece.response = args.action.settings;
+            piece.revision++;
+          }
           if (args.action.type === "detail") {
             const piece = state.pieces.find((p) => p.id === args.action.id);
             piece.detail = args.action.value;

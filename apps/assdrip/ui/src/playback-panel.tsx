@@ -14,6 +14,7 @@ import { Badge, Button, Input, Select, Switch } from "@assdrip/ui";
 import type { Action, Clip, Piece } from "./api";
 import type { Viewport } from "./viewport";
 import { Amount } from "./layering";
+import { FabricSettings } from "./fabric-settings";
 import { PanelAction, PanelHeading } from "./panels";
 import { Tool } from "./controls";
 import { Property } from "./wardrobe-dialogs";
@@ -283,6 +284,24 @@ export function PlaybackPanel({
                 </p>
               </>
             )}
+          </>
+        )}
+        {fabric && layer && !invalid && (
+          <FabricSettings piece={layer} enabled={enabled} run={run} />
+        )}
+        {layer?.fit && layer.weighted && !fabric && !invalid && (
+          <>
+            <Switch
+              isSelected={view.bodySupport}
+              isDisabled={!enabled}
+              onChange={(active) => view.setBodySupport(active)}
+            >
+              Preview contact correction
+            </Switch>
+            <small>
+              Helps unpainted clothing clear the body and inner layers. Turn off
+              to inspect bone motion. Scans and export use the saved mesh.
+            </small>
           </>
         )}
       </div>

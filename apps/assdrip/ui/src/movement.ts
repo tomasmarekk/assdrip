@@ -1,9 +1,22 @@
 import { skirtContacts, skirtSupport } from "./drape.ts";
 import { panelPairs } from "./lining.ts";
+import { panelContacts, projectContact } from "./panel-contact.ts";
+import { Triangle, Vector3 } from "three";
+
+export type FabricResponse = {
+  stiffness: number;
+  damping: number;
+  inertia: number;
+};
+export const cotton: FabricResponse = {
+  stiffness: 50,
+  damping: 50,
+  inertia: 100,
+};
 
 // The same joint palette and vertex layout as the vertex shader. Skin only
 // moving particles, their fixed neighbours and the body's contact samples.
-function skinPoint(
+export function skinPoint(
   verts: Float32Array,
   table: Float32Array,
   pose: Float32Array,
@@ -46,15 +59,17 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   const seen = new Set<number>();
   for (let i = 0; i < verts.length; i += 12) {
     const k = cell(
-      verts[i] / 0.016,
-      verts[i + 1] / 0.016,
-      verts[i + 2] / 0.016,
+      verts[i] / 0.013,
+      verts[i + 1] / 0.013,
+      verts[i + 2] / 0.013,
     );
     if (seen.has(k)) continue;
     seen.add(k);
     samples.push(i / 12);
   }
   const centers = new Float32Array(samples.length * 3);
+  const surface = new Float32Array(centers.length);
+  const normals = new Float32Array(centers.length);
   // With a 17 mm inset these spheres cover an 18 mm radius at the skin
   // plane, spanning gaps between samples without lifting cloth over 8 mm.
   const radius = 0.025,
@@ -81,6 +96,14 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     for (let i = 0; i < samples.length; i++) {
       const p = 3 * i;
       skinPoint(verts, table, pose, samples[i], centers, p, radius - 0.008);
+      skinPoint(verts, table, pose, samples[i], surface, p);
+      const x = surface[p] - centers[p],
+        y = surface[p + 1] - centers[p + 1],
+        z = surface[p + 2] - centers[p + 2];
+      const inverse = 1 / Math.max(1e-8, Math.sqrt(x * x + y * y + z * z));
+      normals[p] = x * inverse;
+      normals[p + 1] = y * inverse;
+      normals[p + 2] = z * inverse;
       const base = cell(
         centers[p] / width - 0.5,
         centers[p + 1] / width - 0.5,
@@ -116,17 +139,120 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         nearest = j;
       }
     }
-    if (nearest < 0 || best < 1e-14) return;
+    if (nearest < 0) return;
+    const projection =
+      (x - centers[nearest]) * normals[nearest] +
+      (y - centers[nearest + 1]) * normals[nearest + 1] +
+      (z - centers[nearest + 2]) * normals[nearest + 2];
+    // A fast step can carry cloth behind an inset sample. Radial
+    // projection there would drive it further into the body or sideways.
+    if (projection <= 0) {
+      const lift = Math.min(0.026, radius - projection);
+      for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
+      return;
+    }
     const gain = radius / Math.sqrt(best) - 1;
     for (let j = 0; j < 3; j++)
       world[p + j] += (world[p + j] - centers[nearest + j]) * gain;
   }
+  // An inset sphere on the far side of a thin hand can reach through
+  // the palm. Query again at the proposed exit, where both sides are
+  // represented. Reject the exit if a closer opposing surface already
+  // has at least 6 mm of free space on the garment side.
+  function blockedExit(
+    nearest: number,
+    best: number,
+    x: number,
+    y: number,
+    z: number,
+  ) {
+    const u = surface[nearest],
+      v = surface[nearest + 1],
+      w = surface[nearest + 2];
+    for (
+      let link = buckets[slot(cell(u / width, v / width, w / width))];
+      link >= 0;
+      link = next[link]
+    ) {
+      const j = (link >> 3) * 3;
+      if (
+        Math.abs(u - centers[j]) > radius ||
+        Math.abs(v - centers[j + 1]) > radius ||
+        Math.abs(w - centers[j + 2]) > radius
+      )
+        continue;
+      const a = surface[j] - x,
+        b = surface[j + 1] - y,
+        c = surface[j + 2] - z;
+      if (a * a + b * b + c * c >= best) continue;
+      const alignment =
+        normals[j] * normals[nearest] +
+        normals[j + 1] * normals[nearest + 1] +
+        normals[j + 2] * normals[nearest + 2];
+      const depth = a * normals[j] + b * normals[j + 1] + c * normals[j + 2];
+      if (alignment < -0.7 && depth < -0.006) return true;
+    }
+    return false;
+  }
+  // The skinned preview needs a much smaller correction than a freely
+  // moving particle. Test against the nearest *surface*, not the inset
+  // sphere centre. At narrow joints the two may be on opposite limbs.
+  function support(world: Float32Array, p: number, clearance = 0.007) {
+    const x = world[p],
+      y = world[p + 1],
+      z = world[p + 2];
+    let best = 0.042 ** 2,
+      nearest = -1;
+    for (
+      let link = buckets[slot(cell(x / width, y / width, z / width))];
+      link >= 0;
+      link = next[link]
+    ) {
+      const j = (link >> 3) * 3;
+      const dx = x - centers[j],
+        dy = y - centers[j + 1],
+        dz = z - centers[j + 2];
+      // Include the corners of the broad-phase box. At a shoulder the
+      // nearest skin can be outside an inset sphere but still closer
+      // than the opposite side of the arm. Reject aliased buckets.
+      if (
+        Math.abs(dx) > radius ||
+        Math.abs(dy) > radius ||
+        Math.abs(dz) > radius
+      )
+        continue;
+      const a = x - surface[j],
+        b = y - surface[j + 1],
+        c = z - surface[j + 2];
+      const sq = a * a + b * b + c * c;
+      if (sq < best) {
+        nearest = j;
+        best = sq;
+      }
+    }
+    if (nearest < 0) return;
+    const depth =
+      (surface[nearest] - x) * normals[nearest] +
+      (surface[nearest + 1] - y) * normals[nearest + 1] +
+      (surface[nearest + 2] - z) * normals[nearest + 2];
+    if (depth > 0.008 && blockedExit(nearest, best, x, y, z)) return;
+    const lift = Math.min(
+      depth + clearance,
+      0.032,
+      3 * (0.042 - Math.sqrt(best)),
+    );
+    if (lift <= 0) return;
+    for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
+  }
   return {
     poseBody,
     pushOut,
+    support,
     envelope,
     bytes:
       centers.byteLength +
+      surface.byteLength +
+      normals.byteLength +
       next.byteLength +
       buckets.byteLength +
       samples.length * 8 +
@@ -210,7 +336,21 @@ function fabricLinks(
   return { pairs: new Float32Array(pairs), joins: new Uint32Array(joins) };
 }
 
-function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
+// Mass shares in pairs sum to the original per-link stiffness. Dynamic
+// steps use XPBD compliance, scaled by the squared time step, with a fresh
+// multiplier per constraint and substep. Keep separate geometric limits
+// for contact projection and direct seeks that have no elapsed time.
+type Compliance = {
+  lambda: Float32Array;
+  stretch: number;
+  bend: number;
+};
+function solveLinks(
+  pairs: Float32Array,
+  world: Float32Array,
+  stretch = 0,
+  elastic?: Compliance,
+) {
   for (let i = 0; i < pairs.length; i += 5) {
     const a = pairs[i] | 0,
       b = pairs[i + 1] | 0;
@@ -221,9 +361,20 @@ function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
     if (length < 1e-8) continue;
     const rest = pairs[i + 2];
     if (stretch && length <= stretch * rest) continue;
-    const relative = 1 - ((stretch || 1) * rest) / length;
-    const u = pairs[i + 3] * relative,
-      v = pairs[i + 4] * relative;
+    const wa = pairs[i + 3],
+      wb = pairs[i + 4];
+    let relative = 1 - ((stretch || 1) * rest) / length;
+    if (elastic) {
+      const total = wa + wb;
+      const alpha =
+        total < 0.5 ? elastic.bend : total < 0.99 ? elastic.stretch : 0;
+      const j = i / 5;
+      const delta = (rest - length - alpha * elastic.lambda[j]) / (1 + alpha);
+      elastic.lambda[j] += delta;
+      relative = -delta / (length * total);
+    }
+    const u = wa * relative,
+      v = wb * relative;
     world[a] -= u * x;
     world[a + 1] -= u * y;
     world[a + 2] -= u * z;
@@ -238,17 +389,17 @@ function solveLinks(pairs: Float32Array, world: Float32Array, stretch = 0) {
 // A quadratic B-spline keeps the displacement gradient continuous as a
 // wide hem bends over a thigh. Use the smaller linear stencil for strips
 // and very large selections to limit working memory.
-function materialGrid(
+export function materialGrid(
   verts: Float32Array,
   rep: Int32Array,
   particles: Int32Array,
   render?: Int32Array,
   quadratic = false,
+  pitch = quadratic ? 0.046 : render ? 0.049 : 0.027,
 ) {
   const keys = new Map<number, number>();
   const sums: number[] = [];
   const width = quadratic ? 27 : render ? 8 : 4;
-  const pitch = quadratic ? 0.046 : render ? 0.049 : 0.027;
   const step = [1048576, 1024, 1];
   function stencil(points: Int32Array, gather: boolean) {
     const nodes = new Int32Array(width * points.length);
@@ -364,6 +515,191 @@ function materialGrid(
       input.nodes.byteLength * 3 +
       (render ? output.nodes.byteLength * 2 : 0) +
       data.byteLength,
+  };
+}
+
+// Correct small skinning errors without deforming rigid attachments,
+// frozen points or UV seams. The preview offset is separate from LBS.
+export function skinGuard(
+  verts: Float32Array,
+  table: Float32Array,
+  indices: Uint32Array,
+  result: Float32Array = new Float32Array(verts.length / 4),
+) {
+  let count = 0,
+    flexible = false;
+  for (let k = 0; k < verts.length; k += 12) {
+    count = Math.max(count, verts[k + 10] + 1);
+    if (verts[k + 9] > 1) flexible = true;
+  }
+  if (!flexible) return;
+  const rep = new Int32Array(count).fill(-1);
+  const points: number[] = [];
+  for (let k = 0; k < verts.length; k += 12) {
+    const id = verts[k + 10];
+    if (rep[id] >= 0) continue;
+    rep[id] = k / 12;
+    points.push(3 * id);
+  }
+  if (!points.length) return;
+  const render = Int32Array.from(points);
+  const offsets = new Float32Array(3 * count);
+  const smooth = new Float32Array(3 * count);
+  const posePoints = new Float32Array(3 * count);
+  const free = new Uint8Array(count);
+  for (const p of render) {
+    const k = rep[p / 3] * 12;
+    // 88/255 of the layer solver's 105 mm budget covers the 32 mm
+    // projection plus the contact margin from the neighbouring samples.
+    if (!verts[k + 11] && verts[k + 9]) free[p / 3] = 88;
+  }
+  // Keep the full render mesh. On large scans integrate a sparse
+  // displacement field, including both ends of every long edge.
+  const dense = render.length > 24000;
+  const samples = new Set<number>();
+  if (dense) {
+    const cells = new Set<number>();
+    for (const p of render) {
+      const k = rep[p / 3] * 12;
+      const key =
+        Math.floor(verts[k] / 0.009) * 1048576 +
+        Math.floor(verts[k + 1] / 0.009) * 1024 +
+        Math.floor(verts[k + 2] / 0.009);
+      if (cells.has(key)) continue;
+      cells.add(key);
+      samples.add(p);
+    }
+  }
+  // On sparse scans a whole edge can cut through a thigh while both ends
+  // remain clear. Cache unique spans once in the fitted material space.
+  const spans: number[] = [],
+    short: number[] = [];
+  const visited = new Set<number>();
+  for (let k = 0; k < indices.length; k++) {
+    const a = indices[k] * 12,
+      b = indices[k % 3 === 2 ? k - 2 : k + 1] * 12;
+    const u = verts[a + 10],
+      v = verts[b + 10];
+    if (!free[u] && !free[v]) continue;
+    const lengthSq =
+      (verts[a] - verts[b]) ** 2 +
+      (verts[a + 1] - verts[b + 1]) ** 2 +
+      (verts[a + 2] - verts[b + 2]) ** 2;
+    // A diagonal through the entire pelvis cannot be wrapped around
+    // both sides by moving only its ends. Keep the vertex contacts but
+    // don't lever the waistband inward from a distant midpoint.
+    if (lengthSq > 0.18 ** 2) continue;
+    if (dense && lengthSq < 0.024 ** 2) continue;
+    const key = Math.min(u, v) * count + Math.max(u, v);
+    if (visited.has(key)) continue;
+    visited.add(key);
+    if (lengthSq < 0.024 ** 2)
+      short.push(3 * u, 3 * v, 0.5 * Math.sqrt(lengthSq));
+    else {
+      spans.push(
+        3 * u,
+        3 * v,
+        Math.min(7, Math.ceil(Math.sqrt(lengthSq) / 0.024)),
+      );
+      if (dense) {
+        samples.add(3 * u);
+        samples.add(3 * v);
+      }
+    }
+  }
+  const particles = dense ? Int32Array.from(samples) : render;
+  const grid = dense
+    ? materialGrid(verts, rep, particles, render, false, 0.019)
+    : materialGrid(verts, rep, particles);
+  const edges = Int32Array.from(spans);
+  const nearby = Float32Array.from(short);
+  const mid = new Float32Array(3);
+  function advance(
+    pose: Float32Array,
+    body: ReturnType<typeof bodyContacts>,
+    stack?: ArrayLike<number>,
+    clearance = 0.007,
+  ) {
+    for (const p of particles) {
+      skinPoint(verts, table, pose, rep[p / 3], posePoints, p, 0, stack);
+    }
+    offsets.set(posePoints);
+    for (const p of particles) {
+      if (free[p / 3]) body.support(offsets, p, clearance);
+    }
+    for (let e = 0; e < edges.length; e += 3) {
+      const u = edges[e],
+        v = edges[e + 1],
+        steps = edges[e + 2];
+      for (let step = 1; step < steps; step++) {
+        const a = step / steps,
+          b = 1 - a;
+        for (let j = 0; j < 3; j++)
+          mid[j] = a * offsets[u + j] + b * offsets[v + j];
+        body.support(mid, 0, clearance);
+        for (let j = 0; j < 3; j++) {
+          const d =
+            (mid[j] - (a * offsets[u + j] + b * offsets[v + j])) /
+            (a * a + b * b);
+          if (free[u / 3]) offsets[u + j] += d * a;
+          if (free[v / 3]) offsets[v + j] += d * b;
+        }
+      }
+    }
+    for (const p of particles) {
+      offsets[p] -= posePoints[p];
+      offsets[p + 1] -= posePoints[p + 1];
+      offsets[p + 2] -= posePoints[p + 2];
+      const sq = offsets[p] ** 2 + offsets[p + 1] ** 2 + offsets[p + 2] ** 2;
+      if (sq > 0.032 ** 2)
+        for (let j = 0; j < 3; j++) offsets[p + j] *= 0.032 / Math.sqrt(sq);
+    }
+    grid.smooth(offsets, smooth);
+    // Keep fine buttons and seams from tearing when adjacent points
+    // straddle the contact boundary. Never relax a frozen endpoint.
+    for (let k = 0; k < nearby.length; k += 3) {
+      const u = nearby[k],
+        v = nearby[k + 1],
+        limit = nearby[k + 2];
+      const sq =
+        (offsets[u] - offsets[v]) ** 2 +
+        (offsets[u + 1] - offsets[v + 1]) ** 2 +
+        (offsets[u + 2] - offsets[v + 2]) ** 2;
+      if (sq <= limit * limit) continue;
+      const factor =
+        (1 - limit / Math.sqrt(sq)) / (free[u / 3] && free[v / 3] ? 2 : 1);
+      for (let j = 0; j < 3; j++) {
+        const delta = (offsets[v + j] - offsets[u + j]) * factor;
+        if (free[u / 3]) offsets[u + j] += delta;
+        if (free[v / 3]) offsets[v + j] -= delta;
+      }
+    }
+    for (let k = 0; k < verts.length; k += 12) {
+      const p = 3 * verts[k + 10];
+      for (let j = 0; j < 3; j++)
+        result[k / 4 + j] = free[p / 3]
+          ? dense
+            ? 1.13 * smooth[p + j]
+            : 0.63 * offsets[p + j] + 0.5 * smooth[p + j]
+          : 0;
+    }
+  }
+  return {
+    advance,
+    result,
+    mask: free,
+    bytes:
+      result.byteLength +
+      rep.byteLength +
+      particles.byteLength +
+      (dense ? render.byteLength : 0) +
+      posePoints.byteLength +
+      edges.byteLength +
+      nearby.byteLength +
+      free.byteLength +
+      grid.bytes +
+      offsets.byteLength +
+      smooth.byteLength,
   };
 }
 
@@ -581,6 +917,11 @@ export function fabricMotion(
     involved.add(pairs[i + 1]);
   }
   const particles = Int32Array.from(involved);
+  const compliance = {
+    lambda: new Float32Array(pairs.length / 5),
+    stretch: 0,
+    bend: 0,
+  };
   const grid = pairs.length ? materialGrid(verts, rep, particles) : null;
   const hanging = proxy
     ? proxy.hanging
@@ -630,6 +971,7 @@ export function fabricMotion(
     // With pending layer contacts only the collision samples are read.
     // settleContacts publishes every render corner after the last barrier.
     contactsPending = false,
+    response: FabricResponse = cotton,
   ) {
     if (!(seconds > 0 && seconds <= 0.1)) reset();
     for (const p of particles)
@@ -656,47 +998,61 @@ export function fabricMotion(
         for (let j = p; j < p + 3; j++)
           skirt.shift[j] = target[j] - skirt.shift[j];
     }
-    if (!initialized) {
+    const seek = !initialized;
+    if (seek) {
       anchor.set(target);
       initialized = true;
       if (skirt) publish(skirt.shift);
-      return;
+      if (skirt || !body || !grid) return;
     }
     // Bound catch-up work on dense scans. A slow frame must not cause
     // progressively more substeps until the preview continually resets.
     const dense = pairs.length > 300_000;
     const steps = Math.min(
-      dense ? 3 : 9,
-      Math.max(1, Math.ceil(seconds * (dense ? 60 : 90) - 1e-6)),
+      dense ? 4 : 12,
+      Math.max(1, Math.ceil(seconds * (dense ? 60 : 120) - 1e-6)),
     );
-    const dt = seconds / steps;
-    const drag = Math.exp(-11 * dt);
+    // On a direct seek resolve static contacts, without introducing
+    // momentum from an unrelated frame or dividing by zero.
+    const dt = seek ? 1 / 120 : seconds / steps;
+    const stiffnessScale = 4 ** (response.stiffness / 50 - 1);
+    const damping = 3 + 0.16 * response.damping;
+    const drag = Math.exp(-damping * dt);
+    const forceStep = (1 - drag) / damping;
+    const timeScale = 1 / (120 * dt) ** 2;
+    // Stretch varies less than bending. Soft silk can fold readily
+    // without turning the warp and weft into rubber.
+    compliance.stretch = (0.025 * timeScale) / Math.sqrt(stiffnessScale);
+    compliance.bend = (2 * timeScale) / stiffnessScale;
     const scale = Number.isFinite(gravityScale)
       ? Math.min(2, Math.max(0, gravityScale))
       : 1;
     const pull = hanging?.(target);
-    for (let s = 1; s <= steps; s++) {
+    for (let s = 1; !seek && s <= steps; s++) {
       for (const p of particles) {
         const f = mask[p / 3] / 255;
-        const stiffness = 430 - 295 * f;
+        const inertia = (f * response.inertia) / 100;
+        const stiffness = (430 - 295 * f) * stiffnessScale;
         for (let j = p; j < p + 3; j++) {
           const travel = (target[j] - anchor[j]) / steps;
-          const relative = local[j] - f * travel;
+          const relative = local[j] - inertia * travel;
           const gravity =
             scale *
             f *
             (pull ? -stiffness * pull[j - p] : j === p + 1 ? 9.81 : 0);
           velocity[j] =
-            (velocity[j] - (stiffness * relative + gravity) * dt) * drag;
+            velocity[j] * drag - (stiffness * relative + gravity) * forceStep;
           world[j] = anchor[j] + s * travel + relative + velocity[j] * dt;
         }
       }
+      compliance.lambda.fill(0);
       for (let iteration = 0; iteration < (dense ? 2 : 3); iteration++)
-        solveLinks(pairs, world);
+        solveLinks(pairs, world, 0, compliance);
       for (const p of particles) {
         if (!mask[p / 3]) continue;
         if (body && s === steps) body.pushOut(world, p);
         const f = mask[p / 3] / 255;
+        const inertia = (f * response.inertia) / 100;
         const limit = f * (pairs.length ? 0.105 : 0.045);
         let sq = 0;
         for (let j = p; j < p + 3; j++) {
@@ -706,7 +1062,7 @@ export function fabricMotion(
           // anchor motion so an arm swing can settle with the hand at rest.
           velocity[j] = Math.max(
             -3,
-            Math.min(3, (d - local[j] + f * travel) / dt),
+            Math.min(3, (d - local[j] + inertia * travel) / dt),
           );
           local[j] = d;
           sq += d * d;
@@ -838,6 +1194,7 @@ export function fabricMotion(
       (grid?.bytes ?? 0) +
       6 * anchor.byteLength +
       pairs.byteLength +
+      compliance.lambda.byteLength +
       joins.byteLength +
       particles.byteLength +
       rep.byteLength +
@@ -852,6 +1209,7 @@ export function fabricMotion(
 // silently move the point through a thin, double-sided trouser panel.
 export type FabricLayer = {
   bones?: readonly string[];
+  indices?: Uint32Array;
   verts: Float32Array;
   table: Float32Array;
   stack?: ArrayLike<number>;
@@ -965,14 +1323,17 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
   if (minX > -0.066 || maxX < 0.066 || maxZ - minZ < 0.14) return;
   const { result } = upper.movement;
   const mask = upper.movement.contacts ?? upper.movement.mask;
+  const remaining = mask.slice();
   const ids: number[] = [];
   for (let i = 0; i < outer.length; i += 12) {
     if (
       mask[outer[i + 10]] &&
       outer[i + 1] >= lo - 0.12 &&
       outer[i + 1] <= hi + 0.12
-    )
+    ) {
       ids.push(i / 12);
+      remaining[outer[i + 10]] = 0;
+    }
   }
   if (!ids.length) return;
   const step = 0.012,
@@ -990,7 +1351,7 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
     moving = Int32Array.from(ids);
   const underSkin = sampleSkin(lower, samples),
     outerSkin = sampleSkin(upper, moving);
-  return (pose: Float32Array) => {
+  const protect = (pose: Float32Array) => {
     const origin =
       pose[hip * 16 + 13] + 0.5 * (lo + hi) * pose[hip * 16 + 5] - 128 * step;
     const extra = lower.movement?.result;
@@ -1130,20 +1491,26 @@ function hipBarrier(upper: FabricLayer, lower: FabricLayer, gap: number) {
       }
     }
   };
+  return { protect, remaining };
 }
 
 export function fabricBarrier(
   upper: FabricLayer,
   lower: FabricLayer,
   outside = false,
+  allowance = 0,
 ) {
   const moving = upper.movement;
   if (!moving) return;
-  const active = moving.contacts ?? moving.mask;
   const margin =
-    Math.max(0.002, (upper.thickness + lower.thickness) * 0.0005) + 0.001;
+    Math.max(0.002, (upper.thickness + lower.thickness) * 0.0005) +
+    0.001 +
+    allowance;
   const wrap = outside ? undefined : hipBarrier(upper, lower, margin);
-  if (wrap) return wrap;
+  // The hip envelope covers the hem, but leaves higher contacts on the
+  // very same garment (e.g. cuffs over shirt sleeves) to the panel pass.
+  const active = wrap?.remaining ?? moving.contacts ?? moving.mask;
+  if (wrap && !active.some(Boolean)) return wrap.protect;
   const inner = lower.verts,
     outer = upper.verts;
   const pitch = outside ? 0.065 : 0.035;
@@ -1194,8 +1561,10 @@ export function fabricBarrier(
     links[i] = grid.get(key) ?? -1;
     grid.set(key, i);
   }
-  if (!grid.size) return;
+  const faces = panelContacts(upper, lower, active, pitch);
+  if (!grid.size && !faces?.size) return wrap?.protect;
   const matches: number[] = [],
+    panels: number[] = [],
     copies: number[] = [];
   const particles = new Map<number, number>();
   for (let i = 0; i < outer.length / 12; i++) {
@@ -1230,6 +1599,20 @@ export function fabricBarrier(
             }
           }
         }
+    const panel = faces?.get(i);
+    if (panel && panel.depth * panel.depth < best && lower.indices) {
+      const { face, depth } = panel;
+      const indices = lower.indices;
+      panels.push(
+        i,
+        indices[face],
+        indices[face + 1],
+        indices[face + 2],
+        Math.sign(depth),
+      );
+      particles.set(id, i);
+      continue;
+    }
     particles.set(id, j < 0 ? -1 : i);
     if (j < 0) continue;
     const dx = a - x(lower, j, 0),
@@ -1253,31 +1636,66 @@ export function fabricBarrier(
       matches.push(i, j, dx / amount, dy / amount, dz / amount);
     else matches.push(i, j, nx, ny, nz);
   }
-  if (!matches.length) return;
+  if (!matches.length && !panels.length) return wrap?.protect;
   const pairs = Float32Array.from(matches),
+    planar = Int32Array.from(panels),
     seams = Uint32Array.from(copies);
-  const point = new Float32Array(6),
-    gap = Math.max(0.002, (upper.thickness + lower.thickness) * 0.0005) + 0.001;
+  const point = new Float32Array(6);
+  const tri = new Triangle(),
+    normal = new Vector3(),
+    p = new Vector3(),
+    near = new Vector3();
+  const corners = [tri.a, tri.b, tri.c];
   return (pose: Float32Array) => {
+    wrap?.protect(pose);
+    // The solve runs inside out. A shell above us still holds offsets
+    // from the previous frame or seek. Only the layers below us have
+    // already responded to this pose.
     const extra = moving.result,
-      under = lower.movement?.result;
+      under = outside ? undefined : lower.movement?.result;
+    for (let k = 0; k < planar.length; k += 5) {
+      const i = planar[k],
+        u = i * 3;
+      skinPoint(outer, upper.table, pose, i, point, 0, 0, upper.stack);
+      p.fromArray(point);
+      for (let f = 0; f < 3; f++) {
+        const j = planar[k + f + 1];
+        skinPoint(inner, lower.table, pose, j, point, 0, 0, lower.stack);
+        corners[f].fromArray(point);
+        if (under) corners[f].add(near.fromArray(under, 3 * j));
+      }
+      tri.getNormal(normal).multiplyScalar(planar[k + 4]);
+      if (!normal.lengthSq()) continue;
+      const base = normal.dot(p) - normal.dot(tri.a);
+      const reserve = outside
+        ? margin + (moving.contacts ? 0.017 : 0.006)
+        : margin;
+      const minimum = outside ? Math.min(0, reserve - base) : reserve - base;
+      // When the particle slides past a cuff, do not bind it to an
+      // infinite plane. Keep a small overlap for adjacent panels.
+      p.add(near.fromArray(extra, u));
+      p.addScaledVector(normal, normal.dot(tri.a) - normal.dot(p));
+      if (tri.closestPointToPoint(p, near).distanceToSquared(p) > 0.012 ** 2)
+        continue;
+      const limit = (0.105 * active[outer[12 * i + 10]]) / 255;
+      projectContact(extra, u, normal.x, normal.y, normal.z, minimum, limit);
+    }
     for (let k = 0; k < pairs.length; k += 5) {
       const i = pairs[k],
         j = pairs[k + 1];
       skinPoint(outer, upper.table, pose, i, point, 0, 0, upper.stack);
       skinPoint(inner, lower.table, pose, j, point, 3, 0, lower.stack);
       if (outside) {
-        const u = i * 3,
-          v = j * 3;
-        const x = point[0] - point[3] - (under?.[v] ?? 0),
-          y = point[1] - point[4] - (under?.[v + 1] ?? 0),
-          z = point[2] - point[5] - (under?.[v + 2] ?? 0);
+        const u = i * 3;
+        const x = point[0] - point[3],
+          y = point[1] - point[4],
+          z = point[2] - point[5];
         // Keep room for the contact sample, adjacent faces and the
         // spread of a coarse particle over both sides of a thin strip.
         const clearance = Math.max(
           0,
           Math.sqrt(x * x + y * y + z * z) -
-            gap -
+            margin -
             (moving.contacts ? 0.017 : 0.006),
         );
         const length = Math.sqrt(
@@ -1321,22 +1739,15 @@ export function fabricBarrier(
       const dy = point[1] + extra[u + 1] - point[4] - (under?.[v + 1] ?? 0);
       const dz = point[2] + extra[u + 2] - point[5] - (under?.[v + 2] ?? 0);
 
-      const penetration = gap - (dx * nx + dy * ny + dz * nz);
+      const penetration = margin - (dx * nx + dy * ny + dz * nz);
       if (penetration <= 0) continue;
       // Do not tether a coat to a leg that has moved entirely away.
-      const along = gap - penetration;
+      const along = margin - penetration;
       if (dx * dx + dy * dy + dz * dz - along * along > 0.105 * 0.105) continue;
       const limit = (0.105 * active[outer[12 * i + 10]]) / 255;
-      const ex = extra[u] + nx * penetration,
-        ey = extra[u + 1] + ny * penetration,
-        ez = extra[u + 2] + nz * penetration;
-      const factor = Math.min(
-        1,
-        limit / Math.max(1e-8, Math.sqrt(ex * ex + ey * ey + ez * ez)),
-      );
-      extra[u] = ex * factor;
-      extra[u + 1] = ey * factor;
-      extra[u + 2] = ez * factor;
+      const required =
+        penetration + nx * extra[u] + ny * extra[u + 1] + nz * extra[u + 2];
+      projectContact(extra, u, nx, ny, nz, required, limit);
     }
     for (let k = 0; k < seams.length; k += 2) {
       const u = seams[k] * 3,
