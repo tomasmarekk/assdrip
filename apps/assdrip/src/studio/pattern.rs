@@ -266,6 +266,21 @@ fn orient(cut: Cut, lo: DVec3, hi: DVec3, points: &[DVec3]) -> DMat3 {
     }
 }
 
+// A pair of wide trousers can touch at the ankles, leaving no reliable
+// gap for the cuff test. A ground origin below both legs resolves the sign.
+fn ground_origin(lo: DVec3, hi: DVec3) -> bool {
+    let mid = (hi + lo) * 0.5;
+    let size = hi - lo;
+    hi.z <= 0.
+        && size.z > size.x.max(size.y) * 0.9
+        && hi.z > -1.65 * size.z
+        && mid.x.abs().max(mid.y.abs()) < size.x.max(size.y) * 0.16
+        && lo.x < 0.
+        && hi.x > 0.
+        && lo.y < 0.
+        && hi.y > 0.
+}
+
 fn smooth(t: f64) -> f64 {
     let x = t.clamp(0., 1.);
     x * x * (3. - 2. * x)
@@ -978,7 +993,9 @@ impl Pattern {
             .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
                 (a.min(p), b.max(p))
             });
-        let up = if self.turns < 4 {
+        let up = if self.turns == 0 && self.cut == Cut::Legs && ground_origin(lo, hi) {
+            DMat3::from_cols(DVec3::X, DVec3::Z, -DVec3::Y)
+        } else if self.turns < 4 {
             orient(self.cut, lo, hi, &mesh.positions)
         } else {
             DMat3::IDENTITY
@@ -1289,6 +1306,20 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_cuffs_need_a_centered_origin_below_both_legs_to_infer_negative_z_up() {
+        let lo = DVec3::new(-0.33, -0.16, -1.17);
+        let hi = DVec3::new(0.33, 0.16, -0.12);
+        assert!(ground_origin(lo, hi));
+        assert!(!ground_origin(lo + DVec3::Z, hi + DVec3::Z));
+        assert!(!ground_origin(lo + 0.2 * DVec3::X, hi + 0.2 * DVec3::X));
+        let turn = DMat3::from_cols(DVec3::X, DVec3::Z, -DVec3::Y);
+        assert!(!ground_origin(
+            (turn * lo).min(turn * hi),
+            (turn * lo).max(turn * hi)
+        ));
+    }
 
     #[test]
     fn a_raised_top_keeps_its_neck_above_the_hem_even_with_sideways_sleeves() {
