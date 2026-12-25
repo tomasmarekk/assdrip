@@ -51,6 +51,18 @@ impl Reduction {
                 start += count as u32;
                 continue;
             }
+            // Long chords on smooth dense panels look accurate in the source
+            // pose but can cut across a bent joint after skinning. Distribute
+            // the remaining edges more evenly under heavy reduction, while
+            // giving normals more weight to retain the creases and hems.
+            let mut flags =
+                meshoptimizer::SIMPLIFY_LOCK_BORDER | meshoptimizer::SIMPLIFY_PRESERVE_FOLDS;
+            let normal = if percent <= 25 && faces.len() >= 16_384 {
+                flags |= meshoptimizer::SIMPLIFY_REGULARIZE_LIGHT;
+                0.1
+            } else {
+                0.04
+            };
             let mut ids = Vec::with_capacity(count);
             let mut positions = Vec::new();
             let mut attrs = Vec::new();
@@ -90,12 +102,12 @@ impl Reduction {
                 12,
                 &attrs,
                 20,
-                &[0.04, 0.04, 0.04, 0.4, 0.4],
+                &[normal, normal, normal, 0.4, 0.4],
                 5,
                 None,
                 target,
                 0.05,
-                meshoptimizer::SIMPLIFY_LOCK_BORDER | meshoptimizer::SIMPLIFY_PRESERVE_FOLDS,
+                flags,
                 None,
             )
             .map_err(bad)?;
@@ -261,6 +273,78 @@ mod tests {
         let (other, paint2) = plan.compact(&m, &mask)?;
         assert_eq!(out.faces, other.faces);
         assert_eq!(paint, paint2);
+        Ok(())
+    }
+
+    #[test]
+    fn dense_leg_keeps_clearance_when_bent_after_reduction() -> Result<()> {
+        // A straight cylindrical panel makes a long edge along the leg
+        // almost free to collapse. The same edge cuts through a bent knee.
+        const N: usize = 96;
+        const STEP: f64 = 0.0015;
+        let mut panel = Mesh {
+            faces: vec![],
+            corners: vec![],
+            positions: vec![],
+            slots: 1,
+            uv_sets: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![0; N * N + 1],
+                influences: vec![],
+            },
+        };
+        for i in 0..N * N {
+            let (x, y) = (i % N, i / N);
+            let angle = (x as f64 - N as f64 * 0.5) * STEP / 0.075;
+            panel.positions.push(DVec3::new(
+                0.075 * angle.sin(),
+                y as f64 * STEP,
+                0.075 * angle.cos(),
+            ));
+            if x == 0 || y == 0 {
+                continue;
+            }
+            let up = i - N;
+            for face in [[up - 1, up, i], [up - 1, i, i - 1]] {
+                panel.faces.push(Face {
+                    vertices: face.map(|id| VertexId(id as u32)),
+                    slot: 0,
+                });
+                for id in face {
+                    let p = panel.positions[id];
+                    let mut uv = [Vec2::ZERO; 4];
+                    uv[0] = Vec2::new((id % N) as f32, (id / N) as f32) * STEP as f32;
+                    panel.corners.push(Corner {
+                        normal: Vec3::new(p.x as f32, 0., p.z as f32).normalize(),
+                        tangent: Vec3::new(p.z as f32, 0., -p.x as f32).normalize(),
+                        sign: 1.,
+                        uv,
+                    });
+                }
+            }
+        }
+        let mut bent = panel.clone();
+        for p in &mut bent.positions {
+            let angle = (p.y - N as f64 * STEP * 0.5) / 0.12;
+            let radius = 0.045 + p.z;
+            p.y = radius * angle.sin();
+            p.z = radius * angle.cos();
+        }
+        for percent in [4, 12] {
+            let plan = Reduction::new(&panel, percent)?;
+            let (out, _) = plan.compact(&bent, &[])?;
+            assert!(out.faces.len() * 100 <= panel.faces.len() * (percent as usize + 1));
+            let radius = |p: DVec3| p.y.hypot(p.z);
+            for face in &out.faces {
+                let p = face.vertices.map(|k| out.positions[k.0 as usize]);
+                for i in 0..3 {
+                    let (a, b) = (p[i], p[(i + 1) % 3]);
+                    let inset = (radius(a) + radius(b)) * 0.5 - radius((a + b) * 0.5);
+                    assert!(inset < 0.001, "{percent}% knee chord inset {inset} m");
+                }
+            }
+        }
         Ok(())
     }
 }
