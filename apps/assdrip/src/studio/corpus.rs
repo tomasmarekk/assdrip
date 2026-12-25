@@ -1,6 +1,7 @@
 //! Private regression suite. ASSDRIP_QA_CASES is a JSON array of {path, action?}.
 //! Paths are relative to the manifest. Omit the studio action for import-only QA.
 //! To exercise a separate user-selected copy first, add "extract": [axis, positive].
+//! Use "slots": [0, 3] instead to keep all faces in those source material slots.
 //! An explicit openAccessory action uses the same accessory options as
 //! wearAccessory and checks the Studio opening count before applying it.
 //! Use openCopy with tailor's pattern, ease and distance to review and
@@ -19,6 +20,7 @@ struct Case {
     path: PathBuf,
     action: Option<Value>,
     extract: Option<(usize, bool)>,
+    slots: Option<Vec<usize>>,
 }
 
 fn import(path: &Path, stop: &AtomicBool) -> Result<(ad_import::Draft, bool)> {
@@ -141,19 +143,18 @@ fn fit(
     profile: Arc<Profile>,
     scene: Scene,
     mut action: Value,
-    extract: Option<(usize, bool)>,
+    selection: Option<openings::Selection>,
     stop: &AtomicBool,
 ) -> Result<Workspace> {
     let mut ws = Workspace::default();
     ws.wardrobe.profile = Some(profile);
     ws.wardrobe.add(scene)?;
-    if let Some((axis, positive)) = extract {
+    if let Some(selection) = selection {
         let p = &ws.wardrobe.pieces[0];
         let request = Action::ExtractItem {
             id: p.id.clone(),
             revision: p.edit().history.revision.0,
-            axis,
-            positive,
+            selection,
         };
         ws.apply(request, stop, &TaskProgress::default())?;
         assert_eq!(ws.wardrobe.pieces.len(), 2);
@@ -321,7 +322,20 @@ fn garment_corpus() -> Result<()> {
                 row["extract"] = json!(side);
             }
             let opened = action["type"] == "openAccessory" || action["type"] == "openCopy";
-            let ws = fit(profile.clone(), scene, action, case.extract, &stop)?;
+            let selection = match (case.extract, &case.slots) {
+                (Some((axis, positive)), None) => {
+                    Some(openings::Selection::Side { axis, positive })
+                }
+                (None, Some(slots)) => {
+                    row["slots"] = json!(slots);
+                    Some(openings::Selection::Materials {
+                        slots: slots.clone(),
+                    })
+                }
+                (None, None) => None,
+                _ => return Err(invalid("Select either a side or material slots.")),
+            };
+            let ws = fit(profile.clone(), scene, action, selection, &stop)?;
             let piece = ws.wardrobe.pieces.last().unwrap();
             if let Some(dir) = &payloads {
                 std::fs::write(
@@ -337,7 +351,7 @@ fn garment_corpus() -> Result<()> {
                 row["openedFaces"] =
                     json!(original.edit().draft.mesh.faces.len() - source.faces.len());
             }
-            if case.extract.is_some() {
+            if case.extract.is_some() || case.slots.is_some() {
                 row["extractedFaces"] = json!(source.faces.len());
                 assert!(source.faces.len() < ws.wardrobe.pieces[0].edit().draft.mesh.faces.len());
             }

@@ -766,13 +766,13 @@ export class Viewport {
     this.controls.update();
     this.draw = true;
   }
-  frame(id?: string, angle = 0) {
+  frame(id?: string, angle = 0, selection?: T.Box3) {
     const layer =
       this.layers.get(id ?? "body") ?? this.layers.values().next().value;
     if (!layer) return;
     layer.mesh.updateWorldMatrix(true, false);
-    const bounds = layer.mesh.geometry
-      .boundingBox!.clone()
+    const bounds = (selection ?? layer.mesh.geometry.boundingBox!)
+      .clone()
       .applyMatrix4(layer.mesh.matrixWorld);
     const size = bounds.getSize(new T.Vector3()),
       center = bounds.getCenter(new T.Vector3());
@@ -829,9 +829,14 @@ export class Viewport {
     if (look.dot(center.clone().sub(origin)) < 0) look.negate();
     // Include the surrounding rim even for tiny, horizontal wrist plugs.
     look.z += 0.3;
-    const distance = Math.max(0.18, (span * 3) / Math.min(1, this.camera.aspect));
+    const distance = Math.max(
+      0.18,
+      (span * 3) / Math.min(1, this.camera.aspect),
+    );
     this.controls.target.copy(center);
-    this.camera.position.copy(center).addScaledVector(look.normalize(), distance);
+    this.camera.position
+      .copy(center)
+      .addScaledVector(look.normalize(), distance);
     this.controls.update();
     this.draw = true;
     return () => {
@@ -987,6 +992,42 @@ export class Viewport {
   separation(id: string) {
     const geometry = this.layers.get(id)?.mesh.geometry;
     return geometry && splitHint(geometry);
+  }
+  materialFaces(id: string) {
+    return this.layers.get(id)?.detail.materialFaces() ?? [];
+  }
+  previewParts(item: Piece, slots: ReadonlySet<number>) {
+    const layer = this.layers.get(item.id);
+    if (!layer || layer.revision !== item.revision) return;
+    const materials = layer.mesh.material;
+    const visible = materials.map((m) => m.visible);
+    // The copy keeps whole source slots, even in a reduced viewport.
+    layer.detail.edit(true);
+    materials.forEach((m, slot) => (m.visible = slots.has(slot)));
+    this.draw = true;
+    return () => {
+      materials.forEach((m, slot) => (m.visible = visible[slot]));
+      layer.detail.edit(false);
+      this.draw = true;
+    };
+  }
+  frameParts(id: string, slots: ReadonlySet<number>) {
+    const layer = this.layers.get(id);
+    if (!layer) return;
+    const geometry = layer.mesh.geometry;
+    const points = geometry.getAttribute("position");
+    const indices = layer.detail.originalIndices();
+    const bounds = new T.Box3();
+    const vertex = new T.Vector3();
+    let start = 0;
+    layer.detail.materialFaces().forEach((count, slot) => {
+      const end = start + 3 * count;
+      if (slots.has(slot))
+        for (let i = start; i < end; i++)
+          bounds.expandByPoint(vertex.fromBufferAttribute(points, indices[i]));
+      start = end;
+    });
+    if (!bounds.isEmpty()) this.frame(id, 0, bounds);
   }
   placementFor(
     id: string,

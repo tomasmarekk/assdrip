@@ -604,17 +604,70 @@ fn separate(mesh: &Mesh, axis: usize, positive: bool, stop: &AtomicBool) -> Resu
     Ok(skip)
 }
 
+#[derive(serde::Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+pub(super) enum Selection {
+    Side { axis: usize, positive: bool },
+    Materials { slots: Vec<usize> },
+}
+
+impl Selection {
+    pub(super) fn label(&self) -> &'static str {
+        match *self {
+            Self::Materials { .. } => "Selection",
+            Self::Side { axis, positive } => match (axis, positive) {
+                (0, false) => "Left",
+                (0, true) => "Right",
+                (1, false) => "Lower",
+                (1, true) => "Upper",
+                (_, true) => "Front",
+                _ => "Back",
+            },
+        }
+    }
+
+    fn mask(&self, mesh: &Mesh, stop: &AtomicBool) -> Result<Vec<bool>> {
+        let slots = match *self {
+            Self::Side { axis, positive } => return separate(mesh, axis, positive, stop),
+            Self::Materials { ref slots } => slots,
+        };
+        // Slot IDs are the source IDs, not the order of the visible rows.
+        // Empty slots can remain in the file after a previous extraction.
+        let invalid_selection = || invalid("Choose some of the materials in the current garment.");
+        let mut keep = vec![false; mesh.slots as usize];
+        for &slot in slots {
+            let value = keep.get_mut(slot).ok_or_else(invalid_selection)?;
+            if std::mem::replace(value, true) {
+                return Err(invalid_selection());
+            }
+        }
+        let mut used = vec![false; keep.len()];
+        let mut mask = Vec::with_capacity(mesh.faces.len());
+        for (i, face) in mesh.faces.iter().enumerate() {
+            if i % 2048 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let index = face.slot as usize;
+            used[index] = true;
+            mask.push(!keep[index]);
+        }
+        if slots.is_empty() || slots.iter().any(|&i| !used[i]) || !mask.contains(&true) {
+            return Err(invalid_selection());
+        }
+        Ok(mask)
+    }
+}
+
 pub(super) fn extract(
     piece: &Piece,
-    axis: usize,
-    positive: bool,
+    selection: &Selection,
     stop: &AtomicBool,
 ) -> Result<crate::scene::Scene> {
     let edit = piece.edit();
     if edit.history.current.placement != Placement::default() {
         return Err(invalid("Separate items before moving them."));
     }
-    let mask = separate(&edit.draft.mesh, axis, positive, stop)?;
+    let mask = selection.mask(&edit.draft.mesh, stop)?;
     copy_scene(piece, &mask, stop)
 }
 
@@ -1017,6 +1070,53 @@ mod tests {
         assert!(opened > 0);
         Ok(())
     }
+    #[test]
+    fn select_materials_preserves_whole_slots_and_rejects_empty_or_ambiguous_copies() -> Result<()>
+    {
+        let (_, mut mesh) = tube_fixture()?;
+        mesh.slots = 4;
+        for (i, face) in mesh.faces.iter_mut().enumerate() {
+            face.slot = [0, 3, 2][i % 3];
+        }
+        let action = |choice: serde_json::Value| {
+            let mut request = serde_json::json!({"type":"extractItem","id":"source","revision":1});
+            request
+                .as_object_mut()
+                .unwrap()
+                .extend(choice.as_object().unwrap().clone());
+            serde_json::from_value::<Action>(request)
+        };
+        let stop = AtomicBool::new(false);
+        let Action::ExtractItem { selection, .. } =
+            action(serde_json::json!({"slots":[3,0]})).unwrap()
+        else {
+            panic!()
+        };
+        let skipped = selection.mask(&mesh, &stop)?;
+        assert!(
+            skipped
+                .iter()
+                .zip(&mesh.faces)
+                .all(|(&skip, f)| skip == (f.slot == 2))
+        );
+        assert!(selection.mask(&mesh, &AtomicBool::new(true)).is_err());
+        for slots in [vec![], vec![3, 3], vec![4], vec![2, 1], vec![0, 2, 3]] {
+            assert!(Selection::Materials { slots }.mask(&mesh, &stop).is_err());
+        }
+        assert!(matches!(
+            action(serde_json::json!({"axis":2,"positive":true})),
+            Ok(Action::ExtractItem {
+                selection: Selection::Side {
+                    axis: 2,
+                    positive: true
+                },
+                ..
+            })
+        ));
+        assert!(action(serde_json::json!({"axis":2,"positive":true,"slots":[0]})).is_err());
+        Ok(())
+    }
+
     #[test]
     fn separate_only_across_a_clear_gap() -> Result<()> {
         let mut mesh = ad_interchange::load_profile(

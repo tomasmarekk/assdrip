@@ -373,6 +373,12 @@ export function installBridge(scenario) {
                 points[i * 12 + 1] = [0, 0, 0.1, 0.3, 0.3, 1][i];
               }
             }
+            if (stub.split === "materials") {
+              const parts = new Uint32Array(data.length + 2);
+              parts.set([2, 6, 6, 0, 3, 3, 0, 3]);
+              parts.set(data.subarray(6), 8);
+              return parts.buffer;
+            }
             return data.buffer;
           }
           // Version 2. Optionally reference the same four influences on all three points.

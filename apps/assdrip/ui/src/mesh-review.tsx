@@ -16,20 +16,148 @@ import { PanelHeading } from "./panels";
 import { Tool } from "./controls";
 import { openingViews, type OpeningReview } from "./opening-review";
 
-type Review = {
+type ReviewProps = {
   item: Piece;
   view: Viewport;
   busy: boolean;
   back: () => void;
-} & (
-  | {
-      kind: "open";
-      count: number;
-      proposal?: OpeningReview;
-      accept: () => void;
-    }
-  | { kind: "split"; axis: 0 | 1 | 2; accept: (positive?: boolean) => void }
-);
+};
+type Review = ReviewProps &
+  (
+    | {
+        kind: "open";
+        count: number;
+        proposal?: OpeningReview;
+        accept: () => void;
+      }
+    | { kind: "split"; axis: 0 | 1 | 2; accept: (positive?: boolean) => void }
+  );
+
+export function PartReview({
+  item,
+  view,
+  counts,
+  busy,
+  back,
+  accept,
+}: ReviewProps & {
+  counts: number[];
+  accept: (slots: number[]) => void;
+}) {
+  const slots = counts.flatMap((n, i) => (n ? [i] : []));
+  const [kept, keep] = useState(() => new Set(slots));
+  const [original, compare] = useState(false);
+  const chosen = slots.filter((slot) => kept.has(slot));
+  const faces = chosen.reduce((n, i) => n + counts[i], 0);
+  const all = kept.size === slots.length;
+  useLayoutEffect(() => {
+    if (!original) return view.previewParts(item, kept);
+  }, [original, kept, item, view]);
+  function change(next: Set<number>) {
+    compare(false);
+    keep(next);
+  }
+  return (
+    <aside className="right fitting dock">
+      <PanelHeading
+        icon={<Split />}
+        title="Choose parts"
+        subtitle={item.name}
+      />
+      <div className="panelScroll meshReview">
+        <p>
+          Keep the materials you want to fit. You can leave out a mannequin or
+          props when they have their own material.
+        </p>
+        <div className="row equal">
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy || all}
+            onPress={() => change(new Set(slots))}
+          >
+            Select all
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy || !kept.size}
+            onPress={() => change(new Set())}
+          >
+            Clear
+          </Button>
+        </div>
+        {slots.map((slot) => {
+          const name = item.materials[slot].name || `Material ${slot + 1}`;
+          const included = kept.has(slot);
+          return (
+            <Button
+              className="meshChoice"
+              variant="ghost"
+              key={slot}
+              size="sm"
+              isDisabled={busy}
+              aria-pressed={included}
+              onPress={() => {
+                const next = new Set(kept);
+                if (included) next.delete(slot);
+                else next.add(slot);
+                change(next);
+              }}
+            >
+              <span className="meshThumb">{slot + 1}</span>
+              <span className="grow">
+                <strong title={name}>{name}</strong>
+                <small>
+                  {counts[slot].toLocaleString("en")}{" "}
+                  {counts[slot] === 1 ? "triangle" : "triangles"}
+                </small>
+              </span>
+              {included && <Check />}
+            </Button>
+          );
+        })}
+        <div className="row equal">
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy || all}
+            aria-pressed={original}
+            onPress={() => compare(!original)}
+          >
+            {original ? "Show selection" : "Show original"}
+          </Button>
+          <Button
+            size="sm"
+            variant="secondary"
+            isDisabled={busy || !faces || original}
+            onPress={() => view.frameParts(item.id, kept)}
+          >
+            <ScanLine /> Frame selection
+          </Button>
+        </div>
+        <small role="status">
+          {all
+            ? "Deselect a material to make a copy."
+            : !faces
+              ? "Select at least one material."
+              : `${faces.toLocaleString("en")} ${faces === 1 ? "triangle" : "triangles"} in the copy. The original stays hidden in Layers.`}
+        </small>
+      </div>
+      <div className="panelFooter">
+        <Button
+          isDisabled={busy || all || !faces || original}
+          onPress={() => accept(chosen)}
+        >
+          Create selected copy
+        </Button>
+        <Button size="sm" variant="ghost" isDisabled={busy} onPress={back}>
+          Back
+        </Button>
+      </div>
+    </aside>
+  );
+}
 
 export function MeshReview(props: Review) {
   const { item, view, busy, back } = props;

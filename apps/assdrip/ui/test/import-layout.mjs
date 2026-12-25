@@ -513,4 +513,60 @@ export async function checkImportScreens({ open, button, measure, capture }) {
     axis: 1,
     positive: true,
   });
+
+  const parts = await open({
+    name: "Sample",
+    profile: null,
+    pieces: [
+      {
+        name: "Jacket and mannequin",
+        faces: 2,
+        canSeparate: true,
+        materials: ["Mannequin", "Unused", "Jacket"].map((name) => ({
+          name,
+          color: [0.5, 0.5, 0.5],
+          roughness: 0.6,
+          metallic: 0,
+          base: null,
+          normal: null,
+          orm: null,
+        })),
+      },
+    ],
+    outfits: [],
+    fixture: { split: "materials" },
+  });
+  await parts.locator(".layer").click();
+  await parts.locator(".fitActions button").first().click();
+  await click("Review mesh");
+  await click("Choose parts by material");
+  const confirm = button("Create selected copy");
+  assert(await confirm.isDisabled());
+  assert.equal(await parts.locator(".meshChoice").count(), 2);
+  await parts.locator(".meshChoice").first().click();
+  await click("Frame selection");
+  await click("Show original");
+  assert(await confirm.isDisabled());
+  await click("Show selection");
+  await capture("material-parts");
+  await click("Clear");
+  assert(await confirm.isDisabled());
+  await parts
+    .locator(".meshReview")
+    .getByRole("button", { name: /Jacket/ })
+    .click();
+  await click("Back");
+  await click("Choose parts by material");
+  assert(await confirm.isDisabled());
+  await parts.locator(".meshChoice").first().click();
+  await confirm.click();
+  await parts.waitForFunction(
+    () => window.actions.at(-1)?.type === "extractItem",
+  );
+  assert.deepEqual(await parts.evaluate(() => window.actions.at(-1)), {
+    type: "extractItem",
+    id: "piece-0",
+    revision: 0,
+    slots: [2],
+  });
 }

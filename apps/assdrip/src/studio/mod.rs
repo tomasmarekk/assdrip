@@ -173,8 +173,8 @@ enum Action {
     ExtractItem {
         id: String,
         revision: u64,
-        axis: usize,
-        positive: bool,
+        #[serde(flatten)]
+        selection: openings::Selection,
     },
     AttachRigid {
         id: String,
@@ -931,25 +931,13 @@ impl Workspace {
             ExtractItem {
                 id,
                 revision,
-                axis,
-                positive,
+                selection,
             } => {
                 task.begin("Separating the selected item");
                 let p = w.get(&id)?;
                 accessory::validate(p, revision)?;
-                let scene = openings::extract(p, axis, positive, stop)?;
-                let name = format!(
-                    "{} · {}",
-                    p.name,
-                    match (axis, positive) {
-                        (0, false) => "Left",
-                        (0, true) => "Right",
-                        (1, false) => "Lower",
-                        (1, true) => "Upper",
-                        (_, true) => "Front",
-                        _ => "Back",
-                    }
-                );
+                let scene = openings::extract(p, &selection, stop)?;
+                let name = format!("{} · {}", p.name, selection.label());
                 ad_geometry::check(stop).map_err(author::failure)?;
                 w.add(scene)?;
                 w.pieces.last_mut().unwrap().name = name;
@@ -2687,7 +2675,8 @@ mod interaction_tests {
                     let original = &ws.wardrobe.pieces[0];
                     let total = original.edit().draft.mesh.faces.len();
                     for positive in [false, true] {
-                        let copy = openings::extract(original, 2, positive, &stop)?;
+                        let choice = openings::Selection::Side { axis: 2, positive };
+                        let copy = openings::extract(original, &choice, &stop)?;
                         assert_eq!(
                             copy.edit.as_ref().unwrap().draft.mesh.faces.len() * 2,
                             total
@@ -2697,8 +2686,10 @@ mod interaction_tests {
                         Action::ExtractItem {
                             id: original.id.clone(),
                             revision: 0,
-                            axis: 2,
-                            positive: true,
+                            selection: openings::Selection::Side {
+                                axis: 2,
+                                positive: true,
+                            },
                         },
                         &stop,
                         &task,

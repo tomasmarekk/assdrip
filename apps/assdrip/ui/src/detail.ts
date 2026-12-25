@@ -64,6 +64,9 @@ export function detailView(
     originalIndices() {
       return saved ?? source;
     },
+    materialFaces() {
+      return Array.from(groups, (n) => n / 3);
+    },
     count() {
       return selected
         ? (selected.length - groups.length) / 3

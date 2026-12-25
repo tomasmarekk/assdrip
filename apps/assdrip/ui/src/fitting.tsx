@@ -8,7 +8,7 @@ import {
 } from "./area-settings";
 import { PlacementFields, PlacementIcon } from "./placement-fields";
 import "./placement-fields.css";
-import { MeshReview } from "./mesh-review";
+import { MeshReview, PartReview } from "./mesh-review";
 import { accessoryReview, type OpeningReview } from "./opening-review";
 import { PanelHeading } from "./panels";
 import { Badge, Progress } from "@assdrip/ui";
@@ -239,6 +239,13 @@ export function Fitting({
   const [kind, pick] = useState<string>(saved?.kind ?? hint.kind);
   const splitAxis =
     item.canSeparate && !item.weighted && !item.frozen ? hint.split : undefined;
+  const [partCounts] = useState(() => view.materialFaces(item.id));
+  const canChooseParts =
+    item.canSeparate &&
+    !item.weighted &&
+    !item.frozen &&
+    partCounts.length === item.materials.length &&
+    partCounts.filter(Boolean).length > 1;
   const label = item.name + " " + (item.sourceName ?? "");
   const [selection, select] = useState(() =>
     saved ? new Set(saved.areas) : initialSelection(kind, hint.side, label),
@@ -262,7 +269,7 @@ export function Fitting({
   const [confirming, confirmFit] = useState(false);
   const [showStraighten, enableStraighten] = useState(kind === "Shirt");
   const [matchRise, setMatchRise] = useState(true);
-  const [review, reviewMesh] = useState<"split" | "open">();
+  const [review, reviewMesh] = useState<"split" | "open" | "parts">();
   const [areaStep, showAreas] = useState(false);
   const [options, showOptions] = useState(false);
   const [turns, setTurns] = useState(0);
@@ -414,7 +421,7 @@ export function Fitting({
     !accessory &&
     correct &&
     ["placed", "upper", "sleeves", "legs", "outfit"].includes(cut.cut);
-  const isolated = step === 0 || review === "split";
+  const isolated = step === 0 || review === "split" || review === "parts";
   const key =
     locked || isolated
       ? null
@@ -1251,6 +1258,21 @@ export function Fitting({
     (step === 1 && missingBody) ||
     step === 2;
   const reviewProps = { item, view, busy, back: () => reviewMesh(undefined) };
+  if (review === "parts" && canChooseParts)
+    return (
+      <PartReview
+        {...reviewProps}
+        counts={partCounts}
+        accept={(slots) =>
+          void run({
+            type: "extractItem",
+            id: item.id,
+            revision: item.revision,
+            slots,
+          })
+        }
+      />
+    );
   if (review === "open" && openings > 0 && scanKey)
     return (
       <MeshReview
@@ -1449,6 +1471,21 @@ export function Fitting({
                     }}
                   >
                     Separate items
+                  </Button>
+                )}
+                {step === 0 && canChooseParts && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    isDisabled={busy || materials.invalid !== undefined}
+                    onPress={async () => {
+                      if (materials.dirty && !(await run(materials.command())))
+                        return;
+                      reviewMesh("parts");
+                    }}
+                  >
+                    <Box />
+                    Choose parts by material
                   </Button>
                 )}
                 {!posePanel &&
