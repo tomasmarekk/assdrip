@@ -2,7 +2,9 @@
 //! ground plane and headpiece provide better landmarks than a long train,
 //! which can move the centre of the bounding box well behind the back.
 use super::{AtomicBool, DVec3, Mesh, Profile, Result, author, bounds, joints, middle, ramp};
+use glam::DQuat;
 
+mod fingerless;
 fn separate(mesh: &Mesh, group: impl Fn(DVec3) -> bool) -> bool {
     mesh.faces.iter().all(|face| {
         let [a, b, c] = face.vertices.map(|i| group(mesh.positions[i.0 as usize]));
@@ -219,7 +221,7 @@ fn waist_bands(mesh: &Mesh, points: &mut [DVec3]) {
     }
 }
 
-fn source(mesh: &Mesh) -> Option<Vec<DVec3>> {
+fn source(mesh: &Mesh) -> Option<(Vec<DVec3>, Vec<usize>)> {
     let (a, b) = bounds(mesh.positions.iter().copied())?;
     let boots = a.y < -100. && mixed_boots(mesh);
     let height = if boots {
@@ -263,32 +265,22 @@ fn source(mesh: &Mesh) -> Option<Vec<DVec3>> {
     if axes {
         chain(mesh, &mut points);
     }
-    // Paired cuffs can share the origin of the footwear. Move each
-    // complete, detached group rigidly onto its matching sleeve end.
+    // Gloves baked in a different pose can share the origin of the
+    // footwear. Keep their source pose until both hands are identified.
+    let mut gloves = vec![];
     if boots {
         let cuff = |p: DVec3| p.y < 0.05 && p.x.abs() > 0.23;
-        if points.iter().copied().any(cuff) {
-            if !separate(mesh, |p| {
+        gloves = points
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &p)| cuff(p).then_some(i))
+            .collect();
+        if !gloves.is_empty()
+            && !separate(mesh, |p| {
                 p.abs().max_element() <= 3. && cuff(flip(p) / height)
-            }) {
-                return None;
-            }
-            for sign in [-1., 1.] {
-                let side = || points.iter().copied().filter(|p| p.x * sign > 0.25);
-                let (lo, hi) = bounds(side().filter(|&p| cuff(p)))?;
-                let center = (lo + hi) * 0.5;
-                let end = middle(side().filter(|p| {
-                    (0.5..0.65).contains(&p.y) && p.x * sign > center.x.abs() - 0.035
-                }))?;
-                if (hi - lo).max_element() > 0.12 || (end.x - center.x).abs() > 0.06 {
-                    return None;
-                }
-                for p in &mut points {
-                    if cuff(*p) && p.x * sign > 0. {
-                        *p += end - center + DVec3::new(0.048 * sign, 0.012, -0.008);
-                    }
-                }
-            }
+            })
+        {
+            return None;
         }
         waist_bands(mesh, &mut points);
         // Bring the boots in from the source stance as a pair, moving
@@ -305,7 +297,167 @@ fn source(mesh: &Mesh) -> Option<Vec<DVec3>> {
             *p += offset * DVec3::new(p.x.signum(), 1., 1.) * mix;
         }
     }
-    Some(points)
+    Some((points, gloves))
+}
+
+// Measure across the source arm, not on horizontal rows. The shoulder
+// and hand can share a row with trim or a long train. Restrict the samples
+// to the upper, outside edge and use the same bend for all nearby layers.
+struct Sleeve {
+    elbow: DVec3,
+    axis: DVec3,
+    rotation: DQuat,
+    bend: DVec3,
+    stretch: DVec3,
+}
+
+impl Sleeve {
+    fn measure(points: &[DVec3], elbow: DVec3, hand: DVec3) -> Option<Self> {
+        let reach = |p: DVec3| (p.x + 0.8 - p.y) * 0.5;
+        let outside = || {
+            points
+                .iter()
+                .copied()
+                .map(|p| p.with_x(p.x.abs()))
+                .filter(|p| {
+                    p.x > 0.14
+                        && p.x + p.y > 0.81
+                        && p.z.abs() < 0.123
+                        && (0.50..0.81).contains(&p.y)
+                })
+        };
+        let end = outside().map(reach).reduce(f64::max)?;
+        if !(0.215..0.33).contains(&end) {
+            return None;
+        }
+        let section = |t: f64| {
+            let (lo, hi) = bounds(outside().filter(|&p| (reach(p) - t).abs() < 0.009))?;
+            let size = hi - lo;
+            (size.min_element() > 0.012 && size.max_element() < 0.125).then_some((lo + hi) * 0.5)
+        };
+        let origin = section((0.04 + end) * 0.5)?;
+        let wrist = section(end - 0.008)?;
+        let span = wrist - origin;
+        let goal = hand.lerp(elbow, 0.04) - elbow;
+        if !(0.75..1.35).contains(&(goal.length() / span.length()))
+            || span.x < 0.05
+            || span.y > -0.045
+            || elbow.distance(origin) > 0.095
+        {
+            return None;
+        }
+        let rotation = DQuat::from_rotation_arc(span.try_normalize()?, goal.try_normalize()?);
+        Some(Self {
+            elbow: origin,
+            axis: span / span.length_squared(),
+            rotation,
+            bend: elbow - origin,
+            stretch: goal - rotation * span,
+        })
+    }
+
+    fn map(&self, p: DVec3, center: DVec3) -> DVec3 {
+        let side = DVec3::new(p.x.signum(), 1., 1.);
+        let q = p * side;
+        let amount = ramp(0.1, 0.175, q.x)
+            * ramp(0.68, 0.815, q.x + q.y)
+            * ramp(0.18, 0.10, q.z.abs())
+            * ramp(0.84, 0.72, q.y);
+        let d = q - self.elbow;
+        let t = self.axis.dot(d);
+        let adjust = self.bend + (self.rotation * d - d + self.stretch * t) * ramp(-0.2, 0.35, t);
+        p + center.lerp(adjust * side, amount)
+    }
+}
+
+// A raised crest can add several centimetres above the head. Only the
+// detached band that encircles the forehead should move with that crest.
+fn headwear(mesh: &Mesh, points: &mut [DVec3]) -> bool {
+    let Some(rear) = points
+        .iter()
+        .filter(|p| p.z < -0.015 && p.x.abs() < 0.08)
+        .map(|p| p.y)
+        .reduce(f64::max)
+    else {
+        return false;
+    };
+    if !(0.90..0.945).contains(&rear) {
+        return false;
+    }
+    let Some((lo, hi)) = bounds(
+        points
+            .iter()
+            .copied()
+            .filter(|p| p.y >= rear - 0.045 && p.y <= rear),
+    ) else {
+        return false;
+    };
+    if lo.x > -0.04 || hi.x < 0.04 || hi.x - lo.x > 0.14 || lo.z > -0.035 || hi.z < 0.045 {
+        return false;
+    }
+    let Some(cut) = (0..20).map(|i| 0.85 - f64::from(i) * 0.002).find(|&cut| {
+        mesh.faces.iter().all(|face| {
+            let [a, b, c] = face.vertices.map(|i| points[i.0 as usize].y >= cut);
+            a == b && b == c
+        })
+    }) else {
+        return false;
+    };
+    for p in points.iter_mut().filter(|p| p.y >= cut) {
+        p.y += 0.996 - rear;
+    }
+    true
+}
+
+// Use both entire soles as landmarks. A cape behind them is not part
+// of the footprint, and a skirt across the centre is not a pair of boots.
+fn footwear(profile: &Profile, points: &mut [DVec3], floor: f64, height: f64) {
+    let sole = || {
+        points.iter().copied().filter(|p| {
+            (-0.01..0.04).contains(&p.y) && p.x.abs() < 0.22 && p.z > -0.085 && p.z < 0.12
+        })
+    };
+    if sole().any(|p| p.x.abs() < 0.032 || p.x.abs() > 0.19) {
+        return;
+    }
+    let mut transforms = vec![];
+    for sign in [-1., 1.] {
+        let Some((lo, hi)) = bounds(sole().filter(|p| p.x * sign > 0.)) else {
+            return;
+        };
+        let Some((a, b)) = bounds(
+            profile
+                .body
+                .positions
+                .iter()
+                .map(|&p| (p - DVec3::Y * floor) / height)
+                .filter(|p| p.y < 0.04 && sign * p.x > 0.),
+        ) else {
+            return;
+        };
+        let span = hi - lo;
+        if !(0.041..0.1).contains(&span.x)
+            || !(0.12..0.2).contains(&span.z)
+            || span.z < 1.5 * span.x
+            || lo.y > 0.012
+        {
+            return;
+        }
+        let start = (lo + hi) * 0.5;
+        let end = (a + b) * 0.5 - DVec3::Z * 0.022;
+        let delta = (end - start).with_y(-0.004 - lo.y);
+        let ratio = ((b.z - a.z + 0.009) / span.z).clamp(1., 1.14);
+        if delta.length() > 0.05 {
+            return;
+        }
+        transforms.push((start, delta, ratio));
+    }
+    for p in points {
+        let (start, delta, ratio) = transforms[usize::from(p.x > 0.)];
+        let strength =
+            ramp(0.27, 0.07, p.y) * ramp(0.015, 0.04, p.x.abs()) * ramp(0.145, 0.085, p.z.abs());
+        *p += (delta + (*p - start).with_y(0.) * (ratio - 1.)) * strength;
+    }
 }
 
 pub(in super::super) fn register(
@@ -313,14 +465,68 @@ pub(in super::super) fn register(
     mesh: &Mesh,
     stop: &AtomicBool,
 ) -> Result<Option<Vec<DVec3>>> {
-    let Some(mut points) = source(mesh) else {
+    let Some((mut points, gloves)) = source(mesh) else {
         return Ok(None);
     };
     let Some((a, b)) = bounds(profile.body.positions.iter().copied()) else {
         return Ok(None);
     };
     let height = b.y - a.y;
+    let Some(hands) = fingerless::place(mesh, &points, &gloves, profile, height) else {
+        return Ok(None);
+    };
+    if headwear(mesh, &mut points) {
+        // The horns were part of the measured height. Compare the
+        // garment's shoulder line to the wearer's before stretching the
+        // rest of the suit into that gap during contact resolution.
+        let shoulder =
+            |p: &DVec3| (0.097..0.123).contains(&p.x.abs()) && p.z.abs() < 0.08 && p.y < 0.86;
+        let top = points
+            .iter()
+            .copied()
+            .filter(shoulder)
+            .map(|p| p.y)
+            .reduce(f64::max);
+        let body = profile
+            .body
+            .positions
+            .iter()
+            .map(|&p| (p - DVec3::Y * a.y) / height)
+            .filter(shoulder)
+            .map(|p| p.y)
+            .reduce(f64::max);
+        if let Some((top, body)) = top.zip(body) {
+            let lift = (body - top + 0.006).clamp(0., 0.055);
+            for p in &mut points {
+                p.y += lift
+                    * ramp(0.55, 0.79, p.y)
+                    * ramp(0.895, 0.84, p.y)
+                    * ramp(0.23, 0.13, p.x.abs());
+            }
+        }
+    } else {
+        let temple = profile
+            .body
+            .positions
+            .iter()
+            .map(|&p| (p - DVec3::Y * a.y) / height)
+            .filter(|p| (0.91..0.95).contains(&p.y))
+            .map(|p| p.x.abs())
+            .reduce(f64::max)
+            .unwrap_or(0.);
+        // Give a hood or veil room for the ears before local contact
+        // smoothing. No lateral expansion at the neckline or the crown.
+        if (0.04..0.075).contains(&temple) {
+            for p in points.iter_mut().filter(|p| (0.85..0.99).contains(&p.y)) {
+                let amount =
+                    ramp(0.85, 0.91, p.y) * ramp(0.99, 0.95, p.y) * ramp(0.10, 0.06, p.x.abs());
+                p.x *= 1. + amount * (temple / 0.048 - 1.).clamp(0., 0.18);
+            }
+        }
+    }
+    footwear(profile, &mut points, a.y, height);
     let mut offsets = [DVec3::ZERO; 2];
+    let mut sleeves = [None, None];
     for (i, sign) in [-1., 1.].into_iter().enumerate() {
         let Some([_, elbow, hand]) = joints(profile, sign) else {
             return Ok(None);
@@ -333,6 +539,8 @@ pub(in super::super) fn register(
         let tip = middle(end.filter(|p| p.x * sign > edge - 0.036)).unwrap();
         let goal = hand.lerp(elbow, 0.18) * DVec3::new(sign, 1., 1.);
         offsets[i] = ((goal - DVec3::Y * a.y) / height - tip).clamp_length_max(0.12);
+        let normalize = |p| (p - DVec3::Y * a.y) / height;
+        sleeves[i] = Sleeve::measure(&points, normalize(elbow), normalize(hand));
     }
     for (i, p) in points.iter_mut().enumerate() {
         if i % 2048 == 0 {
@@ -341,7 +549,15 @@ pub(in super::super) fn register(
         let side = usize::from(p.x > 0.);
         let amount = ramp(0.105, 0.245, p.x.abs()) * ramp(0.46, 0.55, p.y) * ramp(0.85, 0.67, p.y);
         let center = DVec3::Z * 0.022;
-        *p = DVec3::Y * a.y + (*p + center.lerp(offsets[side], amount)) * height;
+        let mapped = if let Some(sleeve) = &sleeves[side] {
+            sleeve.map(*p, center)
+        } else {
+            *p + center.lerp(offsets[side], amount)
+        };
+        *p = DVec3::Y * a.y + mapped * height;
+    }
+    for (i, p) in hands {
+        points[i] = p;
     }
     Ok(Some(points))
 }
@@ -351,7 +567,7 @@ mod tests {
     use super::*;
     use ad_domain::{Face, Skin, VertexId};
 
-    fn suit() -> Mesh {
+    pub(super) fn suit() -> Mesh {
         let mut positions = vec![];
         for side in [-1., 1.] {
             for [x, y, z] in [[0.10, 1.8, 0.], [0.50, 1.05, 0.], [0.24, 0.04, 0.]] {
@@ -373,12 +589,100 @@ mod tests {
     }
 
     #[test]
+    fn a_sloped_sleeve_tracks_the_forearm_without_rotating_the_torso() {
+        let elbow = DVec3::new(0.18, 0.675, -0.005);
+        let hand = DVec3::new(0.255, 0.585, 0.087);
+        let mut points = vec![];
+        for i in 0..=50 {
+            let t = f64::from(i) / 50.;
+            let center = DVec3::new(0.16, 0.72, -0.05).lerp(DVec3::new(0.32, 0.56, 0.), t);
+            for corner in 0..16 {
+                let angle = f64::from(corner) * std::f64::consts::TAU / 16.;
+                points.push(center + DVec3::new(angle.cos(), angle.cos(), angle.sin()) * 0.02);
+            }
+        }
+        let sleeve = Sleeve::measure(&points, elbow, hand).unwrap();
+        let offset = DVec3::Z * 0.022;
+        let wrist = DVec3::new(0.312, 0.568, -0.0025);
+        assert!(sleeve.map(wrist, offset).distance(hand) < 0.012);
+        let band = DVec3::new(0.02, 0.02, 0.);
+        let before = 2. * band.length();
+        let after = sleeve
+            .map(wrist + band, offset)
+            .distance(sleeve.map(wrist - band, offset));
+        assert!((before - after).abs() < 0.002);
+        let torso = DVec3::new(0.08, 0.66, -0.055);
+        assert_eq!(sleeve.map(torso, offset), torso + offset);
+        assert!(Sleeve::measure(&points[..80], elbow, hand).is_none());
+    }
+
+    #[test]
+    fn a_crest_must_be_separate_before_it_can_be_raised() {
+        let mut mesh = suit();
+        mesh.positions = vec![
+            DVec3::new(0., 0.78, 0.),
+            DVec3::new(0.04, 0.79, 0.02),
+            DVec3::new(-0.05, 0.91, 0.06),
+            DVec3::new(0.05, 0.91, 0.06),
+            DVec3::new(0., 0.93, -0.05),
+            DVec3::new(0.05, 1., 0.07),
+        ];
+        let mut points = mesh.positions.clone();
+        assert!(headwear(&mesh, &mut points));
+        assert!(points[5].y > 1.05);
+        assert_eq!(&points[..2], &mesh.positions[..2]);
+        assert!(
+            (points[2].distance(points[5]) - mesh.positions[2].distance(mesh.positions[5])).abs()
+                < 1e-10
+        );
+        mesh.faces.push(Face {
+            vertices: [0, 1, 2].map(VertexId),
+            slot: 0,
+        });
+        points.clone_from(&mesh.positions);
+        assert!(!headwear(&mesh, &mut points));
+        assert_eq!(points, mesh.positions);
+    }
+
+    #[test]
+    fn match_soles_in_pairs_without_moving_a_train_or_an_unbroken_hem() -> Result<()> {
+        let mut profile = ad_interchange::load_profile(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fixed/data/profile.json"),
+        )?;
+        profile.body.positions.clear();
+        let mut boots = vec![];
+        for side in [-1., 1.] {
+            for x in [0.06, 0.12] {
+                for z in [-0.025, 0.115] {
+                    profile.body.positions.push(DVec3::new(side * x, 0., z));
+                    boots.push(DVec3::new(side * (x + 0.03), 0.002, z - 0.037));
+                }
+            }
+        }
+        let tail = DVec3::new(0.13, 0.01, -0.28);
+        boots.push(tail);
+        let mut placed = boots.clone();
+        footwear(&profile, &mut placed, 0., 1.);
+        assert_eq!(placed.last(), Some(&tail));
+        for (src, dst) in placed.iter().zip(&profile.body.positions) {
+            let p = *src + DVec3::Z * 0.022;
+            assert!(p.y < dst.y && (p.x - dst.x).abs() < 0.004 && (p.z - dst.z).abs() < 0.006);
+        }
+        boots.push(DVec3::new(0., 0.015, 0.08));
+        placed.clone_from(&boots);
+        footwear(&profile, &mut placed, 0., 1.);
+        assert_eq!(placed, boots);
+        Ok(())
+    }
+
+    #[test]
     fn a_train_does_not_move_the_crown_forward_or_flip_the_hem_up() {
         let mut mesh = suit();
         assert!(source(&mesh).is_none());
         mesh.positions
             .extend([DVec3::new(-0.7, 0., 1.), DVec3::new(0.7, 0., 1.)]);
-        let placed = source(&mesh).unwrap();
+        let placed = source(&mesh).unwrap().0;
         assert_eq!(placed[0].y, 1.);
         assert_eq!(placed[0].z, 0.);
         assert_eq!(placed[6].y, 0.);
@@ -392,7 +696,7 @@ mod tests {
         let mut mesh = suit();
         mesh.positions
             .extend([DVec3::new(-0.3, 0.1, -1.35), DVec3::new(0.3, -0.2, -1.36)]);
-        let placed = source(&mesh).unwrap();
+        let placed = source(&mesh).unwrap().0;
         assert!((placed[6].y - 0.75).abs() < 1e-8);
         assert!(
             (placed[6].distance(placed[7]) * 1.8 - mesh.positions[6].distance(mesh.positions[7]))
@@ -442,7 +746,7 @@ mod tests {
                 mesh.positions.push(DVec3::new(x * side, y, z));
             }
         }
-        let placed = source(&mesh).unwrap();
+        let placed = source(&mesh).unwrap().0;
         assert_eq!(mesh.positions[6].x, -230.);
         assert!(
             (placed[6].distance(placed[7]) * 1800. - mesh.positions[6].distance(mesh.positions[7]))
