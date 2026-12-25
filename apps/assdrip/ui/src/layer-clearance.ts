@@ -8,6 +8,7 @@ import type { FabricLayer } from "./movement.ts";
 export function panelClearance(
   layers: readonly FabricLayer[],
   world: Float32Array,
+  coverage?: Float32Array,
 ) {
   if (
     layers.length < 2 ||
@@ -106,6 +107,13 @@ export function panelClearance(
                   const sq = match.distanceToSquared(p);
                   if (sq >= reach ** 2 || sq - gap * gap > 0.036 ** 2) continue;
                   if (--remaining < 0) return;
+                  // Cache how much of each outer corner rests above
+                  // a lining in the fitted stack. Fade from 20 to 32 mm,
+                  // independently of the current pose or previous frame.
+                  if (toPoint && coverage) {
+                    const weight = Math.min(1, (0.032 - Math.sqrt(sq)) / 0.012);
+                    coverage[q / 3] = Math.max(coverage[q / 3], weight);
+                  }
                   pairs.push(q);
                   spacing.push(gap);
                 }

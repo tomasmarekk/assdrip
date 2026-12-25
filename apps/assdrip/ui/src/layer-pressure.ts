@@ -59,8 +59,10 @@ function strainLimit(
     world: Float32Array,
     delta: Float32Array,
     body: Skin,
-    recheck = false,
+    phase: "support" | "pressure" | "relax",
   ) => {
+    const recheck = phase !== "support";
+    const final = phase === "relax";
     // A second pass after the lining has settled should only soften
     // severe residual stretch. Reapplying skin lift here would count
     // pressure at the same long edge twice.
@@ -69,13 +71,16 @@ function strainLimit(
     // The posed lengths stay fixed throughout the projection. Reuse
     // them on every sweep, particularly around short triangulated hems.
     for (let j = 0; j < pairs.length; j += 2) {
+      if (final && !clearance) break;
       const u = 3 * rep[pairs[j] / 3],
         v = 3 * rep[pairs[j + 1] / 3];
-      limits[j >> 1] =
-        0.13 ** 2 *
-        ((world[u] - world[v]) ** 2 +
-          (world[u + 1] - world[v + 1]) ** 2 +
-          (world[u + 2] - world[v + 2]) ** 2);
+      // Relaxation immediately follows a solve with the same posed mesh.
+      if (!final)
+        limits[j >> 1] =
+          0.13 ** 2 *
+          ((world[u] - world[v]) ** 2 +
+            (world[u + 1] - world[v + 1]) ** 2 +
+            (world[u + 2] - world[v + 2]) ** 2);
       if (!clearance) continue;
 
       // On a covering layer the skin and the lining have already moved
@@ -155,7 +160,7 @@ function strainLimit(
         delta[b + 2] += gain * dz;
       }
     }
-    for (let pass = 0; pass < (narrow < 0 ? 6 : 12); pass++) {
+    for (let pass = 0; pass < (final ? 4 : narrow < 0 ? 6 : 12); pass++) {
       let changed = false;
       for (let j = pass < 6 ? 0 : narrow * 2; j < pairs.length; j += 2) {
         const a = pairs[j],
@@ -166,9 +171,32 @@ function strainLimit(
         const sq = dx * dx + dy * dy + dz * dz;
         const limit = limits[j >> 1];
         if (sq < 1e-12 || sq <= limit) continue;
-        if (sq > limit * 1.0001) changed = true;
-        const scale =
-          (1 - Math.sqrt(limit / sq)) / (mask[a / 3] && mask[b / 3] ? 2 : 1);
+        let ratio = Math.sqrt(limit / sq);
+        if (recheck && clearance) {
+          // A transverse bend can clear the lining with very little
+          // change in edge length. Allow up to 21% differential travel,
+          // then solve |edge + ratio * delta|² to stay within ±13%.
+          // Keep the isotropic limit on bare linings and the first pass.
+          const u = 3 * rep[a / 3],
+            v = 3 * rep[b / 3];
+          const wx = world[u] - world[v],
+            wy = world[u + 1] - world[v + 1],
+            wz = world[u + 2] - world[v + 2];
+          const spanSq = limit / 0.13 ** 2;
+          const dot = wx * dx + wy * dy + wz * dz;
+          ratio = Math.min(1, (ratio * 0.21) / 0.13);
+          const next = (sq * ratio + 2 * dot) * ratio;
+          const upper = ((1 + 0.13) ** 2 - 1) * spanSq,
+            lower = ((1 - 0.13) ** 2 - 1) * spanSq;
+          if (next > upper)
+            ratio = (-dot + Math.sqrt(dot * dot + sq * upper)) / sq;
+          if (next < lower)
+            ratio =
+              (-dot - Math.sqrt(Math.max(0, dot * dot + sq * lower))) / sq;
+          if (ratio >= 1) continue;
+        }
+        if (ratio < 0.99995) changed = true;
+        const scale = (1 - ratio) / (mask[a / 3] && mask[b / 3] ? 2 : 1);
         if (mask[a / 3]) {
           delta[a] -= scale * dx;
           delta[a + 1] -= scale * dy;
@@ -268,6 +296,7 @@ function panel(
   coversMiddle: boolean,
   pressure?: () => Float32Array | undefined,
   start?: LayerStart,
+  coverage?: Float32Array,
 ) {
   const { verts, table, stack } = layer;
   const { mask } = layer.movement!;
@@ -301,7 +330,10 @@ function panel(
   const protect = faces(layer, mask, raw);
   const grid = room
     ? materialGrid(verts, rep, ids, ids, false, 0.03)
-    : undefined;
+    : start && coverage
+      ? materialGrid(verts, rep, ids, ids, false, 0.028)
+      : undefined;
+  const travel = !room && grid ? new Float32Array(3 * mask.length) : undefined;
   const delta = new Float32Array(3 * mask.length);
   const smooth = new Float32Array(delta.length);
   const point = new Float32Array(3);
@@ -460,14 +492,22 @@ function panel(
       const x = point[0],
         y = point[1],
         z = point[2];
-      // The outside needs space for the lining as well as the skin.
+      // Reserve the extra 6 mm only where the shell covers a lining.
       let clearance =
-        !room && reference !== offset ? 0.016 : tight ? 0.005 : 0.006;
+        !room && reference !== offset
+          ? 0.01 + 0.006 * (coverage?.[i / 3] ?? 1)
+          : tight
+            ? 0.005
+            : 0.006;
       if (room) {
         // Keep a small skin allowance where moving cloth is pressing in.
         const pressure =
           closing[i] ** 2 + closing[i + 1] ** 2 + closing[i + 2] ** 2;
-        clearance += 0.00055 * Math.min(1, Math.sqrt(pressure / 0.005 ** 2));
+        const load = Math.sqrt(pressure);
+        clearance += 0.00055 * Math.min(1, load / 0.005);
+        // Under pressure only the first lining can spend its extra
+        // skin gap. A middle lining still has to clear the layer below.
+        if (!start) clearance -= 0.003 * Math.min(1, load / 0.004);
       }
       body.support(point, 0, clearance, !!room || !!start);
       const a = point[0] - x,
@@ -527,8 +567,51 @@ function panel(
     body: Skin,
     load = 0,
   ) {
+    if (travel && grid && coverage && !load) {
+      // A cuff beyond the end of its lining only needs to follow the arm.
+      // Share abrupt skin offsets across the local cloth, in this pose,
+      // without reducing separation where a lining supports the shell.
+      for (const p of ids) {
+        const i = rep[p / 3] * 3;
+        for (let d = 0; d < 3; d++)
+          travel[p + d] = delta[p + d] + reference[i + d];
+      }
+      grid.smooth(travel, smooth);
+      for (const p of ids) {
+        const blend = 0.5 * (1 - coverage[rep[p / 3]]);
+        for (let d = 0; d < 3; d++)
+          delta[p + d] += blend * (smooth[p + d] - travel[p + d]);
+      }
+      smooth.fill(0);
+    }
     capChanges(reference);
-    limit(shape, delta, body, load > 0);
+    limit(shape, delta, body, load > 0 ? "pressure" : "support");
+    // Tension can pull an already displaced contact back into the skin.
+    // Probe only points that moved at least 7 mm from raw skinning, fade
+    // in the load and share at most 2.4 mm through a short relaxation.
+    for (const p of ids) {
+      const i = rep[p / 3] * 3;
+      const x = shape[i] + delta[p],
+        y = shape[i + 1] + delta[p + 1],
+        z = shape[i + 2] + delta[p + 2];
+      const moved =
+        (raw[i] - x) ** 2 + (raw[i + 1] - y) ** 2 + (raw[i + 2] - z) ** 2;
+      if (moved < 0.007 ** 2) continue;
+      point[0] = x;
+      point[1] = y;
+      point[2] = z;
+      body.support(point, 0, 0.003, true);
+      const dx = point[0] - x,
+        dy = point[1] - y,
+        dz = point[2] - z;
+      const correction = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (correction <= 0) continue;
+      const t = 0.6 * Math.min(1, moved / 0.007 ** 2 - 1, 0.004 / correction);
+      delta[p] += t * dx;
+      delta[p + 1] += t * dy;
+      delta[p + 2] += t * dz;
+    }
+    limit(shape, delta, body, "relax");
     if (load > 0 && load < 1)
       for (const p of ids) {
         const i = rep[p / 3] * 3;
@@ -584,7 +667,12 @@ export function layerPressure(
   );
   const raw = new Float32Array(world.length);
   const closing = closingPanels(layers, world, raw);
-  const clearance = starts?.size ? panelClearance(layers, world) : undefined;
+  const coverage = starts?.size
+    ? new Float32Array(world.length / 3)
+    : undefined;
+  const clearance = coverage
+    ? panelClearance(layers, world, coverage)
+    : undefined;
   let start = 0;
   const panels = layers.map((layer, index) => {
     const end = start + layer.verts.length / 4;
@@ -598,6 +686,7 @@ export function layerPressure(
       index > 1 && rooms.has(layers[index - 1].verts),
       clearance?.[index],
       starts?.get(layer.verts),
+      clearance ? coverage?.subarray(start / 3, end / 3) : undefined,
     );
     start = end;
     return cloth;

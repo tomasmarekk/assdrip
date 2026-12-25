@@ -408,9 +408,14 @@ test("the middle layer keeps a moving shirt under the vest across a seek", () =>
   // after its own correction has settled. Recheck that displayed pose.
   const loaded = step(0.014, 0.019);
   assert.ok(loaded[1] > loaded[0] + 0.0005 && loaded[2] > loaded[1] + 0.001);
+  // The vest can bend over the raised shirt even when the coat limits
+  // travel. Restricting all bending like stretch used to invert the gap.
+  const bent = step(0.02, 0.02);
+  assert.ok(bent[1] > bent[0] + 0.0005 && bent[2] > bent[1] + 0.001);
   assert.deepEqual(step(0, 0), rest);
   assert.deepEqual(step(0.014, 0.016), pressed);
   assert.deepEqual(step(0.014, 0.019), loaded);
+  assert.deepEqual(step(0.02, 0.02), bent);
 });
 
 test("a loaded long edge responds to a narrow skin ridge between vertices without moving the pin", () => {
@@ -513,4 +518,79 @@ test("conflicting area corrections cannot push a rolled hem through its supporte
   const y = cloth.verts[49] + offset[13];
   assert.ok(y > 0 && y < cloth.verts[1]);
   assert.deepEqual(offset.slice(0, 12), new Float32Array(12));
+});
+
+test("a shell can bend over a moving ridge without stretching its pinned seam", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.04, 0, 0.03], 0);
+  cloth.verts.set([0.04, 0, 0.03], 12);
+  cloth.verts.set([0, 0.05, 0.03], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[2] = 88;
+  const offset = cloth.movement.result;
+  const start = {};
+  const settle = layerPressure(
+    [cloth],
+    new Map(),
+    new Map([[cloth.verts, start]]),
+  );
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  function step(axis) {
+    offset.fill(0);
+    start.before = offset.slice();
+    settle(pose, {
+      support(world, p) {
+        if (world[p + 1] > 0.045)
+          world[p + axis] = Math.max(
+            axis === 2 ? 0.042 : 0.062,
+            world[p + axis],
+          );
+      },
+    });
+    assert.deepEqual(offset.slice(0, 6), new Float32Array(6));
+    return offset.slice(6, 9);
+  }
+  const bend = step(2);
+  // A 13% cap on total travel used to leave this point under the ridge.
+  // Bending out of plane by 9 mm only lengthens the two sides by 1%.
+  assert.ok(bend[2] > 0.009 && bend[2] < 0.012);
+  const stretch = step(1);
+  assert.ok(
+    Math.hypot(0.04, 0.05 + stretch[1]) <= 1.13001 * Math.hypot(0.04, 0.05),
+  );
+  assert.deepEqual(step(2), bend);
+});
+
+test("a sleeve only reserves the extra skin gap where it actually covers a lining", () => {
+  const inner = panel(0.023),
+    coat = panel(0.033);
+  // Short sleeve ending 36 mm before the centre of the long one.
+  for (let i = 0; i < inner.verts.length; i += 12) inner.verts[i] -= 0.096;
+  const offset = coat.movement.result;
+  const start = {};
+  const settle = layerPressure(
+    [inner, coat],
+    new Map(),
+    new Map([[coat.verts, start]]),
+  );
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  function step() {
+    inner.movement.result.fill(0);
+    offset.fill(0);
+    start.before = offset.slice();
+    settle(pose, {
+      support(world, p, gap) {
+        if (world[p + 2] > 0.03)
+          world[p + 2] = Math.max(world[p + 2], 0.026 + gap);
+      },
+    });
+    return offset.slice();
+  }
+  const result = step();
+  const lift = (x) => result[3 * (60 + x) + 2];
+  assert.ok(lift(-5) > 0.007);
+  assert.ok(lift(5) > 0.002 && lift(5) < 0.004);
+  assert.ok(lift(-2) > lift(5) && lift(-2) < lift(-5));
+  assert.deepEqual(step(), result);
 });
