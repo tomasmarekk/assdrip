@@ -191,6 +191,80 @@ fn sleeve_trial(
     Ok(Some(points))
 }
 
+// The bottom of a cropped top can consist solely of a bow on the
+// back. Treating its two tails as a complete torso section maps one
+// end through the stomach. Keep a single source frame through the
+// chest, letting the wearer's actual sections determine the taper.
+fn chest_trial(
+    pattern: Pattern,
+    profile: &Profile,
+    mesh: &Mesh,
+    gap: f64,
+    close: bool,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let src = Sections::new(mesh, stop)?;
+    let body = Sections::new(&profile.body, stop)?;
+    let trunk = Shape::new(&body, Cut::Upper, true)?.trunk;
+    let radius = mesh
+        .positions
+        .iter()
+        .map(|p| {
+            let q = (*p - src.origin) / src.height;
+            DVec2::new(q.x.abs(), q.z.abs())
+        })
+        .fold(DVec2::ZERO, DVec2::max)
+        .max(DVec2::splat(0.06));
+    let mut trial = Vec::with_capacity(mesh.positions.len());
+    for (i, p) in mesh.positions.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let q = (*p - src.origin) / src.height;
+        let y = pattern.low + q.y * (pattern.high - pattern.low);
+        let target = lookup(&trunk, y.min(0.798));
+        let v = chest_point(q, y, target, radius, close);
+        trial.push(body.origin + body.height * v);
+    }
+    contour::strain::limit(mesh, &mut trial, stop)?;
+    contour::conform(
+        profile,
+        mesh,
+        &mut trial,
+        contour::Target {
+            cut: Some(Cut::Upper),
+            torso: None,
+            locked: &[],
+            gap,
+            pull: if close { 1. } else { 0.4 },
+        },
+        stop,
+    )?;
+    contour::strain::resolve(&profile.body, mesh, &mut trial, stop)?;
+    Ok(trial)
+}
+
+fn chest_point(q: DVec3, y: f64, target: Oval, radius: DVec2, close: bool) -> DVec3 {
+    // Keep an already well-scaled top close enough to clear lowered
+    // arms. A panel under high tension needs more room at the sides.
+    let (width, depth) = if close {
+        (
+            target.radius.x.min(0.074) + 0.003,
+            target.radius.y.max(0.05) + 0.008,
+        )
+    } else {
+        (
+            target.radius.x.min(0.083) + 0.008,
+            target.radius.y.max(0.052) + 0.012,
+        )
+    };
+    DVec3::new(
+        target.mid.x + q.x * width / radius.x,
+        y,
+        target.mid.y + q.z * depth / radius.y,
+    )
+}
+
 pub(super) fn compare(
     pattern: Pattern,
     profile: &Profile,
@@ -200,8 +274,8 @@ pub(super) fn compare(
     stop: &AtomicBool,
 ) -> Result<()> {
     let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
-    let current = Quality::measure(&skin, mesh, points, stop)?;
-    if !current.needs_alternative() {
+    let mut current = Quality::measure(&skin, mesh, points, stop)?;
+    if pattern.cut != Cut::Upper && !current.needs_alternative() {
         return Ok(());
     }
     // Keep an elevated top in its detected frame. Re-inferring the up axis
@@ -223,6 +297,31 @@ pub(super) fn compare(
     } else {
         None
     };
+    if let Some(chest) = &oriented {
+        let mut scan = skin.track_crossings(mesh);
+        let hits = scan(points, stop).map_err(author::failure)?.len();
+        if (hits != 0 || current.needs_alternative())
+            && let Ok(trial) =
+                chest_trial(pattern, profile, chest, gap, current.stretch <= 2., stop)
+        {
+            let quality = Quality::measure(&skin, mesh, &trial, stop)?;
+            let count = scan(&trial, stop).map_err(author::failure)?.len();
+            if current.accepts(&quality, hits, count)
+                || (count < hits
+                    && quality.inside <= current.inside
+                    && quality.stretch < current.stretch.max(2.)
+                    && quality.rms < current.rms + 0.01
+                    && quality.farthest < current.farthest.max(0.14))
+            {
+                *points = trial;
+                current = quality;
+            }
+        }
+        ad_geometry::check(stop).map_err(author::failure)?;
+    }
+    if !current.needs_alternative() {
+        return Ok(());
+    }
     let shoulders = Pattern {
         cut: Cut::Outfit,
         turns: if oriented.is_some() { 4 } else { pattern.turns },
@@ -271,6 +370,24 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn narrow_ties_below_a_crop_top_stay_behind_the_torso() {
+        let section = Oval {
+            mid: DVec2::new(0., 0.015),
+            radius: DVec2::new(0.085, 0.055),
+        };
+        let radius = DVec2::new(0.35, 0.29);
+        for close in [true, false] {
+            let tail = |x, z| chest_point(DVec3::new(x, 0., z), 0.62, section, radius, close);
+            let left = tail(-0.02, -0.26);
+            let right = tail(0.02, -0.28);
+            assert!(left.z < section.mid.y - section.radius.y);
+            assert!(right.z < section.mid.y - section.radius.y);
+            assert!(left.x < right.x && right.x - left.x < 0.012);
+            assert!(tail(0., 0.29).z > section.mid.y + section.radius.y);
+        }
+    }
 
     #[test]
     fn sleeve_projection_requires_less_stretch_and_fewer_intersections() {
