@@ -143,10 +143,26 @@ fn waistcoat_axis(size: DVec3, center: DVec3, points: &[DVec3]) -> Option<DMat3>
             .filter(|&(&n, other)| n >= 24 && n >= 3 * other)
             .count();
         if votes >= 3 {
-            return Some(if i == 1 {
+            let basis = if i == 1 {
                 DMat3::from_cols(-DVec3::X, DVec3::Z, DVec3::Y)
             } else {
                 DMat3::from_cols(DVec3::X, -DVec3::Z, DVec3::Y)
+            };
+            // Broad shoulders can exceed even the width of a flared
+            // hem. A plunging neckline stops the button panel well
+            // before the back of the collar on that end alone.
+            let mut extent = [-1.0_f64; 2];
+            for &p in points {
+                let q = basis * ((p - center) / size);
+                if q.y.abs() > 0.36 {
+                    let end = usize::from(q.y > 0.);
+                    extent[end] = extent[end].max(q.z);
+                }
+            }
+            return Some(if extent[0] > -1. && extent[0] < 0.18 && extent[1] > 0.35 {
+                DMat3::from_diagonal(DVec3::new(-1., -1., 1.)) * basis
+            } else {
+                basis
             });
         }
     }
@@ -1318,6 +1334,34 @@ mod tests {
             assert_eq!(up * DVec3::Z, DVec3::Y);
             assert_eq!(up * (DVec3::Y * sign), DVec3::Z);
             assert_eq!(up.determinant(), 1.);
+        }
+    }
+
+    #[test]
+    fn broad_shoulders_with_a_recessed_neckline_are_not_the_hem() {
+        for sign in [-1., 1.] {
+            for scale in [0.01, 1., 100.] {
+                let size = DVec3::new(0.42, 0.34, 0.56) * scale;
+                let mut points = vec![];
+                for x in [-1., 1.] {
+                    for y in [-0.5, 0.11] {
+                        points.push(size * DVec3::new(0.50 * x, sign * y, -0.5));
+                    }
+                    for y in [-0.5, 0.5] {
+                        points.push(size * DVec3::new(0.38 * x, sign * y, 0.5));
+                    }
+                }
+                for z in [-0.25, -0.08, 0.1, 0.28] {
+                    for i in 0..64 {
+                        let x = i as f64 / 640. - 0.05;
+                        points.push(size * DVec3::new(x, sign * 0.4, z));
+                    }
+                }
+                let axis = orient(Cut::Upper, -size * 0.5, size * 0.5, &points);
+                assert_eq!(axis * -DVec3::Z, DVec3::Y);
+                assert_eq!(axis * (DVec3::Y * sign), DVec3::Z);
+                assert_eq!(axis.determinant(), 1.);
+            }
         }
     }
 
