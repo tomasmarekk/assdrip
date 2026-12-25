@@ -44,6 +44,7 @@ pub enum Operation {
     },
     Registered {
         distance_mm: f64,
+        auto_range: bool,
         cut: crate::studio::pattern::Cut,
     },
 }
@@ -465,9 +466,13 @@ impl Request {
             }
             op @ (Operation::Transfer { .. } | Operation::Registered { .. }) => {
                 use crate::studio::pattern::Cut;
-                let (distance_mm, pin, cut) = match op {
-                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, None),
-                    Operation::Registered { distance_mm, cut } => (distance_mm, vec![], Some(cut)),
+                let (distance_mm, pin, cut, auto_range) = match op {
+                    Operation::Transfer { distance_mm, pin } => (distance_mm, pin, None, false),
+                    Operation::Registered {
+                        distance_mm,
+                        cut,
+                        auto_range,
+                    } => (distance_mm, vec![], Some(cut), auto_range),
                     _ => unreachable!(),
                 };
                 let mut pinned = std::collections::BTreeMap::new();
@@ -487,6 +492,21 @@ impl Request {
                 };
                 let limit = options.limit;
                 let tx = match cut {
+                    Some(cut) if auto_range => {
+                        use ad_motion::Registration;
+                        let registration = match cut {
+                            Cut::Sleeves => Registration::Sleeves(&profile.rig),
+                            Cut::Legs => Registration::Trousers(&profile.rig),
+                            _ => Registration::Aligned,
+                        };
+                        ad_motion::transfer_automatic(
+                            &profile.body,
+                            &mesh,
+                            options,
+                            registration,
+                            stop,
+                        )
+                    }
                     Some(Cut::Sleeves) => ad_motion::transfer_sleeves(
                         &profile.body,
                         &profile.rig,
@@ -801,6 +821,7 @@ pub fn batch(scene: &mut Scene, op: Operation) -> Result<()> {
     Ok(())
 }
 pub(super) struct Tailoring {
+    pub auto_range: bool,
     pub placement_only: bool,
     pub cached: Option<Vec<glam::DVec3>>,
     pub dress: bool,
@@ -831,6 +852,7 @@ pub(super) fn tailor(
     stop: &AtomicBool,
 ) -> Result<String> {
     let Tailoring {
+        auto_range,
         placement_only,
         cached,
         dress,
@@ -946,11 +968,27 @@ pub(super) fn tailor(
                 Some(profile),
                 Operation::Registered {
                     distance_mm: distance,
+                    auto_range: auto_range
+                        && !matches!(
+                            pattern.cut,
+                            crate::studio::pattern::Cut::Placed
+                                | crate::studio::pattern::Cut::Exact
+                        ),
                     cut: pattern.weight_cut(),
                 },
             );
             transfer.layout.solved = Some(Solved(Arc::new(mesh)));
             let weighted = transfer.run(stop)?;
+            let summary = if let Some((count, reach)) =
+                weighted.review.as_ref().and_then(|r| r.extended)
+            {
+                format!(
+                    "{summary}\nReview loose panels. Auto fit sampled {count} points up to {:.0} mm from the body.",
+                    reach * 1000.
+                )
+            } else {
+                summary
+            };
             (weighted.mesh.unwrap(), summary, weighted.review)
         }
     } else if let Some(hem) = hem {
@@ -1368,6 +1406,7 @@ mod tests {
             placement,
             Tailoring {
                 cached: None,
+                auto_range: false,
                 placement_only: true,
                 pattern: Some(pattern),
                 hem: None,

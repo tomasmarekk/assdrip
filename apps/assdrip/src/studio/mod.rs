@@ -268,6 +268,8 @@ enum Action {
         distance: f64,
     },
     Tailor {
+        #[serde(default, rename = "autoRange")]
+        auto_range: bool,
         #[serde(default, rename = "placementOnly")]
         placement_only: bool,
         id: String,
@@ -973,6 +975,7 @@ impl Workspace {
                 self.fitted = None;
             }
             Tailor {
+                auto_range,
                 placement_only,
                 id,
                 revision,
@@ -1011,6 +1014,7 @@ impl Workspace {
                     revision,
                     placement,
                     author::Tailoring {
+                        auto_range,
                         placement_only,
                         cached,
                         dress,
@@ -2300,6 +2304,7 @@ mod interaction_tests {
             )?;
             ws.apply(
                 Action::Tailor {
+                    auto_range: false,
                     placement_only: false,
                     id: id.clone(),
                     revision: 0,
@@ -2715,6 +2720,7 @@ mod interaction_tests {
                     }
                 } else {
                     Action::Tailor {
+                        auto_range: false,
                         placement_only: false,
                         id: id.clone(),
                         revision: 0,
@@ -3157,6 +3163,7 @@ mod interaction_tests {
             std::fs::write(output.join(format!("{name}-reg.bin")), encode_points(&raw))?;
             let state = ws.apply(
                 Action::Tailor {
+                    auto_range: false,
                     placement_only: false,
                     id,
                     revision: 0,
@@ -3369,6 +3376,7 @@ mod interaction_tests {
         let start = std::time::Instant::now();
         let result = ws.apply(
             Action::Tailor {
+                auto_range: false,
                 placement_only: false,
                 id: piece.id.clone(),
                 revision: 0,
@@ -3464,6 +3472,7 @@ mod interaction_tests {
         println!("{} triangles after explicit import", layer["faces"]);
         let start = std::time::Instant::now();
         let fitted = run(Action::Tailor {
+            auto_range: false,
             placement_only: false,
             id: id.clone(),
             revision: 0,
@@ -3653,6 +3662,7 @@ mod interaction_tests {
             let start = std::time::Instant::now();
             let state = workspace.apply(
                 Action::Tailor {
+                    auto_range: false,
                     placement_only: false,
                     id: id.clone(),
                     revision: 0,
@@ -3797,6 +3807,7 @@ mod interaction_tests {
                 (pattern::Cut::Sleeves, 0.465, 0.852)
             };
             let state = run(Action::Tailor {
+                auto_range: false,
                 placement_only: false,
                 id: id.clone(),
                 revision: 0,
@@ -4244,6 +4255,7 @@ mod interaction_tests {
             std::fs::write(output.join(file), data)?;
         }
         let tailor = |revision, placement| Action::Tailor {
+            auto_range: false,
             placement_only: false,
             id: id.clone(),
             revision,

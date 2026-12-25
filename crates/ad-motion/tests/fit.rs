@@ -42,6 +42,43 @@ fn patch(z: f64) -> Mesh {
     ])
 }
 #[test]
+fn automatic_distance_only_extends_unanchored_islands_and_never_uses_root() {
+    let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
+    let stop = AtomicBool::new(false);
+    let pinned = Default::default();
+    let opts = || Options {
+        lining: &[],
+        limit: 3,
+        distance_m: 0.085,
+        pinned: &pinned,
+    };
+    let auto = |cloth: &Mesh| {
+        ad_motion::transfer_automatic(
+            &body,
+            cloth,
+            opts(),
+            ad_motion::Registration::Aligned,
+            &stop,
+        )
+    };
+    let mut cloth = patch(0.12);
+    cloth.positions[2].z = 0.19;
+    assert!(matches!(
+        ad_motion::transfer_registered(&body, &cloth, opts(), &stop),
+        Err(Failure::Unassigned(_))
+    ));
+    let extended = auto(&cloth).unwrap();
+    assert_eq!(extended.extended, [0, 1]);
+    assert_eq!(extended.interpolated, [2]);
+    assert_eq!(extended.skin.at(VertexId(0)).unwrap().len(), 3);
+    cloth.positions[0].z = 0.01;
+    let ordinary = auto(&cloth).unwrap();
+    assert!(ordinary.extended.is_empty());
+    assert_eq!(ordinary.interpolated, [1, 2]);
+    assert!(matches!(auto(&patch(0.31)), Err(Failure::Unassigned(_))));
+}
+
+#[test]
 fn gap_locks_cancellation_and_no_unrequested_shrink() {
     let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
     let stop = AtomicBool::new(false);

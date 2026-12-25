@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 enum Source {
     #[default]
     Body,
+    Extended,
     Interpolated,
     Lining,
     Pinned,
@@ -20,7 +21,7 @@ struct Entry {
 }
 impl Entry {
     fn warning(&self) -> bool {
-        self.loss > 0.02
+        self.loss > 0.02 || self.source == Source::Extended
     }
     fn indirect(&self) -> bool {
         matches!(self.source, Source::Interpolated | Source::Lining)
@@ -28,6 +29,7 @@ impl Entry {
     fn label(&self) -> &'static str {
         match self.source {
             Source::Body => "Body sample",
+            Source::Extended => "Extended body search",
             Source::Interpolated => "Interpolated",
             Source::Pinned => "Rigid assignment",
             Source::Lining => "Outer panel",
@@ -40,6 +42,7 @@ pub struct Review {
     rows: Vec<Entry>,
     flagged: Vec<usize>,
     pub visible: bool,
+    pub extended: Option<(usize, f64)>,
 }
 impl Review {
     pub fn new(
@@ -50,6 +53,9 @@ impl Review {
         let mut rows = vec![Entry::default(); tx.samples.len()];
         for &i in &tx.interpolated {
             rows[i].source = Source::Interpolated;
+        }
+        for &i in &tx.extended {
+            rows[i].source = Source::Extended;
         }
         for &i in &tx.linked {
             rows[i].source = Source::Lining;
@@ -70,6 +76,14 @@ impl Review {
             .collect::<Vec<_>>();
         flagged.sort_by(|&a, &b| rows[b].loss.total_cmp(&rows[a].loss).then(a.cmp(&b)));
         Self {
+            extended: (!tx.extended.is_empty()).then(|| {
+                let reach = tx
+                    .extended
+                    .iter()
+                    .map(|&i| tx.samples[i].distance)
+                    .fold(0., f64::max);
+                (tx.extended.len(), reach)
+            }),
             revision: Revision(0),
             rows,
             flagged,
@@ -100,7 +114,7 @@ impl Review {
         if self.visible {
             ui.colored_label(Color32::from_rgb(124, 155, 232), "Blue  ·  body or rigid");
             ui.colored_label(MINT, "Teal  ·  interpolated or lining");
-            ui.colored_label(AMBER, "Orange  ·  over 2% removed");
+            ui.colored_label(AMBER, "Orange  ·  extended search or over 2% removed");
             ui.weak(
                 "Loss at the influence limit, before locks. The map follows this transfer only.",
             );

@@ -12,7 +12,7 @@ use std::{
 
 pub type Weights = BTreeMap<BoneId, f64>;
 
-enum Registration<'a> {
+pub enum Registration<'a> {
     None,
     Aligned,
     Sleeves(&'a ad_domain::Skeleton),
@@ -24,6 +24,8 @@ pub struct Transfer {
     pub skin: Skin,
     pub samples: Vec<Hit>,
     pub interpolated: Vec<usize>,
+    /// Direct samples outside the nominal range on otherwise unsupported islands.
+    pub extended: Vec<usize>,
     /// Points projected onto the explicitly selected outer panel.
     pub linked: Vec<usize>,
     pub loss: Vec<(usize, f64)>,
@@ -205,7 +207,7 @@ pub fn transfer(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, Registration::None, stop)
+    transfer_impl(body, garment, options, Registration::None, false, stop)
 }
 
 /// A registered garment may contain isolated, reversed lining and trim.
@@ -217,7 +219,7 @@ pub fn transfer_registered(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, Registration::Aligned, stop)
+    transfer_impl(body, garment, options, Registration::Aligned, false, stop)
 }
 
 /// Bind an aligned sleeved garment to both surfaces of the armhole. Falls
@@ -229,7 +231,14 @@ pub fn transfer_sleeves(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, Registration::Sleeves(rig), stop)
+    transfer_impl(
+        body,
+        garment,
+        options,
+        Registration::Sleeves(rig),
+        false,
+        stop,
+    )
 }
 
 /// Bind the top of a trouser inseam towards the wearer's own hip on each side.
@@ -240,7 +249,30 @@ pub fn transfer_trousers(
     options: Options<'_>,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
-    transfer_impl(body, garment, options, Registration::Trousers(rig), stop)
+    transfer_impl(
+        body,
+        garment,
+        options,
+        Registration::Trousers(rig),
+        false,
+        stop,
+    )
+}
+
+/// Auto fit can search farther for a disconnected panel without a single
+/// reliable sample. Never extend a manually selected range, reuse a sample
+/// from another cloth island, or guess a root bone.
+pub fn transfer_automatic(
+    body: &Mesh,
+    garment: &Mesh,
+    options: Options<'_>,
+    registration: Registration<'_>,
+    stop: &AtomicBool,
+) -> Result<Transfer> {
+    if matches!(registration, Registration::None) || options.distance_m > 0.30 {
+        return Err(Failure::InvalidInput);
+    }
+    transfer_impl(body, garment, options, registration, true, stop)
 }
 
 struct Inseam {
@@ -389,6 +421,7 @@ fn transfer_impl(
     garment: &Mesh,
     options: Options<'_>,
     registration: Registration<'_>,
+    automatic: bool,
     stop: &AtomicBool,
 ) -> Result<Transfer> {
     let surface = Surface::build(body, stop)?;
@@ -401,6 +434,7 @@ fn transfer_impl(
     let n = normals(&garment.faces, &garment.positions);
     let mut samples = vec![];
     let mut missing = vec![false; garment.positions.len()];
+    let mut extended = vec![];
     let mut linked = vec![];
     let mut weights = vec![];
     if !options.distance_m.is_finite() || options.distance_m <= 0. {
@@ -514,7 +548,42 @@ fn transfer_impl(
                     samples[i] = h;
                 }
             }
-            interpolate(&graph.adjacent, &mut weights, stop)?;
+            match interpolate(&graph.adjacent, &mut weights, stop) {
+                Err(Failure::Unassigned(ids)) if automatic => {
+                    // This panel is still completely unsupported after the
+                    // seam probes. Sample only its closest band. Leave
+                    // loose ends for interpolation along the actual panel.
+                    let mut unresolved = vec![false; weights.len()];
+                    for i in ids {
+                        unresolved[i] = true;
+                    }
+                    for group in &graph.components {
+                        if !unresolved[group[0]] {
+                            continue;
+                        }
+                        check(stop)?;
+                        let nearest = group
+                            .iter()
+                            .filter(|&&i| !samples[i].ambiguous)
+                            .map(|&i| samples[i].distance)
+                            .fold(f64::INFINITY, f64::min);
+                        let band = (nearest + 0.025).min(0.30);
+                        for (n, &i) in group.iter().enumerate() {
+                            if n % 512 == 0 {
+                                check(stop)?;
+                            }
+                            let h = samples[i];
+                            if !h.ambiguous && h.distance <= band {
+                                weights[i] = sample(body, h)?;
+                                extended.push(i);
+                                missing[i] = false;
+                            }
+                        }
+                    }
+                    interpolate(&graph.adjacent, &mut weights, stop)?;
+                }
+                result => result?,
+            }
         }
         other => other?,
     }
@@ -543,6 +612,7 @@ fn transfer_impl(
     Ok(Transfer {
         skin,
         samples,
+        extended,
         interpolated: missing
             .into_iter()
             .enumerate()
