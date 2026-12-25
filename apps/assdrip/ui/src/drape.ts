@@ -20,7 +20,9 @@ export function skirtSupport(
   let minX = Infinity,
     maxX = -Infinity,
     front = -Infinity,
-    back = Infinity;
+    back = Infinity,
+    low = Infinity,
+    high = -Infinity;
   const amount = new Float32Array(mask.length);
   for (const p of particles) {
     const id = p / 3,
@@ -42,6 +44,8 @@ export function skirtSupport(
     minX = Math.min(minX, verts[base]);
     maxX = Math.max(maxX, verts[base]);
     if (Math.min(l, r) > 0.05) {
+      low = Math.min(low, verts[base + 1]);
+      high = Math.max(high, verts[base + 1]);
       front = Math.max(front, verts[base + 2]);
       back = Math.min(back, verts[base + 2]);
     }
@@ -116,7 +120,7 @@ export function skirtSupport(
     const free = 0.18 + 0.82 * swing;
     return free + (1 - free) * flare;
   }
-  return { pelvis, amount, shift, support };
+  return { pelvis, amount, shift, support, span: high - low };
 }
 
 // Horizontal slices of the moving legs form an inner envelope under the

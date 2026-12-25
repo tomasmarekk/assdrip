@@ -947,14 +947,55 @@ export function skinGuard(
     }
   }
   const mid = new Float32Array(3);
-  function spread(partial: boolean) {
+  // A shared skirt panel may lie farther behind a bent knee than
+  // the reach of a point contact. Use the same moving leg envelope
+  // as painted cloth, with separate travel only on the free panel.
+  function longHem() {
+    if (rig || !names.length) return;
+    const skirt = skirtSupport(
+      verts,
+      table,
+      free.map((v) => (v ? 255 : 0)),
+      rep,
+      particles,
+      names,
+    );
+    if (!skirt || skirt.span <= 0) return;
+    const { amount, pelvis, span } = skirt;
+    const panel = particles.filter((p) => amount[p / 3] > 0);
+    // Spread displacement in material space before testing the skin.
+    // Moving each contact independently can fold the cloth at the knee.
+    const field = materialGrid(verts, rep, panel, panel, false, 0.1);
+    function lift(pose: Float32Array, body: ReturnType<typeof bodyContacts>) {
+      // Only a band of shared hip and thigh weights extending
+      // well below the knees qualifies. Keep short skirts and trousers
+      // on the ordinary point contacts.
+      if (!body.height || span < 0.37 * body.height) return;
+      const drape = body.envelope(pose, pelvis);
+      for (const p of panel) {
+        drape(offsets, p, 0.6 * amount[p / 3]);
+        for (let j = p; j < p + 3; j++) offsets[j] -= posePoints[j];
+      }
+      // Recover some lost reach after averaging. The contact pass
+      // bounds the entire displacement including this correction.
+      field.smooth(offsets, smooth);
+      for (const p of panel)
+        for (let j = p; j < p + 3; j++)
+          offsets[j] = posePoints[j] + 1.16 * smooth[j] * amount[p / 3];
+      return amount;
+    }
+    return { lift, bytes: panel.byteLength + amount.byteLength + field.bytes };
+  }
+  const hem = longHem();
+  function spread(partial: boolean, lift?: Float32Array) {
     for (const p of particles) {
       offsets[p] -= posePoints[p];
       offsets[p + 1] -= posePoints[p + 1];
       offsets[p + 2] -= posePoints[p + 2];
       const sq = offsets[p] ** 2 + offsets[p + 1] ** 2 + offsets[p + 2] ** 2;
-      if (sq > radius * radius)
-        for (let j = 0; j < 3; j++) offsets[p + j] *= radius / Math.sqrt(sq);
+      const limit = lift ? radius + 0.045 * lift[p / 3] : radius;
+      if (sq > limit * limit)
+        for (let j = 0; j < 3; j++) offsets[p + j] *= limit / Math.sqrt(sq);
     }
     grid.smooth(offsets, smooth, partial);
   }
@@ -1071,6 +1112,7 @@ export function skinGuard(
       skinPoint(verts, table, pose, rep[p / 3], posePoints, p, 0, stack);
     }
     offsets.set(posePoints);
+    const lift = layered ? undefined : hem?.lift(pose, body);
     for (const p of particles) {
       if (free[p / 3]) support(p);
     }
@@ -1096,7 +1138,7 @@ export function skinGuard(
     if (glove || !dense) {
       // The shared field can leave a shoulder or finger inside the skin.
       // Re-test the disturbed area before spreading the final correction.
-      spread(true);
+      spread(true, lift);
       for (const p of particles) {
         const movable = free[p / 3];
         const disturbed =
@@ -1107,7 +1149,7 @@ export function skinGuard(
         if (movable && disturbed) support(p);
       }
     }
-    spread(false);
+    spread(false, lift);
     const wrist = rig === "wrist" && !dense && !coupled;
     if (coupled || wrist) {
       if (pinned)
@@ -1220,6 +1262,7 @@ export function skinGuard(
       (pinch?.byteLength ?? 0) +
       (patch?.byteLength ?? 0) +
       (pinned?.byteLength ?? 0) +
+      (hem?.bytes ?? 0) +
       free.byteLength +
       grid.bytes +
       offsets.byteLength +

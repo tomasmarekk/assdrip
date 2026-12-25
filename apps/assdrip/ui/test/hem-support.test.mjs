@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { skirtContacts, skirtSupport } from "../src/drape.ts";
-import { bodyContacts, fabricMotion } from "../src/movement.ts";
+import { bodyContacts, fabricMotion, skinGuard } from "../src/movement.ts";
 
 const names = ["pelvis", "thigh_l", "thigh_r"];
 const identity = Float32Array.of(
@@ -111,4 +111,38 @@ test("a close hem clears the knee after blending, also on direct seek and replay
   assert.deepEqual(motion.result, start);
   for (let frame = 0; frame < 8; frame++) motion.advance(pose, 1 / 60, body);
   assert.deepEqual(motion.result, settled);
+});
+
+test("a long common panel clears a deep knee while pins, layers and short hems stay fixed", () => {
+  const surface = new Float32Array(14 * 12);
+  for (const [i, p] of [
+    [0, 0, 0],
+    [0, 1.75, 0],
+    ...[-0.14, 0, 0.14].flatMap((x) =>
+      [0.07, 0.24].flatMap((z) => [0.59, 0.61].map((y) => [x, y, z])),
+    ),
+  ].entries())
+    surface.set([...p, 0, 0, 1, 0, 0, 0, 1, i, 0], 12 * i);
+  const body = bodyContacts(surface, Float32Array.of(0, 1));
+  const pose = rest();
+  body.poseBody(pose);
+  function drape(hem, split = false, layered = false) {
+    const data = new Float32Array(9 * 12);
+    data.set(verts);
+    data[4 * 12 + 11] = 1;
+    data.set([0, hem, 0.18, 0, 0, 1, 0, 0, split ? 3 : 0, 3, 5, 0], 5 * 12);
+    data.set([0, 0.9, 0.18, 0, 0, 1, 0, 0, 0, 3, 6, 0], 6 * 12);
+    data.set(data.slice(24, 36), 7 * 12);
+    data.set([0.11, 0.6, 0.18, 0, 0, 1, 0, 0, 0, 3, 7, 1], 8 * 12);
+    const table = Float32Array.of(...weights, 0, 0.2, 1, 0.8, 2, 0);
+    const guard = skinGuard(data, table, faces, undefined, names);
+    guard.advance(pose, body, undefined, 0.007, layered);
+    assert.deepEqual(guard.result.slice(6, 9), guard.result.slice(21, 24));
+    assert.deepEqual([...guard.result.slice(24)], [0, 0, 0]);
+    return guard.result[8];
+  }
+  assert.ok(drape(0.1) > 0.06);
+  assert.equal(drape(0.55), 0);
+  assert.equal(drape(0.1, true), 0);
+  assert.equal(drape(0.1, false, true), 0);
 });
