@@ -678,7 +678,15 @@ fn transfer_impl(
     if let Registration::Sleeves(rig) = registration
         && options.lining.is_empty()
     {
-        sleeves::blend(&surface, body, rig, garment, &options, &mut weights, stop)?;
+        sleeves::blend(
+            &surface,
+            (body, rig),
+            garment,
+            &options,
+            automatic.then_some(&graph),
+            &mut weights,
+            stop,
+        )?;
     }
     let mut loss = vec![];
     let mut skin = Skin {

@@ -1,6 +1,8 @@
 //! Skinning at the armhole. A nearest-triangle assignment jumps from the
 //! rib cage to the upper arm along a line through the sleeve. Sample each
 //! surface independently and taper the blend away from the crease.
+mod armhole;
+
 use super::{Options, Weights, sample};
 use ad_domain::{Mesh, Skeleton, VertexId};
 use ad_geometry::{Failure, Result, Surface, check};
@@ -97,10 +99,10 @@ impl Field<'_> {
 
 pub(super) fn blend(
     surface: &Surface<'_>,
-    body: &Mesh,
-    rig: &Skeleton,
+    (body, rig): (&Mesh, &Skeleton),
     garment: &Mesh,
     options: &Options<'_>,
+    automatic: Option<&ad_geometry::Topology>,
     rows: &mut [Weights],
     stop: &AtomicBool,
 ) -> Result<()> {
@@ -330,6 +332,15 @@ pub(super) fn blend(
             let free = fade((gap - 0.0012 * h) / (0.011 * h));
             let amount = 0.8 * f * f * (3. - 2. * f) * free * across * across * (3. - 2. * across);
             field.blend(body, p, p, options.distance_m, amount, row)?;
+        }
+        // Full outfits also use this path. Only regularize auto-fitted
+        // tops with two sleeves, no pinned weights and no lower legs.
+        if let Some(graph) = automatic
+            && options.pinned.is_empty()
+            && covered == [true, true]
+            && garment.positions.iter().all(|p| p.y > lo.y + 0.40 * h)
+        {
+            armhole::relax(garment, graph, rows, &arm, center, span, stop)?;
         }
     }
     Ok(())
