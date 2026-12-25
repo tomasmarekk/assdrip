@@ -49,7 +49,7 @@ export function skinPoint(
   dest[p + 2] = end === first ? z : c;
 }
 
-// Moving, overlapping spheres offset into the skin. Use one sample per
+// Moving surface samples with centres inset into the skin. One sample per
 // occupied rest voxel. Rebuild a shared broad phase once per pose, never
 // once per garment. Contact remains an approximation near tight folds.
 export function bodyContacts(verts: Float32Array, table: Float32Array) {
@@ -70,8 +70,8 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   const centers = new Float32Array(samples.length * 3);
   const surface = new Float32Array(centers.length);
   const normals = new Float32Array(centers.length);
-  // With a 17 mm inset these spheres cover an 18 mm radius at the skin
-  // plane, spanning gaps between samples without lifting cloth over 8 mm.
+  // The 17 mm inset biases each broad-phase box towards the body.
+  // Check actual depth and opposing surfaces before applying a lift.
   const radius = 0.025,
     width = radius * 2;
   // Reuse a flat hash table on every frame. Aliased buckets only add
@@ -83,6 +83,40 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   const buckets = new Int32Array(1 << bits);
   const slot = (key: number) => Math.imul(key, 0x9e3779b1) >>> (32 - bits);
   const next = new Int32Array(samples.length * 8);
+  // Measure the fitted gap once in material space. A close sleeve has
+  // much less room for tangential drift than a free lapel. Keep a 12 mm
+  // allowance even on skin and restore full travel at a 50 mm gap.
+  const rest = new Int32Array(buckets.length).fill(-1);
+  const links = new Int32Array(samples.length);
+  for (let i = 0; i < samples.length; i++) {
+    const p = samples[i] * 12;
+    const h = slot(
+      cell(verts[p] / width, verts[p + 1] / width, verts[p + 2] / width),
+    );
+    links[i] = rest[h];
+    rest[h] = i;
+  }
+  function travelLimit(x: number, y: number, z: number) {
+    const base = cell(x / width, y / width, z / width);
+    let best = width * width;
+    for (let i = -1; i <= 1; i++)
+      for (let j = -1; j <= 1; j++)
+        for (let k = -1; k <= 1; k++) {
+          for (
+            let n = rest[slot(base + 1048576 * i + 1024 * j + k)];
+            n >= 0;
+            n = links[n]
+          ) {
+            const p = samples[n] * 12;
+            const sq =
+              (x - verts[p]) ** 2 +
+              (y - verts[p + 1]) ** 2 +
+              (z - verts[p + 2]) ** 2;
+            best = Math.min(best, sq);
+          }
+        }
+    return Math.max(0.012, (0.105 * best) / (width * width));
+  }
   const skirt = skirtContacts(verts, samples, centers);
   let prepared = -1;
   function envelope(pose: Float32Array, pelvis: number) {
@@ -117,43 +151,6 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         buckets[head] = link;
       }
     }
-  }
-  function pushOut(world: Float32Array, p: number) {
-    const x = world[p],
-      y = world[p + 1],
-      z = world[p + 2];
-    let best = radius * radius,
-      nearest = -1;
-    for (
-      let link = buckets[slot(cell(x / width, y / width, z / width))];
-      link >= 0;
-      link = next[link]
-    ) {
-      const j = (link >> 3) * 3;
-      const a = x - centers[j],
-        b = y - centers[j + 1],
-        c = z - centers[j + 2];
-      const sq = a * a + b * b + c * c;
-      if (sq < best) {
-        best = sq;
-        nearest = j;
-      }
-    }
-    if (nearest < 0) return;
-    const projection =
-      (x - centers[nearest]) * normals[nearest] +
-      (y - centers[nearest + 1]) * normals[nearest + 1] +
-      (z - centers[nearest + 2]) * normals[nearest + 2];
-    // A fast step can carry cloth behind an inset sample. Radial
-    // projection there would drive it further into the body or sideways.
-    if (projection <= 0) {
-      const lift = Math.min(0.026, radius - projection);
-      for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
-      return;
-    }
-    const gain = radius / Math.sqrt(best) - 1;
-    for (let j = 0; j < 3; j++)
-      world[p + j] += (world[p + j] - centers[nearest + j]) * gain;
   }
   // An inset sphere on the far side of a thin hand can reach through
   // the palm. Query again at the proposed exit, where both sides are
@@ -194,9 +191,8 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     }
     return false;
   }
-  // The skinned preview needs a much smaller correction than a freely
-  // moving particle. Test against the nearest *surface*, not the inset
-  // sphere centre. At narrow joints the two may be on opposite limbs.
+  // Test against the nearest surface. At narrow joints the nearest inset
+  // centre can be on the opposite limb.
   function support(world: Float32Array, p: number, clearance = 0.007) {
     const x = world[p],
       y = world[p + 1],
@@ -269,12 +265,58 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     }
     for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
   }
+  // The endpoint of a free particle can be beyond a thin limb in one
+  // frame. Trace from the current skinned anchor, so a rapid change of
+  // pose doesn't sweep cloth through the previous location of the body.
+  const probe = new Float32Array(3);
+  function pushOut(
+    world: Float32Array,
+    p: number,
+    anchor?: Float32Array,
+    clearance = anchor ? 0.01 : 0.008,
+  ) {
+    if (!anchor) return support(world, p, clearance);
+    const dx = world[p] - anchor[p],
+      dy = world[p + 1] - anchor[p + 1],
+      dz = world[p + 2] - anchor[p + 2];
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const steps = Math.min(7, Math.ceil(distance / 0.016));
+    for (let i = 1; i < steps; i++) {
+      const t = i / steps;
+      probe[0] = anchor[p] + dx * t;
+      probe[1] = anchor[p + 1] + dy * t;
+      probe[2] = anchor[p + 2] + dz * t;
+      const x = probe[0],
+        y = probe[1],
+        z = probe[2];
+      support(probe, 0);
+      const a = probe[0] - x,
+        b = probe[1] - y,
+        c = probe[2] - z;
+      const sq = a * a + b * b + c * c;
+      const closing = -(a * dx + b * dy + c * dz);
+      if (sq < 1e-12 || closing <= 0) continue;
+      // Remove only the part of the remaining motion entering the
+      // contact plane. Allow sliding along the skin.
+      const gain = 1 + ((1 - t) * closing) / sq;
+      world[p] += a * gain;
+      world[p + 1] += b * gain;
+      world[p + 2] += c * gain;
+      break;
+    }
+    support(world, p, clearance);
+  }
   return {
     poseBody,
+    travelLimit,
+    restId: Symbol(),
     pushOut,
     support,
     envelope,
     bytes:
+      links.byteLength +
+      rest.byteLength +
+      probe.byteLength +
       centers.byteLength +
       surface.byteLength +
       normals.byteLength +
@@ -580,11 +622,7 @@ function rigidHeadStart(
     high = -Infinity;
   for (let k = 0; k < verts.length; k += 12) {
     const first = 2 * verts[k + 8];
-    if (
-      verts[k + 9] === 1 &&
-      table[first] === head &&
-      table[first + 1] === 1
-    )
+    if (verts[k + 9] === 1 && table[first] === head && table[first + 1] === 1)
       low = Math.min(low, verts[k + 1]);
     else high = Math.max(high, verts[k + 1]);
     if (low - high < 0.001) return Infinity;
@@ -593,8 +631,8 @@ function rigidHeadStart(
   for (let i = 0; i < indices.length; i += 3) {
     const a = verts[12 * indices[i] + 1] >= low;
     if (
-      a !== (verts[12 * indices[i + 1] + 1] >= low) ||
-      a !== (verts[12 * indices[i + 2] + 1] >= low)
+      a !== verts[12 * indices[i + 1] + 1] >= low ||
+      a !== verts[12 * indices[i + 2] + 1] >= low
     )
       return Infinity;
   }
@@ -945,6 +983,21 @@ function suspension(
     if (y < lo + 0.045 * span) tips.push(p);
   }
   if (!roots.length || !tips.length) return;
+  // Painting both legs of a suit produces a long, narrow region too.
+  // A necktie can pivot about a single compact attachment. Two trouser
+  // legs attached across a waistband cannot.
+  let xmin = Infinity,
+    xmax = -Infinity,
+    zmin = Infinity,
+    zmax = -Infinity;
+  for (const p of roots) {
+    const i = rep[p / 3] * 12;
+    xmin = Math.min(xmin, verts[i]);
+    xmax = Math.max(xmax, verts[i]);
+    zmin = Math.min(zmin, verts[i + 2]);
+    zmax = Math.max(zmax, verts[i + 2]);
+  }
+  if (Math.hypot(xmax - xmin, zmax - zmin) > 0.16) return;
   const pull = new Float32Array(3);
   return (pose: Float32Array) => {
     for (let k = 0; k < 3; k++) {
@@ -1067,6 +1120,11 @@ export function fabricMotion(
     for (let i = 0; i < 8; i++) solveLinks(short, points, 1.3);
   }
   const field = () => new Float32Array(mask.length * 3);
+  let sampled: symbol | undefined;
+  const radius = new Float32Array(mask.length).fill(
+    pairs.length ? 0.105 : 0.045,
+  );
+  const contact = new Float32Array(3);
   const anchor = field(),
     target = field(),
     spread = field(),
@@ -1079,6 +1137,63 @@ export function fabricMotion(
     velocity.fill(0);
     local.fill(0);
     result.fill(0);
+  }
+  function slide(
+    body: ReturnType<typeof bodyContacts>,
+    p: number,
+    remaining: number,
+  ) {
+    // Use skin-relative coordinates for each contact. The body grid
+    // is posed at the frame endpoint, so carry both the particle
+    // and its local anchor to that frame before testing contact.
+    for (let k = p; k < p + 3; k++)
+      contact[k - p] = world[k] + remaining * (target[k] - anchor[k]);
+    const x = contact[0],
+      y = contact[1],
+      z = contact[2];
+    body.pushOut(contact, 0, undefined, 0.007);
+    const a = contact[0] - x,
+      b = contact[1] - y,
+      c = contact[2] - z;
+    const sq = a * a + b * b + c * c;
+    if (sq <= 1e-12) return;
+    // Coulomb friction bounds tangential drag by the normal lift.
+    const u = contact[0] - target[p] - local[p],
+      v = contact[1] - target[p + 1] - local[p + 1],
+      w = contact[2] - target[p + 2] - local[p + 2];
+    const normal = (u * a + v * b + w * c) / sq;
+    const tx = u - normal * a,
+      ty = v - normal * b,
+      tz = w - normal * c;
+    const friction = Math.min(
+      1,
+      0.4 * Math.sqrt(sq / Math.max(1e-12, tx * tx + ty * ty + tz * tz)),
+    );
+    world[p] += a - friction * tx;
+    world[p + 1] += b - friction * ty;
+    world[p + 2] += c - friction * tz;
+  }
+  // An edge can cut through a forearm with both corners clear. Skip
+  // virtual bending springs and long diagonals spanning openings.
+  function supportEdges(body: ReturnType<typeof bodyContacts>) {
+    for (let e = 0; e < pairs.length; e += 5) {
+      if (
+        pairs[e + 2] < 0.019 ||
+        pairs[e + 2] > 0.105 ||
+        pairs[e + 3] + pairs[e + 4] < 0.5
+      )
+        continue;
+      const a = pairs[e],
+        b = pairs[e + 1];
+      for (let j = 0; j < 3; j++)
+        contact[j] = 0.5 * (world[a + j] + world[b + j]);
+      body.pushOut(contact, 0);
+      for (let j = 0; j < 3; j++) {
+        const delta = contact[j] - 0.5 * (world[a + j] + world[b + j]);
+        if (mask[a / 3]) world[a + j] += delta;
+        if (mask[b / 3]) world[b + j] += delta;
+      }
+    }
   }
   function advance(
     pose: Float32Array,
@@ -1097,6 +1212,20 @@ export function fabricMotion(
     if (lining)
       for (const p of lining.ids)
         skinPoint(verts, table, pose, rep[p / 3], target, p, 0, stack);
+    if (sampled !== body?.restId) {
+      if (body && pairs.length && !skirt && !hanging) {
+        for (const p of particles) {
+          const k = rep[p / 3] * 12;
+          if (mask[p / 3])
+            radius[p / 3] = body.travelLimit(
+              verts[k],
+              verts[k + 1],
+              verts[k + 2],
+            );
+        }
+      } else radius.fill(pairs.length ? 0.105 : 0.045);
+      sampled = body?.restId;
+    }
     const drape = skirt && body?.envelope(pose, skirt.pelvis);
     if (skirt) {
       skirt.support(target, pose, stack);
@@ -1168,10 +1297,13 @@ export function fabricMotion(
         solveLinks(pairs, world, 0, compliance);
       for (const p of particles) {
         if (!mask[p / 3]) continue;
-        if (body && s === steps) body.pushOut(world, p);
+        // Resolve at most every other substep and always at the endpoint.
+        if (body && (steps - s) % 2 === 0) {
+          slide(body, p, (steps - s) / steps);
+        }
         const f = mask[p / 3] / 255;
         const inertia = (f * response.inertia) / 100;
-        const limit = f * (pairs.length ? 0.105 : 0.045);
+        const limit = f * radius[p / 3];
         let sq = 0;
         for (let j = p; j < p + 3; j++) {
           const travel = (target[j] - anchor[j]) / steps;
@@ -1211,9 +1343,15 @@ export function fabricMotion(
           world[j] = target[j] + (mask[p / 3] ? spread[j] : 0);
         const f = skirt?.amount[p / 3];
         if (drape && f) drape(world, p, f);
-        else if (body && mask[p / 3]) body.pushOut(world, p);
+        else if (body && mask[p / 3]) body.pushOut(world, p, target);
       }
       for (let it = 0; it < 3; ++it) solveLinks(pairs, world, 1.2);
+      if (body && !skirt) {
+        for (const p of particles)
+          if (mask[p / 3]) body.pushOut(world, p, undefined, 0.009);
+        supportEdges(body);
+        for (let it = 0; it < 2; ++it) solveLinks(pairs, world, 1.2);
+      }
       if (drape && skirt) {
         for (const p of particles) {
           const f = skirt.amount[p / 3];
@@ -1310,6 +1448,8 @@ export function fabricMotion(
       (supported === pairs ? 0 : supported.byteLength) +
       (short === pairs ? 0 : short.byteLength) +
       (grid?.bytes ?? 0) +
+      contact.byteLength +
+      radius.byteLength +
       6 * anchor.byteLength +
       pairs.byteLength +
       compliance.lambda.byteLength +

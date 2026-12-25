@@ -113,6 +113,60 @@ test("a loose tip between sparse body samples stays above the skin", () => {
   assert.equal(clear[2], Math.fround(0.009));
 });
 
+test("a fast hem stays on its side of a thin limb and slides along it", () => {
+  const { data, table, pose } = ribbon();
+  const skin = data.slice(0, 24);
+  skin[12] = 0;
+  skin[14] = -0.024;
+  skin[17] = -1;
+  const body = bodyContacts(skin, table);
+  body.poseBody(pose);
+  const anchor = Float32Array.of(0, 0, 0.023);
+  const hem = Float32Array.of(0.012, 0, -0.069);
+  body.pushOut(hem, 0, anchor);
+  assert.ok(hem[2] > 0.004 && hem[2] < 0.012);
+  assert.equal(hem[0], Math.fround(0.012));
+  const departing = Float32Array.of(0, 0, 0.075);
+  body.pushOut(departing, 0, anchor);
+  assert.equal(departing[2], Math.fround(0.075));
+});
+
+test("travel follows the fitted gap across cell boundaries and stays independent of pose", () => {
+  const { data, table, pose } = ribbon();
+  data[0] = -0.001;
+  const body = bodyContacts(data.slice(0, 12), table);
+  for (const shift of [0, 1]) {
+    pose[12] = shift;
+    body.poseBody(pose);
+    const tight = body.travelLimit(0.001, 0, 0.003);
+    const loose = body.travelLimit(0.001, 0, 0.031);
+    const free = body.travelLimit(0.001, 0, 0.2);
+    assert.ok(tight >= 0.01 && tight < 0.02);
+    assert.ok(tight < loose && loose < free);
+    assert.ok(Math.abs(free - 0.105) < 1e-6);
+  }
+});
+
+test("a painted panel contacts the skin between two clear corners", () => {
+  const { data, table, pose } = ribbon();
+  const skin = data.slice(0, 12);
+  const body = bodyContacts(skin, table);
+  body.poseBody(pose);
+  data[0] = -0.038;
+  data[12] = 0.038;
+  data[24] = 0;
+  data[25] = 0.09;
+  const motion = fabricMotion(
+    data.slice(0, 36),
+    table,
+    Uint8Array.of(255, 255, 0),
+    Uint32Array.of(0, 1, 2),
+  );
+  motion.advance(pose, 0, body);
+  assert.ok(motion.result[2] > 0.004 && motion.result[5] > 0.004);
+  assert.deepEqual([...motion.result.slice(6)], [0, 0, 0]);
+});
+
 test("contact follows the rig, pushes outward, and resets its spatial bins", () => {
   const { data, table, pose } = ribbon();
   const body = bodyContacts(data.slice(0, 12), table);
@@ -427,6 +481,37 @@ test("posed thigh sections protect a loose hem beyond the nearest rest point and
   result.fill(0);
   protect(skin);
   assert.ok(result.every((v) => v === 0));
+});
+
+test("two long legs attached across a waistband do not swing as one pendant", () => {
+  const { pose } = setup();
+  pose[5] = pose[10] = Math.cos(0.35);
+  pose[6] = Math.sin(0.35);
+  pose[9] = -pose[6];
+  const verts = [],
+    ids = [],
+    mask = [];
+  for (const centre of [-0.12, 0.12]) {
+    for (let i = 0; i <= 24; i++) {
+      const start = mask.length;
+      for (const x of [centre - 0.02, centre + 0.02]) {
+        verts.push(x, -0.03 * i, 0, 0, 0, 1, 0, 0, 0, 1, mask.length, 0);
+        mask.push(i ? 255 : 0);
+      }
+      if (i) ids.push(start - 2, start - 1, start, start, start - 1, start + 1);
+    }
+  }
+  const motion = fabricMotion(
+    Float32Array.from(verts),
+    Float32Array.of(0, 1),
+    Uint8Array.from(mask),
+    Uint32Array.from(ids),
+  );
+  for (let i = 0; i < 120; i++) motion.advance(pose, 1 / 60);
+  for (const p of [0, 150]) {
+    assert.ok(motion.result.slice(p, p + 6).every((x) => x === 0));
+    assert.ok(Math.abs(motion.result[p + 149]) < 0.045, motion.result[p + 149]);
+  }
 });
 
 test("world gravity separates a painted tie from a leaning torso, never the pinned knot", () => {
