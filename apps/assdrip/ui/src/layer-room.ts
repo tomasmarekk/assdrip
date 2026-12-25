@@ -1,6 +1,7 @@
 import { Vector3 } from "three";
 import type { Layering } from "./api";
 import { type FabricLayer, materialGrid } from "./movement.ts";
+import { layerPressure, patchSize } from "./layer-pressure.ts";
 
 type Surface = FabricLayer & { settings?: Layering };
 
@@ -174,8 +175,9 @@ function bind(
 ) {
   const { verts, table, indices, stack, movement } = layer;
   if (!indices || !movement) return;
-  const cover = nearby(above, 0.062, 5);
+  const cover = nearby(above, 0.062, patchSize);
   const count = rest.length / 12;
+  const links = new Int32Array(count * patchSize).fill(-1);
   const depth = new Float32Array(count),
     raw = new Float32Array(count * 3);
   const p = new Vector3(),
@@ -186,6 +188,13 @@ function bind(
   for (let i = 0; i < count; i++) {
     if (!movement.mask[verts[12 * i + 10]]) continue;
     p.fromArray(rest, 12 * i);
+    const shell = cover(p);
+    if (!shell) return;
+    for (let j = 0; j < shell.n; j++) {
+      const offset = shell.ids[j];
+      if (q.fromArray(above, offset).distanceToSquared(p) > 0.054 ** 2) break;
+      links[patchSize * i + j] = offset / 4;
+    }
     const hit = skin(p);
     if (!hit) return;
     if (!hit.n) continue;
@@ -203,11 +212,9 @@ function bind(
     depth[i] = Math.min(hit.nearest, q.copy(p).sub(center).dot(normal));
     const room = depth[i] - (middle ? 0.017 : 0.009);
     if (room <= 0) continue;
-    const shell = cover(p);
-    if (!shell) return;
     if (!shell.n) continue;
     let gap = Infinity;
-    for (let j = 0; j < shell.n; j++)
+    for (let j = 0; j < Math.min(5, shell.n); j++)
       gap = Math.min(gap, q.fromArray(above, shell.ids[j]).sub(p).dot(normal));
     const weight =
       Math.min(1, (0.062 - shell.nearest) / 0.032) *
@@ -225,8 +232,21 @@ function bind(
   materialGrid(rest, rep, points, points, false, 0.032).smooth(raw, delta);
   if (!protect(rest, indices, delta, depth) || !delta.some(Boolean)) return;
   const compressed = delta.map((d, i) => d + (stack?.[i] ?? 0));
+  // Keep the remaining motion budget local. A tight collar must not
+  // borrow the extra room available to the lower hem.
+  const reserve = depth.map((gap, i) =>
+    Math.max(
+      0,
+      gap -
+        0.006 -
+        Math.hypot(delta[i * 3], delta[i * 3 + 1], delta[i * 3 + 2]),
+    ),
+  );
   const result = new Float32Array(delta.length);
   return {
+    links,
+    reserve,
+    result,
     stack: compressed,
     clearance: middle ? 0.008 : 0.006,
     // Skin the local change as a vector. Bone translations already act
@@ -261,8 +281,12 @@ function bind(
   };
 }
 
+class Rooms extends Map<Float32Array, NonNullable<ReturnType<typeof bind>>> {
+  settle?: ReturnType<typeof layerPressure>;
+}
+
 export function motionRoom(body: Float32Array, layers: readonly Surface[]) {
-  const rooms = new Map<Float32Array, NonNullable<ReturnType<typeof bind>>>();
+  const rooms = new Rooms();
   if (layers.length < 2 || !layers.every(automatic)) return rooms;
   // Dense garments already use sampled skin and layer guards. Do not
   // build another full-resolution contact pass for them on the UI thread.
@@ -286,5 +310,6 @@ export function motionRoom(body: Float32Array, layers: readonly Surface[]) {
     const room = bind(body, skin, layers[i], rest[i], above, i > 0);
     if (room) rooms.set(layers[i].verts, room);
   }
+  if (rooms.size) rooms.settle = layerPressure(layers, rooms);
   return rooms;
 }

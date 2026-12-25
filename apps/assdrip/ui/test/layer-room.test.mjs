@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { motionRoom } from "../src/layer-room.ts";
+import { layerPressure } from "../src/layer-pressure.ts";
 
 function panel(z) {
   const verts = [],
@@ -75,7 +76,11 @@ test("bare skin, a distant coat, manual settings and painted movement stay untou
   const body = panel(0).verts,
     shirt = panel(0.025),
     coat = panel(0.034);
-  const check = (...layers) => assert.equal(motionRoom(body, layers).size, 0);
+  const check = (...layers) => {
+    const rooms = motionRoom(body, layers);
+    assert.equal(rooms.size, 0);
+    assert.equal(rooms.settle, undefined);
+  };
   check(shirt);
   check(panel(0.004), coat);
   check(shirt, panel(0.25));
@@ -93,4 +98,51 @@ test("bare skin, a distant coat, manual settings and painted movement stay untou
     { underCollar: true },
   ])
     check({ ...shirt, settings: { ...settings, ...custom } }, coat);
+});
+
+test("the lining yields to the current shell pose and releases when it slides away", () => {
+  const shirt = panel(0.025),
+    coat = panel(0.035);
+  const rooms = motionRoom(panel(0).verts, [shirt, coat]);
+  const room = rooms.get(shirt.verts);
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  const at = (x, z, floor = 0) => {
+    for (let i = 0; i < coat.movement.result.length; i += 3) {
+      coat.movement.result[i] = x;
+      coat.movement.result[i + 2] = z;
+    }
+    const result = room.render(pose, shirt.movement.result);
+    rooms.settle(pose, {
+      support(world, p) {
+        world[p + 2] = Math.max(floor, world[p + 2]);
+      },
+    });
+    return result[182];
+  };
+  const rest = at(0, 0);
+  const pressed = at(0, -0.021);
+  assert.ok(pressed < rest - 0.003);
+  assert.ok(0.025 + at(0, -0.021, 0.012) > 0.011);
+  assert.equal(at(0.15, -0.021), rest);
+  assert.equal(at(0, -0.021), pressed);
+  assert.equal(at(0, 0), rest);
+});
+
+test("signed area survives a corrective push on a narrow face with a locked edge", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.02, 0, 0.03], 0);
+  cloth.verts.set([0.02, 0, 0.03], 12);
+  cloth.verts.set([0, 0.0001, 0.03], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[2] = 88;
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  layerPressure([cloth], new Map())(pose, {
+    support(world, p) {
+      world[p + 1] -= 0.005;
+    },
+  });
+  const result = cloth.movement.result;
+  assert.deepEqual(result.slice(0, 6), new Float32Array(6));
+  assert.ok(result[7] < 0 && result[7] > -0.0001);
 });

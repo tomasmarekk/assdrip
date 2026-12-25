@@ -13,7 +13,8 @@ const clips = JSON.parse(read("clips.json"));
 const thickness = existsSync(join(root, "stack.json"))
   ? JSON.parse(read("stack.json"))
   : undefined;
-const width = 16 * JSON.parse(read("bones.json")).length;
+const boneNames = JSON.parse(read("bones.json"));
+const width = 16 * boneNames.length;
 const stride = Number(process.env.ASSDRIP_QA_STRIDE ?? 1);
 assert.ok(Number.isSafeInteger(stride) && stride > 0 && width > 0);
 
@@ -76,7 +77,13 @@ if (thickness) assert.equal(thickness.length, ids.length);
 for (const id of ids) {
   await send(Uint32Array.of(id));
   const item = await mesh(`item-${id}.bin`);
-  const guard = skinGuard(item.verts, item.table, item.indices);
+  const guard = skinGuard(
+    item.verts,
+    item.table,
+    item.indices,
+    undefined,
+    boneNames,
+  );
   const offset = guard?.result ?? new Float32Array(item.verts.length / 4);
   let stack;
   if (thickness) {
@@ -92,6 +99,7 @@ for (const id of ids) {
   }
   models.push({ item, guard, offset, stack });
 }
+let rooms;
 if (thickness) {
   const layers = models.map(({ item, stack, guard }, id) => ({
     ...item,
@@ -99,7 +107,7 @@ if (thickness) {
     movement: guard,
     thickness: thickness[id],
   }));
-  const rooms = motionRoom(body.verts, layers);
+  rooms = motionRoom(body.verts, layers);
   for (const [i, layer] of layers.entries()) {
     const model = models[i];
     model.room = rooms.get(layer.verts);
@@ -124,19 +132,16 @@ for (const i of clips.keys()) {
     await send(Uint32Array.of(n));
     await body.pose(pose);
     contacts.poseBody(pose);
-    for (const {
-      item,
-      guard,
-      offset,
-      stack,
-      protect,
-      clearance,
-      room,
-    } of models) {
-      await item.pose(pose, stack);
+    for (const model of models) {
+      const { guard, offset, stack, protect, clearance, room } = model;
       guard?.advance(pose, contacts, room?.stack ?? stack, clearance);
       protect?.(pose);
-      await send(room?.render(pose, offset) ?? offset);
+      model.display = room?.render(pose, offset) ?? offset;
+    }
+    rooms?.settle?.(pose, contacts);
+    for (const { item, stack, display } of models) {
+      await item.pose(pose, stack);
+      await send(display);
     }
   }
 }

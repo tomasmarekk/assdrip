@@ -1505,6 +1505,8 @@ export class Viewport {
       if (contacts && piece.layering?.pushOut !== false) below.push(obstacle);
       mesh.geometry.getAttribute("extraOffset").needsUpdate = true;
     }
+    if (guardActive && this.pose.separate.value)
+      this.room?.settle?.(this.pose.values, body);
   }
   seek(n: number | null, preview = true) {
     this.clearMark();
