@@ -20,7 +20,7 @@ struct Row {
 
 // Principal direction of a small point cloud. Start on its longest
 // coordinate so ties don't depend on the input vertex order.
-fn principal(points: &[DVec3]) -> Option<DVec3> {
+pub(super) fn principal(points: &[DVec3]) -> Option<DVec3> {
     let mean = points.iter().sum::<DVec3>() / points.len() as f64;
     let mut m = DMat3::ZERO;
     for &p in points {
@@ -487,6 +487,15 @@ pub(in crate::studio::accessory) fn settle_shell(
         }
     }
     release::finish(&profile.body, mesh, &seated, points, stop)?;
+    if matches!(kind, Kind::GloveLeft | Kind::GloveRight)
+        && let Some(candidate) =
+            coverage::fit(profile, mesh, kind == Kind::GloveLeft, points, stop)?
+    {
+        points.copy_from_slice(&candidate);
+        if wrong_side(profile, points, kind) {
+            matched = ShellFit::OppositeHand;
+        }
+    }
     Ok(matched)
 }
 

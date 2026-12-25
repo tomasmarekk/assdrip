@@ -141,6 +141,30 @@ impl Map {
 
 const STEP: f64 = 0.05;
 
+// On a wide splay the registration has to pull the outer tubes inward
+// by more than a knuckle gap. That motion can shorten a rounded end.
+// Do not inflate a normally spaced row that already covers its tips.
+fn splay_ease(outside: DVec3, tip: DVec3, gap: f64) -> f64 {
+    if gap <= 1e-8 {
+        return 0.;
+    }
+    let sideways = (outside - tip).with_y(0.).length();
+    smooth((sideways / gap - 1.) / 0.15)
+}
+
+// The registered row samples the finger tubes, not the rounded ends.
+// The little finger ends first. Give it room along the bend and towards
+// the palm, fading to zero by the knuckle. At the opposite edge the
+// index needs room beside the thumb web, not at its tip. Units are the
+// wrist-to-middle-joint length of the actual hand.
+fn finger_ease(index: usize, y: f64, tip: DVec3) -> DVec3 {
+    match index {
+        0 => DVec3::new(0.018, -0.075, tip.z.clamp(-0.03, 0.03)) * smooth((-y - 0.53) / 0.31),
+        3 => DVec3::X * (0.055 * smooth((y + 0.98) / 0.30)),
+        _ => DVec3::ZERO,
+    }
+}
+
 fn anchors(
     profile: &Profile,
     hand: &HandFrame,
@@ -189,6 +213,8 @@ fn anchors(
     let base = |p: DVec3| (p - pivot) * scale;
     let thumb = base(row.thumb);
     let turn = palm_turn(thumb, chains[4][3]);
+    let gap = chains[0][0].distance(chains[1][0]);
+    let ease = splay_ease(base(row.fingers[0]), chains[0][3], gap);
     let mut support = Vec::new();
     for (i, [a, b, c, tip]) in chains.into_iter().enumerate() {
         let target = |y: f64| {
@@ -219,7 +245,10 @@ fn anchors(
         // neighbour. Compensate its pull towards the ring finger without
         // increasing the lattice or edge strain limits.
         let gain = if i == 0 { 1.75 } else { 1. };
-        let mut anchor = |p: DVec3| support.push((p, (target(p.y) - p).with_y(0.) * gain));
+        let mut anchor = |p: DVec3| {
+            let shift = (target(p.y) - p).with_y(0.) * gain + ease * finger_ease(i, p.y, tip);
+            support.push((p, shift));
+        };
         let branch = row.fingers[i];
         anchor(base(branch));
         for h in [0.07, 0.14, 0.21] {
@@ -339,6 +368,30 @@ pub(in crate::studio::accessory) fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normal_spread_leaves_the_original_registration_intact() {
+        let tip = DVec3::new(-0.31, -0.84, 0.11);
+        assert_eq!(splay_ease(tip - DVec3::X * 0.10, tip, 0.13), 0.);
+        assert_eq!(splay_ease(tip + DVec3::Y * 0.2, tip, 0.13), 0.);
+        assert_eq!(splay_ease(tip - DVec3::X * 0.18, tip, 0.13), 1.);
+        let partial = splay_ease(tip - DVec3::X * 0.14, tip, 0.13);
+        assert!(partial > 0. && partial < 1.);
+        assert_eq!(splay_ease(tip - DVec3::X * 0.18, tip, 0.), 0.);
+    }
+
+    #[test]
+    fn little_finger_ease_follows_both_palms_and_leaves_the_web_in_place() {
+        for side in [-1., 1.] {
+            let tip = DVec3::new(-0.32, -0.87, side * 0.11);
+            let end = finger_ease(0, tip.y, tip);
+            assert!(end.y < 0. && end.z * side > 0.);
+            assert_eq!(finger_ease(0, -0.5, tip), DVec3::ZERO);
+            assert_eq!(finger_ease(1, -0.8, tip), DVec3::ZERO);
+            assert_eq!(finger_ease(3, -1.0, tip), DVec3::ZERO);
+            assert!(finger_ease(3, -0.65, tip).x > 0.);
+        }
+    }
 
     #[test]
     fn thumb_roll_is_a_rigid_turn_on_both_hands() {

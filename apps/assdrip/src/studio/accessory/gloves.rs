@@ -2,6 +2,7 @@
 //! fingertip islands below the palm, then bend each one onto its chain.
 //! Ambiguous or fused fingers use a continuous field across the palm.
 use super::*;
+mod coverage;
 mod landmarks;
 mod pair;
 mod release;

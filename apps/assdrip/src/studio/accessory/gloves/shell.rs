@@ -71,35 +71,51 @@ impl Shell {
         blend(self.twist, arm, upper);
 
         // The thumb lies diagonally towards the palm (+Z on either side).
-        // Retain a share of the hand motion, especially on protruding trim.
+        // A registered thumb needs to keep following its joint all the
+        // way to the tip. Use a narrower diagonal band so an index finger
+        // behind it can still flex independently in a fist.
         let matched = self.fit == ShellFit::FingerRow;
-        let thumb = (1. - arm)
-            * if matched { 0.80 } else { 0.60 }
-            * smooth(((local.x + local.z) * 0.7 - 0.06) / 0.42)
-            * smooth((t - 0.07) / 0.40)
-            * smooth((1.07 - t) / 0.54)
-            * (0.60 / radius.max(0.60));
-        blend(self.thumb, thumb, smooth((t - 0.23) / 0.44));
+        let diagonal = (local.x + local.z) * 0.7;
+        let (reach, bend) = if matched {
+            (
+                smooth((diagonal - 0.11) / 0.32) * smooth((1.16 - t) / 0.45),
+                smooth((t - 0.27) / 0.54),
+            )
+        } else {
+            (
+                0.60 * smooth((diagonal - 0.06) / 0.42) * smooth((1.07 - t) / 0.54),
+                smooth((t - 0.23) / 0.44),
+            )
+        };
+        let thumb = (1. - arm) * reach * smooth((t - 0.07) / 0.40) * (0.60 / radius.max(0.60));
+        blend(self.thumb, thumb, bend);
         let palm = 1. - arm - thumb;
         // A registered row can follow the knuckles fully. Fade that
         // stronger hinge earlier on trim outside the finger envelope.
         let curl = palm
             * if matched {
-                smooth((t - 0.23) / 0.47) * (0.34 / radius.max(0.34))
+                smooth((t - 0.28) / 0.45) * (0.37 / radius.max(0.37))
             } else {
                 0.75 * smooth((t - 0.28) / 0.55) * (0.40 / radius.max(0.40))
             };
         let flex = if matched {
-            0.40 * smooth((t - 0.55) / 0.52)
+            0.55 * smooth((t - 0.55) / 0.52)
         } else {
             0.20 * smooth((t - 0.55) / 0.55)
+        };
+        // The relaxed digits fan towards the little finger beyond the
+        // knuckle row. Shift the continuous blend, keeping bevels joined.
+        let across = if matched {
+            local.x * 0.96 + 0.09 * (t - 0.65)
+        } else {
+            local.x
         };
         let mut remaining = 1.;
         for (i, &(x, joints)) in self.fingers.iter().enumerate() {
             let next = self
                 .fingers
                 .get(i + 1)
-                .map_or(0., |&(y, _)| ((local.x - x) / (y - x)).clamp(0., 1.));
+                .map_or(0., |&(y, _)| ((across - x) / (y - x)).clamp(0., 1.));
             blend(joints, (remaining - next) * curl, flex);
             remaining = next;
         }
@@ -205,6 +221,17 @@ mod tests {
             hand.weights(DVec3::Y * 0.08),
             shell().weights(DVec3::Y * 0.08)
         );
+    }
+
+    #[test]
+    fn registered_thumb_follows_its_tip_without_dragging_the_index_finger() {
+        let mut hand = shell();
+        hand.fit = ShellFit::FingerRow;
+        let tip = hand.weights(DVec3::new(0.056, -0.115, 0.042));
+        assert!(tip[&BoneId(4)] > 0.85);
+        let index = hand.weights(DVec3::new(0.03, -0.115, -0.01));
+        assert!(!index.contains_key(&BoneId(4)));
+        assert!(index[&BoneId(11)] + index[&BoneId(12)] > 0.7);
     }
 
     #[test]
