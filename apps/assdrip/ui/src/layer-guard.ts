@@ -5,6 +5,13 @@ import {
   skinPoint,
 } from "./movement.ts";
 
+// Shared by the guard and the final strain pass of an automatic stack.
+// The optional render step includes a middle layer's fitted compression.
+export type LayerStart = {
+  before?: Float32Array;
+  render?: (pose: Float32Array, offset: Float32Array) => Float32Array;
+};
+
 // Leave space between the inside and outside of a layered outfit.
 export function layerClearance(inner: boolean, outer: boolean) {
   if (inner) return outer ? 0.004 : 0.002;
@@ -21,6 +28,7 @@ function panelSupport(
   particles: Int32Array,
   rep: Int32Array,
   budget: number,
+  pressure: number,
 ) {
   const under = lower.movement?.result;
   if (!under || !budget) return;
@@ -142,7 +150,7 @@ function panelSupport(
         // The RMS keeps a moving strip visible among stationary samples.
         // Opposing directions cancel. Never amplify a near-zero mean.
         const gain =
-          1.5 *
+          pressure *
           fade *
           Math.sqrt(energy / Math.max(x * x + y * y + z * z, 0.1 * energy));
         carry[3 * i] += gain * x;
@@ -155,7 +163,11 @@ function panelSupport(
 
 // Guard corrections apply only to unpainted fitted cloth. Paint masks
 // have their own travel limits, which remain under fabricMotion.
-export function layerGuard(upper: FabricLayer, below: FabricLayer[]) {
+export function layerGuard(
+  upper: FabricLayer,
+  below: FabricLayer[],
+  start?: LayerStart,
+) {
   if (!upper.movement || !below.length) return;
   const { mask, result } = upper.movement;
   const { verts } = upper;
@@ -193,20 +205,42 @@ export function layerGuard(upper: FabricLayer, below: FabricLayer[]) {
     : upper;
   // The broad thigh envelope is for loose hems. A fitted sleeve or a
   // trouser leg must follow its own side instead of bridging both hips.
+  const automatic = !!start && !sample;
   const barriers = below
     .map((lower) =>
-      fabricBarrier(moving, { ...lower, bones: undefined }, false, 0.007),
+      fabricBarrier(
+        moving,
+        { ...lower, bones: undefined },
+        false,
+        automatic ? 0.009 : 0.007,
+      ),
     )
     .filter((fn) => fn !== undefined);
   if (!barriers.length) return;
-  const grid = materialGrid(verts, rep, particles, sample ? render : undefined);
+  // Spread contact across a curved panel before enforcing shape. A
+  // direct per-point contribution can turn over a tiny seam triangle.
+  const grid = materialGrid(
+    verts,
+    rep,
+    particles,
+    sample ? render : undefined,
+    automatic,
+  );
   const base = new Float32Array(result.length);
+  const before = start?.render ? new Float32Array(result.length) : base;
   // Bound cached links across the whole stack. Keep the nearest layers
   // first and leave the ordinary face constraints enabled on overload.
   const supports: NonNullable<ReturnType<typeof panelSupport>>[] = [];
   let budget = 1_000_000;
   for (let i = below.length - 1; i >= 0 && budget > 0; i--) {
-    const patch = panelSupport(upper, below[i], particles, rep, budget);
+    const patch = panelSupport(
+      upper,
+      below[i],
+      particles,
+      rep,
+      budget,
+      automatic ? 1.75 : 1.5,
+    );
     if (patch) {
       supports.push(patch);
       budget -= patch.count;
@@ -217,6 +251,10 @@ export function layerGuard(upper: FabricLayer, below: FabricLayer[]) {
   const spread = new Float32Array(delta.length);
   return (pose: Float32Array) => {
     base.set(result);
+    if (start) {
+      if (start.render) before.set(start.render(pose, base));
+      start.before = before;
+    }
     if (carry) {
       carry.fill(0);
       for (const support of supports) support.transfer(pose, carry);
@@ -239,7 +277,7 @@ export function layerGuard(upper: FabricLayer, below: FabricLayer[]) {
       const p = 3 * id;
       // Spread pressure across seams. On sparse meshes blend in the
       // direct constraint so a large face cannot flatten out its contacts.
-      const share = sample ? 0 : 0.25;
+      const share = sample || automatic ? 0 : 0.25;
       let x = delta[p] * share + spread[p] * (1 - share);
       let y = delta[p + 1] * share + spread[p + 1] * (1 - share);
       let z = delta[p + 2] * share + spread[p + 2] * (1 - share);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { motionRoom } from "../src/layer-room.ts";
 import { layerPressure } from "../src/layer-pressure.ts";
+import { layerGuard } from "../src/layer-guard.ts";
 
 function panel(z) {
   const verts = [],
@@ -79,6 +80,7 @@ test("bare skin, a distant coat, manual settings and painted movement stay untou
   const check = (...layers) => {
     const rooms = motionRoom(body, layers);
     assert.equal(rooms.size, 0);
+    assert.equal(rooms.starts.size, 0);
     assert.equal(rooms.settle, undefined);
   };
   check(shirt);
@@ -98,6 +100,64 @@ test("bare skin, a distant coat, manual settings and painted movement stay untou
     { underCollar: true },
   ])
     check({ ...shirt, settings: { ...settings, ...custom } }, coat);
+});
+
+test("the final solve catches an inversion from a sliding lining next to a pinned seam", () => {
+  const shirt = panel(0.021),
+    coat = panel(0.03);
+  coat.indices = Uint32Array.of(0, 1, 2);
+  coat.verts.set([-0.02, 0, 0.03], 0);
+  coat.verts.set([0.02, 0, 0.03], 12);
+  coat.verts.set([0, 0.0001, 0.03], 24);
+  // Two render corners on the same material point.
+  coat.verts.set(coat.verts.slice(24, 36), 36);
+  coat.movement.mask.fill(0);
+  coat.movement.mask[2] = 88;
+  const rooms = motionRoom(panel(0).verts, [shirt, coat]);
+  const start = rooms.starts.get(coat.verts);
+  const lining = rooms.get(shirt.verts);
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  const guard = layerGuard(coat, [{ ...shirt, stack: lining.stack }], start);
+  for (let i = 1; i < shirt.movement.result.length; i += 3)
+    shirt.movement.result[i] = -0.008;
+  lining.render(pose, shirt.movement.result);
+  guard(pose);
+  const result = coat.movement.result;
+  assert.ok(result[7] < -0.0001);
+  assert.equal(start.before[7], 0);
+  rooms.settle(pose, { support() {} });
+  assert.ok(result[7] > -0.0001 && result[7] < 0);
+  assert.deepEqual(result.slice(0, 6), new Float32Array(6));
+  assert.deepEqual(result.slice(6, 9), result.slice(9, 12));
+  assert.ok(Math.hypot(...result.slice(6, 9)) <= (0.105 * 88) / 255 + 1e-7);
+  assert.equal(start.before, undefined);
+});
+
+test("a middle panel includes its own compression exactly once in the strain reference", () => {
+  const shirt = panel(0.023),
+    vest = panel(0.033),
+    coat = panel(0.045);
+  const rooms = motionRoom(panel(0).verts, [shirt, vest, coat]);
+  const start = rooms.starts.get(vest.verts);
+  const middle = rooms.get(vest.verts);
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  const guard = layerGuard(
+    { ...vest, stack: middle.stack },
+    [{ ...shirt, stack: rooms.get(shirt.verts).stack }],
+    start,
+  );
+  const result = vest.movement.result;
+  for (const z of [0.004, -0.035, 0.004]) {
+    result.fill(0);
+    result[182] = z;
+    const expected = middle.render(pose, result).slice();
+    assert.notEqual(expected[182], z);
+    guard(pose);
+    middle.render(pose, result);
+    assert.deepEqual(start.before, expected);
+    rooms.settle(pose, { support() {} });
+    assert.equal(start.before, undefined);
+  }
 });
 
 test("the lining yields to the current shell pose and releases when it slides away", () => {

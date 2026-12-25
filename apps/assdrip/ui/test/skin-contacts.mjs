@@ -148,7 +148,11 @@ if (thickness) {
     const model = models[i];
     model.room = rooms.get(layer.verts);
     if (model.room) layer.stack = model.room.stack;
-    model.protect = layerGuard(layer, layers.slice(0, i));
+    model.protect = layerGuard(
+      layer,
+      layers.slice(0, i),
+      rooms.starts.get(layer.verts),
+    );
     model.clearance =
       model.room?.clearance ?? layerClearance(i < layers.length - 1, i > 0);
   }

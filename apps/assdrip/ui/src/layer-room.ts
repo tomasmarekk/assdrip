@@ -1,5 +1,6 @@
 import { Vector3 } from "three";
 import type { Layering } from "./api";
+import type { LayerStart } from "./layer-guard.ts";
 import { type FabricLayer, materialGrid } from "./movement.ts";
 import { layerPressure, patchSize } from "./layer-pressure.ts";
 
@@ -248,7 +249,7 @@ function bind(
     reserve,
     result,
     stack: compressed,
-    clearance: middle ? 0.008 : 0.006,
+    clearance: middle ? 0.008 : 0.005,
     // Skin the local change as a vector. Bone translations already act
     // on the unmodified stack. The backing guard buffer stays separate
     // so the next layer sees the shift exactly once.
@@ -282,6 +283,7 @@ function bind(
 }
 
 class Rooms extends Map<Float32Array, NonNullable<ReturnType<typeof bind>>> {
+  readonly starts = new Map<Float32Array, LayerStart>();
   settle?: ReturnType<typeof layerPressure>;
 }
 
@@ -310,6 +312,10 @@ export function motionRoom(body: Float32Array, layers: readonly Surface[]) {
     const room = bind(body, skin, layers[i], rest[i], above, i > 0);
     if (room) rooms.set(layers[i].verts, room);
   }
-  if (rooms.size) rooms.settle = layerPressure(layers, rooms);
+  if (rooms.size) {
+    for (const { verts } of layers.slice(1))
+      rooms.starts.set(verts, { render: rooms.get(verts)?.render });
+    rooms.settle = layerPressure(layers, rooms, rooms.starts);
+  }
   return rooms;
 }

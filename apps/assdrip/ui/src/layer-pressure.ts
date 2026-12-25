@@ -5,6 +5,7 @@ import {
   skinPoint,
 } from "./movement.ts";
 import { Vector3 } from "three";
+import type { LayerStart } from "./layer-guard.ts";
 
 type Skin = Pick<ReturnType<typeof bodyContacts>, "support">;
 type Room = { links: Int32Array; result: Float32Array; reserve: Float32Array };
@@ -44,24 +45,31 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
     (_, i) => edges[2 * order[i >> 1] + (i % 2)],
   );
   const narrow = order.findIndex((i) => length[i] < 0.012 ** 2);
+  const limits = new Float32Array(order.length);
   return (world: Float32Array, delta: Float32Array) => {
-    for (let pass = 0; pass < (narrow < 0 ? 3 : 11); pass++) {
-      for (let j = pass < 3 ? 0 : narrow * 2; j < pairs.length; j += 2) {
+    // The posed lengths stay fixed throughout the projection. Reuse
+    // them on every sweep, particularly around short triangulated hems.
+    for (let j = 0; j < pairs.length; j += 2) {
+      const u = 3 * rep[pairs[j] / 3],
+        v = 3 * rep[pairs[j + 1] / 3];
+      limits[j >> 1] =
+        0.14 ** 2 *
+        ((world[u] - world[v]) ** 2 +
+          (world[u + 1] - world[v + 1]) ** 2 +
+          (world[u + 2] - world[v + 2]) ** 2);
+    }
+    for (let pass = 0; pass < (narrow < 0 ? 6 : 12); pass++) {
+      let changed = false;
+      for (let j = pass < 6 ? 0 : narrow * 2; j < pairs.length; j += 2) {
         const a = pairs[j],
           b = pairs[j + 1];
         const dx = delta[a] - delta[b],
           dy = delta[a + 1] - delta[b + 1],
           dz = delta[a + 2] - delta[b + 2];
         const sq = dx * dx + dy * dy + dz * dz;
-        if (sq < 1e-12) continue;
-        const u = 3 * rep[a / 3],
-          v = 3 * rep[b / 3];
-        const limit =
-          0.14 ** 2 *
-          ((world[u] - world[v]) ** 2 +
-            (world[u + 1] - world[v + 1]) ** 2 +
-            (world[u + 2] - world[v + 2]) ** 2);
-        if (sq <= limit) continue;
+        const limit = limits[j >> 1];
+        if (sq < 1e-12 || sq <= limit) continue;
+        if (sq > limit * 1.0001) changed = true;
         const scale =
           (1 - Math.sqrt(limit / sq)) / (mask[a / 3] && mask[b / 3] ? 2 : 1);
         if (mask[a / 3]) {
@@ -75,6 +83,7 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
           delta[b + 2] += scale * dz;
         }
       }
+      if (!changed) break;
     }
   };
 }
@@ -137,6 +146,7 @@ function panel(
   room: Room | undefined,
   world: Float32Array,
   above: Float32Array,
+  start?: LayerStart,
 ) {
   const { verts, table, stack } = layer;
   const { mask } = layer.movement!;
@@ -168,6 +178,7 @@ function panel(
   const delta = new Float32Array(3 * mask.length);
   const smooth = new Float32Array(delta.length);
   const point = new Float32Array(3);
+  const original = start ? new Float32Array(world.length) : world;
 
   function sample(pose: Float32Array) {
     for (let i = 0; i < world.length; i += 3) {
@@ -178,27 +189,29 @@ function panel(
     }
   }
 
-  function capChanges() {
+  function capChanges(reference: Float32Array) {
     for (const p of ids) {
       const i = 3 * rep[p / 3];
-      const dx = offset[i] + delta[p],
-        dy = offset[i + 1] + delta[p + 1],
-        dz = offset[i + 2] + delta[p + 2];
+      const dx = reference[i] + delta[p],
+        dy = reference[i + 1] + delta[p + 1],
+        dz = reference[i + 2] + delta[p + 2];
       const max = (0.105 * mask[p / 3]) / 255;
       const sq = dx * dx + dy * dy + dz * dz;
       if (sq > max * max) {
         const k = max / Math.sqrt(sq);
-        delta[p] = dx * k - offset[i];
-        delta[p + 1] = dy * k - offset[i + 1];
-        delta[p + 2] = dz * k - offset[i + 2];
+        delta[p] = dx * k - reference[i];
+        delta[p + 1] = dy * k - reference[i + 1];
+        delta[p + 2] = dz * k - reference[i + 2];
       }
     }
   }
 
   function solve(pose: Float32Array, body: Skin) {
-    if (tight) return;
+    const reference = start?.before ?? offset;
+    if (start) start.before = undefined;
+    if (tight && reference === offset) return;
     delta.fill(0);
-    if (room && grid) {
+    if (room && grid && !tight) {
       // Re-evaluate the gap over a local patch of the covering panels.
       // Fade as the layers slide apart. An unrelated hand reaching the
       // chest cannot pick up a new constraint across the whole garment.
@@ -258,7 +271,8 @@ function panel(
       const x = point[0],
         y = point[1],
         z = point[2];
-      body.support(point, 0, 0.006);
+      // The outside needs space for the lining as well as the skin.
+      body.support(point, 0, !room && reference !== offset ? 0.016 : 0.006);
       const a = point[0] - x,
         b = point[1] - y,
         c = point[2] - z;
@@ -267,19 +281,33 @@ function panel(
       delta[p + 1] += t * b;
       delta[p + 2] += t * c;
     }
-    capChanges();
-    limit(world, delta);
+    // Include the guard's displacement in this same strain solve. Using
+    // the already lifted shell as the reference would preserve creases
+    // and inversions from an individual contact. Keep the world snapshot
+    // for other layers intact, and consume only this pose's baseline.
+    const shape = reference === offset ? world : original;
+    if (reference !== offset) {
+      for (const p of ids) {
+        const i = 3 * rep[p / 3];
+        for (let d = 0; d < 3; d++)
+          delta[p + d] += offset[i + d] - reference[i + d];
+      }
+      for (let i = 0; i < world.length; i++)
+        shape[i] = world[i] - (offset[i] - reference[i]);
+    }
+    capChanges(reference);
+    limit(shape, delta);
     for (let pass = 0; pass < 5; pass++) {
-      capChanges();
-      if (!protect(world, delta)) break;
+      capChanges(reference);
+      if (!protect(shape, delta)) break;
     }
     for (let i = 0; i < offset.length; i += 3) {
       const id = verts[4 * i + 10];
       if (!mask[id]) continue;
       const p = 3 * id;
-      const x = offset[i] + delta[p],
-        y = offset[i + 1] + delta[p + 1],
-        z = offset[i + 2] + delta[p + 2];
+      const x = reference[i] + delta[p],
+        y = reference[i + 1] + delta[p + 1],
+        z = reference[i + 2] + delta[p + 2];
       const max = (0.105 * mask[id]) / 255;
       const sq = x * x + y * y + z * z;
       const t = sq > max * max ? max / Math.sqrt(sq) : 1;
@@ -297,6 +325,7 @@ function panel(
 export function layerPressure(
   layers: readonly FabricLayer[],
   rooms: ReadonlyMap<Float32Array, Room>,
+  starts?: ReadonlyMap<Float32Array, LayerStart>,
 ) {
   const world = new Float32Array(
     layers.reduce((n, l) => n + l.verts.length / 4, 0),
@@ -309,6 +338,7 @@ export function layerPressure(
       rooms.get(layer.verts),
       world.subarray(start, end),
       world.subarray(end),
+      starts?.get(layer.verts),
     );
     start = end;
     return cloth;

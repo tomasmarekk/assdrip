@@ -1460,7 +1460,11 @@ export class Viewport {
         if (contacts && piece.layering?.outward !== 0 && below.length) {
           let barriers = this.barriers.get(piece.id);
           if (!barriers) {
-            const protect = layerGuard(obstacle, below);
+            const protect = layerGuard(
+              obstacle,
+              below,
+              this.room?.starts.get(layer.verts),
+            );
             barriers = protect ? [protect] : [];
             this.barriers.set(piece.id, barriers);
           }
