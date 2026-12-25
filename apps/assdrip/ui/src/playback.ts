@@ -1,3 +1,10 @@
+export const fieldBudget = 64 * 1024 * 1024;
+export function cadence(fps: number, frames: number) {
+  // Subdivide slow clips rather than bridging long gaps between poses.
+  const steps = Math.max(1, Math.ceil(30 / fps));
+  return { steps, count: 1 + (frames - 1) * steps };
+}
+
 // One palette shared by the body, shadows and every visible garment.
 // Linear interpolation of the matrices gives the same positions as
 // interpolating the skinned vertices, without re-uploading the geometry.

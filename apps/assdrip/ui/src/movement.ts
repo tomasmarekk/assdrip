@@ -691,13 +691,16 @@ export function materialGrid(
         data[j + 2] += w * values[p + 2];
       }
     }
+    sample(dest, partial, slots);
+  }
+  function sample(dest: Float32Array, partial = false, slots?: Uint32Array) {
     const gather = partial ? input : output;
     const points = partial ? particles : (render ?? particles);
     const length = slots?.length ?? points.length;
     for (let i = 0; i < length; i++) {
       const row = slots ? slots[i] : i;
       const p = points[row];
-      offset = row * width;
+      let offset = row * width;
       let a = 0,
         b = 0,
         c = 0;
@@ -715,6 +718,9 @@ export function materialGrid(
   }
   return {
     smooth,
+    data,
+    sample,
+    output,
     bytes:
       input.nodes.byteLength * 3 +
       (render ? output.nodes.byteLength * 2 : 0) +
@@ -1153,6 +1159,27 @@ export function skinGuard(
       }
     }
   }
+  function writeDense(subset?: ReturnType<typeof visible>) {
+    const destinations = subset?.destinations;
+    const n = destinations?.length ?? verts.length / 12;
+    for (let i = 0; i < n; i++) {
+      const k = destinations ? destinations[i] : i;
+      const id = verts[12 * k + 10],
+        p = 3 * id,
+        out = 3 * k;
+      const gain = free[id] ? 1.13 : 0;
+      result[out] = gain * smooth[p];
+      result[out + 1] = gain * smooth[p + 1];
+      result[out + 2] = gain * smooth[p + 2];
+    }
+  }
+  // The field lives on the material grid, independently of render detail.
+  // Keep the same interpolation, mobility and UV seam rules on replay.
+  function replay(draw?: Uint32Array) {
+    const subset = draw ? visible(draw) : undefined;
+    grid.sample(smooth, false, subset?.slots);
+    writeDense(subset);
+  }
   function advance(
     pose: Float32Array,
     body: ReturnType<typeof bodyContacts>,
@@ -1227,18 +1254,7 @@ export function skinGuard(
     const subset = dense && draw && !layered ? visible(draw) : undefined;
     spread(false, lift, subset?.slots);
     if (dense) {
-      const destinations = subset?.destinations;
-      const n = destinations?.length ?? verts.length / 12;
-      for (let i = 0; i < n; i++) {
-        const k = destinations ? destinations[i] : i;
-        const id = verts[12 * k + 10],
-          p = 3 * id,
-          out = 3 * k;
-        const gain = free[id] ? 1.13 : 0;
-        result[out] = gain * smooth[p];
-        result[out + 1] = gain * smooth[p + 1];
-        result[out + 2] = gain * smooth[p + 2];
-      }
+      writeDense(subset);
       return;
     }
     const wrist = rig === "wrist" && !dense && !coupled;
@@ -1338,6 +1354,9 @@ export function skinGuard(
   }
   return {
     advance,
+    field: dense
+      ? { data: grid.data, replay, render, output: grid.output, free }
+      : undefined,
     result,
     mask: free,
     bytes:

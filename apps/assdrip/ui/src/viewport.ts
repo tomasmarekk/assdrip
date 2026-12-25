@@ -19,6 +19,7 @@ import { buffer, type Session } from "./api";
 import { type Layer, detailPlan, makeMesh, Pose } from "./geometry";
 import { fabricBarrier, type FabricLayer } from "./movement";
 import { layerClearance, layerGuard } from "./layer-guard";
+import { ContactFrames } from "./contact-frames";
 import { motionRoom } from "./layer-room";
 import {
   previewLayers,
@@ -26,6 +27,8 @@ import {
   SpacingCache,
   trimPreviews,
 } from "./playback";
+
+const noCorners = new Uint32Array();
 
 export type Time = {
   frame: number;
@@ -726,6 +729,7 @@ export class Viewport {
     // Brush editing shows unspaced sources. Resolve the accepted group
     // once on exit instead of queuing an invisible solve on every stroke.
     if (!state.brushing) this.stack(state.pieces, ready);
+    this.prepareContacts();
     if (
       !this.time.reference &&
       !this.time.playing &&
@@ -1468,9 +1472,43 @@ export class Viewport {
   }
   private barriers = new Map<string, ((pose: Float32Array) => void)[]>();
   private room?: ReturnType<typeof motionRoom>;
+  private frames = new ContactFrames();
+  private prepareContacts() {
+    const body = this.layers.get("body");
+    const solo = this.synced.length === 1 ? this.synced[0] : undefined;
+    const cloth =
+      solo?.visible && solo.weighted && solo.fit
+        ? this.layers.get(solo.id)
+        : undefined;
+    const { clip, keys } = this.pose;
+    if (
+      !this.bodySupport ||
+      !body ||
+      !cloth ||
+      cloth.movement ||
+      !clip ||
+      !keys
+    ) {
+      this.frames.reset();
+      this.pose.contacts.dispose();
+      return;
+    }
+    if (cloth.guard?.field !== this.pose.contacts.current)
+      this.pose.contacts.dispose();
+    this.frames.prepare({
+      body: { verts: body.verts, table: body.table },
+      cloth: { verts: cloth.verts, table: cloth.table },
+      indices: cloth.detail.originalIndices(),
+      names: cloth.boneNames ?? [],
+      keys,
+      frames: clip.frames,
+      fps: clip.fps,
+    });
+  }
   bodySupport = true;
   setBodySupport(active: boolean) {
     this.bodySupport = active;
+    this.prepareContacts();
     this.barriers.clear();
     if (!this.time.reference && !this.removeMark) this.animateFabric(0);
     this.draw = true;
@@ -1480,6 +1518,7 @@ export class Viewport {
     const body = this.layers.get("body")?.contacts;
     const guardActive = preview && !!body && this.bodySupport;
     this.pose.guard.value = guardActive;
+    this.pose.contacts.disable();
     const simulate = this.pose.fabric.value;
     if (!simulate && !guardActive) {
       if (!reusePaused) this.fabricCurrent = false;
@@ -1487,7 +1526,12 @@ export class Viewport {
     }
     if (!this.fabricCurrent) dt = 0;
     if (!reusePaused) this.fabricCurrent = preview && simulate;
-    if (guardActive && this.pose.separate.value && !this.room) {
+    if (
+      guardActive &&
+      this.pose.separate.value &&
+      !this.room &&
+      this.synced.length > 1
+    ) {
       const worn = this.synced.filter(
         (p) => p.visible && p.fit && this.layers.get(p.id)?.mesh.visible,
       );
@@ -1539,35 +1583,50 @@ export class Viewport {
       if (guard && body) {
         const room = contacts ? this.room?.get(layer.verts) : undefined;
         if (room) obstacle.stack = room.stack;
-        if (!prepared) body.poseBody(this.pose.values);
-        prepared = true;
-        // Keep the larger motion reserve on the outside of an outfit.
-        // Lifting the lining by the same amount can pierce a close jacket.
-        const inner =
-          contacts &&
-          piece.layering?.pushOut !== false &&
-          this.synced
-            .slice(this.synced.indexOf(piece) + 1)
-            .some(
-              (upper) =>
-                upper.visible &&
-                upper.fit &&
-                upper.weighted &&
-                upper.layering?.enabled !== false &&
-                upper.layering?.outward !== 0 &&
-                this.layers.get(upper.id)?.mesh.visible,
-            );
-        guard.advance(
-          this.pose.values,
-          body,
-          this.pose.separate.value ? obstacle.stack : undefined,
-          room?.clearance ??
-            layerClearance(inner, contacts && below.length > 0),
-          contacts && !!(room || this.room?.starts.has(layer.verts)),
-          this.time.playing && this.synced.length === 1 && !room
-            ? layer.detail.drawIndices()
-            : undefined,
-        );
+        const solo = this.time.playing && this.synced.length === 1 && !room;
+        const field = solo ? guard.field : undefined;
+        if (!field || !this.frames.sample(this.time.frame, field.data)) {
+          if (!prepared) body.poseBody(this.pose.values);
+          prepared = true;
+          // Keep the larger motion reserve on the outside of an outfit.
+          // Lifting the lining by the same amount can pierce a close jacket.
+          const inner =
+            contacts &&
+            piece.layering?.pushOut !== false &&
+            this.synced
+              .slice(this.synced.indexOf(piece) + 1)
+              .some(
+                (upper) =>
+                  upper.visible &&
+                  upper.fit &&
+                  upper.weighted &&
+                  upper.layering?.enabled !== false &&
+                  upper.layering?.outward !== 0 &&
+                  this.layers.get(upper.id)?.mesh.visible,
+              );
+          guard.advance(
+            this.pose.values,
+            body,
+            this.pose.separate.value ? obstacle.stack : undefined,
+            room?.clearance ??
+              layerClearance(inner, contacts && below.length > 0),
+            contacts && !!(room || this.room?.starts.has(layer.verts)),
+            field ? noCorners : undefined,
+          );
+        }
+        if (field) {
+          // Until both bracketing samples are ready, the live solve
+          // writes the very same grid. No full vertex upload is needed.
+          if (
+            this.pose.contacts.update(
+              layer.verts,
+              field,
+              this.renderer.capabilities.maxTextureSize,
+            )
+          )
+            continue;
+          field.replay(layer.detail.drawIndices());
+        }
         if (contacts && piece.layering?.outward !== 0 && below.length) {
           let barriers = this.barriers.get(piece.id);
           if (!barriers) {
@@ -1684,7 +1743,10 @@ export class Viewport {
       // full detail without advancing the clock again.
       if (this.synced.length === 1) {
         const layer = this.layers.get(this.synced[0].id);
-        if (layer?.guard && layer.detail.drawIndices()) this.animateFabric(0);
+        if (layer?.guard) {
+          this.animateFabric(0);
+          this.draw = true;
+        }
       }
       this.onTick({ ...this.time });
       return;
@@ -1764,6 +1826,7 @@ export class Viewport {
   dispose() {
     this.clearMark();
     this.disposed = true;
+    this.frames.reset();
     cancelAnimationFrame(this.request);
     this.observer.disconnect();
     this.controls.dispose();

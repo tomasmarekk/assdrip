@@ -90,6 +90,23 @@ export function installBridge(scenario) {
       ...piece,
     }));
   }
+  if (stub.dense) {
+    // Observe the actual draw uniform, including the fallback after a
+    // pause. A failed shader link or worker load never enables the grid.
+    const gl = WebGL2RenderingContext.prototype;
+    const find = gl.getUniformLocation,
+      set = gl.uniform1i;
+    const grid = new WeakSet();
+    gl.getUniformLocation = function (program, name) {
+      const result = find.call(this, program, name);
+      if (result && name === "useMotionGrid") grid.add(result);
+      return result;
+    };
+    gl.uniform1i = function (location, value) {
+      if (grid.has(location)) stub.usingGrid = !!value;
+      return set.call(this, location, value);
+    };
+  }
   if (stub.noGpu) {
     const context = HTMLCanvasElement.prototype.getContext;
     HTMLCanvasElement.prototype.getContext = function (type, ...args) {
@@ -391,6 +408,45 @@ export function installBridge(scenario) {
               parts.set(data.subarray(6), 8);
               return parts.buffer;
             }
+            return data.buffer;
+          }
+          if (stub.dense && args.id === "piece-0") {
+            const side = 160,
+              n = side * side,
+              count = 6 * (side - 1) ** 2;
+            const data = new Uint32Array(6 + 12 * n + count + 4);
+            data.set([2, n, count, 2, 1, count]);
+            const verts = new Float32Array(data.buffer, 24, 12 * n);
+            let j = 6 + 12 * n;
+            for (let i = 0; i < n; i++) {
+              const x = i % side,
+                y = Math.floor(i / side);
+              verts.set(
+                [
+                  x * 0.004 - 0.32,
+                  y * 0.004,
+                  -0.003,
+                  0,
+                  0,
+                  1,
+                  0,
+                  0,
+                  0,
+                  2,
+                  i,
+                  0,
+                ],
+                12 * i,
+              );
+              if (x && y) {
+                data.set(
+                  [i - side - 1, i - side, i, i - side - 1, i, i - 1],
+                  j,
+                );
+                j += 6;
+              }
+            }
+            new Float32Array(data.buffer, j * 4, 4).set([0, 0.5, 0, 0.5]);
             return data.buffer;
           }
           // Version 2. Optionally reference the same four influences on all three points.

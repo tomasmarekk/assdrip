@@ -1,4 +1,5 @@
 import * as T from "three";
+import { ContactMap, contactVertex } from "./contact-map";
 import { readGroom } from "./groom";
 import { detailView } from "./detail";
 import { invoke } from "@tauri-apps/api/core";
@@ -28,6 +29,7 @@ export class Pose {
   separate = { value: true };
   fabric = new FabricPreview();
   guard = { value: false };
+  contacts = new ContactMap();
   clip: Clip | null = null;
   constructor(bones: number) {
     this.values = new Float32Array(16 * Math.max(1, bones));
@@ -47,6 +49,7 @@ export class Pose {
     this.matrix.needsUpdate = true;
   }
   dispose() {
+    this.contacts.dispose();
     this.matrix.dispose();
   }
 }
@@ -171,10 +174,13 @@ function skin(
     shader.uniforms.posing = pose.enabled;
     shader.uniforms.separateLayers = pose.separate;
     if (secondary) shader.uniforms.showFabric = secondary;
+    const contacts = secondary === pose.guard;
+    if (contacts) Object.assign(shader.uniforms, pose.contacts.uniforms);
     shader.vertexShader =
       (secondary
         ? "attribute vec3 extraOffset;\nuniform bool showFabric;\n"
         : "") +
+      (contacts ? contactVertex : "") +
       (live ? contactShader : "") +
       skinShader +
       shader.vertexShader
@@ -182,9 +188,11 @@ function skin(
         .replace(
           "#include <begin_vertex>",
           "vec3 transformed = (blend*vec4(position+(separateLayers?stackOffset:vec3(0.)),1.)).xyz;" +
-            (secondary
-              ? "if (posing && showFabric) transformed += extraOffset;"
-              : "") +
+            (contacts
+              ? "if (posing && showFabric) transformed += useMotionGrid ? contactOffset() : extraOffset;"
+              : secondary
+                ? "if (posing && showFabric) transformed += extraOffset;"
+                : "") +
             (live
               ? "if (contactActive && !posing) transformed=followBody(transformed);"
               : ""),

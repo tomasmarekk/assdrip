@@ -102,6 +102,25 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
   await page.locator(".playbackPanel").waitFor({ state: "detached" });
   page = await open({
     ...base,
+    fixture: { dense: true },
+    pieces: [{ name: "Dense", weighted: true, fit: true, faces: 50562 }],
+  });
+  await timeline("Play").click();
+  await page.waitForFunction(() => window.stub.usingGrid === true);
+  await side("Pause").click();
+  await page.waitForFunction(() => window.stub.usingGrid === false);
+  const jump = page.locator(".playbackControls input[inputmode=numeric]");
+  await jump.fill("34");
+  await jump.press("Enter");
+  await page
+    .locator(".timeline .counter")
+    .filter({ hasText: "34 / 120" })
+    .waitFor();
+  assert.equal(await page.evaluate(() => window.stub.usingGrid), false);
+  await timeline("Play").click();
+  await page.waitForFunction(() => window.stub.usingGrid === true);
+  page = await open({
+    ...base,
     pieces: [
       { name: "Jacket", weighted: true, fit: true, movement: 1, gravity: 100 },
     ],
