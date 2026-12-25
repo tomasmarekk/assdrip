@@ -101,6 +101,10 @@
 .editor .fitting .fitReview p {
   font: 400 13px/20px var(--font-sans);
 }
+.poseControls .fitCheck {
+  display: grid;
+  gap: 8px;
+}
 .poseControls .weightSearch {
   display: grid;
   align-content: center;

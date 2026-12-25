@@ -8,6 +8,7 @@ import {
 } from "./area-settings";
 import { PlacementFields, PlacementIcon } from "./placement-fields";
 import "./placement-fields.css";
+import { FitCheck } from "./fit-check";
 import { MeshReview, PartReview } from "./mesh-review";
 import { accessoryReview, type OpeningReview } from "./opening-review";
 import { PanelHeading } from "./panels";
@@ -541,7 +542,8 @@ export function Fitting({
     if (key === null) return;
     fail(undefined);
     // The openings scan needs the same cached mesh in the native worker.
-    const known = scanGarment || manual ? undefined : memo.current.get(key);
+    const known =
+      scanGarment || manual || autoReview ? undefined : memo.current.get(key);
     let current = true,
       frame = 0;
     function accept(points: Float32Array) {
@@ -582,7 +584,8 @@ export function Fitting({
             const points = new Float32Array(data);
             if (memo.current.size >= 4)
               memo.current.delete(memo.current.keys().next().value!);
-            if (!manual && !scanGarment) memo.current.set(key, points);
+            if (!manual && !scanGarment && !autoReview)
+              memo.current.set(key, points);
             accept(points);
           },
           (e) => {
@@ -839,6 +842,21 @@ export function Fitting({
                 autoRange: !manual && weightRange === undefined,
               }),
         })
+      : null;
+  const checkKey =
+    inspecting &&
+    step === 2 &&
+    !review &&
+    !accessory &&
+    !busy &&
+    !hover &&
+    key &&
+    points &&
+    !pending &&
+    !error &&
+    !adjusting &&
+    (reviewing || placement === identity || status === "Fit updated")
+      ? JSON.stringify({ ...JSON.parse(key), id: item.id, placement })
       : null;
   const [blocked, found] = useState<{
     key: string;
@@ -2154,6 +2172,9 @@ export function Fitting({
                       <Pin />
                       Keep placement only
                     </Button>
+                  )}
+                  {checkKey && (
+                    <FitCheck key={checkKey} request={checkKey} view={view} />
                   )}
                 </div>
               ) : joint && manual ? (

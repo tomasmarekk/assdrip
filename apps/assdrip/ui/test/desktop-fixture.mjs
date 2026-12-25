@@ -302,6 +302,18 @@ export function installBridge(scenario) {
           if (args.action.type === "endBrush") state.brushing = null;
           if (args.action.type === "save") state.dirty = false;
           return structuredClone(state);
+        case "fit_contacts":
+          stub.inspection = args.request;
+          return (
+            stub.fitCheck ?? {
+              crossings: 0,
+              inside: 0,
+              uncertain: 0,
+              depthMm: 0,
+              marked: 0,
+              triangles: [],
+            }
+          );
         case "blocked_openings":
           return stub.blocked ?? 0;
         case "blocked_accessory":

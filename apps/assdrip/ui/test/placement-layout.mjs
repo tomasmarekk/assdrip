@@ -78,6 +78,20 @@ export async function checkPlacementScreens({
   });
   await click("Reset scale");
   assert.equal(await axis(1).inputValue(), "12");
+  await page.evaluate(() => {
+    window.stub.fitCheck = {
+      crossings: 1,
+      inside: 2,
+      uncertain: 3,
+      depthMm: 6.4,
+      marked: 1,
+      triangles: [
+        [-0.3, 0, 0],
+        [0.3, 0, 0],
+        [0, 1.8, 0],
+      ],
+    };
+  });
   await click("Preview fit");
   await click("Regular");
   await page.waitForFunction(() => window.stub.preview?.ease === 8);
@@ -89,6 +103,24 @@ export async function checkPlacementScreens({
     ".weightSearch": [1124, 441, 296, 52],
     ".fitReview > button": [1124, 505, 296, 32],
   });
+  await button("Show clipping").waitFor();
+  assert.match(
+    await page.locator(".fitCheck").innerText(),
+    /1 crossing face · 2 points inside · up to 6.4 mm deep/,
+  );
+  assert.equal(await page.evaluate(() => window.stub.inspection.ease), 8);
+  await click("Show clipping");
+  await button("Hide clipping").waitFor();
+  await page.evaluate(() => {
+    delete window.stub.fitCheck;
+  });
+  await click("Fitted");
+  await page
+    .getByText("No body clipping detected in this pose.", { exact: true })
+    .waitFor();
+  assert.equal(await button("Hide clipping").count(), 0);
+  await click("Regular");
+  await page.waitForFunction(() => window.stub.inspection?.ease === 8);
   const search = page.locator(".weightSearch");
   assert.match(await search.locator("output").innerText(), /Auto .*300 mm/);
   await search.getByRole("slider").press("ArrowLeft");
@@ -185,6 +217,13 @@ export async function checkPlacementScreens({
   await click("Preview fit");
   await page.locator(".poseMethod select").selectOption("exact");
   await page.waitForFunction(() => window.stub.lastCut?.cut === "exact");
+  await page.waitForFunction(
+    () => window.stub.inspection?.pattern?.cut === "exact",
+  );
+  assert.deepEqual(
+    await page.evaluate(() => window.stub.inspection.placement.translation_mm),
+    [12, 0, 0],
+  );
   await state("11.08", {
     ".fitReview h3": [1124, 170, 296, 24],
     ".poseMethod": [1124, 206, 296, 38],

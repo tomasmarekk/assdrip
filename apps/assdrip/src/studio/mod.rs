@@ -7,6 +7,7 @@ mod corpus;
 mod creator;
 pub(crate) mod dress;
 mod fbx;
+mod fit_check;
 mod layering;
 mod library;
 mod live;
@@ -109,6 +110,7 @@ struct Studio {
     stack: Arc<Mutex<layering::StackPreview>>,
     proximity: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     fitting: Arc<Mutex<Option<Arc<AtomicBool>>>>,
+    inspection: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     preview: Arc<live::Preview>,
     current: Arc<Mutex<Workspace>>,
     stop: Arc<AtomicBool>,
@@ -1550,6 +1552,14 @@ async fn dress_preview(
     placement: Option<Placement>,
 ) -> std::result::Result<tauri::ipc::Response, String> {
     let placement = placement.unwrap_or_default();
+    if let Some(old) = state
+        .inspection
+        .lock()
+        .map_err(|_| "Restart the editor.")?
+        .take()
+    {
+        old.store(true, Ordering::Relaxed);
+    }
     let current = state.current.clone();
     let stop = Arc::new(AtomicBool::new(false));
     if let Some(old) = state
@@ -1863,6 +1873,7 @@ pub fn run(initial: Option<PathBuf>, initial_clip: Option<String>) {
             closet::garment_thumbnail,
             proximity::body_distances,
             dress_preview,
+            fit_check::fit_contacts,
             layering::layer_preview,
             layering::setup_spacing,
             accessory::accessory_preview,
