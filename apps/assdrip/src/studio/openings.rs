@@ -228,6 +228,7 @@ pub(super) fn copy_scene(
     layout.detail = original.detail;
     layout.layering = original.layering;
     layout.gravity = original.gravity;
+    layout.response = original.response;
     Ok(scene)
 }
 

@@ -360,7 +360,8 @@ impl Wardrobe {
             .as_array()
             .ok_or_else(|| invalid("Invalid wardrobe."))?;
         let rev = doc["revision"].as_str().unwrap_or_default();
-        let tuned = doc["format"] == "assdrip.wardrobe/7";
+        let response = doc["format"] == "assdrip.wardrobe/8";
+        let tuned = response || doc["format"] == "assdrip.wardrobe/7";
         let layered = tuned || doc["format"] == "assdrip.wardrobe/6";
         let styled = layered || doc["format"] == "assdrip.wardrobe/5";
         let fabric = styled || doc["format"] == "assdrip.wardrobe/4";
@@ -403,6 +404,14 @@ impl Wardrobe {
             }
             out.add(s)?;
             let last = out.pieces.last_mut().unwrap();
+            if let Some(settings) = row.get("response") {
+                let value: ad_project::edit::FabricResponse =
+                    serde_json::from_value(settings.clone()).map_err(invalid)?;
+                if !response || !value.valid() {
+                    return Err(invalid("Invalid fabric response."));
+                }
+                last.scene.edit.as_mut().unwrap().history.current.response = value;
+            }
             if let Some(tuning) = row.get("tuning") {
                 let [gravity, detail]: [u8; 2] =
                     serde_json::from_value(tuning.clone()).map_err(invalid)?;
@@ -579,6 +588,9 @@ impl Wardrobe {
             if s.layout.gravity != 100 || s.layout.detail != 100 {
                 row["tuning"] = json!([s.layout.gravity, s.layout.detail]);
             }
+            if s.layout.response != Default::default() {
+                row["response"] = json!(s.layout.response);
+            }
             if s.layout.layering != Default::default() {
                 row["layering"] = json!(s.layout.layering);
             }
@@ -657,6 +669,13 @@ impl Wardrobe {
             v.gravity != 100 || v.detail != 100 || v.layering.tuck_strength != 100
         }) {
             doc["format"] = json!("assdrip.wardrobe/7");
+            doc["outfits"] = json!(outfits);
+        }
+        if pieces
+            .iter()
+            .any(|p| p.edit().history.current.response != Default::default())
+        {
+            doc["format"] = json!("assdrip.wardrobe/8");
             doc["outfits"] = json!(outfits);
         }
         let data = serde_json::to_vec_pretty(&doc).map_err(invalid)?;
@@ -1096,6 +1115,101 @@ mod tests {
     }
 
     #[test]
+    fn fabric_response_is_revision_bound_undoable_and_versioned() -> Result<()> {
+        use ad_project::edit::FabricResponse;
+        let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
+        let mut ws = Workspace {
+            wardrobe: Wardrobe::from_profile(body, "Base".into()),
+            ..Default::default()
+        };
+        for _ in 0..2 {
+            ws.wardrobe
+                .add(Scene::import(&vest(), ws.wardrobe.profile.clone())?)?;
+        }
+        let stop = AtomicBool::new(false);
+        let progress = TaskProgress::default();
+        let dir = tempfile::tempdir()?;
+        let piece = &ws.wardrobe.pieces[0];
+        let id = piece.id.clone();
+        let original = payload(&ws.wardrobe, &id, None)?;
+        let revision = piece.edit().history.revision.0;
+        let set = |inertia| Action::SetFabricResponse {
+            id: id.clone(),
+            revision,
+            settings: FabricResponse {
+                stiffness: 25,
+                damping: 32,
+                inertia,
+            },
+        };
+        ws.apply(Action::BeginBrush { id: id.clone() }, &stop, &progress)?;
+        assert!(ws.apply(set(101), &stop, &progress).is_err());
+        ws.apply(set(95), &stop, &progress)?;
+        assert!(ws.apply(set(10), &stop, &progress).is_err());
+        ws.apply(
+            Action::EndBrush {
+                id: id.clone(),
+                discard: false,
+            },
+            &stop,
+            &progress,
+        )?;
+        for redo in [false, true] {
+            let result = ws.apply(
+                Action::History {
+                    id: id.clone(),
+                    redo,
+                },
+                &stop,
+                &progress,
+            )?;
+            assert_eq!(
+                result["pieces"][0]["response"]["inertia"],
+                if redo { 95 } else { 100 }
+            );
+            assert_eq!(original, payload(&ws.wardrobe, &id, None)?);
+        }
+        let revision = ws.wardrobe.pieces[0].edit().history.revision.0;
+        ws.apply(Action::BeginBrush { id: id.clone() }, &stop, &progress)?;
+        let action: Action = serde_json::from_value(json!({
+            "type":"setFabricResponse", "id":id, "revision":revision,
+            "settings":{"stiffness":16, "damping":22, "inertia":96},
+        }))
+        .map_err(invalid)?;
+        let edited = ws.apply(action, &stop, &progress)?;
+        assert_eq!(edited["pieces"][0]["response"]["inertia"], 96);
+        let discarded = ws.apply(
+            Action::EndBrush {
+                id: id.clone(),
+                discard: true,
+            },
+            &stop,
+            &progress,
+        )?;
+        assert_eq!(discarded["pieces"][0]["response"]["inertia"], 95);
+        let file = ws.wardrobe.save(Some(&dir.path().join("saved")), &stop)?;
+        let mut doc = read_metadata(&file)?;
+        assert_eq!(doc["format"], "assdrip.wardrobe/8");
+        let copy = Wardrobe::open(&file)?;
+        assert_eq!(
+            copy.pieces[0].edit().history.current.response,
+            ws.wardrobe.pieces[0].edit().history.current.response
+        );
+        assert_eq!(
+            copy.pieces[1].edit().history.current.response,
+            FabricResponse::default()
+        );
+        doc["format"] = json!("assdrip.wardrobe/7");
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap())?;
+        assert!(Wardrobe::open(&file).is_err());
+        doc["format"] = json!("assdrip.wardrobe/8");
+        doc["pieces"][0]["response"]["damping"] = json!(101);
+        std::fs::write(&file, serde_json::to_vec(&doc).unwrap())?;
+        assert!(Wardrobe::open(&file).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn movement_follows_the_layer_after_undo_save_and_reopen() -> Result<()> {
         let body = ad_interchange::load_profile(&vest().with_file_name("profile.json"))?;
         let mut ws = Workspace::default();
@@ -1153,6 +1267,32 @@ mod tests {
             payload(&loaded, &format!("movement:{new_id}"), None)?
         );
         assert_eq!(original, payload(&loaded, new_id, None)?);
+        assert_eq!(
+            loaded.pieces[0].edit().history.current.response,
+            Default::default()
+        );
+        let settings = ad_project::edit::FabricResponse {
+            stiffness: 86,
+            damping: 68,
+            inertia: 55,
+        };
+        ws.apply(
+            Action::SetFabricResponse {
+                id: id.clone(),
+                revision: ws.wardrobe.pieces[0].edit().history.revision.0,
+                settings,
+            },
+            &stop,
+            &progress,
+        )?;
+        let tuned = ws.wardrobe.save(Some(&dir.path().join("tuned")), &stop)?;
+        let tuned = Wardrobe::open(&tuned)?;
+        let piece = &tuned.pieces[0];
+        assert_eq!(piece.edit().history.current.response, settings);
+        assert_eq!(
+            values,
+            payload(&tuned, &format!("movement:{}", piece.id), None)?
+        );
         let path = file
             .parent()
             .unwrap()

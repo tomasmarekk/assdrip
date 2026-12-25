@@ -70,6 +70,29 @@ impl Finish {
 }
 pub type Finishes = std::collections::BTreeMap<usize, Finish>;
 
+/// Studio preview percentages. The painted map controls which points may move.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FabricResponse {
+    pub stiffness: u8,
+    pub damping: u8,
+    pub inertia: u8,
+}
+impl Default for FabricResponse {
+    fn default() -> Self {
+        Self {
+            stiffness: 50,
+            damping: 50,
+            inertia: 100,
+        }
+    }
+}
+impl FabricResponse {
+    pub fn valid(self) -> bool {
+        self.stiffness <= 100 && self.damping <= 100 && self.inertia <= 100
+    }
+}
+
 /// Per-garment spacing in a combined outfit. Participation, active pressure
 /// and the ability to yield to another garment are independent.
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -145,6 +168,9 @@ pub struct Layout {
     pub gravity: u8,
     #[serde(skip, default = "full_pressure")]
     pub detail: u8,
+    /// Wardrobe /8. Preview tuning is independent of the Unreal movement map.
+    #[serde(skip)]
+    pub response: FabricResponse,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub weight_locks: Vec<(usize, u32, f32)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -171,6 +197,7 @@ impl Layout {
             layering: Layering::default(),
             gravity: 100,
             detail: 100,
+            response: FabricResponse::default(),
             weight_locks: vec![],
             lining: vec![],
             solved: None,
@@ -184,6 +211,7 @@ impl Layout {
     pub fn valid(&self, count: usize) -> bool {
         self.layering.valid()
             && self.gravity <= 200
+            && self.response.valid()
             && (1..=100).contains(&self.detail)
             && self.finishes.values().all(|v| v.valid())
             && self.reversed_faces.len() <= 2_000_000

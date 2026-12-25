@@ -191,6 +191,11 @@ enum Action {
         revision: u64,
         value: u8,
     },
+    SetFabricResponse {
+        id: String,
+        revision: u64,
+        settings: ad_project::edit::FabricResponse,
+    },
     Detail {
         id: String,
         revision: u64,
@@ -473,6 +478,7 @@ impl Workspace {
                 | Wear { .. }
                 | SaveOutfit { .. }
                 | Gravity { .. }
+                | SetFabricResponse { .. }
                 | Detail { .. }
                 | SetLayering { .. }
                 | SetMaterials { .. }
@@ -497,6 +503,7 @@ impl Workspace {
                 Brush { id, .. }
                 | Fabric { id, .. }
                 | Gravity { id, .. }
+                | SetFabricResponse { id, .. }
                 | History { id, .. }
                 | EndBrush { id, .. }
                     if id == active => {}
@@ -680,6 +687,25 @@ impl Workspace {
                 }
             }
             Open { path } => *w = Wardrobe::open(&path)?,
+            SetFabricResponse {
+                id,
+                revision,
+                settings,
+            } => {
+                let piece = w.get_mut(&id)?;
+                let h = &mut piece.scene.edit.as_mut().unwrap().history;
+                if !piece.visible || h.revision.0 != revision || h.preview() || !settings.valid() {
+                    return Err(invalid(
+                        "Choose an editable layer and check the fabric settings.",
+                    ));
+                }
+                if h.current.response != settings {
+                    h.begin();
+                    h.current.response = settings;
+                    h.commit();
+                    w.dirty = true;
+                }
+            }
             Gravity {
                 id,
                 revision,
@@ -1370,6 +1396,7 @@ impl Workspace {
                 "neckline":p.neckline, "gravity":g.history.current.gravity,"detail":g.history.current.detail,
                 "clearance":g.history.current.gap_mm,
                 "sourceName":g.filename.rsplit(['/', '\\']).next(),
+                "response":g.history.current.response,
                 "canSeparate":g.history.current.placement==Placement::default() && g.filename.rsplit_once('.').is_some_and(|(_,extension)| extension.eq_ignore_ascii_case("glb")||extension.eq_ignore_ascii_case("gltf")),
                 "dress":g.history.current.solved.is_none() && dress::flared(&p.scene.garment_points),
                 "layering":g.history.current.layering,

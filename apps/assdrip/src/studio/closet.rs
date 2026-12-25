@@ -272,6 +272,7 @@ pub(super) fn wear(
         clean.finishes.clone_from(&edit.history.current.finishes);
         clean.layering = edit.history.current.layering;
         clean.gravity = edit.history.current.gravity;
+        clean.response = edit.history.current.response;
         clean.detail = edit.history.current.detail;
         clean
             .reversed_faces
@@ -310,6 +311,19 @@ mod tests {
         w.add(Scene::import(&path, None)?)?;
         w.add(Scene::import(&path, None)?)?;
         w.pieces[1].visible = false;
+        let response = ad_project::edit::FabricResponse {
+            stiffness: 16,
+            damping: 22,
+            inertia: 96,
+        };
+        w.pieces[1]
+            .scene
+            .edit
+            .as_mut()
+            .unwrap()
+            .history
+            .current
+            .response = response;
         let p = &w.pieces[1];
         fs::remove_file(&path)?;
         let stop = AtomicBool::new(false);
@@ -339,6 +353,7 @@ mod tests {
         assert!(other.pieces.is_empty() && !other.dirty);
         wear(&root, &mut other, &key, true, &stop)?;
         assert!(other.pieces[0].visible && other.dirty);
+        assert_eq!(other.pieces[0].edit().history.current.response, response);
         other.pieces[0].name = "Edited copy".into();
         wear(&root, &mut other, &key, true, &stop)?;
         assert_eq!(other.pieces.len(), 2);
