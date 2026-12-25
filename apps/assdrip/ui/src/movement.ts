@@ -272,23 +272,19 @@ function contactField(
       link = next[link]
     ) {
       const j = (link >> 3) * 3;
-      const dx = x - centers[j],
-        dy = y - centers[j + 1],
-        dz = z - centers[j + 2];
-      // Include the corners of the broad-phase box. At a shoulder the
-      // nearest skin can be outside an inset sphere but still closer
-      // than the opposite side of the arm. Reject aliased buckets.
-      if (
-        Math.abs(dx) > radius ||
-        Math.abs(dy) > radius ||
-        Math.abs(dz) > radius
-      )
-        continue;
       const a = x - surface[j],
         b = y - surface[j + 1],
         c = z - surface[j + 2];
       const sq = a * a + b * b + c * c;
-      if (sq < best) {
+      // Most samples cannot improve the nearest surface. Only check
+      // bucket aliases for candidates that can. Keep the box corners
+      // where opposing sides of a shoulder can share a bucket.
+      if (
+        sq < best &&
+        Math.abs(x - centers[j]) <= radius &&
+        Math.abs(y - centers[j + 1]) <= radius &&
+        Math.abs(z - centers[j + 2]) <= radius
+      ) {
         nearest = j;
         best = sq;
       }
@@ -678,7 +674,12 @@ export function materialGrid(
   for (let i = 0; i < scatter.length; i++)
     if (scatter[i]) scatter[i] /= sums[input.nodes[i] / 3];
   const data = new Float32Array(3 * sums.length);
-  function smooth(values: Float32Array, dest: Float32Array, partial = false) {
+  function smooth(
+    values: Float32Array,
+    dest: Float32Array,
+    partial = false,
+    slots?: Uint32Array,
+  ) {
     data.fill(0);
     let offset = 0;
     for (const p of particles) {
@@ -690,9 +691,13 @@ export function materialGrid(
         data[j + 2] += w * values[p + 2];
       }
     }
-    offset = 0;
     const gather = partial ? input : output;
-    for (const p of partial ? particles : (render ?? particles)) {
+    const points = partial ? particles : (render ?? particles);
+    const length = slots?.length ?? points.length;
+    for (let i = 0; i < length; i++) {
+      const row = slots ? slots[i] : i;
+      const p = points[row];
+      offset = row * width;
       let a = 0,
         b = 0,
         c = 0;
@@ -1024,7 +1029,35 @@ export function skinGuard(
     return { lift, bytes: panel.byteLength + amount.byteLength + field.bytes };
   }
   const hem = longHem();
-  function spread(partial: boolean, lift?: Float32Array) {
+  // Keep the full set of contact samples, including long edges that
+  // are no longer drawn. Only the final interpolation and UV copies
+  // depend on the draw range. Rebuild once per change of detail.
+  let selection:
+    | { draw: Uint32Array; slots: Uint32Array; destinations: Uint32Array }
+    | undefined;
+  function visible(draw: Uint32Array) {
+    if (selection?.draw === draw) return selection;
+    const seen = new Uint8Array(verts.length / 12);
+    const points = new Uint8Array(count);
+    let used = 0,
+      unique = 0;
+    for (const k of draw) {
+      if (seen[k]) continue;
+      seen[k] = 1;
+      used++;
+      const id = verts[k * 12 + 10];
+      if (!points[id]) unique++;
+      points[id] = 1;
+    }
+    const slots = new Uint32Array(unique);
+    const destinations = new Uint32Array(used);
+    for (let i = 0, j = 0; i < render.length; i++)
+      if (points[render[i] / 3]) slots[j++] = i;
+    for (let k = 0, j = 0; k < seen.length; k++)
+      if (seen[k]) destinations[j++] = k;
+    return (selection = { draw, slots, destinations });
+  }
+  function spread(partial: boolean, lift?: Float32Array, slots?: Uint32Array) {
     for (const p of particles) {
       offsets[p] -= posePoints[p];
       offsets[p + 1] -= posePoints[p + 1];
@@ -1034,7 +1067,7 @@ export function skinGuard(
       if (sq > limit * limit)
         for (let j = 0; j < 3; j++) offsets[p + j] *= limit / Math.sqrt(sq);
     }
-    grid.smooth(offsets, smooth, partial);
+    grid.smooth(offsets, smooth, partial, slots);
   }
   // Corrections on the two sides of a pinched seam may point in
   // opposite directions. Spread them across the panel, then bound
@@ -1126,6 +1159,7 @@ export function skinGuard(
     stack?: ArrayLike<number>,
     clearance = 0.007,
     layered = false,
+    draw?: Uint32Array,
   ) {
     const coupled = layered && !glove && !dense;
     const contact =
@@ -1190,7 +1224,23 @@ export function skinGuard(
         if (movable && disturbed) support(p);
       }
     }
-    spread(false, lift);
+    const subset = dense && draw && !layered ? visible(draw) : undefined;
+    spread(false, lift, subset?.slots);
+    if (dense) {
+      const destinations = subset?.destinations;
+      const n = destinations?.length ?? verts.length / 12;
+      for (let i = 0; i < n; i++) {
+        const k = destinations ? destinations[i] : i;
+        const id = verts[12 * k + 10],
+          p = 3 * id,
+          out = 3 * k;
+        const gain = free[id] ? 1.13 : 0;
+        result[out] = gain * smooth[p];
+        result[out + 1] = gain * smooth[p + 1];
+        result[out + 2] = gain * smooth[p + 2];
+      }
+      return;
+    }
     const wrist = rig === "wrist" && !dense && !coupled;
     if (coupled || wrist) {
       if (pinned)
@@ -1278,7 +1328,7 @@ export function skinGuard(
       const p = 3 * verts[k + 10];
       for (let j = 0; j < 3; j++)
         result[k / 4 + j] = free[p / 3]
-          ? dense || glove
+          ? glove
             ? 1.13 * smooth[p + j]
             : local
               ? offsets[p + j]
@@ -1871,7 +1921,8 @@ export function fabricMotion(
       if (!skirt.amount[p / 3]) continue;
       for (let j = p; j < p + 3; j++) {
         display[j] *= freedom;
-        if (body && memory) display[j] += (previousHem[j] - display[j]) * memory;
+        if (body && memory)
+          display[j] += (previousHem[j] - display[j]) * memory;
       }
     }
     if (body) {

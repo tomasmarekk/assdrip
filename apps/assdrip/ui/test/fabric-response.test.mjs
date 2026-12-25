@@ -233,10 +233,13 @@ test("a detached rigid helmet keeps its head transform inside a flexible outfit"
   );
   body.poseBody(pose);
   function sample(triangles, bone = "head") {
-    const guard = skinGuard(cloth, table, Uint32Array.from(triangles), undefined, [
-      "neck_02",
-      bone,
-    ]);
+    const guard = skinGuard(
+      cloth,
+      table,
+      Uint32Array.from(triangles),
+      undefined,
+      ["neck_02", bone],
+    );
     guard.advance(pose, body);
     assert.ok(guard.result[2] > 0);
     return guard;
@@ -369,6 +372,58 @@ test("dense skinning preview spreads a local correction while preserving frozen 
   const outer = guard.result[centre + 3];
   guard.advance(pose, body, undefined, 0.003);
   assert.ok(guard.result[centre + 3] < outer);
+});
+
+test("reduced contact rendering preserves hidden supports, split corners and frozen vertices", () => {
+  const size = 160,
+    n = size * size,
+    mid = 80 * size + 80;
+  const cloth = new Float32Array((n + 1) * 12);
+  for (let i = 0; i < n; i++) {
+    // The topological identities are sparse and in reverse order.
+    cloth.set(
+      vertex(
+        (i % size) / 1000,
+        Math.floor(i / size) / 1000,
+        -0.003,
+        2 * (n - i),
+        i === mid ? 1 : 0,
+      ),
+      12 * i,
+    );
+  }
+  cloth.set(cloth.subarray(12 * (mid + 1), 12 * (mid + 2)), n * 12);
+  const guard = skinGuard(
+    cloth,
+    weights,
+    Uint32Array.of(mid - 2, mid + 1, mid + 2),
+  );
+  const body = bodyContacts(
+    Float32Array.from(vertex(0.08, 0.08, 0, 0)),
+    weights,
+  );
+  const pose = Float32Array.from([...identity, ...identity]);
+  body.poseBody(pose);
+  guard.advance(pose, body);
+  const ref = guard.result.slice();
+  assert.ok(ref[n * 3 + 2] > 0.003);
+  const first = Uint32Array.of(mid, mid + 1, n);
+  const second = Uint32Array.of(mid - 1, n, mid - 2);
+  for (const draw of [first, first, second]) {
+    guard.result.fill(99);
+    guard.advance(pose, body, undefined, 0.007, false, draw);
+    for (const k of draw)
+      assert.deepEqual(
+        guard.result.slice(k * 3, k * 3 + 3),
+        ref.slice(k * 3, k * 3 + 3),
+      );
+    assert.equal(guard.result[0], 99);
+  }
+  guard.advance(pose, body);
+  assert.deepEqual(guard.result, ref);
+  guard.result.fill(99);
+  guard.advance(pose, body, undefined, 0.007, true, first);
+  assert.deepEqual(guard.result, ref);
 });
 
 test("a wide horizontal boot cap cannot drag its clear rim through the ankle", () => {

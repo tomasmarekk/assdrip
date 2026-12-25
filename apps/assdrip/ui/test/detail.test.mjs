@@ -14,11 +14,18 @@ test("detail maps material corners and restores full topology during a brush ses
   assert.equal(geo.groups[1].start, 3);
   assert.deepEqual(preview.materialFaces(), [2, 1]);
   assert.deepEqual(preview.originalIndices(), original);
+  const subset = preview.drawIndices();
+  assert.deepEqual(subset, indices.slice(0, 6));
+  assert.equal(preview.drawIndices(), subset);
   preview.edit(true);
+  assert.equal(preview.drawIndices(), undefined);
   assert.deepEqual(indices, original);
   preview.edit(false);
+  assert.notEqual(preview.drawIndices(), subset);
+  assert.deepEqual(preview.drawIndices(), subset);
   assert.equal(geo.drawRange.count, 6);
   assert.equal(await preview.preview(async () => undefined), 3);
+  assert.equal(preview.drawIndices(), undefined);
   preview.cancel();
   assert.equal(geo.drawRange.count, 6);
   const stale = preview.preview(async () => Uint32Array.of(3, 0, 0, 1, 2));

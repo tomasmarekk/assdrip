@@ -1564,6 +1564,9 @@ export class Viewport {
           room?.clearance ??
             layerClearance(inner, contacts && below.length > 0),
           contacts && !!(room || this.room?.starts.has(layer.verts)),
+          this.time.playing && this.synced.length === 1 && !room
+            ? layer.detail.drawIndices()
+            : undefined,
         );
         if (contacts && piece.layering?.outward !== 0 && below.length) {
           let barriers = this.barriers.get(piece.id);
@@ -1677,6 +1680,12 @@ export class Viewport {
     this.exitBrush?.();
     if (this.time.playing) {
       this.time.playing = false;
+      // A paused pose can be inspected, painted or switched back to
+      // full detail without advancing the clock again.
+      if (this.synced.length === 1) {
+        const layer = this.layers.get(this.synced[0].id);
+        if (layer?.guard && layer.detail.drawIndices()) this.animateFabric(0);
+      }
       this.onTick({ ...this.time });
       return;
     }

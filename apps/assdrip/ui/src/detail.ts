@@ -10,6 +10,7 @@ export function detailView(
   const index = geometry.index!;
   let selected: Uint32Array | undefined;
   let saved: Uint32Array | undefined;
+  let drawn: Uint32Array | undefined;
   let generation = 0,
     full = false;
   function show(plan?: Uint32Array) {
@@ -35,6 +36,9 @@ export function detailView(
       start += counts[i];
     }
     geometry.setDrawRange(0, count);
+    // A fresh view also invalidates cached vertex selections when two
+    // different plans have the same number of corners.
+    drawn = count < source.length ? source.subarray(0, count) : undefined;
     index.needsUpdate = true;
     return count / 3;
   }
@@ -61,6 +65,9 @@ export function detailView(
       return show(p);
     },
     // Simulation connects the full mesh, even under a reduced preview.
+    drawIndices() {
+      return drawn;
+    },
     originalIndices() {
       return saved ?? source;
     },
