@@ -303,6 +303,56 @@ mod tests {
     }
 
     #[test]
+    fn easing_a_stretched_edge_keeps_a_locked_stitch_and_checks_lower_panels() -> Result<()> {
+        let stop = AtomicBool::new(false);
+        let skin = sheet(-0.01);
+        let body = Support {
+            skin: Surface::build(&skin, &stop).unwrap(),
+            arms: vec![],
+        };
+        let source = Arc::new(panel([DVec3::ZERO, DVec3::X * 0.008, DVec3::Y * 0.008]));
+        let mut mesh = source.clone();
+        Arc::make_mut(&mut mesh).positions[0].z = 0.014;
+        let layer = Layer {
+            source,
+            settings: Layering::default(),
+            frozen: BTreeSet::from([0]),
+        };
+        let initial = mesh.clone();
+        let lower = sheet(-0.003);
+        let below = [(0, Obstacle::new(&lower, &stop)?)];
+        tension::relax(&body, &below, &layer, &mut mesh, &stop)?;
+        assert_eq!(mesh.positions[0], initial.positions[0]);
+        assert!(mesh.positions[0].distance(mesh.positions[1]) < 0.010);
+        assert_eq!(layer.source.positions[0], DVec3::ZERO);
+        // A turned-back strip sits just above the two unpinned
+        // corners. Moving them up to meet the stitch would cut it.
+        let strip = panel([
+            DVec3::new(0.005, -0.004, 0.007),
+            DVec3::new(0.005, 0.008, 0.007),
+            DVec3::new(0.005, 0.001, 0.020),
+        ]);
+        let below = [(0, Obstacle::new(&strip, &stop)?)];
+        let blocked = |m: &Mesh| {
+            !below[0]
+                .1
+                .surface
+                .crossed_faces(m, &stop)
+                .unwrap()
+                .is_empty()
+        };
+        assert!(!blocked(&initial));
+        assert!(blocked(&mesh));
+        let mut checked = initial.clone();
+        tension::relax(&body, &below, &layer, &mut checked, &stop)?;
+        assert!(!blocked(&checked));
+        assert!(
+            tension::relax(&body, &below, &layer, &mut checked, &AtomicBool::new(true)).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn crossing_a_second_seam_cannot_reopen_the_first() -> Result<()> {
         let stop = AtomicBool::new(false);
         let skin = sheet(-0.010);

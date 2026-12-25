@@ -2,6 +2,7 @@
 //! into individual items. The viewer and combined Wardrobe Item use this pass.
 mod lining;
 mod residual;
+mod tension;
 use super::*;
 use ad_domain::Mesh;
 use ad_geometry::Surface;
@@ -767,6 +768,9 @@ fn resolve(
             }
             if !below.is_empty() {
                 residual::separate(&body, &below, layer, mesh, collar, stop)?;
+                if collar.is_none() && !Arc::ptr_eq(mesh, &layer.source) {
+                    tension::relax(&body, &below, layer, mesh, stop)?;
+                }
             }
         }
         if top.push_out
@@ -1475,7 +1479,7 @@ mod tests {
             let sleeves = cut == pattern::Cut::Sleeves;
             let fitted = ws.apply(
                 Action::Tailor {
-                    auto_range: false,
+                    auto_range: std::env::var("ASSDRIP_QA_AUTO_RANGE").as_deref() == Ok("1"),
                     placement_only: false,
                     id,
                     revision: 0,
