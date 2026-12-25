@@ -38,6 +38,59 @@ pub(super) fn orientation(lo: DVec3, hi: DVec3) -> Option<(DMat3, Option<f64>)> 
     None
 }
 
+// A short sleeveless set can retain a ground plane a full garment height
+// below its hem. Treating the widest end as shoulders then turns the skirt
+// upside down. Require a flared lower edge and an enclosed waist and chest.
+pub(in crate::studio::pattern) fn short_set(
+    lo: DVec3,
+    hi: DVec3,
+    points: &[DVec3],
+) -> Option<(DMat3, f64)> {
+    let size = hi - lo;
+    let axis = if lo.y > 0. && size.y > size.x.max(size.z) {
+        DMat3::IDENTITY
+    } else if hi.z < 0. && size.z > size.x.max(size.y) {
+        if size.y > size.x {
+            DMat3::from_cols(DVec3::Z, -DVec3::X, -DVec3::Y)
+        } else {
+            DMat3::from_cols(DVec3::X, DVec3::Z, -DVec3::Y)
+        }
+    } else {
+        return None;
+    };
+    let d = (axis * size).abs();
+    let mid = axis * ((hi + lo) * 0.5);
+    if d.y < 1e-8
+        || !(0.9..1.35).contains(&(mid.y / d.y - 0.5))
+        || !(0.42..0.82).contains(&(d.x / d.y))
+        || !(0.24..0.58).contains(&(d.z / d.y))
+        || mid.x.abs() > 0.05 * d.y
+        || mid.z.abs() > 0.09 * d.y
+    {
+        return None;
+    }
+    let floor = mid.y - 0.5 * d.y;
+    let row = |h: f64| {
+        bounds(
+            points
+                .iter()
+                .map(|p| axis * *p / d.y)
+                .filter(|p| (p.y - floor / d.y - h).abs() < 0.055),
+        )
+    };
+    let (a, b) = row(0.13)?;
+    let (c, d1) = row(0.56)?;
+    let (e, f) = row(0.78)?;
+    if b.x - a.x < 1.22 * (d1.x - c.x)
+        || b.x - a.x < 1.13 * (f.x - e.x)
+        || [a, c, e].iter().any(|v| v.x > -0.12 || v.z > -0.05)
+        || [b, d1, f].iter().any(|v| v.x < 0.12 || v.z < 0.05)
+    {
+        return None;
+    }
+    Some((axis, floor + d.y))
+}
+
 // A narrow cap needs material over the midline, a narrower neck than
 // the shoulders and a pair of shoulders below it. A halter top or the
 // shoulders of a plain jacket can otherwise look like a hood.
@@ -315,6 +368,32 @@ pub(super) fn gauntlets(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_flared_short_set_preserves_the_original_distance_above_ground() {
+        let mut points = vec![DVec3::Y, 2. * DVec3::Y];
+        for (h, x) in [(0.13, 0.31), (0.56, 0.17), (0.78, 0.2)] {
+            points.push(DVec3::new(-x, 1. + h, -0.15));
+            points.push(DVec3::new(x, 1. + h, 0.15));
+        }
+        let check = |p: &[DVec3]| {
+            let (a, b) = bounds(p.iter().copied()).unwrap();
+            short_set(a, b, p)
+        };
+        assert_eq!(check(&points), Some((DMat3::IDENTITY, 2.)));
+        let sideways = points
+            .iter()
+            .map(|v| 100. * DVec3::new(v.z, -v.x, -v.y))
+            .collect::<Vec<_>>();
+        let (axis, top) = check(&sideways).unwrap();
+        assert_eq!(axis * -DVec3::Z, DVec3::Y);
+        assert_eq!(axis.determinant(), 1.);
+        assert_eq!(top, 200.);
+        assert!(check(&points.iter().map(|p| *p - DVec3::Y).collect::<Vec<_>>()).is_none());
+        points[4].x = -0.28;
+        points[5].x = 0.28;
+        assert!(check(&points).is_none());
+    }
 
     #[test]
     fn ground_origin_survives_unit_changes_but_not_centered_or_off_axis_geometry() {

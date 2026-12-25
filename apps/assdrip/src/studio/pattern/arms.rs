@@ -6,7 +6,7 @@ use glam::DMat3;
 
 pub(super) mod dropped;
 pub(super) mod ensemble;
-mod ground;
+pub(super) mod ground;
 pub(super) mod hanging;
 mod mixed;
 

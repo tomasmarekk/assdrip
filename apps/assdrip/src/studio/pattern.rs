@@ -1006,6 +1006,30 @@ impl Pattern {
             .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
                 (a.min(p), b.max(p))
             });
+        if arms::default_length(self)
+            && let Some((axis, top)) = arms::ground::short_set(lo, hi, &mesh.positions)
+        {
+            let (floor, head) = profile
+                .body
+                .positions
+                .iter()
+                .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| {
+                    (a.min(p.y), b.max(p.y))
+                });
+            let height = head - floor;
+            // Keep a single scale from neckline to flounce. This set has
+            // neither trouser legs nor sleeve tubes to stretch outward.
+            let scale = 0.855 * height / top;
+            let offset = DVec3::new(0., floor, 0.009 * height);
+            let mut points = Vec::with_capacity(mesh.positions.len());
+            for (i, p) in mesh.positions.iter().enumerate() {
+                if i % 2048 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                points.push(offset + (axis * *p) * scale);
+            }
+            return Ok((points, Some(0.)));
+        }
         let up = if self.turns == 0 && self.cut == Cut::Legs && ground_origin(lo, hi) {
             DMat3::from_cols(DVec3::X, DVec3::Z, -DVec3::Y)
         } else if self.turns < 4 {
