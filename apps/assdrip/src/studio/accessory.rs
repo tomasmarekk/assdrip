@@ -710,6 +710,9 @@ fn seat_headwear(
     stop: &AtomicBool,
 ) -> Result<()> {
     let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+    if kind == Kind::Hat && headwear::seat_hat(profile, mesh, points, &skin, stop)? {
+        return Ok(());
+    }
     adjust_headwear(profile, mesh, points, kind, &skin, stop)?;
     if kind == Kind::Glasses {
         headwear::seat_frame(profile, mesh, points, &skin, stop)?;

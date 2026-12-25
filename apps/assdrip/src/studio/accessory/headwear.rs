@@ -1,5 +1,7 @@
 use super::*;
+mod crown;
 mod visor;
+pub(super) use crown::seat as seat_hat;
 pub(super) use visor::seat_frame;
 
 // Scans can be baked with any up axis. A hat usually has a closed crown
