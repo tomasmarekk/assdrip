@@ -71,7 +71,7 @@ export function FitCheck({
               {crossings === 1 ? "face" : "faces"} ·{" "}
               {inside.toLocaleString("en")} {inside === 1 ? "point" : "points"}{" "}
               inside
-              {inside > 0 && <> · up to {depthMm.toFixed(1)} mm deep</>}
+              {inside > 0 && <> · up to {depthMm.toFixed(1)} mm deep</>}.
             </>
           ) : (
             <>No body clipping detected in this pose.</>

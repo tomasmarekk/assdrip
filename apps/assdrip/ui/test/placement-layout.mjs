@@ -106,11 +106,12 @@ export async function checkPlacementScreens({
   await button("Show clipping").waitFor();
   assert.match(
     await page.locator(".fitCheck").innerText(),
-    /1 crossing face · 2 points inside · up to 6.4 mm deep/,
+    /1 crossing face · 2 points inside · up to 6\.4 mm deep\. 3 points have uncertain depth\./,
   );
   assert.equal(await page.evaluate(() => window.stub.inspection.ease), 8);
   await click("Show clipping");
   await button("Hide clipping").waitFor();
+  await capture("fit-check");
   await page.evaluate(() => {
     delete window.stub.fitCheck;
   });
