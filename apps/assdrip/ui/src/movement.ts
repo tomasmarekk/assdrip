@@ -1665,16 +1665,30 @@ export function fabricMotion(
     if (lining)
       for (const p of lining.ids)
         skinPoint(verts, table, pose, rep[p / 3], target, p, 0, stack);
+    // A sampled link can bridge several joints. Reusing its bind
+    // length would pull the posed hem through the legs even on a seek.
+    // Constrain the extra motion around the current skinned shape.
+    // Pendant suspension, stitch welds and the full mesh keep their
+    // original rest lengths.
+    if (proxy && !hanging)
+      for (let i = 0; i < pairs.length; i += 5) {
+        if (pairs[i + 3] + pairs[i + 4] >= 0.99) continue;
+        const a = pairs[i],
+          b = pairs[i + 1];
+        const x = target[a] - target[b],
+          y = target[a + 1] - target[b + 1],
+          z = target[a + 2] - target[b + 2];
+        pairs[i + 2] = Math.sqrt(x * x + y * y + z * z);
+      }
     if (sampled !== body?.restId) {
       if (body && pairs.length && !skirt && !hanging) {
         for (const p of particles) {
           const k = rep[p / 3] * 12;
-          if (mask[p / 3])
-            radius[p / 3] = body.travelLimit(
-              verts[k],
-              verts[k + 1],
-              verts[k + 2],
-            );
+          if (!mask[p / 3]) continue;
+          const travel = body.travelLimit(verts[k], verts[k + 1], verts[k + 2]);
+          // A particle stands in for a patch of cloth. Reserve half its
+          // travel for unsampled folds between neighbouring particles.
+          radius[p / 3] = proxy ? 0.5 * travel : travel;
         }
       } else radius.fill(pairs.length ? 0.105 : 0.045);
       sampled = body?.restId;

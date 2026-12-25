@@ -404,3 +404,44 @@ test("a torso-spanning diagonal cannot pull clear endpoints through the waist", 
   guard.advance(pose, body);
   assert.ok(guard.result.every((x) => x === 0));
 });
+
+test("a dense painted panel follows a split pose without a spring kick on seek", () => {
+  const size = 96;
+  const points = [],
+    indices = [];
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = y * size + x;
+      const v = vertex((x - 48) * 0.006, y * 0.006, 0, i);
+      v[8] = x < 48 ? 0 : 1;
+      v[9] = 1;
+      points.push(...v);
+      if (x && y)
+        indices.push(i - size - 1, i - size, i - 1, i - 1, i - size, i);
+    }
+  }
+  const bones = Float32Array.of(0, 1, 1, 1);
+  const pose = Float32Array.from([...identity, ...identity]);
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, -1, 0)), bones);
+  const mask = new Uint8Array(size * size).fill(255);
+  const pin = (size - 1) * size;
+  mask.fill(0, pin);
+  const cloth = fabricMotion(
+    Float32Array.from(points),
+    bones,
+    mask,
+    Uint32Array.from(indices),
+  );
+  assert.ok(cloth.contacts);
+  // A bind-pose link spanning the two joints used to pull the hem by
+  // more than 10 mm on a still frame with gravity turned off.
+  for (const delta of [0.1, 0, 0.1]) {
+    pose[28] = delta;
+    body.poseBody(pose);
+    cloth.advance(pose, 0, body, undefined, 0);
+    assert.ok(cloth.result.every((x) => Math.abs(x) < 0.0001));
+    cloth.advance(pose, 1 / 30, body, undefined, 1);
+    assert.ok(cloth.result.some((x) => x < -0.0001));
+    assert.ok(cloth.result.subarray(3 * pin).every((x) => x === 0));
+  }
+});
