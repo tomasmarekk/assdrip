@@ -2,6 +2,7 @@
 //! coordinates may be in any units, so a uniform rescale is strain-free.
 use super::*;
 use ad_geometry::{area_vector, contact::crosses, triangle};
+mod contact;
 
 struct Links {
     seam: Vec<usize>,
@@ -314,7 +315,11 @@ pub(in crate::studio) fn resolve(
     }
     drop(scan);
     drop(links);
-    finish(&skin, mesh, points, stop)
+    finish(&skin, mesh, points, stop)?;
+    if best > 0 {
+        contact::relieve(body, &skin, mesh, points, stop)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -350,6 +355,61 @@ mod tests {
             },
         }
     }
+    #[test]
+    fn patch_pressure_carries_seam_copies_and_stops_at_the_clear_surface() -> Result<()> {
+        let body = panel(
+            &[[-0.1, -0.1, 0.], [0.1, -0.1, 0.], [0., 0.1, 0.]],
+            &[[0, 1, 2]],
+        );
+        let cloth = panel(
+            &[
+                [-0.008, -0.008, -0.001],
+                [0.008, -0.008, 0.001],
+                [0., 0.008, 0.001],
+                [0., 0.008, 0.001],
+                [0.016, 0.008, 0.001],
+            ],
+            &[[0, 1, 2], [1, 4, 3]],
+        );
+        let stop = AtomicBool::new(false);
+        let skin = Surface::build(&body, &stop).unwrap();
+        let mut p = cloth.positions.clone();
+        assert_eq!(skin.crossed_faces(&cloth, &stop).unwrap().len(), 1);
+        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        assert!(p.iter().all(|q| q.z > 0.));
+        assert_eq!(p[2], p[3]);
+        assert!(skin.crossed_faces_at(&cloth, &p, &stop).unwrap().is_empty());
+        let clear = p.clone();
+        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        assert_eq!(p, clear);
+        Ok(())
+    }
+
+    #[test]
+    fn patch_pressure_respects_cancellation_and_does_not_inflate_a_closed_cuff() -> Result<()> {
+        let body = panel(
+            &[[-0.1, -0.1, 0.], [0.1, -0.1, 0.], [0., 0.1, 0.]],
+            &[[0, 1, 2]],
+        );
+        let cloth = panel(
+            &[
+                [-0.05, -0.01, -0.001],
+                [0.05, -0.01, 0.001],
+                [0., 0.02, 0.001],
+            ],
+            &[[0, 1, 2]],
+        );
+        let stop = AtomicBool::new(false);
+        let skin = Surface::build(&body, &stop).unwrap();
+        let mut p = cloth.positions.clone();
+        assert_eq!(skin.crossed_faces(&cloth, &stop).unwrap().len(), 1);
+        contact::relieve(&body, &skin, &cloth, &mut p, &stop)?;
+        assert_eq!(p, cloth.positions);
+        assert!(contact::relieve(&body, &skin, &cloth, &mut p, &AtomicBool::new(true)).is_err());
+        assert_eq!(p, cloth.positions);
+        Ok(())
+    }
+
     #[test]
     fn registration_preserves_uniform_scale_but_limits_a_torn_seam() -> Result<()> {
         let m = panel(
