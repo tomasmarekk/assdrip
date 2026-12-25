@@ -1513,6 +1513,24 @@ mod tests {
         let start = std::time::Instant::now();
         let meshes = outfit(wardrobe, &order, &stop)?;
         println!("Spacing took {:?}", start.elapsed());
+        let report = if std::env::var("ASSDRIP_QA_CHECK_OUTFIT").as_deref() == Ok("1") {
+            let pieces = order
+                .iter()
+                .map(|&i| {
+                    let p = &wardrobe.pieces[i];
+                    (p.id.clone(), p.edit().history.revision.0)
+                })
+                .collect::<Vec<_>>();
+            Some(stack_check::check(
+                wardrobe,
+                &profile.hash,
+                &pieces,
+                &stop,
+                &task,
+            )?)
+        } else {
+            None
+        };
         // A fresh ASSDRIP_QA_PAYLOADS directory can be replayed by
         // preview_body_contacts with the live renderer and stack enabled.
         let packets = std::env::var_os("ASSDRIP_QA_PAYLOADS").map(PathBuf::from);
@@ -1552,6 +1570,21 @@ mod tests {
                     .collect::<Vec<_>>()
             };
             let after = count(mesh);
+            if let Some(report) = &report {
+                let mut actual = vec![0; after.len()];
+                for contact in report["contacts"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|row| row["outer"] == i)
+                {
+                    let index = contact["inner"].as_u64().map_or(0, |v| v as usize + 1);
+                    actual[index] = contact["count"].as_u64().unwrap() as usize;
+                    assert!(!contact["marks"].as_array().unwrap().is_empty());
+                }
+                assert_eq!(actual, after, "Check outfit and export disagree at {i}");
+                println!("Check outfit matched layer {i}");
+            }
             hits += after.iter().sum::<usize>();
             if let Some(dir) = &packets {
                 std::fs::write(

@@ -58,6 +58,8 @@ import {
 } from "./api";
 import type { Time, Viewport } from "./viewport";
 import { ScanPanel } from "./scan-panel";
+import { StackPanel, type StackStatus } from "./stack-panel";
+import { fittedStack } from "./stack-check";
 
 export function Tool({
   label,
@@ -468,6 +470,7 @@ export function Inspector({
   run,
   report,
   scanProgress,
+  stackStatus,
   stale,
   transferFailure,
   clearFailure,
@@ -495,6 +498,7 @@ export function Inspector({
   solve: (mode: string, distance: number) => void;
   run: (a: Action) => Promise<boolean | undefined>;
   report?: Report;
+  stackStatus: StackStatus;
   scanProgress?: number;
   stale?: boolean;
 }) {
@@ -535,6 +539,7 @@ export function Inspector({
     | "Materials"
     | "Layers"
     | "Body visibility"
+    | "Check outfit"
     | "Scan motion"
     | "Follow the body"
   >("Fit");
@@ -698,6 +703,42 @@ export function Inspector({
         view={view}
         disabled={blocked}
         run={run}
+        back={back}
+      />
+    );
+  function checkOutfit() {
+    view?.clearStackMark();
+    openTab("Check outfit");
+    void run({
+      type: "checkOutfit",
+      profile: stackStatus.profile,
+      pieces: fittedStack(pieces).map((p) => [p.id, p.revision]),
+    });
+  }
+  const checkButton = item.fit && canFit && view && (
+    <Button
+      size="sm"
+      variant="secondary"
+      isDisabled={blocked || stackStatus.spacing}
+      onPress={checkOutfit}
+    >
+      <Layers3 />
+      Check outfit
+    </Button>
+  );
+  if (tab === "Check outfit" && item.visible && item.fit && view)
+    return (
+      <StackPanel
+        status={stackStatus}
+        pieces={pieces}
+        view={view}
+        disabled={blocked}
+        reference={reference}
+        preview={previewSpacing}
+        isolated={isolated}
+        toggleSpacing={toggleSpacing}
+        toggleIsolation={toggleIsolation}
+        check={checkOutfit}
         back={back}
       />
     );
@@ -1171,18 +1212,21 @@ export function Inspector({
                   />
                 </div>
                 {result ? (
-                  <Button
-                    variant="ghost"
-                    size="sm"
-                    isDisabled={blocked}
-                    onPress={() => {
-                      dismissFit();
-                      confirmReset(true);
-                    }}
-                  >
-                    <RotateCcw />
-                    Start over
-                  </Button>
+                  <>
+                    {checkButton}
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      isDisabled={blocked}
+                      onPress={() => {
+                        dismissFit();
+                        confirmReset(true);
+                      }}
+                    >
+                      <RotateCcw />
+                      Start over
+                    </Button>
+                  </>
                 ) : (
                   <>
                     <hr />
@@ -1230,6 +1274,7 @@ export function Inspector({
                       Layer spacing
                       <small>{previewSpacing ? "Preview" : "Off"}</small>
                     </Button>
+                    {checkButton}
                     {report && (
                       <Button
                         size="sm"

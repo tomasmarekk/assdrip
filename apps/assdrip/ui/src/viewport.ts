@@ -11,6 +11,7 @@ import { splitHint, type SplitAxis } from "./split";
 import { placeAttachment, type Joints } from "./attachment";
 import type { Action, Finish, Piece, Placement, Report } from "./api";
 import { locate, marker, necklineView, type Issue } from "./findings";
+import { currentStack, type StackReport } from "./stack-check";
 import { Coverage, readMask, type Proposal } from "./coverage";
 import { paintMask, type PaintStats } from "./visibility";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
@@ -277,10 +278,10 @@ export class Viewport {
   onLayerProblem?: (problem: string) => void;
   onSpacing?: (pending: boolean) => void;
   private updateSeparation() {
-    // Both painting and scan markers address the original fitted mesh.
-    // A spacing change during review takes effect when the marker closes.
+    // Painting and motion scans use the original mesh. Outfit checks
+    // address the spaced reference mesh, including the layers underneath.
     this.pose.separate.value =
-      this.separate && !this.exitBrush && !this.removeMark;
+      this.separate && !this.exitBrush && (!this.removeMark || this.stackMark);
   }
   layering(enabled: boolean) {
     this.barriers.clear();
@@ -413,6 +414,7 @@ export class Viewport {
       });
   }
   private removeMark?: () => void;
+  private stackMark = false;
   private markerPoint?: T.Vector3;
   reviewFrame?: number;
   time: Time = {
@@ -1227,11 +1229,51 @@ export class Viewport {
     if (!this.removeMark) return;
     this.removeMark();
     this.removeMark = undefined;
+    this.stackMark = false;
     this.updateSeparation();
     this.reviewFrame = undefined;
     this.markerPoint = undefined;
     this.pin.hidden = true;
     this.draw = true;
+  }
+  clearStackMark() {
+    if (this.stackMark) this.clearMark();
+  }
+  locateStack(report: StackReport, info: Parameters<typeof marker>[1]) {
+    if (
+      !this.separate ||
+      this.exitBrush ||
+      this.setupLayer ||
+      !currentStack(report, this.bodyHash, this.synced) ||
+      this.stackKey !== spacingKey(report.pieces, this.layers) ||
+      report.pieces.some(([id, revision]) => {
+        const layer = this.layers.get(id);
+        return !layer?.mesh.visible || layer.revision !== revision;
+      })
+    )
+      return false;
+    this.seek(null);
+    const target = this.controls.target.clone();
+    const eye = this.camera.position.clone();
+    const remove = marker(this.scene, info, true);
+    this.stackMark = true;
+    this.removeMark = () => {
+      remove();
+      this.controls.target.copy(target);
+      this.camera.position.copy(eye);
+      this.controls.update();
+    };
+    this.updateSeparation();
+    this.markerPoint = info.center;
+    this.pin.querySelector("span > span")!.textContent = "Outfit crossing";
+    const look = new T.Vector3(info.center.x, 0, info.center.z);
+    if (look.length() < 0.045) look.set(0, 0, 1);
+    look.normalize().y = 0.12;
+    this.controls.target.copy(info.center);
+    this.camera.position.copy(info.center).addScaledVector(look, 0.65);
+    this.controls.update();
+    this.draw = true;
+    return true;
   }
   locateIssue(
     item: Piece,

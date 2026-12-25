@@ -21,6 +21,7 @@ mod publish;
 mod reconnect;
 mod reference;
 mod share;
+mod stack_check;
 mod stream;
 mod visibility;
 mod wardrobe;
@@ -345,6 +346,10 @@ enum Action {
     Scan {
         id: String,
     },
+    CheckOutfit {
+        profile: String,
+        pieces: Vec<(String, u64)>,
+    },
     TransferMissing {
         distance: f64,
         #[serde(default)]
@@ -475,6 +480,7 @@ impl Workspace {
                 | Neckline { .. }
                 | Solve { .. }
                 | Scan { .. }
+                | CheckOutfit { .. }
                 | Rename { .. }
                 | Solo { .. }
                 | Wear { .. }
@@ -1241,6 +1247,9 @@ impl Workspace {
                 w.dirty = true;
             }
             Scan { id } => result = scan::studio_report(&w.get(&id)?.scene, stop, progress)?,
+            CheckOutfit { profile, pieces } => {
+                result = stack_check::check(w, &profile, &pieces, stop, task)?;
+            }
             Save { folder } => {
                 let file = w.save(folder.as_deref(), stop)?;
                 message = format!("Wardrobe saved in {}", file.display());

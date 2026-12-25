@@ -6,6 +6,7 @@ import { checkPlacementScreens } from "./placement-layout.mjs";
 import { checkImportScreens } from "./import-layout.mjs";
 import { checkLibraryScreens } from "./library-layout.mjs";
 import { checkScanScreens } from "./scan-layout.mjs";
+import { checkStackScreens } from "./stack-layout.mjs";
 import { checkOutfitScreens } from "./outfit-layout.mjs";
 import { checkPlaybackScreens } from "./playback-layout.mjs";
 import { checkMaskScreens } from "./mask-layout.mjs";
@@ -991,6 +992,7 @@ try {
     checkPlaybackScreens,
     checkOutfitScreens,
     checkScanScreens,
+    checkStackScreens,
     checkLibraryScreens,
     checkImportScreens,
     checkPlacementScreens,

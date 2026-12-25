@@ -101,6 +101,7 @@ import {
   type ImportOffer,
 } from "./import-dialog";
 import { Fitting, type ManualSetup } from "./fitting";
+import { currentStack, type StackReport } from "./stack-check";
 import { MaskEditor, CheckingCoverage } from "./mask-editor";
 import { masksToReview, type Proposal } from "./coverage";
 import {
@@ -154,6 +155,7 @@ const jobs: Record<string, string> = {
   share: "Sharing existing outfits with character copies",
   start: "Opening your workspace",
   scan: "Checking motion",
+  checkOutfit: "Checking outfit",
   solve: "Processing the garment",
   neckline: "Fitting the collar and straps",
   switch: "Fitting the wardrobe to another body",
@@ -189,6 +191,7 @@ function App() {
     value: Report;
     revision: number;
   }>();
+  const [outfitCheck, setOutfitCheck] = useState<StackReport>();
   const [issue, fail] = useState<Failure>();
   const [saveFolder, locate] = useState<string>();
   const [skipRefresh, skip] = useState(false);
@@ -380,6 +383,7 @@ function App() {
       action.type === "reviewMask" && !!action.automatic && !action.fitted,
     );
     setBusy(action.type);
+    if (action.type === "checkOutfit") setOutfitCheck(undefined);
     setTask({ stage: "", count: 0 });
     running.current = true;
     const before = refs.current;
@@ -401,6 +405,10 @@ function App() {
       setFitJob(undefined);
       if (action.type === "add") setAdding(undefined);
       dispatched = true;
+      if (action.type === "checkOutfit") {
+        setOutfitCheck(current.result as StackReport);
+        return true;
+      }
       if (action.type === "add" && !action.copy) {
         const options = current.result as {
           offer?: string;
@@ -456,6 +464,12 @@ function App() {
         return true;
       }
       if (current.starter) setOptions(current.starter);
+      if (
+        outfitCheck &&
+        (["open", "new", "start", "importProject", "wear"].includes(action.type) ||
+          !currentStack(outfitCheck, current.profile?.hash, current.pieces))
+      )
+        setOutfitCheck(undefined);
       setChangedMasks((previous) =>
         masksToReview(previous, before.data, current, action),
       );
@@ -967,6 +981,7 @@ function App() {
               "index",
               "reconnect",
               "scan",
+              "checkOutfit",
               "solve",
               "tailor",
               "transferMissing",
@@ -2219,6 +2234,12 @@ function App() {
                       scan?.id === item.id && scan.revision !== item.revision
                     }
                     scanProgress={busy === "scan" ? task.count : undefined}
+                    stackStatus={{
+                      profile: data?.profile?.hash,
+                      report: outfitCheck,
+                      running: busy === "checkOutfit",
+                      spacing,
+                    }}
                     solve={(mode, distance) =>
                       void run({
                         type: "solve",

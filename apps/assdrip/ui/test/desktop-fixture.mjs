@@ -155,6 +155,20 @@ export function installBridge(scenario) {
             });
           if (args.action.type === "inspect" && stub.source)
             return structuredClone({ ...state, result: stub.source });
+          if (args.action.type === "checkOutfit") {
+            if (stub.stopped) throw Error("Check cancelled.");
+            const { profile, pieces } = args.action;
+            const n = pieces.length;
+            return structuredClone({
+              ...state,
+              result: {
+                profile,
+                pieces,
+                checks: (n * (n + 1)) / 2,
+                contacts: stub.stackContacts ?? [],
+              },
+            });
+          }
           if (args.action.type === "index" && stub.inventory)
             return structuredClone({ ...state, result: stub.inventory });
           if (args.action.type === "garments" && stub.imported)
