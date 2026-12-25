@@ -96,7 +96,7 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     links[i] = rest[h];
     rest[h] = i;
   }
-  function travelLimit(x: number, y: number, z: number) {
+  function fittedGapSq(x: number, y: number, z: number) {
     const base = cell(x / width, y / width, z / width);
     let best = width * width;
     for (let i = -1; i <= 1; i++)
@@ -115,6 +115,10 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
             best = Math.min(best, sq);
           }
         }
+    return best;
+  }
+  function travelLimit(x: number, y: number, z: number) {
+    const best = fittedGapSq(x, y, z);
     return Math.max(0.012, (0.105 * best) / (width * width));
   }
   const skirt = skirtContacts(verts, samples, centers);
@@ -191,6 +195,30 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     }
     return false;
   }
+  // Mark the two sides of an armpit by a majority of skin weights.
+  // A hand crossing the chest must never stand in for the upper arm.
+  const sides = new Int8Array(samples.length);
+  let marked = false;
+  function shoulderSamples(regions: Int8Array) {
+    if (marked) return sides;
+    for (let n = 0; n < samples.length; n++) {
+      const i = 12 * samples[n];
+      let arm = 0,
+        chest = 0;
+      for (
+        let j = 2 * verts[i + 8], end = j + 2 * verts[i + 9];
+        j < end;
+        j += 2
+      ) {
+        const part = regions[table[j]];
+        if (part === 1) arm += table[j + 1];
+        if (part === -1) chest += table[j + 1];
+      }
+      sides[n] = arm > 0.6 ? 1 : chest > 0.6 ? -1 : 0;
+    }
+    marked = true;
+    return sides;
+  }
   // Test against the nearest surface. At narrow joints the nearest inset
   // centre can be on the opposite limb.
   function support(
@@ -198,6 +226,8 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
     p: number,
     clearance = 0.007,
     layered = false,
+    fold?: Int8Array,
+    travel = 0.012,
   ) {
     const x = world[p],
       y = world[p + 1],
@@ -266,10 +296,26 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         normals[j + 1] * normals[nearest + 1] +
         normals[j + 2] * normals[nearest + 2]
       );
-      if (layered && facing > 0.48 && sq < distance) {
-        opposite = j;
-        distance = sq;
-        alignment = facing;
+      if (
+        facing > 0.48 &&
+        sq < distance &&
+        (layered || (fold && fold[nearest / 3] * fold[j / 3] < 0))
+      ) {
+        // A pre-existing crease is not a closing contact. Require
+        // samples which were well apart when the garment was fitted.
+        const u = 12 * samples[nearest / 3],
+          v = 12 * samples[j / 3];
+        if (
+          !fold ||
+          (verts[u] - verts[v]) ** 2 +
+            (verts[u + 1] - verts[v + 1]) ** 2 +
+            (verts[u + 2] - verts[v + 2]) ** 2 >=
+            0.05 ** 2
+        ) {
+          opposite = j;
+          distance = sq;
+          alignment = facing;
+        }
       }
       if (facing < 0.65) continue;
       const gap = -(a * normals[j] + b * normals[j + 1] + c * normals[j + 2]);
@@ -289,7 +335,7 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         (surface[m + 1] - y) * normals[m + 1] +
         (surface[m + 2] - z) * normals[m + 2];
       const room = -(depth + other) * 0.5;
-      if (room > -0.007 && room < clearance) {
+      if (room > -0.007 && room < (fold ? 0.004 : clearance)) {
         const across =
           0.5 *
           Math.max(
@@ -299,13 +345,13 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
         // Fade the slide for nearly parallel walls. Exactly opposing
         // normals have no unique escape direction.
         const span = Math.sqrt(Math.max(0.09, 2 - 2 * alignment));
-        const slide = Math.min(0.012, (2 * (clearance - room)) / span) / span;
+        const slide = Math.min(travel, (2 * (clearance - room)) / span) / span;
         for (let d = 0; d < 3; d++) {
           const a = normals[nearest + d],
             b = normals[m + d];
           world[p + d] += (a - b) * across + (a + b) * slide;
         }
-        return;
+        return true;
       }
     }
     for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
@@ -354,12 +400,15 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   return {
     poseBody,
     travelLimit,
+    fittedGapSq,
+    shoulderSamples,
     restId: Symbol(),
     height: skirt.height,
     pushOut,
     support,
     envelope,
     bytes:
+      sides.byteLength +
       links.byteLength +
       rest.byteLength +
       probe.byteLength +
@@ -803,6 +852,75 @@ export function skinGuard(
       : materialGrid(verts, rep, particles);
   const edges = Int32Array.from(spans);
   const nearby = Float32Array.from(short);
+  // Only cloth spanning the chest and arm can be trapped between
+  // them. Exclude long unsupported edges and skin-tight material that
+  // cannot safely slide. Cache the eligible points for this body.
+  const regions = Int8Array.from(names, (n) =>
+    /^upperarm_/i.test(n) ? 1 : /^spine_0[345](?:_|$)/i.test(n) ? -1 : 0,
+  );
+  const zone =
+    !rig && regions.includes(1) && regions.includes(-1)
+      ? new Uint8Array(count)
+      : undefined;
+  const pinch = dense ? undefined : zone?.slice();
+  const patch = pinch?.slice();
+  let fitted: symbol | undefined;
+  function bindFold(
+    body: ReturnType<typeof bodyContacts>,
+    eligible: Uint8Array,
+  ) {
+    if (fitted === body.restId) return;
+    eligible.fill(0);
+    let sleeve = false;
+    for (const p of particles) {
+      if (!free[p / 3]) continue;
+      const i = rep[p / 3] * 12;
+      let arm = 0,
+        chest = 0;
+      for (
+        let j = 2 * verts[i + 8], end = j + 2 * verts[i + 9];
+        j < end;
+        j += 2
+      ) {
+        const part = regions[table[j]];
+        if (part === 1) arm += table[j + 1];
+        if (part === -1) chest += table[j + 1];
+      }
+      if (arm >= 0.9) sleeve = true;
+      if (Math.min(arm, chest) <= 0.08) continue;
+      const gap = body.fittedGapSq(verts[i], verts[i + 1], verts[i + 2]);
+      eligible[p / 3] = Number(gap >= 0.021 ** 2 && gap <= 0.04 ** 2);
+    }
+    // Short spans store half the fitted edge length.
+    for (let i = 0; i < nearby.length; i += 3)
+      if (nearby[i + 2] > 0.01)
+        eligible[nearby[i] / 3] = eligible[nearby[i + 1] / 3] = 0;
+    for (let k = 0; k < edges.length; k += 3)
+      eligible[edges[k] / 3] = eligible[edges[k + 1] / 3] = 0;
+    // An isolated contact can tug an unsupported edge across the arm.
+    // Require a connected patch on unsampled meshes and a real sleeve,
+    // with cloth anchored firmly on the arm rather than only the torso.
+    if (patch) {
+      patch.fill(0);
+      for (let k = 0; k < nearby.length; k += 3) {
+        const a = nearby[k] / 3,
+          b = nearby[k + 1] / 3;
+        if (!eligible[a] || !eligible[b]) continue;
+        if (patch[a] < 255) patch[a]++;
+        if (patch[b] < 255) patch[b]++;
+      }
+      // A couple of coarse triangles cannot distribute this load.
+      // Require enough support for a 3 by 3 patch before a first lift.
+      let supported = 0;
+      for (const p of particles) {
+        if (patch[p / 3] < 3) eligible[p / 3] = 0;
+        else supported++;
+      }
+      if (supported < 9) eligible.fill(0);
+    }
+    if (!sleeve) eligible.fill(0);
+    fitted = body.restId;
+  }
   const pinned =
     !dense && !glove && render.some((p) => !free[p / 3])
       ? new Float32Array(count)
@@ -843,10 +961,11 @@ export function skinGuard(
   // Corrections on the two sides of a pinched seam may point in
   // opposite directions. Spread them across the panel, then bound
   // both relative motion and length change on the actual posed edges.
-  function relaxLayer(pairs: Int32Array | Float32Array) {
+  function relaxLayer(pairs: Int32Array | Float32Array, local?: Uint8Array) {
     for (let e = 0; e < pairs.length; e += 3) {
       const a = pairs[e],
         b = pairs[e + 1];
+      if (local && !local[a / 3] && !local[b / 3]) continue;
       const dx = offsets[a] - offsets[b],
         dy = offsets[a + 1] - offsets[b + 1],
         dz = offsets[a + 2] - offsets[b + 2];
@@ -856,7 +975,10 @@ export function skinGuard(
         v = posePoints[a + 1] - posePoints[b + 1],
         w = posePoints[a + 2] - posePoints[b + 2];
       const length = u * u + v * v + w * w;
-      const scale = Math.min(1, Math.sqrt((0.45 ** 2 * length) / sq));
+      const scale = Math.min(
+        1,
+        Math.sqrt(((local ? 0.25 : 0.45) ** 2 * length) / sq),
+      );
       const x = u + dx * scale,
         y = v + dy * scale,
         z = w + dz * scale;
@@ -928,12 +1050,29 @@ export function skinGuard(
     layered = false,
   ) {
     const coupled = layered && !glove && !dense;
+    // Only the standalone 7 mm allowance can spend this margin.
+    // Layered pieces have their own shared pressure and strain pass.
+    const seam =
+      !layered && clearance === 0.007 && zone
+        ? body.shoulderSamples?.(regions)
+        : undefined;
+    if (seam && zone) bindFold(body, zone);
+    const active = seam ? pinch : undefined;
+    // Sparse displacement fields spread a nudge over many dense
+    // triangles. Use a smaller slide there to spare compressed folds.
+    const travel = seam ? (dense ? 0.002 : 0.006) : 0.012;
+    active?.fill(0);
+    function support(p: number) {
+      const fold = seam && zone?.[p / 3] ? seam : undefined;
+      const moved = body.support(offsets, p, clearance, coupled, fold, travel);
+      if (moved && active) active[p / 3] = 1;
+    }
     for (const p of particles) {
       skinPoint(verts, table, pose, rep[p / 3], posePoints, p, 0, stack);
     }
     offsets.set(posePoints);
     for (const p of particles) {
-      if (free[p / 3]) body.support(offsets, p, clearance, coupled);
+      if (free[p / 3]) support(p);
     }
     for (let e = 0; e < edges.length; e += 3) {
       const u = edges[e],
@@ -965,7 +1104,7 @@ export function skinGuard(
           smooth[p] ** 2 + smooth[p + 1] ** 2 + smooth[p + 2] ** 2 > 1e-8;
         for (let j = p; j < p + 3; j++)
           offsets[j] = posePoints[j] + (movable ? smooth[j] : 0);
-        if (movable && disturbed) body.support(offsets, p, clearance, coupled);
+        if (movable && disturbed) support(p);
       }
     }
     spread(false);
@@ -1030,13 +1169,37 @@ export function skinGuard(
         if (free[v / 3]) offsets[v + j] -= delta;
       }
     }
+    const local = active && patch && active.includes(1) ? patch : undefined;
+    if (local && active) {
+      // Only relax a trapped seam and the next ring of cloth. Switching
+      // the entire shirt to the layered solve can pull the hem inward.
+      local.set(active);
+      for (let k = 0; k < nearby.length; k += 3) {
+        const a = nearby[k] / 3,
+          b = nearby[k + 1] / 3;
+        if (active[a]) local[b] = 1;
+        if (active[b]) local[a] = 1;
+      }
+      for (const p of particles)
+        if (free[p / 3]) {
+          const direct = active[p / 3] ? 0.22 : 0.63;
+          const shared = active[p / 3] ? 0.91 : 0.5;
+          for (let j = p; j < p + 3; j++)
+            offsets[j] = direct * offsets[j] + shared * smooth[j];
+        }
+      for (let pass = 0; pass < 4; pass++) {
+        relaxLayer(nearby, local);
+      }
+    }
     for (let k = 0; k < verts.length; k += 12) {
       const p = 3 * verts[k + 10];
       for (let j = 0; j < 3; j++)
         result[k / 4 + j] = free[p / 3]
           ? dense || glove
             ? 1.13 * smooth[p + j]
-            : 0.63 * offsets[p + j] + 0.5 * smooth[p + j]
+            : local
+              ? offsets[p + j]
+              : 0.63 * offsets[p + j] + 0.5 * smooth[p + j]
           : 0;
     }
   }
@@ -1052,6 +1215,10 @@ export function skinGuard(
       posePoints.byteLength +
       edges.byteLength +
       nearby.byteLength +
+      regions.byteLength +
+      (zone?.byteLength ?? 0) +
+      (pinch?.byteLength ?? 0) +
+      (patch?.byteLength ?? 0) +
       (pinned?.byteLength ?? 0) +
       free.byteLength +
       grid.bytes +
