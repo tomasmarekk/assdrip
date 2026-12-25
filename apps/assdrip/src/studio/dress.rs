@@ -7,6 +7,8 @@ use glam::{DVec2, DVec3};
 
 pub(super) mod gown;
 mod neckline;
+mod relief;
+mod sleeves;
 pub(crate) use neckline::{available as has_neckline, move_hardware, refit as refit_neckline};
 
 const RINGS: usize = 160;

@@ -52,31 +52,54 @@ pub(in crate::studio) fn compare(
     stop: &AtomicBool,
     candidate: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
 ) -> Result<()> {
+    compare_candidates(body, mesh, points, stop, candidate, || Ok(None))
+}
+
+fn compare_candidates(
+    body: &Mesh,
+    mesh: &Mesh,
+    points: &mut Vec<DVec3>,
+    stop: &AtomicBool,
+    candidate: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
+    alternative: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
+) -> Result<()> {
     let skin = Surface::build(body, stop).map_err(author::failure)?;
     let count = |p: &[DVec3]| {
         skin.crossed_faces_at(mesh, p, stop)
             .map(|hits| hits.len())
             .map_err(author::failure)
     };
-    let before = count(points)?;
-    if before == 0 {
+    let initial = count(points)?;
+    if initial == 0 {
         return Ok(());
     }
-    let next = match candidate() {
-        Ok(Some(next)) => next,
-        // The extra registration may have no valid opening of its own.
-        // Leave the original intact for the usual full validation.
-        Ok(None)
-        | Err(ad_interchange::Error {
-            code: "AD_STUDIO", ..
-        }) => return ad_geometry::check(stop).map_err(author::failure),
-        Err(e) => return Err(e),
-    };
-    if count(&next)? < before {
-        let measure = |p: &[DVec3]| Quality::precise(&skin, mesh, p, stop);
-        if measure(points)?.accepts_gown(&measure(&next)?) {
-            *points = next;
+    let mut consider = |before: usize, candidate: Result<Option<Vec<DVec3>>>| -> Result<usize> {
+        let next = match candidate {
+            Ok(Some(next)) => next,
+            // A second registration can have no valid opening of its own.
+            // Keep the accepted geometry for the usual full validation.
+            Ok(None)
+            | Err(ad_interchange::Error {
+                code: "AD_STUDIO", ..
+            }) => {
+                ad_geometry::check(stop).map_err(author::failure)?;
+                return Ok(before);
+            }
+            Err(e) => return Err(e),
+        };
+        let after = count(&next)?;
+        if after < before {
+            let measure = |p: &[DVec3]| Quality::precise(&skin, mesh, p, stop);
+            if measure(points)?.accepts_gown(&measure(&next)?) {
+                *points = next;
+                return Ok(after);
+            }
         }
+        Ok(before)
+    };
+    let best = consider(initial, candidate())?;
+    if best > 0 && consider(best, alternative())? > 0 {
+        relief::ease(&skin, mesh, points, stop)?;
     }
     Ok(())
 }
@@ -89,12 +112,17 @@ pub(super) fn fit(
     gap: f64,
     stop: &AtomicBool,
 ) -> Result<()> {
-    compare(&profile.body, mesh, points, stop, || {
-        let next = register(profile, mesh, gap, stop)?;
-        let mid = env.centre + env.section(env.floor + env.height * 0.63).1;
-        let origin = DVec3::new(mid.x, env.floor, mid.y);
-        Ok(surrounds(&next, origin, env.height).then_some(next))
-    })
+    let mid = env.centre + env.section(env.floor + env.height * 0.63).1;
+    let origin = DVec3::new(mid.x, env.floor, mid.y);
+    let covered = |p: Vec<DVec3>| surrounds(&p, origin, env.height).then_some(p);
+    compare_candidates(
+        &profile.body,
+        mesh,
+        points,
+        stop,
+        || Ok(covered(register(profile, mesh, gap, stop)?)),
+        || Ok(sleeves::fit(env, profile, mesh, gap, stop)?.and_then(covered)),
+    )
 }
 
 // Confirm bilateral coverage at several levels. A wide hem, trailing
