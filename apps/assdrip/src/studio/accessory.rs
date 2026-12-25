@@ -9,6 +9,7 @@ mod footwear;
 mod gloves;
 mod harness;
 mod headwear;
+mod hood;
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
@@ -233,6 +234,8 @@ fn align(
         yaw(spec.turns) * footwear::orientation(points)
     } else if !spec.keep && spec.turns == 0 && matches!(kind, Kind::Glasses | Kind::Hat) {
         headwear::orient(points, center, high - low, kind, turn)
+    } else if !spec.keep && spec.turns == 0 && kind == Kind::Hood {
+        hood::orient(points, center, high - low)
     } else {
         turn
     };
@@ -298,6 +301,25 @@ fn align(
                         && (p.x - joint.x).abs() <= height * 0.13
                 }
             }));
+            if hood
+                && !spec.keep
+                && spec.turns == 0
+                && a.is_finite()
+                && b.is_finite()
+                && size.min_element() > 1e-8
+                && hood::face_shell(&out, size)
+            {
+                let scale = (b.x - a.x + 0.006) / size.x;
+                let origin = DVec3::new(
+                    (a.x + b.x) * 0.5,
+                    top.y - height * 0.062 - size.y * scale * 0.18,
+                    b.z + 0.010 - size.z * scale * 0.34,
+                );
+                for p in &mut out {
+                    *p = origin + *p * scale;
+                }
+                return Ok(out);
+            }
             let (low, high) = bounds(
                 out.iter()
                     .copied()
@@ -870,14 +892,23 @@ fn adjust_headwear(
 
 fn layout(
     profile: &Profile,
-    source: &Mesh,
+    draft: &ad_import::Draft,
     spec: Accessory,
     hands: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>)> {
+    let source = &draft.mesh;
     let kind = spec.kind;
     let gloves = matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight);
-    let out = if kind == Kind::Backpack {
+    let out = if kind == Kind::Hood && !spec.keep && spec.turns == 0 {
+        let mut points = if let Some(assembled) = hood::assemble(profile, draft, stop)? {
+            assembled
+        } else {
+            align(profile, &source.positions, spec, stop)?
+        };
+        hood::clearance(profile, &mut points, stop)?;
+        points
+    } else if kind == Kind::Backpack {
         harness::place(profile, source, spec, stop)?
     } else if kind == Kind::Pair || gloves {
         let feet;
@@ -922,12 +953,13 @@ fn layout(
 }
 fn register(
     profile: &Profile,
-    source: &Mesh,
+    draft: &ad_import::Draft,
     spec: Accessory,
     hands: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>, gloves::ShellFit)> {
     let kind = spec.kind;
+    let source = &draft.mesh;
     if let Some(mount) = spec.mount {
         if !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Backpack) {
             return Err(invalid(
@@ -936,7 +968,7 @@ fn register(
         }
         bone(profile, mount.joint.name())?;
     }
-    let (mut out, binding) = layout(profile, source, spec, hands, stop)?;
+    let (mut out, binding) = layout(profile, draft, spec, hands, stop)?;
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
         gloves::ease_palms(profile, source, &mut out, stop)?;
@@ -979,6 +1011,9 @@ fn register(
             }
         } else {
             contour::strain::resolve(&profile.body, source, &mut out, stop)?;
+            if kind == Kind::Hood && spec.turns == 0 && !spec.keep {
+                contour::refine_accessory(profile, source, &mut out, 0.015, stop)?;
+            }
         }
     } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
         if spec.turns == 0
@@ -1147,7 +1182,7 @@ pub(super) async fn accessory_preview(
         let hands = gloves::sides(&source, accessory.kind).map_err(|e| e.detail)?;
         let (points, _, _) = register(
             &profile,
-            &source.mesh,
+            &source,
             accessory,
             hands.as_deref(),
             &AtomicBool::new(false),
@@ -1275,6 +1310,16 @@ fn finish(
         };
         let transfer = if kind == Kind::Tie {
             ad_motion::transfer_sleeves(&profile.body, &profile.rig, &mesh, opts, stop)
+        } else if kind == Kind::Hood && spec.turns == 0 && !spec.keep {
+            // A single distant tassel should not make a shoulder cape
+            // rotate rigidly with the head. Extend only unsupported islands.
+            ad_motion::transfer_automatic(
+                &profile.body,
+                &mesh,
+                opts,
+                ad_motion::Registration::Aligned,
+                stop,
+            )
         } else {
             ad_motion::transfer_registered(&profile.body, &mesh, opts, stop)
         };
@@ -1357,7 +1402,7 @@ pub(super) fn wear(
     let source = &edit.draft.mesh;
     let assignment = gloves::sides(&edit.draft, spec.kind)?;
     let hands = assignment.as_deref();
-    let (mut points, binding, matched) = register(&profile, source, spec, hands, stop)?;
+    let (mut points, binding, matched) = register(&profile, &edit.draft, spec, hands, stop)?;
     let articulated = binding.is_some();
     let binding = if let Some(skin) = binding {
         Some(gloves::surface_binding(

@@ -180,7 +180,7 @@ impl Request {
     ) -> Result<Vec<bool>> {
         let hands = gloves::sides(draft, self.accessory.kind)?;
         let mesh = &draft.mesh;
-        let (points, binding) = layout(profile, mesh, self.accessory, hands.as_deref(), stop)?;
+        let (points, binding) = layout(profile, draft, self.accessory, hands.as_deref(), stop)?;
         if self.accessory.kind == Kind::Gloves && binding.is_none() {
             if let Some(hands) = hands
                 && let Some(spread) = gloves::spread_pair(profile, mesh, &hands, stop)?
