@@ -20,6 +20,7 @@ function strainLimit(
   rep: Int32Array,
   mask: Uint8Array,
   raw: Float32Array,
+  cover: boolean,
   clearance: number,
 ) {
   const { indices, verts } = layer;
@@ -83,9 +84,9 @@ function strainLimit(
             (world[u + 2] - world[v + 2]) ** 2);
       if (!clearance) continue;
 
-      // On a covering layer the skin and the lining have already moved
-      // the endpoints independently. Share half the excess stretch or
-      // compression beyond 4% of the skinned length before limiting shear.
+      // A displaced lining can pull apart at skin contacts even before
+      // the shell adds pressure. Return a quarter of its excess strain
+      // toward the skinned length, half as much as for a covering piece.
       const a = pairs[j],
         b = pairs[j + 1];
       const rest =
@@ -103,6 +104,7 @@ function strainLimit(
       const k =
         (1 - ratio * Math.sqrt(rest / sq)) *
         (recheck ? 0.5 : 1) *
+        (cover ? 1 : 0.5) *
         (mask[a / 3] && mask[b / 3] ? 0.25 : 0.5);
       if (mask[a / 3]) {
         delta[a] -= k * x;
@@ -172,7 +174,7 @@ function strainLimit(
         const limit = limits[j >> 1];
         if (sq < 1e-12 || sq <= limit) continue;
         let ratio = Math.sqrt(limit / sq);
-        if (recheck && clearance) {
+        if (recheck && cover) {
           // A transverse bend can clear the lining with very little
           // change in edge length. Allow up to 21% differential travel,
           // then solve |edge + ratio * delta|² to stay within ±13%.
@@ -325,7 +327,8 @@ function panel(
     rep,
     mask,
     raw,
-    start ? (room ? 0.002 : 0.008) : 0,
+    !!start,
+    start ? (room ? 0.002 : 0.008) : room ? 0.001 : 0,
   );
   const protect = faces(layer, mask, raw);
   const grid = room
@@ -366,7 +369,7 @@ function panel(
   }
 
   // The centre of a large triangle can cut through a bent arm even
-  // when its edges clear the skin. Recheck moving faces on the cover,
+  // when its edges clear the skin. Recheck moving panels under load,
   // feathering at both thresholds to avoid a step between poses.
   function supportFaces(
     triangles: Uint32Array,
@@ -399,7 +402,9 @@ function panel(
       const x = point[0],
         y = point[1],
         z = point[2];
-      body.support(point, 0, 0.005, true);
+      // A broad lining face has no room for extra clearance. Only
+      // recover actual penetration there, or it can lift into the shell.
+      body.support(point, 0, start ? 0.005 : 0, true);
       const dx = point[0] - x,
         dy = point[1] - y,
         dz = point[2] - z;
@@ -476,14 +481,14 @@ function panel(
       const reserve = room?.reserve[i / 3] ?? 0;
       const scale =
         length > reserve * reserve ? reserve / Math.sqrt(length) : 1;
-      // The innermost lining has less space to give up than a middle
-      // panel. Fade the new pressure as its fitted skin gap runs out.
-      // A middle lining must also clear the layer under it. Where it
-      // cannot retreat, let the shell take up the remaining pressure.
+      // Closing panels split their pressure 60:40 by default. A lining
+      // with room to slide can give as much as the shell (40% times 1.5).
+      // A middle panel has to clear the layer under it. Shift the extra
+      // load onto its shell and fade retreat as the skin gap runs out.
       const share = room
-        ? (start ? 1 : 0.5) * Math.min(1, reserve / 0.02)
+        ? (start ? 1 : 1.5) * Math.min(1, reserve / 0.02)
         : coversMiddle
-          ? 1.75
+          ? 1.875
           : 1;
       for (let d = 0; d < 3; d++) {
         delta[p + d] = smooth[p + d] * scale + share * closing[i + d];
@@ -532,7 +537,8 @@ function panel(
       for (let i = 0; i < world.length; i++)
         shape[i] = world[i] - (offset[i] - reference[i]);
     }
-    if (start && layer.indices) supportFaces(layer.indices, shape, body);
+    if ((start || room) && layer.indices)
+      supportFaces(layer.indices, shape, body);
     commit(reference, shape, body);
     // Only move the covering piece. Its lining has just settled and
     // remains fixed for the rest of the frame. Include this extra lift

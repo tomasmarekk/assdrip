@@ -594,3 +594,102 @@ test("a sleeve only reserves the extra skin gap where it actually covers a linin
   assert.ok(lift(-2) > lift(5) && lift(-2) < lift(-5));
   assert.deepEqual(step(), result);
 });
+
+function liningRoom(cloth) {
+  const { result, mask } = cloth.movement;
+  return {
+    links: new Int32Array(mask.length * patchSize).fill(-1),
+    reserve: new Float32Array(mask.length),
+    result,
+  };
+}
+
+test("the inner lining shares a skin ridge under the triangle without dislodging its pin", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.03, -0.02, 0.03], 0);
+  cloth.verts.set([0.03, -0.02, 0.03], 12);
+  cloth.verts.set([0, 0.04, 0.03], 24);
+  cloth.movement.mask.fill(0, 2);
+  const room = liningRoom(cloth);
+  const { result } = room;
+  const settle = layerPressure([cloth], new Map([[cloth.verts, room]]));
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  function lift(z) {
+    result[2] = result[5] = z;
+    settle(pose, {
+      support(world, p) {
+        if (Math.hypot(world[p], world[p + 1]) < 0.003)
+          world[p + 2] = Math.max(0.043, world[p + 2]);
+      },
+    });
+    assert.equal(result[2], result[5]);
+    assert.deepEqual(result.slice(6, 9), new Float32Array(3));
+    return result[2];
+  }
+  const raised = lift(0.007);
+  assert.ok(raised > 0.009 && raised <= 0.0111);
+  assert.equal(lift(0), 0);
+  assert.equal(lift(0.007), raised);
+});
+
+test("a skin displacement on the inner lining cannot become the new unstretched edge length", () => {
+  const cloth = panel(0.02);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.02, 0, 0.02], 0);
+  cloth.verts.set([0.02, 0, 0.02], 12);
+  cloth.verts.set([0.02, 0.04, 0.02], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[1] = 88;
+  const room = liningRoom(cloth);
+  const { result } = room;
+  const settle = layerPressure([cloth], new Map([[cloth.verts, room]]));
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  result[3] = 0.012;
+  settle(pose, { support() {} });
+  assert.ok(result[3] < 0.01 && result[3] > 0.006);
+  assert.deepEqual(result.slice(0, 3), new Float32Array(3));
+  assert.deepEqual(result.slice(6, 9), new Float32Array(3));
+});
+
+test("a closing shell shares travel with its lining until the skin reserve runs out", () => {
+  const shirt = panel(0.02);
+  const coat = panel(0.1);
+  coat.table = Float32Array.of(1, 1);
+  const room = liningRoom(shirt);
+  const { result } = room;
+  const settle = layerPressure([shirt, coat], new Map([[shirt.verts, room]]));
+  const identity = Float32Array.of(
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+    0,
+    0,
+    0,
+    0,
+    1,
+  );
+  const pose = Float32Array.of(...identity, ...identity);
+  function close(gap) {
+    room.reserve.fill(gap);
+    result.fill(0);
+    coat.movement.result.fill(0);
+    pose[30] = -0.082;
+    settle(pose, { support() {} });
+    return -result[182];
+  }
+  const retreat = close(0.024);
+  assert.ok(retreat > 0.008);
+  assert.ok(Math.abs(coat.movement.result[182] - retreat) < 0.001);
+  assert.ok(close(0.005) < retreat / 2);
+  assert.ok(close(0) === 0);
+  assert.equal(close(0.024), retreat);
+});
