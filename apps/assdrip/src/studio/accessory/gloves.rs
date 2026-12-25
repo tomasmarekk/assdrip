@@ -232,6 +232,116 @@ pub(super) fn bound_correction(
     Ok(())
 }
 
+// A dense glove can have a whole panel below the skin. Correcting only
+// the ring of crossing triangles then moves the ring down the finger.
+// Solve for a displacement over the entire glove, including its buried
+// panels. Limit gradients on the lattice before sampling the fine trim.
+pub(super) fn clear_hand(
+    body: &Mesh,
+    mesh: &Mesh,
+    seated: &[DVec3],
+    points: &mut [DVec3],
+    stop: &AtomicBool,
+) -> Result<()> {
+    use std::collections::{HashMap, HashSet};
+    const STEP: f64 = 0.006;
+    let surface = ad_geometry::Surface::build(body, stop).map_err(author::failure)?;
+    let mut scan = surface.track_crossings(mesh);
+    let before = scan(points, stop).map_err(author::failure)?.len();
+    let mut cells = HashSet::new();
+    let mut nodes = HashMap::new();
+    let mut pressure = vec![];
+    let mut samples = vec![];
+    for (i, &p) in seated.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let weights = contour::stencil(p, STEP, &mut nodes);
+        if nodes.len() > 200_000 {
+            return Ok(());
+        }
+        if !cells.insert((p / 0.0015).floor().as_i64vec3()) {
+            continue;
+        }
+        samples.push(i);
+        let hit = surface.nearest(p);
+        if let Some(gap) = hit.gap(p)
+            && gap < 0.004
+        {
+            pressure.push((weights, hit.normal, 0.0025 - gap));
+        }
+    }
+    if pressure.is_empty() || (before == 0 && pressure.iter().all(|s| s.2 <= 0.0025)) {
+        return Ok(());
+    }
+    // Keep the projection order independent of the hash seed.
+    let mut links = vec![];
+    for (&cell, &i) in &nodes {
+        for axis in glam::I64Vec3::AXES {
+            if let Some(&j) = nodes.get(&(cell + axis)) {
+                links.push((i, j));
+            }
+        }
+    }
+    links.sort_unstable();
+    let mut field = vec![DVec3::ZERO; nodes.len()];
+    for pass in 0..24 {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        if pass < 14 {
+            for &(weights, normal, target) in &pressure {
+                let delta = weights.iter().map(|&(i, w)| field[i] * w).sum::<DVec3>();
+                let need = (target - normal.dot(delta)).clamp(0., 0.004);
+                for (i, w) in weights {
+                    field[i] = (field[i] + normal * (need * w)).clamp_length_max(0.012);
+                }
+            }
+        }
+        for &(i, j) in &links {
+            let diff = field[j] - field[i];
+            let correction = (diff - diff.clamp_length_max(STEP * 0.32)) * 0.5;
+            field[i] += correction;
+            field[j] -= correction;
+        }
+    }
+    let mut trial = Vec::with_capacity(points.len());
+    for (i, &p) in seated.iter().enumerate() {
+        if i % 1024 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let delta = contour::stencil(p, STEP, &mut nodes)
+            .iter()
+            .map(|&(i, w)| field[i] * w)
+            .sum::<DVec3>();
+        trial.push(p + delta);
+    }
+    bound_correction(seated, &mesh.faces, &mut trial, stop)?;
+    let after = scan(&trial, stop).map_err(author::failure)?.len();
+    if after > before {
+        return Ok(());
+    }
+    // A lower count alone could just mean a tip disappeared completely
+    // inside the hand. Verify the signed depth on the same material points.
+    let depth = |vertices: &[DVec3]| -> Result<f64> {
+        let mut sum = 0.;
+        for (n, &i) in samples.iter().enumerate() {
+            if n % 512 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let p = vertices[i];
+            if let Some(gap) = surface.nearest(p).gap(p) {
+                sum += gap.min(0.).powi(2);
+            }
+        }
+        Ok(sum)
+    };
+    let old_depth = depth(points)?;
+    let new_depth = depth(&trial)?;
+    if new_depth <= old_depth && (after < before || new_depth < old_depth * 0.8) {
+        points.copy_from_slice(&trial);
+    }
+    Ok(())
+}
+
 fn detect(source: &[DVec3], adjacent: &[Vec<usize>], indices: Vec<usize>) -> Option<Glove> {
     let (a, b) = bounds(indices.iter().map(|&i| source[i]));
     let size = b - a;
@@ -736,6 +846,61 @@ fn append_binding(skin: &mut Skin, mut w: Binding) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn glove_contact_recovers_a_submerged_panel_and_preserves_a_clear_one() -> Result<()> {
+        use ad_domain::{Corner, Face, VertexId};
+        use glam::{Vec2, Vec3};
+        let body = Mesh {
+            positions: vec![DVec3::new(-1., -1., 0.), DVec3::new(1., -1., 0.), DVec3::Y],
+            faces: vec![Face {
+                vertices: [0, 1, 2].map(VertexId),
+                slot: 0,
+            }],
+            corners: vec![
+                Corner {
+                    normal: Vec3::Z,
+                    tangent: Vec3::X,
+                    sign: 1.,
+                    uv: [Vec2::ZERO; 4],
+                };
+                3
+            ],
+            uv_sets: 1,
+            slots: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![0; 4],
+                influences: vec![],
+            },
+        };
+        let mut mesh = body.clone();
+        let stop = AtomicBool::new(false);
+        for heights in [[-0.003; 3], [-0.002, 0.001, -0.003], [0.005; 3]] {
+            for (i, p) in mesh.positions.iter_mut().enumerate() {
+                *p = (body.positions[i] * 0.006).with_z(heights[i]);
+            }
+            let mut work = mesh.positions.clone();
+            clear_hand(&body, &mesh, &mesh.positions, &mut work, &stop)?;
+            assert!(work.iter().all(|v| v.z > 0.));
+            if heights[0] > 0. {
+                assert_eq!(work, mesh.positions);
+            }
+            let unchanged = work.clone();
+            assert!(
+                clear_hand(
+                    &body,
+                    &mesh,
+                    &mesh.positions,
+                    &mut work,
+                    &AtomicBool::new(true)
+                )
+                .is_err()
+            );
+            assert_eq!(work, unchanged);
+        }
+        Ok(())
+    }
+
     #[test]
     fn finger_registration_rejects_stretched_webs_independent_of_units() {
         for factor in [0.001, 1., 1000.] {

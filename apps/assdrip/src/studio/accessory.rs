@@ -975,6 +975,7 @@ fn register(
         contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
         if let Some(seated) = seated {
             gloves::bound_correction(&seated, &source.faces, &mut out, stop)?;
+            gloves::clear_hand(&profile.body, source, &seated, &mut out, stop)?;
         }
     }
     Ok((out, None))
