@@ -907,7 +907,10 @@ impl Pattern {
         });
         let mesh = turned.as_ref().unwrap_or(mesh);
         if self.cut == Cut::Outfit {
-            return Ok((arms::outfit(profile, mesh, self, stop)?, Some(0.08)));
+            return Ok((
+                arms::register_outfit(profile, mesh, self, stop)?,
+                Some(0.08),
+            ));
         }
         if self.cut == Cut::Sleeves
             && let Some((points, pull)) = arms::register(profile, mesh, self, stop)?

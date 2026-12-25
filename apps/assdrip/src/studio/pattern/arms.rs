@@ -224,10 +224,59 @@ pub(super) fn register(
     Ok(Some((points, pull)))
 }
 
+// In a one-piece outfit the cuffs, skirt and shoulder pads can all be
+// equally wide. If the first pass leaves whole areas outside the bind
+// radius, compare the other vertical orientation against this wearer.
+// Keep the author's explicit direction even if another one scores better.
+pub(super) fn register_outfit(
+    profile: &Profile,
+    mesh: &Mesh,
+    pattern: Pattern,
+    stop: &AtomicBool,
+) -> Result<Vec<DVec3>> {
+    let first = outfit(profile, mesh, pattern, stop)?;
+    if pattern.turns != 0 {
+        return Ok(first);
+    }
+    let skin = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
+    let score = |vertices: &[DVec3]| -> Result<(usize, f64)> {
+        let mut far = 0;
+        let mut cost = 0.;
+        for (i, &p) in vertices
+            .iter()
+            .step_by(vertices.len().div_ceil(3072).max(1))
+            .enumerate()
+        {
+            if i % 256 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            let d = skin.nearest(p).distance;
+            far += usize::from(d > 0.25);
+            cost += d.min(0.5).powi(2);
+        }
+        Ok((far, cost))
+    };
+    let (far, cost) = score(&first)?;
+    if far == 0 {
+        return Ok(first);
+    }
+    let mut reversed = mesh.clone();
+    for p in &mut reversed.positions {
+        *p *= DVec3::new(1., -1., -1.);
+    }
+    let other = outfit(profile, &reversed, pattern, stop)?;
+    let (new_far, new_cost) = score(&other)?;
+    if new_far < far && new_cost < 0.85 * cost {
+        Ok(other)
+    } else {
+        Ok(first)
+    }
+}
+
 // A long outfit may have both a skirt and sleeves in the same primitive.
 // Find the cuffs only in the upper half, so a wide hem cannot pull the
 // sleeves sideways. Work in units of source height, with Y=0 at the neck.
-pub(super) fn outfit(
+fn outfit(
     profile: &Profile,
     mesh: &Mesh,
     pattern: Pattern,
