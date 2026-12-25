@@ -1353,6 +1353,17 @@ impl Pattern {
             if retention::automatic(self) {
                 retention::compare(self, profile, mesh, gap, &mut points, stop)?;
             }
+            if arms::default_length(self)
+                || retention::automatic(self)
+                || (self.cut == Cut::Legs
+                    && self.turns == 0
+                    && self.pose.is_none()
+                    && self.straighten == 0.)
+            {
+                let skin =
+                    ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
+                contour::relief::ease(&skin, mesh, &mut points, stop)?;
+            }
         }
         contour::reposition(profile, mesh, &mut points, placement, stop)?;
         Ok(points)

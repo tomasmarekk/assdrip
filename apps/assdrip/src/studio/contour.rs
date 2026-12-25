@@ -9,6 +9,7 @@ use ad_geometry::{
 };
 use glam::{DMat3, DVec3};
 use std::collections::HashMap;
+pub(super) mod relief;
 pub(super) mod strain;
 
 fn smooth(x: f64) -> f64 {
