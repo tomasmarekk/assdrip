@@ -974,6 +974,13 @@ impl Pattern {
             work
         });
         let mesh = vertical.as_ref().unwrap_or(mesh);
+        // Mixed up axes can make an otherwise centred outfit appear
+        // side-facing. Resolve them before inferring a global yaw.
+        if arms::default_length(self)
+            && let Some(points) = arms::ensemble::register(profile, mesh, stop)?
+        {
+            return Ok((points, Some(0.08)));
+        }
         let mut original = (self.cut == Cut::Legs)
             .then(|| Sections::new(mesh, stop))
             .transpose()?;

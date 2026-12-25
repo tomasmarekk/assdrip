@@ -4,6 +4,8 @@
 use super::{AtomicBool, DVec3, Mesh, Pattern, Profile, Result, author, ramp};
 use glam::DMat3;
 
+pub(super) mod ensemble;
+
 fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
     let first = points.next()?;
     Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
@@ -228,7 +230,7 @@ pub(super) fn register(
 // with long sleeves can have a similar silhouette, but scaling it to the
 // ankles takes both cuffs far beyond the hands. Never infer a different
 // length from a custom zone range, pose, or direction.
-fn default_length(pattern: Pattern) -> bool {
+pub(super) fn default_length(pattern: Pattern) -> bool {
     pattern.cut == super::Cut::Outfit
         && pattern.turns == 0
         && pattern.low == 0.052
