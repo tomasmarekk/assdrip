@@ -88,6 +88,47 @@ fn copy_filters_only_zero_area_and_preserves_winding_uv_slots_and_thin_stitches(
 }
 
 #[test]
+fn repair_uses_world_space_tolerance_per_instance_without_losing_valid_stitches() {
+    let (mut doc, bytes) = panel(&[0, 1, 2, 0, 1, 5]);
+    doc["nodes"] = json!([
+        {"mesh":0, "name":"Normal"},
+        {"children":[2], "scale":[0.001,1,1], "translation":[1,2,3]},
+        {"mesh":0, "name":"Small", "scale":[1,0.0001,1]},
+        {"mesh":0, "name":"Normal again", "translation":[2,0,0]}
+    ]);
+    doc["scenes"][0]["nodes"] = json!([0, 1, 3]);
+    let d = accepted(
+        &doc,
+        &bytes,
+        &["1 near-zero-area triangle", "after scene transforms"],
+    );
+    assert_eq!(d.mesh.faces.len(), 5);
+    assert_eq!(d.mesh.positions.len(), 11);
+    assert_eq!(d.mesh.positions[4], DVec3::new(1., 2., 3.));
+    assert_eq!(d.mesh.faces[2].vertices.map(|i| i.0), [4, 5, 6]);
+    assert_eq!(d.mesh.faces[4].vertices.map(|i| i.0), [7, 8, 10]);
+    assert!(d.mesh.faces.iter().all(|face| {
+        let [a, b, c] = face.vertices.map(|i| d.mesh.positions[i.0 as usize]);
+        (b - a).cross(c - a).length_squared() >= 1e-28
+    }));
+    assert_eq!(d.mesh.corners[2 * 3 + 1].uv[0], Vec2::X);
+}
+
+#[test]
+fn tiny_local_triangle_is_kept_when_scene_scale_brings_it_above_tolerance() {
+    let (mut doc, mut bytes) = panel(&[0, 1, 5]);
+    bytes[64..68].copy_from_slice(&1e-15f32.to_le_bytes());
+    let dir = tempfile::tempdir().unwrap();
+    doc["nodes"][0]["translation"] = json!([0, 0, 0]);
+    let file = source(dir.path(), &doc, &bytes);
+    assert_eq!(read(&file).err().unwrap().code, "AD_IMPORT");
+    assert!(working_copy(&file, &AtomicBool::new(false)).is_err());
+    doc["nodes"][0]["scale"] = json!([1., 1e7, 1.]);
+    let file = source(dir.path(), &doc, &bytes);
+    assert_eq!(read(&file).unwrap().mesh.faces.len(), 1);
+}
+
+#[test]
 fn static_copy_omissions_are_explicit_and_never_reshape_the_base_mesh() {
     let (mut doc, bytes) = panel(&[0, 1, 2]);
     let attrs = &mut doc["meshes"][0]["primitives"][0]["attributes"];

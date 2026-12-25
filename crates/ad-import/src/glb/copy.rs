@@ -3,7 +3,7 @@
 //! a wardrobe never has to simplify again or consult the user's source file.
 use super::*;
 mod repair;
-use repair::{counts, remove_zero_area, triangles};
+use repair::{area_squared, counts, remove_degenerate, triangles};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -62,7 +62,7 @@ struct Plan {
     faces: usize,
     positions: usize,
     pixels: usize,
-    instances: BTreeMap<usize, Vec<DMat3>>,
+    instances: BTreeMap<usize, Vec<(usize, DMat4)>>,
     recover: bool,
 }
 impl Plan {
@@ -91,7 +91,7 @@ impl Plan {
         let mut stack: Vec<_> = scene
             .iter()
             .flat_map(|s| s.nodes())
-            .map(|n| (n, DMat3::IDENTITY))
+            .map(|n| (n, DMat4::IDENTITY))
             .collect();
         let mut seen = std::collections::HashSet::new();
         let mut instanced = false;
@@ -99,12 +99,18 @@ impl Plan {
             checked(seen.insert(node.index()), "Cyclic or repeated scene node")?;
             let local =
                 DMat4::from_cols_array_2d(&node.transform().matrix().map(|r| r.map(f64::from)));
-            let frame = parent * DMat3::from_mat4(local);
+            let frame = parent * local;
+            checked(
+                frame.is_finite()
+                    && DMat3::from_mat4(frame).determinant().abs() > 1e-18
+                    && frame.row(3) == glam::DVec4::W,
+                "Invalid node transform",
+            )?;
             stack.extend(node.children().map(|n| (n, frame)));
             if let Some(mesh) = node.mesh() {
                 let frames = plan.instances.entry(mesh.index()).or_default();
                 instanced |= !frames.is_empty();
-                frames.push(frame);
+                frames.push((node.index(), frame));
                 for p in mesh.primitives() {
                     let (n, faces) = counts(&p)?;
                     plan.faces += faces;
@@ -130,7 +136,9 @@ impl Plan {
             plan.instances.clear();
             plan.recover = true;
             for mesh in doc.meshes().filter(|m| !referenced.contains(&m.index())) {
-                plan.instances.insert(mesh.index(), vec![DMat3::IDENTITY]);
+                let id = plan.instances.len();
+                plan.instances
+                    .insert(mesh.index(), vec![(id, DMat4::IDENTITY)]);
                 for p in mesh.primitives() {
                     let (n, faces) = counts(&p)?;
                     plan.faces += faces;
@@ -221,27 +229,29 @@ impl Plan {
                         asset.quantized,
                         false,
                     )?;
-                    let mut ids = triangles(&p, &asset.buffers, positions.len())?;
-                    remove_zero_area(&mut ids, &positions);
-                    if ids.is_empty() {
-                        continue;
-                    }
+                    let ids = triangles(&p, &asset.buffers, positions.len())?;
                     let mut area = 0.;
-                    for tri in ids.chunks_exact(3) {
-                        let point =
-                            |i: usize| Vec3::from_array(positions[tri[i] as usize]).as_dvec3();
-                        let u = point(1) - point(0);
-                        let v = point(2) - point(0);
-                        for &frame in instances {
-                            area += (frame * u).cross(frame * v).length();
+                    let mut faces = 0;
+                    for &(_, frame) in instances {
+                        let mut valid = 0;
+                        for tri in ids.chunks_exact(3) {
+                            let squared = area_squared(&positions, tri, frame);
+                            if squared >= repair::MIN_AREA_SQUARED {
+                                area += squared.sqrt();
+                                valid += 1;
+                            }
                         }
+                        faces = faces.max(valid);
+                    }
+                    if faces == 0 {
+                        continue;
                     }
                     checked(
                         area.is_finite() && !ids.is_empty() && ids.len().is_multiple_of(3),
                         "Invalid surface area",
                     )?;
                     parts.push(PartSize {
-                        faces: ids.len() / 3,
+                        faces,
                         area,
                         instances: instances.len(),
                     });
@@ -371,6 +381,7 @@ impl Pack {
         budget: Option<usize>,
         omit: Option<&[bool]>,
         dense: bool,
+        world: DMat4,
     ) -> Result<Value> {
         let buffers = &asset.buffers;
         let quantized = asset.quantized;
@@ -422,7 +433,7 @@ impl Pack {
                 "Opening a whole material group needs a mesh editor.",
             )?;
         }
-        remove_zero_area(&mut ids, &positions);
+        remove_degenerate(&mut ids, &positions, world);
         if ids.is_empty() {
             return Ok(Value::Null);
         }
@@ -470,7 +481,7 @@ impl Pack {
                 )?;
                 out.truncate(count);
                 ids = out;
-                remove_zero_area(&mut ids, &positions);
+                remove_degenerate(&mut ids, &positions, world);
                 checked(
                     !ids.is_empty(),
                     "Simplification collapsed a whole garment part",
@@ -759,7 +770,12 @@ fn repack(
             scene.as_object_mut().unwrap().remove("extensionsUsed");
         }
     }
-    let primitives: usize = doc.meshes().map(|m| m.primitives().len()).sum();
+    let variants = plan.variants(&asset, &mut scene, stop)?;
+    let meshes = doc.meshes().collect::<Vec<_>>();
+    let primitives: usize = variants
+        .iter()
+        .map(|&(i, _, _)| meshes[i].primitives().len())
+        .sum();
     let units = primitives + images.len() + 1;
     let mut done = 0;
     progress(CopyStage::Geometry, 0);
@@ -774,13 +790,14 @@ fn repack(
     let mut pack = Pack::default();
     let mut faces = 0;
     let mut vertices = 0;
-    for mesh in doc.meshes() {
-        let packed = &mut scene["meshes"][mesh.index()];
+    for (index, slot, world) in variants {
+        let mesh = &meshes[index];
+        let packed = &mut scene["meshes"][slot];
         packed.as_object_mut().unwrap().remove("weights");
         for p in mesh.primitives() {
             active(stop)?;
             let (n, count) = counts(&p)?;
-            if count == 0 || !plan.instances.contains_key(&mesh.index()) {
+            if count == 0 {
                 packed["primitives"][p.index()] = Value::Null;
                 done += 1;
                 continue;
@@ -804,6 +821,7 @@ fn repack(
                     budgets.get(&(mesh.index(), i)).copied(),
                     part,
                     plan.copy_only(),
+                    world,
                 )?
             };
             done += 1;
