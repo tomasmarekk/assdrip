@@ -1138,9 +1138,12 @@ pub(super) async fn accessory_preview(
     .map_err(|e| e.to_string())?
 }
 
-fn bind(scene: &mut Scene, mesh: Mesh, settings: Layering) {
+fn bind(scene: &mut Scene, mesh: Mesh, settings: Layering, source: Option<Placement>) {
     let h = &mut scene.edit.as_mut().unwrap().history;
     h.begin();
+    if let Some(placement) = source {
+        h.current.placement = placement;
+    }
     h.current.layering = settings;
     scene.garment_points = mesh.positions.clone();
     h.current.solved = Some(Solved(Arc::new(mesh)));
@@ -1303,7 +1306,7 @@ pub(super) fn rigid(
         .len();
     ad_geometry::check(stop).map_err(author::failure)?;
     let settings = layering::rigid(layout.layering);
-    bind(&mut piece.scene, mesh, settings);
+    bind(&mut piece.scene, mesh, settings, Some(placement));
     w.dirty = true;
     Ok(contact_notice(
         crossings,
@@ -1398,7 +1401,7 @@ pub(super) fn wear(
         let e = scene.edit.as_mut().unwrap();
         e.history.current.reversed_faces = reverse;
         e.history.current.finishes = edit.history.current.finishes.clone();
-        bind(&mut scene, mirrored, spec.settings());
+        bind(&mut scene, mirrored, spec.settings(), None);
         Some((scene, other))
     } else {
         None
@@ -1419,7 +1422,7 @@ pub(super) fn wear(
         }
         w.get_mut(id)?.name = format!("{} · {}", name, spec.kind.label());
     }
-    bind(&mut w.get_mut(id)?.scene, mesh, spec.settings());
+    bind(&mut w.get_mut(id)?.scene, mesh, spec.settings(), None);
     w.dirty = true;
     if matched == gloves::ShellFit::OppositeHand {
         return Ok(opposite_hand_notice(crossings, spec.kind));
@@ -1448,6 +1451,75 @@ pub(super) fn wear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn manual_fit_rigid_attachment_restores_placement_after_reset_and_reopen() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let profile = ad_interchange::load_profile(&root.join("profile.json"))?;
+        let mut wardrobe = Wardrobe::from_profile(profile, "Prop".into());
+        wardrobe.add(Scene::import(
+            &root.join("vest.obj"),
+            wardrobe.profile.clone(),
+        )?)?;
+        let mut ws = Workspace {
+            wardrobe,
+            ..Default::default()
+        };
+        let stop = AtomicBool::new(false);
+        let task = TaskProgress::default();
+        let placement = Placement {
+            translation_mm: [48., -13., 9.],
+            degrees: [5., 25., 0.],
+            scale: 0.75,
+            factors: [0.8, 1., 1.2],
+        };
+        let piece = &ws.wardrobe.pieces[0];
+        let original = piece.scene.garment_points.clone();
+        let transform = placement.matrix(DVec3::ZERO);
+        let placed: Vec<_> = original
+            .iter()
+            .map(|&p| transform.transform_point3(p))
+            .collect();
+        let id = piece.id.clone();
+        ws.apply(
+            Action::AttachRigid {
+                id: id.clone(),
+                revision: piece.edit().history.revision.0,
+                joint: "hinge".into(),
+                placement,
+            },
+            &stop,
+            &task,
+        )?;
+        let history = |redo| Action::History {
+            id: id.clone(),
+            redo,
+        };
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment_points, placed);
+        ws.apply(history(false), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment_points, original);
+        ws.apply(history(true), &stop, &task)?;
+        assert_eq!(ws.wardrobe.pieces[0].scene.garment_points, placed);
+        let dir = tempfile::tempdir()?;
+        let saved = ws.wardrobe.save(Some(&dir.path().join("Prop")), &stop)?;
+        ws.wardrobe = Wardrobe::open(&saved)?;
+        let piece = &ws.wardrobe.pieces[0];
+        assert_eq!(piece.scene.garment_points, placed);
+        assert_eq!(piece.edit().history.current.placement, placement);
+        ws.apply(
+            Action::Place {
+                id: piece.id.clone(),
+                placement: piece.edit().history.current.placement,
+                reset: true,
+            },
+            &stop,
+            &task,
+        )?;
+        let piece = &ws.wardrobe.pieces[0];
+        assert!(piece.edit().history.current.solved.is_none());
+        assert_eq!(piece.scene.garment_points, placed);
+        Ok(())
+    }
+
     #[test]
     fn pair_detection_requires_two_disjoint_substantial_halves() -> Result<()> {
         let fixture =

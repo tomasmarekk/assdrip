@@ -1054,12 +1054,16 @@ pub(super) fn tailor(
     };
     ad_geometry::check(stop).map_err(failure)?;
     scene.work.pending_review = review;
-    accept_placed(
-        scene,
-        mesh,
-        (hem.is_none() && pattern.is_none()).then_some(placement),
-        ease,
-    );
+    // Self-position starts from the imported mesh. Keep its absolute
+    // transform for Reset and reposition, even after correcting contact.
+    // Auto fit offsets are relative to the registered mesh and cannot be
+    // applied to the source again.
+    use crate::studio::pattern::Cut;
+    let from_source = match pattern {
+        Some(pattern) => matches!(pattern.cut, Cut::Placed | Cut::Exact),
+        None => hem.is_none(),
+    };
+    accept_placed(scene, mesh, from_source.then_some(placement), ease);
     Ok(summary)
 }
 pub fn apply(
@@ -1431,9 +1435,76 @@ mod tests {
         assert!((mesh.positions[0].y - original[0].y - 0.004).abs() < 1e-10);
         let edit = scene.edit.as_mut().unwrap();
         assert_eq!(edit.history.current.gap_mm, 8.);
+        assert_eq!(edit.history.current.placement, placement);
         edit.history.undo();
         assert_eq!(edit.history.current.gap_mm, 3.);
+        assert_eq!(edit.history.current.placement, Default::default());
         assert!(edit.history.current.solved.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn manual_fit_preserves_source_transform_through_undo_and_reopen() -> Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/fixed/data");
+        let profile = Arc::new(ad_interchange::load_profile(&root.join("profile.json"))?);
+        let placement = ad_project::edit::Placement {
+            translation_mm: [2., 4., -1.],
+            degrees: [0., 8., 0.],
+            factors: [0.98, 1., 1.01],
+            scale: 1.005,
+        };
+        for cut in ["exact", "placed"] {
+            let mut scene = Scene::import(&root.join("vest.obj"), Some(profile.clone()))?;
+            let original = scene.garment_points.clone();
+            let transform = placement.matrix(glam::DVec3::ZERO);
+            let placed: Vec<_> = original
+                .iter()
+                .map(|&p| transform.transform_point3(p))
+                .collect();
+            let pattern = serde_json::from_value(serde_json::json!({
+                "cut": cut, "low": 0., "high": 0.9, "cuff": 0.58
+            }))
+            .unwrap();
+            tailor(
+                &mut scene,
+                0,
+                placement,
+                Tailoring {
+                    cached: None,
+                    auto_range: false,
+                    placement_only: false,
+                    pattern: Some(pattern),
+                    hem: None,
+                    dress: false,
+                    distance: 85.,
+                    ease: Some(3.),
+                },
+                &AtomicBool::new(false),
+            )?;
+            let fitted = scene.garment().unwrap().clone();
+            if cut == "exact" {
+                assert_eq!(fitted.positions, placed);
+            }
+            assert!(fitted.skin.bones > 0);
+            scene.edit.as_mut().unwrap().history.undo();
+            scene.seek(0)?;
+            assert_eq!(scene.garment_points, original);
+            scene.edit.as_mut().unwrap().history.redo();
+            scene.seek(0)?;
+            assert_eq!(scene.garment_points, fitted.positions);
+            let dir = tempfile::tempdir()?;
+            let project = Directory::create(&dir.path().join(cut))?;
+            let file = project.save(&scene.snapshot().unwrap(), false)?;
+            drop(project);
+            let mut restored = Scene::open(&file)?;
+            assert_eq!(restored.garment(), Some(&fitted));
+            assert_eq!(restored.garment_points, fitted.positions);
+            let layout = &mut restored.edit.as_mut().unwrap().history.current;
+            assert_eq!(layout.placement, placement);
+            layout.solved = None;
+            restored.seek(0)?;
+            assert_eq!(restored.garment_points, placed);
+        }
         Ok(())
     }
 
