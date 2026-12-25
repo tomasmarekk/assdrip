@@ -815,22 +815,9 @@ fn validate_digits(
     sides: &[bool],
     stop: &AtomicBool,
 ) -> Result<bool> {
-    let mut edges = [Vec::new(), Vec::new()];
-    for (i, face) in mesh.faces.iter().enumerate() {
-        if i % 2048 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
-        let [a, b, c] = face.vertices.map(|v| v.0 as usize);
-        if sides[a] != sides[b] || sides[a] != sides[c] {
-            return Ok(false);
-        }
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            let rest = mesh.positions[u].distance(mesh.positions[v]);
-            if rest > 1e-10 {
-                edges[usize::from(sides[a])].push(points[u].distance(points[v]) / rest);
-            }
-        }
-    }
+    let Some(mut edges) = contour::panel::edge_ratios(mesh, points, Some(sides), stop)? else {
+        return Ok(false);
+    };
     Ok([false, true].into_iter().all(|left| {
         !sides.contains(&left) || plausible_registration(&mut edges[usize::from(left)])
     }))

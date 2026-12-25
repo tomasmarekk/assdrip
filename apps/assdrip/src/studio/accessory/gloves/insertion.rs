@@ -493,6 +493,20 @@ pub(super) fn finish(
             }
         }
     }
+    if best > 0 {
+        let mut trial = points.to_vec();
+        contour::panel::ease(
+            mesh,
+            &surface,
+            &mut trial,
+            Some(sides),
+            contour::panel::Support::Hand,
+            stop,
+        )?;
+        if trial != points && validate_digits(mesh, &trial, sides, stop)? {
+            points.copy_from_slice(&trial);
+        }
+    }
     Ok(())
 }
 

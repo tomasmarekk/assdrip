@@ -311,38 +311,8 @@ pub(in crate::studio) fn ease(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::panel;
     use super::*;
-    use ad_domain::{Corner, Face, Skin, VertexId};
-    use glam::{Vec2, Vec3};
-
-    fn panel(p: &[[f64; 3]], faces: &[[u32; 3]]) -> Mesh {
-        Mesh {
-            positions: p.iter().copied().map(DVec3::from_array).collect(),
-            faces: faces
-                .iter()
-                .map(|f| Face {
-                    vertices: f.map(VertexId),
-                    slot: 0,
-                })
-                .collect(),
-            corners: vec![
-                Corner {
-                    normal: Vec3::Z,
-                    tangent: Vec3::X,
-                    sign: 1.,
-                    uv: [Vec2::ZERO; 4]
-                };
-                faces.len() * 3
-            ],
-            slots: 1,
-            uv_sets: 1,
-            skin: Skin {
-                bones: 0,
-                offsets: vec![0; p.len() + 1],
-                influences: vec![],
-            },
-        }
-    }
     #[test]
     fn an_embedded_vertex_can_clear_the_surface_without_opening_a_uv_seam() -> Result<()> {
         let body = panel(

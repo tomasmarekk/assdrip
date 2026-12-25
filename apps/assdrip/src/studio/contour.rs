@@ -9,6 +9,7 @@ use ad_geometry::{
 };
 use glam::{DMat3, DVec3};
 use std::collections::HashMap;
+pub(super) mod panel;
 pub(super) mod relief;
 pub(super) mod strain;
 
@@ -1441,6 +1442,36 @@ fn repair(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ad_domain::{Corner, Face, Skin, VertexId};
+    use glam::{Vec2, Vec3};
+    pub(super) fn panel(points: &[[f64; 3]], faces: &[[u32; 3]]) -> Mesh {
+        Mesh {
+            positions: points.iter().copied().map(DVec3::from_array).collect(),
+            faces: faces
+                .iter()
+                .map(|ids| Face {
+                    vertices: ids.map(VertexId),
+                    slot: 0,
+                })
+                .collect(),
+            corners: vec![
+                Corner {
+                    normal: Vec3::Z,
+                    tangent: Vec3::X,
+                    sign: 1.,
+                    uv: [Vec2::ZERO; 4]
+                };
+                faces.len() * 3
+            ],
+            uv_sets: 1,
+            slots: 1,
+            skin: Skin {
+                bones: 0,
+                offsets: vec![0; points.len() + 1],
+                influences: vec![],
+            },
+        }
+    }
     #[test]
     fn sample_distinct_poses_instead_of_repeating_walk_phases() {
         use glam::DMat4;

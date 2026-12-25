@@ -340,37 +340,8 @@ pub(in crate::studio) fn resolve_stage(
 
 #[cfg(test)]
 mod tests {
+    use super::super::tests::panel;
     use super::*;
-    use ad_domain::{Corner, Face, Skin, VertexId};
-    use glam::{Vec2, Vec3};
-    fn panel(points: &[[f64; 3]], faces: &[[u32; 3]]) -> Mesh {
-        Mesh {
-            positions: points.iter().copied().map(DVec3::from_array).collect(),
-            faces: faces
-                .iter()
-                .map(|ids| Face {
-                    vertices: ids.map(VertexId),
-                    slot: 0,
-                })
-                .collect(),
-            corners: vec![
-                Corner {
-                    normal: Vec3::Z,
-                    tangent: Vec3::X,
-                    sign: 1.,
-                    uv: [Vec2::ZERO; 4]
-                };
-                faces.len() * 3
-            ],
-            uv_sets: 1,
-            slots: 1,
-            skin: Skin {
-                bones: 0,
-                offsets: vec![0; points.len() + 1],
-                influences: vec![],
-            },
-        }
-    }
     #[test]
     fn patch_pressure_carries_seam_copies_and_stops_at_the_clear_surface() -> Result<()> {
         let body = panel(

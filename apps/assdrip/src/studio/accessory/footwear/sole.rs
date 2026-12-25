@@ -208,26 +208,36 @@ pub(in crate::studio::accessory) fn settle(
         support(profile, kind, &mut alt)?
     };
     fit(out)?;
-    if !adjusted {
+    if source.positions.len() > 350_000 && !adjusted {
         return Ok(());
     }
     let skin = ad_geometry::Surface::build(&profile.body, stop).map_err(author::failure)?;
-    let hits = |p: &[DVec3]| {
-        skin.crossed_faces_at(source, p, stop)
-            .map(|ids| ids.len())
-            .map_err(author::failure)
-    };
-    let count = hits(out)?;
-    if count == 0 {
-        return Ok(());
-    }
-    fit(&mut alt)?;
-    if hits(&alt)? < count {
-        let quality = |p: &[DVec3]| pattern::Quality::precise(&skin, source, p, stop);
-        if quality(out)?.accepts_sole(&quality(&alt)?) {
-            out.copy_from_slice(&alt);
+    if adjusted {
+        let hits = |p: &[DVec3]| {
+            skin.crossed_faces_at(source, p, stop)
+                .map(|ids| ids.len())
+                .map_err(author::failure)
+        };
+        let count = hits(out)?;
+        if count == 0 {
+            return Ok(());
+        }
+        fit(&mut alt)?;
+        if hits(&alt)? < count {
+            let quality = |p: &[DVec3]| pattern::Quality::precise(&skin, source, p, stop);
+            if quality(out)?.accepts_sole(&quality(&alt)?) {
+                out.copy_from_slice(&alt);
+            }
         }
     }
+    contour::panel::ease(
+        source,
+        &skin,
+        out,
+        sides,
+        contour::panel::Support::Foot,
+        stop,
+    )?;
     Ok(())
 }
 
