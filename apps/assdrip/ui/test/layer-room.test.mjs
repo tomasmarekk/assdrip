@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { motionRoom } from "../src/layer-room.ts";
-import { layerPressure } from "../src/layer-pressure.ts";
+import { layerPressure, patchSize } from "../src/layer-pressure.ts";
+import { closingPanels } from "../src/layer-closing.ts";
 import { layerGuard } from "../src/layer-guard.ts";
 import { bodyContacts, skinGuard } from "../src/movement.ts";
 
@@ -269,4 +270,99 @@ test("a layered body correction respects the pinned seam, UV split and travel bu
   // Switching the stack off must not reuse the previous contact offset.
   guard.advance(pose, body);
   assert.deepEqual(offset, new Float32Array(offset.length));
+});
+
+test("a sleeve bent onto another panel keeps the side of its fitted gap across a seek", () => {
+  const shirt = panel(0.021),
+    sleeve = panel(0.032);
+  sleeve.table = Float32Array.of(0, 1, 1, 1);
+  // One side rests over the shirt. The other lies outside every fitted
+  // patch, then moves under the shirt in a single change of pose.
+  for (let k = 0; k < sleeve.verts.length; k += 12) {
+    if (sleeve.verts[k] > 0) {
+      sleeve.verts[k + 2] += 0.1;
+      sleeve.verts[k + 8] = 1;
+    }
+  }
+  // Keep the two sides of a UV seam together and a separate pin still.
+  const point = 65;
+  const split = new Float32Array(sleeve.verts.length + 12);
+  split.set(sleeve.verts);
+  split.set(
+    sleeve.verts.subarray(12 * point, 12 * point + 12),
+    sleeve.verts.length,
+  );
+  sleeve.verts = split;
+  sleeve.stack = new Float32Array(split.length / 4);
+  sleeve.movement.result = new Float32Array(split.length / 4);
+  sleeve.movement.mask[120] = 0;
+  const rooms = motionRoom(panel(0).verts, [shirt, sleeve]);
+  const lining = rooms.get(shirt.verts);
+  assert.ok(lining);
+  assert.equal(lining.links[patchSize * point], -1);
+  const eye = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  function step(shift) {
+    const pose = Float32Array.of(...eye, ...eye);
+    pose[30] = shift;
+    sleeve.movement.result.fill(0);
+    lining.render(pose, shirt.movement.result);
+    rooms.settle(pose, { support() {} });
+    const offset = sleeve.movement.result;
+    const sample = offset.slice(point * 3, point * 3 + 3);
+    assert.deepEqual(sample, offset.slice(-3));
+    assert.deepEqual(offset.slice(360, 363), new Float32Array(3));
+    return sample;
+  }
+  const open = step(0);
+  assert.deepEqual(open, new Float32Array(3));
+  const contact = step(-0.115);
+  assert.ok(contact[2] > 0.004 && contact[2] < 0.014);
+  assert.deepEqual(step(0), open);
+  assert.deepEqual(step(-0.115), contact);
+});
+
+test("closing pressure follows the joint turn, ignores a stationary guard and shares travel", () => {
+  const layer = (z) => {
+    const verts = new Float32Array(12);
+    verts[2] = z;
+    verts[9] = 1;
+    return { verts, table: Float32Array.of(0, 1) };
+  };
+  const layers = [layer(0), layer(0.08)];
+  const raw = Float32Array.of(0, 0, 0, 0.08, 0, 0);
+  const world = Float32Array.of(0, 0, 0, -0.002, 0, 0);
+  const pose = Float32Array.of(0, 0, -1, 0, 0, 1, 0, 0, 1, 0, 0, 0, 4, 0, 0, 1);
+  const contacts = closingPanels(layers, world, raw);
+  contacts.step(pose);
+  assert.deepEqual(contacts.motion, new Float32Array(6));
+  raw.set(world);
+  contacts.step(pose);
+  assert.ok(contacts.motion[0] < -0.007 && contacts.motion[3] > 0.01);
+  assert.equal(contacts.motion[5], 0);
+  world[3] = 0.05;
+  contacts.step(pose);
+  assert.deepEqual(contacts.motion, new Float32Array(6));
+});
+
+test("a tilted skin correction cannot hide a new fold relative to the skinned panel", () => {
+  const cloth = panel(0.03);
+  cloth.indices = Uint32Array.of(0, 1, 2);
+  cloth.verts.set([-0.02, 0, 0.03], 0);
+  cloth.verts.set([0.02, 0, 0.03], 12);
+  cloth.verts.set([0, 0.0001, 0.03], 24);
+  cloth.movement.mask.fill(0);
+  cloth.movement.mask[2] = 88;
+  const offset = cloth.movement.result;
+  // The skin guard has already tilted this edge steeply out of plane.
+  offset[7] = -0.00003;
+  offset[8] = 0.0002;
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  layerPressure([cloth], new Map())(pose, {
+    support(world, p) {
+      world[p + 1] -= 0.00011;
+    },
+  });
+  assert.ok(0.0001 + offset[7] > 0);
+  assert.ok(offset[8] > 0.0001);
+  assert.deepEqual(offset.slice(0, 6), new Float32Array(6));
 });

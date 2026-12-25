@@ -6,6 +6,7 @@ import {
 } from "./movement.ts";
 import { Vector3 } from "three";
 import type { LayerStart } from "./layer-guard.ts";
+import { closingPanels } from "./layer-closing.ts";
 
 type Skin = Pick<ReturnType<typeof bodyContacts>, "support">;
 type Room = { links: Int32Array; result: Float32Array; reserve: Float32Array };
@@ -53,7 +54,7 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
       const u = 3 * rep[pairs[j] / 3],
         v = 3 * rep[pairs[j + 1] / 3];
       limits[j >> 1] =
-        0.14 ** 2 *
+        0.13 ** 2 *
         ((world[u] - world[v]) ** 2 +
           (world[u + 1] - world[v + 1]) ** 2 +
           (world[u + 2] - world[v + 2]) ** 2);
@@ -91,7 +92,7 @@ function strainLimit(layer: FabricLayer, rep: Int32Array, mask: Uint8Array) {
 // On thin slivers all three edge lengths can stay close to the original
 // while the face turns inside out. Project only along the signed area
 // gradient, keeping tangential motion and locked corners intact.
-function faces(layer: FabricLayer, mask: Uint8Array) {
+function faces(layer: FabricLayer, mask: Uint8Array, raw: Float32Array) {
   const { indices, verts } = layer;
   const a = new Vector3(),
     b = new Vector3(),
@@ -121,8 +122,27 @@ function faces(layer: FabricLayer, mask: Uint8Array) {
       b.add(tmp.fromArray(delta, y)).sub(a);
       c.add(tmp.fromArray(delta, z)).sub(a);
       m.crossVectors(b, c);
-      const area = n.dot(m);
-      if (area > 0.25 * n.lengthSq()) continue;
+      let area = n.dot(m);
+      let target = 0.6;
+      if (area > 0.25 * n.lengthSq()) {
+        // A tight skin correction can already have tilted a sliver.
+        // Check the original skinned normal as well, but do not force
+        // a crease back through the protected skin to undo an old flip.
+        u.fromArray(raw, i);
+        v.fromArray(raw, j).sub(u);
+        w.fromArray(raw, k).sub(u);
+        u.crossVectors(v, w);
+        const size = u.lengthSq();
+        if (size < 1e-20) continue;
+        area = u.dot(m);
+        if (
+          area > 0.05 * size ||
+          u.dot(n) < 0.1 * Math.sqrt(size * n.lengthSq())
+        )
+          continue;
+        n.copy(u);
+        target = 0.13;
+      }
       changed = true;
       v.crossVectors(c, n);
       w.crossVectors(n, b);
@@ -131,7 +151,7 @@ function faces(layer: FabricLayer, mask: Uint8Array) {
       if (!mask[y / 3]) v.set(0, 0, 0);
       if (!mask[z / 3]) w.set(0, 0, 0);
       const scale =
-        (0.6 * n.lengthSq() - area) /
+        (target * n.lengthSq() - area) /
         Math.max(1e-36, u.lengthSq() + v.lengthSq() + w.lengthSq());
       a.addScaledVector(u, scale).toArray(delta, x);
       tmp.fromArray(delta, y).addScaledVector(v, scale).toArray(delta, y);
@@ -146,6 +166,8 @@ function panel(
   room: Room | undefined,
   world: Float32Array,
   above: Float32Array,
+  raw: Float32Array,
+  closing: Float32Array,
   start?: LayerStart,
 ) {
   const { verts, table, stack } = layer;
@@ -171,7 +193,7 @@ function panel(
       2 >
       ids.length;
   const limit = strainLimit(layer, rep, mask);
-  const protect = faces(layer, mask);
+  const protect = faces(layer, mask, raw);
   const grid = room
     ? materialGrid(verts, rep, ids, ids, false, 0.03)
     : undefined;
@@ -182,10 +204,10 @@ function panel(
 
   function sample(pose: Float32Array) {
     for (let i = 0; i < world.length; i += 3) {
-      skinPoint(verts, table, pose, i / 3, world, i, 0, stack);
-      world[i] += offset[i];
-      world[i + 1] += offset[i + 1];
-      world[i + 2] += offset[i + 2];
+      skinPoint(verts, table, pose, i / 3, raw, i, 0, stack);
+      world[i] = raw[i] + offset[i];
+      world[i + 1] = raw[i + 1] + offset[i + 1];
+      world[i + 2] = raw[i + 2] + offset[i + 2];
     }
   }
 
@@ -263,20 +285,26 @@ function panel(
       const reserve = room?.reserve[i / 3] ?? 0;
       const scale =
         length > reserve * reserve ? reserve / Math.sqrt(length) : 1;
+      // The innermost lining has less space to give up than a middle
+      // panel. Fade the new pressure as its fitted skin gap runs out.
+      const share = room ? (start ? 1 : 0.5) * Math.min(1, reserve / 0.02) : 1;
       for (let d = 0; d < 3; d++) {
-        delta[p + d] = smooth[p + d] * scale;
+        delta[p + d] = smooth[p + d] * scale + share * closing[i + d];
         point[d] = world[i + d] + delta[p + d];
       }
       const x = point[0],
         y = point[1],
         z = point[2];
       // The outside needs space for the lining as well as the skin.
-      body.support(
-        point,
-        0,
-        !room && reference !== offset ? 0.016 : tight ? 0.005 : 0.006,
-        !!room || !!start,
-      );
+      let clearance =
+        !room && reference !== offset ? 0.016 : tight ? 0.005 : 0.006;
+      if (room) {
+        // Keep a small skin allowance where moving cloth is pressing in.
+        const pressure =
+          closing[i] ** 2 + closing[i + 1] ** 2 + closing[i + 2] ** 2;
+        clearance += 0.00055 * Math.min(1, Math.sqrt(pressure / 0.005 ** 2));
+      }
+      body.support(point, 0, clearance, !!room || !!start);
       const a = point[0] - x,
         b = point[1] - y,
         c = point[2] - z;
@@ -301,7 +329,7 @@ function panel(
     }
     capChanges(reference);
     limit(shape, delta);
-    for (let pass = 0; pass < 5; pass++) {
+    for (let pass = 0; pass < 8; pass++) {
       capChanges(reference);
       if (!protect(shape, delta)) break;
     }
@@ -334,6 +362,8 @@ export function layerPressure(
   const world = new Float32Array(
     layers.reduce((n, l) => n + l.verts.length / 4, 0),
   );
+  const raw = new Float32Array(world.length);
+  const closing = closingPanels(layers, world, raw);
   let start = 0;
   const panels = layers.map((layer) => {
     const end = start + layer.verts.length / 4;
@@ -342,6 +372,8 @@ export function layerPressure(
       rooms.get(layer.verts),
       world.subarray(start, end),
       world.subarray(end),
+      raw.subarray(start, end),
+      closing.motion.subarray(start, end),
       starts?.get(layer.verts),
     );
     start = end;
@@ -349,6 +381,7 @@ export function layerPressure(
   });
   return (pose: Float32Array, body: Skin) => {
     for (const cloth of panels) cloth.sample(pose);
+    closing.step(pose);
     for (const cloth of panels) cloth.solve(pose, body);
   };
 }
