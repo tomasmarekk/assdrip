@@ -3,6 +3,7 @@
 //! To exercise a separate user-selected copy first, add "extract": [axis, positive].
 //! Supply ASSDRIP_QA_HASH, a fresh ASSDRIP_QA_REPORT and optionally a positive
 //! ASSDRIP_QA_STRIDE (1 = every frame of every compatible clip).
+//! Set ASSDRIP_QA_DEPTH to also count signed vertex contacts in bind pose.
 use super::*;
 use ad_domain::Mesh;
 use ad_geometry::Surface;
@@ -52,6 +53,35 @@ fn strain(source: &Mesh, fitted: &Mesh) -> Result<Value> {
     let median = ratios[ratios.len() / 2];
     let q = |i| ratios[ratios.len() * i / 100] / median;
     Ok(json!({"scale": median, "p01": q(1), "p99": q(99), "max":ratios.last().unwrap()/median}))
+}
+
+// A panel entirely under the skin may have no intersecting edges.
+// Keep uncertain signs separate at open boundaries and ambiguous folds.
+fn depth(skin: &Surface, mesh: &Mesh, stop: &AtomicBool) -> Result<Value> {
+    let mut gaps = vec![None; mesh.positions.len()];
+    contour::sample_into(&mut gaps, stop, |i| {
+        let p = mesh.positions[i];
+        skin.nearest(p).gap(p)
+    })?;
+    let mut min = 0_f64;
+    let mut deepest = None;
+    let mut submerged = 0;
+    let mut uncertain = 0;
+    for (i, gap) in gaps.into_iter().enumerate() {
+        if let Some(d) = gap {
+            submerged += usize::from(d < -0.0001);
+            if d < min {
+                min = d;
+                deepest = Some(mesh.positions[i].to_array());
+            }
+        } else {
+            uncertain += 1;
+        }
+    }
+    Ok(
+        json!({"points":mesh.positions.len(), "uncertain": uncertain,
+        "inside":submerged, "depthMm":-min * 1000., "deepest":deepest}),
+    )
 }
 
 fn fit(
@@ -193,6 +223,9 @@ fn garment_corpus() -> Result<()> {
                 .map_err(author::failure)?
                 .len();
             row["crossed"] = json!(crossed);
+            if std::env::var_os("ASSDRIP_QA_DEPTH").is_some() {
+                row["depth"] = depth(&surface, mesh, &stop)?;
+            }
             let mut peak = crossed;
             if let Some(stride) = stride {
                 row["stage"] = json!("motion");
