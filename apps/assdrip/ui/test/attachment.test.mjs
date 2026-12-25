@@ -2,7 +2,28 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import * as T from "three";
 import { placeAttachment, suggestedMount } from "../src/attachment.ts";
-import { placementMatrix } from "../src/placement.ts";
+import { placementMatrix, validPlacement } from "../src/placement.ts";
+
+test("joint placement preserves the attachment point and size for large import units", () => {
+  const body = new T.Box3(
+    new T.Vector3(-0.4, 0, -0.2),
+    new T.Vector3(0.4, 1.8, 0.2),
+  );
+  const joints = { spine_03: [0, 1.3, 0] };
+  function placed(unit) {
+    const box = new T.Box3(
+      new T.Vector3(1, 1, 1).multiplyScalar(unit),
+      new T.Vector3(3, 4, 2).multiplyScalar(unit),
+    );
+    const p = placeAttachment(body, box, "spine_03", joints, false);
+    assert.ok(validPlacement(p));
+    return box.applyMatrix4(placementMatrix(p));
+  }
+  const a = placed(1),
+    b = placed(100000);
+  assert.ok(a.min.distanceTo(b.min) < 1e-12);
+  assert.ok(a.max.distanceTo(b.max) < 1e-12);
+});
 
 test("small accessories select a compatible joint on this rig", () => {
   const bones = ["ring_01_l", "hand_l", "hand_r", "neck_01", "spine_05"];

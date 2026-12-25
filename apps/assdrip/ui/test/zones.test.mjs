@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import * as T from "three";
 import { splitHint } from "../src/split.ts";
+import { placementMatrix, validPlacement } from "../src/placement.ts";
 import {
   selectionFor,
   switchZone,
@@ -109,6 +110,68 @@ test("outfit pieces select the appropriate fitter, including side-facing formal 
 });
 
 import { setupHint, defaultAnchor } from "../src/zones.ts";
+test("clear garment names keep their cut at extreme aspect ratios and after renaming", () => {
+  const tall = new T.BoxGeometry(0.35, 1.4, 0.25);
+  const wide = new T.BoxGeometry(1.2, 0.4, 0.2);
+  tall.computeBoundingBox();
+  wide.computeBoundingBox();
+  const dress = setupHint("Layer 3", false, tall, "EveningDress02.glb");
+  assert.equal(dress.kind, "Dress");
+  assert.equal(dressHem(selectionFor(dress.kind), dress.kind, false), 0.226);
+  for (const geometry of [tall, wide]) {
+    const top = setupHint("Cotton_Tank_Top", false, geometry);
+    assert.equal(top.kind, "Top");
+    assert.equal(
+      patternFor(selectionFor(top.kind), top.kind, false).cut,
+      "upper",
+    );
+    assert.equal(setupHint("T-Shirt", false, geometry).kind, "Shirt");
+  }
+  assert.equal(
+    setupHint("Tank_top", false, tall, "EveningDress.glb").kind,
+    "Top",
+  );
+  assert.equal(setupHint("Mesh", false, tall).kind, "Full body");
+  assert.equal(setupHint("Mesh", true, tall).kind, "Dress");
+  assert.equal(setupHint("Mesh", false, wide).kind, "Jacket");
+  wide.rotateY(Math.PI / 2);
+  assert.equal(setupHint("Mesh", false, wide).kind, "Jacket");
+  assert.equal(setupHint("CottonTop", false, wide).kind, "Top");
+});
+
+test("setup reads compound names, garment combinations and the wearer's side before a preview loads", () => {
+  assert.equal(setupHint("Jeans_w_Tank").kind, "Full body");
+  assert.equal(setupHint("Loose_T-Shirt + Pants").kind, "Full body");
+  assert.equal(setupHint("Jeans_Jacket").kind, "Jacket");
+  assert.equal(setupHint("DressPants").kind, "Pants");
+  assert.equal(setupHint("SportTShirt04").kind, "Shirt");
+  assert.equal(setupHint("LeftBoot02").side, "left");
+  assert.equal(
+    setupHint("Right Shoe", false, undefined, "LeftBoot.glb", false).side,
+    "right",
+  );
+  assert.equal(
+    setupHint("LeftBoot02", false, undefined, "", true).side,
+    "pair",
+  );
+});
+
+test("sleeve words select upper arms or forearms without changing the preset", () => {
+  function cut(name) {
+    const { kind, side } = setupHint(name);
+    return patternFor(initialSelection(kind, side, name), kind, false);
+  }
+  assert.equal(cut("LongSleeveTShirt").cuff, 0.58);
+  assert.equal(cut("ShortSleeveShirt").cuff, 0.677);
+  assert.equal(cut("Everyday Tee").cuff, 0.677);
+  assert.equal(cut("Sleeveless T-Shirt").cut, "upper");
+  assert.equal(cut("Sleeveless jacket").cut, "upper");
+  assert.equal(cut("Sleeveless jacket with tee").cut, "sleeves");
+  assert.equal(cut("Long_sleeves_crop_top").cut, "sleeves");
+  assert.equal(cut("CropTop").cut, "upper");
+  assert.equal(cut("Jacket").cut, "sleeves");
+});
+
 test("separate shoes, a pair, and a combined outfit get different starting areas", () => {
   const geometry = (xs, height = 1) => {
     const m = new T.BufferGeometry();
@@ -155,6 +218,11 @@ test("separate shoes, a pair, and a combined outfit get different starting areas
   );
   assert.equal(initialStyle("cyberpunk_hood"), "Hood");
   assert.equal(defaultAnchor("Backpack", new Set()), "spine_05");
+  assert.equal(
+    defaultAnchor("Backpack", new Set(), ["spine_03", "spine_05"]),
+    "spine_03",
+  );
+  assert.equal(defaultAnchor("Backpack", new Set(), ["spine_05"]), "spine_05");
   assert.equal(defaultAnchor("Glasses", new Set()), "head");
   assert.equal(defaultAnchor("Gloves", new Set([-7])), "hand_r");
   assert.equal(defaultAnchor("Gloves", new Set([-7, 7])), "");
@@ -162,6 +230,50 @@ test("separate shoes, a pair, and a combined outfit get different starting areas
     defaultAnchor("Footwear", selectionFor("Footwear", "left")),
     "foot_l",
   );
+});
+test("manual area placement puts a hat above the eyes, glasses in front and a pack behind the torso", () => {
+  const body = new T.BufferGeometry().setAttribute(
+    "position",
+    new T.Float32BufferAttribute(
+      [
+        0, 0, 0, 0, 1.8, 0, -0.08, 1.7, -0.08, 0.08, 1.7, 0.1, -0.16, 1.2,
+        -0.12, 0.16, 1.2, 0.12,
+      ],
+      3,
+    ),
+  );
+  body.computeBoundingBox();
+  const box = new T.Box3().setFromCenterAndSize(
+    new T.Vector3(5, 2, -3),
+    new T.Vector3(0.22, 0.12, 0.18),
+  );
+  function area(kind, multiplier = 1, keep = false) {
+    const item = new T.Box3(
+      box.min.clone().multiplyScalar(multiplier),
+      box.max.clone().multiplyScalar(multiplier),
+    );
+    const p = suggest(body, item, selectionFor(kind), keep, kind);
+    assert.ok(validPlacement(p));
+    return item.applyMatrix4(placementMatrix(p));
+  }
+  const hat = area("Hat"),
+    glasses = area("Glasses"),
+    pack = area("Backpack");
+  assert.ok(hat.min.y > glasses.getCenter(new T.Vector3()).y);
+  assert.ok(hat.max.y > body.boundingBox.max.y);
+  assert.ok(glasses.max.z >= 0.1 && glasses.getCenter(new T.Vector3()).z > 0);
+  assert.ok(pack.min.z < -0.12 && pack.max.z < 0);
+  for (const kind of ["Hood", "Backpack"]) {
+    const normal = area(kind),
+      large = area(kind, 1e6);
+    assert.ok(normal.min.distanceTo(large.min) < 1e-10);
+    assert.ok(normal.max.distanceTo(large.max) < 1e-10);
+    assert.ok(
+      area(kind, 1, true)
+        .getSize(new T.Vector3())
+        .distanceTo(box.getSize(new T.Vector3())) < 1e-10,
+    );
+  }
 });
 test("manual placement preserves source proportions across units and offsets", () => {
   const m = new T.BufferGeometry();

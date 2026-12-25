@@ -267,7 +267,7 @@ export function Fitting({
   const skirtHem = adjusting ? null : dressHem(selection, kind, false);
   const suggestedJoint = custom
     ? suggestedMount(label, bones)
-    : defaultAnchor(kind, selection);
+    : defaultAnchor(kind, selection, bones);
   const selectedJoint =
     anchor ??
     (suggestedJoint && bones.includes(suggestedJoint) ? suggestedJoint : "");

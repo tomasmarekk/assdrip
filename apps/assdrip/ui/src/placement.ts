@@ -33,13 +33,29 @@ export function spacingInput(mesh: T.Mesh) {
   return { points, inverse };
 }
 
+const uniformInRange = (value: number) => value >= 0.00001 && value <= 10000;
+
 export function validPlacement(p: Placement) {
   return (
-    p.scale >= 0.00001 &&
-    p.scale <= 10000 &&
+    uniformInRange(p.scale) &&
     (p.factors ?? []).every((n) => n >= 0.01 && n <= 100) &&
     [...p.translation_mm, ...p.degrees].every((n) => Math.abs(n) < 1e9)
   );
+}
+
+// Some imports have an extra unit conversion baked into their vertices.
+// Keep the exact suggested size and an editable uniform scale by putting
+// a common unit multiplier on all axes. Never adjust manual values.
+export function suggestedScale(
+  scale: number,
+): Pick<Placement, "scale" | "factors"> {
+  if (uniformInRange(scale)) return { scale };
+  for (const factor of [0.1, 0.01, 10, 100]) {
+    const uniform = scale / factor;
+    if (uniformInRange(uniform))
+      return { scale: uniform, factors: [factor, factor, factor] };
+  }
+  return { scale };
 }
 
 // The value shown in Exact values must reproduce the accepted fit. Keep

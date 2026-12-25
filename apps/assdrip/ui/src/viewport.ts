@@ -996,7 +996,13 @@ export class Viewport {
           q.fromBufferAttribute(positions, i).applyMatrix4(inverse),
         );
     }
-    if (joint && positions?.[joint])
+    // A mounting joint is inside the body. Seat the default headwear or
+    // backpack on the measured surface, while keeping custom joints exact.
+    const onSurface =
+      (joint === "head" && (kind === "Hat" || kind === "Glasses")) ||
+      (kind === "Backpack" &&
+        joint === (positions?.spine_03 ? "spine_03" : "spine_05"));
+    if (joint && positions?.[joint] && !onSurface)
       return placeAttachment(
         body.boundingBox!,
         bounds,

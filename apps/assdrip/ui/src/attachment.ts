@@ -1,5 +1,6 @@
 import * as T from "three";
 import type { Placement, Triple } from "./api";
+import { suggestedScale } from "./placement.ts";
 
 export type Joints = Record<string, Triple>;
 
@@ -317,6 +318,6 @@ export function placeAttachment(
     degrees: [rotation.x, rotation.y, rotation.z].map(
       T.MathUtils.radToDeg,
     ) as Triple,
-    scale,
+    ...suggestedScale(scale),
   };
 }

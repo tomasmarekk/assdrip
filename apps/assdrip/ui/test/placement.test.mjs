@@ -6,6 +6,7 @@ import {
   placementMatrix,
   placementNumber,
   readPivot,
+  suggestedScale,
   validPlacement,
 } from "../src/placement.ts";
 import { decodeFrame } from "../src/body-preview.ts";
@@ -18,6 +19,19 @@ const initial = {
 };
 const anchor = new T.Vector3(-0.032, 0.64, 0.08);
 const world = placementMatrix(initial);
+test("suggestions can convert extreme units without weakening manual scale validation", () => {
+  for (const scale of [0.0000005, 0.000003, 20000, 300000]) {
+    assert.ok(!validPlacement({ ...initial, scale }));
+    const suggested = { ...initial, ...suggestedScale(scale) };
+    assert.ok(validPlacement(suggested));
+    for (const factor of suggested.factors)
+      assert.ok(Math.abs((suggested.scale * factor) / scale - 1) < 1e-12);
+  }
+  assert.deepEqual(suggestedScale(0.001), { scale: 0.001 });
+  for (const scale of [0, -1, 1e-10, 1e9, NaN, Infinity])
+    assert.ok(!validPlacement({ ...initial, ...suggestedScale(scale) }));
+});
+
 test("numeric scale and rotation preserve the same garment pivot as the handles", () => {
   const pivot = anchor.clone().applyMatrix4(world);
   const next = {

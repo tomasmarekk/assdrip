@@ -1,6 +1,7 @@
 import * as T from "three";
 import type { Placement } from "./api";
-import { garmentKind } from "./categories.ts";
+import { garmentKind, garmentWords } from "./categories.ts";
+import { suggestedScale } from "./placement.ts";
 import { splitHint, type SplitAxis } from "./split.ts";
 
 // Vertical limits are fractions of standing height. Measure horizontal and
@@ -151,8 +152,10 @@ export const identity: Placement = {
   degrees: [0, 0, 0],
   scale: 1,
 };
-// Shape hints are just a starting selection. A torso and trousers in one
-// file must never be split and bent by the two-leg or bodice solver.
+const tee = /\b(t ?shirt|tee)\b/;
+
+// Proportions alone cannot distinguish a long dress from a full outfit,
+// or a short crop top from a jacket. Use them only for unlabelled meshes.
 export function setupHint(
   name: string,
   flared = false,
@@ -160,83 +163,90 @@ export function setupHint(
   sourceName = "",
   pairPossible?: boolean,
 ) {
-  let kind = garmentKind(name) ?? initialStyle(sourceName, flared);
-  const label = (name + " " + sourceName).replace(/[_-]/g, " ");
+  const named = garmentKind(name);
+  const classified = named ?? garmentKind(sourceName);
+  const label = garmentWords(named ? name : sourceName);
+  let kind = classified ?? (flared ? "Dress" : "Top");
+  if (kind === "Top" && tee.test(label) && !/\bsleeveless\b/.test(label))
+    kind = "Shirt";
   const paired = kind === "Footwear" || kind === "Gloves";
+  const direction = /\b(left|right)\b/.exec(
+    garmentWords(name + " " + sourceName),
+  );
   let side: Foot =
     paired && pairPossible
       ? "pair"
-      : /\bleft\b/i.test(label)
+      : direction?.[1] === "left"
         ? "left"
         : "right";
   let split: SplitAxis | undefined;
   const box = geometry?.boundingBox;
   if (box) {
     const size = box.getSize(new T.Vector3()),
-      width = Math.max(size.x, size.z);
-    const pos = geometry.getAttribute("position");
-    let gap = Infinity,
-      depthGap = Infinity,
-      lower = 0;
-    for (let i = 0; i < pos.count; i++) {
-      const x = Math.abs(pos.getX(i) - (box.min.x + box.max.x) * 0.5);
-      gap = Math.min(gap, x);
-      depthGap = Math.min(
-        depthGap,
-        Math.abs(pos.getZ(i) - (box.min.z + box.max.z) * 0.5),
-      );
-      if (pos.getY(i) < box.min.y + size.y * 0.25) lower = Math.max(lower, x);
+      width = Math.max(size.x, size.z),
+      depth = Math.min(size.x, size.z);
+    if (!classified && !flared) {
+      if (size.y > 1.3 * width) kind = "Full body";
+      else if (width > size.y * 1.14 && width > depth * 2.35) kind = "Jacket";
     }
-    if (
-      paired &&
-      pairPossible === undefined &&
-      ((size.x > 0 && gap > size.x * 0.05) ||
-        (kind === "Gloves" && size.z > size.x && depthGap > size.z * 0.05))
-    )
-      side = "pair";
-    if (side !== "pair" && pos.count > 0) {
-      if (!geometry.index && pos.count % 3 !== 0) {
+    const pos = geometry.getAttribute("position");
+    const pointsOnly = !geometry.index && pos.count % 3 !== 0;
+    if (pointsOnly || (paired && pairPossible === undefined)) {
+      const center = box.getCenter(new T.Vector3());
+      let gap = Infinity,
+        depthGap = Infinity;
+      for (let i = 0; i < pos.count; i++) {
+        gap = Math.min(gap, Math.abs(pos.getX(i) - center.x));
+        depthGap = Math.min(depthGap, Math.abs(pos.getZ(i) - center.z));
+      }
+      if (
+        paired &&
+        pairPossible === undefined &&
+        ((size.x > 0 && gap > size.x * 0.05) ||
+          (kind === "Gloves" && size.z > size.x && depthGap > size.z * 0.05))
+      )
+        side = "pair";
+      if (side !== "pair" && pointsOnly) {
         // Point-only setup previews have no triangle topology to inspect.
         if (size.z > 0 && depthGap > size.z * 0.085) split = 2;
         else if (size.x > 0 && gap > size.x * 0.085) split = 0;
-      } else split = splitHint(geometry)?.axis;
+      }
     }
-    if (
-      (kind === "Top" && size.y > 1.3 * width) ||
-      (kind === "Dress" &&
-        size.y > width &&
-        (lower < width * 0.18 || size.y > 1.95 * width)) ||
-      (kind === "Pants" &&
-        /\b(tank|top|shirt)\b/i.test(name.replace(/[_-]/g, " ")))
-    )
-      kind = "Full body";
-    if (kind === "Top" && width > size.y * 1.14 && width > size.z * 2.35)
-      kind = "Jacket";
-    if (
-      (kind === "Top" || kind === "Jacket") &&
-      /\bt ?shirt\b/i.test(label) &&
-      !/\b(jacket|sleeveless)\b/i.test(label)
-    )
-      kind = "Shirt";
+    if (side !== "pair" && !pointsOnly) split = splitHint(geometry)?.axis;
   }
   return split === undefined ? { kind, side } : { kind, side, split };
 }
 
 export function initialSelection(kind: string, side: Foot, name: string) {
   const areas = selectionFor(kind, side);
-  if (
-    kind === "Shirt" &&
-    /\b(t ?shirt|short sleeves?)\b/i.test(name.replace(/[_-]/g, " "))
-  ) {
-    areas.delete(6);
-    areas.delete(-6);
+  if (kind === "Shirt" || kind === "Jacket" || kind === "Top") {
+    const label = garmentWords(name);
+    const long = /\blong sleeves?\b/.test(label);
+    const short =
+      /\bshort sleeves?\b/.test(label) || (kind !== "Top" && tee.test(label));
+    const layered = kind === "Jacket" && tee.test(label);
+    if (/\bsleeveless\b/.test(label) && !layered) {
+      for (const id of [5, -5, 6, -6]) areas.delete(id);
+    } else if (long || short) {
+      areas.add(5);
+      areas.add(-5);
+      for (const id of [6, -6]) {
+        if (long) areas.add(id);
+        else areas.delete(id);
+      }
+    }
   }
   return areas;
 }
 
-export function defaultAnchor(kind: string, selection: Set<number>) {
+export function defaultAnchor(
+  kind: string,
+  selection: Set<number>,
+  bones?: readonly string[],
+) {
   if (kind === "Glasses" || kind === "Hat") return "head";
-  if (kind === "Backpack") return "spine_05";
+  if (kind === "Backpack")
+    return bones?.includes("spine_03") ? "spine_03" : "spine_05";
   if (kind === "Gloves" && selection.has(7) !== selection.has(-7))
     return selection.has(7) ? "hand_l" : "hand_r";
   if (kind === "Footwear" && selection.has(12) !== selection.has(-12))
@@ -330,13 +340,17 @@ export function suggest(
   if (kind === "Glasses") {
     offset.y = box.min.y + h * 0.937;
     offset.z = target.max.z - depth * scale * 0.43;
+  } else if (kind === "Hat") {
+    // Keep the brim above the eyes. Deep helmets can cover the ears.
+    const crown = box.max.y - h * 0.043;
+    offset.y = Math.min(crown + size.y * scale * 0.3, box.max.y + h * 0.016);
   } else if (kind === "Backpack")
     offset.z = target.min.z - depth * scale * 0.37;
   else if (kind === "Hood") offset.y += 0.018 * h;
   return {
     ...identity,
     degrees: [0, yaw, 0],
-    scale,
+    ...suggestedScale(scale),
     translation_mm: offset
       .addScaledVector(center, -scale)
       .multiplyScalar(1000)
