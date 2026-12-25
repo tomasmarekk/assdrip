@@ -79,6 +79,51 @@ fn automatic_distance_only_extends_unanchored_islands_and_never_uses_root() {
 }
 
 #[test]
+fn automatic_trim_needs_an_independently_supported_panel_and_close_contacts() {
+    let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
+    let stop = AtomicBool::new(false);
+    let pinned = Default::default();
+    let options = || Options {
+        lining: &[],
+        limit: 3,
+        distance_m: 0.085,
+        pinned: &pinned,
+    };
+    let mut cloth = patch(0.299);
+    cloth.positions.extend([
+        DVec3::new(0.31, 0.51, 0.301),
+        DVec3::new(0.32, 0.51, 0.301),
+        DVec3::new(0.31, 0.52, 0.301),
+    ]);
+    cloth.faces.push(Face {
+        vertices: [3, 4, 5].map(VertexId),
+        slot: 0,
+    });
+    cloth.corners.extend_from_within(..3);
+    let auto = |cloth: &Mesh| {
+        ad_motion::transfer_automatic(
+            &body,
+            cloth,
+            options(),
+            ad_motion::Registration::Aligned,
+            &stop,
+        )
+    };
+    assert!(matches!(
+        ad_motion::transfer_registered(&body, &cloth, options(), &stop),
+        Err(Failure::Unassigned(_))
+    ));
+    let weighted = auto(&cloth).unwrap();
+    assert_eq!(weighted.interpolated, [3, 4, 5]);
+    assert_eq!(weighted.extended, [0, 1, 2]);
+    let w = weighted.skin.at(VertexId(3)).unwrap();
+    assert_eq!(w.len(), 3);
+    assert!((w.iter().find(|i| i.bone == BoneId(1)).unwrap().weight - 0.31).abs() < 1e-5);
+    cloth.positions[5].z += 0.005;
+    assert!(matches!(auto(&cloth), Err(Failure::Unassigned(_))));
+}
+
+#[test]
 fn gap_locks_cancellation_and_no_unrequested_shrink() {
     let body = plane([DVec3::ZERO, DVec3::X, DVec3::Y]);
     let stop = AtomicBool::new(false);

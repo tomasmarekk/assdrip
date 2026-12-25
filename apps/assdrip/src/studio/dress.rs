@@ -707,6 +707,27 @@ pub(crate) fn bind(
     bind_with_envelope(profile, mesh, gap, points, true, &env, stop)
 }
 
+// A raw import in centimetres can graze one arm by chance. Compare the
+// drape against the undeformed garment at the wearer's scale, not a few
+// triangles tens of metres away. Never move a manually placed reference.
+fn comparison_pose(
+    source: &[DVec3],
+    fitted: &[DVec3],
+    body_height: f64,
+    align: bool,
+) -> Vec<DVec3> {
+    let (a, b) = bounds(source.iter().copied());
+    let height = b.y - a.y;
+    if !align || height <= 0. || (0.1 * body_height..=2. * body_height).contains(&height) {
+        return source.to_vec();
+    }
+    let (lo, hi) = bounds(fitted.iter().copied());
+    let scale = (hi.y - lo.y) / height;
+    let from = (a + b) * 0.5;
+    let to = (lo + hi) * 0.5;
+    source.iter().map(|&p| to + (p - from) * scale).collect()
+}
+
 fn bind_with_envelope(
     profile: &Profile,
     mesh: &mut Mesh,
@@ -716,14 +737,26 @@ fn bind_with_envelope(
     env: &Envelope,
     stop: &AtomicBool,
 ) -> Result<String> {
+    let comparison = comparison_pose(&mesh.positions, &points, env.height, align);
     let inspect = || -> std::result::Result<_, ad_geometry::Failure> {
         let mut scan = Scanner::new(&profile.body, mesh, gap, stop)?;
-        let before = scan.measure(profile.body.positions.clone(), mesh.positions.clone(), stop)?;
+        let before = match scan.measure(profile.body.positions.clone(), comparison.clone(), stop) {
+            Ok(report) => Some(report),
+            // Scaling the *comparison* can put microscopic bevels below
+            // the normal tolerance. Still measure their intersections.
+            // Keep full validation of the source and final mesh.
+            Err(ad_geometry::Failure::CollapsedFace(_))
+                if align && comparison != mesh.positions =>
+            {
+                None
+            }
+            Err(e) => return Err(e),
+        };
         let after = scan.measure(profile.body.positions.clone(), points.clone(), stop)?;
         Ok((before, after))
     };
     let (before, after, detail) = match inspect() {
-        Ok((a, b)) => (
+        Ok((Some(a), b)) => (
             a.crossings,
             b.crossings,
             format!(
@@ -731,10 +764,21 @@ fn bind_with_envelope(
                 a.depth_mm, b.depth_mm, a.cloth_pairs, b.cloth_pairs
             ),
         ),
+        Ok((None, b)) => (
+            Surface::unsigned(&profile.body, stop)
+                .and_then(|s| s.crossed_faces_at(mesh, &comparison, stop))
+                .map_err(author::failure)?
+                .len(),
+            b.crossings,
+            format!(
+                "Fitted depth {:.2} mm · {} self-intersections. The scaled source has details too small for a fold comparison.",
+                b.depth_mm, b.cloth_pairs
+            ),
+        ),
         Err(ad_geometry::Failure::PairLimit) if align => {
             let skin = Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
             (
-                skin.crossed_faces(mesh, stop)
+                skin.crossed_faces_at(mesh, &comparison, stop)
                     .map_err(author::failure)?
                     .len(),
                 skin.crossed_faces_at(mesh, &points, stop)
@@ -874,6 +918,19 @@ pub(super) fn resize(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn dress_contact_baseline_is_uniform_and_respects_manual_placement() {
+        let source = [DVec3::new(-20., 0., 0.), DVec3::new(20., 100., 0.)];
+        let fitted = [DVec3::new(-0.3, 0.5, 0.), DVec3::new(0.3, 1.5, 0.)];
+        let before = comparison_pose(&source, &fitted, 1.7, true);
+        assert_eq!(
+            before,
+            [DVec3::new(-0.2, 0.5, 0.), DVec3::new(0.2, 1.5, 0.)]
+        );
+        assert_eq!(comparison_pose(&source, &fitted, 1.7, false), source);
+        assert_eq!(comparison_pose(&before, &fitted, 1.7, true), before);
+    }
+
     #[test]
     fn narrow_neckline_clears_the_shoulders_without_inverting_vertical_order() {
         for narrow in [false, true] {

@@ -416,6 +416,68 @@ fn patch_sample(surface: &Surface<'_>, point: glam::DVec3, hit: Hit, limit: f64)
     best
 }
 
+// A detached button or embroidery can sit a few millimetres above a loose
+// panel outside the body search radius. Only use an already weighted panel
+// in this same garment. Never chain through newly assigned trim, or create
+// an edge between the two islands in the interpolation graph.
+fn support_trim(
+    garment: &Mesh,
+    graph: &Topology,
+    weights: &mut [Weights],
+    stop: &AtomicBool,
+) -> Result<()> {
+    let unsupported = |g: &&Vec<usize>| weights[g[0]].is_empty();
+    let groups = graph
+        .components
+        .iter()
+        .filter(unsupported)
+        .collect::<Vec<_>>();
+    if groups.iter().any(|g| g.len() > 2048) || groups.len() == graph.components.len() {
+        return Err(Failure::Unassigned(
+            groups.into_iter().flatten().copied().collect(),
+        ));
+    }
+    let panel = Surface::filtered(garment, stop, |f| {
+        f.vertices.iter().all(|v| !weights[v.0 as usize].is_empty())
+    })?;
+    for group in groups {
+        check(stop)?;
+        let mut contacts = Vec::new();
+        let origin = garment.positions[group[0]];
+        for &i in group {
+            let p = garment.positions[i];
+            if p.distance_squared(origin) > 0.08_f64.powi(2) {
+                contacts.clear();
+                break;
+            }
+            let hit = panel.nearest(p);
+            if hit.distance > 0.018 {
+                contacts.clear();
+                break;
+            }
+            if hit.distance <= 0.003 {
+                contacts.push((i, hit));
+            }
+        }
+        if contacts.len() < 3 {
+            continue;
+        }
+        for (i, hit) in contacts {
+            let face = &garment.faces[hit.face.0 as usize];
+            let mut row = Weights::new();
+            for (v, mix) in face.vertices.iter().zip(hit.bary.to_array()) {
+                if mix > 0. {
+                    for (&bone, &w) in &weights[v.0 as usize] {
+                        *row.entry(bone).or_default() += w * mix;
+                    }
+                }
+            }
+            weights[i] = row;
+        }
+    }
+    interpolate(&graph.adjacent, weights, stop)
+}
+
 fn transfer_impl(
     body: &Mesh,
     garment: &Mesh,
@@ -580,7 +642,12 @@ fn transfer_impl(
                             }
                         }
                     }
-                    interpolate(&graph.adjacent, &mut weights, stop)?;
+                    match interpolate(&graph.adjacent, &mut weights, stop) {
+                        Err(Failure::Unassigned(_)) => {
+                            support_trim(garment, &graph, &mut weights, stop)?
+                        }
+                        result => result?,
+                    }
                 }
                 result => result?,
             }

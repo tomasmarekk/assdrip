@@ -260,17 +260,37 @@ pub(super) fn register_outfit(
     if far == 0 {
         return Ok(first);
     }
-    let mut reversed = mesh.clone();
-    for p in &mut reversed.positions {
-        *p *= DVec3::new(1., -1., -1.);
+    let mut best = first;
+    let mut merit = (far, cost);
+    let mut work = mesh.clone();
+    let (a, b) = bounds(mesh.positions.iter().copied()).unwrap();
+    let span = b - a;
+    // Outstretched arms can be wider than a knee-length outfit is tall.
+    // Only reconsider the up axis if the first fit has clear outliers and
+    // the original Y direction looks more like depth than height.
+    let flat = span.y * 1.32 < span.z && span.z > span.x * 0.62;
+    for quarter in [2, 1, 3] {
+        if quarter != 2 && !flat {
+            break;
+        }
+        for (i, (dst, &p)) in work.positions.iter_mut().zip(&mesh.positions).enumerate() {
+            if i % 4096 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            *dst = match quarter {
+                1 => DVec3::new(p.x, -p.z, p.y),
+                2 => DVec3::new(p.x, -p.y, -p.z),
+                _ => DVec3::new(p.x, p.z, -p.y),
+            };
+        }
+        let other = outfit(profile, &work, pattern, stop)?;
+        let (new_far, new_cost) = score(&other)?;
+        if new_far < far && new_cost < 0.85 * cost && (new_far, new_cost) < merit {
+            best = other;
+            merit = (new_far, new_cost);
+        }
     }
-    let other = outfit(profile, &reversed, pattern, stop)?;
-    let (new_far, new_cost) = score(&other)?;
-    if new_far < far && new_cost < 0.85 * cost {
-        Ok(other)
-    } else {
-        Ok(first)
-    }
+    Ok(best)
 }
 
 // A long outfit may have both a skirt and sleeves in the same primitive.
