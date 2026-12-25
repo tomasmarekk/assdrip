@@ -129,6 +129,17 @@ fn joints(profile: &Profile, sign: f64) -> Option<[DVec3; 3]> {
     Some([joint("upperarm")?, joint("lowerarm")?, joint("hand")?])
 }
 
+// A broad shoulder span can turn a short-sleeved shirt into a tunic
+// if it also determines the torso length. Keep one uniform scale for
+// the panel and let the independent arm frames reach the cuffs.
+fn limit_hem(scale: f64, breadth: f64, short: f64, hem: f64, rise: f64) -> f64 {
+    if rise <= 0. || hem <= 0. {
+        return scale;
+    }
+    let blend = ramp(0.18, 0.20, breadth) * ramp(0.15, 0.80, short);
+    scale - blend * (scale - rise / hem).max(0.)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Grade {
     Standard,
@@ -258,7 +269,14 @@ pub(super) fn register(
         // Account for clearance at the shoulder caps when mapping from
         // the surface of the sleeve to the two shoulder joint centres.
         let width = left.tube.shoulder.x + right.tube.shoulder.x + 0.06;
-        ((span / width).clamp(scale * 0.70, scale)) * (1. - 0.21 * short)
+        let fitted = (span / width).clamp(scale * 0.70, scale) * (1. - 0.21 * short);
+        limit_hem(
+            fitted,
+            span / height,
+            short,
+            hem,
+            height * (pattern.high - pattern.low),
+        )
     } else {
         scale
     };
@@ -787,6 +805,16 @@ fn hanging(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broad_shoulders_do_not_drag_a_short_sleeved_hem_below_the_hip() {
+        let fit = |width, short, hem| limit_hem(0.368, width, short, hem, 0.68);
+        assert!((fit(0.205, 0.90, 2.35) * 2.35 - 0.68).abs() < 1e-10);
+        assert_eq!(fit(0.165, 0.90, 2.35), 0.368);
+        assert_eq!(fit(0.205, 0., 2.35), 0.368);
+        assert_eq!(fit(0.205, 0.90, 1.3), 0.368);
+        assert!((0.29..0.368).contains(&fit(0.19, 0.90, 2.35)));
+    }
 
     #[test]
     fn only_a_default_full_body_fit_can_choose_a_shorter_hem() {
