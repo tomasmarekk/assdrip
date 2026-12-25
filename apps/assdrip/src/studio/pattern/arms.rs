@@ -4,6 +4,7 @@
 use super::{AtomicBool, DVec3, Mesh, Pattern, Profile, Result, author, ramp};
 use glam::DMat3;
 
+pub(super) mod dropped;
 pub(super) mod ensemble;
 
 fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
@@ -148,6 +149,12 @@ pub(super) fn register(
     let size = hi - lo;
     let half = size.x * 0.5;
     let fit_shoulder = grade == Grade::Shoulders;
+    if fit_shoulder
+        && dropped::tall(size)
+        && let Some(result) = dropped::fit(profile, mesh, lo, hi, pattern, stop)?
+    {
+        return Ok(Some(result));
+    }
     let (length, depth) = if fit_shoulder {
         (2.65, 1.31)
     } else {

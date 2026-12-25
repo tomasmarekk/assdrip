@@ -186,6 +186,11 @@ fn sleeve_trial(
         orient(Cut::Sleeves, a, b, &mesh.positions)
     };
     let span = (up * (b - a)).abs();
+    let up = if grade == arms::Grade::Shoulders && arms::dropped::tall(span) {
+        arms::dropped::upright(up, (a + b) * 0.5, span, &mesh.positions)
+    } else {
+        up
+    };
     let turn_count = u8::from(span.z > span.x * 1.35);
     let oriented = (up != DMat3::IDENTITY || turn_count != 0).then(|| {
         let mut copy = mesh.clone();
