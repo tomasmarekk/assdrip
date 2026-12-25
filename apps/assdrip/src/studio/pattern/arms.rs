@@ -140,6 +140,24 @@ fn limit_hem(scale: f64, breadth: f64, short: f64, hem: f64, rise: f64) -> f64 {
     scale - blend * (scale - rise / hem).max(0.)
 }
 
+// A cropped panel with both sleeve caps behind it can hang from a
+// wide neckline below the shoulders. Align its highest central edge
+// with the upper arm roots, leaving the sleeve frames independent.
+fn neckline_drop(points: &[DVec3], shoulder_z: f64, depth: f64, hem: f64) -> Option<f64> {
+    if hem >= 0.9 || depth <= 0. {
+        return None;
+    }
+    let (lo, hi) = bounds(points.iter().copied().filter(|p| p.x.abs() < 0.16))?;
+    let front = (hi.z + lo.z) * 0.5 - shoulder_z;
+    (hi.y < -0.02
+        && hi.y > -0.15
+        && lo.x < -0.08
+        && hi.x > 0.08
+        && hi.z - lo.z > depth * 0.65
+        && front > depth * 0.18)
+        .then_some(-hi.y)
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Grade {
     Standard,
@@ -283,6 +301,17 @@ pub(super) fn register(
     let shoulders = (left.root + right.root) * 0.5;
     let shoulder_z = (left.tube.shoulder.z + right.tube.shoulder.z) * 0.5;
     let high = bottom.y + height * (pattern.high - 0.012);
+    let high = if !hood
+        && pattern.high == 0.852
+        && pattern.turns == 0
+        && pattern.pose.is_none()
+        && !pattern.skip_correction
+        && let Some(drop) = neckline_drop(&points, shoulder_z, size.z / half, hem)
+    {
+        (shoulders.y + drop * scale).clamp(high - 0.04 * height, high)
+    } else {
+        high
+    };
     let pivot = DVec3::new(0., high, shoulders.z - shoulder_z * scale);
     let extend = high - hem * scale - (bottom.y + pattern.low * height);
     for (index, p) in points.iter_mut().enumerate() {
@@ -805,6 +834,25 @@ fn hanging(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_low_wide_neckline_needs_a_short_panel_and_set_back_sleeves() {
+        let mut points = vec![];
+        for x in [-0.12, 0.12] {
+            for z in [-0.3, 0.3] {
+                for y in [-0.52, -0.05] {
+                    points.push(DVec3::new(x, y, z));
+                }
+            }
+        }
+        let drop = |p: &[DVec3], z, hem| neckline_drop(p, z, 0.6, hem);
+        assert_eq!(drop(&points, -0.16, 0.7), Some(0.05));
+        assert_eq!(drop(&points, 0., 0.7), None);
+        assert_eq!(drop(&points, -0.16, 1.3), None);
+        assert_eq!(drop(&points[0..4], -0.16, 0.7), None);
+        points.push(DVec3::new(0., 0.06, 0.11));
+        assert_eq!(drop(&points, -0.16, 0.7), None);
+    }
 
     #[test]
     fn broad_shoulders_do_not_drag_a_short_sleeved_hem_below_the_hip() {
