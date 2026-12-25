@@ -203,14 +203,28 @@ function skin(
         );
     if (highlight) {
       shader.uniforms.highlight = highlight;
+      // Three flips two-sided fragment normals using the winding. A
+      // skinned fold can reverse just the triangle, or expose the back
+      // of a panel. Apply the shadow bias on the visible side too.
+      shader.vertexShader = shader.vertexShader.replace(
+        "#include <shadowmap_vertex>",
+        `if (posing && dot(transformedNormal,vViewPosition)<0.) transformedNormal = -transformedNormal;
+         #include <shadowmap_vertex>`,
+      );
       shader.fragmentShader =
-        "uniform float highlight;\n" +
-        shader.fragmentShader.replace(
-          "#include <opaque_fragment>",
-          `float edge = 1.0 - clamp(abs(dot(normal,normalize(vViewPosition))),0.0,1.0);
+        "uniform float highlight;\nuniform bool posing;\n" +
+        shader.fragmentShader
+          .replace(
+            "#include <normal_fragment_maps>",
+            `#include <normal_fragment_maps>
+           if (posing && dot(nonPerturbedNormal,vViewPosition)<0.) normal = -normal;`,
+          )
+          .replace(
+            "#include <opaque_fragment>",
+            `float edge = 1.0 - clamp(abs(dot(normal,normalize(vViewPosition))),0.0,1.0);
          outgoingLight += vec3(.12,.48,1.) * highlight * (.075+edge*edge);
          #include <opaque_fragment>`,
-        );
+          );
     }
     if (body && m instanceof T.MeshStandardMaterial) {
       // A consistent matte studio base layer in bind space for undecorated Full Body captures.
