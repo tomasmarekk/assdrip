@@ -11,6 +11,7 @@ mod gloves;
 mod harness;
 mod headwear;
 mod hood;
+mod pair;
 #[derive(Clone, Copy, Deserialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(super) enum Kind {
@@ -299,6 +300,8 @@ fn align(
             }
             let scale = if spec.keep {
                 DVec3::ONE
+            } else if spec.turns == 0 && footwear::normalized(size) {
+                DVec3::new((span.x * 1.25).max(0.45 * length), 0.81 * length, length) / size
             } else {
                 DVec3::new(
                     (span.x * 1.17 / width).max(length / size.z),
@@ -607,7 +610,24 @@ fn pair_possible(source: &Mesh) -> bool {
 }
 
 pub(super) fn supports_pair(draft: &ad_import::Draft) -> bool {
-    gloves::named_pair(&draft.mesh, &draft.parts).is_some() || pair_possible(&draft.mesh)
+    gloves::named_pair(&draft.mesh, &draft.parts).is_some()
+        || pair_possible(&draft.mesh)
+        || pair::paired(&draft.mesh, &draft.parts, false).is_some()
+}
+
+fn assignment(draft: &ad_import::Draft, kind: Kind) -> Result<Option<Vec<bool>>> {
+    let pair = match kind {
+        Kind::Pair => pair_sides(&draft.mesh, false).map(Some),
+        Kind::Gloves => gloves::sides(draft, kind),
+        _ => {
+            return gloves::sides(draft, kind);
+        }
+    };
+    pair.or_else(|err| {
+        pair::paired(&draft.mesh, &draft.parts, kind == Kind::Pair)
+            .map(Some)
+            .ok_or(err)
+    })
 }
 
 #[cfg(test)]
@@ -924,7 +944,7 @@ fn layout(
     profile: &Profile,
     draft: &ad_import::Draft,
     spec: Accessory,
-    hands: Option<&[bool]>,
+    sides: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>)> {
     let source = &draft.mesh;
@@ -941,13 +961,7 @@ fn layout(
     } else if kind == Kind::Backpack {
         harness::place(profile, source, spec, stop)?
     } else if kind == Kind::Pair || gloves {
-        let feet;
-        let left = if let Some(hands) = hands {
-            hands
-        } else {
-            feet = pair_sides(source, false)?;
-            &feet
-        };
+        let left = sides.ok_or_else(|| invalid("Choose a side for each piece."))?;
         if gloves
             && !spec.keep
             && spec.turns == 0
@@ -985,7 +999,7 @@ fn register(
     profile: &Profile,
     draft: &ad_import::Draft,
     spec: Accessory,
-    hands: Option<&[bool]>,
+    sides: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<(Vec<DVec3>, Option<Skin>, gloves::ShellFit)> {
     let kind = spec.kind;
@@ -998,7 +1012,13 @@ fn register(
         }
         bone(profile, mount.joint.name())?;
     }
-    let (mut out, binding) = layout(profile, draft, spec, hands, stop)?;
+    let (mut out, binding) = layout(profile, draft, spec, sides, stop)?;
+    let independent = if !spec.keep && kind == Kind::Pair {
+        sides.and_then(|sides| pair::separate_seams(source, sides, &out))
+    } else {
+        None
+    };
+    let source = independent.as_ref().unwrap_or(source);
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
         gloves::ease_palms(profile, source, &mut out, stop)?;
@@ -1012,15 +1032,15 @@ fn register(
         if kind == Kind::Hood && spec.turns == 0 {
             hood::drape(profile, source, &mut out, stop, fit)?;
         } else if matches!(kind, Kind::Pair | Kind::Left | Kind::Right) && spec.turns == 0 {
-            footwear::settle(profile, source, kind, &mut out, stop, fit)?;
+            footwear::settle(profile, source, kind, sides, &mut out, stop, fit)?;
         } else {
             fit(&mut out)?;
         }
     } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
         if spec.turns == 0
-            && let Some(hands) = hands
+            && let Some(sides) = sides
         {
-            let matched = gloves::settle_shell(profile, source, kind, hands, &mut out, stop)?;
+            let matched = gloves::settle_shell(profile, source, kind, sides, &mut out, stop)?;
             return Ok((out, None, matched));
         }
         contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
@@ -1058,15 +1078,16 @@ fn resolve_contact(
     // An insole that spans the toe box cannot clear the foot on
     // both sides. Contain any push below the registered outsole.
     if let (Some(floor), Some(before)) = (sole, before) {
-        for (p, start) in out.iter_mut().zip(before) {
+        for (p, &start) in out.iter_mut().zip(&before) {
             *p = start + (*p - start).clamp_length_max(0.025);
             p.y = p.y.max(floor - 0.004);
         }
         contour::refine_accessory(profile, source, out, 0.013, stop)?;
         contour::strain::resolve(&profile.body, source, out, stop)?;
-        for p in out {
+        for p in &mut *out {
             p.y = p.y.max(floor - 0.004);
         }
+        footwear::restore(&profile.body, source, &before, out, stop)?;
     } else {
         contour::strain::resolve(&profile.body, source, out, stop)?;
         if kind == Kind::Hood && spec.turns == 0 && !spec.keep {
@@ -1260,12 +1281,12 @@ pub(super) async fn accessory_preview(
                 p.edit().draft.clone(),
             )
         };
-        let hands = gloves::sides(&source, accessory.kind).map_err(|e| e.detail)?;
+        let sides = assignment(&source, accessory.kind).map_err(|e| e.detail)?;
         let (points, _, _) = register(
             &profile,
             &source,
             accessory,
-            hands.as_deref(),
+            sides.as_deref(),
             &AtomicBool::new(false),
         )
         .map_err(|e| e.detail)?;
@@ -1331,7 +1352,7 @@ fn finish(
     points: Vec<DVec3>,
     binding: Option<Skin>,
     spec: Accessory,
-    hands: Option<&[bool]>,
+    sides: Option<&[bool]>,
     stop: &AtomicBool,
 ) -> Result<Mesh> {
     let kind = spec.kind;
@@ -1346,7 +1367,7 @@ fn finish(
     } else if let Some(binding) = binding {
         binding
     } else if kind == Kind::Gloves {
-        let sides = hands.ok_or_else(|| invalid("Choose the hand for each glove."))?;
+        let sides = sides.ok_or_else(|| invalid("Choose the hand for each glove."))?;
         let l = bone(profile, "hand_l")?.0;
         let r = bone(profile, "hand_r")?.0;
         Skin {
@@ -1361,7 +1382,7 @@ fn finish(
                 .collect(),
         }
     } else if kind == Kind::Pair {
-        let sides = pair_sides(source, false)?;
+        let sides = sides.ok_or_else(|| invalid("Choose a foot for each shoe."))?;
         let left = skin(profile, &mesh.positions, Kind::Left)?;
         let right = skin(profile, &mesh.positions, Kind::Right)?;
         let mut output = Skin {
@@ -1369,7 +1390,7 @@ fn finish(
             offsets: vec![0],
             influences: Vec::with_capacity(sides.len()),
         };
-        for (i, side) in sides.into_iter().enumerate() {
+        for (i, &side) in sides.iter().enumerate() {
             let s = if side { &left } else { &right };
             output
                 .influences
@@ -1481,9 +1502,9 @@ pub(super) fn wear(
         return Err(invalid("Check accessory position."));
     }
     let source = &edit.draft.mesh;
-    let assignment = gloves::sides(&edit.draft, spec.kind)?;
-    let hands = assignment.as_deref();
-    let (mut points, binding, matched) = register(&profile, &edit.draft, spec, hands, stop)?;
+    let assignment = assignment(&edit.draft, spec.kind)?;
+    let sides = assignment.as_deref();
+    let (mut points, binding, matched) = register(&profile, &edit.draft, spec, sides, stop)?;
     let articulated = binding.is_some();
     let binding = if let Some(skin) = binding {
         Some(gloves::surface_binding(
@@ -1491,9 +1512,10 @@ pub(super) fn wear(
         )?)
     } else if !spec.keep
         && spec.turns == 0
-        && let Some(hands) = hands
+        && spec.kind != Kind::Pair
+        && let Some(sides) = sides
     {
-        gloves::shell_binding(&profile, &points, hands, matched, stop)?
+        gloves::shell_binding(&profile, &points, sides, matched, stop)?
     } else {
         None
     };
@@ -1502,7 +1524,7 @@ pub(super) fn wear(
     for p in &mut points {
         *p = m.transform_point3(*p);
     }
-    let mesh = finish(&profile, source, points, binding, spec, hands, stop)?;
+    let mesh = finish(&profile, source, points, binding, spec, sides, stop)?;
     let surface = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
     let mut crossings = surface
         .crossed_faces(&mesh, stop)

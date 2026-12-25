@@ -178,11 +178,11 @@ impl Request {
         draft: &ad_import::Draft,
         stop: &AtomicBool,
     ) -> Result<Vec<bool>> {
-        let hands = gloves::sides(draft, self.accessory.kind)?;
+        let sides = assignment(draft, self.accessory.kind)?;
         let mesh = &draft.mesh;
-        let (points, binding) = layout(profile, draft, self.accessory, hands.as_deref(), stop)?;
+        let (points, binding) = layout(profile, draft, self.accessory, sides.as_deref(), stop)?;
         if self.accessory.kind == Kind::Gloves && binding.is_none() {
-            if let Some(hands) = hands
+            if let Some(hands) = sides
                 && let Some(spread) = gloves::spread_pair(profile, mesh, &hands, stop)?
             {
                 return find(profile, mesh, &spread, self.accessory.kind, stop);

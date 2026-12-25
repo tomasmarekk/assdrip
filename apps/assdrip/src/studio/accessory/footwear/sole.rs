@@ -3,6 +3,46 @@
 //! to the ball. Preserve the shaft above the ankle.
 use super::*;
 
+// Some exporters normalize every axis independently. A shoe confined
+// to an exact cube has lost its aspect ratio, so the usual proportion
+// priors cannot tell its side from its sole. Look for the broadest
+// support under a narrower, off-centre opening.
+pub(in crate::studio::accessory) fn normalized(size: DVec3) -> bool {
+    size.max_element() > 0. && size.min_element() >= 0.9999 * size.max_element()
+}
+
+pub(super) fn cube(points: &[DVec3]) -> Option<DMat3> {
+    let (a, b) = bounds(points.iter().copied());
+    if !normalized(b - a) {
+        return None;
+    }
+    let mut best = None;
+    let mut area = 0.67;
+    for i in 0..3 {
+        for sign in [1., -1.] {
+            let up = DVec3::AXES[i] * sign;
+            let all = || points.iter().map(|p| (*p - a) / (b - a) - 0.5);
+            let (lo, hi) = bounds(all().filter(|p| p.dot(up) < -0.38));
+            let (c, d) = bounds(all().filter(|p| p.dot(up) > 0.36));
+            let (x, z) = ((i + 1) % 3, (i + 2) % 3);
+            let coverage = (hi[x] - lo[x]) * (hi[z] - lo[z]);
+            let j = if d[x] - c[x] < d[z] - c[z] { x } else { z };
+            if !lo.is_finite()
+                || !c.is_finite()
+                || coverage <= area
+                || !(0.18..=0.75).contains(&(d[j] - c[j]))
+                || (d[j] + c[j]).abs() < 0.12
+            {
+                continue;
+            }
+            let front = -DVec3::AXES[j] * (c[j] + d[j]).signum();
+            best = Some(DMat3::from_cols(up.cross(front), up, front).transpose());
+            area = coverage;
+        }
+    }
+    best
+}
+
 // A large bow can look like a heel in the side silhouette. Check for
 // a missing ground support, a broad, flat ceiling and a narrow opposite
 // end before turning a low shoe back over.
@@ -31,6 +71,25 @@ pub(super) fn inverted(sample: &[DVec3], rotation: DMat3) -> bool {
         && high.y > (b.y - a.y) / length - 0.04
         && low.y < 0.08
         && high.y - tip.y > 0.07
+}
+
+// After turning a sandal over, the flat part of the upper does not
+// necessarily have the same pitch as the ground. Balance the heel and
+// the ball before taking the height of the arch.
+pub(super) fn level(sample: &[DVec3], rotation: DMat3) -> DMat3 {
+    let points = || sample.iter().map(|p| rotation * *p);
+    let (a, b) = bounds(points());
+    let support = |from: f64, to: f64| {
+        points()
+            .filter(|p| (from..to).contains(&((p.z - a.z) / (b.z - a.z))))
+            .min_by(|p, q| p.y.total_cmp(&q.y))
+    };
+    if let (Some(heel), Some(toe)) = (support(0., 0.24), support(0.55, 0.92)) {
+        let axis = toe - heel;
+        DMat3::from_rotation_x(axis.y.atan2(axis.z).clamp(-0.3, 0.3)) * rotation
+    } else {
+        rotation
+    }
 }
 
 fn arch(points: &[DVec3], lo: DVec3, length: f64) -> f64 {
@@ -86,7 +145,24 @@ fn support(profile: &Profile, kind: Kind, points: &mut [DVec3]) -> Result<bool> 
     }
     let rise = arch(&local, a, len);
     if rise <= 0. {
-        return Ok(false);
+        // A turned-up toe and a thick protective sole may press into
+        // the toe tips even though the heel is on the floor.
+        let tip = local
+            .iter()
+            .filter(|p| p.z > a.z + len * 0.81)
+            .map(|p| (p.y - a.y) / len)
+            .fold(f64::INFINITY, f64::min);
+        if !(0.048..0.17).contains(&tip) {
+            return Ok(false);
+        }
+        for (p, q) in points.iter_mut().zip(local) {
+            let u = (q - a) / len;
+            p.y -= len
+                * tip.min(0.066)
+                * smooth((u.z - 0.4) / 0.42)
+                * (1. - smooth((u.y - 0.1) / 0.27));
+        }
+        return Ok(true);
     }
     for (p, q) in points.iter_mut().zip(local) {
         let u = (q - a) / len;
@@ -104,13 +180,13 @@ pub(in crate::studio::accessory) fn settle(
     profile: &Profile,
     source: &Mesh,
     kind: Kind,
+    sides: Option<&[bool]>,
     out: &mut [DVec3],
     stop: &AtomicBool,
     fit: impl Fn(&mut [DVec3]) -> Result<()>,
 ) -> Result<()> {
     let mut alt = out.to_vec();
-    let adjusted = if kind == Kind::Pair {
-        let sides = pair_sides(source, false)?;
+    let adjusted = if let Some(sides) = sides {
         let mut any = false;
         for (left, foot) in [(true, Kind::Left), (false, Kind::Right)] {
             ad_geometry::check(stop).map_err(author::failure)?;
@@ -158,6 +234,39 @@ pub(in crate::studio::accessory) fn settle(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_normalized_boot_uses_the_broad_sole_and_narrow_cuff() {
+        let mut shoe = Vec::new();
+        for (height, width, depth) in [(0., 1., 1.), (1., 0.8, 0.42)] {
+            for x in [-width, width] {
+                for z in [0., depth] {
+                    shoe.push(DVec3::new(0.5 * x, height, z));
+                }
+            }
+        }
+        for roll in [0., std::f64::consts::FRAC_PI_2] {
+            let rotation =
+                DMat3::from_rotation_x(roll) * DMat3::from_rotation_y(std::f64::consts::FRAC_PI_2);
+            let input: Vec<_> = shoe.iter().map(|p| rotation * *p).collect();
+            let basis = cube(&input).expect("a broad horizontal sole");
+            assert!((basis * rotation * DVec3::Y).y > 0.999);
+            assert!((basis * rotation * DVec3::Z).z > 0.999);
+        }
+        shoe[0].x -= 0.02;
+        assert!(cube(&shoe).is_none());
+    }
+
+    #[test]
+    fn a_sandal_keeps_the_ball_and_heel_level() {
+        let shoe = [
+            DVec3::new(0., 0.12, 0.),
+            DVec3::new(0., 0., 0.72),
+            DVec3::new(0., 0.05, 1.),
+        ];
+        let basis = level(&shoe, DMat3::IDENTITY);
+        assert!((basis * (shoe[0] - shoe[1])).y.abs() < 1e-10);
+    }
 
     #[test]
     fn a_gap_in_a_flat_sole_does_not_raise_the_heel() {

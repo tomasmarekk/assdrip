@@ -70,6 +70,7 @@ pub(super) fn frame(points: &[DVec3]) -> Option<DMat3> {
             && (a.z - c.z).abs() < length * 0.22
             && (f.z - e.z) < length * 0.94
             && (f.x - e.x) > length * 0.32
+            && (f.x - e.x) < 1.24 * (f.z - e.z)
         {
             return Some(basis);
         }
@@ -104,7 +105,10 @@ pub(in crate::studio::accessory) fn seat(
     }
     let rise = (knee.y - ankle.y) * 0.25;
     let mut shift = [DVec3::ZERO; 17];
-    let y_scale = ((hip.y - 0.06 - lo.y) / height).clamp(0.65, 1.);
+    // End the cuff below the fold where the two thighs meet. In a
+    // seated pose a ring at the hip joint spans the opposite leg.
+    let cuff = knee.y + (hip.y - knee.y) * 0.68;
+    let y_scale = ((cuff - lo.y) / height).clamp(0.65, 1.);
     for (i, offset) in shift.iter_mut().enumerate() {
         let y = lo.y + height * i as f64 / 16.;
         let t = lo.y + (y - lo.y) * y_scale;

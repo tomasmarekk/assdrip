@@ -1,8 +1,11 @@
 //! A shoe is often scanned on its side. Find the sole and toe in source
 //! coordinates before measuring the target foot or transferring weights.
 use super::*;
+mod detail;
+pub(super) use detail::restore;
 mod shaft;
 mod sole;
+pub(super) use sole::normalized;
 pub(super) use sole::settle;
 
 // Some pairs were exported on their side, or diagonal to all three axes.
@@ -185,6 +188,9 @@ pub(super) fn orientation(points: &[DVec3]) -> DMat3 {
 }
 
 pub(super) fn heading(points: &[DVec3]) -> (DMat3, bool) {
+    if let Some(frame) = sole::cube(points) {
+        return (frame, false);
+    }
     // Bound the search cost even for multi-million vertex scans. The full
     // cloud is used for final scaling and placement in align().
     let sample: Vec<_> = points
@@ -236,6 +242,7 @@ pub(super) fn heading(points: &[DVec3]) -> (DMat3, bool) {
     }
     if sole::inverted(&sample, best) {
         best = DMat3::from_diagonal(DVec3::new(1., -1., -1.)) * best;
+        best = sole::level(&sample, best);
     }
     (best, false)
 }
