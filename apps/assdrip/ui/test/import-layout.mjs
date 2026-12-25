@@ -113,6 +113,29 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await page.getByText("Original geometry").waitFor();
   await page.keyboard.press("Escape");
   await drop({
+    offer: "Remove 3 zero-area triangles and unused points.",
+    repair: true,
+    textures: false,
+    geometry: false,
+    original: false,
+  });
+  await page.getByText("Prepare a static copy").waitFor();
+  await page.getByText(/Remove 3 zero-area/).waitFor();
+  await page.getByText("No simplification").waitFor();
+  await page.getByText("Original resolution").waitFor();
+  assert.equal(await page.locator(".importTarget").count(), 0);
+  await click("Cancel");
+  await drop({
+    offer: "This mesh has 2750000 triangles and 1290000 points.",
+    geometry: true,
+    textures: false,
+    original: false,
+  });
+  await page.getByText("Reduce mesh detail").waitFor();
+  await page.getByText("Original resolution").waitFor();
+  assert(await button("250,000").isEnabled());
+  await click("Cancel");
+  await drop({
     offer: "Over 2,000,000 triangles. Split this mesh before import.",
     dense: true,
   });

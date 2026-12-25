@@ -815,10 +815,19 @@ impl Workspace {
                         if prompt
                             && matches!(
                                 e.code,
-                                "AD_COPY" | "AD_COPY_TEXTURES" | "AD_COPY_BOTH"
+                                "AD_COPY"
+                                    | "AD_COPY_TEXTURES"
+                                    | "AD_COPY_BOTH"
+                                    | "AD_COPY_GEOMETRY"
+                                    | "AD_REPAIR"
                             ) =>
                     {
-                        result = json!({"offer":e.detail,"original":e.code=="AD_COPY","geometry":e.code!="AD_COPY_TEXTURES"});
+                        result = json!({
+                            "offer":e.detail, "original":e.code=="AD_COPY",
+                            "geometry":matches!(e.code, "AD_COPY" | "AD_COPY_GEOMETRY" | "AD_COPY_BOTH"),
+                            "textures":matches!(e.code, "AD_COPY_TEXTURES" | "AD_COPY_BOTH"),
+                            "repair":e.code=="AD_REPAIR"
+                        });
                     }
                     Err(e) if prompt && e.code == "AD_SOURCE_DENSE" => {
                         result = json!({"offer":e.detail,"dense":true});

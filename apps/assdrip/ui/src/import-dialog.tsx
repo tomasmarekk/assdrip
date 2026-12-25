@@ -23,6 +23,8 @@ export type ImportOffer = {
   original: boolean;
   geometry: boolean;
   dense: boolean;
+  textures: boolean;
+  repair: boolean;
 };
 function fileName(path: string) {
   return path.split(/[\\/]/).at(-1);
@@ -38,7 +40,7 @@ export function ImportDetail({
   choose: () => void;
   run: (action: Action) => void;
 }) {
-  const { path, original, geometry, detail } = offer;
+  const { path, original, geometry, detail, textures, repair } = offer;
   // Keep the original unless the author opts into mesh reduction.
   const [copy, setCopy] = useState(!original);
   const [target, setTarget] = useState(150000);
@@ -57,8 +59,8 @@ export function ImportDetail({
         close={close}
       >
         <p>
-          This file exceeds two million triangles or positions. Split the
-          garment into smaller parts and import each one separately.
+          This mesh is too large to reduce safely. Split the garment into
+          smaller parts and import each one separately.
         </p>
         <div className="dialogItem row importLimit">
           <span className="tileIcon">
@@ -122,7 +124,15 @@ export function ImportDetail({
   );
   return (
     <Dialog
-      title={original ? "Choose import detail" : "Smaller textures required"}
+      title={
+        original
+          ? "Choose import detail"
+          : repair
+            ? "Prepare a static copy"
+            : textures
+              ? "Smaller textures required"
+              : "Reduce mesh detail"
+      }
       icon={original ? <FileUp /> : <Images />}
       close={close}
     >
@@ -148,20 +158,21 @@ export function ImportDetail({
         </>
       ) : (
         <>
-          <p title={detail}>
-            The decoded textures exceed the supported memory limit.
-          </p>
+          <p title={name}>{detail}</p>
           <div className="infoBox caution importTextures">
             <TriangleAlert />
-            Use a working copy with smaller textures. The source stays
-            unchanged.
+            The changes apply to the working copy. The source stays unchanged.
           </div>
           {geometry ? (
             targets
+          ) : repair ? (
+            <Property label="Geometry">No simplification</Property>
           ) : (
             <Property label="Geometry">Original geometry</Property>
           )}
-          <Property label="Textures">Reduced for this copy</Property>
+          <Property label="Textures">
+            {textures ? "Reduced for this copy" : "Original resolution"}
+          </Property>
         </>
       )}
       <div className="dialogActions importActions">

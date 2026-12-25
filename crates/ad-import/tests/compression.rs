@@ -132,6 +132,52 @@ fn cancelled_or_unneeded_copy_does_not_modify_the_source() {
 }
 
 #[test]
+fn large_collections_reduce_per_panel_without_expanding_the_original() {
+    let mut bytes = Vec::new();
+    for v in [0_f32, 0., 0., 1., 0., 0., 0., 1., 0.] {
+        bytes.extend(v.to_le_bytes());
+    }
+    // Exporters can repeat identical draws. Five separately indexed panels
+    // exceed the full-detail limit but simplify to one face per panel.
+    bytes.extend([0u8, 1, 2].repeat(400_001));
+    let scene = json!({
+        "asset":{"version":"2.0"},"buffers":[{"byteLength":bytes.len()}],
+        "bufferViews":[{"buffer":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":bytes.len()-36}],
+        "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+            {"bufferView":1,"componentType":5121,"count":1_200_003,"type":"SCALAR"}],
+        "meshes":[{"primitives":vec![json!({"attributes":{"POSITION":0},"indices":1});5]}],
+        "nodes":[{"mesh":0}],"scenes":[{"nodes":[0]}],"scene":0
+    });
+    let glb = gltf::binary::Glb {
+        header: gltf::binary::Header {
+            magic: *b"glTF",
+            version: 2,
+            length: 0,
+        },
+        json: serde_json::to_vec(&scene).unwrap().into(),
+        bin: Some(bytes.into()),
+    }
+    .to_vec()
+    .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("panels.glb");
+    std::fs::write(&path, &glb).unwrap();
+    assert_eq!(
+        ad_import::read(&path).err().unwrap().code,
+        "AD_COPY_GEOMETRY"
+    );
+    assert_eq!(
+        ad_import::read_original(&path).err().unwrap().code,
+        "AD_COPY_GEOMETRY"
+    );
+    let draft = working_copy(&path, &AtomicBool::new(false)).unwrap();
+    assert_eq!(draft.mesh.faces.len(), 5);
+    assert_eq!(std::fs::read(path).unwrap(), glb);
+    let restored = from_inputs("panels.glb", draft.inputs).unwrap();
+    assert_eq!(restored.mesh.faces, draft.mesh.faces);
+}
+
+#[test]
 fn dense_glb_requires_consent_and_reopens_as_a_self_contained_source() {
     // Reuse the same small panel across many static instances. Reduction
     // must budget the expanded scene and retain the original translations.

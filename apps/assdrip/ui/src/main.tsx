@@ -406,6 +406,8 @@ function App() {
           original?: boolean;
           geometry?: boolean;
           dense?: boolean;
+          textures?: boolean;
+          repair?: boolean;
         } | null;
         const offer = options?.offer;
         if (offer) {
@@ -415,6 +417,8 @@ function App() {
             original: !!options?.original,
             geometry: options?.geometry ?? true,
             dense: !!options?.dense,
+            textures: options?.textures ?? !options?.original,
+            repair: !!options?.repair,
           });
           show("workingCopy");
           return false;

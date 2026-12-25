@@ -2,6 +2,8 @@
 //! Re-import the generated source through the ordinary validator. Loading
 //! a wardrobe never has to simplify again or consult the user's source file.
 use super::*;
+mod repair;
+use repair::{counts, remove_zero_area, triangles};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -9,6 +11,10 @@ const GENERATOR: &str = "AssDrip working copy";
 const COPY_LIMIT: usize = 512 << 20;
 const TARGET: usize = 150_000;
 const TEXTURE_MAX: u32 = 2048;
+// Simplification reads one primitive at a time. Permit larger *collections*
+// of panels without raising the decoded mesh or per-primitive allocation limit.
+const DECODE_LIMIT: usize = 2_000_000;
+const COPY_SOURCE_LIMIT: usize = 8_000_000;
 
 fn active(stop: &AtomicBool) -> Result<()> {
     checked(!stop.load(Ordering::Relaxed), "Import cancelled.")
@@ -57,8 +63,12 @@ struct Plan {
     positions: usize,
     pixels: usize,
     instances: BTreeMap<usize, Vec<DMat3>>,
+    recover: bool,
 }
 impl Plan {
+    fn copy_only(&self) -> bool {
+        self.faces.max(self.positions) > DECODE_LIMIT
+    }
     fn geometry(&self) -> bool {
         self.faces > MAX_FACES || self.positions > MAX_VERTICES
     }
@@ -75,13 +85,16 @@ impl Plan {
             positions: 0,
             pixels: 0,
             instances: BTreeMap::new(),
+            recover: false,
         };
-        let scene = doc
-            .default_scene()
-            .or_else(|| doc.scenes().next())
-            .ok_or_else(|| bad("No scene"))?;
-        let mut stack: Vec<_> = scene.nodes().map(|n| (n, DMat3::IDENTITY)).collect();
+        let scene = doc.default_scene().or_else(|| doc.scenes().next());
+        let mut stack: Vec<_> = scene
+            .iter()
+            .flat_map(|s| s.nodes())
+            .map(|n| (n, DMat3::IDENTITY))
+            .collect();
         let mut seen = std::collections::HashSet::new();
+        let mut instanced = false;
         while let Some((node, parent)) = stack.pop() {
             checked(seen.insert(node.index()), "Cyclic or repeated scene node")?;
             let local =
@@ -89,29 +102,49 @@ impl Plan {
             let frame = parent * DMat3::from_mat4(local);
             stack.extend(node.children().map(|n| (n, frame)));
             if let Some(mesh) = node.mesh() {
-                plan.instances.entry(mesh.index()).or_default().push(frame);
+                let frames = plan.instances.entry(mesh.index()).or_default();
+                instanced |= !frames.is_empty();
+                frames.push(frame);
                 for p in mesh.primitives() {
-                    let n = p
-                        .get(&Semantic::Positions)
-                        .ok_or_else(|| bad("No positions"))?
-                        .count();
-                    plan.faces += p.indices().map_or(n, |a| a.count()) / 3;
+                    let (n, faces) = counts(&p)?;
+                    plan.faces += faces;
                     plan.positions += n;
-                    if plan.faces > 2_000_000 || plan.positions > 2_000_000 {
-                        // This traversal stops at the limit. The count is a lower bound,
-                        // not the total number of primitives in the entire file.
-                        let unit = if plan.faces > 2_000_000 {
-                            "triangles"
-                        } else {
-                            "positions"
-                        };
+                    if plan.faces.max(plan.positions) > COPY_SOURCE_LIMIT
+                        || faces.max(n) > DECODE_LIMIT
+                        || (plan.copy_only() && instanced)
+                    {
                         return Err(Error::new(
                             "AD_SOURCE_DENSE",
-                            format!("Over 2,000,000 {unit}. Split this mesh before import."),
+                            "Too many triangles or positions to reduce safely. Split the mesh into smaller pieces.",
                         ));
                     }
                 }
             }
+        }
+        if plan.faces == 0 {
+            // Only recover orphaned meshes when there is no active surface.
+            let referenced: std::collections::HashSet<_> = doc
+                .nodes()
+                .filter_map(|n| n.mesh().map(|m| m.index()))
+                .collect();
+            plan.instances.clear();
+            plan.recover = true;
+            for mesh in doc.meshes().filter(|m| !referenced.contains(&m.index())) {
+                plan.instances.insert(mesh.index(), vec![DMat3::IDENTITY]);
+                for p in mesh.primitives() {
+                    let (n, faces) = counts(&p)?;
+                    plan.faces += faces;
+                    plan.positions += n;
+                    checked(
+                        plan.faces.max(plan.positions) <= DECODE_LIMIT,
+                        "Too much unreferenced geometry",
+                    )?;
+                }
+            }
+            checked(
+                plan.faces > 0,
+                "No triangle surfaces in the active scene or unreferenced meshes.",
+            )?;
         }
         for img in images {
             let (w, h) = dimensions(img.bytes())?;
@@ -178,6 +211,9 @@ impl Plan {
                 };
                 for p in mesh.primitives() {
                     active(stop)?;
+                    if counts(&p)?.1 == 0 {
+                        continue;
+                    }
                     let positions = vectors::<3>(
                         p.get(&Semantic::Positions)
                             .ok_or_else(|| bad("No positions"))?,
@@ -185,7 +221,11 @@ impl Plan {
                         asset.quantized,
                         false,
                     )?;
-                    let ids = read_indices(&p, &asset.buffers, positions.len())?;
+                    let mut ids = triangles(&p, &asset.buffers, positions.len())?;
+                    remove_zero_area(&mut ids, &positions);
+                    if ids.is_empty() {
+                        continue;
+                    }
                     let mut area = 0.;
                     for tri in ids.chunks_exact(3) {
                         let point =
@@ -224,8 +264,15 @@ pub(super) fn load_textures(
     if asset.doc.as_json().asset.generator.as_deref() == Some(GENERATOR) {
         d.warn(crate::WORKING_COPY_NOTICE);
     }
-    if plan.textures() || (!original && plan.geometry()) {
-        let mut reason = Vec::new();
+    let repairs = if !original || plan.copy_only() || plan.textures() {
+        plan.changes(asset, &AtomicBool::new(false))?
+    } else {
+        Vec::new()
+    };
+    if !repairs.is_empty() || plan.copy_only() || plan.textures() || (!original && plan.geometry())
+    {
+        let repair = !repairs.is_empty();
+        let mut reason = repairs;
         if plan.geometry() {
             reason.push(format!(
                 "This mesh has {} triangles and {} points.",
@@ -240,6 +287,10 @@ pub(super) fn load_textures(
                 "AD_COPY_BOTH"
             } else if plan.textures() {
                 "AD_COPY_TEXTURES"
+            } else if plan.copy_only() || (repair && plan.geometry()) {
+                "AD_COPY_GEOMETRY"
+            } else if repair {
+                "AD_REPAIR"
             } else {
                 "AD_COPY"
             },
@@ -319,11 +370,8 @@ impl Pack {
         asset: &codec::Asset,
         budget: Option<usize>,
         omit: Option<&[bool]>,
+        dense: bool,
     ) -> Result<Value> {
-        checked(
-            p.mode() == gltf::mesh::Mode::Triangles && p.morph_targets().next().is_none(),
-            "Expected static TRIANGLES",
-        )?;
         let buffers = &asset.buffers;
         let quantized = asset.quantized;
         let pos = p
@@ -340,7 +388,10 @@ impl Pack {
                             Semantic::Positions
                                 | Semantic::Normals
                                 | Semantic::Tangents
-                                | Semantic::TexCoords(0..=3)
+                                | Semantic::TexCoords(_)
+                                | Semantic::Colors(_)
+                                | Semantic::Weights(_)
+                                | Semantic::Joints(_)
                         )
                 }),
             "Working copies require positions with optional normals, tangents and up to four UV sets.",
@@ -357,11 +408,7 @@ impl Pack {
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
-        let mut ids = read_indices(&p, buffers, n)?;
-        checked(
-            !ids.is_empty() && ids.len().is_multiple_of(3),
-            "Invalid triangles",
-        )?;
+        let mut ids = triangles(&p, buffers, n)?;
         if let Some(mask) = omit {
             checked(mask.len() * 3 == ids.len(), "The source triangles changed")?;
             ids = ids
@@ -375,6 +422,10 @@ impl Pack {
                 "Opening a whole material group needs a mesh editor.",
             )?;
         }
+        remove_zero_area(&mut ids, &positions);
+        if ids.is_empty() {
+            return Ok(Value::Null);
+        }
         if let Some(budget) = budget {
             let goal = budget.max(32) * 3;
             unique_triangles(&mut ids);
@@ -387,8 +438,14 @@ impl Pack {
                 }
                 // Preserve topology and material boundaries, penalize UV and
                 // normal changes. Never fall back to dropping arbitrary faces.
-                let flags =
+                let mut flags =
                     meshoptimizer::SIMPLIFY_LOCK_BORDER | meshoptimizer::SIMPLIFY_PRESERVE_FOLDS;
+                // Triangle soups duplicate every point at attribute seams.
+                // For oversized inputs allow collapses across those splits
+                // while retaining true open boundaries and the UV/normal cost.
+                if dense {
+                    flags |= meshoptimizer::SIMPLIFY_PERMISSIVE;
+                }
                 let count = meshoptimizer::simplify_with_attributes(
                     &mut out,
                     &ids,
@@ -413,12 +470,30 @@ impl Pack {
                 )?;
                 out.truncate(count);
                 ids = out;
+                remove_zero_area(&mut ids, &positions);
+                checked(
+                    !ids.is_empty(),
+                    "Simplification collapsed a whole garment part",
+                )?;
             }
         }
         let mut used = Vec::new();
         let mut remap = vec![u32::MAX; n];
         if budget.is_none() && omit.is_none() {
-            used.extend(0..n);
+            // Keep the original order of all referenced vertices, even when
+            // the first triangle encountered uses a higher source index.
+            for &id in &ids {
+                remap[id as usize] = 0;
+            }
+            for (i, mapped) in remap.iter_mut().enumerate() {
+                if *mapped != u32::MAX {
+                    *mapped = used.len() as u32;
+                    used.push(i);
+                }
+            }
+            for id in &mut ids {
+                *id = remap[*id as usize];
+            }
         } else {
             for id in &mut ids {
                 let i = *id as usize;
@@ -644,17 +719,36 @@ fn repack(
     let images = images(&asset, &mut files)?;
     let plan = Plan::inspect(&asset, &images)?;
     checked(
-        omit.is_some() || plan.needed(),
+        omit.is_some() || plan.needed() || !plan.changes(&asset, stop)?.is_empty(),
         "The source changed. Add the garment again.",
     )?;
     let doc = &asset.doc;
-    checked(
-        doc.skins().len() == 0
-            && doc.animations().len() == 0
-            && doc.nodes().all(|n| n.skin().is_none()),
-        "Export a static copy before simplifying a rigged or animated garment.",
-    )?;
     let mut scene = serde_json::to_value(doc.as_json()).map_err(bad)?;
+    if plan.recover {
+        checked(
+            plan.instances.len() <= 10_000,
+            "Too many unreferenced meshes.",
+        )?;
+        scene["nodes"] = json!(
+            plan.instances
+                .keys()
+                .map(|i| json!({"mesh":i}))
+                .collect::<Vec<_>>()
+        );
+        scene["scenes"] = json!([{"nodes":(0..plan.instances.len()).collect::<Vec<_>>() }]);
+        scene["scene"] = json!(0);
+    }
+    // Skin/morph/animation accessors are not part of a static base mesh.
+    // Remove their references before replacing the entire accessor table.
+    scene.as_object_mut().unwrap().remove("skins");
+    scene.as_object_mut().unwrap().remove("animations");
+    for node in scene["nodes"]
+        .as_array_mut()
+        .ok_or_else(|| bad("Missing nodes"))?
+    {
+        node.as_object_mut().unwrap().remove("skin");
+        node.as_object_mut().unwrap().remove("weights");
+    }
     scene["asset"]["generator"] = json!(GENERATOR);
     if let Some(exts) = scene
         .get_mut("extensionsUsed")
@@ -681,35 +775,42 @@ fn repack(
     let mut faces = 0;
     let mut vertices = 0;
     for mesh in doc.meshes() {
+        let packed = &mut scene["meshes"][mesh.index()];
+        packed.as_object_mut().unwrap().remove("weights");
         for p in mesh.primitives() {
             active(stop)?;
-            let n = p
-                .get(&Semantic::Positions)
-                .ok_or_else(|| bad("Missing positions"))?
-                .count();
+            let (n, count) = counts(&p)?;
+            if count == 0 || !plan.instances.contains_key(&mesh.index()) {
+                packed["primitives"][p.index()] = Value::Null;
+                done += 1;
+                continue;
+            }
             vertices += n;
-            faces += p.indices().map_or(n, |a| a.count()) / 3;
+            faces += count;
             checked(
-                faces <= 2_000_000 && vertices <= 2_000_000,
+                faces <= COPY_SOURCE_LIMIT && vertices <= COPY_SOURCE_LIMIT,
                 "Too much source geometry for a working copy",
             )?;
             let i = p.index();
             let part = omit
                 .and_then(|mask| ranges.get(&(mesh.index(), i)).map(|r| &mask[r.clone()]))
                 .filter(|part| part.iter().any(|&v| v));
-            scene["meshes"][mesh.index()]["primitives"][i] =
-                if part.is_some_and(|mask| mask.iter().all(|&b| b)) {
-                    Value::Null
-                } else {
-                    pack.primitive(p, &asset, budgets.get(&(mesh.index(), i)).copied(), part)?
-                };
+            packed["primitives"][i] = if part.is_some_and(|mask| mask.iter().all(|&b| b)) {
+                Value::Null
+            } else {
+                pack.primitive(
+                    p,
+                    &asset,
+                    budgets.get(&(mesh.index(), i)).copied(),
+                    part,
+                    plan.copy_only(),
+                )?
+            };
             done += 1;
             progress(CopyStage::Geometry, done * 100 / units);
         }
     }
-    if omit.is_some() {
-        compact_meshes(&mut scene)?;
-    }
+    compact_meshes(&mut scene)?;
     let shrink = omit.is_none() && plan.textures();
     let mut max = if shrink { TEXTURE_MAX } else { u32::MAX };
     while shrink && (max as usize).pow(2) * doc.images().len() * 4 > 384 << 20 {
