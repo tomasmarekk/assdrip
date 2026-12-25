@@ -52,7 +52,7 @@ pub(in crate::studio) fn compare(
     stop: &AtomicBool,
     candidate: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
 ) -> Result<()> {
-    compare_candidates(body, mesh, points, stop, candidate, || Ok(None))
+    compare_candidates(body, mesh, points, stop, candidate, || Ok(None), false)
 }
 
 fn compare_candidates(
@@ -62,6 +62,7 @@ fn compare_candidates(
     stop: &AtomicBool,
     candidate: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
     alternative: impl FnOnce() -> Result<Option<Vec<DVec3>>>,
+    realigned: bool,
 ) -> Result<()> {
     let skin = Surface::build(body, stop).map_err(author::failure)?;
     let count = |p: &[DVec3]| {
@@ -73,8 +74,11 @@ fn compare_candidates(
     if initial == 0 {
         return Ok(());
     }
-    let mut consider = |before: usize, candidate: Result<Option<Vec<DVec3>>>| -> Result<usize> {
-        let next = match candidate {
+    let mut consider = |before: usize,
+                        candidate: Result<Option<Vec<DVec3>>>,
+                        clear_folds: bool|
+     -> Result<usize> {
+        let mut next = match candidate {
             Ok(Some(next)) => next,
             // A second registration can have no valid opening of its own.
             // Keep the accepted geometry for the usual full validation.
@@ -87,6 +91,11 @@ fn compare_candidates(
             }
             Err(e) => return Err(e),
         };
+        // A corrected vertical axis changes which edges sit at a fold.
+        // Compare that candidate after the same local clearance pass.
+        if clear_folds {
+            relief::ease(&skin, mesh, &mut next, stop)?;
+        }
         let after = count(&next)?;
         if after < before {
             let measure = |p: &[DVec3]| Quality::precise(&skin, mesh, p, stop);
@@ -97,11 +106,46 @@ fn compare_candidates(
         }
         Ok(before)
     };
-    let best = consider(initial, candidate())?;
-    if best > 0 && consider(best, alternative())? > 0 {
-        relief::ease(&skin, mesh, points, stop)?;
+    let best = consider(initial, candidate(), false)?;
+    if best > 0 {
+        let after = consider(best, alternative(), realigned)?;
+        // A winning Z-up registration already had its folds cleared.
+        if after > 0 && (!realigned || after == best) {
+            relief::ease(&skin, mesh, points, stop)?;
+        }
     }
     Ok(())
+}
+
+// A Z-up source with the floor at the origin can look like an extremely
+// deep train. Require a long, elevated channel which surrounds that axis
+// over several sections. A single trailing ribbon must not tip the bodice.
+fn vertical_channel(points: &[DVec3]) -> Option<glam::DMat3> {
+    let (lo, hi) = bounds(points.iter().copied());
+    let size = hi - lo;
+    if size.z <= 2. * size.x.max(size.y) {
+        return None;
+    }
+    let sign = if (0. ..=0.25 * size.z).contains(&lo.z) {
+        1.
+    } else if (0. ..=0.25 * size.z).contains(&-hi.z) {
+        -1.
+    } else {
+        return None;
+    };
+    let mut sections = [0u8; 5];
+    for &p in points {
+        let i = (((p.z - lo.z) / size.z * 5.) as usize).min(4);
+        if p.x.abs().min(p.y.abs()) > 0.01 * size.z {
+            sections[i] |= 1 << (usize::from(p.x > 0.) + 2 * usize::from(p.y > 0.));
+        }
+    }
+    (sections
+        .iter()
+        .filter(|&&quadrants| quadrants == 15)
+        .count()
+        >= 3)
+        .then(|| glam::DMat3::from_cols(DVec3::X, -sign * DVec3::Z, sign * DVec3::Y))
 }
 
 pub(super) fn fit(
@@ -115,13 +159,26 @@ pub(super) fn fit(
     let mid = env.centre + env.section(env.floor + env.height * 0.63).1;
     let origin = DVec3::new(mid.x, env.floor, mid.y);
     let covered = |p: Vec<DVec3>| surrounds(&p, origin, env.height).then_some(p);
+    let axis = vertical_channel(&mesh.positions);
     compare_candidates(
         &profile.body,
         mesh,
         points,
         stop,
         || Ok(covered(register(profile, mesh, gap, stop)?)),
-        || Ok(sleeves::fit(env, profile, mesh, gap, stop)?.and_then(covered)),
+        || {
+            let Some(rotation) = axis else {
+                return Ok(sleeves::fit(env, profile, mesh, gap, stop)?.and_then(covered));
+            };
+            // Try the shoulder registration again with this upright axis.
+            // Compare the entire result, including coverage and edge strain.
+            let mut upright = mesh.clone();
+            for point in &mut upright.positions {
+                *point = rotation * *point;
+            }
+            Ok(covered(register(profile, &upright, gap, stop)?))
+        },
+        axis.is_some(),
     )
 }
 
@@ -180,6 +237,35 @@ impl Limbs {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_a_raised_channel_can_turn_a_deep_dress_upright() {
+        for up in [DVec3::Z, -DVec3::Z] {
+            for height in [1.32, 132.] {
+                let mut skirt = vec![];
+                for i in 0..=50 {
+                    for side in [-1., 1.] {
+                        for front in [-1., 1.] {
+                            skirt.push(
+                                height
+                                    * (up * (0.1 + f64::from(i) / 50.)
+                                        + DVec3::new(0.15 * side, 0.10 * front, 0.)),
+                            );
+                        }
+                    }
+                }
+                let rotation = vertical_channel(&skirt).unwrap();
+                assert_eq!(rotation * up, DVec3::Y);
+                assert_eq!(rotation.determinant(), 1.);
+                let shifted: Vec<_> = skirt.iter().map(|p| *p - up * height * 0.5).collect();
+                assert!(vertical_channel(&shifted).is_none());
+                let upright: Vec<_> = skirt.iter().map(|p| rotation * *p).collect();
+                assert!(vertical_channel(&upright).is_none());
+                skirt.retain(|p| p.x < 0. || p.z.abs() < height * 0.34);
+                assert!(vertical_channel(&skirt).is_none());
+            }
+        }
+    }
+
     #[test]
     fn entire_bodice_behind_the_back_is_not_a_clean_solution() {
         let origin = DVec3::new(0.5, -1., 0.35);
