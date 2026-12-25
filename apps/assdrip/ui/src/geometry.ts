@@ -1,4 +1,5 @@
 import * as T from "three";
+import { grainSource, grainFragment, jointFolds } from "./fabric-grain";
 import { ContactMap, contactVertex } from "./contact-map";
 import { readGroom } from "./groom";
 import { detailView } from "./detail";
@@ -29,6 +30,7 @@ export class Pose {
   separate = { value: true };
   fabric = new FabricPreview();
   guard = { value: false };
+  recoverGrain = { value: true };
   contacts = new ContactMap();
   clip: Clip | null = null;
   constructor(bones: number) {
@@ -154,6 +156,7 @@ function skin(
   live?: LiveFit,
 ) {
   m.customProgramCacheKey = () =>
+    (m.userData.grain ? "grain-" : "") +
     (live ? "contact-" : "") +
     (secondary === pose.guard ? "guard-" : "") +
     (body
@@ -205,6 +208,35 @@ function skin(
         );
     if (highlight) {
       shader.uniforms.highlight = highlight;
+      const grain = m.userData.grain as ReturnType<typeof grainSource>;
+      if (grain) {
+        const { u, v, r, density, mean, red, blue } = grain;
+        shader.uniforms.recoverGrain = pose.recoverGrain;
+        shader.uniforms.foldMap = { value: m.userData.foldMap };
+        shader.uniforms.foldGrid = { value: m.userData.foldGrid };
+        shader.uniforms.weave = {
+          value: new T.Vector4(u, v, 2 * r, density / (4 * r)),
+        };
+        shader.uniforms.weaveColor = {
+          value: new T.Color(
+            (red * mean) / 255,
+            ((4 - red - blue) * mean) / 510,
+            (blue * mean) / 255,
+          ).convertSRGBToLinear(),
+        };
+        shader.vertexShader =
+          "attribute float frozen;uniform highp sampler3D foldMap;uniform vec4 foldGrid; varying vec4 clothRest; varying vec3 clothAxes;\n" +
+          shader.vertexShader.replace(
+            "mat4 blend = skinMatrix();",
+            "mat4 blend = skinMatrix();clothRest=vec4(position,posing && frozen<.5 && span.y>=.5?textureLod(foldMap,(position-foldGrid.xyz)*foldGrid.w,0.).r:0.);clothAxes=normal;",
+          );
+        shader.fragmentShader = shader.fragmentShader
+          .replace("void main() {", grainFragment + "\nvoid main() {")
+          .replace(
+            "#include <metalnessmap_fragment>",
+            "#include <metalnessmap_fragment>\nif(posing && recoverGrain)diffuseColor.rgb=diffuse*foldColor(sampledDiffuseColor.rgb,metalnessFactor,roughnessFactor);",
+          );
+      }
       // Three flips two-sided fragment normals using the winding. A
       // skinned fold can reverse just the triangle, or expose the back
       // of a panel. Apply the shadow bias on the visible side too.
@@ -436,6 +468,31 @@ export async function makeMesh(
       side: T.DoubleSide,
     });
     if (source?.base != null) m.map = await load(source.base, true);
+    if (piece?.weighted && m.map instanceof T.DataTexture) {
+      const { width, height, data } = m.map.image;
+      const group = indices.subarray(start, start + groups[i]);
+      const grain = grainSource(verts, group, {
+        width,
+        height,
+        data: data as Uint8Array,
+      });
+      const folds = grain && jointFolds(verts, group, table);
+      if (folds) {
+        const { mask, size, origin, scale } = folds;
+        const map = new T.Data3DTexture(mask, size, size, size);
+        map.format = T.RedFormat;
+        map.magFilter = map.minFilter = T.LinearFilter;
+        map.needsUpdate = true;
+        m.userData.foldMap = map;
+        m.userData.foldGrid = new T.Vector4(
+          origin[0],
+          origin[1],
+          origin[2],
+          scale,
+        );
+        m.userData.grain = grain;
+      }
+    }
     if (source?.normal != null) m.normalMap = await load(source.normal);
     if (source?.orm != null)
       m.roughnessMap = m.metalnessMap = m.aoMap = await load(source.orm);
@@ -500,6 +557,10 @@ export async function makeMesh(
   let bytes =
     (groom?.bytes ?? 0) +
     (contacts?.bytes ?? 0) +
+    materials.reduce(
+      (sum, m) => sum + (m.userData.foldMap?.image.data.byteLength ?? 0),
+      0,
+    ) +
     data.byteLength +
     (plan ? plan.byteLength + indices.byteLength : 0) +
     12 * n +
@@ -598,7 +659,10 @@ export async function makeMesh(
       depth.dispose();
       pick.dispose();
       for (const [key, t] of textures) if (keep?.get(key) !== t) t.dispose();
-      for (const m of materials) m.dispose();
+      for (const m of materials) {
+        m.userData.foldMap?.dispose();
+        m.dispose();
+      }
     },
   };
 }

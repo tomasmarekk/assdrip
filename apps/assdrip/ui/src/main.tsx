@@ -204,6 +204,7 @@ function App() {
     [wire, toggleWire] = useState(false),
     [hair, showHair] = useState(true),
     [tuckHair, setTuckHair] = useState(true),
+    [grain, setGrain] = useState(true),
     [light, expose] = useState(2.2),
     [settings, adjust] = useState(false);
   const [view, setView] = useState<Viewport>();
@@ -942,8 +943,8 @@ function App() {
     };
   }, [attempt]);
   useEffect(() => {
-    view?.settings(body, grid, wire, light, hair, tuckHair);
-  }, [body, grid, wire, light, hair, tuckHair, view]);
+    view?.settings(body, grid, wire, light, hair, tuckHair, grain);
+  }, [body, grid, wire, light, hair, tuckHair, grain, view]);
   useEffect(() => {
     if (!busy || quickAction(busy)) return;
     let alive = true;
@@ -2021,6 +2022,17 @@ function App() {
                     Wireframe
                   </Switch>
                   {visibility}
+                  {view?.hasGrain() && (
+                    <>
+                      <Switch isSelected={grain} onChange={setGrain}>
+                        Recover fabric detail in folds
+                      </Switch>
+                      <small>
+                        Motion preview uses a sample of the same material in
+                        dark folds. Source textures and exports stay unchanged.
+                      </small>
+                    </>
+                  )}
                   {lighting}
                   <div className="keyPair">
                     <kbd>Drag</kbd>

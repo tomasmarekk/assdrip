@@ -596,8 +596,10 @@ export class Viewport {
       this.masks = [];
       this.layers.forEach((l) => l.dispose());
       this.layers.clear();
+      const grain = this.pose.recoverGrain.value;
       this.pose.dispose();
       this.pose = new Pose(state.profile?.bones ?? 0);
+      this.pose.recoverGrain.value = grain;
       this.profile = identity;
       this.stackKey = "";
       this.stackRequest++;
@@ -832,6 +834,12 @@ export class Viewport {
     this.controls.update();
     this.draw = true;
   }
+  hasGrain() {
+    return [...this.layers.values()].some(
+      ({ mesh, sourceMaterials }) =>
+        mesh.visible && sourceMaterials.some((m) => !!m.userData.grain),
+    );
+  }
   settings(
     body: boolean,
     grid: boolean,
@@ -839,7 +847,9 @@ export class Viewport {
     light: number,
     hair = true,
     tuckHair = true,
+    recoverGrain = true,
   ) {
+    this.pose.recoverGrain.value = recoverGrain;
     this.tuckHair = tuckHair;
     this.hair = hair;
     this.visibility = body;
