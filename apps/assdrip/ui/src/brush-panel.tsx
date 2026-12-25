@@ -373,6 +373,8 @@ export function BrushPanel({
       {(item.movement ?? 0).toLocaleString("en")}
     </div>
   );
+  const hemHint =
+    "Gradually free the bottom 43% of the garment. Frozen points and sleeves stay attached.";
   const mapActions = (
     <div className="row equal gap mapActions">
       <Button
@@ -575,19 +577,34 @@ export function BrushPanel({
               {simulation}
               {gravity}
               <p>
-                100% equals 9.81 m/s². Gravity only affects Studio preview.
-                Pinned points stay attached.
+                Gravity affects preview only. At 100% it pulls loose fabric down
+                at 9.81 m/s².
               </p>
               {mapActions}
               <div className="infoBox">
-                <Info />
-                <span>
-                  {item.movement
-                    ? "Inspect the painted areas in " +
-                      clip.name +
-                      " before applying."
-                    : "All pinned. Paint movement in Edit or loosen the hem."}
-                </span>
+                {item.movement ? (
+                  <>
+                    <span className="grow" role="status" style={{ gap: 0 }}>
+                      <strong title={clip.name}>{clip.name}</strong>
+                      {simulate ? "Painted fabric on" : "Bone motion only"}
+                    </span>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      aria-label={playing ? "Pause preview" : "Play preview"}
+                      isDisabled={!enabled}
+                      onPress={() => view?.toggle()}
+                    >
+                      {playing ? <Pause /> : <Play />}
+                      {playing ? "Pause" : "Play"}
+                    </Button>
+                  </>
+                ) : (
+                  <>
+                    <Info />
+                    All pinned. Paint movement in Edit or loosen the hem.
+                  </>
+                )}
               </div>
             </>
           ) : (
@@ -777,7 +794,7 @@ export function BrushPanel({
                     </strong>
                     <small>
                       {confirm
-                        ? "Apply a gradual fade towards the hem. Undo can restore this map."
+                        ? "Free the bottom 43% gradually. Undo can restore your map."
                         : "All painted points will return to bone motion. Undo can restore this map."}
                     </small>
                   </div>
@@ -798,7 +815,11 @@ export function BrushPanel({
                   <Badge tone="neutral">All pinned</Badge>
                   <small>0 moving points</small>
                 </div>
-                <p>Paint loose areas or loosen the hem to enable movement.</p>
+                <p>
+                  {item.layering?.underCollar
+                    ? "Pick Tie tail to free the fabric below the knot, or loosen the bottom 43%."
+                    : "Loosen the bottom 43% or pick Hemline to set where movement begins."}
+                </p>
                 <Button
                   size="sm"
                   variant="secondary"
@@ -818,7 +839,7 @@ export function BrushPanel({
                       : opts.tool === "hem"
                         ? item.layering?.underCollar
                           ? "Click just below the knot. Only the highlighted tail will swing."
-                          : "Click where movement begins. The falloff reaches the back of the garment."
+                          : "Click below the waistband to free the front and back down to the hem."
                         : opts.tool === "pin"
                           ? "Return points to bone motion."
                           : "Paint movement away from seams."}
@@ -1125,6 +1146,7 @@ export function BrushPanel({
               <summary>Movement map</summary>
               {moving}
               {mapActions}
+              <small>{hemHint}</small>
               <small>
                 Gravity affects Studio preview only. 100% = 9.81 m/s². Unreal
                 uses the painted map for Chaos Cloth. FBX keeps bone motion

@@ -195,6 +195,21 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
     ".mapActions": [1124, 395, 296, 36],
     ".brushHistory": [1124, 511, 296, 36],
   });
+  const review = page.locator(".brushReview");
+  const simulation = review.locator(".py-choice");
+  const status = review.locator(".infoBox");
+  const wasOn = (await status.innerText()).includes("Painted fabric on");
+  await simulation.click();
+  await status
+    .getByText(wasOn ? "Bone motion only" : "Painted fabric on")
+    .waitFor();
+  await button("Play preview").click();
+  await button("Pause preview").click();
+  await button("Play preview").waitFor();
+  await simulation.click();
+  await status
+    .getByText(wasOn ? "Painted fabric on" : "Bone motion only")
+    .waitFor();
   await button("Clear").click();
   await frame("04.09", {
     ".movingPoints": [1124, 381, 296, 22],
@@ -223,6 +238,7 @@ export async function checkBrushScreens({ open, button, measure, capture }) {
     ".previewStatus": [1124, 433, 296, 32],
     ".brushHistory": [1124, 573, 296, 36],
   });
+  await page.getByText(/Loosen the bottom 43%/).waitFor();
   await button("Loosen").click();
   await page.locator(".brushReach").waitFor();
   assert(

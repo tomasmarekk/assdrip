@@ -156,6 +156,25 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
     inertia: 96,
   });
   assert.equal(Number(await damping.inputValue()), 23);
+  const restore = settings.getByRole("button", {
+    name: "Restore cotton response",
+  });
+  await restore.click();
+  await settings
+    .locator(".py-select-trigger")
+    .filter({ hasText: /Cotton/ })
+    .waitFor();
+  assert(await restore.isDisabled());
+  assert.equal(Number(await damping.inputValue()), 50);
+  const reset = await page.evaluate(() =>
+    window.actions.filter((a) => a.type === "setFabricResponse").at(-1),
+  );
+  assert.equal(reset.revision, updates[1].revision + 1);
+  assert.deepEqual(reset.settings, {
+    stiffness: 50,
+    damping: 50,
+    inertia: 100,
+  });
   await side("Back to inspector").click();
   await page.locator(".fitActions").waitFor();
   assert(await timeline("Pause").isVisible());

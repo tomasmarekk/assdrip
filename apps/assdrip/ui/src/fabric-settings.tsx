@@ -1,4 +1,4 @@
-import { Select } from "@assdrip/ui";
+import { Button, Select } from "@assdrip/ui";
 import type { Action, Piece } from "./api";
 import { Amount } from "./layering";
 import { cotton, type FabricResponse } from "./movement";
@@ -22,9 +22,9 @@ const presets = [
   },
 ];
 const controls = [
-  ["stiffness", "Stiffness", "Resist bending and return to the fitted shape."],
-  ["damping", "Damping", "Higher values settle a swing sooner."],
-  ["inertia", "Inertia", "Increase how far fabric trails a moving character."],
+  ["stiffness", "Stiffness", "Increase to hold the fitted shape."],
+  ["damping", "Damping", "Increase to settle a swing sooner."],
+  ["inertia", "Inertia", "Increase to trail further behind a step."],
 ] as const;
 
 export function FabricSettings({
@@ -67,17 +67,26 @@ export function FabricSettings({
       <details>
         <summary>Tune movement</summary>
         {controls.map(([key, label, hint]) => (
-          <Amount
-            key={key}
-            label={label}
-            hint={hint}
-            max={100}
-            disabled={!enabled}
-            value={current[key]}
-            commit={(value) => apply({ ...current, [key]: value })}
-          />
+          <div key={key}>
+            <Amount
+              label={label}
+              hint={hint}
+              max={100}
+              disabled={!enabled}
+              value={current[key]}
+              commit={(value) => apply({ ...current, [key]: value })}
+            />
+            <small>{hint}</small>
+          </div>
         ))}
-        <small>Choose Cotton to restore the default response.</small>
+        <Button
+          size="sm"
+          variant="secondary"
+          isDisabled={!enabled || preset?.id === "cotton"}
+          onPress={() => apply(cotton)}
+        >
+          Restore cotton response
+        </Button>
       </details>
     </div>
   );
