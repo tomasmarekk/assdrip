@@ -153,7 +153,15 @@ fn preview_body_contacts() -> Result<()> {
     let clips: Vec<String> =
         serde_json::from_slice(&std::fs::read(root.join("clips.json"))?).map_err(invalid)?;
     let stack = root.join("stack.json").is_file();
-    let mut child = Command::new("node")
+    let mut node = Command::new("node");
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // The release test runner uses the GUI subsystem and has no console to inherit.
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        node.creation_flags(CREATE_NO_WINDOW);
+    }
+    let mut child = node
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("ui/test/skin-contacts.mjs"))
         .arg(root)
         .stdout(Stdio::piped())
