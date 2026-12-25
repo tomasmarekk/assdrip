@@ -359,6 +359,54 @@ fn chest_point(q: DVec3, y: f64, target: Oval, radius: DVec2, close: bool) -> DV
     )
 }
 
+// On a thick vest the armholes can look like the open ends of a
+// sideways tube. Look for an empty core along Z and two openings at
+// the same height, flanked by cloth at the waist and shoulder.
+fn vest_frame(lo: DVec3, hi: DVec3, points: &[DVec3]) -> Option<DMat3> {
+    let size = hi - lo;
+    if size.min_element() <= 0.
+        || size.z < size.x.max(size.y) * 1.08
+        || size.y < size.x * 0.62
+        || size.y > size.x * 1.12
+        || size.x < size.z * 0.44
+    {
+        return None;
+    }
+    let mid = (lo + hi) * 0.5;
+    let mut opening = [[1_f64; 12]; 2];
+    let mut neck = [0.5_f64; 2];
+    for &p in points {
+        let q = (p - mid) / size;
+        if q.x * q.x + q.y * q.y < 0.09 * 0.09 {
+            return None;
+        }
+        let i = ((q.z + 0.5) * 12.).floor() as usize;
+        let side = usize::from(q.x > 0.);
+        let edge = &mut opening[side][i.min(11)];
+        *edge = edge.min(q.y.abs());
+        if q.x.abs() < 0.10 && q.y.abs() >= 0.18 {
+            let front = usize::from(q.y > 0.);
+            neck[front] = neck[front].min(q.z);
+        }
+    }
+    let clear = |i: usize| opening.iter().all(|side| (0.10..0.5).contains(&side[i]));
+    if !opening.iter().all(|side| {
+        side[..2].iter().any(|d| *d < 0.08)
+            && side[7..11].iter().filter(|&&d| d < 0.08).count() >= 3
+    }) || !(1..5).any(|i| clear(i) && clear(i + 1))
+    {
+        return None;
+    }
+    // The neckline dips farther at the front. Flip both horizontal
+    // axes together to preserve the winding of the original triangles.
+    let sign = if neck[0] > neck[1] + 0.045 { -1. } else { 1. };
+    Some(DMat3::from_cols(
+        sign * DVec3::X,
+        sign * DVec3::Z,
+        -DVec3::Y,
+    ))
+}
+
 pub(super) fn compare(
     pattern: Pattern,
     profile: &Profile,
@@ -371,6 +419,14 @@ pub(super) fn compare(
     let mut current = Quality::measure(&skin, mesh, points, stop)?;
     // Keep an elevated top in its detected frame. Re-inferring the up axis
     // as if a halter were an entire outfit swaps its neck with an armhole.
+    let rotated = |axis: DMat3| {
+        let mut work = mesh.clone();
+        for p in &mut work.positions {
+            *p = axis * *p;
+        }
+        work
+    };
+    let mut vest = None;
     let oriented = if pattern.cut == Cut::Upper {
         let (lo, hi) = mesh
             .positions
@@ -378,13 +434,11 @@ pub(super) fn compare(
             .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
                 (a.min(p), b.max(p))
             });
-        raised_top(lo, hi).map(|axis| {
-            let mut work = mesh.clone();
-            for p in &mut work.positions {
-                *p = axis * *p;
-            }
-            work
-        })
+        let raised = raised_top(lo, hi);
+        if raised.is_none() && (current.stretch > 1.9 || current.needs_alternative()) {
+            vest = vest_frame(lo, hi, &mesh.positions);
+        }
+        raised.map(rotated)
     } else {
         None
     };
@@ -428,9 +482,25 @@ pub(super) fn compare(
             (&skin, &current),
             stop,
         )?;
-        if pattern.cut == Cut::Sleeves {
+        if pattern.cut == Cut::Sleeves || vest.is_some() {
             current = Quality::measure(&skin, mesh, points, stop)?;
         }
+    }
+    // Compare against the best accepted drape, including recovery. A
+    // candidate with fewer intersections still has to improve the shape.
+    if let Some(axis) = vest
+        && current.stretch > 1.9
+    {
+        if let Ok(trial) = chest_trial(pattern, profile, &rotated(axis), gap, false, stop) {
+            let q = Quality::measure(&skin, mesh, &trial, stop)?;
+            let mut scan = skin.track_crossings(mesh);
+            let before = scan(points, stop).map_err(author::failure)?.len();
+            let after = scan(&trial, stop).map_err(author::failure)?.len();
+            if current.accepts(&q, before, after) {
+                *points = trial;
+            }
+        }
+        ad_geometry::check(stop).map_err(author::failure)?;
     }
     // Compare with the accepted drape, including any previous recovery.
     // In particular a clean jacket must stay clean after refitting the shirt.
@@ -518,6 +588,34 @@ fn recover(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_thick_vest_needs_two_armholes_and_a_clear_torso() {
+        for front in [-1., 1.] {
+            let hi = DVec3::new(0.20, 0.16, 0.30);
+            let mut rim = vec![];
+            for i in 0..12 {
+                let z = ((i as f64 + 0.5) / 12. - 0.5) * 0.60;
+                let open = (2..=4).contains(&i);
+                for side in [-1., 1.] {
+                    let y = if open { 0.06 } else { 0. };
+                    rim.push(DVec3::new(side * 0.2, y, z));
+                    if side != front || i >= 3 {
+                        rim.push(DVec3::new(0., side * 0.16, z));
+                    }
+                }
+            }
+            let frame = vest_frame(-hi, hi, &rim).unwrap();
+            assert_eq!(frame * -DVec3::Z, DVec3::Y);
+            assert_eq!(frame * (front * DVec3::Y), DVec3::Z);
+            assert_eq!(frame.determinant(), 1.);
+            rim.push(DVec3::ZERO);
+            assert!(vest_frame(-hi, hi, &rim).is_none());
+            rim.pop();
+            rim.push(DVec3::new(-0.2, 0., -0.125));
+            assert!(vest_frame(-hi, hi, &rim).is_none());
+        }
+    }
 
     #[test]
     fn a_raised_x_up_shirt_uses_the_cuff_span_as_width() {
