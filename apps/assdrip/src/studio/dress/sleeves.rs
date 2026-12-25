@@ -206,6 +206,49 @@ impl Arm {
         core.lerp(arm, m)
     }
 }
+// A close floor-length panel follows the thighs. On a bent leg its
+// back can pass through the calf even when the bind pose is clear.
+// Give it walking room only when the fabric crosses both legs, front
+// and back, and there is no such allowance already in the cut.
+fn walking_room(points: &mut [DVec3], origin: DVec3, height: f64, calf: f64) {
+    if !calf.is_finite() || calf <= 0. {
+        return;
+    }
+    let mut bands = [0u8; 2];
+    let mut back = Vec::new();
+    for &p in points.iter() {
+        let q = (p - origin) / height;
+        if !(0.05..0.23).contains(&q.y) {
+            continue;
+        }
+        if q.x.abs() < 0.025 && q.z.abs() > 0.015 {
+            let band = (((q.y - 0.05) / 0.06) as usize).min(2);
+            bands[usize::from(q.z > 0.)] |= 1 << band;
+        }
+        if (0.04..0.085).contains(&q.x.abs()) && q.z < -0.005 {
+            back.push(-q.z);
+        }
+    }
+    if bands != [7, 7] || back.len() < 12 {
+        return;
+    }
+    let middle = back.len() / 2;
+    let depth = *back.select_nth_unstable_by(middle, f64::total_cmp).1;
+    let allowance = 0.022 * height * smooth((calf / height + 0.014 - depth) / 0.012);
+    // Ignore movement below the signed contact tolerance.
+    if allowance <= 0.0001 {
+        return;
+    }
+    // A continuous field preserves folded trim and UV duplicates. Ease
+    // out at the waist, and reserve most of the extra depth at the back.
+    for p in points {
+        let q = (*p - origin) / height;
+        let amount = allowance * smooth((0.56 - q.y) / 0.23);
+        p.x += amount * 0.35 * (q.x / 0.12).clamp(-1., 1.);
+        p.z += amount * (0.4 - 1.6 * smooth((0.08 - q.z) / 0.18));
+    }
+}
+
 pub(super) fn fit(
     env: &Envelope,
     profile: &Profile,
@@ -276,6 +319,9 @@ pub(super) fn fit(
         stop,
     )?;
     contour::strain::resolve(&profile.body, mesh, &mut source, stop)?;
+    let origin = DVec3::new(env.centre.x, env.floor, env.centre.y);
+    let calf = env.section(env.floor + env.height * 0.21).0[3 * SIDES / 4];
+    walking_room(&mut source, origin, env.height, calf);
     Ok(Some(source))
 }
 
@@ -353,6 +399,49 @@ mod tests {
             let ray = map.map(end + axis * 0.03) - wrist;
             assert!((ray.length() - 0.045).abs() < 1e-10);
             assert!(ray.dot(wrist - elbow).abs() < 1e-10);
+        }
+    }
+    #[test]
+    fn only_a_close_continuous_hem_needs_calf_room() {
+        let origin = DVec3::new(0.13, -0.21, 0.17);
+        let height = 1.65;
+        let points = |depth: f64| {
+            let mut panel = Vec::new();
+            for y in [0.09, 0.14, 0.2, 0.57] {
+                for x in [-0.08, -0.07, -0.06, 0., 0.06, 0.07, 0.08] {
+                    for z in [-depth, 0.08] {
+                        panel.push(origin + height * DVec3::new(x, y, z));
+                    }
+                }
+            }
+            panel
+        };
+        let narrow = points(0.039);
+        let mut eased = narrow.clone();
+        let calf = 0.036 * height;
+        walking_room(&mut eased, origin, height, calf);
+        assert!(eased[0].z < narrow[0].z - 0.02);
+        assert!(eased[1].z > narrow[1].z);
+        assert_eq!(&eased[42..], &narrow[42..]);
+        assert!(
+            eased
+                .iter()
+                .zip(&narrow)
+                .all(|(p, q)| p.y == q.y && p.distance(*q) < height * 0.03)
+        );
+        let mut split = narrow.clone();
+        split.retain(|p| p.x != origin.x);
+        let short = narrow[14..].to_vec();
+        for (mut panel, radius) in [
+            (split, calf),
+            (short, calf),
+            (points(0.09), calf),
+            (points(0.04999), calf),
+            (narrow, f64::NAN),
+        ] {
+            let before = panel.clone();
+            walking_room(&mut panel, origin, height, radius);
+            assert_eq!(panel, before);
         }
     }
 }
