@@ -224,6 +224,71 @@ pub(super) fn register(
     Ok(Some((points, pull)))
 }
 
+// The full-body preset spans the ankles by default. A knee-length skirt
+// with long sleeves can have a similar silhouette, but scaling it to the
+// ankles takes both cuffs far beyond the hands. Never infer a different
+// length from a custom zone range, pose, or direction.
+fn default_length(pattern: Pattern) -> bool {
+    pattern.cut == super::Cut::Outfit
+        && pattern.turns == 0
+        && pattern.low == 0.052
+        && pattern.high == 0.879
+        && pattern.cuff == 0.58
+        && pattern.straighten == 0.
+        && pattern.pose.is_none()
+        && !pattern.skip_correction
+        && !pattern.sleeve_weights
+}
+
+fn short_skirt(points: &[DVec3]) -> bool {
+    let Some((a, b)) = bounds(points.iter().copied()) else {
+        return false;
+    };
+    let size = b - a;
+    if !(1.0..1.35).contains(&(size.x / size.y)) || !(0.18..0.4).contains(&(size.z / size.y)) {
+        return false;
+    }
+    // Both front and back must cover the midline throughout the lower
+    // quarter. A single inseam or touching trouser cuffs are insufficient.
+    let origin = ((a + b) * 0.5).with_y(a.y);
+    let mut bands = [(f64::INFINITY, f64::NEG_INFINITY); 3];
+    for &p in points {
+        let q = (p - origin) / size.y;
+        if let Some((lo, hi)) = bands.get_mut((q.y / 0.09) as usize) {
+            if q.x.abs() > 0.26 {
+                return false;
+            }
+            if q.x.abs() < 0.01 {
+                *lo = lo.min(q.z);
+                *hi = hi.max(q.z);
+            }
+        }
+    }
+    bands.iter().all(|(lo, hi)| hi - lo > 0.13)
+}
+
+#[derive(Default, Clone, Copy)]
+struct OutfitScore {
+    far: usize,
+    cost: f64,
+    cuffs: [usize; 2],
+    torso_cost: f64,
+    torso_count: usize,
+}
+
+impl OutfitScore {
+    fn overextended(self) -> bool {
+        self.cuffs.iter().all(|&n| n >= 3) && self.cuffs.iter().sum::<usize>() * 2 >= self.far
+    }
+
+    fn resolves(self, previous: Self) -> bool {
+        self.far == 0
+            && self.cost < 0.6 * previous.cost
+            && self.torso_count >= 16
+            && self.torso_cost < 0.065_f64.powi(2) * self.torso_count as f64
+    }
+}
+
 // In a one-piece outfit the cuffs, skirt and shoulder pads can all be
 // equally wide. If the first pass leaves whole areas outside the bind
 // radius, compare the other vertical orientation against this wearer.
@@ -239,9 +304,11 @@ pub(super) fn register_outfit(
         return Ok(first);
     }
     let skin = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
-    let score = |vertices: &[DVec3]| -> Result<(usize, f64)> {
-        let mut far = 0;
-        let mut cost = 0.;
+    let (ground, top) = bounds(profile.body.positions.iter().copied())
+        .ok_or_else(|| super::invalid("Check the character."))?;
+    let height = top.y - ground.y;
+    let score = |vertices: &[DVec3]| -> Result<OutfitScore> {
+        let mut score = OutfitScore::default();
         for (i, &p) in vertices
             .iter()
             .step_by(vertices.len().div_ceil(3072).max(1))
@@ -251,17 +318,26 @@ pub(super) fn register_outfit(
                 ad_geometry::check(stop).map_err(author::failure)?;
             }
             let d = skin.nearest(p).distance;
-            far += usize::from(d > 0.25);
-            cost += d.min(0.5).powi(2);
+            score.far += usize::from(d > 0.25);
+            score.cost += d.min(0.5).powi(2);
+            let y = (p.y - ground.y) / height;
+            if d > 0.30 && p.x.abs() > 0.32 * height && (0.30..0.65).contains(&y) {
+                score.cuffs[usize::from(p.x > 0.)] += 1;
+            }
+            if p.x.abs() < 0.10 * height && (0.56..0.78).contains(&y) {
+                score.torso_cost += d * d;
+                score.torso_count += 1;
+            }
         }
-        Ok((far, cost))
+        Ok(score)
     };
-    let (far, cost) = score(&first)?;
-    if far == 0 {
+    let initial = score(&first)?;
+    if initial.far == 0 {
         return Ok(first);
     }
     let mut best = first;
-    let mut merit = (far, cost);
+    let mut merit = initial;
+    let mut direction = 0;
     let mut work = mesh.clone();
     let (a, b) = bounds(mesh.positions.iter().copied()).unwrap();
     let span = b - a;
@@ -269,10 +345,7 @@ pub(super) fn register_outfit(
     // Only reconsider the up axis if the first fit has clear outliers and
     // the original Y direction looks more like depth than height.
     let flat = span.y * 1.32 < span.z && span.z > span.x * 0.62;
-    for quarter in [2, 1, 3] {
-        if quarter != 2 && !flat {
-            break;
-        }
+    let rotate = |work: &mut Mesh, quarter| -> Result<()> {
         for (i, (dst, &p)) in work.positions.iter_mut().zip(&mesh.positions).enumerate() {
             if i % 4096 == 0 {
                 ad_geometry::check(stop).map_err(author::failure)?;
@@ -283,11 +356,41 @@ pub(super) fn register_outfit(
                 _ => DVec3::new(p.x, p.z, -p.y),
             };
         }
+        Ok(())
+    };
+    for quarter in [2, 1, 3] {
+        if quarter != 2 && !flat {
+            break;
+        }
+        rotate(&mut work, quarter)?;
         let other = outfit(profile, &work, pattern, stop)?;
-        let (new_far, new_cost) = score(&other)?;
-        if new_far < far && new_cost < 0.85 * cost && (new_far, new_cost) < merit {
+        let next = score(&other)?;
+        if next.far < initial.far
+            && next.cost < 0.85 * initial.cost
+            && (next.far, next.cost) < (merit.far, merit.cost)
+        {
             best = other;
-            merit = (new_far, new_cost);
+            merit = next;
+            direction = quarter;
+        }
+    }
+    if default_length(pattern) && merit.overextended() {
+        let source = if direction == 0 {
+            mesh
+        } else {
+            rotate(&mut work, direction)?;
+            &work
+        };
+        if short_skirt(&source.positions) {
+            let knee = Pattern {
+                low: 0.29,
+                high: 0.85,
+                ..pattern
+            };
+            let shorter = outfit(profile, source, knee, stop)?;
+            if score(&shorter)?.resolves(merit) {
+                return Ok(shorter);
+            }
         }
     }
     Ok(best)
@@ -598,4 +701,107 @@ fn hanging(
         *p = core;
     }
     Ok(Some(aligned))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_default_full_body_fit_can_choose_a_shorter_hem() {
+        let automatic = Pattern {
+            cut: super::super::Cut::Outfit,
+            low: 0.052,
+            high: 0.879,
+            cuff: 0.58,
+            match_rise: false,
+            turns: 0,
+            straighten: 0.,
+            pose: None,
+            sleeve_weights: false,
+            skip_correction: false,
+        };
+        assert!(default_length(automatic));
+        for manual in [
+            Pattern {
+                low: 0.07,
+                ..automatic
+            },
+            Pattern {
+                high: 0.87,
+                ..automatic
+            },
+            Pattern {
+                cuff: 0.677,
+                ..automatic
+            },
+            Pattern {
+                turns: 4,
+                ..automatic
+            },
+            Pattern {
+                straighten: 1.,
+                ..automatic
+            },
+            Pattern {
+                skip_correction: true,
+                ..automatic
+            },
+        ] {
+            assert!(!default_length(manual));
+        }
+    }
+
+    #[test]
+    fn an_inseam_or_an_ankle_length_outfit_is_not_a_short_skirt() {
+        let mut points = vec![
+            DVec3::Y,
+            DVec3::new(-0.56, 0.48, 0.),
+            DVec3::new(0.56, 0.48, 0.),
+        ];
+        for y in [0., 0.13, 0.22] {
+            for x in [-0.19, 0., 0.19] {
+                for z in [-0.11, 0.11] {
+                    points.push(DVec3::new(x, y, z));
+                }
+            }
+        }
+        assert!(short_skirt(&points));
+        points[0].y = 1.5;
+        assert!(!short_skirt(&points));
+        points[0].y = 1.;
+        for p in &mut points {
+            if p.x == 0. && p.y < 0.2 {
+                p.x = p.z.signum() * 0.035;
+            }
+        }
+        assert!(!short_skirt(&points));
+    }
+
+    #[test]
+    fn shorter_fit_must_recover_both_cuffs_without_losing_the_torso() {
+        let mut original = OutfitScore {
+            far: 20,
+            cuffs: [18, 0],
+            cost: 5.,
+            ..Default::default()
+        };
+        assert!(!original.overextended());
+        original.cuffs = [9, 9];
+        assert!(original.overextended());
+        let mut trial = OutfitScore {
+            torso_count: 100,
+            torso_cost: 0.05,
+            cost: 3.9,
+            ..Default::default()
+        };
+        assert!(!trial.resolves(original));
+        trial.cost = 1.4;
+        assert!(trial.resolves(original));
+        trial.torso_cost = 0.6;
+        assert!(!trial.resolves(original));
+        trial.torso_cost = 0.05;
+        trial.far = 1;
+        assert!(!trial.resolves(original));
+    }
 }
