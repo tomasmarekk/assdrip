@@ -256,6 +256,30 @@ function FrameCounter({
   );
 }
 
+export function FrameRate({
+  time,
+  clip,
+  labels = false,
+}: {
+  time: Time;
+  clip: Clip;
+  labels?: boolean;
+}) {
+  const source = clip.fps.toFixed(0) + " fps";
+  const rate = time.playing ? time.rate : 0;
+  const live = rate ? rate + " fps" : "…";
+  return (
+    <small
+      data-fps={rate}
+      title={time.playing ? "Live preview · Clip " + source : "Clip frame rate"}
+    >
+      {time.playing
+        ? (labels ? "Preview " : "") + live
+        : (labels ? "Clip " : "") + source}
+    </small>
+  );
+}
+
 export function Timeline({
   view,
   clip,
@@ -397,16 +421,7 @@ export function Timeline({
           >
             {speed}×<ChevronDown />
           </Button>
-          <small
-            data-fps={time.playing ? time.rate : 0}
-            title={
-              time.playing && time.rate
-                ? time.rate + " FPS · Live preview"
-                : "Clip frame rate"
-            }
-          >
-            {clip.fps.toFixed(0) + " fps"}
-          </small>
+          <FrameRate time={time} clip={clip} />
         </>
       )}
     </footer>

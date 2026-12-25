@@ -23,6 +23,7 @@ export function Amount({
   hint,
   disabled,
   commit,
+  preview,
 }: {
   label: string;
   value: number;
@@ -30,6 +31,7 @@ export function Amount({
   hint: string;
   disabled: boolean;
   commit: (n: number) => void;
+  preview?: (n?: number) => void;
 }) {
   const [draft, setDraft] = useState<number>();
   const unit = max === 12 ? " mm" : "%";
@@ -50,9 +52,13 @@ export function Amount({
         aria-label={label}
         isDisabled={disabled}
         value={draft ?? value}
-        onChange={(v) => setDraft(Number(v))}
+        onChange={(v) => {
+          setDraft(Number(v));
+          preview?.(Number(v));
+        }}
         onChangeEnd={(v) => {
           setDraft(undefined);
+          preview?.();
           if (Number(v) !== value) commit(Number(v));
         }}
       />

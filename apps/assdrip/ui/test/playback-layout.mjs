@@ -38,6 +38,18 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
   page = await open(base);
   await timeline("Play").click();
   await side("Pause").waitFor();
+  const status = page.locator(".playbackStatus [data-fps]");
+  await page.waitForFunction(
+    () =>
+      Number(
+        document.querySelector(".playbackStatus [data-fps]")?.dataset.fps,
+      ) > 0,
+  );
+  assert.match(await status.textContent(), /^Preview [1-9]\d* fps$/);
+  assert.equal(
+    await status.getAttribute("title"),
+    "Live preview · Clip 30 fps",
+  );
   await state("14.07", {
     ".playbackStatus": [153, 32],
     ".panelAction": [197, 56],
@@ -46,6 +58,9 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
     ".playbackKeys": [377, 22],
   });
   await side("Pause").click();
+  await side("Play").waitFor();
+  assert.equal(await status.textContent(), "Clip 30 fps");
+  assert.equal(await status.getAttribute("data-fps"), "0");
   const field = page.locator(".playbackControls input[inputmode=numeric]");
   await field.fill("28");
   await field.press("Enter");
@@ -134,6 +149,14 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
     ),
   );
   await settings.getByText("Tune movement").click();
+  const sample = settings.getByRole("figure", { name: "Test strip response" });
+  await sample.waitFor();
+  const response = sample.locator("polyline");
+  const silk = await response.getAttribute("points");
+  assert(silk && !/NaN|Infinity/.test(silk));
+  assert.match(await sample.locator("output").innerText(), /mm peak/);
+  await sample.scrollIntoViewIfNeeded();
+  await capture("fabric-response");
   const damping = settings.getByRole("slider", { name: "Damping" });
   await settings
     .locator(".py-select-trigger")
@@ -156,6 +179,14 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
     inertia: 96,
   });
   assert.equal(Number(await damping.inputValue()), 23);
+  await page.waitForFunction(
+    (prior) =>
+      document
+        .querySelector(".playbackControls .fabricSwatch polyline")
+        ?.getAttribute("points") !== prior,
+    silk,
+  );
+  assert.notEqual(await response.getAttribute("points"), silk);
   const restore = settings.getByRole("button", {
     name: "Restore cotton response",
   });
@@ -165,6 +196,7 @@ export async function checkPlaybackScreens({ open, button, measure, capture }) {
     .filter({ hasText: /Cotton/ })
     .waitFor();
   assert(await restore.isDisabled());
+  assert.notEqual(await response.getAttribute("points"), silk);
   assert.equal(Number(await damping.inputValue()), 50);
   const reset = await page.evaluate(() =>
     window.actions.filter((a) => a.type === "setFabricResponse").at(-1),

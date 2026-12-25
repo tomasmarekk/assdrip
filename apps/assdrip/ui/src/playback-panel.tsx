@@ -16,7 +16,7 @@ import type { Viewport } from "./viewport";
 import { Amount } from "./layering";
 import { FabricSettings } from "./fabric-settings";
 import { PanelAction, PanelHeading } from "./panels";
-import { Tool } from "./controls";
+import { FrameRate, Tool } from "./controls";
 import { Property } from "./wardrobe-dialogs";
 import { clipFrame } from "./session";
 
@@ -154,7 +154,7 @@ export function PlaybackPanel({
             <Badge tone={time.playing ? "success" : "neutral"}>
               {time.playing ? "Playing" : "Paused"}
             </Badge>
-            <small>{clip.fps.toFixed(0)} fps</small>
+            <FrameRate time={time} clip={clip} labels />
           </div>
         )}
         {time.playing && layer && fabric ? (
