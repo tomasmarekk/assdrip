@@ -91,6 +91,15 @@ impl Quality {
             && candidate.farthest < 0.2
     }
 
+    fn accepts_shoulders(&self, q: &Self, before: usize, after: usize) -> bool {
+        after <= before
+            && q.inside <= self.inside
+            && q.rms <= self.rms + 0.005
+            && q.farthest < 0.16
+            && ((q.stretch < self.stretch * 0.9)
+                || (q.stretch < 2. && (after < before || q.rms < self.rms * 0.78)))
+    }
+
     fn accepts(&self, candidate: &Self, current_hits: usize, candidate_hits: usize) -> bool {
         if candidate.farthest > 0.25 || candidate.rms > 0.080 {
             return false;
@@ -135,10 +144,30 @@ fn unsupported(
     Ok(matches!(transfer, Err(ad_geometry::Failure::Unassigned(_))))
 }
 
+// In a rest-pose export, the shoulders can lie high above the ground
+// along X. Then the longest axis runs from cuff to cuff, not hem to neck.
+fn raised_sleeves(lo: DVec3, hi: DVec3) -> Option<DMat3> {
+    let mid = (lo + hi) * 0.5;
+    let d = hi - lo;
+    if lo.x > d.max_element() * 0.55
+        && mid.x < 6. * d.x
+        && mid.y.abs().max(mid.z.abs()) < 0.18 * d.z
+        && d.z > d.y * 1.35
+        && d.x > d.y
+        && lo.z < 0.
+        && hi.z > 0.
+    {
+        return Some(DMat3::from_cols(DVec3::Y, DVec3::Z, DVec3::X));
+    }
+    raised_top(lo, hi)
+}
+
 // Keep the torso independent of the distance from shoulder to cuff.
 // For close cuts, a small contact field can separate the two sides of
 // an underarm fold that the broader torso field moved together.
 fn sleeve_trial(
+    grade: arms::Grade,
+    ease_fold: bool,
     pattern: Pattern,
     profile: &Profile,
     mesh: &Mesh,
@@ -151,7 +180,11 @@ fn sleeve_trial(
         .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
             (a.min(p), b.max(p))
         });
-    let up = orient(Cut::Sleeves, a, b, &mesh.positions);
+    let up = if grade == arms::Grade::Shoulders {
+        raised_sleeves(a, b).unwrap_or_else(|| orient(Cut::Sleeves, a, b, &mesh.positions))
+    } else {
+        orient(Cut::Sleeves, a, b, &mesh.positions)
+    };
     let span = (up * (b - a)).abs();
     let turn_count = u8::from(span.z > span.x * 1.35);
     let oriented = (up != DMat3::IDENTITY || turn_count != 0).then(|| {
@@ -165,12 +198,16 @@ fn sleeve_trial(
         profile,
         oriented.as_ref().unwrap_or(mesh),
         pattern,
-        true,
+        grade,
         stop,
     )?
     else {
         return Ok(None);
     };
+    // On a stretched, close-fitting shirt a shoulder roll closes the
+    // fold between arm and chest. Give that fold its full movement
+    // allowance. Leave room inside the next layer on relaxed cuts.
+    let gap = if ease_fold { gap.max(0.007) } else { gap };
     contour::strain::limit(mesh, &mut points, stop)?;
     contour::conform(
         profile,
@@ -185,6 +222,17 @@ fn sleeve_trial(
         },
         stop,
     )?;
+    if ease_fold {
+        let (lo, hi) = profile
+            .body
+            .positions
+            .iter()
+            .map(|q| q.y)
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), y| {
+                (a.min(y), b.max(y))
+            });
+        contour::ease_sleeves(profile, &mut points, hi - lo, 0.016, stop)?;
+    }
     contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
     contour::refine_accessory(profile, mesh, &mut points, 0.018, stop)?;
     contour::strain::resolve(&profile.body, mesh, &mut points, stop)?;
@@ -275,9 +323,6 @@ pub(super) fn compare(
 ) -> Result<()> {
     let skin = Surface::build(&profile.body, stop).map_err(author::failure)?;
     let mut current = Quality::measure(&skin, mesh, points, stop)?;
-    if pattern.cut != Cut::Upper && !current.needs_alternative() {
-        return Ok(());
-    }
     // Keep an elevated top in its detected frame. Re-inferring the up axis
     // as if a halter were an entire outfit swaps its neck with an armhole.
     let oriented = if pattern.cut == Cut::Upper {
@@ -319,26 +364,75 @@ pub(super) fn compare(
         }
         ad_geometry::check(stop).map_err(author::failure)?;
     }
-    if !current.needs_alternative() {
-        return Ok(());
+    if current.needs_alternative() {
+        let initial = if oriented.is_some() {
+            Pattern {
+                turns: 4,
+                ..pattern
+            }
+        } else {
+            pattern
+        };
+        recover(
+            initial,
+            profile,
+            oriented.as_ref().unwrap_or(mesh),
+            gap,
+            points,
+            (&skin, &current),
+            stop,
+        )?;
+        if pattern.cut == Cut::Sleeves {
+            current = Quality::measure(&skin, mesh, points, stop)?;
+        }
     }
+    // Compare with the accepted drape, including any previous recovery.
+    // In particular a clean jacket must stay clean after refitting the shirt.
+    if pattern.cut == Cut::Sleeves
+        && (current.rms > 0.020 || current.stretch > 2. || current.inside != 0)
+    {
+        let snug = current.stretch > 2. && current.rms < 0.018;
+        if let Ok(Some(trial)) = sleeve_trial(
+            arms::Grade::Shoulders,
+            snug,
+            pattern,
+            profile,
+            mesh,
+            gap,
+            stop,
+        ) {
+            let q = Quality::measure(&skin, mesh, &trial, stop)?;
+            let mut scan = skin.track_crossings(mesh);
+            let before = scan(points, stop).map_err(author::failure)?.len();
+            let after = scan(&trial, stop).map_err(author::failure)?.len();
+            if current.accepts_shoulders(&q, before, after) {
+                *points = trial;
+            }
+        }
+        ad_geometry::check(stop).map_err(author::failure)?;
+    }
+    Ok(())
+}
+
+fn recover(
+    pattern: Pattern,
+    profile: &Profile,
+    mesh: &Mesh,
+    gap: f64,
+    points: &mut Vec<DVec3>,
+    (skin, current): (&Surface, &Quality),
+    stop: &AtomicBool,
+) -> Result<()> {
     let shoulders = Pattern {
         cut: Cut::Outfit,
-        turns: if oriented.is_some() { 4 } else { pattern.turns },
         ..pattern
     };
     // The alternate registration is optional. Do not lose a valid fit if
     // it lacks arm landmarks. Always propagate cancellation.
-    let Ok(other) = shoulders.preview(
-        profile,
-        oriented.as_ref().unwrap_or(mesh),
-        gap,
-        &Default::default(),
-        stop,
-    ) else {
+    let Ok(other) = shoulders.preview(profile, mesh, gap, &Default::default(), stop) else {
         return ad_geometry::check(stop).map_err(author::failure);
     };
-    let trial = Quality::measure(&skin, mesh, &other, stop)?;
+    let trial = Quality::measure(skin, mesh, &other, stop)?;
     let mut scan = skin.track_crossings(mesh);
     let hits = scan(points, stop).map_err(author::failure)?.len();
     let new_hits = scan(&other, stop).map_err(author::failure)?.len();
@@ -355,10 +449,18 @@ pub(super) fn compare(
         *points = other;
     } else if pattern.cut == Cut::Sleeves && current.stretch > 3. && hits > 0 {
         drop(other);
-        let Ok(Some(sleeve)) = sleeve_trial(pattern, profile, mesh, gap, stop) else {
+        let Ok(Some(sleeve)) = sleeve_trial(
+            arms::Grade::Extended,
+            false,
+            pattern,
+            profile,
+            mesh,
+            gap,
+            stop,
+        ) else {
             return ad_geometry::check(stop).map_err(author::failure);
         };
-        let shape = Quality::measure(&skin, mesh, &sleeve, stop)?;
+        let shape = Quality::measure(skin, mesh, &sleeve, stop)?;
         let crossings = scan(&sleeve, stop).map_err(author::failure)?.len();
         if current.improves_sleeves(&shape, hits, crossings) {
             *points = sleeve;
@@ -370,6 +472,63 @@ pub(super) fn compare(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raised_x_up_shirt_uses_the_cuff_span_as_width() {
+        let lo = DVec3::new(1.02, -0.13, -0.42);
+        let hi = DVec3::new(1.64, 0.15, 0.42);
+        for scale in [0.01, 1., 100.] {
+            let up = raised_sleeves(lo * scale, hi * scale).unwrap();
+            assert_eq!(up * DVec3::X, DVec3::Y);
+            assert_eq!(up * DVec3::Z, DVec3::X);
+            assert_eq!(up.determinant(), 1.);
+        }
+        let shift = DVec3::X * 1.33;
+        assert!(raised_sleeves(lo - shift, hi - shift).is_none());
+        assert!(raised_sleeves(lo + DVec3::Z, hi + DVec3::Z).is_none());
+    }
+
+    #[test]
+    fn shoulder_fit_must_retain_clearance_and_improve_the_accepted_drape() {
+        let current = Quality {
+            stretch: 1.45,
+            rms: 0.023,
+            farthest: 0.094,
+            inside: 0,
+        };
+        let candidate = Quality {
+            stretch: 1.74,
+            rms: 0.009,
+            farthest: 0.041,
+            inside: 0,
+        };
+        assert!(current.accepts_shoulders(&candidate, 0, 0));
+        assert!(!current.accepts_shoulders(&candidate, 28, 29));
+        assert!(!current.accepts_shoulders(
+            &Quality {
+                inside: 1,
+                ..candidate
+            },
+            4,
+            0
+        ));
+        assert!(!current.accepts_shoulders(
+            &Quality {
+                stretch: 2.6,
+                ..candidate
+            },
+            0,
+            0
+        ));
+        assert!(!current.accepts_shoulders(
+            &Quality {
+                rms: 0.021,
+                ..candidate
+            },
+            0,
+            0
+        ));
+    }
 
     #[test]
     fn narrow_ties_below_a_crop_top_stay_behind_the_torso() {

@@ -915,7 +915,7 @@ fn rear_fold(point: DVec3, shoulder: DVec3, height: f64) -> DVec3 {
     DVec3::new(0., -0.0045, -0.005) * (height * rear * envelope)
 }
 
-fn ease_sleeves(
+pub(super) fn ease_sleeves(
     profile: &Profile,
     points: &mut [DVec3],
     height: f64,

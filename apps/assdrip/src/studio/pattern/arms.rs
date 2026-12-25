@@ -28,18 +28,19 @@ struct Tube {
 }
 
 impl Tube {
-    fn measure(points: &[DVec3], sign: f64) -> Option<Self> {
+    fn measure(points: &[DVec3], sign: f64, compact: bool) -> Option<Self> {
         let arm = || {
             points
                 .iter()
                 .filter(|p| p.x * sign > 0.)
                 .map(|p| p.with_x(p.x.abs()))
         };
-        let z = middle(arm().filter(|p| (p.x - 0.38).abs() < 0.05 && p.y > -0.34))?.z;
+        let half_band = if compact { 0.11 } else { 0.05 };
+        let z = middle(arm().filter(|p| (p.x - 0.38).abs() < half_band && p.y > -0.34))?.z;
         let shoulder = DVec3::new(0.365, -0.18, z);
         let end = middle(arm().filter(|p| p.x > 0.82))?;
         let along = (end - shoulder).with_z(0.).try_normalize()?;
-        let outer = || arm().filter(|p| p.x > 0.59);
+        let outer = || arm().filter(|p| p.x > if compact { 0.81 } else { 0.59 });
         let reach = outer()
             .map(|p| (p - shoulder).dot(along))
             .reduce(f64::max)?;
@@ -53,9 +54,13 @@ impl Tube {
             return None;
         }
         let direction = delta / length;
-        let center = middle(arm().filter(|p| {
-            p.x > 0.52 && ((p - shoulder).dot(direction) - length * 0.53).abs() < 0.06
-        }))? - shoulder;
+        let center = if compact {
+            shoulder + delta * 0.53
+        } else {
+            middle(arm().filter(|p| {
+                p.x > 0.52 && ((p - shoulder).dot(direction) - length * 0.53).abs() < 0.06
+            }))?
+        } - shoulder;
         let bow = center - direction * center.dot(direction);
         Some(Self {
             shoulder,
@@ -123,11 +128,18 @@ fn joints(profile: &Profile, sign: f64) -> Option<[DVec3; 3]> {
     Some([joint("upperarm")?, joint("lowerarm")?, joint("hand")?])
 }
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Grade {
+    Standard,
+    Extended,
+    Shoulders,
+}
+
 pub(super) fn register(
     profile: &Profile,
     mesh: &Mesh,
     pattern: Pattern,
-    extended_only: bool,
+    grade: Grade,
     stop: &AtomicBool,
 ) -> Result<Option<(Vec<DVec3>, f64)>> {
     let Some((lo, hi)) = bounds(mesh.positions.iter().copied()) else {
@@ -135,7 +147,13 @@ pub(super) fn register(
     };
     let size = hi - lo;
     let half = size.x * 0.5;
-    if half < 1e-8 || size.y > half * 2.18 || size.z > half * 1.1 {
+    let fit_shoulder = grade == Grade::Shoulders;
+    let (length, depth) = if fit_shoulder {
+        (2.65, 1.31)
+    } else {
+        (2.18, 1.10)
+    };
+    if half < 1e-8 || size.y > half * length || size.z > half * depth {
         return Ok(None);
     }
     let mut origin = (lo + hi) * 0.5;
@@ -154,7 +172,13 @@ pub(super) fn register(
     // the arm tubes as a second drape only if the first one needs repair.
     let hood = (hi.y - origin.y) / half > 0.42;
     let extended = (0.52..0.70).contains(&(size.z / half)) && size.y > half * 1.08 && !hood;
-    if extended != extended_only || (!hood && size.y > half * 1.95) {
+    if (!fit_shoulder && !hood && size.y > half * 1.95)
+        || match grade {
+            Grade::Standard => extended,
+            Grade::Extended => !extended,
+            Grade::Shoulders => hood || size.y < half * 1.08,
+        }
+    {
         return Ok(None);
     }
     let mut points = mesh
@@ -163,8 +187,19 @@ pub(super) fn register(
         .map(|&p| (p - origin) / half)
         .collect::<Vec<_>>();
     ad_geometry::check(stop).map_err(author::failure)?;
-    let measure = |side| Some((Tube::measure(&points, side)?, joints(profile, side)?));
-    let (Some((a, left)), Some((b, right))) = (measure(-1.), measure(1.)) else {
+    // A broad hem can contaminate the cuff band on a close-cut shirt.
+    // Retry both sides together using only the two outer tips.
+    let tubes = |compact| {
+        Some([
+            Tube::measure(&points, -1., compact)?,
+            Tube::measure(&points, 1., compact)?,
+        ])
+    };
+    let Some([a, b]) = tubes(false).or_else(|| if fit_shoulder { tubes(true) } else { None })
+    else {
+        return Ok(None);
+    };
+    let (Some(left), Some(right)) = (joints(profile, -1.), joints(profile, 1.)) else {
         return Ok(None);
     };
     if (a.length - b.length).abs() > 0.24 {
@@ -186,16 +221,45 @@ pub(super) fn register(
     } else {
         scale
     };
-    let (Some(left), Some(right)) = (
+    let hem = (origin.y - lo.y) / half;
+    let short = if fit_shoulder && size.z > half * 0.78 {
+        let rib = points
+            .iter()
+            .filter(|p| (-0.88 * hem..-0.64 * hem).contains(&p.y))
+            .map(|p| p.x.abs())
+            .fold(0., f64::max);
+        ramp(0.48, 0.61, rib) * ramp(0.96, 0.74, rib)
+    } else {
+        0.
+    };
+    let joints = [left, right];
+    let (Some(mut left), Some(mut right)) = (
         Arm::new(a, left, reach_scale, height, pattern.cuff),
         Arm::new(b, right, reach_scale, height, pattern.cuff),
     ) else {
         return Ok(None);
     };
+    // On cap sleeves the torso occupies most of the cuff span. Keep
+    // the first section of the sleeve above the elbow.
+    for (arm, joints) in [&mut left, &mut right].into_iter().zip(joints) {
+        arm.span = arm.span.lerp((joints[1] - joints[0]) * 0.64, short);
+    }
+    // Cuff reach is already fixed. A loose torso scaled by a short
+    // sleeve can put the side seam all the way against the elbow.
+    let scale = if grade == Grade::Shoulders {
+        let span = left.root.x + right.root.x;
+        // Account for clearance at the shoulder caps when mapping from
+        // the surface of the sleeve to the two shoulder joint centres.
+        let width = left.tube.shoulder.x + right.tube.shoulder.x + 0.06;
+        ((span / width).clamp(scale * 0.70, scale)) * (1. - 0.21 * short)
+    } else {
+        scale
+    };
     let shoulders = (left.root + right.root) * 0.5;
     let shoulder_z = (left.tube.shoulder.z + right.tube.shoulder.z) * 0.5;
     let high = bottom.y + height * (pattern.high - 0.012);
     let pivot = DVec3::new(0., high, shoulders.z - shoulder_z * scale);
+    let extend = high - hem * scale - (bottom.y + pattern.low * height);
     for (index, p) in points.iter_mut().enumerate() {
         if index % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
@@ -205,6 +269,9 @@ pub(super) fn register(
         let q = p.with_x(p.x.abs());
         let mut core = pivot + q * scale;
 
+        if fit_shoulder {
+            core.y -= extend.clamp(0., 0.06 * height) * ramp(-0.54, -hem.min(1.40), q.y);
+        }
         core.x *= 1. + 0.08 * ramp(-0.65, -1.05, q.y);
         let diagonal = pattern.straighten.to_radians().tan()
             * (core.y - bottom.y - 0.706 * height)
@@ -223,6 +290,11 @@ pub(super) fn register(
     // full sleeve. Avoid collapsing loose fabric against the upper arm.
     let length = 0.5 * (left.tube.length + right.tube.length);
     let pull = 0.21 + 0.21 * ramp(1.16, 1.3, length) + 0.26 * ramp(1.32, 1.41, length);
+    let pull = if grade == Grade::Shoulders {
+        0.42
+    } else {
+        pull
+    };
     Ok(Some((points, pull)))
 }
 
