@@ -7,8 +7,36 @@ import {
   marker,
   metrics,
   mostCrossings,
+  referenceStatus,
   necklineView,
 } from "../src/findings.ts";
+
+test("weight transfer does not clear a partial fit or a missing contact check", () => {
+  const body = referenceStatus({ crossings: 186, moreOverlaps: false });
+  assert.equal(body.tone, "warning");
+  assert.match(body.label, /186 body crossings/);
+  assert.equal(referenceStatus({ crossings: 1 }).label, "1 body crossing");
+  assert.equal(
+    referenceStatus({ crossings: 0, moreOverlaps: null }).label,
+    "Partial check",
+  );
+  assert.equal(
+    referenceStatus({ crossings: 0, moreOverlaps: true }).label,
+    "More overlaps",
+  );
+  assert.equal(
+    referenceStatus({ crossings: 0, moreOverlaps: false }).next,
+    "Scan motion next",
+  );
+  for (const other of [
+    null,
+    undefined,
+    {},
+    { crossings: -1 },
+    { crossings: "0" },
+  ])
+    assert.equal(referenceStatus(other).tone, "neutral");
+});
 
 function fixture() {
   const g = new T.BufferGeometry();

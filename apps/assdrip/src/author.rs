@@ -842,6 +842,14 @@ pub(super) fn clearance(ease: Option<f64>, default: f64) -> Result<f64> {
     }
 }
 
+#[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FitCheck {
+    crossings: usize,
+    // None means the self-intersection budget was exceeded.
+    more_overlaps: Option<bool>,
+}
+
 /// All positioning gestures are a single draft. Do not change the accepted
 /// mesh or undo stack until both the fit and weight transfer have succeeded.
 pub(super) fn tailor(
@@ -850,7 +858,7 @@ pub(super) fn tailor(
     placement: ad_project::edit::Placement,
     settings: Tailoring,
     stop: &AtomicBool,
-) -> Result<String> {
+) -> Result<(String, Option<FitCheck>)> {
     let Tailoring {
         auto_range,
         placement_only,
@@ -891,6 +899,7 @@ pub(super) fn tailor(
     if placement_only && pattern.is_none() {
         return Err(Error::new("AD_FIT", "Choose a pattern for placement only."));
     }
+    let mut check = None;
     let (mesh, summary, review) = if let Some(pattern) = pattern {
         if dress
             || hem.is_some()
@@ -918,6 +927,10 @@ pub(super) fn tailor(
         };
         let summary = match inspect() {
             Ok((after, initial)) => {
+                check = Some(FitCheck {
+                    crossings: after.crossings,
+                    more_overlaps: Some(after.cloth_pairs > initial),
+                });
                 let lead = if after.crossings > 0 {
                     format!(
                         "Partial fit · {} body crossings. Check seams and closed openings before export.",
@@ -940,6 +953,10 @@ pub(super) fn tailor(
                 let crossed = Surface::build(&profile.body, stop)
                     .and_then(|surface| surface.crossed_faces_at(source, &points, stop))
                     .map_err(failure)?;
+                check = Some(FitCheck {
+                    crossings: crossed.len(),
+                    more_overlaps: None,
+                });
                 format!(
                     "Partial check · {} triangles cross the body. Too many overlapping faces to verify self-intersections. Inspect folds before export.",
                     crossed.len()
@@ -1064,7 +1081,7 @@ pub(super) fn tailor(
         None => hem.is_none(),
     };
     accept_placed(scene, mesh, from_source.then_some(placement), ease);
-    Ok(summary)
+    Ok((summary, check))
 }
 pub fn apply(
     scene: &mut Scene,
@@ -1465,7 +1482,7 @@ mod tests {
                 "cut": cut, "low": 0., "high": 0.9, "cuff": 0.58
             }))
             .unwrap();
-            tailor(
+            let (_, check) = tailor(
                 &mut scene,
                 0,
                 placement,
@@ -1482,6 +1499,23 @@ mod tests {
                 &AtomicBool::new(false),
             )?;
             let fitted = scene.garment().unwrap().clone();
+            let mut scanner = ad_geometry::contact::Scanner::new(
+                &profile.body,
+                &fitted,
+                0.003,
+                &AtomicBool::new(false),
+            )
+            .map_err(failure)?;
+            let measured = scanner
+                .measure(
+                    profile.body.positions.clone(),
+                    fitted.positions.clone(),
+                    &AtomicBool::new(false),
+                )
+                .map_err(failure)?;
+            let check = check.expect("manual fits report reference contacts");
+            assert_eq!(check.crossings, measured.crossings);
+            assert!(check.more_overlaps.is_some());
             if cut == "exact" {
                 assert_eq!(fitted.positions, placed);
             }

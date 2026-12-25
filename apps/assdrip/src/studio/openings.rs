@@ -607,7 +607,7 @@ pub(super) fn build(
         &mask,
         &scene.edit.as_ref().unwrap().draft.mesh,
     )?;
-    let message = author::tailor(
+    let (message, _) = author::tailor(
         &mut scene,
         0,
         request.placement,

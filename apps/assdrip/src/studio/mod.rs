@@ -1045,7 +1045,7 @@ impl Workspace {
                 } else {
                     "Fitting fabric and binding to the skeleton"
                 });
-                message = author::tailor(
+                let (summary, check) = author::tailor(
                     &mut piece.scene,
                     revision,
                     placement,
@@ -1061,6 +1061,8 @@ impl Workspace {
                     },
                     stop,
                 )?;
+                message = summary;
+                result = json!(check);
                 w.dirty = true;
             }
             MoveLayer { id, down } => w.move_layer(&id, down)?,

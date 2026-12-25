@@ -57,6 +57,7 @@ import {
   type Action,
 } from "./api";
 import type { Time, Viewport } from "./viewport";
+import { referenceStatus } from "./findings";
 import { ScanPanel } from "./scan-panel";
 import { StackPanel, type StackStatus } from "./stack-panel";
 import { fittedStack } from "./stack-check";
@@ -449,6 +450,7 @@ export function Decimal({
 }
 export function Inspector({
   justFitted,
+  fitCheck,
   dismissFit,
   coverageChanged,
   adjust,
@@ -476,6 +478,7 @@ export function Inspector({
   clearFailure,
 }: {
   justFitted: boolean;
+  fitCheck?: unknown;
   dismissFit: () => void;
   coverageChanged: boolean;
   transferFailure?: string;
@@ -611,6 +614,7 @@ export function Inspector({
                 : " material slots")
         : "Outfit preview";
   const result = justFitted && tab === "Fit" && !menu;
+  const status = referenceStatus(fitCheck);
   const summary = tab === "Fit" || tab === "Materials" || tab === "Layers";
   const triangleCount = view?.detailCount(item.id) ?? item.faces;
   // Only offer the timeline shortcut where opening the brush is safe.
@@ -1116,9 +1120,9 @@ export function Inspector({
         {tab === "Fit" && (
           <>
             {result ? (
-              <div className="row fitStatus">
-                <Badge tone="success">Weights applied</Badge>
-                <small>Ready for motion</small>
+              <div className="row fitStatus" role="status">
+                <Badge tone={status.tone}>{status.label}</Badge>
+                <small>{status.next}</small>
               </div>
             ) : (
               <>

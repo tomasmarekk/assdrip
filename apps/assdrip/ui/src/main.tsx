@@ -2192,6 +2192,7 @@ function App() {
                 ) : item ? (
                   <Inspector
                     justFitted={item === fittedItem}
+                    fitCheck={item === fittedItem ? data?.result : undefined}
                     dismissFit={() => showFitResult(undefined)}
                     coverageChanged={changedMasks.has(item.id)}
                     key={item.id}

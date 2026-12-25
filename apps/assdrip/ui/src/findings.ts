@@ -2,6 +2,39 @@ import * as T from "three";
 import type { Report } from "./api";
 import type { Layer } from "./geometry";
 
+// Only the Tailor action returns this check. Weight transfer can succeed
+// even when the garment still cuts through the body in the reference pose.
+export function referenceStatus(check: unknown) {
+  const result = check as {
+    crossings?: number;
+    moreOverlaps?: boolean | null;
+  } | null;
+  const n = result?.crossings;
+  if (n === undefined || !Number.isSafeInteger(n) || n < 0)
+    return {
+      tone: "neutral",
+      label: "Weights applied",
+      next: "Check fit and motion",
+    } as const;
+  if (n > 0)
+    return {
+      tone: "warning",
+      label: `${n.toLocaleString("en")} body ${n === 1 ? "crossing" : "crossings"}`,
+      next: "Adjust the fit",
+    } as const;
+  if (result?.moreOverlaps !== false)
+    return {
+      tone: "warning",
+      label: result?.moreOverlaps ? "More overlaps" : "Partial check",
+      next: "Inspect folds",
+    } as const;
+  return {
+    tone: "success",
+    label: "Weights applied",
+    next: "Scan motion next",
+  } as const;
+}
+
 type Sample = Report["frames"][number];
 export type Issue = "contact" | "stretch" | "fold";
 export function mostCrossings(report: Report) {
