@@ -6,6 +6,7 @@ use glam::{DMat3, DVec2, DVec3};
 
 mod arms;
 mod retention;
+mod skirt;
 
 const STEPS: usize = 120;
 type Row = Vec<DVec2>;
@@ -155,6 +156,11 @@ fn waistcoat_axis(size: DVec3, center: DVec3, points: &[DVec3]) -> Option<DMat3>
 // or for two cuffs descending away from the shoulders. Use extents instead
 // of vertex counts so decorative seams do not choose the orientation.
 fn orient(cut: Cut, lo: DVec3, hi: DVec3, points: &[DVec3]) -> DMat3 {
+    if cut == Cut::Skirt
+        && let Some(axis) = skirt::upright(lo, hi, points)
+    {
+        return axis;
+    }
     let up = upright(cut, hi - lo);
     if up == DMat3::IDENTITY {
         if cut == Cut::Upper
