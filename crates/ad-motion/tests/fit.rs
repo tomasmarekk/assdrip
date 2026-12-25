@@ -324,9 +324,7 @@ fn trouser_rig() -> ad_domain::Skeleton {
     )
 }
 
-#[test]
-fn seam_stitches_straddling_the_centre_follow_both_thighs() {
-    let rig = trouser_rig();
+fn inner_thighs() -> Mesh {
     let mut body = plane([
         DVec3::new(0.003, 0.7, -0.1),
         DVec3::new(0.003, 0.7, 0.1),
@@ -350,6 +348,13 @@ fn seam_stitches_straddling_the_centre_follow_both_thighs() {
             })
             .collect(),
     };
+    body
+}
+
+#[test]
+fn seam_stitches_straddling_the_centre_follow_both_thighs() {
+    let rig = trouser_rig();
+    let body = inner_thighs();
     let seam = plane([
         DVec3::new(0.00005, 0.812, 0.),
         DVec3::new(-0.00005, 0.812, 0.),
@@ -393,6 +398,63 @@ fn seam_stitches_straddling_the_centre_follow_both_thighs() {
             weight: 1.
         }]
     );
+}
+
+#[test]
+fn automatic_inseam_softens_the_fold_where_a_stitch_leaves_the_saddle() {
+    use ad_motion::{Registration, transfer_automatic, transfer_trousers};
+    let rig = trouser_rig();
+    let body = inner_thighs();
+    let stop = AtomicBool::new(false);
+    let no_pins = Default::default();
+    let pins = [(2, [(BoneId(3), 1.)].into())].into();
+    for sign in [-1., 1.] {
+        // Three stitches one millimetre apart, crossing the old half-cell boundary.
+        let seam = plane([
+            DVec3::new(0.010 * sign, 0.812, 0.),
+            DVec3::new(0.011 * sign, 0.813, 0.),
+            DVec3::new(0.012 * sign, 0.812, 0.),
+        ]);
+        let bind = |auto, distance_m, pinned| {
+            let options = Options {
+                distance_m,
+                pinned,
+                lining: &[],
+                limit: 4,
+            };
+            if auto {
+                transfer_automatic(&body, &seam, options, Registration::Trousers(&rig), &stop)
+            } else {
+                transfer_trousers(&body, &rig, &seam, options, &stop)
+            }
+            .unwrap()
+            .skin
+        };
+        // Opposed 5 cm strides. The middle stitch should remain on the
+        // same side as its neighbours and close to their midpoint.
+        let fold = |skin: &Skin| {
+            let [a, b, c] = [0, 1, 2].map(|i| {
+                skin.at(VertexId(i))
+                    .unwrap()
+                    .iter()
+                    .map(|w| {
+                        let side = if w.bone == BoneId(0) { 1. } else { -1. };
+                        side * 0.05 * f64::from(w.weight)
+                    })
+                    .sum::<f64>()
+            });
+            assert!(a * sign > 0.025 && b * sign > 0.025 && c * sign > 0.025);
+            (b - (a + c) * 0.5).abs()
+        };
+        assert!(fold(&bind(false, 0.085, &no_pins)) > 0.002);
+        assert!(fold(&bind(true, 0.085, &no_pins)) < 0.0001);
+        for (distance, pinned) in [(0.085, &pins), (0.045, &no_pins)] {
+            let manual = bind(false, distance, pinned);
+            let auto = bind(true, distance, pinned);
+            assert_eq!(manual.influences, auto.influences);
+            assert_eq!(manual.offsets, auto.offsets);
+        }
+    }
 }
 
 #[test]

@@ -276,6 +276,7 @@ pub fn transfer_automatic(
 }
 
 struct Inseam {
+    stagger: bool,
     mid: glam::DVec3,
     width: f64,
     length: f64,
@@ -283,7 +284,7 @@ struct Inseam {
 }
 
 impl Inseam {
-    fn from_rig(rig: &ad_domain::Skeleton) -> Option<Self> {
+    fn from_rig(rig: &ad_domain::Skeleton, stagger: bool) -> Option<Self> {
         let joint = |name: &str| {
             rig.0
                 .iter()
@@ -296,6 +297,7 @@ impl Inseam {
         let width = (left.x - right.x).abs();
         let length = mid.y - (joint("calf_l")?.y + joint("calf_r")?.y) * 0.5;
         (width > 0.01 && length > 0.01).then_some(Self {
+            stagger,
             mid,
             width,
             length,
@@ -319,23 +321,40 @@ impl Inseam {
         let u = (p.x - self.mid.x) / (self.width * 0.32);
         let v = ((p.y - self.mid.y) / self.length + 0.22) / 0.205;
         let blend = ((1. - u * u - v * v) * 1.8).clamp(0., 1.);
-        let step = (0.11 * self.width).min(0.025);
+        let wide = (0.14 * self.width).min(0.025);
+        let stagger = self.stagger && distance >= 2. * wide;
+        let step = if stagger {
+            wide
+        } else {
+            (0.11 * self.width).min(0.025)
+        };
         if blend <= 0. || distance < 2. * step || (p.z - self.mid.z).abs() > self.length {
             return Ok(());
         }
         let mut field = Weights::new();
         let mut sum = 0.;
-        let q = (p - self.mid) / step;
-        for phase in 0..4 {
-            let shift = IVec3::new(1, phase & 1, phase >> 1);
-            let cell = q + shift.as_dvec3() * 0.5;
+        // A single transverse phase reaches the nearest thigh abruptly at
+        // half a cell. In an automatic transfer, stagger it by a quarter
+        // cell each way. Bias the query towards the wearer's own leg by up
+        // to a fifth of a cell so that the wider kernel follows the stride.
+        let mut q = (p - self.mid) / step;
+        let phases = if stagger {
+            q.x += 0.2 * q.x.clamp(-1., 1.);
+            8
+        } else {
+            4
+        };
+        for phase in 0..phases {
+            let x = if stagger { 1 + 2 * (phase / 4) } else { 2 };
+            let shift = IVec3::new(x, 2 * (phase & 1), phase & 2);
+            let cell = q + shift.as_dvec3() * 0.25;
             let base = cell.floor();
             let frac = cell - base;
             for k in 0..8 {
                 let corner = IVec3::new(k & 1, (k >> 1) & 1, k >> 2);
-                let node = (base.as_ivec3() + corner) * 2 - shift;
+                let node = (base.as_ivec3() + corner) * 4 - shift;
                 let weight = DVec3::ONE - (corner.as_dvec3() - frac).abs();
-                let basis = weight.x * weight.y * weight.z * 0.25;
+                let basis = weight.x * weight.y * weight.z / f64::from(phases);
                 if basis <= 0. {
                     continue;
                 }
@@ -343,7 +362,7 @@ impl Inseam {
                 let cached = match self.nodes.entry(node) {
                     Entry::Occupied(entry) => entry.into_mut(),
                     Entry::Vacant(entry) => {
-                        let hit = surface.nearest(self.mid + node.as_dvec3() * (0.5 * step));
+                        let hit = surface.nearest(self.mid + node.as_dvec3() * (0.25 * step));
                         entry.insert(if hit.ambiguous {
                             None
                         } else {
@@ -489,7 +508,9 @@ fn transfer_impl(
     let surface = Surface::build(body, stop)?;
     let registered = !matches!(registration, Registration::None);
     let mut seam = match registration {
-        Registration::Trousers(rig) if options.lining.is_empty() => Inseam::from_rig(rig),
+        Registration::Trousers(rig) if options.lining.is_empty() => {
+            Inseam::from_rig(rig, automatic && options.pinned.is_empty())
+        }
         _ => None,
     };
     let graph = Topology::build(garment);
