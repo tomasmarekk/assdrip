@@ -385,4 +385,46 @@ export async function checkPlacementScreens({
   await click("Open Unfreeze brush");
   await page.locator(".brushPanel").waitFor();
   assert.equal(await button("Unfreeze").getAttribute("aria-pressed"), "true");
+
+  const precise = {
+    translation_mm: [30.08153219981, -1029.123456789, 16.548234569],
+    degrees: [0, 90, 0],
+    scale: 1,
+  };
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Jacket", placement: precise }],
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  await click("Self-position");
+  await axis(0).waitFor();
+  assert.equal(await axis(0).inputValue(), "30.08153");
+  for (const [i, name] of ["X Side", "Y Height", "Z Depth"].entries()) {
+    assert.equal(
+      await axis(i).getAttribute("aria-label"),
+      name + " position in millimetres",
+    );
+    assert(
+      await axis(i).evaluate((el) => el.scrollWidth <= el.clientWidth + 1),
+    );
+  }
+  // Merely visiting a field must not round the pose or leave an undo step.
+  await axis(0).focus();
+  assert.equal(await axis(0).inputValue(), String(precise.translation_mm[0]));
+  await axis(0).press("Tab");
+  assert.equal(await axis(0).inputValue(), "30.08153");
+  await axis(1).press("Tab");
+  await axis(2).pressSequentially("-4,25");
+  await axis(2).press("Tab");
+  assert.equal(await axis(2).inputValue(), "-4.25");
+  await page.locator(".poseActions").getByText("Undo").click();
+  await click("Preview fit");
+  await page.waitForFunction(() => window.stub.preview?.placement);
+  assert.deepEqual(
+    await page.evaluate(() => window.stub.preview.placement.translation_mm),
+    precise.translation_mm,
+  );
 }

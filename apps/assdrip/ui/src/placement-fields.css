@@ -22,19 +22,32 @@
   align-items: center;
   margin: 0;
 }
-.py-ui .poseControls .axis.py-field {
+.py-ui .placementAxes .axis.py-field {
   height: 34px;
   min-height: 34px;
   border-radius: 8px;
-  padding-inline: 10px;
+  padding: 1px 6px;
+  display: grid;
+  grid-template-rows: 13px 17px;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 0;
+  align-content: center;
 }
-.poseControls .axis > span {
-  font-size: 12px;
-  line-height: 18px;
-  left: 10px;
+.placementAxes .axis > span {
+  position: static;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 13px;
 }
-.py-ui .poseControls .axis.py-field input {
-  padding-left: 16px;
+.placementAxes .axis > span em {
+  color: var(--muted);
+  font-style: normal;
+  font-weight: 400;
+}
+.py-ui .placementAxes .axis.py-field input {
+  height: 17px;
+  line-height: 17px;
+  padding: 0;
   font-size: 13px;
 }
 .poseControls .uniform label {

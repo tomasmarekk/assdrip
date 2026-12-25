@@ -116,6 +116,20 @@ export function placementNumber(n: number, scale = false) {
   return value === 0 ? 0 : value;
 }
 
+// The three fields share a narrow inspector. Keep the usual precision
+// where it fits, then drop fractional digits only in the resting label.
+// The draft, gizmo and committed transform always use the source number.
+export function placementText(value: number, scale = false) {
+  const rounded = placementNumber(value, scale);
+  const text = String(rounded);
+  if (text.length <= 9 && (rounded !== 0 || value === 0)) return text;
+  for (let digits = 8; digits > 0; digits--) {
+    const short = String(Number(value.toPrecision(digits)));
+    if (short.length <= 9) return short;
+  }
+  return value.toExponential(2);
+}
+
 // Numeric rotation and scale use the same local pivot as a viewport drag.
 // The stored translation is still measured from the source origin.
 export function aroundPivot(

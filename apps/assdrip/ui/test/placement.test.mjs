@@ -8,6 +8,7 @@ import {
   placementDraft,
   placementMatrix,
   placementNumber,
+  placementText,
   readPivot,
   recallPlacement,
   suggestedScale,
@@ -23,6 +24,45 @@ const initial = {
 };
 const anchor = new T.Vector3(-0.032, 0.64, 0.08);
 const world = placementMatrix(initial);
+test("compact axis text fits the inspector without changing transform precision", () => {
+  const raw = 30.08153219981;
+  assert.equal(placementText(raw), "30.08153");
+  assert.equal(placementText(-1289.355182), "-1289.355");
+  assert.equal(placementText(-0), "0");
+  for (const n of [1e-8, -0.000123456784, 0.0000123456789, 9999.1020061]) {
+    const text = placementText(n, true);
+    assert.ok(text.length <= 9);
+    assert.ok(Math.abs((Number(text) - n) / n) < 0.01);
+  }
+  assert.equal(placementNumber(raw), 30.08153);
+  assert.equal(placementNumber(0.0000123456789, true), 0.000012345679);
+});
+
+test("side, height and depth translate in world coordinates after turning the garment", () => {
+  for (const degrees of [
+    [90, 0, 0],
+    [0, -90, 0],
+    [0, 0, 180],
+    [30, 75, -15],
+  ]) {
+    const turned = { ...initial, degrees };
+    const origin = anchor.clone().applyMatrix4(placementMatrix(turned));
+    for (let axis = 0; axis < 3; axis++) {
+      const moved = structuredClone(turned);
+      moved.translation_mm[axis] += 25;
+      const delta = anchor
+        .clone()
+        .applyMatrix4(placementMatrix(moved))
+        .sub(origin);
+      const expected = new T.Vector3().setComponent(axis, 0.025);
+      assert.ok(delta.distanceTo(expected) < 1e-12);
+    }
+  }
+  const sideways = placementMatrix({ ...initial, degrees: [0, 0, 90] });
+  const localX = new T.Vector3(1, 0, 0).transformDirection(sideways);
+  assert.ok(localX.distanceTo(new T.Vector3(0, 1, 0)) < 1e-12);
+});
+
 test("one numeric edit restores the exact source transform even after an invalid intermediate scale", () => {
   const field = Symbol();
   let draft = placementDraft(initial);

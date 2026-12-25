@@ -8,7 +8,7 @@ import {
   X,
 } from "lucide-react";
 import type { Placement } from "./api";
-import { Decimal, Tool } from "./controls";
+import { Decimal, PlacementAxes, Tool } from "./controls";
 import { validPlacement, type Mode } from "./placement";
 
 const modes = {
@@ -70,27 +70,13 @@ export function PlacementFields({
     return (
       <>
         <h3>{title}</h3>
-        <div className="axes">
-          {["X", "Y", "Z"].map((axis, i) => (
-            <label
-              key={axis}
-              aria-label={field + " " + axis}
-              className="py-field axis"
-            >
-              <span>{axis}</span>
-              <Decimal
-                disabled={disabled}
-                scale={field === "factors"}
-                value={shown[field]?.[i] ?? 1}
-                change={(v) => {
-                  const p = structuredClone(placement);
-                  (p[field] ??= [1, 1, 1])[i] = v;
-                  change(p);
-                }}
-              />
-            </label>
-          ))}
-        </div>
+        <PlacementAxes
+          field={field}
+          shown={shown}
+          placement={placement}
+          change={change}
+          disabled={disabled}
+        />
       </>
     );
   }

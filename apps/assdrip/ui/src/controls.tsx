@@ -16,8 +16,14 @@ import { DetailPanel } from "./detail-panel";
 import { LayerPanel } from "./layering";
 import { shortcut, clipFrame } from "./session";
 import { MaterialEditor, useMaterials } from "./material-editor";
-import { placementNumber, validPlacement, type Mode } from "./placement";
-import { useRef, useEffect, useState, type ReactNode } from "react";
+import { placementText, validPlacement, type Mode } from "./placement";
+import {
+  useRef,
+  useEffect,
+  useLayoutEffect,
+  useState,
+  type ReactNode,
+} from "react";
 import {
   Grid2x2,
   Move3D,
@@ -57,8 +63,8 @@ import {
   type Action,
 } from "./api";
 import type { Time, Viewport } from "./viewport";
-import { referenceStatus } from "./findings";
 import { ScanPanel } from "./scan-panel";
+import { referenceStatus } from "./findings";
 import { StackPanel, type StackStatus } from "./stack-panel";
 import { fittedStack } from "./stack-check";
 
@@ -412,40 +418,97 @@ export function Decimal({
   scale = false,
   padded = false,
   disabled = false,
+  label,
 }: {
   value: number;
   change: (n: number) => void;
   scale?: boolean;
   padded?: boolean;
   disabled?: boolean;
+  label?: string;
 }) {
-  const number = placementNumber(value, scale);
-  const displayed =
-    padded && Number(number.toFixed(3)) === number
-      ? number.toFixed(3)
-      : String(number);
-  const [text, set] = useState(displayed);
-  useEffect(() => {
-    set((previous) =>
-      previous.trim() && Number(previous.replace(",", ".")) === value
-        ? previous
-        : displayed,
-    );
-  }, [displayed, value]);
+  const resting =
+    padded && Number(value.toFixed(3)) === value
+      ? value.toFixed(3)
+      : placementText(value, scale);
+  const [draft, setDraft] = useState<{ value: number; text: string }>();
+  const input = useRef<HTMLInputElement>(null);
+  const focused = !!draft;
+  // Select once, after React replaces the compact label with the precise
+  // value. Subsequent keystrokes must keep the user's selection and caret.
+  useLayoutEffect(() => {
+    if (focused) input.current?.select();
+  }, [focused]);
   return (
     <input
+      ref={input}
       inputMode="decimal"
+      aria-label={label}
+      title={String(value)}
       disabled={disabled}
-      value={text}
+      value={
+        draft ? (draft.value === value ? draft.text : String(value)) : resting
+      }
+      onFocus={() => setDraft({ value, text: String(value) })}
       onChange={(e) => {
         const v = e.currentTarget.value;
         if (!/^-?\d*(?:[.,]\d*)?$/.test(v)) return;
-        set(v);
-        if (v.trim() && Number.isFinite(Number(v.replace(",", "."))))
-          change(Number(v.replace(",", ".")));
+        const n = Number(v.replace(",", "."));
+        const valid = v !== "" && Number.isFinite(n);
+        setDraft({ value: valid ? n : value, text: v });
+        if (valid && n !== value) change(n);
       }}
-      onBlur={() => set(displayed)}
+      onBlur={() => setDraft(undefined)}
     />
+  );
+}
+
+const axisNames = {
+  translation_mm: ["Side", "Height", "Depth"],
+  degrees: ["Tilt", "Turn", "Roll"],
+  factors: ["Local", "Local", "Local"],
+};
+
+export function PlacementAxes({
+  field,
+  shown,
+  placement,
+  change,
+  disabled,
+}: {
+  field: keyof typeof axisNames;
+  shown: Placement;
+  placement: Placement;
+  change: (p: Placement) => void;
+  disabled?: boolean;
+}) {
+  const unit =
+    field === "translation_mm"
+      ? "position in millimetres"
+      : field === "degrees"
+        ? "rotation in degrees"
+        : "axis scale";
+  return (
+    <div className="axes placementAxes">
+      {["X", "Y", "Z"].map((axis, i) => (
+        <label key={axis} className="py-field axis">
+          <span>
+            {axis} <em>{axisNames[field][i]}</em>
+          </span>
+          <Decimal
+            label={axis + " " + axisNames[field][i] + " " + unit}
+            disabled={disabled}
+            scale={field === "factors"}
+            value={shown[field]?.[i] ?? 1}
+            change={(v) => {
+              const next = structuredClone(placement);
+              (next[field] ??= [1, 1, 1])[i] = v;
+              change(next);
+            }}
+          />
+        </label>
+      ))}
+    </div>
   );
 }
 export function Inspector({
@@ -1429,26 +1492,13 @@ export function Inspector({
                                   ? "Axis scale"
                                   : "Position (mm)"}
                             </small>
-                            <div className="axes">
-                              {["X", "Y", "Z"].map((axis, i) => (
-                                <label
-                                  key={axis}
-                                  aria-label={field + " " + axis}
-                                  className="py-field axis"
-                                >
-                                  <span>{axis}</span>
-                                  <Decimal
-                                    scale={field === "factors"}
-                                    value={placement[field]?.[i] ?? 1}
-                                    change={(v) => {
-                                      const next = structuredClone(placement);
-                                      (next[field] ??= [1, 1, 1])[i] = v;
-                                      setPlacement(next);
-                                    }}
-                                  />
-                                </label>
-                              ))}
-                            </div>
+                            <PlacementAxes
+                              field={field}
+                              shown={placement}
+                              placement={placement}
+                              change={setPlacement}
+                              disabled={!enabled}
+                            />
                           </div>
                         ),
                       )}
