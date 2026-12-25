@@ -5,6 +5,7 @@ use super::*;
 mod coverage;
 mod cuff;
 mod gauntlet;
+mod insertion;
 mod islands;
 mod landmarks;
 mod pair;

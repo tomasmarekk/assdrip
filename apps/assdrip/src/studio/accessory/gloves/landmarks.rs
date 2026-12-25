@@ -558,6 +558,7 @@ pub(in crate::studio::accessory) fn settle_shell(
         }
     }
     reserve::finish(profile, mesh, sides, points, stop)?;
+    insertion::finish(profile, mesh, sides, points, stop)?;
     Ok(matched)
 }
 
