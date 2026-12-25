@@ -676,6 +676,15 @@ export class Viewport {
         state.profile?.skin,
         before?.textures,
         state.profile?.boneNames,
+        !before && p?.visible && state.pieces.length === 1
+          ? (surface) => {
+              if (gen === this.generation && !this.disposed)
+                this.prepareContacts({
+                  ...surface,
+                  boneNames: state.profile?.boneNames,
+                });
+            }
+          : undefined,
       );
       if (gen !== this.generation || this.disposed) {
         next.dispose(before?.textures);
@@ -1508,19 +1517,25 @@ export class Viewport {
   private barriers = new Map<string, ((pose: Float32Array) => void)[]>();
   private room?: ReturnType<typeof motionRoom>;
   private frames = new ContactFrames();
-  private prepareContacts() {
+  private prepareContacts(loading?: {
+    verts: Float32Array;
+    table: Float32Array;
+    indices: Uint32Array;
+    boneNames?: readonly string[];
+  }) {
     const body = this.layers.get("body");
     const solo = this.synced.length === 1 ? this.synced[0] : undefined;
     const cloth =
-      solo?.visible && solo.weighted && solo.fit
+      loading ??
+      (solo?.visible && solo.weighted && solo.fit
         ? this.layers.get(solo.id)
-        : undefined;
+        : undefined);
     const { clip, keys } = this.pose;
     if (
       !this.bodySupport ||
       !body ||
       !cloth ||
-      cloth.movement ||
+      ("movement" in cloth && cloth.movement) ||
       !clip ||
       !keys
     ) {
@@ -1528,12 +1543,13 @@ export class Viewport {
       this.pose.contacts.dispose();
       return;
     }
-    if (cloth.guard?.field !== this.pose.contacts.current)
+    if (cloth.verts !== this.pose.contacts.current)
       this.pose.contacts.dispose();
     this.frames.prepare({
       body: { verts: body.verts, table: body.table },
       cloth: { verts: cloth.verts, table: cloth.table },
-      indices: cloth.detail.originalIndices(),
+      indices:
+        "indices" in cloth ? cloth.indices : cloth.detail.originalIndices(),
       names: cloth.boneNames ?? [],
       keys,
       frames: clip.frames,
@@ -1597,6 +1613,25 @@ export class Viewport {
         : preview && mesh.visible && !reusePaused
           ? layer.prepareFabric()
           : layer.movement?.current;
+      if (
+        guardActive &&
+        mesh.visible &&
+        this.time.playing &&
+        this.synced.length === 1 &&
+        !layer.movement &&
+        layer.guard === null
+      ) {
+        const ready = this.frames.playback(layer.verts, this.time.frame);
+        if (
+          ready &&
+          this.pose.contacts.update(
+            layer.verts,
+            ready,
+            this.renderer.capabilities.maxTextureSize,
+          )
+        )
+          continue;
+      }
       const guard =
         guardActive && mesh.visible ? layer.prepareGuard() : undefined;
       const contacts =
@@ -1778,7 +1813,7 @@ export class Viewport {
       // full detail without advancing the clock again.
       if (this.synced.length === 1) {
         const layer = this.layers.get(this.synced[0].id);
-        if (layer?.guard) {
+        if (layer?.guard || this.pose.contacts.uniforms.useMotionGrid.value) {
           this.animateFabric(0);
           this.draw = true;
         }

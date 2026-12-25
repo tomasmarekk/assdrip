@@ -69,12 +69,21 @@ test("contact baking falls back on missing brackets and discards late frames aft
     cache.prepare({ ...clip });
     assert.equal(tasks.length, 1);
     const out = Float32Array.of(7, 8, 9);
-    tasks[0].onmessage({ data: { i: 0, data: Float32Array.of(1, 2, 3) } });
+    const verts = clip.cloth.verts;
+    const lookup = new Float32Array(4096 * Math.ceil(verts.length / 3072));
+    tasks[0].onmessage({
+      data: { i: 0, data: Float32Array.of(1, 2, 3), lookup },
+    });
+    assert.equal(cache.playback(verts, 0)?.lookup, lookup);
+    assert.equal(cache.playback(verts, 0.5), undefined);
+    assert.equal(cache.playback(verts.slice(), 0), undefined);
     assert.equal(cache.sample(0.5, out), false);
     assert.deepEqual([...out], [7, 8, 9]);
     tasks[0].onmessage({ data: { i: 2, data: Float32Array.of(0, 4, 0) } });
     assert.equal(cache.sample(0.25, out), true);
     assert.deepEqual([...out], [0.75, 2.5, 2.25]);
+    assert.deepEqual(cache.playback(verts, 0.25).data, out);
+    assert.deepEqual([...cache.playback(verts, 0).data], [1, 2, 3]);
     tasks[0].onmessage({ data: { i: 1, data: Float32Array.of(0, 0, 1) } });
     assert.equal(cache.sample(0.5, out), true);
     assert.deepEqual([...out], [0, 0, 1]);
@@ -82,10 +91,12 @@ test("contact baking falls back on missing brackets and discards late frames aft
     assert.deepEqual([...out], [0, 2, 0.5]);
     cache.prepare({ ...clip, keys: clip.keys.slice() });
     assert.equal(tasks[0].stopped, true);
+    assert.equal(cache.playback(verts, 0), undefined);
     tasks[0].onmessage({ data: { i: 0, data: Float32Array.of(1, 2, 3) } });
     assert.equal(cache.sample(0, out), false);
     tasks[1].onmessage({ data: { i: 0, data: Float32Array.of(2, 2, 2) } });
     tasks[1].onmessage({ data: null });
+    assert.equal(cache.playback(verts, 0), undefined);
     assert.equal(tasks[1].stopped, true);
     assert.equal(cache.sample(0, out), true);
     assert.deepEqual([...out], [2, 2, 2]);
@@ -124,6 +135,17 @@ test("worker grid replay and shader texture addresses reproduce the complete per
   const guard = skinGuard(cloth.verts, cloth.table, indices);
   const map = new ContactMap();
   assert.equal(map.update(cloth.verts, guard.field, 1), false);
+  assert.equal(map.update(cloth.verts, emitted[0], 1), false);
+  assert.ok(map.update(cloth.verts, emitted[0], 4096));
+  const firstTexture = map.uniforms.contactLookup.value;
+  assert.equal(firstTexture.image.data, emitted[0].lookup);
+  const exact = new ContactMap();
+  assert.ok(exact.update(cloth.verts, guard.field, 4096));
+  assert.deepEqual(
+    firstTexture.image.data,
+    exact.uniforms.contactLookup.value.image.data,
+  );
+  exact.dispose();
   for (let i = 0; i < 2; i++) {
     const pose = keys.subarray(32 * i, 32 * (i + 1));
     bp.poseBody(pose);
@@ -136,6 +158,7 @@ test("worker grid replay and shader texture addresses reproduce the complete per
     assert.deepEqual(guard.result, full);
     assert.ok(map.update(cloth.verts, guard.field, 4096));
     assert.ok(map.uniforms.useMotionGrid.value);
+    assert.equal(map.uniforms.contactLookup.value, firstTexture);
     const lookup = map.uniforms.contactLookup.value.image.data;
     const data = map.uniforms.motionGrid.value.image.data;
     for (let p = 0; p < full.length; p++) {

@@ -1,3 +1,4 @@
+import type { PackedField } from "./contact-lookup.ts";
 import { cadence } from "./playback.ts";
 // Contact corrections for an unpainted solo garment are independent of
 // previous frames. Cache the small material grid, never a copy of the
@@ -15,6 +16,7 @@ export type ContactClip = {
 };
 
 export class ContactFrames {
+  private packed?: PackedField;
   private fields: Float32Array[] = [];
   private worker?: Worker;
   private step = 1;
@@ -23,6 +25,7 @@ export class ContactFrames {
     this.worker?.terminate();
     this.worker = undefined;
     this.fields = [];
+    this.packed = undefined;
     this.source = undefined;
   }
   prepare(source?: ContactClip) {
@@ -71,17 +74,41 @@ export class ContactFrames {
       };
       worker.onerror = finish;
       worker.onmessage = (
-        e: MessageEvent<{ i: number; data: Float32Array } | null>,
+        e: MessageEvent<{
+          i: number;
+          data: Float32Array;
+          lookup?: Float32Array;
+        } | null>,
       ) => {
         if (this.worker !== worker) return;
         if (!e.data) finish();
-        else this.fields[e.data.i] = e.data.data;
+        else {
+          const { i, data, lookup } = e.data;
+          if (
+            i === 0 &&
+            lookup?.length === 4096 * Math.ceil(cloth.verts.length / 3072)
+          )
+            this.packed = { lookup, data: new Float32Array(data.length) };
+          this.fields[i] = data;
+        }
       };
       worker.postMessage(source);
     } catch {
       // A host without module workers still supports exact live contacts.
       this.reset();
     }
+  }
+
+  // The driver can consume a cached pose directly without initializing
+  // a second skinGuard on the UI thread. Never use another revision's map.
+  playback(verts: Float32Array, frame: number) {
+    if (
+      this.source?.cloth.verts !== verts ||
+      !this.packed ||
+      !this.sample(frame, this.packed.data)
+    )
+      return;
+    return this.packed;
   }
 
   sample(frame: number, data: Float32Array) {

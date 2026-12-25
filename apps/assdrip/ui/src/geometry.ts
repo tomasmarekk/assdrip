@@ -364,6 +364,11 @@ export async function makeMesh(
   textured = false,
   previous?: ReadonlyMap<string, T.DataTexture>,
   boneNames?: readonly string[],
+  onSkin?: (surface: {
+    verts: Float32Array;
+    table: Float32Array;
+    indices: Uint32Array;
+  }) => void,
 ) {
   const id = piece?.id ?? "body";
   const data = await buffer(id);
@@ -398,6 +403,8 @@ export async function makeMesh(
     : null;
   const support = piece?.fit && piece.weighted ? pose.guard : undefined;
   const secondary = movement ? pose.fabric : support;
+  // Overlap motion preparation with detail plans and material downloads.
+  if (support && !movement) onSkin?.({ verts, table, indices });
   if (secondary)
     geometry.setAttribute(
       "extraOffset",

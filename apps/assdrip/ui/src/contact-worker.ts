@@ -1,5 +1,6 @@
 import { bodyContacts, skinGuard } from "./movement.ts";
 import { samplePose, cadence, fieldBudget } from "./playback.ts";
+import { contactLookup } from "./contact-lookup.ts";
 import type { ContactClip } from "./contact-frames.ts";
 
 self.onmessage = (event: MessageEvent<ContactClip>) => {
@@ -23,7 +24,15 @@ self.onmessage = (event: MessageEvent<ContactClip>) => {
         contacts.poseBody(pose);
         guard.advance(pose, contacts, undefined, 0.007, false, hidden);
         const data = guard.field.data.slice();
-        self.postMessage({ i, data }, { transfer: [data.buffer] });
+        if (i === 0 && cloth.verts.length <= 12 * 1024 * 1024) {
+          // Build this once alongside the solver, never clone a second copy
+          // of the render lookup. Larger scans use the live path.
+          const lookup = contactLookup(cloth.verts, guard.field);
+          self.postMessage(
+            { i, data, lookup },
+            { transfer: [data.buffer, lookup.buffer] },
+          );
+        } else self.postMessage({ i, data }, { transfer: [data.buffer] });
       }
     }
   }

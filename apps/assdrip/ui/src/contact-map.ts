@@ -1,29 +1,9 @@
 import * as T from "three";
-import type { skinGuard } from "./movement.ts";
-
-type Field = NonNullable<NonNullable<ReturnType<typeof skinGuard>>["field"]>;
-
-// Four adjacent RGBA texels per render vertex. Each pair selects four
-// grid nodes with their exact normalized weights. The lookup is static
-// across frames and levels of detail, including split UV corners.
-export function contactLookup(verts: Float32Array, field: Field) {
-  const { render, output, free } = field;
-  const row = new Int32Array(free.length);
-  for (let i = 0; i < render.length; i++) row[render[i] / 3] = i * 8;
-  const n = verts.length / 12;
-  const packed = new Float32Array(4096 * Math.ceil(n / 256));
-  for (let i = 0; i < n; i++) {
-    const id = verts[12 * i + 10];
-    if (!free[id]) continue;
-    const start = row[id],
-      dest = 16 * i;
-    for (let k = 0; k < 8; k++) {
-      packed[dest + k] = output.nodes[start + k] / 3;
-      packed[dest + 8 + k] = output.weights[start + k];
-    }
-  }
-  return packed;
-}
+import {
+  contactLookup,
+  type Field,
+  type PackedField,
+} from "./contact-lookup.ts";
 function texture(data: Float32Array) {
   const t = new T.DataTexture(
     data,
@@ -42,10 +22,10 @@ export class ContactMap {
     motionGrid: { value: null as T.DataTexture | null },
     useMotionGrid: { value: false },
   };
-  private field?: Field;
+  private surface?: Float32Array;
   private pixels?: Float32Array;
   get current() {
-    return this.field;
+    return this.surface;
   }
   disable() {
     this.uniforms.useMotionGrid.value = false;
@@ -55,10 +35,10 @@ export class ContactMap {
     this.uniforms.contactLookup.value?.dispose();
     this.uniforms.motionGrid.value?.dispose();
     this.uniforms.motionGrid.value = this.uniforms.contactLookup.value = null;
-    this.field = undefined;
+    this.surface = undefined;
     this.pixels = undefined;
   }
-  update(verts: Float32Array, field: Field, maxSize: number) {
+  update(verts: Float32Array, field: Field | PackedField, maxSize: number) {
     const rows = Math.ceil(field.data.length / 3072);
     // Keep a CPU fallback for unusual texture limits and very large scans.
     if (
@@ -67,11 +47,15 @@ export class ContactMap {
       Math.ceil(verts.length / 3072) > Math.min(4096, maxSize)
     )
       return false;
-    if (this.field !== field) {
+    // All grids for a revision share the same source topology, including
+    // the exact solver used when pausing. Keep the static texture resident.
+    if (this.surface !== verts) {
       this.dispose();
-      this.field = field;
+      this.surface = verts;
       this.pixels = new Float32Array(4096 * rows);
-      this.uniforms.contactLookup.value = texture(contactLookup(verts, field));
+      this.uniforms.contactLookup.value = texture(
+        "lookup" in field ? field.lookup : contactLookup(verts, field),
+      );
       this.uniforms.motionGrid.value = texture(this.pixels);
     }
     const dst = this.pixels!,
