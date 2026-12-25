@@ -3,6 +3,57 @@ import type { Placement, Triple } from "./api";
 
 export type Mode = "translate" | "rotate" | "scale";
 
+export function isIdentityPlacement(p: Placement) {
+  return (
+    p.scale === 1 &&
+    (p.factors ?? []).every((n) => n === 1) &&
+    p.degrees.every((n) => n === 0) &&
+    p.translation_mm.every((n) => n === 0)
+  );
+}
+
+export type PlacementDraft = {
+  base: Placement;
+  value: Placement;
+  undo: Placement[];
+  redo: Placement[];
+  field?: symbol;
+};
+
+export function placementDraft(base: Placement): PlacementDraft {
+  return { base, value: base, undo: [], redo: [] };
+}
+
+// Numeric fields update the preview on each keystroke. A whole field edit
+// is one undo step, just like dragging and releasing a viewport handle.
+export function editPlacement(
+  draft: PlacementDraft,
+  value: Placement,
+  field?: symbol,
+): PlacementDraft {
+  if (JSON.stringify(value) === JSON.stringify(draft.value)) return draft;
+  const undo =
+    field && field === draft.field
+      ? draft.undo
+      : [...draft.undo.slice(-127), draft.value];
+  return { base: draft.base, value, undo, redo: [], field };
+}
+
+export function recallPlacement(
+  draft: PlacementDraft,
+  redo: boolean,
+): PlacementDraft {
+  const from = redo ? draft.redo : draft.undo;
+  const value = from.at(-1);
+  if (!value) return draft;
+  return {
+    base: draft.base,
+    value,
+    undo: redo ? [...draft.undo, draft.value] : from.slice(0, -1),
+    redo: redo ? from.slice(0, -1) : [...draft.redo, draft.value],
+  };
+}
+
 export function placementMatrix(p: Placement) {
   const [x, y, z] = p.degrees.map(T.MathUtils.degToRad);
   return new T.Matrix4().compose(

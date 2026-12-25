@@ -168,6 +168,8 @@ export function installBridge(scenario) {
           if (args.action.type === "tailor") {
             if (stub.stopped) throw Error("Fit cancelled.");
             const item = state.pieces.find((p) => p.id === args.action.id);
+            if (["placed", "exact"].includes(args.action.pattern?.cut))
+              item.placement = structuredClone(args.action.placement);
             item.fit = true;
             item.weighted = !args.action.placementOnly;
             item.clearance = args.action.ease;
@@ -184,6 +186,12 @@ export function installBridge(scenario) {
           if (args.action.type === "report" && stub.buildResult)
             return structuredClone({ ...state, result: stub.buildResult });
           if (args.action.type === stub.reject) throw Error(stub.reason);
+          if (["place", "attachRigid"].includes(args.action.type)) {
+            const item = state.pieces.find((p) => p.id === args.action.id);
+            item.placement = structuredClone(args.action.placement);
+            item.fit = item.weighted = args.action.type === "attachRigid";
+            item.revision++;
+          }
           if (
             ["publish", "exchange", "share"].includes(args.action.type) &&
             stub.collection

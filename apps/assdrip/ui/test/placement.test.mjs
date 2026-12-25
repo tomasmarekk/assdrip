@@ -3,9 +3,13 @@ import assert from "node:assert/strict";
 import * as T from "three";
 import {
   aroundPivot,
+  editPlacement,
+  isIdentityPlacement,
+  placementDraft,
   placementMatrix,
   placementNumber,
   readPivot,
+  recallPlacement,
   suggestedScale,
   validPlacement,
 } from "../src/placement.ts";
@@ -19,6 +23,40 @@ const initial = {
 };
 const anchor = new T.Vector3(-0.032, 0.64, 0.08);
 const world = placementMatrix(initial);
+test("one numeric edit restores the exact source transform even after an invalid intermediate scale", () => {
+  const field = Symbol();
+  let draft = placementDraft(initial);
+  for (const scale of [0, 0.2, 0.25, 0.256])
+    draft = editPlacement(draft, { ...initial, scale }, field);
+  assert.equal(draft.undo.length, 1);
+  const undone = recallPlacement(draft, false);
+  assert.deepEqual(undone.value, initial);
+  assert.equal(recallPlacement(undone, true).value.scale, 0.256);
+  const changed = editPlacement(undone, { ...initial, scale: 0.5 }, Symbol());
+  assert.equal(recallPlacement(changed, true).value.scale, 0.5);
+  assert.deepEqual(changed.base, initial);
+});
+test("independent placement histories preserve redo and unmodified orientations", () => {
+  const manual = placementDraft(initial);
+  const auto = placementDraft({
+    translation_mm: [0, 0, 0],
+    degrees: [0, 0, 0],
+    scale: 1,
+  });
+  assert.ok(isIdentityPlacement(auto.value));
+  assert.ok(!isIdentityPlacement({ ...auto.value, factors: [1, 0.6, 1] }));
+  const moved = editPlacement(manual, {
+    ...initial,
+    translation_mm: [18, 19, 20],
+  });
+  const rotated = editPlacement(moved, { ...moved.value, degrees: [0, 90, 0] });
+  const previous = recallPlacement(rotated, false);
+  assert.deepEqual(previous.value.degrees, initial.degrees);
+  assert.deepEqual(recallPlacement(previous, true).value, rotated.value);
+  assert.equal(auto.undo.length, 0);
+  assert.equal(auto.redo.length, 0);
+});
+
 test("suggestions can convert extreme units without weakening manual scale validation", () => {
   for (const scale of [0.0000005, 0.000003, 20000, 300000]) {
     assert.ok(!validPlacement({ ...initial, scale }));

@@ -162,9 +162,25 @@ export async function checkPlacementScreens({
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
   await click("Self-position");
-  await axis(0).fill("12");
+  await axis(0).fill("");
+  await axis(0).pressSequentially("12");
   await click("Auto fit");
+  await click("Position & fit");
+  await axis(0).fill("27");
+  await click("Garment type");
+  await click("Shirt");
+  await click("Position & fit");
+  assert.equal(await axis(0).inputValue(), "0");
+  await click("Garment type");
+  await click("Jacket");
+  await click("Position & fit");
+  assert.equal(await axis(0).inputValue(), "27");
+  await click("Garment type");
   await click("Self-position");
+  assert.equal(await axis(0).inputValue(), "12");
+  await page.locator(".poseActions").getByText("Undo").click();
+  assert.equal(await axis(0).inputValue(), "0");
+  await page.locator(".poseActions").getByText("Redo").click();
   assert.equal(await axis(0).inputValue(), "12");
   await click("Preview fit");
   await page.locator(".poseMethod select").selectOption("exact");
@@ -179,13 +195,94 @@ export async function checkPlacementScreens({
   });
   await click("Edit placement");
   assert.equal(await axis(0).inputValue(), "12");
+  await click("Auto fit");
+  await page.waitForFunction(
+    () =>
+      window.stub.lastCut?.cut === "sleeves" &&
+      !window.stub.lastCut.skipCorrection,
+  );
+  await click("Self-position");
   await click("Preview fit");
+  await page.waitForFunction(() => window.stub.lastCut?.cut === "exact");
   await click("Fit & wear");
   await page.locator(".fitActions").waitFor();
   assert.equal(
     await page.evaluate(() => window.actions.at(-1).pattern.cut),
     "exact",
   );
+  assert.deepEqual(
+    await page.evaluate(() => window.actions.at(-1).placement.translation_mm),
+    [12, 0, 0],
+  );
+  await click("Start over");
+  await click("Reset and reposition");
+  await page.locator(".py-dialog").waitFor({ state: "detached" });
+  await page.locator(".fitActions button").first().click();
+  assert.equal(await axis(0).inputValue(), "12");
+  await click("Preview fit");
+  await page.waitForFunction(
+    () =>
+      window.stub.preview?.pattern?.cut === "exact" &&
+      window.stub.preview.revision === 2,
+  );
+  assert.deepEqual(
+    await page.evaluate(() => window.stub.preview.placement.translation_mm),
+    [12, 0, 0],
+  );
+
+  // An unsupported area switches to manual placement. Changing category
+  // must not silently return to Auto fit or forget the chosen hand.
+  page = await open({
+    name: "Sample",
+    pieces: [{ name: "Jacket" }],
+    profile: {
+      name: "Sample",
+      hash: "sample",
+      skin: false,
+      bones: 3,
+      boneNames: ["root", "ring_01_l", "ring_01_r"],
+      jointPositions: { ring_01_l: [0.35, 1, 0], ring_01_r: [-0.35, 1, 0] },
+      faces: 1,
+    },
+    outfits: [],
+    dirty: false,
+  });
+  await page.locator(".layer").click();
+  await page.locator(".fitActions button").first().click();
+  await click("Body areas & options");
+  await button("Chest").press("Enter");
+  await axis(0).fill("14");
+  await page.getByLabel("Garment type").selectOption("Accessories");
+  await page.getByLabel("Attach to").selectOption("ring_01_l");
+  assert.equal(
+    await button("Self-position").getAttribute("aria-pressed"),
+    "true",
+  );
+  assert.equal(await axis(0).inputValue(), "14");
+  await click("Rotate");
+  await axis(1).fill("32");
+  await click("Scale");
+  await page.locator(".uniform input").fill("0.75");
+  await click("Save placement");
+  await page.locator(".fitActions").waitFor();
+  const saved = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(saved.type, "place");
+  assert.equal(saved.placement.scale, 0.75);
+  assert.equal(saved.placement.degrees[1], 32);
+  await page.locator(".fitActions button").first().click();
+  assert.equal(
+    await page.getByLabel("Garment type").inputValue(),
+    "Accessories",
+  );
+  assert.equal(await page.getByLabel("Attach to").inputValue(), "ring_01_l");
+  await click("Review attachment");
+  await click("Attach & wear");
+  await page.locator(".fitActions").waitFor();
+  const attached = await page.evaluate(() => window.actions.at(-1));
+  assert.equal(attached.type, "attachRigid");
+  assert.equal(attached.joint, "ring_01_l");
+  assert.deepEqual(attached.placement, saved.placement);
+
   await setup({}, false);
   await axis(1).fill("12");
   await axis(2).fill("-4");

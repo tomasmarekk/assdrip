@@ -100,7 +100,7 @@ import {
   FitProgress,
   type ImportOffer,
 } from "./import-dialog";
-import { Fitting } from "./fitting";
+import { Fitting, type ManualSetup } from "./fitting";
 import { MaskEditor, CheckingCoverage } from "./mask-editor";
 import { masksToReview, type Proposal } from "./coverage";
 import {
@@ -236,6 +236,7 @@ function App() {
     added: boolean;
     adjust?: number;
   }>();
+  const manualSetups = useRef(new Map<string, ManualSetup>());
   const brushing = data?.brushing;
   const [nextLayer, requestLayer] = useState<string>();
   const [removing, targetRemoval] = useState<string>();
@@ -458,6 +459,26 @@ function App() {
       setChangedMasks((previous) =>
         masksToReview(previous, before.data, current, action),
       );
+      // Reopening a saved position should also restore its selected type
+      // and attachment. Discard these hints when a layer or rig is replaced.
+      if (
+        ["new", "open", "start", "importProject", "wear"].includes(
+          action.type,
+        ) ||
+        (before.data?.profile &&
+          before.data.profile.hash !== current.profile?.hash)
+      ) {
+        manualSetups.current.clear();
+      } else {
+        for (const id of manualSetups.current.keys()) {
+          const piece = current.pieces.find((p) => p.id === id);
+          if (
+            !piece ||
+            (action.type === "place" && !action.reset && action.id === id)
+          )
+            manualSetups.current.delete(id);
+        }
+      }
       setData(current);
       showFitResult(
         action.type === "tailor" && !action.placementOnly
@@ -1920,8 +1941,12 @@ function App() {
             positions={data?.profile?.jointPositions}
             clipName={item.weighted ? data?.clip?.name : undefined}
             run={run}
-            finish={async (a) => {
-              if (!a || (await run(a))) arrange(undefined);
+            saved={item.fit ? undefined : manualSetups.current.get(item.id)}
+            finish={async (a, saved) => {
+              if (!a || (await run(a))) {
+                if (saved) manualSetups.current.set(item.id, saved);
+                arrange(undefined);
+              }
             }}
           />
         ) : (
