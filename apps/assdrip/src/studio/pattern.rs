@@ -950,8 +950,7 @@ impl Pattern {
     // A cached fit carries points only. Infer sleeve weights from the
     // accepted geometry in exactly the same way as for a fresh fit.
     pub(crate) fn binding(self, profile: &Profile, points: &[DVec3]) -> Cut {
-        if self.cut == Cut::Upper
-            && retention::automatic(self)
+        if ((self.cut == Cut::Upper && retention::automatic(self)) || arms::default_length(self))
             && arms::covers_forearms(points, |side| arms::joints(profile, side))
         {
             Cut::Sleeves
@@ -1277,7 +1276,25 @@ impl Pattern {
         }
         let adjusted = self.fastening(mesh, stop)?.map(|repair| repair.apply(mesh));
         let mesh = adjusted.as_ref().unwrap_or(mesh);
-        let (mut points, sleeve_pull) = self.registration(profile, mesh, stop)?;
+        // A multi-frame import may store the coat and trousers in different
+        // units. Strain constraints need the physical rest lengths of each
+        // panel after unit conversion, before either is posed.
+        let assembled = if arms::default_length(self)
+            && let Some((lo, hi)) = arms::bounds(mesh.positions.iter().copied())
+        {
+            arms::frames::assemble(mesh, lo, hi, stop)?
+        } else {
+            None
+        };
+        let mesh = assembled.as_ref().unwrap_or(mesh);
+        let (mut points, sleeve_pull) = if assembled.is_some() {
+            (
+                arms::register_outfit(profile, mesh, self, stop)?,
+                Some(0.08),
+            )
+        } else {
+            self.registration(profile, mesh, stop)?
+        };
         if matches!(self.cut, Cut::Placed | Cut::Exact) {
             let transform = placement.matrix(DVec3::ZERO);
             for (index, p) in points.iter_mut().enumerate() {

@@ -122,16 +122,19 @@ pub(super) fn crown(points: &[DVec3]) -> bool {
 // above the neckline, including across triangles, and a crown with
 // substantial depth. The brim is separate from the sleeve field.
 pub(super) fn brim(points: &[DVec3], components: &[Vec<usize>]) -> bool {
-    if points.iter().any(|p| (-0.14..-0.10).contains(&p.y)) {
+    let short = points.iter().any(|p| (-0.14..-0.10).contains(&p.y));
+    let cut = if short { -0.094 } else { -0.10 };
+    if short && points.iter().any(|p| (-0.119..cut).contains(&p.y)) {
         return false;
     }
-    let hat = bounds(points.iter().copied().filter(|p| p.y >= -0.10));
-    let neck = bounds(
-        points
-            .iter()
-            .copied()
-            .filter(|p| (-0.18..-0.14).contains(&p.y)),
-    );
+    let hat = bounds(points.iter().copied().filter(|p| p.y >= cut));
+    let neck = bounds(points.iter().copied().filter(|p| {
+        if short {
+            (-0.23..-0.13).contains(&p.y) && p.x.abs() < 0.08
+        } else {
+            (-0.18..-0.14).contains(&p.y)
+        }
+    }));
     hat.zip(neck).is_some_and(|((l, h), (a, b))| {
         (0.20..0.42).contains(&(h.x - l.x))
             && (0.2..0.45).contains(&(h.z - l.z))
@@ -141,8 +144,7 @@ pub(super) fn brim(points: &[DVec3], components: &[Vec<usize>]) -> bool {
             && a.x < -0.02
             && b.x > 0.02
             && !components.iter().any(|ids| {
-                ids.iter().any(|&i| points[i].y >= -0.10)
-                    && ids.iter().any(|&i| points[i].y < -0.10)
+                ids.iter().any(|&i| points[i].y >= cut) && ids.iter().any(|&i| points[i].y < cut)
             })
     })
 }
@@ -517,5 +519,12 @@ mod tests {
         assert!(brim(&points, &[vec![0, 1], vec![2, 3]]));
         assert!(!brim(&points, &[vec![0, 1, 2, 3]]));
         assert!(!brim(&points[..2], &[vec![0, 1]]));
+        let mut compact = points;
+        compact[2].y = -0.135;
+        compact[3].y = -0.135;
+        assert!(brim(&compact, &[vec![0, 1], vec![2, 3]]));
+        assert!(!brim(&compact, &[vec![0, 1, 2], vec![3]]));
+        compact[2].y = -0.105;
+        assert!(!brim(&compact, &[vec![0, 1], vec![2, 3]]));
     }
 }

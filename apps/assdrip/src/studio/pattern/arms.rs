@@ -4,13 +4,15 @@
 use super::{AtomicBool, DVec3, Mesh, Pattern, Profile, Result, author, ramp};
 use glam::DMat3;
 
+mod draped;
 pub(super) mod dropped;
 pub(super) mod ensemble;
+pub(super) mod frames;
 pub(super) mod ground;
 pub(super) mod hanging;
 mod mixed;
 
-fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
+pub(super) fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
     let first = points.next()?;
     Some(points.fold((first, first), |(lo, hi), p| (lo.min(p), hi.max(p))))
 }
@@ -591,6 +593,26 @@ fn outfit(
         ));
     }
     let mut origin = (a + b) * 0.5;
+    // A single asymmetric sleeve can shift both legs by half a boot.
+    // Confirm an axis shared by the two boots and thighs near the
+    // export origin before ignoring the horizontal bounding-box centre.
+    let off_center = default_length(pattern)
+        && a.y.abs() < 0.05 * unit
+        && origin.x.abs() > 0.035 * unit
+        && [0.09, 0.34].into_iter().all(|t| {
+            bounds(
+                mesh.positions
+                    .iter()
+                    .copied()
+                    .filter(|v| ((v.y - a.y) / unit - t).abs() < 0.05),
+            )
+            .is_some_and(|(lo, hi)| {
+                (lo.x + hi.x).abs() < 0.025 * unit && (0.12..0.31).contains(&((hi.x - lo.x) / unit))
+            })
+        });
+    if off_center {
+        origin.x = 0.;
+    }
     origin.y = b.y;
     let mut points = mesh
         .positions
@@ -598,6 +620,12 @@ fn outfit(
         .map(|p| (*p - origin) / unit)
         .collect::<Vec<_>>();
     let height = top.y - ground.y;
+    if default_length(pattern)
+        && let Some(draped) =
+            draped::fit(profile, mesh, &points, (a.y / unit, ground.y, height), stop)?
+    {
+        return Ok(draped);
+    }
     let topology = ad_geometry::Topology::build(mesh);
     if let Some(aligned) = hanging(profile, &topology, &points, pattern, height, stop)? {
         return Ok(aligned);
@@ -647,7 +675,7 @@ fn outfit(
     // Shoulder width, drop from the top and the sleeve search band are
     // measured in units of *garment* height, not wearer height.
     let (width, pit, cuff) = if head {
-        (0.087, 0.19, 0.53)
+        (0.087, 0.19, if brim { 0.64 } else { 0.53 })
     } else if narrow {
         (0.147, 0.145, 0.75)
     } else {
@@ -694,7 +722,7 @@ fn outfit(
             offsets[i] = (old[i - 1] + 2. * old[i] + old[i + 1]) * 0.25;
         }
     }
-    let measure = |sign: f64| -> Option<(Arm, f64)> {
+    let measure = |sign: f64| -> Option<(Arm, f64, bool)> {
         let side = || {
             points
                 .iter()
@@ -708,9 +736,19 @@ fn outfit(
         let end = middle(side().filter(|p| p.x > x - 0.058))?;
         // A T-pose has horizontal cuffs at shoulder level. Require a
         // substantial reach on both sides before treating these as arms.
-        if end.y > -0.18 && x < 0.30 {
+        if end.y > -0.18 && x < if off_center { 0.25 } else { 0.30 } {
             return None;
         }
+        let horizontal =
+            grounded && !head && !off_center && end.y > -0.15 && (0.34..0.485).contains(&x);
+        let shoulder = if horizontal {
+            let cap = middle(
+                side().filter(|v| (v.x - 0.155).abs() < 0.035 && (v.y - end.y).abs() < 0.07),
+            )?;
+            DVec3::new(0.094, cap.y, cap.z)
+        } else {
+            shoulder
+        };
         let axis = (end - shoulder).try_normalize()?;
         let section = || side().filter(|p| p.x > x - 0.068 && p.x > 0.15);
         let reach = section()
@@ -719,7 +757,7 @@ fn outfit(
         let tip = middle(section().filter(|p| (p - shoulder).dot(axis) > reach - 0.044))?;
         let delta = tip - shoulder;
         let length = delta.length();
-        if !(0.18..0.60).contains(&length) {
+        if !(if off_center { 0.14 } else { 0.18 }..0.60).contains(&length) {
             return None;
         }
         let direction = delta / length;
@@ -728,7 +766,8 @@ fn outfit(
             p.x > 0.14
                 && (v.dot(direction) - length * 0.50).abs() < 0.025
                 && (v - direction * v.dot(direction)).length() < 0.088
-        }))?;
+        }))
+        .or_else(|| brim.then_some(shoulder + 0.5 * delta))?;
         let bow = mid - shoulder;
         let tube = Tube {
             direction,
@@ -748,11 +787,43 @@ fn outfit(
             }
         }
         let arm = Arm::new(tube, target, scale, height, pattern.cuff)?;
-        Some((arm, tip.y))
+        Some((arm, tip.y, horizontal))
     };
     let pair = measure(-1.)
         .zip(measure(1.))
-        .filter(|((a, _), (b, _))| (a.tube.length - b.tube.length).abs() < 0.075);
+        .filter(|((a, y, _), (b, z, _))| {
+            (a.tube.length - b.tube.length).abs() < 0.075
+                || (off_center && *y > -0.145 && *z > -0.145 && (y - z).abs() < 0.035)
+        });
+    // On horizontal sleeves the shoulder section can lie well behind
+    // the collar. Align the neck opening before any nearest-face push
+    // can pull opposite edges through the neck in different directions.
+    let collar = pair
+        .as_ref()
+        .and_then(|((_, _, right), (_, _, left))| {
+            if !(*right && *left) {
+                return None;
+            }
+            let (lo, hi) = bounds(
+                points
+                    .iter()
+                    .copied()
+                    .filter(|v| v.x.abs() < 0.064 && (-0.036..-0.012).contains(&v.y)),
+            )?;
+            let depth = (hi.z - lo.z) * scale;
+            if !(0.045 * height..0.115 * height).contains(&depth) || lo.x > -0.024 || hi.x < 0.024 {
+                return None;
+            }
+            let source = pivot + (lo + hi) * (0.5 * scale);
+            let neck = middle(profile.body.positions.iter().copied().filter(|v| {
+                (v.y - source.y).abs() < 0.009 * height && v.x.abs() < 0.034 * height
+            }))?;
+            let offset = neck.z - source.z;
+            (0.020 * height..0.053 * height)
+                .contains(&offset)
+                .then_some(offset)
+        })
+        .unwrap_or(0.);
     let gauntlets = if paired {
         ground::gauntlets(&points, &topology.components, profile)
     } else {
@@ -773,6 +844,7 @@ fn outfit(
             ad_geometry::check(stop).map_err(author::failure)?;
         }
         let mut core = pivot + *p * scale;
+        core.z += collar * ramp(-0.15, -0.032, p.y) * ramp(0.13, 0.048, p.x.abs());
         if p.y < -0.49 {
             let t = ((-p.y - 0.52) / 0.04).clamp(0., 12.);
             let j = (t as usize).min(11);
@@ -789,12 +861,25 @@ fn outfit(
             && !fixed.get(i).copied().unwrap_or(false)
         {
             let sign = if p.x > 0. { 1. } else { -1. };
-            let (arm, y) = if sign > 0. { left } else { right };
+            let (arm, y, horizontal) = if sign > 0. { left } else { right };
             let q = p.with_x(p.x.abs());
             // Fade toward the centre line and below the cuff rather than
             // rotating the skirt, belt or lower sleeves into each other.
-            let cuff_band = if *y > -0.18 { 0.15 } else { 0.085 };
-            let weight = if fixed.is_empty() {
+            let cuff_band = if *y > -0.18 {
+                0.15
+            } else if grounded && !head && *y < -0.35 && arm.tube.length > 0.30 {
+                0.085 + 0.075 * ramp(0.19, 0.22, q.x)
+            } else {
+                0.085
+            };
+            let weight = if grounded
+                && !head
+                && !off_center
+                && *y > -0.15
+                && (0.21..0.37).contains(&arm.tube.length)
+            {
+                ramp(0.053, 0.129, q.x) * ramp(*y - 0.164, *y - 0.067, q.y)
+            } else if fixed.is_empty() {
                 (if narrow {
                     ramp(0.172, 0.216, q.x)
                 } else {
@@ -812,7 +897,14 @@ fn outfit(
             } else {
                 ramp(0.09, 0.24, -q.y)
             };
-            let dst = arm.map(q, scale) * DVec3::new(sign, 1., 1.);
+            // Drop the sleeve without flattening its cross section against
+            // the elbow. Keep the shoulder seam and cuff length anchored.
+            let ease = if *horizontal && (0.21..0.37).contains(&arm.tube.length) {
+                1. + 0.18 * ramp(0.06, 0.19, q.x)
+            } else {
+                1.
+            };
+            let dst = arm.map(q, scale * ease) * DVec3::new(sign, 1., 1.);
             core = core.lerp(dst, weight);
         }
         *p = core;
