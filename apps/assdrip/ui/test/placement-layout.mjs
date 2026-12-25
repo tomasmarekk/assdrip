@@ -84,11 +84,14 @@ export async function checkPlacementScreens({
       inside: 2,
       uncertain: 3,
       depthMm: 6.4,
-      marked: 1,
+      marked: 2,
       triangles: [
         [-0.3, 0, 0],
         [0.3, 0, 0],
         [0, 1.8, 0],
+        [0.23, 1.3, 0.12],
+        [0.26, 1.32, 0.12],
+        [0.25, 1.3, 0.13],
       ],
     };
   });
@@ -112,6 +115,16 @@ export async function checkPlacementScreens({
   await click("Show clipping");
   await button("Hide clipping").waitFor();
   await capture("fit-check");
+  await click("Inspect");
+  await page.getByText("Area 1 of 2.", { exact: true }).waitFor();
+  await click("Next area");
+  await page.getByText("Area 2 of 2.", { exact: true }).waitFor();
+  await click("Zoom out");
+  await click("Hide clipping");
+  await button("Show clipping").waitFor();
+  // Jump directly to a contact, then invalidate it by changing the fit.
+  await click("Inspect");
+  await button("Next area").waitFor();
   await page.evaluate(() => {
     delete window.stub.fitCheck;
   });
@@ -120,6 +133,7 @@ export async function checkPlacementScreens({
     .getByText("No body clipping detected in this pose.", { exact: true })
     .waitFor();
   assert.equal(await button("Hide clipping").count(), 0);
+  assert.equal(await button("Next area").count(), 0);
   await click("Regular");
   await page.waitForFunction(() => window.stub.inspection?.ease === 8);
   const search = page.locator(".weightSearch");

@@ -105,6 +105,9 @@
   display: grid;
   gap: 8px;
 }
+.poseControls .fitCheck > .row button {
+  flex: 1 1 auto;
+}
 .poseControls .weightSearch {
   display: grid;
   align-content: center;

@@ -1,7 +1,14 @@
 import { Button, Spinner } from "@assdrip/ui";
 import { invoke } from "@tauri-apps/api/core";
-import { ScanLine, TriangleAlert } from "lucide-react";
-import { useEffect, useLayoutEffect, useState } from "react";
+import {
+  ScanLine,
+  TriangleAlert,
+  ZoomIn,
+  ZoomOut,
+  ChevronRight,
+} from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { openingViews } from "./opening-review";
 import type { Viewport } from "./viewport";
 
 type Review = {
@@ -24,6 +31,13 @@ export function FitCheck({
 }) {
   const [review, setReview] = useState<Review | null>();
   const [highlight, show] = useState(false);
+  const [index, inspect] = useState(-1);
+  const areas = useMemo(() => openingViews(review?.triangles ?? []), [review]);
+  const focus = areas[index];
+  useLayoutEffect(() => {
+    if (focus)
+      return view.inspectOpening(focus.center, focus.span, focus.normal);
+  }, [focus, view]);
   useEffect(() => {
     let active = true;
     const timer = setTimeout(() => {
@@ -87,17 +101,54 @@ export function FitCheck({
       </div>
       {triangles.length > 0 && (
         <>
-          <Button
-            size="sm"
-            variant="secondary"
-            aria-pressed={highlight}
-            onPress={() => show(!highlight)}
-          >
-            <ScanLine />
-            {highlight ? "Hide clipping" : "Show clipping"}
-          </Button>
+          <div className="row gap">
+            <Button
+              size="sm"
+              variant="secondary"
+              aria-pressed={highlight}
+              onPress={() => {
+                inspect(-1);
+                show(!highlight);
+              }}
+            >
+              <ScanLine />
+              {highlight ? "Hide clipping" : "Show clipping"}
+            </Button>
+            {areas.length > 0 && (
+              <Button
+                size="sm"
+                variant="secondary"
+                onPress={() => {
+                  show(true);
+                  inspect(index + 1 < areas.length ? index + 1 : -1);
+                }}
+              >
+                {!focus ? (
+                  <>
+                    <ZoomIn />
+                    Inspect
+                  </>
+                ) : index + 1 < areas.length ? (
+                  <>
+                    <ChevronRight />
+                    Next area
+                  </>
+                ) : (
+                  <>
+                    <ZoomOut />
+                    Zoom out
+                  </>
+                )}
+              </Button>
+            )}
+          </div>
           {highlight && (
-            <small>
+            <small role="status">
+              {focus && areas.length > 1 && (
+                <strong>
+                  Area {index + 1} of {areas.length}.{" "}
+                </strong>
+              )}
               Orange marks {marked * 3 > triangles.length ? "a sample of " : ""}
               the affected faces, including those behind the body.
             </small>
