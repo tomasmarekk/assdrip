@@ -564,6 +564,43 @@ function followsFingers(table: Float32Array, names: readonly string[]) {
   return fingers;
 }
 
+// An imported suit can contain the same rigid helmet as a standalone
+// attachment. Require every head-only point to be above a clear gap and
+// reject even a single face bridging it. A hood sharing the neckline or
+// blending into the neck must stay flexible.
+function rigidHeadStart(
+  verts: Float32Array,
+  table: Float32Array,
+  indices: Uint32Array,
+  names: readonly string[],
+) {
+  const head = names.indexOf("head");
+  if (head < 0) return Infinity;
+  let low = Infinity,
+    high = -Infinity;
+  for (let k = 0; k < verts.length; k += 12) {
+    const first = 2 * verts[k + 8];
+    if (
+      verts[k + 9] === 1 &&
+      table[first] === head &&
+      table[first + 1] === 1
+    )
+      low = Math.min(low, verts[k + 1]);
+    else high = Math.max(high, verts[k + 1]);
+    if (low - high < 0.001) return Infinity;
+  }
+  if (!Number.isFinite(low)) return Infinity;
+  for (let i = 0; i < indices.length; i += 3) {
+    const a = verts[12 * indices[i] + 1] >= low;
+    if (
+      a !== (verts[12 * indices[i + 1] + 1] >= low) ||
+      a !== (verts[12 * indices[i + 2] + 1] >= low)
+    )
+      return Infinity;
+  }
+  return low;
+}
+
 // Correct small skinning errors without deforming rigid attachments,
 // frozen points or UV seams. The preview offset is separate from LBS.
 export function skinGuard(
@@ -596,9 +633,11 @@ export function skinGuard(
   const smooth = new Float32Array(3 * count);
   const posePoints = new Float32Array(3 * count);
   const free = new Uint8Array(count);
+  const rigid = rigidHeadStart(verts, table, indices, names);
   for (const p of render) {
     const k = rep[p / 3] * 12;
-    // Include the contact margin in the layer solver's 105 mm budget.
+    // Both body correction and layer pressure use this mobility mask.
+    if (verts[k + 1] >= rigid) continue;
     if (!verts[k + 11] && verts[k + 9]) free[p / 3] = glove ? 28 : 88;
   }
   // Keep the full render mesh. On large scans integrate a sparse

@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { layerPressure } from "../src/layer-pressure.ts";
 import {
   bodyContacts,
   cotton,
@@ -206,6 +207,64 @@ test("skinning preview samples the inside of a long edge, follows spacing and le
   assert.ok(guard.result.every((x) => Math.abs(x) < 1e-7));
   for (let i = 9; i < cloth.length; i += 12) cloth[i] = 1;
   assert.equal(skinGuard(cloth, Float32Array.of(0, 1), indices), undefined);
+});
+
+test("a detached rigid helmet keeps its head transform inside a flexible outfit", () => {
+  const head = (x, y, id) => {
+    const p = vertex(x, y, -0.003, id);
+    p[8] = 2;
+    p[9] = 1;
+    return p;
+  };
+  const cloth = Float32Array.from([
+    ...vertex(-0.005, 0, -0.003, 0),
+    ...vertex(0.005, 0, -0.003, 1),
+    ...vertex(0, -0.01, -0.003, 2),
+    ...head(-0.005, 0.04, 3),
+    ...head(0.005, 0.04, 4),
+    ...head(0, 0.05, 5),
+  ]);
+  const indices = [0, 1, 2, 3, 4, 5];
+  const table = Float32Array.of(...weights, 1, 1);
+  const pose = Float32Array.of(...identity, ...identity);
+  const body = bodyContacts(
+    Float32Array.of(...vertex(0, 0, 0, 0), ...vertex(0, 0.04, 0, 1)),
+    weights,
+  );
+  body.poseBody(pose);
+  function sample(triangles, bone = "head") {
+    const guard = skinGuard(cloth, table, Uint32Array.from(triangles), undefined, [
+      "neck_02",
+      bone,
+    ]);
+    guard.advance(pose, body);
+    assert.ok(guard.result[2] > 0);
+    return guard;
+  }
+  const helmet = sample(indices);
+  assert.ok(helmet.result.slice(9).every((x) => x === 0));
+  assert.deepEqual([...helmet.mask], [88, 88, 88, 0, 0, 0]);
+  const suit = {
+    verts: cloth,
+    indices: Uint32Array.from(indices),
+    table,
+    thickness: 3,
+    movement: helmet,
+  };
+  const before = helmet.result[2];
+  layerPressure([suit], new Map())(pose, {
+    support(world, p) {
+      world[p + 2] += 0.003;
+    },
+  });
+  assert.ok(helmet.result[2] > before);
+  assert.ok(helmet.result.slice(9).every((x) => x === 0));
+  // The same mesh must still get support if a face joins it to the
+  // collar, if it follows a different joint or if a rim point blends.
+  assert.ok(sample([...indices, 0, 1, 3]).result[11] > 0);
+  assert.ok(sample(indices, "neck_01").result[11] > 0);
+  cloth.set(vertex(0.005, 0.04, -0.003, 4), 4 * 12);
+  assert.ok(sample(indices).result[11] > 0);
 });
 
 test("opposing fingers move the glove without splitting a 30 micron bevel", () => {
