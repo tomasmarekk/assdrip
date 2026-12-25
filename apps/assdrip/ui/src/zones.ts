@@ -1,5 +1,6 @@
 import * as T from "three";
 import type { Placement } from "./api";
+import type { Joints } from "./attachment";
 import { garmentKind, garmentWords } from "./categories.ts";
 import { suggestedScale } from "./placement.ts";
 import { splitHint, type SplitAxis } from "./split.ts";
@@ -254,6 +255,60 @@ export function defaultAnchor(
   return "";
 }
 
+// On a cropped, open-neck top both sleeve caps can sit behind the
+// bodice. Use the same landmarks as pattern/arms.rs::neckline_drop
+// to place the unmodified mesh without pulling the arms into position.
+function droppedNeckline(
+  source: T.BufferGeometry,
+  center: T.Vector3,
+  size: T.Vector3,
+  inverse?: T.Matrix4,
+) {
+  const half = size.x / 2;
+  if (size.y >= 0.9 * half || size.z <= 0 || size.z >= 1.1 * half) return;
+  const pos = source.getAttribute("position");
+  const p = new T.Vector3();
+  function sample(i: number) {
+    p.fromBufferAttribute(pos, i);
+    if (inverse) p.applyMatrix4(inverse);
+    p.sub(center).divideScalar(half);
+  }
+  // UV splits can duplicate a collar corner many times. Give every
+  // source point the same vote in the shoulder-height percentile.
+  const ids = source.getAttribute("point");
+  const capPoints = new Map<number, number>();
+  const neck = new T.Box3();
+  for (let i = 0; i < pos.count; i++) {
+    sample(i);
+    const x = Math.abs(p.x);
+    if (x > 0.36 && x < 0.47) capPoints.set(ids?.getX(i) ?? i, p.y);
+    if (x < 0.16) neck.expandByPoint(p);
+  }
+  if (capPoints.size < 8 || neck.min.x >= -0.08 || neck.max.x <= 0.08) return;
+  const caps = [...capPoints.values()].sort((a, b) => a - b);
+  const cap = caps[Math.floor(0.99 * caps.length)];
+  const drop = cap - neck.max.y;
+  const depth = size.z / half;
+  if (drop <= 0.02 || drop >= 0.15 || neck.max.z - neck.min.z <= 0.65 * depth)
+    return;
+  const shoulders = [new T.Box3(), new T.Box3()];
+  for (let i = 0; i < pos.count; i++) {
+    sample(i);
+    if (Math.abs(Math.abs(p.x) - 0.38) < 0.05 && p.y > cap - 0.34)
+      shoulders[Number(p.x > 0)].expandByPoint(p);
+  }
+  const front = (neck.min.z + neck.max.z) * 0.5;
+  for (const shoulder of shoulders) {
+    if (shoulder.isEmpty() || shoulder.max.y < cap - 0.1) return;
+    const z = (shoulder.min.z + shoulder.max.z) * 0.5;
+    if (front - z <= 0.18 * depth) return;
+  }
+  // A single rigid placement must clear both shoulder caps. Centre
+  // their combined depth range, even if one sleeve is slightly wider.
+  const back = shoulders[0].union(shoulders[1]).getCenter(p).z;
+  return { cap: cap * half, drop: drop * half, back: back * half };
+}
+
 export function suggest(
   body: T.BufferGeometry,
   item: T.Box3,
@@ -261,6 +316,8 @@ export function suggest(
   keep: boolean,
   kind = "",
   source?: T.BufferGeometry,
+  joints?: Joints,
+  inverse?: T.Matrix4,
 ): Placement {
   const box = body.boundingBox!,
     h = box.max.y - box.min.y;
@@ -335,6 +392,39 @@ export function suggest(
   offset.y = box.min.y + h * high - (size.y * scale) / 2;
   if (wide && low >= 0.33)
     offset.y = box.min.y + h * 0.875 - (size.y * scale) / 2;
+  if (
+    wide &&
+    low >= 0.452 &&
+    high === zones[2][2] &&
+    !yaw &&
+    ["Top", "Shirt", "Jacket"].includes(kind) &&
+    source &&
+    joints?.upperarm_l &&
+    joints.upperarm_r &&
+    [joints.upperarm_l, joints.upperarm_r].every(
+      ([, y, z]) =>
+        y >= box.min.y + 0.72 * h &&
+        y <= box.min.y + 0.86 * h &&
+        z >= box.min.z &&
+        z <= box.max.z,
+    )
+  ) {
+    const neck = droppedNeckline(source, center, size, inverse);
+    if (neck) {
+      const shoulder = new T.Vector3(...joints.upperarm_l).lerp(
+        new T.Vector3(...joints.upperarm_r),
+        0.5,
+      );
+      offset.y =
+        T.MathUtils.clamp(
+          shoulder.y + neck.drop * scale,
+          box.min.y + 0.8 * h,
+          box.min.y + 0.84 * h,
+        ) -
+        neck.cap * scale;
+      offset.z = shoulder.z - neck.back * scale;
+    }
+  }
   if (kind === "Belt") offset.y = box.min.y + h * 0.59 - size.y * scale * 0.5;
   if (kind === "Gloves") offset.y = box.min.y + h * 0.59 - size.y * scale * 0.5;
   if (kind === "Glasses") {

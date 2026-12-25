@@ -325,7 +325,20 @@ export async function checkPlacementScreens({
   await page.locator(".layer").click();
   await page.locator(".fitActions button").first().click();
   await click("Self-position");
+  await click("Place on area");
+  const suggested = await Promise.all(
+    [0, 1, 2].map((i) => axis(i).inputValue()),
+  );
   await click("Match arm pose");
+  await click("A-pose");
+  await click("Move garment");
+  await click("Setup options");
+  assert.deepEqual(
+    await Promise.all([0, 1, 2].map((i) => axis(i).inputValue())),
+    suggested,
+  );
+  await click("Setup options");
+  await click("Body area");
   await click("Setup options");
   await click("T-pose");
   await click("Setup options");

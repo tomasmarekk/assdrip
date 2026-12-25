@@ -1025,6 +1025,8 @@ export class Viewport {
       keep,
       kind,
       initial.degrees.some(Boolean) ? undefined : mesh.geometry,
+      positions,
+      inverse,
     );
   }
   isolate(id?: string) {

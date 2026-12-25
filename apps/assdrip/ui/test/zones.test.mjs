@@ -309,6 +309,102 @@ test("manual placement preserves source proportions across units and offsets", (
   );
 });
 
+test("Place on area seats a low neckline and both sleeve caps at the arm roots", () => {
+  const mesh = (points) => {
+    const g = new T.BufferGeometry().setAttribute(
+      "position",
+      new T.Float32BufferAttribute(points, 3),
+    );
+    g.computeBoundingBox();
+    return g;
+  };
+  const body = mesh([0, 0, 0, 0, 1.8, 0, -0.1, 1.2, -0.12, 0.1, 1.2, 0.12]);
+  const joints = {
+    upperarm_l: [0.16, 1.44, -0.02],
+    upperarm_r: [-0.16, 1.44, -0.02],
+  };
+  const selection = selectionFor("Shirt");
+  const points = [];
+  for (const sign of [-1, 1]) {
+    points.push(sign * 0.5, 0.96, -0.05);
+    points.push(sign * 0.06, 1.275, 0.15, sign * 0.06, 1.08, -0.15);
+    // The right sleeve is narrower. Both shoulders share a depth span
+    // from -0.12 to -0.04 m despite their different centres.
+    for (const y of [1.3, 1.2])
+      for (const z of [-0.12, sign > 0 ? -0.04 : -0.06])
+        points.push(sign * 0.19, y, z);
+  }
+  const shirt = mesh(points);
+  function place(source, keep, inverse) {
+    const bounds = source.boundingBox.clone();
+    if (inverse) bounds.applyMatrix4(inverse);
+    return suggest(
+      body,
+      bounds,
+      selection,
+      keep,
+      "Shirt",
+      source,
+      joints,
+      inverse,
+    );
+  }
+  const baseline = (g, keep = false) =>
+    suggest(body, g.boundingBox, selection, keep, "Shirt", g);
+  for (const keep of [false, true]) {
+    const p = place(shirt, keep);
+    const original = baseline(shirt, keep);
+    assert.equal(p.scale, original.scale);
+    assert.equal(p.translation_mm[0], original.translation_mm[0]);
+    assert.deepEqual(p.degrees, original.degrees);
+    const transform = placementMatrix(p);
+    const neck = new T.Vector3(0, 1.275, 0).applyMatrix4(transform);
+    const cap = new T.Vector3(0.19, 1.3, -0.08).applyMatrix4(transform);
+    assert.ok(Math.abs(neck.y - 1.44) < 1e-6);
+    assert.ok(Math.abs(cap.z + 0.02) < 1e-6);
+  }
+  // Source units, source origin and a saved translation/scale must not
+  // change which part of the garment is measured.
+  const p = place(shirt, false);
+  const prior = new T.Matrix4().makeScale(1.3, 0.7, 0.8).setPosition(1, 2, 3);
+  const reopened = place(
+    shirt.clone().applyMatrix4(prior),
+    false,
+    prior.clone().invert(),
+  );
+  const mm = place(shirt.clone().scale(1000, 1000, 1000), false);
+  for (const other of [reopened, mm])
+    assert.ok(
+      new T.Vector3(...other.translation_mm).distanceTo(
+        new T.Vector3(...p.translation_mm),
+      ) < 0.001,
+    );
+  const ordinary = shirt.clone();
+  ordinary.attributes.position.setY(1, 1.3);
+  const oneSide = shirt.clone();
+  for (let i = 3; i < 7; i++) oneSide.attributes.position.setZ(i, 0.04);
+  const sparse = mesh([
+    ...points.slice(0, 18),
+    ...points.slice(21),
+    ...points.slice(9, 12),
+  ]);
+  sparse.setAttribute(
+    "point",
+    new T.Float32BufferAttribute(
+      [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 3],
+      1,
+    ),
+  );
+  for (const g of [ordinary, oneSide, sparse])
+    assert.deepEqual(place(g, false), baseline(g));
+  assert.deepEqual(
+    suggest(body, shirt.boundingBox, selection, false, "Shirt", shirt, {
+      upperarm_l: joints.upperarm_l,
+    }),
+    baseline(shirt),
+  );
+});
+
 test("separated gloves along depth and a sleeved outfit use their own setup", () => {
   const m = new T.BufferGeometry();
   m.setAttribute(

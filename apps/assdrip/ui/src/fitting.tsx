@@ -1217,6 +1217,24 @@ export function Fitting({
       </Button>
     </div>
   );
+  const armControls = arms &&
+    (selection.has(2) || selection.has(5) || selection.has(-5)) &&
+    !joint && (
+      <Button
+        size="sm"
+        variant="secondary"
+        isDisabled={busy}
+        onPress={() => {
+          preferManual(true);
+          chooseAnchor("");
+          showOptions(false);
+          editPose(pose);
+        }}
+      >
+        <Move3D />
+        Match arm pose
+      </Button>
+    );
   const showMenu =
     posePanel ||
     choosing ||
@@ -1562,24 +1580,22 @@ export function Fitting({
                   Cancel pose
                 </Button>
               </div>
-              {options && (
-                <div className="row equal">
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onPress={() => setPose(presetArms(arms, 0))}
-                  >
-                    T-pose
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    onPress={() => setPose(presetArms(arms, 45))}
-                  >
-                    A-pose
-                  </Button>
-                </div>
-              )}
+              <div className="row equal">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => setPose(presetArms(arms, 0))}
+                >
+                  T-pose
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onPress={() => setPose(presetArms(arms, 45))}
+                >
+                  A-pose
+                </Button>
+              </div>
             </div>
           ) : matched ? (
             placementControls
@@ -1594,8 +1610,9 @@ export function Fitting({
                 )}
                 {manual && (
                   <small>
-                    Move the original mesh yourself or start with a suggested
-                    placement. Preview before fitting or save without binding.
+                    {armControls && style?.cut === "sleeves"
+                      ? "Place the garment, then match the arms to the sleeves before fitting."
+                      : "Move the original mesh or start with a suggested position. Preview the fit or save just the placement."}
                   </small>
                 )}
                 {manual && (
@@ -1674,6 +1691,7 @@ export function Fitting({
                     </Button>
                   </div>
                 )}
+                {manual && armControls}
               </div>
               {manual && placementControls}
               <div className="section">
@@ -1774,26 +1792,7 @@ export function Fitting({
                       : "Auto fit sizes and shapes the garment for this body. You can adjust the result before wearing."}
                   </small>
                 )}
-                {(manual || options) &&
-                  arms &&
-                  (selection.has(2) || selection.has(5) || selection.has(-5)) &&
-                  !joint && (
-                    <div className="row between">
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        onPress={() => {
-                          preferManual(true);
-                          chooseAnchor("");
-                          showOptions(false);
-                          editPose(pose);
-                        }}
-                      >
-                        <Move3D />
-                        Match arm pose
-                      </Button>
-                    </div>
-                  )}
+                {!manual && options && armControls}
 
                 {(shoe || gloves) && (
                   <LimbPlacement
