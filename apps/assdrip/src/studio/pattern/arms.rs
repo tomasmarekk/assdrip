@@ -6,6 +6,8 @@ use glam::DMat3;
 
 pub(super) mod dropped;
 pub(super) mod ensemble;
+mod ground;
+mod mixed;
 
 fn bounds(mut points: impl Iterator<Item = DVec3>) -> Option<(DVec3, DVec3)> {
     let first = points.next()?;
@@ -427,7 +429,29 @@ pub(super) fn register_outfit(
     pattern: Pattern,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
-    let first = outfit(profile, mesh, pattern, stop)?;
+    if default_length(pattern)
+        && let Some(source) = mixed::restore(mesh)
+    {
+        let mut points = outfit(profile, &source.mesh, pattern, None, stop)?;
+        source.hands(profile, &mut points);
+        return Ok(points);
+    }
+    // A ground origin also identifies upside-down exports that fit inside
+    // the bind radius by accident. Keep a custom pose and range untouched.
+    if default_length(pattern)
+        && let Some((lo, hi)) = bounds(mesh.positions.iter().copied())
+        && let Some((rotation, low)) = ground::orientation(lo, hi)
+    {
+        let mut work = mesh.clone();
+        for (i, p) in work.positions.iter_mut().enumerate() {
+            if i % 4096 == 0 {
+                ad_geometry::check(stop).map_err(author::failure)?;
+            }
+            *p = rotation * *p;
+        }
+        return outfit(profile, &work, pattern, low, stop);
+    }
+    let first = outfit(profile, mesh, pattern, None, stop)?;
     if pattern.turns != 0 {
         return Ok(first);
     }
@@ -491,7 +515,7 @@ pub(super) fn register_outfit(
             break;
         }
         rotate(&mut work, quarter)?;
-        let other = outfit(profile, &work, pattern, stop)?;
+        let other = outfit(profile, &work, pattern, None, stop)?;
         let next = score(&other)?;
         if next.far < initial.far
             && next.cost < 0.85 * initial.cost
@@ -515,7 +539,7 @@ pub(super) fn register_outfit(
                 high: 0.85,
                 ..pattern
             };
-            let shorter = outfit(profile, source, knee, stop)?;
+            let shorter = outfit(profile, source, knee, None, stop)?;
             if score(&shorter)?.resolves(merit) {
                 return Ok(shorter);
             }
@@ -531,6 +555,7 @@ fn outfit(
     profile: &Profile,
     mesh: &Mesh,
     pattern: Pattern,
+    raised: Option<f64>,
     stop: &AtomicBool,
 ) -> Result<Vec<DVec3>> {
     let (a, b) = bounds(mesh.positions.iter().copied())
@@ -551,7 +576,8 @@ fn outfit(
         .map(|p| (*p - origin) / unit)
         .collect::<Vec<_>>();
     let height = top.y - ground.y;
-    if let Some(aligned) = hanging(profile, mesh, &points, pattern, height, stop)? {
+    let topology = ad_geometry::Topology::build(mesh);
+    if let Some(aligned) = hanging(profile, &topology, &points, pattern, height, stop)? {
         return Ok(aligned);
     }
     let foot = bounds(points.iter().copied().filter(|p| p.y < -0.95));
@@ -561,34 +587,60 @@ fn outfit(
             .copied()
             .filter(|p| p.y < -0.845 && p.y > -0.905),
     );
-    let boots = pattern.low < 0.08
+    let low = raised.map_or(pattern.low, |ratio| pattern.high * ratio);
+    let boots = low < 0.08
         && foot.zip(ankle).is_some_and(|((a, b), (c, d))| {
             b.z - a.z > 0.115 && b.z - a.z > (d.z - c.z) * 1.48 && c.x < -0.01 && d.x > 0.01
         });
     let detached_hem =
         points.iter().any(|p| p.y < -0.9) && !points.iter().any(|p| (-0.86..-0.81).contains(&p.y));
-    let scale = (pattern.high
-        - if detached_hem && pattern.low < 0.2 {
+    // Low trim and a pair of solid shoes can both be detached from a
+    // skirt. Only the latter should anchor it at floor level. Likewise a
+    // covered head moves the top of the range, but not the shoulder joint.
+    let grounded = a.y.abs() < unit * 0.075 && default_length(pattern);
+    let brim = grounded && ground::brim(&points, &topology.components);
+    let head = grounded && (brim || ground::crown(&points));
+    let paired = grounded && detached_hem && ground::paired_boots(&points);
+    let high = if brim {
+        1.03
+    } else if head {
+        1.01
+    } else {
+        pattern.high
+    };
+    let ankles = grounded
+        .then(|| ground::ankles(&points, &topology.components))
+        .flatten();
+    let scale = (high
+        - if detached_hem && low < 0.2 && !paired {
             0.31
-        } else if boots {
+        } else if boots || head || paired {
             -0.004
         } else {
-            pattern.low
+            low
         })
-        * height;
-    let chest = middle(
-        points
-            .iter()
-            .copied()
-            .filter(|p| p.y > -0.145 && (0.065..0.12).contains(&p.x.abs())),
-    )
+        * height
+        / ankles.unwrap_or(1.0);
+    let narrow = raised.is_some() && (b.x - a.x) < unit * 0.68;
+    // Shoulder width, drop from the top and the sleeve search band are
+    // measured in units of *garment* height, not wearer height.
+    let (width, pit, cuff) = if head {
+        (0.087, 0.19, 0.53)
+    } else if narrow {
+        (0.147, 0.145, 0.75)
+    } else {
+        (0.103, 0.082, 0.46)
+    };
+    let chest = middle(points.iter().copied().filter(|p| {
+        (if head {
+            (p.y + pit).abs() < 0.08
+        } else {
+            p.y > -0.145
+        }) && (0.065..0.12).contains(&p.x.abs())
+    }))
     .unwrap_or_default();
-    let shoulder = DVec3::new(0.103, -0.082, chest.z);
-    let pivot = DVec3::new(
-        0.,
-        ground.y + pattern.high * height,
-        -0.01 - scale * chest.z,
-    );
+    let shoulder = DVec3::new(width, -pit, chest.z);
+    let pivot = DVec3::new(0., ground.y + high * height, -0.01 - scale * chest.z);
     // Follow two legs only where the source has a persistent centre gap.
     // Sample both sides together to avoid introducing an artificial lean.
     let mut offsets = [DVec3::ZERO; 13];
@@ -624,7 +676,7 @@ fn outfit(
         let side = || {
             points
                 .iter()
-                .filter(|p| p.x * sign > 0. && p.y > -0.46)
+                .filter(|p| p.x * sign > 0. && p.y > -cuff)
                 .map(|p| p.with_x(p.x.abs()))
         };
         let x = side().map(|v| v.x).reduce(f64::max)?;
@@ -663,7 +715,7 @@ fn outfit(
             bow: (bow - direction * bow.dot(direction)).clamp_length_max(0.065),
         };
         let mut target = joints(profile, sign)?;
-        if length > 0.42 || tip.x > 0.415 {
+        if (length > 0.42 || tip.x > 0.415) && !narrow {
             let suffix = if sign > 0. {
                 "middle_03_l"
             } else {
@@ -679,6 +731,21 @@ fn outfit(
     let pair = measure(-1.)
         .zip(measure(1.))
         .filter(|((a, _), (b, _))| (a.tube.length - b.tube.length).abs() < 0.075);
+    let gauntlets = if paired {
+        ground::gauntlets(&points, &topology.components, profile)
+    } else {
+        None
+    };
+    // Only the width of the upper part matters here. A flared skirt
+    // can be much wider than both sleeves combined.
+    let fixed = if pair.is_some()
+        && (narrow
+            || (grounded && !head && points.iter().all(|p| p.y <= -cuff || p.x.abs() < 0.24)))
+    {
+        ground::lower_panels(&points, &topology.components, narrow)
+    } else {
+        Vec::new()
+    };
     for (i, p) in points.iter_mut().enumerate() {
         if i % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
@@ -690,26 +757,46 @@ fn outfit(
             let d = offsets[j].lerp(offsets[j + 1], t - j as f64) * ramp(0.49, 0.625, -p.y);
             core += d * DVec3::new(p.x.signum() * ramp(0., 0.018, p.x.abs()), 1., 1.);
         }
-        if let Some((right, left)) = &pair {
+        if let Some(hands) = gauntlets
+            && p.x.abs() > 0.21
+        {
+            let (origin, rot, target) = hands[usize::from(p.x > 0.)];
+            core = target + rot * (*p - origin) * scale;
+        } else if let Some((right, left)) = &pair
+            && !(brim && p.y >= -0.10)
+            && !fixed.get(i).copied().unwrap_or(false)
+        {
             let sign = if p.x > 0. { 1. } else { -1. };
             let (arm, y) = if sign > 0. { left } else { right };
             let q = p.with_x(p.x.abs());
             // Fade toward the centre line and below the cuff rather than
             // rotating the skirt, belt or lower sleeves into each other.
             let cuff_band = if *y > -0.18 { 0.15 } else { 0.085 };
-            let weight = ramp(0.098, 0.158, q.x)
-                * ramp(*y - cuff_band, *y - cuff_band + 0.066, q.y)
-                * ramp(
-                    0.16,
-                    0.085,
-                    q.distance(
-                        shoulder + arm.tube.direction * (q - shoulder).dot(arm.tube.direction),
-                    ),
-                );
+            let weight = if fixed.is_empty() {
+                (if narrow {
+                    ramp(0.172, 0.216, q.x)
+                } else {
+                    ramp(0.098, 0.158, q.x)
+                }) * ramp(*y - cuff_band, *y - cuff_band + 0.066, q.y)
+                    * ramp(
+                        if narrow { 0.23 } else { 0.16 },
+                        if narrow { 0.125 } else { 0.085 },
+                        q.distance(
+                            shoulder + arm.tube.direction * (q - shoulder).dot(arm.tube.direction),
+                        ),
+                    )
+            } else if narrow {
+                ramp(0.10, 0.34, -q.y)
+            } else {
+                ramp(0.09, 0.24, -q.y)
+            };
             let dst = arm.map(q, scale) * DVec3::new(sign, 1., 1.);
             core = core.lerp(dst, weight);
         }
         *p = core;
+    }
+    if !fixed.is_empty() && ankles.is_some() {
+        ground::trim(profile, &topology, &mut points, height, ground.y, stop)?;
     }
     Ok(points)
 }
@@ -719,13 +806,12 @@ fn outfit(
 // actual panel connectivity and only accept a left/right pair.
 fn hanging(
     profile: &Profile,
-    mesh: &Mesh,
+    topology: &ad_geometry::Topology,
     points: &[DVec3],
     pattern: Pattern,
     height: f64,
     stop: &AtomicBool,
 ) -> Result<Option<Vec<DVec3>>> {
-    let topology = ad_geometry::Topology::build(mesh);
     let mut sleeves = [None, None];
     for (index, ids) in topology.components.iter().enumerate() {
         let Some((a, b)) = bounds(ids.iter().map(|&i| points[i])) else {
