@@ -818,6 +818,33 @@ export class Viewport {
     );
     this.draw = true;
   }
+  // The native preview reports the exact world-space triangles of the
+  // proposed copy. Keep them legible even when the body covers the cap.
+  showOpenings(triangles: number[][]) {
+    const geometry = new T.BufferGeometry();
+    geometry.setAttribute(
+      "position",
+      new T.Float32BufferAttribute(triangles.flat(), 3),
+    );
+    const material = new T.MeshBasicMaterial({
+      color: 0xffae42,
+      transparent: true,
+      opacity: 0.8,
+      depthTest: false,
+      depthWrite: false,
+      side: T.DoubleSide,
+    });
+    const overlay = new T.Mesh(geometry, material);
+    overlay.renderOrder = 1000;
+    this.scene.add(overlay);
+    this.draw = true;
+    return () => {
+      this.scene.remove(overlay);
+      geometry.dispose();
+      material.dispose();
+      this.draw = true;
+    };
+  }
   // Resolve a click in the same pose as the rendered meshes. A CPU ray on
   // the source triangles would miss displaced cloth and select covered layers.
   private pickTarget = new T.WebGLRenderTarget(1, 1);

@@ -1,4 +1,4 @@
-//! Optional repair for static display meshes with separate panels sealing
+//! Optional repair for static display meshes with triangles sealing
 //! the collar, waist or cuffs. Never infer openings from a garment's name.
 //! Only a new, explicitly requested working copy can lose triangles.
 use super::{
@@ -6,7 +6,9 @@ use super::{
     pattern::{Cut, Pattern},
     wardrobe::Piece,
 };
-use ad_domain::Mesh;
+use ad_domain::{FaceId, Mesh};
+use ad_geometry::Surface;
+use ad_interchange::Profile;
 use glam::DVec3;
 use std::sync::atomic::AtomicBool;
 
@@ -67,20 +69,238 @@ pub(super) fn count(mask: &[bool]) -> usize {
     mask.iter().filter(|&&b| b).count()
 }
 
-pub(super) fn find(
-    body: &Mesh,
+#[derive(Clone, Copy)]
+struct Path {
+    start: DVec3,
+    end: DVec3,
+    region: &'static str,
+    side: i8,
+}
+
+fn paths(profile: &Profile, cut: Cut) -> Vec<Path> {
+    let mut paths = Vec::new();
+    let at = |name: &str| {
+        profile
+            .rig
+            .0
+            .iter()
+            .find(|bone| bone.name == name)
+            .map(|bone| bone.bind.w_axis.truncate())
+    };
+    let mut add = |a: &str, b: &str, region, side| {
+        if let Some((start, end)) = at(a).zip(at(b)) {
+            paths.push(Path {
+                start,
+                end,
+                region,
+                side,
+            });
+        }
+    };
+    if cut != Cut::Legs {
+        add("spine_05", "neck_01", "Neck", 0);
+        add("neck_01", "head", "Neck", 0);
+    }
+    add("pelvis", "spine_03", "Waist", 0);
+    for (suffix, side) in [("l", 1), ("r", -1)] {
+        let bone = |part: &str| format!("{part}_{suffix}");
+        if cut != Cut::Legs {
+            add(&bone("upperarm"), &bone("lowerarm"), "Armholes", side);
+            add(&bone("lowerarm"), &bone("hand"), "Cuffs", side);
+        }
+        if matches!(cut, Cut::Legs | Cut::Outfit | Cut::Placed) {
+            add(&bone("foot"), &bone("calf"), "Ankles", side);
+        }
+        if matches!(cut, Cut::Upper | Cut::Sleeves | Cut::Placed) {
+            add(&bone("calf"), &bone("thigh"), "Hem", side);
+        }
+    }
+    paths
+}
+
+fn pierces([a, b, c]: [DVec3; 3], path: Path) -> Option<DVec3> {
+    let u = b - a;
+    let v = c - a;
+    let ray = path.end - path.start;
+    let n = u.cross(v).try_normalize()?;
+    if n.dot(ray.try_normalize()?).abs() < 0.6 {
+        return None;
+    }
+    let point = path.start + ray * (n.dot(a - path.start) / n.dot(ray));
+    if (point - path.start).dot(point - path.end) > 0. {
+        return None;
+    }
+    let weights = ad_geometry::project([a, b, c], point);
+    ((a * weights.x + b * weights.y + c * weights.z).distance_squared(point) < 1e-14)
+        .then_some(point)
+}
+
+fn triangle(mesh: &Mesh, points: &[DVec3], id: FaceId) -> [DVec3; 3] {
+    mesh.faces[id.0 as usize]
+        .vertices
+        .map(|v| points[v.0 as usize])
+}
+
+fn fraction(mesh: &Mesh, points: &[DVec3], mask: &[bool]) -> f64 {
+    if mask.is_empty() {
+        return 0.;
+    }
+    let mut part = 0.;
+    let mut all = 0.;
+    for (face, &remove) in mesh.faces.iter().zip(mask) {
+        let [a, b, c] = face.vertices.map(|v| points[v.0 as usize]);
+        let area = (b - a).cross(c - a).length();
+        all += area;
+        if remove {
+            part += area;
+        }
+    }
+    if all > 0. { part / all } else { 1. }
+}
+
+// A cap bridges a rim. A free-floating badge or adjacent panel has no
+// such connection, even if a bone passes through it. Compare the source
+// coordinates so duplicated corners at a UV boundary still match.
+fn attached(mesh: &Mesh, mask: &[bool]) -> bool {
+    use std::collections::HashSet;
+    let corners = |face: &ad_domain::Face| {
+        face.vertices.map(|id| {
+            mesh.positions[id.0 as usize]
+                .to_array()
+                .map(|n| if n == 0. { 0 } else { n.to_bits() })
+        })
+    };
+    let removed = || {
+        mesh.faces
+            .iter()
+            .zip(mask)
+            .filter(|(_, skip)| **skip)
+            .map(|(f, _)| corners(f))
+    };
+    let mut unmatched: HashSet<_> = removed().flatten().collect();
+    for (face, &skip) in mesh.faces.iter().zip(mask) {
+        if !skip {
+            for key in corners(face) {
+                unmatched.remove(&key);
+            }
+        }
+    }
+    removed().all(|face| face.iter().filter(|&key| unmatched.contains(key)).count() <= 1)
+}
+
+// Follow only shared chords through the body. A UV island can contain a
+// cap AND the complete sleeve. Never flood into the visible outer panel.
+fn fan(
+    surface: &Surface,
     mesh: &Mesh,
     points: &[DVec3],
+    hits: &[FaceId],
+    seed: FaceId,
+) -> Vec<FaceId> {
+    let [a, b, c] = triangle(mesh, points, seed);
+    let axis = (b - a).cross(c - a).normalize_or_zero();
+    let mut stack = vec![seed];
+    let mut fan = Vec::new();
+    while let Some(id) = stack.pop() {
+        if fan.contains(&id) {
+            continue;
+        }
+        let tri = triangle(mesh, points, id);
+        let [a, b, c] = tri;
+        if (b - a).cross(c - a).normalize_or_zero().dot(axis) < 0.70
+            || tri
+                .iter()
+                .any(|&p| surface.nearest(p).gap(p).is_some_and(|d| d < -0.001))
+        {
+            continue;
+        }
+        fan.push(id);
+        if fan.len() > 64 {
+            return Vec::new();
+        }
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            let mid = (u + v) * 0.5;
+            if surface.nearest(mid).gap(mid).is_none_or(|d| d >= -0.002) {
+                continue;
+            }
+            for &next in hits {
+                if next == id {
+                    continue;
+                }
+                let adjacent = triangle(mesh, points, next);
+                if adjacent.contains(&u) && adjacent.contains(&v) {
+                    stack.push(next);
+                }
+            }
+        }
+    }
+    fan
+}
+
+#[derive(Default)]
+pub(super) struct Detection {
+    pub mask: Vec<bool>,
+    regions: Vec<&'static str>,
+}
+
+pub(super) fn find(
+    profile: &Profile,
+    mesh: &Mesh,
+    points: &[DVec3],
+    cut: Cut,
     stop: &AtomicBool,
-) -> Result<Vec<bool>> {
-    let surface = ad_geometry::Surface::build(body, stop).map_err(author::failure)?;
+) -> Result<Detection> {
+    let surface = Surface::build(&profile.body, stop).map_err(author::failure)?;
     let hits = surface
         .crossed_faces_at(mesh, points, stop)
         .map_err(author::failure)?;
-    if hits.len() < 5 {
-        return Ok(Vec::new());
+    if !(2..=1024).contains(&hits.len()) || mesh.faces.len() < 100 {
+        return Ok(Detection::default());
     }
-    components(mesh, &hits, stop)
+    let detached = components(mesh, &hits, stop)?;
+    let mut patches = vec![];
+    for path in paths(profile, cut) {
+        ad_geometry::check(stop).map_err(author::failure)?;
+        let mut seeds = hits.iter().copied().filter(|&id| {
+            pierces(triangle(mesh, points, id), path)
+                .is_some_and(|p| surface.nearest(p).gap(p).is_some_and(|d| d < -0.012))
+        });
+        let Some(seed) = seeds.next() else { continue };
+        let panel = fan(&surface, mesh, points, &hits, seed);
+        // Two separate intersections along the limb usually mean that
+        // the arm is outside its sleeve. Cutting holes cannot fix that.
+        if panel.len() < 2 || seeds.any(|id| !panel.contains(&id)) {
+            continue;
+        }
+        patches.push((path, panel, detached.get(seed.0 as usize) == Some(&true)));
+    }
+    let mut mask = vec![false; mesh.faces.len()];
+    let mut regions = vec![];
+    for (path, panel, detached) in &patches {
+        if path.side != 0
+            && !detached
+            && !patches
+                .iter()
+                .any(|(other, _, _)| other.region == path.region && other.side == -path.side)
+        {
+            continue;
+        }
+        for id in panel {
+            mask[id.0 as usize] = true;
+        }
+        if !regions.contains(&path.region) {
+            regions.push(path.region);
+        }
+    }
+    if regions.is_empty()
+        || count(&mask) > mesh.faces.len() / 20
+        || fraction(mesh, &mesh.positions, &mask) > 0.08
+        || fraction(mesh, points, &mask) > 0.16
+        || !attached(mesh, &mask)
+    {
+        return Ok(Detection::default());
+    }
+    Ok(Detection { mask, regions })
 }
 
 #[derive(serde::Deserialize)]
@@ -90,6 +310,8 @@ pub(super) struct Request {
     pub placement: Placement,
     pub pattern: Pattern,
     pub ease: f64,
+    #[serde(default, rename = "autoRange")]
+    pub auto_range: bool,
 }
 
 impl Request {
@@ -119,7 +341,11 @@ impl Request {
             || !layout.pose.is_empty()
             || !layout.weight_locks.is_empty()
             || !layout.lining.is_empty()
-            || !matches!(self.pattern.cut, Cut::Sleeves | Cut::Placed)
+            || !matches!(
+                self.pattern.cut,
+                Cut::Upper | Cut::Legs | Cut::Outfit | Cut::Sleeves | Cut::Placed
+            )
+            || self.pattern.skip_correction
             || !matches!(
                 edit.filename.to_lowercase().rsplit('.').next(),
                 Some("glb" | "gltf")
@@ -134,17 +360,25 @@ impl Request {
     }
 }
 
+#[derive(Default, serde::Serialize)]
+pub(super) struct Review {
+    count: usize,
+    regions: Vec<&'static str>,
+    percent: f64,
+    triangles: Vec<[f32; 3]>,
+}
+
 #[tauri::command]
 pub(super) async fn blocked_openings(
     state: tauri::State<'_, Studio>,
     request: Request,
-) -> std::result::Result<usize, String> {
+) -> std::result::Result<Review, String> {
     let current = state.current.clone();
     tauri::async_runtime::spawn_blocking(move || {
         let (profile, draft, points) = {
             let ws = current.lock().map_err(|_| "Restart the editor.")?;
             let Ok((piece, points)) = request.source(&ws) else {
-                return Ok(0);
+                return Ok(Review::default());
             };
             (
                 piece.scene.profile.clone().ok_or("Select a body.")?,
@@ -152,9 +386,31 @@ pub(super) async fn blocked_openings(
                 points.to_vec(),
             )
         };
-        let mask = find(&profile.body, &draft.mesh, &points, &AtomicBool::new(false))
-            .map_err(|e| e.detail)?;
-        Ok(count(&mask))
+        let Detection { mask, regions } = find(
+            &profile,
+            &draft.mesh,
+            &points,
+            request.pattern.cut,
+            &AtomicBool::new(false),
+        )
+        .map_err(|e| e.detail)?;
+        let triangles = draft
+            .mesh
+            .faces
+            .iter()
+            .zip(&mask)
+            .filter(|(_, remove)| **remove)
+            .flat_map(|(face, _)| {
+                face.vertices
+                    .map(|v| points[v.0 as usize].as_vec3().to_array())
+            })
+            .collect();
+        Ok(Review {
+            count: count(&mask),
+            regions,
+            percent: 100. * fraction(&draft.mesh, &points, &mask),
+            triangles,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -291,6 +547,34 @@ pub(super) fn copy_scene(
     Ok(scene)
 }
 
+// The importer preserves retained face order. Match corners, not nearby
+// positions, so two coincident seams keep their own preview coordinates.
+fn retained(source: &Mesh, points: &[DVec3], mask: &[bool], copy: &Mesh) -> Result<Vec<DVec3>> {
+    let invalid_copy = || invalid("The working copy changed. Preview the garment again.");
+    if source.faces.len() != mask.len()
+        || points.len() != source.positions.len()
+        || source.faces.len() != copy.faces.len() + count(mask)
+    {
+        return Err(invalid_copy());
+    }
+    let mut placed = vec![None; copy.positions.len()];
+    let kept = source.faces.iter().zip(mask).filter(|(_, skip)| !**skip);
+    for ((before, _), after) in kept.zip(&copy.faces) {
+        for (u, v) in before.vertices.into_iter().zip(after.vertices) {
+            let (i, j) = (u.0 as usize, v.0 as usize);
+            if source.positions[i] != copy.positions[j] || placed[j].is_some_and(|p| p != points[i])
+            {
+                return Err(invalid_copy());
+            }
+            placed[j] = Some(points[i]);
+        }
+    }
+    placed
+        .into_iter()
+        .collect::<Option<_>>()
+        .ok_or_else(invalid_copy)
+}
+
 pub(super) fn build(
     piece: &Piece,
     points: &[DVec3],
@@ -305,19 +589,32 @@ pub(super) fn build(
         .clone()
         .ok_or_else(|| invalid("Select a body."))?;
     let edit = piece.edit();
-    let mask = find(&profile.body, &edit.draft.mesh, points, stop)?;
+    let mask = find(
+        &profile,
+        &edit.draft.mesh,
+        points,
+        request.pattern.cut,
+        stop,
+    )?
+    .mask;
     if expected == 0 || count(&mask) != expected {
         return Err(invalid("Check the opening count again."));
     }
     let mut scene = copy_scene(piece, &mask, stop)?;
+    let placed = retained(
+        &edit.draft.mesh,
+        points,
+        &mask,
+        &scene.edit.as_ref().unwrap().draft.mesh,
+    )?;
     let message = author::tailor(
         &mut scene,
         0,
         request.placement,
         author::Tailoring {
-            auto_range: false,
+            auto_range: request.auto_range && request.pattern.cut != Cut::Placed,
             placement_only: false,
-            cached: None,
+            cached: Some(placed),
             dress: false,
             hem: None,
             distance,
@@ -331,8 +628,231 @@ pub(super) fn build(
 
 #[cfg(test)]
 mod tests {
+    use super::super::{Action, CachedFit, TaskProgress, catalog};
     use super::*;
     use ad_domain::{Face, FaceId, VertexId};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_a_small_seal_on_the_rim_can_be_opened() -> Result<()> {
+        let mut profile = ad_interchange::load_profile(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../../tests/fixtures/fixed/data/profile.json"),
+        )?;
+        let stop = AtomicBool::new(false);
+        let mut mesh = profile.body.clone();
+        let face = |ids: [u32; 3]| Face {
+            vertices: ids.map(VertexId),
+            slot: 0,
+        };
+        let tube = |mesh: &mut Mesh, radius: f64, start: f64, end: f64| {
+            mesh.faces.clear();
+            mesh.positions.clear();
+            for h in 0..=16 {
+                let y = start + (end - start) * f64::from(h) / 16.;
+                for (j, (x, z)) in [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)]
+                    .into_iter()
+                    .enumerate()
+                {
+                    mesh.positions.push(DVec3::new(radius * x, y, radius * z));
+                    if h < 16 {
+                        let a = 4 * h + j as u32;
+                        let b = 4 * h + (j as u32 + 1) % 4;
+                        mesh.faces
+                            .extend([face([a, a + 4, b]), face([b, a + 4, b + 4])]);
+                    }
+                }
+            }
+            let mut corner = mesh.corners[0].clone();
+            corner.normal = glam::Vec3::ZERO;
+            mesh.corners = vec![corner; mesh.faces.len() * 3];
+        };
+        tube(&mut profile.body, 0.045, -1.05, 0.95);
+        for p in &mut profile.body.positions {
+            p.x += 0.007;
+        }
+        profile.rig.0 = [("neck_01", -0.1), ("head", 0.1)]
+            .map(|(name, y)| {
+                let bind = glam::DMat4::from_translation(DVec3::Y * y);
+                ad_domain::Bone {
+                    name: name.to_owned(),
+                    parent: None,
+                    bind,
+                    inverse_bind: bind.inverse(),
+                }
+            })
+            .into();
+        tube(&mut mesh, 0.075, -0.8, 0.);
+        let mut copy = mesh.clone();
+        mesh.faces.extend([face([64, 66, 65]), face([64, 67, 66])]);
+        mesh.corners.extend_from_within(0..6);
+        let scan = |m: &Mesh, cut| find(&profile, m, &m.positions, cut, &stop);
+        let found = scan(&mesh, Cut::Upper)?;
+        assert_eq!(found.regions, ["Neck"]);
+        assert_eq!(count(&found.mask), 2);
+        assert!(found.mask[128..].iter().all(|&b| b));
+        assert_eq!(
+            retained(&mesh, &mesh.positions, &found.mask, &copy)?,
+            mesh.positions
+        );
+        copy.positions[0].x += 0.01;
+        assert!(retained(&mesh, &mesh.positions, &found.mask, &copy).is_err());
+        assert!(scan(&mesh, Cut::Legs)?.mask.is_empty());
+        let mut oversized = mesh.clone();
+        for p in &mut oversized.positions {
+            p.y *= 0.1;
+        }
+        assert!(scan(&oversized, Cut::Upper)?.mask.is_empty());
+        // Duplicated rim positions are common at UV seams. A panel
+        // displaced away from the seam must not become a proposed cut.
+        mesh.positions.extend_from_within(64..68);
+        mesh.faces[128..].clone_from_slice(&[face([68, 70, 69]), face([68, 71, 70])]);
+        assert_eq!(count(&scan(&mesh, Cut::Upper)?.mask), 2);
+        for p in &mut mesh.positions[68..] {
+            p.x += 0.002;
+        }
+        assert!(scan(&mesh, Cut::Upper)?.mask.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Needs local static garment cases and a registered body"]
+    fn open_working_copies() -> Result<()> {
+        let manifest =
+            std::path::PathBuf::from(std::env::var("ASSDRIP_QA_OPENINGS").map_err(invalid)?);
+        let cases: Vec<serde_json::Value> =
+            serde_json::from_slice(&std::fs::read(&manifest)?).map_err(invalid)?;
+        let hash = std::env::var("ASSDRIP_QA_HASH").map_err(invalid)?;
+        let library = catalog::library()?;
+        let card = catalog::list(&library)?
+            .into_iter()
+            .find(|c| c.hash == hash)
+            .ok_or_else(|| invalid("Unknown profile"))?;
+        let profile = Arc::new(catalog::reopen(&library, &card)?);
+        let stop = AtomicBool::new(false);
+        let surface = Surface::build(&profile.body, &stop).map_err(author::failure)?;
+        let mut opened = 0;
+        for case in cases {
+            let action = &case["action"];
+            if action["type"] != "tailor" || action["pattern"].is_null() {
+                continue;
+            }
+            let path = manifest
+                .parent()
+                .unwrap()
+                .join(case["path"].as_str().unwrap());
+            let draft = match ad_import::read(&path) {
+                Ok(d) => d,
+                Err(e)
+                    if matches!(
+                        e.code,
+                        "AD_REPAIR"
+                            | "AD_COPY"
+                            | "AD_COPY_BOTH"
+                            | "AD_COPY_TEXTURES"
+                            | "AD_COPY_GEOMETRY"
+                    ) =>
+                {
+                    ad_import::working_copy_at(&path, &stop, 50_000)?
+                }
+                Err(e) => return Err(e),
+            };
+            let mut ws = Workspace::default();
+            ws.wardrobe.profile = Some(profile.clone());
+            ws.wardrobe.add(crate::scene::Scene::from_draft(
+                &path,
+                Some(profile.clone()),
+                draft,
+            )?)?;
+            let before = &ws.wardrobe.pieces[0];
+            let request = Request {
+                id: before.id.clone(),
+                revision: before.edit().history.revision.0,
+                placement: Placement::default(),
+                ease: action["ease"].as_f64().unwrap(),
+                pattern: serde_json::from_value(action["pattern"].clone()).map_err(invalid)?,
+                auto_range: action["autoRange"].as_bool().unwrap_or(false),
+            };
+            let source = before.edit().draft.clone();
+            let gap = request.ease / 1000.;
+            let points =
+                request
+                    .pattern
+                    .preview(&profile, &source.mesh, gap, &request.placement, &stop)?;
+            let crossed = surface
+                .crossed_faces_at(&source.mesh, &points, &stop)
+                .map_err(author::failure)?;
+            let Detection { mask, regions } =
+                find(&profile, &source.mesh, &points, request.pattern.cut, &stop)?;
+            let expected = count(&mask);
+            print!(
+                "{} {} hits, {} proposed {:?}",
+                path.file_name().unwrap().to_string_lossy(),
+                crossed.len(),
+                expected,
+                regions
+            );
+            if expected == 0 {
+                println!();
+                continue;
+            }
+            assert!(
+                mask.iter()
+                    .enumerate()
+                    .all(|(i, &remove)| !remove || crossed.contains(&FaceId(i as u32)))
+            );
+            assert!(fraction(&source.mesh, &source.mesh.positions, &mask) <= 0.08);
+            assert!(fraction(&source.mesh, &points, &mask) <= 0.16);
+            ws.registered = Some(CachedFit {
+                solved: None,
+                basis: None,
+                source: Arc::downgrade(&source),
+                body: Arc::downgrade(&profile),
+                placement: request.placement,
+                revision: request.revision,
+                hem: None,
+                pattern: Some(request.pattern),
+                gap,
+                points: points.clone(),
+            });
+            let result = ws.apply(
+                Action::OpenCopy {
+                    request,
+                    expected,
+                    distance: action["distance"].as_f64().unwrap(),
+                },
+                &stop,
+                &TaskProgress::default(),
+            )?;
+            let pieces = &ws.wardrobe.pieces;
+            assert_eq!(pieces.len(), 2);
+            assert!(!pieces[0].visible && pieces[1].visible);
+            assert!(Arc::ptr_eq(&source, &pieces[0].edit().draft));
+            assert_eq!(result["pieces"][1]["weighted"], true);
+            let copy = pieces[1].scene.garment().unwrap();
+            assert_eq!(copy.faces.len() + expected, source.mesh.faces.len());
+            assert_eq!(
+                copy.positions,
+                retained(&source.mesh, &points, &mask, &pieces[1].edit().draft.mesh)?
+            );
+            let after = surface
+                .crossed_faces(copy, &stop)
+                .map_err(author::failure)?
+                .len();
+            assert_eq!(after + expected, crossed.len());
+            let edit = pieces[1].edit();
+            let reopened = ad_import::from_inputs(&edit.filename, edit.draft.inputs.clone())?;
+            assert_eq!(reopened.mesh.faces, edit.draft.mesh.faces);
+            assert_eq!(reopened.mesh.positions, edit.draft.mesh.positions);
+            println!(
+                ", {:.2}% fitted area, {after} left",
+                100. * fraction(&source.mesh, &points, &mask)
+            );
+            opened += 1;
+        }
+        assert!(opened > 0);
+        Ok(())
+    }
     #[test]
     fn separate_only_across_a_clear_gap() -> Result<()> {
         let mut mesh = ad_interchange::load_profile(

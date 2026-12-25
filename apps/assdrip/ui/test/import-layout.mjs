@@ -376,6 +376,49 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   );
   assert.equal(await jacket.evaluate(() => window.actions.at(-1).expected), 14);
 
+  const vest = await open({
+    name: "Sample",
+    pieces: [{ name: "Vest", sourceName: "Vest.glb", faces: 230 }],
+    outfits: [],
+    fixture: {
+      blocked: {
+        count: 2,
+        regions: ["Armholes"],
+        percent: 2.15,
+        triangles: [
+          [-0.2, 1.2, 0],
+          [-0.15, 1.28, 0],
+          [-0.2, 1.2, 0.1],
+          [0.2, 1.2, 0],
+          [0.15, 1.28, 0],
+          [0.2, 1.2, 0.1],
+        ],
+      },
+    },
+  });
+  await vest.locator(".layer").click();
+  await vest.locator(".fitActions button").first().click();
+  await click("Position & fit");
+  await click("Review blocked openings");
+  const warning = vest.locator(".meshReview .infoBox");
+  assert.match(await warning.innerText(), /Armholes/);
+  assert.match(await warning.innerText(), /2 triangles.*2\.15%/);
+  await vest.locator(".meshReview .meshChoice").first().click();
+  assert.match(await warning.innerText(), /Select the copy/);
+  await click("Continue with original");
+  assert.equal(
+    await vest.evaluate(() => window.actions.some((a) => a.type === "openCopy")),
+    false,
+  );
+  await click("Review blocked openings");
+  await click("Fit open copy");
+  await vest.waitForFunction(() => window.actions.at(-1)?.type === "openCopy");
+  const copy = await vest.evaluate(() => window.actions.at(-1));
+  assert.equal(copy.expected, 2);
+  assert.equal(copy.request.pattern.cut, "upper");
+  assert.equal(copy.request.autoRange, true);
+  assert.equal(copy.distance, 85);
+
   const split = await open({
     name: "Sample",
     profile: null,

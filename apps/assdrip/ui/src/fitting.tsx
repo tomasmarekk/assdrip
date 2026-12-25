@@ -8,7 +8,7 @@ import {
 } from "./area-settings";
 import { PlacementFields, PlacementIcon } from "./placement-fields";
 import "./placement-fields.css";
-import { MeshReview } from "./mesh-review";
+import { MeshReview, type OpeningReview } from "./mesh-review";
 import { PanelHeading } from "./panels";
 import { Badge, Progress } from "@assdrip/ui";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
@@ -368,6 +368,11 @@ export function Fitting({
     accessory,
     placement: manual ? placement : undefined,
   });
+  const scanGarment =
+    !!cut &&
+    !accessory &&
+    correct &&
+    ["placed", "upper", "sleeves", "legs", "outfit"].includes(cut.cut);
   const isolated = step === 0 || review === "split";
   const key =
     locked || isolated
@@ -498,8 +503,7 @@ export function Fitting({
     if (key === null) return;
     fail(undefined);
     // The openings scan needs the same cached mesh in the native worker.
-    const known =
-      cut?.cut === "sleeves" || manual ? undefined : memo.current.get(key);
+    const known = scanGarment || manual ? undefined : memo.current.get(key);
     let current = true,
       frame = 0;
     function accept(points: Float32Array) {
@@ -534,7 +538,7 @@ export function Fitting({
             const points = new Float32Array(data);
             if (memo.current.size >= 4)
               memo.current.delete(memo.current.keys().next().value!);
-            if (!manual && cut?.cut !== "sleeves")
+            if (!manual && !scanGarment)
               memo.current.set(key, points);
             accept(points);
           },
@@ -773,28 +777,41 @@ export function Fitting({
     points &&
     ready &&
     (scanAccessory ||
-      (reviewing && correct) ||
-      (cut?.cut === "sleeves" &&
-        (placement === identity || status === "Fit updated")))
+      (scanGarment &&
+        (reviewing || placement === identity || status === "Fit updated")))
       ? JSON.stringify({
           id: item.id,
           revision: item.revision,
           ...(scanAccessory
             ? { accessory }
-            : { placement, pattern: cut, ease }),
+            : {
+                placement,
+                pattern: cut,
+                ease,
+                autoRange: !manual && weightRange === undefined,
+              }),
         })
       : null;
-  const [blocked, found] = useState<{ key: string; count: number }>();
+  const [blocked, found] = useState<{
+    key: string;
+    count: number;
+    proposal?: OpeningReview;
+  }>();
   useEffect(() => {
     if (!scanKey) return;
     let active = true;
     const timer = setTimeout(() => {
-      void invoke<number>(
+      void invoke<number | OpeningReview>(
         scanAccessory ? "blocked_accessory" : "blocked_openings",
         { request: JSON.parse(scanKey) },
       )
-        .then((count) => {
-          if (active) found({ key: scanKey, count });
+        .then((result) => {
+          if (active)
+            found(
+              typeof result === "number"
+                ? { key: scanKey, count: result }
+                : { key: scanKey, count: result.count, proposal: result },
+            );
         })
         .catch(() => {
           if (active) found(undefined);
@@ -1143,6 +1160,7 @@ export function Fitting({
         {...reviewProps}
         kind="open"
         count={openings}
+        proposal={blocked?.proposal}
         accept={() =>
           finish({
             type: scanAccessory ? "openAccessory" : "openCopy",

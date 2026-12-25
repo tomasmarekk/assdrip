@@ -2912,10 +2912,23 @@ mod interaction_tests {
                 if let Some(pattern) = pattern
                     && !anchors.contains_key(&name)
                     && count > 0
-                    && matches!(pattern.cut, pattern::Cut::Sleeves | pattern::Cut::Placed)
+                    && matches!(
+                        pattern.cut,
+                        pattern::Cut::Sleeves
+                            | pattern::Cut::Placed
+                            | pattern::Cut::Upper
+                            | pattern::Cut::Outfit
+                            | pattern::Cut::Legs
+                    )
                 {
-                    let mask =
-                        openings::find(&profile.body, &source.mesh, &actual.positions, &stop)?;
+                    let mask = openings::find(
+                        &profile,
+                        &source.mesh,
+                        &actual.positions,
+                        pattern.cut,
+                        &stop,
+                    )?
+                    .mask;
                     let expected = openings::count(&mask);
                     if expected > 0 {
                         let mut original = Workspace::default();
@@ -2949,6 +2962,7 @@ mod interaction_tests {
                             pattern,
                             placement,
                             ease: 3.,
+                            auto_range: false,
                         };
                         let result = original.apply(
                             Action::OpenCopy {

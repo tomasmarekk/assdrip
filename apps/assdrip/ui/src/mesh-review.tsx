@@ -8,12 +8,19 @@ import {
   Split,
   TriangleAlert,
 } from "lucide-react";
-import { useState } from "react";
+import { useLayoutEffect, useState } from "react";
 import type { Piece } from "./api";
 import type { Viewport } from "./viewport";
 import { LayerThumb } from "./layers";
 import { PanelHeading } from "./panels";
 import { Tool } from "./controls";
+
+export type OpeningReview = {
+  count: number;
+  regions: string[];
+  percent: number;
+  triangles: number[][];
+};
 
 type Review = {
   item: Piece;
@@ -21,7 +28,7 @@ type Review = {
   busy: boolean;
   back: () => void;
 } & (
-  | { kind: "open"; count: number; accept: () => void }
+  | { kind: "open"; count: number; proposal?: OpeningReview; accept: () => void }
   | { kind: "split"; axis: 0 | 1 | 2; accept: (positive?: boolean) => void }
 );
 
@@ -34,6 +41,10 @@ export function MeshReview(props: Review) {
     props.kind === "open" || (split && split.above > 2 * split.below) ? 1 : 0,
   );
   const [details, expand] = useState(false);
+  const proposal = props.kind === "open" ? props.proposal : undefined;
+  useLayoutEffect(() => {
+    if (proposal && choice === 1) return view.showOpenings(proposal.triangles);
+  }, [proposal, choice, view]);
   const describe = (faces?: number) =>
     !faces
       ? "Separate copy"
@@ -99,9 +110,23 @@ export function MeshReview(props: Review) {
           <div className="infoBox caution">
             <TriangleAlert />
             <div>
-              <strong>Possible blocked openings</strong>A copy will skip{" "}
-              {props.count.toLocaleString("en")} triangles and hide the original
-              layer. Check the lining and trim before export.
+              {proposal ? (
+                <>
+                  <strong>{proposal.regions.join(" · ")}</strong>
+                  The copy removes {props.count.toLocaleString("en")} triangles
+                  ({proposal.percent.toFixed(2)}% of the fitted surface).{" "}
+                  {choice === 1
+                    ? "Inspect the orange areas before fitting."
+                    : "Select the copy to see the areas in orange."}{" "}
+                  The original stays in Layers, hidden.
+                </>
+              ) : (
+                <>
+                  <strong>Possible blocked openings</strong>A copy will skip{" "}
+                  {props.count.toLocaleString("en")} triangles and hide the original
+                  layer. Check the lining and trim before export.
+                </>
+              )}
             </div>
           </div>
         ) : (
