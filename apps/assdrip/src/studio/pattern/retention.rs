@@ -204,13 +204,39 @@ pub(super) fn compare(
     if !current.needs_alternative() {
         return Ok(());
     }
+    // Keep an elevated top in its detected frame. Re-inferring the up axis
+    // as if a halter were an entire outfit swaps its neck with an armhole.
+    let oriented = if pattern.cut == Cut::Upper {
+        let (lo, hi) = mesh
+            .positions
+            .iter()
+            .fold((DVec3::INFINITY, DVec3::NEG_INFINITY), |(a, b), &p| {
+                (a.min(p), b.max(p))
+            });
+        raised_top(lo, hi).map(|axis| {
+            let mut work = mesh.clone();
+            for p in &mut work.positions {
+                *p = axis * *p;
+            }
+            work
+        })
+    } else {
+        None
+    };
     let shoulders = Pattern {
         cut: Cut::Outfit,
+        turns: if oriented.is_some() { 4 } else { pattern.turns },
         ..pattern
     };
     // The alternate registration is optional. Do not lose a valid fit if
     // it lacks arm landmarks. Always propagate cancellation.
-    let Ok(other) = shoulders.preview(profile, mesh, gap, &Default::default(), stop) else {
+    let Ok(other) = shoulders.preview(
+        profile,
+        oriented.as_ref().unwrap_or(mesh),
+        gap,
+        &Default::default(),
+        stop,
+    ) else {
         return ad_geometry::check(stop).map_err(author::failure);
     };
     let trial = Quality::measure(&skin, mesh, &other, stop)?;

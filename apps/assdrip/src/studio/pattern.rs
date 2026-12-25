@@ -151,11 +151,44 @@ fn waistcoat_axis(size: DVec3, center: DVec3, points: &[DVec3]) -> Option<DMat3>
     None
 }
 
+// An upper garment exported in the rest frame may still sit at chest
+// height above a ground origin, even when it is a shallow crop top or
+// has sleeves reaching sideways along Y. Look for an isolated vertical
+// axis and a centred horizontal span before using that origin.
+fn raised_top(lo: DVec3, hi: DVec3) -> Option<DMat3> {
+    let mid = (lo + hi) * 0.5;
+    let size = hi - lo;
+    let width = size.x.max(size.y);
+    if hi.z >= -width * 0.44
+        || -mid.z < size.max_element() * 0.85
+        || -mid.z > width * 8.
+        || size.z < width * 0.20
+        || !((lo.x..hi.x).contains(&0.) && (lo.y..hi.y).contains(&0.))
+        || mid.x.abs().max(mid.y.abs()) > width * 0.16
+    {
+        return None;
+    }
+    let mut upright = if size.y > size.x * 1.05 {
+        DMat3::from_cols(DVec3::Z, -DVec3::X, -DVec3::Y)
+    } else {
+        DMat3::from_cols(DVec3::X, DVec3::Z, -DVec3::Y)
+    };
+    if (upright * mid).z < -0.035 * width {
+        upright = DMat3::from_diagonal(DVec3::new(-1., 1., -1.)) * upright;
+    }
+    Some(upright)
+}
+
 // Axis lengths alone cannot distinguish +Z-up from -Z-up. A rotated
 // export can have either sign. Look for an empty channel between the legs,
 // or for two cuffs descending away from the shoulders. Use extents instead
 // of vertex counts so decorative seams do not choose the orientation.
 fn orient(cut: Cut, lo: DVec3, hi: DVec3, points: &[DVec3]) -> DMat3 {
+    if cut == Cut::Upper
+        && let Some(axis) = raised_top(lo, hi)
+    {
+        return axis;
+    }
     if cut == Cut::Skirt
         && let Some(axis) = skirt::upright(lo, hi, points)
     {
@@ -1222,6 +1255,23 @@ impl Pattern {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_raised_top_keeps_its_neck_above_the_hem_even_with_sideways_sleeves() {
+        for (span, front) in [
+            (DVec3::new(0.94, 0.26, 0.45), DVec3::Y),
+            (DVec3::new(0.31, 0.24, 0.18), -DVec3::Y),
+            (DVec3::new(0.31, 0.97, 0.58), DVec3::X),
+        ] {
+            let mid = front * 0.04 - DVec3::Z * 1.33;
+            let axis = raised_top(mid - span * 0.5, mid + span * 0.5).unwrap();
+            assert_eq!(axis * -DVec3::Z, DVec3::Y);
+            assert_eq!(axis * front, DVec3::Z);
+            assert_eq!(axis.determinant(), 1.);
+            assert!(raised_top(-span, span).is_none());
+            assert!(raised_top(mid + span, mid + span * 2.).is_none());
+        }
+    }
 
     #[test]
     fn thick_z_up_waistcoat_uses_a_continuous_front_and_preserves_winding() {
