@@ -914,7 +914,7 @@ fn register(
     source: &Mesh,
     spec: Accessory,
     stop: &AtomicBool,
-) -> Result<(Vec<DVec3>, Option<Skin>)> {
+) -> Result<(Vec<DVec3>, Option<Skin>, gloves::ShellFit)> {
     let kind = spec.kind;
     if let Some(mount) = spec.mount {
         if !matches!(kind, Kind::Hat | Kind::Glasses | Kind::Backpack) {
@@ -928,7 +928,7 @@ fn register(
     if binding.is_some() {
         contour::refine_accessory(profile, source, &mut out, 0.008, stop)?;
         gloves::ease_palms(profile, source, &mut out, stop)?;
-        return Ok((out, binding));
+        return Ok((out, binding, gloves::ShellFit::Unmatched));
     }
     if !spec.keep && matches!(kind, Kind::Hat | Kind::Glasses) && spec.turns == 0 {
         seat_headwear(profile, source, &mut out, kind, stop)?;
@@ -969,16 +969,13 @@ fn register(
             contour::strain::resolve(&profile.body, source, &mut out, stop)?;
         }
     } else if !spec.keep && matches!(kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
-        // If digit recognition failed, keep the wrist binding and avoid
-        // dragging fingertips towards an unrelated finger.
-        let seated = (spec.turns == 0).then(|| out.clone());
-        contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
-        if let Some(seated) = seated {
-            gloves::bound_correction(&seated, &source.faces, &mut out, stop)?;
-            gloves::clear_hand(&profile.body, source, &seated, &mut out, stop)?;
+        if spec.turns == 0 {
+            let matched = gloves::settle_shell(profile, source, kind, &mut out, stop)?;
+            return Ok((out, None, matched));
         }
+        contour::refine_accessory(profile, source, &mut out, 0.009, stop)?;
     }
-    Ok((out, None))
+    Ok((out, None, gloves::ShellFit::Unmatched))
 }
 
 // Support a single shoe across its whole width. Give the toe box the
@@ -1133,7 +1130,7 @@ pub(super) async fn accessory_preview(
                 p.edit().draft.clone(),
             )
         };
-        let (points, _) = register(&profile, &source.mesh, accessory, &AtomicBool::new(false))
+        let (points, _, _) = register(&profile, &source.mesh, accessory, &AtomicBool::new(false))
             .map_err(|e| e.detail)?;
         Ok(tauri::ipc::Response::new(encode_points(&points)))
     })
@@ -1169,6 +1166,22 @@ fn contact_notice(count: usize, message: String) -> String {
     } else {
         format!(
             "Partial fit · {count} faces cross the body in the reference pose. Adjust placement before export.\n{message}"
+        )
+    }
+}
+// Only the first line is visible until the user expands Details.
+fn opposite_hand_notice(crossings: usize, kind: Kind) -> String {
+    let side = if kind == Kind::GloveLeft {
+        "Right"
+    } else {
+        "Left"
+    };
+    let tip = format!("Thumb looks reversed. Try {side} under Hand placement.");
+    if crossings == 0 {
+        tip
+    } else {
+        format!(
+            "Partial fit · {crossings} faces cross the body. {tip}\nCheck the thumb and cuff in the reference pose before export."
         )
     }
 }
@@ -1317,15 +1330,25 @@ pub(super) fn wear(
         return Err(invalid("Check accessory position."));
     }
     let source = &edit.draft.mesh;
-    let (mut points, binding) = register(&profile, source, spec, stop)?;
-    let binding = binding
-        .map(|skin| gloves::surface_binding(&profile, source, &points, skin, stop))
-        .transpose()?;
+    let (mut points, binding, matched) = register(&profile, source, spec, stop)?;
+    let articulated = binding.is_some();
+    let binding = if let Some(skin) = binding {
+        Some(gloves::surface_binding(
+            &profile, source, &points, skin, stop,
+        )?)
+    } else if !spec.keep
+        && spec.turns == 0
+        && matches!(spec.kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight)
+    {
+        gloves::shell_binding(&profile, source, &points, spec.kind, matched, stop)?
+    } else {
+        None
+    };
+    let shell = !articulated && binding.is_some();
     let m = placement.matrix(DVec3::ZERO);
     for p in &mut points {
         *p = m.transform_point3(*p);
     }
-    let articulated = binding.is_some();
     let mesh = finish(&profile, source, points, binding, spec, stop)?;
     let surface = ad_geometry::Surface::unsigned(&profile.body, stop).map_err(author::failure)?;
     let mut crossings = surface
@@ -1398,6 +1421,9 @@ pub(super) fn wear(
     }
     bind(&mut w.get_mut(id)?.scene, mesh, spec.settings());
     w.dirty = true;
+    if matched == gloves::ShellFit::OppositeHand {
+        return Ok(opposite_hand_notice(crossings, spec.kind));
+    }
     Ok(contact_notice(
         crossings,
         if duplicate {
@@ -1409,6 +1435,8 @@ pub(super) fn wear(
                 "{} follows the fingers. Check the thumb and cuff in motion.",
                 spec.kind.label()
             )
+        } else if shell {
+            "Glove follows the wrist with approximate finger bends. Check the fit in motion.".into()
         } else if matches!(spec.kind, Kind::Gloves | Kind::GloveLeft | Kind::GloveRight) {
             "Glove bound to the hand. Individual fingers were not matched.".into()
         } else {
@@ -1485,6 +1513,14 @@ mod tests {
     fn contact_warning_distinguishes_attachment_from_a_clear_fit() {
         assert_eq!(contact_notice(0, "Attached".into()), "Attached");
         assert!(contact_notice(12, "Attached".into()).starts_with("Partial fit · 12 faces"));
+    }
+    #[test]
+    fn reversed_thumb_and_crossing_count_remain_visible_without_expanding_details() {
+        let warning = opposite_hand_notice(12, Kind::GloveRight);
+        let visible = warning.lines().next().unwrap();
+        assert!(visible.contains("12 faces cross the body"));
+        assert!(visible.contains("Try Left under Hand placement"));
+        assert!(opposite_hand_notice(0, Kind::GloveLeft).contains("Try Right"));
     }
     #[test]
     fn rigid_mount_keeps_legacy_defaults_and_respects_source_size() {

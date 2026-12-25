@@ -153,7 +153,7 @@ export function LimbPlacement({
       {!manual && (
         <small className="areaHelp">
           {!shoe
-            ? "Check fingers in motion and restore visible skin around the cuff."
+            ? "Check the thumb and cuff. If the thumb points backward, try the other hand."
             : side === "pair"
               ? "Use Both for a file that contains the pair. The ankle follows the lower leg."
               : duplicate

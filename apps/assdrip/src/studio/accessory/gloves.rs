@@ -1,7 +1,18 @@
 //! A separated pair may be stored in either order. Find the five
 //! fingertip islands below the palm, then bend each one onto its chain.
-//! Ambiguous or fused fingers retain the rigid hand attachment.
+//! Ambiguous or fused fingers use a continuous field across the palm.
 use super::*;
+mod landmarks;
+mod shell;
+pub(super) use landmarks::settle_shell;
+pub(super) use shell::shell_binding;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ShellFit {
+    Unmatched,
+    FingerRow,
+    OppositeHand,
+}
 
 const DIGITS: [&str; 5] = ["thumb", "index", "middle", "ring", "pinky"];
 
@@ -243,22 +254,87 @@ pub(super) fn clear_hand(
     points: &mut [DVec3],
     stop: &AtomicBool,
 ) -> Result<()> {
-    use std::collections::{HashMap, HashSet};
-    const STEP: f64 = 0.006;
     let surface = ad_geometry::Surface::build(body, stop).map_err(author::failure)?;
     let mut scan = surface.track_crossings(mesh);
-    let before = scan(points, stop).map_err(author::failure)?.len();
+    let mut before = scan(points, stop).map_err(author::failure)?.len();
+    // At a folded knuckle the first lift can expose a different surface.
+    // Re-sample that contact on the accepted fit, keeping the original
+    // shell as the reference for both displacement and seam strain.
+    let mut lifted = false;
+    for refine in [false, true] {
+        if refine && before == 0 {
+            break;
+        }
+        let follow = refine && !lifted;
+        let base = if follow { &*points } else { seated };
+        let Some(Pressure { mut trial, samples }) =
+            hand_pressure(&surface, base, follow, lifted, before == 0, stop)?
+        else {
+            continue;
+        };
+        if follow {
+            for (p, &rest) in trial.iter_mut().zip(seated) {
+                *p = rest + (*p - rest).clamp_length_max(0.012);
+            }
+        }
+        bound_correction(seated, &mesh.faces, &mut trial, stop)?;
+        let after = scan(&trial, stop).map_err(author::failure)?.len();
+        if after > before {
+            continue;
+        }
+        // A lower count alone could just mean a tip disappeared completely
+        // inside the hand. Verify signed depth on the same material points.
+        let depth = |vertices: &[DVec3]| -> Result<f64> {
+            let mut sum = 0.;
+            for (n, &i) in samples.iter().enumerate() {
+                if n % 512 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                let p = vertices[i];
+                if let Some(gap) = surface.nearest(p).gap(p) {
+                    sum += gap.min(0.).powi(2);
+                }
+            }
+            Ok(sum)
+        };
+        let old_depth = depth(points)?;
+        let new_depth = depth(&trial)?;
+        if new_depth <= old_depth && (after < before || new_depth < old_depth * 0.8) {
+            points.copy_from_slice(&trial);
+            before = after;
+            lifted = true;
+        }
+    }
+    Ok(())
+}
+
+struct Pressure {
+    trial: Vec<DVec3>,
+    samples: Vec<usize>,
+}
+
+fn hand_pressure(
+    surface: &ad_geometry::Surface,
+    base: &[DVec3],
+    follow: bool,
+    continue_lift: bool,
+    clear: bool,
+    stop: &AtomicBool,
+) -> Result<Option<Pressure>> {
+    use std::collections::{HashMap, HashSet};
+    const STEP: f64 = 0.006;
+    let radius = if follow { 0.003 } else { 0.012 };
     let mut cells = HashSet::new();
     let mut nodes = HashMap::new();
     let mut pressure = vec![];
     let mut samples = vec![];
-    for (i, &p) in seated.iter().enumerate() {
+    for (i, &p) in base.iter().enumerate() {
         if i % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
         }
         let weights = contour::stencil(p, STEP, &mut nodes);
         if nodes.len() > 200_000 {
-            return Ok(());
+            return Ok(None);
         }
         if !cells.insert((p / 0.0015).floor().as_i64vec3()) {
             continue;
@@ -271,8 +347,8 @@ pub(super) fn clear_hand(
             pressure.push((weights, hit.normal, 0.0025 - gap));
         }
     }
-    if pressure.is_empty() || (before == 0 && pressure.iter().all(|s| s.2 <= 0.0025)) {
-        return Ok(());
+    if pressure.is_empty() || (clear && pressure.iter().all(|s| s.2 <= 0.0025)) {
+        return Ok(None);
     }
     // Keep the projection order independent of the hash seed.
     let mut links = vec![];
@@ -285,26 +361,56 @@ pub(super) fn clear_hand(
     }
     links.sort_unstable();
     let mut field = vec![DVec3::ZERO; nodes.len()];
-    for pass in 0..24 {
-        ad_geometry::check(stop).map_err(author::failure)?;
-        if pass < 14 {
-            for &(weights, normal, target) in &pressure {
+    let rounds = if continue_lift { 5 } else { 1 };
+    for round in 0..rounds {
+        // Re-evaluate the moving contact in the same rest-space cells.
+        // Adding a second independent field to an already strained seam
+        // would compound its gradients on submillimetre edges.
+        if round > 0 {
+            pressure.clear();
+            for (n, &i) in samples.iter().enumerate() {
+                if n % 512 == 0 {
+                    ad_geometry::check(stop).map_err(author::failure)?;
+                }
+                let weights = contour::stencil(base[i], STEP, &mut nodes);
                 let delta = weights.iter().map(|&(i, w)| field[i] * w).sum::<DVec3>();
-                let need = (target - normal.dot(delta)).clamp(0., 0.004);
-                for (i, w) in weights {
-                    field[i] = (field[i] + normal * (need * w)).clamp_length_max(0.012);
+                let p = base[i] + delta;
+                let hit = surface.nearest(p);
+                if let Some(gap) = hit.gap(p)
+                    && gap < 0.004
+                {
+                    pressure.push((weights, hit.normal, 0.0025 - gap + delta.dot(hit.normal)));
                 }
             }
         }
-        for &(i, j) in &links {
-            let diff = field[j] - field[i];
-            let correction = (diff - diff.clamp_length_max(STEP * 0.32)) * 0.5;
-            field[i] += correction;
-            field[j] -= correction;
+        let gradient = if follow {
+            0.17
+        } else if round == 0 {
+            0.32
+        } else {
+            0.28
+        };
+        for pass in 0..24 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+            if pass < 14 {
+                for &(weights, normal, target) in &pressure {
+                    let delta = weights.iter().map(|&(i, w)| field[i] * w).sum::<DVec3>();
+                    let need = (target - normal.dot(delta)).clamp(0., 0.004);
+                    for (i, w) in weights {
+                        field[i] = (field[i] + normal * (need * w)).clamp_length_max(radius);
+                    }
+                }
+            }
+            for &(i, j) in &links {
+                let diff = field[j] - field[i];
+                let correction = (diff - diff.clamp_length_max(STEP * gradient)) * 0.5;
+                field[i] += correction;
+                field[j] -= correction;
+            }
         }
     }
-    let mut trial = Vec::with_capacity(points.len());
-    for (i, &p) in seated.iter().enumerate() {
+    let mut trial = Vec::with_capacity(base.len());
+    for (i, &p) in base.iter().enumerate() {
         if i % 1024 == 0 {
             ad_geometry::check(stop).map_err(author::failure)?;
         }
@@ -314,32 +420,7 @@ pub(super) fn clear_hand(
             .sum::<DVec3>();
         trial.push(p + delta);
     }
-    bound_correction(seated, &mesh.faces, &mut trial, stop)?;
-    let after = scan(&trial, stop).map_err(author::failure)?.len();
-    if after > before {
-        return Ok(());
-    }
-    // A lower count alone could just mean a tip disappeared completely
-    // inside the hand. Verify the signed depth on the same material points.
-    let depth = |vertices: &[DVec3]| -> Result<f64> {
-        let mut sum = 0.;
-        for (n, &i) in samples.iter().enumerate() {
-            if n % 512 == 0 {
-                ad_geometry::check(stop).map_err(author::failure)?;
-            }
-            let p = vertices[i];
-            if let Some(gap) = surface.nearest(p).gap(p) {
-                sum += gap.min(0.).powi(2);
-            }
-        }
-        Ok(sum)
-    };
-    let old_depth = depth(points)?;
-    let new_depth = depth(&trial)?;
-    if new_depth <= old_depth && (after < before || new_depth < old_depth * 0.8) {
-        points.copy_from_slice(&trial);
-    }
-    Ok(())
+    Ok(Some(Pressure { trial, samples }))
 }
 
 fn detect(source: &[DVec3], adjacent: &[Vec<usize>], indices: Vec<usize>) -> Option<Glove> {
@@ -898,6 +979,23 @@ mod tests {
             );
             assert_eq!(work, unchanged);
         }
+        // The rigid registration can clear the skin while a later contour
+        // adjustment clips a knuckle. Only re-sampling the fitted panel
+        // finds this contact. Keep correction within the original shell.
+        let seated = body
+            .positions
+            .iter()
+            .map(|p| (*p * 0.006).with_z(0.005))
+            .collect::<Vec<_>>();
+        let mut work = seated.iter().map(|p| p.with_z(0.001)).collect::<Vec<_>>();
+        work[0].z = -0.001;
+        clear_hand(&body, &mesh, &seated, &mut work, &stop)?;
+        assert!(work.iter().all(|v| v.z > 0.));
+        assert!(
+            work.iter()
+                .zip(&seated)
+                .all(|(p, q)| p.distance(*q) <= 0.012)
+        );
         Ok(())
     }
 
