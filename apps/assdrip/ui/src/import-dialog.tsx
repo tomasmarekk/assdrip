@@ -165,10 +165,8 @@ export function ImportDetail({
           </div>
           {geometry ? (
             targets
-          ) : repair ? (
-            <Property label="Geometry">No simplification</Property>
           ) : (
-            <Property label="Geometry">Original geometry</Property>
+            <Property label="Geometry">No simplification</Property>
           )}
           <Property label="Textures">
             {textures ? "Reduced for this copy" : "Original resolution"}

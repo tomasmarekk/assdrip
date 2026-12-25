@@ -110,8 +110,27 @@ export async function checkImportScreens({ open, button, measure, capture }) {
   await click("Cancel");
   await drop({ ...texture, geometry: false });
   assert.equal(await page.locator(".importTarget").count(), 0);
-  await page.getByText("Original geometry").waitFor();
+  await page.getByText("No simplification").waitFor();
+  await page.getByText("Reduced for this copy").waitFor();
   await page.keyboard.press("Escape");
+  // Texture reduction can also require a static repair. The backend
+  // reports the combined explanation under the texture offer.
+  const mixed = {
+    offer: "Remove 3 zero-area triangles and unused points. " + texture.offer,
+    geometry: false,
+    textures: true,
+    repair: false,
+    original: false,
+  };
+  await drop(mixed);
+  await page.getByText(mixed.offer, { exact: true }).waitFor();
+  await page.getByText("No simplification").waitFor();
+  await page.getByText("Reduced for this copy").waitFor();
+  assert.equal(await page.getByText("Original geometry").count(), 0);
+  assert.equal(await page.locator(".importTarget").count(), 0);
+  assert.equal(await page.getByRole("radio").count(), 0);
+  assert(await button("Import working copy").isEnabled());
+  await click("Cancel");
   await drop({
     offer: "Remove 3 zero-area triangles and unused points.",
     repair: true,
