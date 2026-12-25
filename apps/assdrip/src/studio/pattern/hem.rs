@@ -193,9 +193,7 @@ impl Pattern {
         let Some(joined) = panels(mesh, &points, stop)? else {
             return Ok(());
         };
-        let train = legs
-            .support
-            .and_then(|support| Train::detect(&points).map(|train| (train, support)));
+        let train = Train::detect(&points).zip(legs.support);
         let mut skin = Skin {
             bones: tx.skin.bones,
             offsets: vec![0],
