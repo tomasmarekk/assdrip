@@ -487,11 +487,18 @@ pub(in crate::studio::accessory) fn settle_shell(
         }
     }
     release::finish(&profile.body, mesh, &seated, points, stop)?;
-    if matches!(kind, Kind::GloveLeft | Kind::GloveRight)
-        && let Some(candidate) =
-            coverage::fit(profile, mesh, kind == Kind::GloveLeft, points, stop)?
-    {
-        points.copy_from_slice(&candidate);
+    if matches!(kind, Kind::GloveLeft | Kind::GloveRight) {
+        let left = kind == Kind::GloveLeft;
+        if let Some(candidate) = gauntlet::fit(profile, mesh, left, points, stop)? {
+            points.copy_from_slice(&candidate);
+            // The gauntlet matches the cuff axis and palm, not the
+            // individual fingers of the rejected registration.
+            matched = ShellFit::Unmatched;
+        } else if let Some(candidate) = coverage::fit(profile, mesh, left, points, stop)? {
+            points.copy_from_slice(&candidate);
+        } else {
+            return Ok(matched);
+        }
         if wrong_side(profile, points, kind) {
             matched = ShellFit::OppositeHand;
         }

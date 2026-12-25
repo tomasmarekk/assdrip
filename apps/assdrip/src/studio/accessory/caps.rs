@@ -44,11 +44,12 @@ fn paths(profile: &Profile, kind: Kind) -> Result<Vec<(DVec3, DVec3)>> {
 
 fn find(
     profile: &Profile,
-    mesh: &Mesh,
+    draft: &ad_import::Draft,
     points: &[DVec3],
     kind: Kind,
     stop: &AtomicBool,
 ) -> Result<Vec<bool>> {
+    let mesh = &draft.mesh;
     let rays = paths(profile, kind)?;
     let tri = |i: usize| mesh.faces[i].vertices.map(|v| points[v.0 as usize]);
     let mut seeds = vec![];
@@ -134,6 +135,25 @@ fn find(
             }
         }
     }
+    if glove {
+        // A scanned glove may use many primitives for the same named
+        // part to fit 16-bit indices. Match split seams across those
+        // boundaries without joining unrelated objects.
+        for group in draft
+            .parts
+            .chunk_by(|a, b| a.faces.end == b.faces.start && !a.name.is_empty() && a.name == b.name)
+        {
+            let range = group[0].faces.start..group[group.len() - 1].faces.end;
+            if skip[range.clone()].contains(&true) {
+                gloves::include_slivers(
+                    &mesh.faces[range.clone()],
+                    points,
+                    &mut skip[range],
+                    stop,
+                )?;
+            }
+        }
+    }
     if super::super::openings::count(&skip) > mesh.faces.len() / 10 {
         return Ok(vec![]);
     }
@@ -185,11 +205,11 @@ impl Request {
             if let Some(hands) = sides
                 && let Some(spread) = gloves::spread_pair(profile, mesh, &hands, stop)?
             {
-                return find(profile, mesh, &spread, self.accessory.kind, stop);
+                return find(profile, draft, &spread, self.accessory.kind, stop);
             }
             return Ok(vec![]);
         }
-        find(profile, mesh, &points, self.accessory.kind, stop)
+        find(profile, draft, &points, self.accessory.kind, stop)
     }
 }
 

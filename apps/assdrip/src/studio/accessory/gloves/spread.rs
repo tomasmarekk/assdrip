@@ -90,7 +90,9 @@ impl Map {
         // go through the same lattice and edge bounds as the fingers.
         let cuff = smooth((q.y + 0.42) / 0.62);
         shift += (q.with_y(0.) * 0.20 - DVec3::Y * 0.065) * cuff;
-        shift.z += (q.z - z / norm) * 0.20 * smooth((0.2 - q.y) / 0.42);
+        let depth = q.z - z / norm;
+        shift.z += depth * 0.20 * smooth((0.2 - q.y) / 0.42);
+        shift += flex_room(q, depth);
         shift
     }
 
@@ -140,6 +142,18 @@ impl Map {
 }
 
 const STEP: f64 = 0.05;
+
+// A straight digit changes section when bent. Leave a little room
+// around each tube and beyond its tip, fading out before the wrist.
+// Offsets are measured in hand lengths, before the lattice constraints.
+fn flex_room(p: DVec3, depth: f64) -> DVec3 {
+    let ease = smooth((-p.y - 0.50) / 0.40);
+    DVec3::new(
+        p.x * 0.025 * ease,
+        -0.018 * smooth((-p.y - 0.60) / 0.50),
+        depth * 0.12 * ease,
+    )
+}
 
 // On a wide splay the registration has to pull the outer tubes inward
 // by more than a knuckle gap. That motion can shorten a rounded end.
@@ -368,6 +382,18 @@ pub(in crate::studio::accessory) fn place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finger_room_does_not_change_the_cuff_or_move_the_centre_out_of_plane() {
+        for y in [-0.28, 0., 0.25] {
+            assert_eq!(flex_room(DVec3::new(0.2, y, 0.12), 0.09), DVec3::ZERO);
+        }
+        let tip = DVec3::new(-0.2, -1.1, 0.14);
+        let offset = flex_room(tip, 0.06);
+        assert!(offset.x < 0. && offset.y < 0. && offset.z > 0.);
+        assert_eq!(flex_room(tip, 0.).z, 0.);
+        assert_eq!(flex_room(tip, -0.06).z, -offset.z);
+    }
 
     #[test]
     fn normal_spread_leaves_the_original_registration_intact() {

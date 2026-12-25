@@ -3,11 +3,14 @@
 //! Ambiguous or fused fingers use a continuous field across the palm.
 use super::*;
 mod coverage;
+mod cuff;
+mod gauntlet;
 mod landmarks;
 mod pair;
 mod release;
 mod shell;
 mod spread;
+pub(super) use cuff::include_slivers;
 pub(super) use landmarks::settle_shell;
 pub(super) use pair::{named_pair, sides};
 pub(super) use shell::shell_binding;

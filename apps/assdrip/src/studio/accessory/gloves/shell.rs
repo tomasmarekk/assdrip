@@ -58,8 +58,12 @@ impl Shell {
         // Wide cuffs need a longer transition across the wrist or the outer
         // rim stretches sharply on a bend. Twist runs towards the elbow.
         let s = v.dot(self.forearm);
-        let width = 0.65 * (radius * 2.7).max(1.);
-        let arm = smooth(0.5 - s / width);
+        // The narrow wrist on a seated row bends just behind the
+        // hand pivot. Blend over a slightly longer stretch of the cuff
+        // to keep the palm with the hand without pinching the rim.
+        let matched = self.fit == ShellFit::FingerRow;
+        let (width, bias) = if matched { (0.70, 0.07) } else { (0.65, 0.) };
+        let arm = smooth(0.5 - (s + bias) / (width * (radius * 2.7).max(1.)));
         let upper = smooth((-s - 0.42) / 0.70) * smooth(-t / 0.30);
         let mut weights = ad_motion::Weights::new();
         let mut blend = |[a, b]: [BoneId; 2], amount: f64, mix: f64| {
@@ -74,7 +78,6 @@ impl Shell {
         // A registered thumb needs to keep following its joint all the
         // way to the tip. Use a narrower diagonal band so an index finger
         // behind it can still flex independently in a fist.
-        let matched = self.fit == ShellFit::FingerRow;
         let diagonal = (local.x + local.z) * 0.7;
         let (reach, bend) = if matched {
             (
@@ -99,14 +102,14 @@ impl Shell {
                 0.75 * smooth((t - 0.28) / 0.55) * (0.40 / radius.max(0.40))
             };
         let flex = if matched {
-            0.55 * smooth((t - 0.55) / 0.52)
+            0.48 * smooth((t - 0.55) / 0.52)
         } else {
             0.20 * smooth((t - 0.55) / 0.55)
         };
         // The relaxed digits fan towards the little finger beyond the
         // knuckle row. Shift the continuous blend, keeping bevels joined.
         let across = if matched {
-            local.x * 0.96 + 0.09 * (t - 0.65)
+            local.x * 0.98 + 0.11 * (t - 0.65)
         } else {
             local.x
         };
@@ -116,6 +119,13 @@ impl Shell {
                 .fingers
                 .get(i + 1)
                 .map_or(0., |&(y, _)| ((across - x) / (y - x)).clamp(0., 1.));
+            // Keep the tube over each knuckle moving with its own
+            // finger, easing the changeover near the web.
+            let next = if matched {
+                next + 0.22 * (smooth(next) - next)
+            } else {
+                next
+            };
             blend(joints, (remaining - next) * curl, flex);
             remaining = next;
         }
@@ -221,6 +231,20 @@ mod tests {
             hand.weights(DVec3::Y * 0.08),
             shell().weights(DVec3::Y * 0.08)
         );
+    }
+
+    #[test]
+    fn registered_palm_follows_hand_earlier_without_losing_forearm_twist() {
+        let mut hand = shell();
+        let palm = DVec3::new(0., -0.01, 0.);
+        let cuff = DVec3::new(0., 0.12, 0.);
+        let ordinary = hand.weights(palm);
+        let twisted = hand.weights(cuff);
+        hand.fit = ShellFit::FingerRow;
+        let held = hand.weights(palm);
+        assert!(held[&BoneId(0)] > ordinary[&BoneId(0)] + 0.1);
+        assert_eq!(hand.weights(cuff), twisted);
+        assert!(twisted[&BoneId(1)] > 0. && twisted[&BoneId(2)] > 0.);
     }
 
     #[test]
