@@ -3,6 +3,7 @@ import test from "node:test";
 import { motionRoom } from "../src/layer-room.ts";
 import { layerPressure } from "../src/layer-pressure.ts";
 import { layerGuard } from "../src/layer-guard.ts";
+import { bodyContacts, skinGuard } from "../src/movement.ts";
 
 function panel(z) {
   const verts = [],
@@ -205,4 +206,67 @@ test("signed area survives a corrective push on a narrow face with a locked edge
   const result = cloth.movement.result;
   assert.deepEqual(result.slice(0, 6), new Float32Array(6));
   assert.ok(result[7] < 0 && result[7] > -0.0001);
+});
+
+test("a closing arm and chest let the layered seam slide out of the narrowing gap", () => {
+  const pose = Float32Array.of(1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1);
+  const contact = (slope, layered) => {
+    const verts = new Float32Array(24);
+    for (const [k, sign] of [
+      [0, 1],
+      [12, -1],
+    ]) {
+      verts[k] = -sign * 0.002;
+      verts[k + 3] = sign * Math.sqrt(1 - slope * slope);
+      verts[k + 4] = slope;
+      verts[k + 9] = 1;
+    }
+    const body = bodyContacts(verts, Float32Array.of(0, 1));
+    body.poseBody(pose);
+    const point = new Float32Array(3);
+    body.support(point, 0, 0.006, layered);
+    return point;
+  };
+  const [x, y, z] = contact(0.2, true);
+  assert.ok(Math.abs(x) < 1e-7 && y > 0.01 && y <= 0.012001 && z === 0);
+  assert.ok(contact(0.2)[1] < 0.001);
+  // Parallel opposing sides give no preferred direction for a slide.
+  assert.deepEqual(contact(0, true), new Float32Array(3));
+});
+
+test("a layered body correction respects the pinned seam, UV split and travel budget", () => {
+  const { verts, indices } = panel(0);
+  for (let k = 0; k < verts.length; k += 12) verts[k + 9] = 2;
+  verts[60 * 12 + 11] = 1;
+  const corners = new Float32Array(verts.length + 24);
+  corners.set(verts);
+  // An unrelated material point at the same position as the pin.
+  corners.set(verts.subarray(60 * 12, 62 * 12), verts.length);
+  corners[verts.length + 10] = verts.length / 12;
+  corners[verts.length + 11] = 0;
+  const guard = skinGuard(corners, Float32Array.of(0, 0.5, 1, 0.5), indices);
+  const eye = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1];
+  const pose = Float32Array.of(...eye, ...eye);
+  const body = {
+    support(world, p, clearance, layered) {
+      if (layered) world[p] += clearance * 6;
+    },
+  };
+  guard.advance(pose, body, undefined, 0.006, true);
+  const offset = guard.result;
+  assert.deepEqual(offset.slice(180, 183), new Float32Array(3));
+  assert.deepEqual(offset.slice(183, 186), offset.slice(-3));
+  for (const steps of [1, 2]) {
+    const p = 180 + steps * 3;
+    const dist = Math.hypot(...offset.slice(p, p + 3));
+    assert.ok(dist > 0 && dist <= steps * 0.012 * 0.18 + 1e-7);
+  }
+  assert.ok(offset.at(-6) > 0.03);
+  for (let i = 0; i < offset.length; i += 3)
+    assert.ok(
+      Math.hypot(...offset.slice(i, i + 3)) <= (0.105 * 88) / 255 + 1e-7,
+    );
+  // Switching the stack off must not reuse the previous contact offset.
+  guard.advance(pose, body);
+  assert.deepEqual(offset, new Float32Array(offset.length));
 });

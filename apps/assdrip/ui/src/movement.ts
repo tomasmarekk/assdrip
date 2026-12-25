@@ -193,7 +193,12 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
   }
   // Test against the nearest surface. At narrow joints the nearest inset
   // centre can be on the opposite limb.
-  function support(world: Float32Array, p: number, clearance = 0.007) {
+  function support(
+    world: Float32Array,
+    p: number,
+    clearance = 0.007,
+    layered = false,
+  ) {
     const x = world[p],
       y = world[p + 1],
       z = world[p + 2];
@@ -238,6 +243,10 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
       3 * (0.042 - Math.sqrt(best)),
     );
     if (lift <= 0) return;
+    const requested = lift;
+    let opposite = -1,
+      distance = 0.018 ** 2,
+      alignment = 0;
     // At a closing armpit the usual margin can exceed the entire gap
     // between the torso and the arm. Limit how far the nearer surface
     // may push towards the other one, leaving room on both sides.
@@ -250,18 +259,54 @@ export function bodyContacts(verts: Float32Array, table: Float32Array) {
       const a = surface[j] - x,
         b = surface[j + 1] - y,
         c = surface[j + 2] - z;
-      if (a * a + b * b + c * c > 0.022 ** 2) continue;
+      const sq = a * a + b * b + c * c;
+      if (sq > 0.022 ** 2) continue;
       const facing = -(
         normals[j] * normals[nearest] +
         normals[j + 1] * normals[nearest + 1] +
         normals[j + 2] * normals[nearest + 2]
       );
+      if (layered && facing > 0.48 && sq < distance) {
+        opposite = j;
+        distance = sq;
+        alignment = facing;
+      }
       if (facing < 0.65) continue;
       const gap = -(a * normals[j] + b * normals[j + 1] + c * normals[j + 2]);
       if (gap < 0) continue;
       const limit = gap / facing;
       if (limit > depth)
         lift = Math.min(lift, Math.max(0, (limit + depth) / 2));
+    }
+    if (opposite >= 0) {
+      // Between an upper arm and the chest, pushing only along the
+      // closest normal can trap a whole seam. Equalize the two signed
+      // depths along the normal difference. Their sum points out of
+      // the narrowing fold and increases both clearances together.
+      const m = opposite;
+      const other =
+        (surface[m] - x) * normals[m] +
+        (surface[m + 1] - y) * normals[m + 1] +
+        (surface[m + 2] - z) * normals[m + 2];
+      const room = -(depth + other) * 0.5;
+      if (room > -0.007 && room < clearance) {
+        const across =
+          0.5 *
+          Math.max(
+            -clearance,
+            Math.min(requested, (depth - other) / (1 + alignment)),
+          );
+        // Fade the slide for nearly parallel walls. Exactly opposing
+        // normals have no unique escape direction.
+        const span = Math.sqrt(Math.max(0.09, 2 - 2 * alignment));
+        const slide = Math.min(0.012, (2 * (clearance - room)) / span) / span;
+        for (let d = 0; d < 3; d++) {
+          const a = normals[nearest + d],
+            b = normals[m + d];
+          world[p + d] += (a - b) * across + (a + b) * slide;
+        }
+        return;
+      }
     }
     for (let j = 0; j < 3; j++) world[p + j] += normals[nearest + j] * lift;
   }
@@ -753,6 +798,31 @@ export function skinGuard(
       : materialGrid(verts, rep, particles);
   const edges = Int32Array.from(spans);
   const nearby = Float32Array.from(short);
+  const pinned =
+    !dense && !glove && render.some((p) => !free[p / 3])
+      ? new Float32Array(count)
+      : undefined;
+  // Later constraints on a free neighbour can pull it right back off a
+  // pinned seam. Propagate a travel budget from each pin along the posed
+  // edges before the last clamp. Loose pieces across a gap stay separate.
+  function seamLimits(pairs: Int32Array | Float32Array, limit: Float32Array) {
+    for (let e = 0; e < pairs.length; e += 3) {
+      const a = pairs[e],
+        b = pairs[e + 1];
+      const u = limit[a / 3],
+        v = limit[b / 3];
+      if (u === v) continue;
+      const room =
+        0.18 *
+        Math.sqrt(
+          (posePoints[a] - posePoints[b]) ** 2 +
+            (posePoints[a + 1] - posePoints[b + 1]) ** 2 +
+            (posePoints[a + 2] - posePoints[b + 2]) ** 2,
+        );
+      if (u + room < v) limit[b / 3] = u + room;
+      else if (v + room < u) limit[a / 3] = v + room;
+    }
+  }
   const mid = new Float32Array(3);
   function spread(partial: boolean) {
     for (const p of particles) {
@@ -765,18 +835,64 @@ export function skinGuard(
     }
     grid.smooth(offsets, smooth, partial);
   }
+  // Corrections on the two sides of a pinched seam may point in
+  // opposite directions. Spread them across the panel, then bound
+  // both relative motion and length change on the actual posed edges.
+  function relaxLayer(pairs: Int32Array | Float32Array) {
+    for (let e = 0; e < pairs.length; e += 3) {
+      const a = pairs[e],
+        b = pairs[e + 1];
+      const dx = offsets[a] - offsets[b],
+        dy = offsets[a + 1] - offsets[b + 1],
+        dz = offsets[a + 2] - offsets[b + 2];
+      const sq = dx * dx + dy * dy + dz * dz;
+      if (sq < 1e-12) continue;
+      const u = posePoints[a] - posePoints[b],
+        v = posePoints[a + 1] - posePoints[b + 1],
+        w = posePoints[a + 2] - posePoints[b + 2];
+      const length = u * u + v * v + w * w;
+      const scale = Math.min(1, Math.sqrt((0.45 ** 2 * length) / sq));
+      const x = u + dx * scale,
+        y = v + dy * scale,
+        z = w + dz * scale;
+      const ratio = (x * x + y * y + z * z) / Math.max(length, 1e-12);
+      const stretch =
+        ratio > 1.18 ** 2
+          ? 1 - 1.18 / Math.sqrt(ratio)
+          : ratio < 0.82 ** 2
+            ? 1 - 0.82 / Math.sqrt(Math.max(1e-10, ratio))
+            : 0;
+      if (scale === 1 && !stretch) continue;
+      const share = free[a / 3] && free[b / 3] ? 0.5 : 1;
+      const cx = share * (dx * (1 - scale) + x * stretch),
+        cy = share * (dy * (1 - scale) + y * stretch),
+        cz = share * (dz * (1 - scale) + z * stretch);
+      if (free[a / 3]) {
+        offsets[a] -= cx;
+        offsets[a + 1] -= cy;
+        offsets[a + 2] -= cz;
+      }
+      if (free[b / 3]) {
+        offsets[b] += cx;
+        offsets[b + 1] += cy;
+        offsets[b + 2] += cz;
+      }
+    }
+  }
   function advance(
     pose: Float32Array,
     body: ReturnType<typeof bodyContacts>,
     stack?: ArrayLike<number>,
     clearance = 0.007,
+    layered = false,
   ) {
+    const coupled = layered && !glove && !dense;
     for (const p of particles) {
       skinPoint(verts, table, pose, rep[p / 3], posePoints, p, 0, stack);
     }
     offsets.set(posePoints);
     for (const p of particles) {
-      if (free[p / 3]) body.support(offsets, p, clearance);
+      if (free[p / 3]) body.support(offsets, p, clearance, coupled);
     }
     for (let e = 0; e < edges.length; e += 3) {
       const u = edges[e],
@@ -787,7 +903,7 @@ export function skinGuard(
           b = 1 - a;
         for (let j = 0; j < 3; j++)
           mid[j] = a * offsets[u + j] + b * offsets[v + j];
-        body.support(mid, 0, clearance);
+        body.support(mid, 0, clearance, coupled);
         for (let j = 0; j < 3; j++) {
           const d =
             (mid[j] - (a * offsets[u + j] + b * offsets[v + j])) /
@@ -808,10 +924,34 @@ export function skinGuard(
           smooth[p] ** 2 + smooth[p + 1] ** 2 + smooth[p + 2] ** 2 > 1e-8;
         for (let j = p; j < p + 3; j++)
           offsets[j] = posePoints[j] + (movable ? smooth[j] : 0);
-        if (movable && disturbed) body.support(offsets, p, clearance);
+        if (movable && disturbed) body.support(offsets, p, clearance, coupled);
       }
     }
     spread(false);
+    if (coupled) {
+      if (pinned)
+        for (const p of render) pinned[p / 3] = (0.105 * free[p / 3]) / 255;
+      for (const p of render)
+        for (let j = p; j < p + 3; j++)
+          offsets[j] = free[p / 3] ? 0.12 * offsets[j] + 1.01 * smooth[j] : 0;
+      for (let pass = 0; pass < 2; pass++) {
+        relaxLayer(edges);
+        relaxLayer(nearby);
+        if (pinned) {
+          seamLimits(edges, pinned);
+          seamLimits(nearby, pinned);
+        }
+      }
+      for (let k = 0; k < verts.length; k += 12) {
+        const id = verts[k + 10],
+          p = 3 * id;
+        const sq = offsets[p] ** 2 + offsets[p + 1] ** 2 + offsets[p + 2] ** 2;
+        const limit = pinned?.[id] ?? (0.105 * free[id]) / 255;
+        const t = sq > limit * limit ? limit / Math.sqrt(sq) : 1;
+        for (let d = 0; d < 3; d++) result[k / 4 + d] = offsets[p + d] * t;
+      }
+      return;
+    }
     // Keep fine buttons and seams from tearing when adjacent points
     // straddle the contact boundary. Never relax a frozen endpoint.
     for (let k = 0; k < nearby.length; k += 3) {
@@ -853,6 +993,7 @@ export function skinGuard(
       posePoints.byteLength +
       edges.byteLength +
       nearby.byteLength +
+      (pinned?.byteLength ?? 0) +
       free.byteLength +
       grid.bytes +
       offsets.byteLength +

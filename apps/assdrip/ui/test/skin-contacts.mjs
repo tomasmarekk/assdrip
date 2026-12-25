@@ -183,7 +183,13 @@ for (const i of clips.keys()) {
         false,
         fabric.response,
       );
-      guard?.advance(pose, contacts, room?.stack ?? stack, clearance);
+      guard?.advance(
+        pose,
+        contacts,
+        room?.stack ?? stack,
+        clearance,
+        !!(room || rooms?.starts.has(model.item.verts)),
+      );
       protect?.(pose);
       model.display = room?.render(pose, offset) ?? offset;
     }

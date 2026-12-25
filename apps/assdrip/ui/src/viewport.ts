@@ -1106,7 +1106,7 @@ export class Viewport {
   }
   private fitGeometry?: T.BufferGeometry;
   private boundPoints?: Float32Array;
-  fitStretch(item: Piece, positions: Float32Array) {
+  fitStretch(item: Piece, positions: Float32Array, hands?: Joints) {
     const layer = this.layers.get(item.id);
     if (
       !layer ||
@@ -1119,6 +1119,7 @@ export class Viewport {
       layer.verts,
       layer.detail.originalIndices(),
       positions,
+      hands,
     );
   }
   pattern(id: string, positions: Float32Array) {
@@ -1498,6 +1499,7 @@ export class Viewport {
           this.pose.separate.value ? obstacle.stack : undefined,
           room?.clearance ??
             layerClearance(inner, contacts && below.length > 0),
+          contacts && !!(room || this.room?.starts.has(layer.verts)),
         );
         if (contacts && piece.layering?.outward !== 0 && below.length) {
           let barriers = this.barriers.get(piece.id);

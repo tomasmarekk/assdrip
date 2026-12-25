@@ -209,7 +209,6 @@ function panel(
   function solve(pose: Float32Array, body: Skin) {
     const reference = start?.before ?? offset;
     if (start) start.before = undefined;
-    if (tight && reference === offset) return;
     delta.fill(0);
     if (room && grid && !tight) {
       // Re-evaluate the gap over a local patch of the covering panels.
@@ -272,7 +271,12 @@ function panel(
         y = point[1],
         z = point[2];
       // The outside needs space for the lining as well as the skin.
-      body.support(point, 0, !room && reference !== offset ? 0.016 : 0.006);
+      body.support(
+        point,
+        0,
+        !room && reference !== offset ? 0.016 : tight ? 0.005 : 0.006,
+        !!room || !!start,
+      );
       const a = point[0] - x,
         b = point[1] - y,
         c = point[2] - z;
