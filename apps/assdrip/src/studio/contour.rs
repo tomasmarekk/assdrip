@@ -1244,6 +1244,36 @@ pub(super) fn seam_parents(source: &[DVec3]) -> Vec<usize> {
     shared
 }
 
+// A virtual cut below the armpits separates sleeves from the trunk
+// even when all three are sewn together at the shoulders. Keep UV
+// duplicates in the same component without welding the source mesh.
+pub(super) fn panels_below(
+    mesh: &Mesh,
+    points: &[DVec3],
+    depth: f64,
+    stop: &AtomicBool,
+) -> Result<Vec<usize>> {
+    let mut parent = seam_parents(&mesh.positions);
+    for (i, f) in mesh.faces.iter().enumerate() {
+        if i % 2048 == 0 {
+            ad_geometry::check(stop).map_err(author::failure)?;
+        }
+        let [a, b, c] = f.vertices.map(|id| id.0 as usize);
+        for (u, v) in [(a, b), (b, c), (c, a)] {
+            if points[u].y.max(points[v].y) > -depth {
+                continue;
+            }
+            let x = root(&mut parent, u);
+            let y = root(&mut parent, v);
+            parent[x.max(y)] = x.min(y);
+        }
+    }
+    for i in 0..parent.len() {
+        parent[i] = root(&mut parent, i);
+    }
+    Ok(parent)
+}
+
 pub(crate) fn preserve_trim(
     mesh: &Mesh,
     positions: &mut [DVec3],

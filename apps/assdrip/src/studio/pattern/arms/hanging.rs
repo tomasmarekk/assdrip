@@ -471,25 +471,10 @@ fn separate(
         .iter()
         .map(|&p| (p - sections.origin) / sections.height - DVec3::Y)
         .collect::<Vec<_>>();
-    let mut parent = super::super::contour::seam_parents(&mesh.positions);
-    for (i, f) in mesh.faces.iter().enumerate() {
-        if i % 2048 == 0 {
-            ad_geometry::check(stop).map_err(author::failure)?;
-        }
-        let [a, b, c] = f.vertices.map(|id| id.0 as usize);
-        for (u, v) in [(a, b), (b, c), (c, a)] {
-            if points[u].y.max(points[v].y) > -0.46 {
-                continue;
-            }
-            let x = root(&mut parent, u);
-            let y = root(&mut parent, v);
-            parent[x.max(y)] = x.min(y);
-        }
-    }
+    let parent = super::super::contour::panels_below(mesh, &points, 0.46, stop)?;
     let mut width = vec![(f64::INFINITY, 0_f64); points.len()];
     for (i, p) in points.iter().enumerate() {
-        let id = root(&mut parent, i);
-        parent[i] = id;
+        let id = parent[i];
         width[id].0 = width[id].0.min(p.x.abs());
         width[id].1 = width[id].1.max(p.x.abs());
     }
