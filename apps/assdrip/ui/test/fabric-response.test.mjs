@@ -224,6 +224,26 @@ test("dense skinning preview spreads a local correction while preserving frozen 
   assert.ok(guard.result[centre + 3] < outer);
 });
 
+test("a wide horizontal boot cap cannot drag its clear rim through the ankle", () => {
+  const cloth = Float32Array.from([
+    ...vertex(-0.055, 0, -0.003, 0),
+    ...vertex(0.055, 0, -0.003, 1),
+    ...vertex(0, 0.002, 0.09, 2),
+  ]);
+  const pose = Float32Array.from([...identity, ...identity]);
+  const body = bodyContacts(Float32Array.from(vertex(0, 0, 0, 0)), weights);
+  body.poseBody(pose);
+  const sample = () => {
+    const guard = skinGuard(cloth, weights, Uint32Array.of(0, 1, 2));
+    guard.advance(pose, body);
+    return guard.result;
+  };
+  assert.ok(sample().every((x) => x === 0));
+  // An upright side panel with the same long edge still gets support.
+  cloth[25] = 0.09;
+  assert.ok(sample()[2] > 0);
+});
+
 test("a torso-spanning diagonal cannot pull clear endpoints through the waist", () => {
   const cloth = Float32Array.from([
     ...vertex(-0.12, 0, -0.003, 0),

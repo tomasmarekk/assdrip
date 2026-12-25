@@ -589,6 +589,17 @@ export function skinGuard(
     // both sides by moving only its ends. Keep the vertex contacts but
     // don't lever the waistband inward from a distant midpoint.
     if (lengthSq > 0.18 ** 2) continue;
+    // Broad, nearly flat end caps can span an entire ankle or cuff.
+    // Pushing a midpoint out of a limb would lever the two clear ends
+    // across it. Keep the vertex tests and let adjacent side panels
+    // contribute their own spans.
+    if (lengthSq > (4 * 0.024) ** 2) {
+      const c = indices[k % 3 === 0 ? k + 2 : k - 1] * 12;
+      const height =
+        Math.max(verts[a + 1], verts[b + 1], verts[c + 1]) -
+        Math.min(verts[a + 1], verts[b + 1], verts[c + 1]);
+      if (height * height < lengthSq * 0.01) continue;
+    }
     if (dense && lengthSq < 0.024 ** 2) continue;
     const key = Math.min(u, v) * count + Math.max(u, v);
     if (visited.has(key)) continue;
