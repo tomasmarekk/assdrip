@@ -538,8 +538,7 @@ export function Fitting({
             const points = new Float32Array(data);
             if (memo.current.size >= 4)
               memo.current.delete(memo.current.keys().next().value!);
-            if (!manual && !scanGarment)
-              memo.current.set(key, points);
+            if (!manual && !scanGarment) memo.current.set(key, points);
             accept(points);
           },
           (e) => {
