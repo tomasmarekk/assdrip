@@ -948,7 +948,9 @@ pub(super) fn tailor(
             Err(e) => return Err(failure(e)),
         };
         let summary = if pattern.fastening(source, stop)?.is_some() {
-            format!("Auto fit placed a detached detail near the upper edge. Check its position and scale.\n{summary}")
+            format!(
+                "Auto fit placed a detached detail near the upper edge. Check its position and scale.\n{summary}"
+            )
         } else {
             summary
         };
