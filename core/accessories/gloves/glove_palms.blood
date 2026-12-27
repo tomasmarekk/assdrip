@@ -1,0 +1,41 @@
+namespace ad_core
+
+@repr(C)
+pub struct Palm {
+    pub root: Position
+    pub y: Position
+    pub z: Position
+    pub length: f64
+}
+
+// Allow the palm to cup without bulking up the back or separating the
+// fingertips. Equal distances belong to the right hand, as in registration.
+@export("ad_glove_palms")
+pub fn glove_palms(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    hands: [Palm], mut points: [Position],
+) -> u32 {
+    if hands.len() != 2 { return 0 }
+    for hand in hands {
+        if !finite3(hand.root) || !finite3(hand.y) || !finite3(hand.z) ||
+            !hand.length.is_finite() || hand.length <= 0.0 { return 0 }
+    }
+    for p in mut points {
+        if !finite3(p) { return 0 }
+        let left = panel_sq(sub3(p, hands[0].root))
+        let right = panel_sq(sub3(p, hands[1].root))
+        let h = if left < right { 0u64 } else { 1 }
+        let limit = hands[h].length * 1.35
+        if left.min(right) > limit * limit { continue }
+        let t = dot3(sub3(hands[h].root, p), hands[h].y) / hands[h].length
+        let palm = glove_ease((t - 0.28) / 0.18) * glove_ease((0.79 - t) / 0.17)
+        if palm == 0.0 { continue }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        let normal = unit3(sub3(p, hit.point)).unwrap_or(panel_zero())
+        let facing = dot3(normal, hands[h].z).max(0.0)
+        let allowance = (hands[h].length * 0.016).min(0.0025) * palm *
+            glove_ease((0.012 - hit.distance) / 0.006)
+        p = add3(p, scale3(hands[h].z, facing * allowance))
+    }
+    1
+}

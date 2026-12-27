@@ -1,0 +1,276 @@
+namespace ad_core
+
+// These are Unreal object paths from the source record. They are never
+// filesystem paths. Comparison is case sensitive and byte exact.
+priv fn game_asset(path: [u8]) -> bool {
+    capture_path(path, "/Game/") && std.bytes.find(path, 0, path.len(), "..") == path.len()
+}
+
+// Match the paired package and object name without constructing a new
+// path that can be twice as large as the working character name.
+priv fn full_body_asset(mesh: [u8], parent: [u8], asset: [u8]) -> bool {
+    let at = 0u64
+    for part in [parent, "/Source/", asset, "_FullBody.", asset, "_FullBody"] {
+        if !capture_path(mesh[at..], part) { return false }
+        at += part.len()
+    }
+    at == mesh.len()
+}
+
+// The studio title uses the package name before its first dot. The
+// native catalog separately uses the object after its final dot.
+priv fn display_range(mesh: [u8], first: u64, last: u64) -> (u64, u64) {
+    let a = first
+    let b = last
+    while capture_path(mesh[a..b], "MH_") { a += 3 }
+    while b - a >= 9 && std.bytes.eq(mesh[b - 9..b], "_FullBody") { b -= 9 }
+    (a, b)
+}
+
+// A profile opened without its discovery record can still supply a
+// display name. Only an exact UE package/object pair enables reconnect.
+// The two optional asset spans are borrowed from the original mesh path.
+priv fn profile_source(origin: [u8], mesh: [u8], mut span: [u64]) -> u32 {
+    if span.len() != 5 { return 0 }
+    let n = mesh.len()
+    let leaf = if std.bytes.rfind_byte(mesh, '/') is .Some(i) { i + 1 } else { 0u64 }
+    let (a, b) = display_range(mesh, leaf, std.bytes.find_byte(mesh, leaf, n, '.'))
+    span[0] = a
+    span[1] = b
+    span[2] = 0
+    span[3] = 0
+    span[4] = 0
+    if !std.bytes.eq(origin, "ue") || !capture_path(mesh, "/Game/AssDripLab/Profiles/") {
+        return 11
+    }
+    let cut = n
+    while cut >= 8 {
+        if std.bytes.eq(mesh[cut - 8..cut], "/Source/") {
+            let parent = mesh[..cut - 8]
+            if !capture_path(parent, "/Game/AssDripLab/Profiles/") { return 11 }
+            let dot = std.bytes.find_byte(mesh, cut, n, '.')
+            if dot < cut + 9 || dot == n { return 11 }
+            let asset = mesh[cut..dot - 9]
+            if !capture_path(asset, "MH_") || !full_body_asset(mesh, parent, asset) { return 11 }
+            span[2] = parent.len()
+            span[3] = cut
+            span[4] = dot - 9
+            return 12
+        }
+        cut -= 1
+    }
+    11
+}
+
+// Only after checking all three identities may a source record supply
+// a character or a direct skeletal mesh. The fourth flag is the opaque
+// JSON comparison of skeleton IDs (null and empty strings are distinct).
+priv fn discovered_name(
+    facts: [u64], origin: [u8], character: [u8], working: [u8],
+    mesh: [u8], skeleton: [u8], profile_origin: [u8], source_mesh: [u8], mut span: [u64],
+) -> u32 {
+    if facts.len() != 4 || span.len() != 2 { return 0 }
+    for flag in facts { if flag > 1 { return 0 } }
+    if facts[0] == 0 || facts[1] == 0 || facts[2] == 0 { return 4 }
+    let paired = facts[3] == 1 && std.bytes.eq(profile_origin, "ue")
+    if std.bytes.eq(origin, "SkeletalMesh") {
+        if !paired || !game_asset(mesh) || !game_asset(skeleton) ||
+            !std.bytes.eq(source_mesh, mesh) { return 5 }
+        let .Some(dot) = std.bytes.rfind_byte(mesh, '.') else { return 6 }
+        let start = dot + 1
+        if start == mesh.len() || std.bytes.find_byte(mesh, start, mesh.len(), '/') < mesh.len() {
+            return 6
+        }
+        span[0] = start
+        span[1] = mesh.len()
+        return 3
+    }
+    let kind = if std.bytes.eq(origin, "Creator") &&
+        capture_path(character, "/MetaHumanCharacter/Optional/Presets/") { 1u32 }
+        else if std.bytes.eq(origin, "Custom") && capture_path(character, "/Game/") { 2u32 }
+        else { return 7 }
+    let .Some(slash) = std.bytes.rfind_byte(working, '/') else { return 8 }
+    let dot = std.bytes.find_byte(working, slash + 1, working.len(), '.')
+    if dot == working.len() { return 9 }
+    let parent = working[..slash]
+    let asset = working[slash + 1..dot]
+    if !paired || !capture_path(parent, "/Game/AssDripLab/Profiles/") ||
+        !capture_path(asset, "MH_") || !std.bytes.eq(asset, working[dot + 1..]) ||
+        !full_body_asset(source_mesh, parent, asset) { return 10 }
+    span[0] = dot - character_base(asset).len()
+    span[1] = dot
+    kind
+}
+
+// A receipt is read only after the selection has been confirmed. It
+// cannot supply a new source, profile or project for its own validation.
+priv fn authorised_receipt(data: [u8], fields: [u32]) -> bool {
+    for i in 0..3u64 {
+        if !std.bytes.eq(offset_field(data, fields, i), offset_field(data, fields, i + 3)) {
+            return false
+        }
+    }
+    std.bytes.eq(offset_field(data, fields, 6), "profile.json") &&
+        std.bytes.eq(offset_field(data, fields, 7), "indices.bin") &&
+        std.bytes.eq(offset_field(data, fields, 8), "body.admesh")
+}
+
+priv const CAPTURE_PREVIEW: u32 = 1
+priv const CAPTURE_READY: u32 = 2
+priv const CAPTURE_STALE: u32 = 3
+priv const CAPTURE_INCOMPATIBLE: u32 = 4
+
+// Shared by the library badge and admission of a stored Unreal profile.
+// A different project outranks a stale rig or build.
+priv fn capture_status(project: bool, identity: bool, full: bool) -> u32 {
+    if !project { return CAPTURE_INCOMPATIBLE }
+    if !identity { return CAPTURE_STALE }
+    if full { CAPTURE_READY } else { CAPTURE_PREVIEW }
+}
+
+// A card's first six identity fields are in the same order in the profile
+// and in the stored proof. The project is supplied by the paired probe.
+priv fn card_proof(data: [u8], fields: [u32], proof: u32, native: bool) -> u32 {
+    if proof == 0 { return 1 }
+    let project = offset_field(data, fields, 12)
+    let id = offset_field(data, fields, 8)
+    if proof == 1 {
+        if !native { return 0 }
+        if !std.bytes.eq(project, offset_field(data, fields, 13)) ||
+            !std.bytes.eq(offset_field(data, fields, 2), offset_field(data, fields, 14)) { return 7 }
+        return 1
+    }
+    // A native card's engine was checked against its probe. A reference
+    // needs a sixth exact field (engine), Custom origin and a reference ID.
+    let count = if native { 5u64 } else { 6u64 }
+    let same = for i in 0..count {
+        if !std.bytes.eq(offset_field(data, fields, 2 + i), offset_field(data, fields, 13 + i)) {
+            break false
+        }
+    } else { true }
+    let stored = offset_field(data, fields, 19)
+    if native {
+        if capture_status(std.bytes.eq(stored, project), same, true) != CAPTURE_READY { return 6 }
+    } else if !same || proof != 4 || !capture_path(stored, "reference-") ||
+        !std.bytes.eq(stored[10..], id) { return 5 }
+    1
+}
+
+/// Resolve the title of a portable profile (5), authenticate a discovery
+/// record (6) or admit the profile for a new (0, 1) or existing (3, 4)
+/// card. A native registration continues with the verified receipt (2).
+/// The unbounded source path remains borrowed. If present, the table is
+/// ordered by profile identity, probe identity, then proof of ownership.
+priv fn admit_capture(
+    path: [u8], data: [u8], fields: [u32], facts: [u64], proof: u32, mut out: [u64],
+) -> u32 {
+    if proof == 5 {
+        if fields.len() != 0 || facts.len() != 0 { return 0 }
+        return profile_source(data, path, mut out)
+    }
+    let offsets = [14u64, 16, 10, 21, 21, 0, 7]
+    if proof > 6 || fields.len() != offsets[proof.to_u64()] || data.len() > 20 * 401 ||
+        !proof_table(data, fields) { return 0 }
+    if proof == 6 {
+        return discovered_name(facts, offset_field(data, fields, 2), offset_field(data, fields, 3),
+            path, offset_field(data, fields, 4), offset_field(data, fields, 5),
+            offset_field(data, fields, 0), offset_field(data, fields, 1), mut out)
+    }
+    if path.len() != 0 { return 0 }
+    if proof == 2 {
+        if facts.len() != 0 || out.len() != 0 { return 0 }
+        return if authorised_receipt(data, fields) { 1u32 } else { 8u32 }
+    }
+    if out.len() != 3 { return 0 }
+    let lod = facts
+    let origin = offset_field(data, fields, 0)
+    let mesh = offset_field(data, fields, 5)
+    let start = 0u64
+    if std.bytes.rfind_byte(mesh, '.') is .Some(dot) { start = dot + 1 }
+    let end = mesh.len()
+    let bytes = 0u64
+    let native = lod.len() != 0
+    if !native {
+        if !std.bytes.eq(origin, "ue_fbx") ||
+            !std.bytes.eq(offset_field(data, fields, 1), "assdrip.reference/1") { return 2 }
+    } else {
+        if lod.len() != 3 { return 0 }
+        if !std.bytes.eq(origin, "ue") { return 3 }
+        let capability = offset_field(data, fields, 11)
+        if !std.bytes.eq(offset_field(data, fields, 7), offset_field(data, fields, 9)) ||
+            !std.bytes.eq(offset_field(data, fields, 4), offset_field(data, fields, 10)) ||
+            !(std.bytes.eq(capability, "available") || std.bytes.eq(capability, "proven")) { return 4 }
+        for n in lod { if n > 0xffffffff { return 0 } }
+        bytes = 4 * (lod[0] + lod[1] + 4 * lod[2])
+        let (a, b) = display_range(mesh, start, end)
+        start = a
+        end = b
+    }
+    let status = card_proof(data, fields, proof, native)
+    if status != 1 { return status }
+    out[0] = start
+    out[1] = end
+    out[2] = bytes
+    1
+}
+
+// Host comparisons are byte exact, including overlong and non-ASCII names.
+// Missing data permits preview only. A different project outranks a stale
+// build or rig, and a matching partial capture still cannot be used for fit.
+priv fn catalog_status(facts: [u64]) -> u32 {
+    if facts.len() == 0 { return CAPTURE_PREVIEW }
+    if facts.len() != 3 { return 0 }
+    for value in facts { if value > 1 { return 0 } }
+    capture_status(facts[0] == 1, facts[1] == 1, facts[2] == 1)
+}
+
+priv fn capture_reason(proof: u32, result: u32) -> str {
+    if proof == 6 {
+        return match result {
+            4 => "Capture belongs to another engine build or folder."
+            5 => "Body mesh and capture do not match."
+            6 => "Missing asset name."
+            7 => "Unrecognized body source. Use the individual profile import."
+            8 => "Working character missing"
+            9 => "Working character name"
+            10 => "Working body and capture do not match."
+            _ => ""
+        }
+    }
+    match result {
+        2 => "Expected an FBX reference."
+        3 => "Only Unreal captures can enter My Bodies"
+        4 => "Profile and Unreal probe must match"
+        5 => "The reference body has changed."
+        6 => "Stale body. Capture a new version in UE."
+        7 => "The selected capture has changed. Scan the project again."
+        8 => "Capture identity differs from the original profile"
+        _ => ""
+    }
+}
+
+/// Keep each verdict and its explanation together. A rejection is either
+/// AD_CAPTURE (20) or AD_SYNTHETIC (21). A malformed request never produces
+/// an affirmative verdict. Portable labels and status need no text buffer.
+@export("ad_capture")
+pub fn inspect_capture(
+    path: [u8], data: [u8], fields: [u32], facts: [u64], proof: u32,
+    mut out: [u64], mut note: [u8],
+) -> u32 {
+    if proof == 7 {
+        if path.len() != 0 || data.len() != 0 || fields.len() != 0 ||
+            out.len() != 0 || note.len() != 0 { return 0 }
+        return catalog_status(facts)
+    }
+    if proof == 5 {
+        if note.len() != 0 { return 0 }
+        return admit_capture(path, data, fields, facts, proof, mut out)
+    }
+    if out.len() != 3 { return 0 }
+    let width = if proof == 2 { 0u64 } else if proof == 6 { 2u64 } else { 3u64 }
+    let result = admit_capture(path, data, fields, facts, proof, mut out[..width])
+    if result <= 1 || (proof == 6 && result <= 3) { return result }
+    let reason = capture_reason(proof, result)
+    if reason.len() == 0 || !write_label(mut note, reason) { return 0 }
+    if result == 3 { 21 } else { 20 }
+}

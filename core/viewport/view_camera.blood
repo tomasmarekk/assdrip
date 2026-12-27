@@ -1,0 +1,208 @@
+namespace ad_core
+
+// The graphics host supplies the orientation as its native unit quaternion.
+// All camera and grid coordinates follow the same f32 rounding as the
+// DX12 uniforms. Only the invertibility check for picking uses f64.
+@repr(C) @derive(Copy)
+pub struct OrbitView {
+    pub rotation: [f32; 4]
+    pub center: [f32; 3]
+    pub pan: [f32; 2]
+    pub span: f32
+    pub zoom: f32
+    pub mid: [f32; 2]
+    pub size: [f32; 2]
+    pub ortho: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct GridLine {
+    pub start: HandlePoint
+    pub end: HandlePoint
+    pub axis: u32
+}
+
+@repr(C)
+pub struct ViewFrame {
+    pub projection: [f32; 16]
+    pub view: [f32; 16]
+    pub clip: [f32; 16]
+    pub lines: [GridLine; 50]
+    pub count: u32
+    pub labels: [u8; 3]
+    pub gesture: u8 = 0
+}
+
+// Use the same signed minors as the f64 pose inverse, evaluated at
+// display precision. Grouping x+z and y+w matches the x64 dot product.
+@inline(always)
+priv fn view_minors(m: [f32; 16], a: u64, b: u64, c: u64) -> [f32; 4] {
+    let xy = m[b] * m[c+1] - m[b+1] * m[c]
+    let xz = m[b] * m[c+2] - m[b+2] * m[c]
+    let xw = m[b] * m[c+3] - m[b+3] * m[c]
+    let yz = m[b+1] * m[c+2] - m[b+2] * m[c+1]
+    let yw = m[b+1] * m[c+3] - m[b+3] * m[c+1]
+    let zw = m[b+2] * m[c+3] - m[b+3] * m[c+2]
+    [
+        m[a+1] * zw - m[a+2] * yw + m[a+3] * yz,
+        -(m[a] * zw - m[a+2] * xw + m[a+3] * xz),
+        m[a] * yw - m[a+1] * xw + m[a+3] * xy,
+        -(m[a] * yz - m[a+1] * xz + m[a+2] * xy),
+    ]
+}
+
+priv fn view_inverse(m: [f32; 16]) -> Option<[f32; 16]> {
+    let x = view_minors(m, 4, 8, 12)
+    let det = (m[0] * x[0] + m[2] * x[2]) + (m[1] * x[1] + m[3] * x[3])
+    if det == 0.0 || !det.is_finite() { return .None }
+    let factor = 1.0f32 / det
+    let y = view_minors(m, 0, 8, 12)
+    let z = view_minors(m, 0, 4, 12)
+    let w = view_minors(m, 0, 4, 8)
+    let inverse = [0.0f32; 16]
+    for i in 0..4u64 {
+        inverse[4*i] = x[i] * factor
+        inverse[4*i+1] = -y[i] * factor
+        inverse[4*i+2] = z[i] * factor
+        inverse[4*i+3] = -w[i] * factor
+    }
+    .Some(inverse)
+}
+
+// Evaluate q * vector with a dot and a cross. Building a 3x3 matrix here
+// instead can round the pan and the orbit distance differently.
+priv fn orbit_vector(q: [f32; 4], v: [f32; 3]) -> [f32; 3] {
+    let scale = q[3]*q[3] - (q[0]*q[0] + q[1]*q[1] + q[2]*q[2])
+    let along = (v[0]*q[0] + v[1]*q[1] + v[2]*q[2]) * 2.0
+    let across = q[3] * 2.0
+    [
+        v[0]*scale + q[0]*along + (q[1]*v[2] - q[2]*v[1])*across,
+        v[1]*scale + q[1]*along + (q[2]*v[0] - q[0]*v[2])*across,
+        v[2]*scale + q[2]*along + (q[0]*v[1] - q[1]*v[0])*across,
+    ]
+}
+
+priv fn orbit_pose(camera: OrbitView, height: f32, distance: f32) -> [f32; 16] {
+    let q = camera.rotation
+    let shift = orbit_vector(q, [-camera.pan[0], camera.pan[1], 0.0])
+    let back = orbit_vector(q, [0.0, 0.0, 1.0])
+    let eye = camera.center
+    for i in 0..3u64 {
+        eye[i] += shift[i] * (height / camera.size[1])
+        eye[i] += back[i] * distance
+    }
+    let x = q[0] + q[0]
+    let y = q[1] + q[1]
+    let z = q[2] + q[2]
+    [
+        1.0 - (q[1]*y + q[2]*z), q[0]*y + q[3]*z, q[0]*z - q[3]*y, 0.0,
+        q[0]*y - q[3]*z, 1.0 - (q[0]*x + q[2]*z), q[1]*z + q[3]*x, 0.0,
+        q[0]*z + q[3]*y, q[1]*z - q[3]*x, 1.0 - (q[0]*x + q[1]*y), 0.0,
+        eye[0], eye[1], eye[2], 1.0,
+    ]
+}
+
+priv fn orbit_projection(ortho: bool, height: f32, aspect: f32, near: f32, far: f32) -> [f32; 16] {
+    let depth = 1.0f32 / (far - near)
+    let m = [0.0f32; 16]
+    if ortho {
+        let w = height * aspect / 2.0
+        let h = height / 2.0
+        let x = 1.0f32 / (w + w)
+        let y = 1.0f32 / (h + h)
+        m[0] = x + x
+        m[5] = y + y
+        m[10] = -depth
+        // The symmetric extents give negative zero in each translation.
+        m[12] = -(w - w) * x
+        m[13] = -(h - h) * y
+        m[14] = -near * depth
+        m[15] = 1.0
+    } else {
+        // cot(atan(0.5 / 1.6)) at the editor's fixed vertical field of view.
+        m[0] = 3.2f32 / aspect
+        m[5] = 3.2
+        m[10] = -far * depth
+        m[11] = -1.0
+        m[14] = -near * far * depth
+    }
+    m
+}
+
+// Grid traversal order is significant when a projected line overlaps an
+// axis. Clip both endpoints against the eye before the perspective divide.
+priv fn floor_grid(camera: OrbitView, points: [Position], mut frame: ViewFrame) {
+    if points.len() == 0 { return }
+    let floor = std.f32.INFINITY
+    for p in points { floor = floor.min(p.y.to_f32()) }
+    let unit = camera.span / 8.0
+    let edge = 12.0f32 * unit
+    for i in 0..25u64 {
+        let a = (i.to_f32() - 12.0) * unit
+        for swap in [true, false] {
+            let from = if swap { [a, floor, -edge] } else { [-edge, floor, a] }
+            let to = if swap { [a, floor, edge] } else { [edge, floor, a] }
+            let p = handle_clip(frame.clip, from)
+            let q = handle_clip(frame.clip, to)
+            if !(p[3] > 0.0 && q[3] > 0.0) { continue }
+            // Valid homogeneous coordinates can still overflow when
+            // converted to pixel coordinates at an extreme scene scale.
+            let start = clip_pixel(camera.mid, camera.size, p)
+            let end = clip_pixel(camera.mid, camera.size, q)
+            if !start.x.is_finite() || !start.y.is_finite() ||
+                !end.x.is_finite() || !end.y.is_finite() { continue }
+            frame.lines[frame.count.to_u64()] = GridLine {
+                start, end,
+                axis: if i == 12 { 1 } else { 0 },
+            }
+            frame.count += 1
+        }
+    }
+}
+
+/// Assemble one frame for rendering, brush picking and placement. Supply
+/// floor points only when the editor grid is visible. Discard on failure.
+@export("ad_view_camera")
+pub fn view_camera(camera: OrbitView, points: [Position], event: FrameInput, mut frame: ViewFrame) -> u32 {
+    if !valid_input(event) { return 0 }
+    let tools = event.tools
+    if camera.ortho > 1 || !(camera.size[0] > 0.0 && camera.size[1] > 0.0) ||
+        !(camera.zoom > 0.0 && camera.zoom.is_finite()) { return 0 }
+    let aspect = camera.size[0] / camera.size[1]
+    if !(aspect > 0.0 && aspect.is_finite()) { return 0 }
+    let size = camera.span * 1.52 / aspect.min(1.0)
+    let near = 0.001f32 * size
+    let far = 50.0f32 * size
+    if !(near > 0.0 && far.is_finite()) { return 0 }
+    let h = size / camera.zoom
+    let ortho = camera.ortho != 0
+    let distance = if ortho { size * 2.0 } else { h * 1.6 }
+    let .Some(view) = view_inverse(orbit_pose(camera, h, distance)) else { return 0 }
+    let projection = orbit_projection(ortho, h, aspect, near, far)
+    let wide = [0.0f64; 16]
+    for col in 0..4u64 {
+        let c = 4*col
+        for row in 0..4u64 {
+            let i = c + row
+            let t = projection[row]*view[c] + projection[row+4]*view[c+1] +
+                projection[row+8]*view[c+2] + projection[row+12]*view[c+3]
+            if !projection[i].is_finite() || !view[i].is_finite() || !t.is_finite() { return 0 }
+            wide[i] = t.to_f64()
+            frame.clip[i] = t
+        }
+    }
+    if dot4(wide, minors(wide, 4, 8, 12)) == 0.0 { return 0 }
+    frame.projection = projection
+    frame.view = view
+    frame.count = 0
+    frame.gesture = brush_event(event)
+    floor_grid(camera, points, mut frame)
+    // The clip display takes precedence over an applied pose. A handle
+    // remains the active tool even while holding Alt to orbit.
+    frame.labels = [
+        if tools.clip == 1 { 2u8 } else if tools.applied == 1 { 1u8 } else { 0u8 },
+        camera.ortho.to_u8(),
+        if tools.placing == 1 { 2u8 } else if brush_owns_pointer(tools) { 1u8 } else { 0u8 },
+    ]
+    1
+}

@@ -1,0 +1,261 @@
+namespace ad_core
+
+priv fn cuff_centers() -> [Position; 6] {
+    [
+        panel_zero(), point3(-0.04, -0.05, 0.02), point3(-0.018, -0.08, 0.0),
+        point3(-0.006, -0.085, 0.0), point3(0.006, -0.082, 0.0), point3(0.018, -0.078, 0.0),
+    ]
+}
+
+test "pattern cuff orders closed holes and rejects a torn rim" {
+    let offsets = [
+        point3(-0.005, 0.0, 0.0), point3(-0.003, 0.0, 0.004),
+        point3(0.003, 0.0, 0.004), point3(0.005, 0.0, 0.0),
+        point3(0.003, 0.0, -0.004), point3(-0.003, 0.0, -0.004),
+    ]
+    let src = cuff_centers()
+    let points = [panel_zero(); 36]
+    let edges = [0u64; 36]
+    let order = [4u64, 0, 3, 5, 1, 2]
+    for i in 0..6u64 {
+        for j in 0..6u64 {
+            let k = 6 * i + j
+            let radius = if order[i] == 0 { 3.2f64 } else { 1.0f64 }
+            points[k] = add3(src[order[i]], scale3(offsets[j], radius))
+            edges[k] = (k << 32) | (6 * i + (j + 1) % 6)
+        }
+    }
+    let links = [0u64; 36]
+    let out = [panel_zero(); 6]
+    assert cuff_openings(points, edges, mut links, mut out) == 1
+    for i in 0..6u64 { assert cuff_distance_sq(src[i], out[i]) < 1e-20 }
+    assert cuff_openings(points, edges, mut links, mut out[..5]) == 0
+    assert cuff_openings(points, edges[..35], mut links, mut out) == 2
+    edges[0] = 77
+    assert cuff_openings(points, edges, mut links, mut out) == 0
+}
+
+test "pattern cuff distinguishes malformed input from a mismatched hand" {
+    let src = cuff_centers()
+    let bones = [panel_zero(); 12]
+    let out = [panel_zero(); 2]
+    let ids = [3u64, 5]
+    assert cuff_map(src, ids, src, bones, 1.0, mut out) == 2
+    for i in 0..6u64 {
+        bones[2 * i] = src[i]
+        bones[2 * i + 1] = src[i]
+    }
+    assert cuff_map(src, ids, src, bones, 1.0, mut out) == 1
+    for i in 0..2u64 { assert cuff_distance_sq(src[ids[i]], out[i]) < 1e-20 }
+    assert cuff_map(src, ids, src, bones[..11], 1.0, mut out) == 0
+    assert cuff_map(src, ids, src, bones, 1.0, mut out[..1]) == 0
+    assert cuff_map(src, [1u64, 6], src, bones, 1.0, mut out) == 0
+    bones[2].x += 0.1
+    assert cuff_map(src, ids, src, bones, 1.0, mut out) == 2
+}
+
+priv fn cuff_task() -> CuffFit {
+    CuffFit {
+        holes: cuff_centers(), height: 1.0, count: 0, next: 0, used: 0, required: 0, side: 0, phase: 0,
+    }
+}
+
+test "pattern cuff preserves input order and signed zeros when packing seam edges" {
+    let a = point3(-0.2, 0.0, 0.0)
+    let b = point3(-0.2, -0.0, 0.0)
+    let points = [a, b, point3(0.3, 0.0, 0.0), a, point3(-0.2, 0.01, 0.0)]
+    let ids = [2u64, 3, 0, 4, 1, 0, 0]
+    let links = [0u64; 5]
+    let out = [panel_zero()]
+    let faces = [Triangle { a: 0, b: 1, c: 4, slot: 0 }]
+    let task = cuff_task()
+    assert cuff_place(mut task, points, faces, mut ids[..5], mut links, points, mut out) == 3
+    assert task.count == 4 && task.required == 7
+    assert ids[0] == 3 && ids[1] == 0 && ids[2] == 4 && ids[3] == 1
+    assert cuff_place(mut task, points, faces, mut ids[..6], mut links, points, mut out) == 0
+    assert cuff_place(mut task, points, faces, mut ids, mut links[..4], points, mut out) == 0
+    assert cuff_place(mut task, points, faces, mut ids, mut links, points, mut out) == 3
+    assert links[0] == 4 && links[3] == 4 && links[1] == 2 && links[2] == 0
+    assert task.used == 3 && ids[4] == ((1u64 << 32) | 3) && ids[6] == ((3u64 << 32) | 4)
+    assert cuff_place(mut task, points, faces, mut ids, mut links, points, mut out) == 2
+    task = cuff_task()
+    ids[0] = points.len()
+    assert cuff_place(mut task, points, faces, mut ids, mut links, points, mut out) == 0
+    let edges = [1u64, 1, 2, 1]
+    assert cuff_rim(points, mut edges, mut links, mut task.holes) == 2
+}
+
+test "pattern cuff resumes the final projection at the first unprocessed ID" {
+    let task = cuff_task()
+    let src = cuff_centers()
+    let bones = [panel_zero(); 12]
+    for i in 0..6u64 {
+        bones[2 * i] = src[i]
+        bones[2 * i + 1] = src[i]
+    }
+    let ids = Vec.filled<u64>(2049, 3)
+    let links = [0u64]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let out = Vec.filled(2049, panel_zero())
+    task.phase = 3
+    task.count = ids.len()
+    assert cuff_place(mut task, src, faces, mut ids, mut links, bones, mut out[..2048]) == 0
+    assert cuff_place(mut task, src, faces, mut ids, mut links, bones, mut out) == 5
+    assert task.next == 2048 && out[2048] == panel_zero()
+    assert cuff_distance_sq(src[3], out[2047]) < 1e-20
+    ids[0] = 99
+    assert cuff_place(mut task, src, faces, mut ids, mut links, bones, mut out) == 1
+    assert task.next == 2049 && cuff_distance_sq(src[3], out[2048]) < 1e-20
+    assert cuff_place(mut task, src, faces, mut ids, mut links, bones, mut out) == 0
+}
+
+test "pattern cuff joins the entire island before exposing a cut" {
+    let points = [
+        panel_zero(), point3(0.003, 0.0, 0.0), point3(0.0, 0.004, 0.0),
+        point3(0.003, 0.004, 0.0), point3(0.02, 0.02, 0.0),
+        point3(0.003, -0.0, 0.0), point3(-0.0, 0.004, 0.0), point3(0.003, 0.004, 0.0),
+    ]
+    let faces = [
+        Triangle { a: 1, b: 0, c: 4, slot: 9 },
+        Triangle { a: 0, b: 2, c: 4, slot: 9 },
+        Triangle { a: 2, b: 3, c: 4, slot: 9 },
+        Triangle { a: 3, b: 1, c: 4, slot: 9 },
+        Triangle { a: 0, b: 5, c: 6, slot: 9 },
+        Triangle { a: 7, b: 6, c: 5, slot: 9 },
+    ]
+    let mask = [1u8, 1, 1, 1, 0, 0]
+    let scan = CuffScan {}
+    let zero = ExactSite { key: [0; 3], child: [0; 2] }
+    let positions = [CuffCorner {}; 5]
+    let sites = [zero; 32]
+    let values = [0u8; 32]
+    let original = [0u8; 8]
+    // Force every key into a single bucket.
+    let starts = [0u32]
+    let buckets = [0u32]
+    let rows = [CuffFace {}; 2]
+    let parent = [0u64, 1, 2, 3, 4]
+    let state = [CuffIsland {}; 5]
+    let cut = [0u8, 0]
+    assert cuff_slivers(0, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 1
+    assert scan.nodes == 5 && scan.next == 6
+    scan.next = 0
+    assert cuff_slivers(1, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows[..1], mut parent, mut state, mut cut) == 1
+    assert scan.rows == 1 && scan.next == 5
+    assert cuff_slivers(1, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 1
+    assert scan.rows == 2 && scan.next == 6
+    scan.next = 0
+    assert cuff_slivers(2, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 1
+    assert cut[0] == 0 && cut[1] == 0
+    let node = rows[0].nodes[0].to_u64()
+    let root = opening_root(mut parent, node)
+    let saved = state[root]
+    state[root] = CuffIsland { faces: 0xffffffff, shared: 1 }
+    scan.next = 0
+    assert cuff_slivers(2, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 0
+    state[root] = CuffIsland { boundary: 3, shared: 1 }
+    scan.next = 0
+    assert cuff_slivers(3, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 0
+    state[root] = saved
+    scan.next = 0
+    assert cuff_slivers(3, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 1
+    assert cut[0] == 1 && cut[1] == 1
+    state[rows[1].nodes[0].to_u64()].blocked = 1
+    scan.next = 0
+    assert cuff_slivers(3, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 1
+    assert cut[0] == 0 && cut[1] == 0
+    scan.next = 0
+    assert cuff_slivers(2, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state[..3], mut cut) == 0
+    rows[0].nodes[2] = 9
+    assert cuff_slivers(2, mut scan, points, faces, mask, mut original, mut positions, mut starts,
+        mut sites, mut buckets, mut values, mut rows, mut parent, mut state, mut cut) == 0
+}
+
+test "pattern cuff counts before allocating and checks the final page of a complete cut" {
+    let faces = Vec.filled(4097, Triangle { a: 0, b: 1, c: 2, slot: 0 })
+    let mask = Vec.filled(4097, 0u8)
+    faces[4096].c = 3
+    let scan = CuffScan {}
+    assert cuff_selection(mut scan, faces, mask, 3) == 3 && scan.next == 4096
+    assert cuff_selection(mut scan, faces, mask, 3) == 2 && scan.reserve == 0
+    mask[0] = 2
+    scan = CuffScan {}
+    assert cuff_selection(mut scan, faces, mask, 3) == 0
+    mask[0] = 1
+    scan = CuffScan {}
+    assert cuff_selection(mut scan, faces, mask, 3) == 3
+    assert cuff_selection(mut scan, faces, mask, 3) == 3 && scan.phase == 2
+    cuff_budget(mut scan, 3, faces.len())
+    assert scan.corners == 3 && scan.edges == 3 && scan.reserve == 3 && scan.buckets == 4
+    for v in mut mask { v = 1 }
+    scan = CuffScan {}
+    assert cuff_selection(mut scan, faces, mask, 3) == 3
+    assert cuff_selection(mut scan, faces, mask, 3) == 3 && scan.phase == 1
+    assert scan.reserve == 0 && scan.capacity == 0
+    assert cuff_selection(mut scan, faces, mask, 3) == 3
+    assert cuff_selection(mut scan, faces, mask, 3) == 0
+    faces[4096].c = 2
+    assert cuff_selection(mut scan, faces, mask, 3) == 2
+}
+
+
+test "pattern cuff budgets stay bounded for interleaved cuts and complete graphs" {
+    let scan = CuffScan { phase: 3, selected: 2, nodes: 6, used: 6 }
+    cuff_budget(mut scan, 6, 3)
+    assert scan.retained == 1 && scan.edges == 9
+    scan.rows = 1
+    scan.used = 8
+    scan.next = 1
+    cuff_budget(mut scan, 6, 3)
+    assert scan.retained == 2 && scan.edges == 9
+    scan.nodes = 0xffffffff
+    scan.next = 0
+    scan.used = 0xffffffff
+    scan.selected = 0x7fffffff
+    cuff_budget(mut scan, 0xffffffff, 0xffffffff)
+    assert scan.retained == 4097 && scan.edges == 0xffffffffu64 + 3 * 4096
+    scan.nodes = 5
+    scan.used = 15
+    cuff_budget(mut scan, 0xffffffff, 0xffffffff)
+    assert scan.edges == 15
+}
+
+test "cuff corner resolves all 224 bits before accepting an exact duplicate" {
+    // All keys share one bucket. Each differs from the last point only at
+    // its insertion depth, making a chain all the way to the final leaf.
+    let bits = 0x3fd5555555555555u64
+    let x = std.f64.from_bits(bits)
+    let points = Vec.filled(226, point3(x, x, x))
+    let slots = Vec.filled(225, 0u32)
+    let starts = [0u32]
+    let corners = Vec.filled(225, CuffCorner {})
+    let scan = CuffScan {}
+    for i in 0..225u64 {
+        if i < 128 && i % 4 == 3 {
+            slots[i] = 1u32 << (i / 4).to_u32()
+        } else if i < 224 {
+            let axis = if i < 128 { i % 4 } else { (i - 128) % 3 }
+            let shift = if i < 128 { 32 + i / 4 } else { (i - 128) / 3 }
+            let y = std.f64.from_bits(bits ^ (1u64 << shift))
+            if axis == 0 { points[i].x = y }
+            if axis == 1 { points[i].y = y }
+            if axis == 2 { points[i].z = y }
+        }
+        assert cuff_corner(points, i.to_u32(), slots[i], true, mut scan,
+            mut corners, mut starts) == .Some(i.to_u32())
+    }
+    assert corners[223].child[0] == 225
+    assert cuff_corner(points, 225, 0, false, mut scan, mut corners, mut starts) == .Some(224)
+    assert scan.nodes == 225
+    corners[223].child[0] = 1
+    assert cuff_corner(points, 225, 0, false, mut scan, mut corners, mut starts) == .None
+}

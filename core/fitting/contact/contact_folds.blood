@@ -1,0 +1,87 @@
+namespace ad_core
+
+// The baseline is keyed by face identity alone. A coplanar overlap and a
+// transverse cut between the same two faces count as the same contact.
+@repr(C) @derive(Copy)
+pub struct FacePair {
+    pub first: u32
+    pub second: u32
+}
+
+priv fn contact_key(pair: FacePair) -> u64 {
+    (pair.first.to_u64() << 32) | pair.second.to_u64()
+}
+
+@export("ad_contact_index")
+pub fn contact_index(mut pairs: [FacePair]) -> u32 {
+    for pair in pairs {
+        if pair.first >= pair.second { return 0 }
+    }
+    std.slice.sort_unstable_by(mut pairs) { a, b =>
+        contact_key(a).cmp(contact_key(b))
+    }
+    1
+}
+
+priv fn existing_pair(ordered: [FacePair], hit: SelfHit) -> Option<u64> {
+    let target = contact_key(FacePair { first: hit.first, second: hit.second })
+    let start = 0u64
+    let size = ordered.len()
+    while size > 1 {
+        let half = size / 2
+        let mid = start + half
+        if contact_key(ordered[mid]) <= target { start = mid }
+        size -= half
+    }
+    if size != 0 && contact_key(ordered[start]) == target { return .Some(start) }
+    .None
+}
+
+// All callers check the optional presence map once per batch.
+priv fn new_contact(ordered: [FacePair], hit: SelfHit, mut present: [u8]) -> bool {
+    if existing_pair(ordered, hit) is .Some(at) {
+        if present.len() != 0 { present[at] = 1 }
+        return false
+    }
+    true
+}
+
+/// Record each self-intersection in BVH encounter order. A repair tracks
+/// added and surviving pairs against its immutable index. A scanner marks
+/// the vertices involved in folds. Both paths count all pairs, including
+/// those in earlier batches, and keep the least face identity for replay.
+@export("ad_contact_folds")
+pub fn contact_folds(
+    faces: [Triangle], hits: [SelfHit], mut marks: [u8], mut scan: ContactScan,
+    ordered: [FacePair], mut present: [u8], mut added: [u8],
+) -> u32 {
+    if hits.len() > std.u64.MAX - scan.cloth_pairs { return 0 }
+    let track = marks.len() == 0 || added.len() != 0 || ordered.len() != 0 || present.len() != 0
+    if track && (added.len() != hits.len() ||
+        (present.len() != 0 && present.len() != ordered.len())) { return 0 }
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if hit.first >= hit.second || hit.second.to_u64() >= faces.len() { return 0 }
+        if added.len() != 0 {
+            added[i] = if new_contact(ordered, hit, mut present) { 1u8 } else { 0u8 }
+        }
+        if marks.len() != 0 {
+            // Bit zero holds the signed body sample. Fold and stretch
+            // marks remain independent of it and of the affected area.
+            for id in [hit.first, hit.second] {
+                let face = faces[id.to_u64()]
+                for v in [face.a, face.b, face.c] {
+                    if v.to_u64() >= marks.len() { return 0 }
+                    marks[v.to_u64()] |= 2
+                }
+            }
+        }
+        if scan.cloth_pairs == 0 || hit.first < scan.cloth_first ||
+            (hit.first == scan.cloth_first && hit.second < scan.cloth_second) {
+            scan.cloth_first = hit.first
+            scan.cloth_second = hit.second
+        }
+        scan.cloth_pairs += 1
+    }
+    1
+}

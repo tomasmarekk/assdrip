@@ -1,0 +1,217 @@
+namespace ad_core
+
+priv fn blank_row() -> FitRow {
+    FitRow { displacement: point3(0.0, 0.0, 0.0), deficit: 0.0, state: UNCERTAIN }
+}
+
+test "fit preserves locked deficits and freezes grazing and deep contacts" {
+    let o = point3(0.0, 0.0, 0.0)
+    let hit = SurfaceSample { point: o, normal: point3(0.0, 1.0, 0.0), distance: 0.01, ambiguous: 0 }
+    let pts = [point3(0.0, -0.01, 0.0), point3(0.0, -0.01, 0.0), o, point3(0.0, -0.026, 0.0)]
+    let rows = Vec.filled<FitRow>(4, blank_row())
+    let summary = FitSummary { unknown: 0, unresolved: 0, locked: 0, worst_mm: 0.0, worst_vertex: 9, next: 0 }
+    let lock = [0u8, 1, 0, 1]
+    for i in 0..4u64 {
+        rows[i] = fit_row(hit, pts[i], pts[i], lock[i], 0.003, i, mut summary)
+    }
+    assert summary.unknown == 2 && summary.locked == 1 && summary.unresolved == 2
+    assert summary.worst_vertex == 0 && (summary.worst_mm - 13.0).abs() < 1e-10
+    assert rows[0].state == CONTACT && rows[0].displacement.y == 0.005
+    assert rows[1].state == PINNED && rows[1].displacement == o
+    assert rows[2].state == UNCERTAIN && rows[3].state == UNCERTAIN
+    let system = [0.0f64;8]
+    let x = [9.0f64, 9.0, 9.0, 9.0]
+    assert fit_axis(rows, [0, 2, 4, 6, 8], pts, pts, 1.0, 100.0, 1, mut system, mut x) == 1
+    assert system[0] == 103.0 && system[1] == 0.0 && system[2] == 0.0
+    assert system[4] == 0.5 && system[5] == 0.0 && x[0] == 0.0
+}
+
+test "fit surface batches preserve the first maximum across a locked boundary" {
+    let skin = [point3(-1.0, -1.0, 0.0), point3(1.0, -1.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: skin[0], high: point3(1.0, 1.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let pts = [point3(0.0, 0.0, 0.02); 258]
+    let lock = [0u8; 258]
+    let rows = Vec.filled<FitRow>(258, blank_row())
+    let summary = FitSummary { unknown: 0, unresolved: 0, locked: 0, worst_mm: 0.0, worst_vertex: 0, next: 0 }
+    pts[255].z = -0.02
+    pts[256].z = -0.02
+    pts[257].z = -0.03
+    lock[255] = 1
+    assert fit_contacts(skin, faces, [0], [0], nodes, pts, pts, lock, 0.003, mut rows, mut summary) == 2
+    assert summary.next == 256 && summary.unresolved == 1 && summary.locked == 1
+    assert rows[255].state == PINNED && rows[256].state == UNCERTAIN
+    assert fit_contacts(skin, faces, [0], [0], nodes, pts, pts, lock, 0.003, mut rows, mut summary) == 1
+    assert summary.next == 258 && summary.unresolved == 2 && summary.locked == 1
+    assert summary.worst_vertex == 255 && (summary.worst_mm - 23.0).abs() < 1e-10
+    assert summary.unknown == 1 && rows[256].state == CONTACT && rows[257].state == UNCERTAIN
+    assert fit_contacts(skin, faces, [0], [0], nodes, pts, pts, lock, 0.003, mut rows, mut summary) == 0
+    summary.next = 2
+    assert fit_contacts(skin, faces, [0], [0], nodes, pts, pts, lock, 0.003, mut rows, mut summary) == 0
+}
+
+test "fit discards an exhausted axis, retries once and preserves the other coordinates" {
+    let zero = point3(0.0,0.0,0.0)
+    let rows = [FitRow { displacement: point3(0.02,0.04,0.06), deficit: 0.02, state: CONTACT }]
+    let step = FitIteration {
+        pcg: Iteration { index: 100, limit: 100, ssor: 0, norm: 1.0, previous: 0.0 },
+        axis: 0, retries: 0,
+    }
+    let delta = [point3(-1.0,-2.0,-3.0)]
+    let system = [2.0f64, 1.0]
+    let x = [8.0f64]
+    let rp = [1.0f64, 0.0]
+    let z = [0.0f64]
+    assert fit_displacement(mut step, rows, [0,0], [], [zero], [zero], 1.0, 1.0,
+        mut system, mut x, mut rp, mut z, mut delta) == ADVANCED
+    assert step.axis == 0 && step.pcg.index == 0 && step.pcg.ssor == 1 && step.retries == 1
+    assert delta[0].x == -1.0
+    let exhausted = step
+    exhausted.pcg.index = 100
+    assert fit_displacement(mut exhausted, rows, [0,0], [], [zero], [zero], 1.0, 1.0,
+        mut system, mut x, mut rp, mut z, mut delta) == NO_CONVERGENCE
+    assert delta[0].x == -1.0 && exhausted.retries == 1
+    for i in 0..6u64 {
+        let status = fit_displacement(mut step, rows, [0,0], [], [zero], [zero], 1.0, 1.0,
+            mut system, mut x, mut rp, mut z, mut delta)
+        if i < 5 { assert status == ADVANCED } else { assert status == CONVERGED }
+        if i == 1 { assert delta[0] == point3(0.01,-2.0,-3.0) && step.pcg.ssor == 0 }
+    }
+    assert delta[0] == point3(0.01,0.02,0.03) && step.retries == 1
+    assert fit_displacement(mut step, rows, [0,0], [], [zero], [zero], 1.0, 1.0,
+        mut system, mut x, mut rp, mut z, mut delta) == INVALID_SYSTEM
+}
+
+test "fit halves only the affected panel and prevents inversion" {
+    let o = point3(0.0, 0.0, 0.0)
+    let p = [o, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), o]
+    let t = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let delta = [o, o, point3(0.0, -1.5, 0.0), point3(0.0, 0.1, 0.0)]
+    let fraction = [1.0f64, 1.0, 1.0, 1.0]
+    let next = Vec.filled<Position>(4, o)
+    let reject = Vec.filled<u8>(4, 0)
+    let rows = Vec.filled<FitRow>(4, blank_row())
+    assert fit_propose(p, p, delta, fraction, [t], mut next, mut reject) == 2
+    assert reject[0] == 1 && reject[1] == 1 && reject[2] == 1 && reject[3] == 0
+    let progress = FitProgress { steps: 0, stalled: 0, attempt: 0 }
+    assert fit_decide(rows, rows, reject, mut progress, mut fraction) == FIT_RETRY
+    assert progress.attempt == 1 && progress.steps == 0
+    assert fraction[2] == 0.5 && fraction[3] == 1.0
+    assert fit_propose(p, p, delta, fraction, [t], mut next, mut reject) == 1
+    assert reject[0] == 0 && reject[1] == 0 && reject[2] == 0 && reject[3] == 0
+    assert next[2].y == 0.25 && next[3].y == 0.1
+    let alternative = progress
+    assert fit_decide(rows, rows, reject, mut progress, mut fraction) == FIT_FINISH
+    assert progress.steps == 1 && progress.stalled == 1
+    // A new self-intersection can mark a previously clear candidate.
+    reject[3] = 1
+    assert fit_decide(rows, rows, reject, mut alternative, mut fraction) == FIT_RETRY
+    assert fraction[2] == 0.5 && fraction[3] == 0.5
+}
+
+test "fit isolates new ambiguity or a worse gap and detects meaningful progress" {
+    let good = blank_row()
+    good.state = FREE
+    let bad = good
+    bad.deficit = 0.00005
+    let fraction = [1.0f64, 1.0]
+    let progress = FitProgress { steps: 1, stalled: 1, attempt: 6 }
+    assert fit_decide([good, good], [blank_row(), bad], [0, 0], mut progress, mut fraction) == FIT_RETRY
+    assert fraction[0] == 0.0 && fraction[1] == 0.0
+    assert fit_decide([bad, good], [good, good], [0, 0], mut progress, mut fraction) == FIT_FINISH
+    assert progress.steps == 2 && progress.stalled == 0
+    assert fit_decide([bad], [good], [0], mut progress, mut fraction) == 0
+}
+
+test "fit preserves the accepted report through thirteen rejected trials" {
+    let a = blank_row()
+    a.state = CONTACT
+    a.deficit = 0.001
+    let progress = FitProgress { steps: 4, stalled: 2, attempt: 0 }
+    let fraction = [1.0f64, 1.0]
+    for i in 0..12u32 {
+        assert fit_decide([a,a], [a,a], [0,1], mut progress, mut fraction) == FIT_RETRY
+        assert progress.attempt == i + 1 && progress.steps == 4 && progress.stalled == 2
+        assert fraction[0] == 1.0
+        if i == 5 { assert fraction[1] == 0.015625 }
+        if i >= 6 { assert fraction[1] == 0.0 }
+    }
+    assert fit_decide([a,a], [a,a], [0,1], mut progress, mut fraction) == FIT_DISCARD
+    assert progress.steps == 4 && progress.stalled == 2
+    let b = a
+    b.deficit = 0.0005
+    assert fit_decide([a,a], [b,a], [0,0], mut progress, mut fraction) == FIT_CONTINUE
+    assert progress.steps == 5 && progress.stalled == 0 && progress.attempt == 0
+    assert fraction[0] == 1.0 && fraction[1] == 1.0
+}
+
+test "fit stops at the third stall, twentieth step or last movable contact" {
+    let a = blank_row()
+    a.state = CONTACT
+    a.deficit = 0.001
+    let progress = FitProgress { steps: 0, stalled: 0, attempt: 0 }
+    let fraction = [1.0f64]
+    for i in 0..2u32 {
+        assert fit_decide([a], [a], [0], mut progress, mut fraction) == FIT_CONTINUE
+        assert progress.stalled == i + 1
+    }
+    assert fit_decide([a], [a], [0], mut progress, mut fraction) == FIT_FINISH
+    assert progress.steps == 3 && progress.stalled == 3
+    assert fit_decide([a], [a], [0], mut progress, mut fraction) == 0
+    progress.steps = 19
+    progress.stalled = 0
+    assert fit_decide([a], [a], [0], mut progress, mut fraction) == FIT_FINISH
+    assert progress.steps == 20
+    assert fit_decide([a], [a], [0], mut progress, mut fraction) == 0
+    progress.steps = 2
+    let b = a
+    b.deficit = 0.0001
+    assert fit_decide([a], [b], [0], mut progress, mut fraction) == FIT_FINISH
+    b.deficit = 0.00010000001
+    assert fit_decide([a], [b], [0], mut progress, mut fraction) == FIT_CONTINUE
+    b.state = PINNED
+    assert fit_decide([a], [b], [0], mut progress, mut fraction) == FIT_FINISH
+    progress.attempt = 13
+    assert fit_decide([a], [b], [0], mut progress, mut fraction) == 0
+}
+
+test "a displacement can stop before each iteration or between axes" {
+    let zero = point3(0.0,0.0,0.0)
+    let rows = [FitRow { displacement: point3(0.02,0.04,0.06), deficit: 0.02, state: CONTACT }]
+    for cut in 0..7u64 {
+        let delta = [point3(-1.0,-2.0,-3.0)]
+        let equations = [0.0f64;2]
+        let x = [0.0f64]
+        let rp = [0.0f64;2]
+        let z = [0.0f64]
+        let retries = 0u64
+        let status = solve_displacement(rows, [0,0], [], [zero], [zero], 1.0, 1.0,
+            mut equations, mut x, mut rp, mut z, mut delta, mut retries) { i => i == cut }
+        if cut < 6 { assert status == FIT_CANCELLED } else { assert status == 1 }
+        assert retries == 0
+        assert delta[0].x == (if cut < 2 { -1.0 } else { 0.01 })
+        assert delta[0].y == (if cut < 4 { -2.0 } else { 0.02 })
+        assert delta[0].z == (if cut < 6 { -3.0 } else { 0.03 })
+    }
+}
+
+test "full contact sampling keeps the first maximum across cancellation boundaries" {
+    let skin = [point3(-1.0,-1.0,0.0),point3(1.0,-1.0,0.0),point3(0.0,1.0,0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: skin[0], high: point3(1.0,1.0,0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let pts = [point3(0.0,0.0,0.02); 257]
+    pts[255].z = -0.02
+    pts[256].z = -0.02
+    let rows = Vec.filled<FitRow>(257,blank_row())
+    let summary = clear_summary()
+    for cut in [0u64, 256, 512] {
+        let status = sample_fit(skin, faces, [0], [0], nodes, pts, pts, [0u8;257],
+            0.003, mut rows, mut summary) { i => i == cut }
+        if cut < 512 {
+            assert status == FIT_CANCELLED && summary.next == cut
+        } else {
+            assert status == 1 && summary.next == 257
+            assert summary.unresolved == 2 && summary.worst_vertex == 255
+        }
+    }
+}

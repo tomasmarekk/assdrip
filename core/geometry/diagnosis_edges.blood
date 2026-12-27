@@ -1,0 +1,315 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct EdgeTotals {
+    pub count: u64
+    pub open: u64
+    pub winding: u64
+    pub manifold_errors: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct EdgeIssue {
+    pub vertex: u32
+    pub first: u32
+    pub second: u32
+    pub count: u32
+}
+
+priv fn inspect_neighbor(mut row: WindingRow, face: u32, same: u8) -> bool {
+    match row.count {
+        0 => { row.a = face; row.same_a = same }
+        1 => { row.b = face; row.same_b = same }
+        2 => { row.c = face; row.same_c = same }
+        _ => { return false }
+    }
+    row.count += 1
+    true
+}
+
+// Pack the orientation in the low bit. Sorting these unsigned values keeps
+// the same face order as sorting the face ID followed by its direction.
+priv fn inspect_edge(mut edges: [InspectEdge], mut ends: [u32], u: u32, v: u32, i: u32) {
+    let a = std.num.min(u, v)
+    ends[a.to_u64()] -= 1
+    let bit = if u < v { 1u32 } else { 0u32 }
+    edges[ends[a.to_u64()].to_u64()] = InspectEdge {
+        a, b: std.num.max(u, v), directed_face: 2 * i + bit,
+    }
+}
+
+// Fill the runs in reverse face order. Within each start vertex only the
+// opposite ends still need sorting. Bound insertion work at high valences.
+priv fn inspect_sort(mut run: [InspectEdge]) {
+    if run.len() > 16 {
+        std.slice.sort_unstable_by(mut run) { a, b =>
+            a.b.cmp(b.b).then(a.directed_face.cmp(b.directed_face))
+        }
+        return
+    }
+    for i in 1..run.len() {
+        let edge = run[i]
+        let j = i
+        while j > 0 && run[j - 1].b > edge.b {
+            run[j] = run[j - 1]
+            j -= 1
+        }
+        run[j] = edge
+    }
+}
+
+/// Partition by the lower endpoint in linear time. Components consume the
+/// same ordered edges, including each incident face on non-manifold edges.
+/// The two bounded lists retain the first sites but count every finding.
+priv fn inspect_edges(
+    faces: [Triangle], classes: [u8], mut rows: [WindingRow], mut edges: [InspectEdge],
+    mut ends: [u32], mut issues: [EdgeIssue], mut totals: EdgeTotals, cancelled: u64 -> bool,
+) -> u32 {
+    if faces.len() > 0xffffffff / 3 || faces.len() != classes.len() || faces.len() != rows.len() ||
+        edges.len() != 3 * faces.len() || issues.len() != 2048 { return 0 }
+    for i in 0..ends.len() {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        ends[i] = 0
+    }
+    for i in 0..faces.len() {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        rows[i].count = 0
+        if classes[i] == 1 { continue }
+        let f = faces[i]
+        if classes[i] > 2 || f.a.to_u64() >= ends.len() || f.b.to_u64() >= ends.len() ||
+            f.c.to_u64() >= ends.len() || f.a == f.b || f.b == f.c || f.c == f.a { return 0 }
+        ends[std.num.min(f.a, f.b).to_u64()] += 1
+        ends[std.num.min(f.b, f.c).to_u64()] += 1
+        ends[std.num.min(f.c, f.a).to_u64()] += 1
+    }
+    let count = 0u32
+    for i in 0..ends.len() {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        count += ends[i]
+        ends[i] = count
+    }
+    let cursor = faces.len()
+    while cursor > 0 {
+        cursor -= 1
+        if cursor % 1024 == 0 && cancelled(cursor) { return 0 }
+        if classes[cursor] == 1 { continue }
+        let f = faces[cursor]
+        inspect_edge(mut edges, mut ends, f.a, f.b, cursor.to_u32())
+        inspect_edge(mut edges, mut ends, f.b, f.c, cursor.to_u32())
+        inspect_edge(mut edges, mut ends, f.c, f.a, cursor.to_u32())
+    }
+    totals = EdgeTotals { count: count.to_u64(), open: 0, winding: 0, manifold_errors: 0 }
+    for vertex in 0..ends.len() {
+        if vertex % 1024 == 0 && cancelled(vertex) { return 0 }
+        let i = ends[vertex].to_u64()
+        let end = if vertex + 1 < ends.len() { ends[vertex + 1].to_u64() } else { totals.count }
+        if i == end { continue }
+        inspect_sort(mut edges[i..end])
+        while i < end {
+            if i % 1024 == 0 && cancelled(i) { return 0 }
+            let start = i
+            let a = edges[i]
+            i += 1
+            while i < end && edges[i].b == a.b {
+                if i % 1024 == 0 && cancelled(i) { return 0 }
+                i += 1
+            }
+            let n = i - start
+            if n == 1 {
+                totals.open += 1
+                continue
+            }
+            let b = edges[start + 1]
+            let left = a.directed_face >> 1
+            let right = b.directed_face >> 1
+            let issue = EdgeIssue { vertex: a.a, first: left, second: right, count: n.to_u32() }
+            if n > 2 {
+                if totals.manifold_errors < 1024 { issues[1024 + totals.manifold_errors] = issue }
+                totals.manifold_errors += 1
+                continue
+            }
+            let same = if (a.directed_face & 1) == (b.directed_face & 1) { 1u8 } else { 0u8 }
+            if !inspect_neighbor(mut rows[left.to_u64()], right, same) ||
+                !inspect_neighbor(mut rows[right.to_u64()], left, same) { return 0 }
+            if same == 1 {
+                if totals.winding < 1024 { issues[totals.winding] = issue }
+                totals.winding += 1
+            }
+        }
+    }
+    1
+}
+
+// The final word of counts holds the next storage request. Blood owns
+// every cursor within a phase. A failed operation poisons the pending
+// report and a terminal result cannot be replayed as a new request.
+priv const INSPECT_FACES: u64 = 1
+priv const INSPECT_EDGES: u64 = 2
+priv const INSPECT_ORIENT: u64 = 3
+priv const INSPECT_GRAPH: u64 = 4
+priv const INSPECT_DONE: u64 = 5
+priv const INSPECT_CROSSINGS: u64 = 6
+
+priv fn inspect_pass(
+    points: [Position], faces: [Triangle], corners: [u8], sets: u32,
+    mut used: [u8], mut classes: [u8], mut rows: [WindingRow], mut edges: [InspectEdge],
+    mut sites: [EdgeIssue], mut counts: [u64], mut ends: [u32],
+    mut graph: [Connectivity], mut links: [BoundaryLink], cancelled: u64 -> bool,
+) -> u32 {
+    if counts.len() != 6 { return 0 }
+    let stage = counts[5]
+    counts[5] = std.u64.MAX
+    let n = faces.len()
+    let stride = 3 * CORNER_BYTES
+    if n == 0 || n > 0xffffffff / 3 || points.len() > 0xffffffff ||
+        corners.len() != n * stride || sets > 4 { return 0 }
+    if stage == INSPECT_GRAPH {
+        if classes.len() != 0 || rows.len() != 0 || used.len() != points.len() ||
+            edges.len() != counts[2] || edges.len() > n * 3 || counts[3] > edges.len() ||
+            links.len() != 2 * counts[3] || counts[4] > n / 2 { return 0 }
+        if inspect_graph(edges, used, mut graph, mut links, mut ends, mut sites, mut counts[..4], cancelled) != 1 {
+            return 0
+        }
+        counts[5] = if edges.len() == 0 { INSPECT_DONE } else { INSPECT_CROSSINGS }
+        return 1
+    }
+    if graph.len() != 0 || links.len() != 0 { return 0 }
+    if stage == 0 {
+        // Reject malformed meshes before reserving any large buffer.
+        if used.len() != 0 || classes.len() != 0 || edges.len() != 0 ||
+            rows.len() != 0 || sites.len() != 0 || ends.len() != 0 { return 0 }
+        for count in counts[..5] { if count != 0 { return 0 } }
+        for i in 0..points.len() {
+            if i % 1024 == 0 && cancelled(i) { return 0 }
+            if !finite3(points[i]) { return 0 }
+        }
+        for i in 0..n {
+            if i % 1024 == 0 && cancelled(i) { return 0 }
+            let f = faces[i]
+            if f.a.to_u64() >= points.len() || f.b.to_u64() >= points.len() ||
+                f.c.to_u64() >= points.len() { return 0 }
+        }
+        counts[5] = INSPECT_FACES
+        return 1
+    }
+    if classes.len() != n || used.len() != points.len() || sites.len() != 2048 { return 0 }
+    if stage == INSPECT_FACES {
+        for count in counts[..5] { if count != 0 { return 0 } }
+        if ends.len() != 0 || rows.len() != 0 || edges.len() != 0 { return 0 }
+        let start = 0u64
+        while start < n {
+            if cancelled(start) { return 0 }
+            let end = std.num.min(start + 1024, n)
+            if inspect_faces(points, faces[start..end], corners[start * stride..end * stride],
+                sets, mut used, mut classes[start..end]) != 1 { return 0 }
+            for i in start..end {
+                if classes[i] == 0 { continue }
+                let kind = classes[i].to_u64() - 1
+                if counts[kind] < 1024 {
+                    sites[1024 * kind + counts[kind]] = EdgeIssue {
+                        vertex: faces[i].a, first: i.to_u32(), second: 0xffffffff, count: 1,
+                    }
+                }
+                counts[kind] += 1
+            }
+            start = end
+        }
+        counts[2] = n
+        counts[5] = INSPECT_EDGES
+        return 1
+    }
+    if counts[4] != 0 || rows.len() != n { return 0 }
+    if stage == INSPECT_EDGES {
+        if ends.len() != points.len() || counts[2] != n || counts[3] != 0 ||
+            counts[0] > n || counts[1] > n - counts[0] { return 0 }
+        let totals = EdgeTotals { count: 0, open: 0, winding: 0, manifold_errors: 0 }
+        if inspect_edges(faces, classes, mut rows, mut edges, mut ends, mut sites, mut totals, cancelled) != 1 {
+            return 0
+        }
+        // Each open edge consumes two one-based u32 links. Reject an
+        // unaddressable graph before the host reserves that storage.
+        if totals.open > 0xffffffff / 2 { return 0 }
+        let orient = counts[0] == 0 && totals.winding > 0 && totals.manifold_errors == 0
+        counts[0] = totals.winding
+        counts[1] = totals.manifold_errors
+        counts[2] = totals.count
+        counts[3] = totals.open
+        counts[5] = if orient { INSPECT_ORIENT } else { INSPECT_GRAPH }
+        return 1
+    }
+    // A contradiction even in the final component suppresses every repair.
+    if stage != INSPECT_ORIENT || counts[0] == 0 || counts[1] != 0 ||
+        counts[2] != n * 3 || edges.len() != counts[2] || ends.len() != n { return 0 }
+    for i in 0..n {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        classes[i] = 0
+    }
+    let status = inspect_orient(rows, 0, n, mut ends, mut classes, cancelled)
+    if status == 0 { return 0 }
+    if status == 1 {
+        let count = 0u64
+        for i in 0..n {
+            if i % 1024 == 0 && cancelled(i) { return 0 }
+            if classes[i] == 2 {
+                ends[count] = i.to_u32()
+                count += 1
+            } else if classes[i] != 1 { return 0 }
+        }
+        counts[4] = count
+    }
+    counts[5] = INSPECT_GRAPH
+    1
+}
+
+@export("ad_inspect_index")
+pub fn inspect_mesh(
+    points: [Position], faces: [Triangle], corners: [u8], sets: u32,
+    mut used: [u8], mut classes: [u8], mut rows: [WindingRow], mut edges: [InspectEdge],
+    mut sites: [EdgeIssue], mut counts: [u64], mut ends: [u32],
+    mut graph: [Connectivity], mut links: [BoundaryLink], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    inspect_pass(points, faces, corners, sets, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends, mut graph, mut links) { _ => stopped(stop) }
+}
+
+// Each class keeps its first 1024 examples in seed order. Counting
+// continues even after a class reaches capacity.
+priv fn inspect_site(
+    kind: u64, vertex: u32, size: u32, mut sites: [EdgeIssue], mut counts: [u64],
+) {
+    if counts[kind] < 1024 {
+        sites[kind * 1024 + counts[kind]] = EdgeIssue { vertex, first: 0xffffffff, second: 0xffffffff, count: size }
+    }
+    counts[kind] += 1
+}
+
+// The host reserves all large buffers fallibly. Winding rows and the
+// face examples are released before allocating the connectivity buffers.
+priv fn inspect_graph(
+    edges: [InspectEdge], used: [u8], mut graph: [Connectivity],
+    mut links: [BoundaryLink], mut stack: [u32], mut sites: [EdgeIssue], mut counts: [u64], cancelled: u64 -> bool,
+) -> u32 {
+    let n = used.len()
+    if n == 0 || n != graph.len() || sites.len() != 4096 || counts.len() != 4 { return 0 }
+    if inspect_components(edges, mut graph, mut links, mut stack, cancelled) != 1 { return 0 }
+    for count in mut counts { count = 0 }
+    for i in 0..n {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        let row = graph[i]
+        let seed = i.to_u32()
+        if used[i] > 1 { return 0 }
+        if row.members > 1 {
+            inspect_site(0, seed, row.members, mut sites, mut counts)
+        } else if row.members == 1 && used[i] == 0 {
+            inspect_site(1, seed, 1, mut sites, mut counts)
+        }
+        if row.boundary != 0 {
+            if row.branch == 0xffffffff {
+                inspect_site(2, seed, row.boundary, mut sites, mut counts)
+            } else {
+                inspect_site(3, row.branch, row.boundary, mut sites, mut counts)
+            }
+        }
+    }
+    1
+}

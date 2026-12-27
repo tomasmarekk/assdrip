@@ -1,0 +1,302 @@
+namespace ad_core
+
+priv fn blank_scan() -> ContactScan {
+    ContactScan {
+        minimum_sq: std.f64.INFINITY, depth_mm: 0.0, unknown: 0, deepest: 0, deepest_body: 0,
+        visited: 0, tested: 0, pending: 1, crossings: 0, touches: 0, nearby: 0,
+        kind: 0, garment: 0, body: 0, vertex: 0, total_area: 0.0, affected_area: 0.0,
+        faces: 0, stretch: 0.0, stretch_face: 0, stretch_a: 0, stretch_b: 0,
+        minimum_mm: 0.0, percent: 0.0, cloth_pairs: 0, cloth_first: 0, cloth_second: 0, sampled: 0, distinct: 0,
+        selection: audit_selection(0),
+    }
+}
+
+priv fn contact_hit(distance: f64, ambiguous: u64) -> SurfaceHit {
+    let zero = point3(0.0, 0.0, 0.0)
+    SurfaceHit {
+        point: zero, normal: point3(0.0, 0.0, 1.0), bary: zero,
+        distance, face: 42, ambiguous,
+    }
+}
+
+test "contacts keep ambiguous and grazing minima without displacing those vertices" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let p = [
+        point3(0.0, 0.0, -0.025), point3(0.0, 0.0, -0.026),
+        point3(0.004, 0.0, 0.0), point3(0.0, 0.0, -0.001),
+    ]
+    let hits = [contact_hit(0.025, 0), contact_hit(0.026, 0), contact_hit(0.004, 0), contact_hit(0.001, 1)]
+    let scan = blank_scan()
+    let under = [9u8, 9, 9, 9]
+    let offsets = [zero, zero, zero, zero]
+    assert contact_vertices(p, hits, 256, 0.003, mut under, mut offsets, mut scan) == 1
+    assert scan.deepest == 256 && scan.deepest_body == 42 && scan.depth_mm == 25.0
+    assert scan.minimum_sq == 0.001 * 0.001 && scan.unknown == 3
+    assert under[..].eq([1, 0, 0, 0])
+    assert offsets[0].z == 0.028 && offsets[1] == zero && offsets[2] == zero && offsets[3] == zero
+    assert contact_vertices(p, hits[..2], 0, 0.0, mut under, mut offsets, mut scan) == 0
+    assert contact_vertices(p, hits, 0, -1.0, mut under, mut offsets, mut scan) == 0
+}
+
+test "contact scan finishes point batches before visiting the root pair" {
+    let a = point3(0.0,0.0,-0.002)
+    let cloth = [a; 257]
+    cloth[256].z = -0.003
+    let skin = [point3(-1.0,-1.0,0.0), point3(1.0,-1.0,0.0), point3(0.0,1.0,0.0)]
+    let face = [tri(0,1,2)]
+    let nodes = [test_node(0,1,0,0)]
+    let boxes = [test_box(0.0)]
+    let stack = [NodePair { garment: 0, body: 0 }]
+    let flags = [0u8]
+    let ids = [9u32]
+    let under = [0u8; 257]
+    let offsets = [a; 257]
+    let scan = blank_scan()
+    assert contact_scan(cloth, face, [0], nodes, boxes, skin, face, [0], nodes, boxes, [0],
+        0.003, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) == 1
+    assert scan.sampled == 256 && scan.deepest == 0 && scan.pending == 1 && scan.visited == 0
+    assert under[255] == 1 && under[256] == 0 && offsets[256] == a
+    assert contact_scan(cloth, face, [0], nodes, boxes, skin, face, [0], nodes, boxes, [0],
+        0.003, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) == 1
+    assert scan.sampled == 257 && scan.deepest == 256 && scan.pending == 1 && scan.visited == 0
+    assert under[256] == 1 && (offsets[256].z - 0.006).abs() < 1e-12
+    assert contact_scan(cloth, face, [0], nodes, boxes, skin, face, [0], nodes, boxes, [0],
+        0.003, 5, mut stack, mut flags, mut ids, mut under, mut offsets[..256], mut scan) == 0
+    scan.sampled = 258
+    assert contact_scan(cloth, face, [0], nodes, boxes, skin, face, [0], nodes, boxes, [0],
+        0.003, 5, mut stack, mut flags, mut ids, mut under, mut offsets[..0], mut scan) == 0
+}
+
+test "contacts distinguish transverse cuts from coplanar touch and separated edges" {
+    let a = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let b = [point3(0.4, -1.0, -1.0), point3(0.4, 2.0, -1.0), point3(0.4, 0.0, 1.0)]
+    assert contact_pair(a, b).0 == CROSSING_PAIR
+    assert contact_pair(b, a).0 == CROSSING_PAIR
+    assert contact_pair(a, a).0 == TOUCH_PAIR
+    let c = [point3(0.5, -1.0, 0.002), point3(0.5, 1.0, 0.002), point3(2.0, 0.0, 0.002)]
+    let result = contact_pair(a, c)
+    assert result.0 == NEARBY_PAIR && (result.1.sqrt() - 0.002).abs() < 1e-12
+    let d = segment_gap_sq(
+        point3(-1.0, 0.0, 0.002), point3(1.0, 0.0, 0.002),
+        point3(0.0, -1.0, 0.0), point3(0.0, 1.0, 0.0),
+    )
+    assert (d.sqrt() - 0.002).abs() < 1e-12
+}
+
+test "contacts count all pairs while reporting each crossing garment face only once" {
+    let a = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let b = [point3(0.4, -1.0, -1.0), point3(0.4, 2.0, -1.0), point3(0.4, 0.0, 1.0)]
+    let faces = [tri(0, 1, 2), tri(0, 1, 2)]
+    let nodes = [test_node(0, 2, 0, 0)]
+    let boxes = [test_box(0.0), test_box(0.0)]
+    let stack = [NodePair { garment: 0, body: 0 }]
+    let flags = [0u8, 0]
+    let ids = [9u32, 9]
+    let scan = blank_scan()
+    assert contact_pairs(
+        a, faces, [1, 0], nodes, boxes, b, faces, [1, 0], nodes, boxes, 0.0, 4,
+        mut stack, mut flags, mut ids, mut scan,
+    ) == 3
+    assert scan.visited == 1 && scan.pending == 0 && scan.tested == 4 && scan.crossings == 4
+    assert scan.kind == CROSSING_PAIR && scan.garment == 1 && scan.body == 1
+    assert ids[..].eq([1, 0]) && flags[..].eq([2, 2])
+    let limited = blank_scan()
+    flags[0] = 0
+    flags[1] = 0
+    assert contact_pairs(
+        a, faces, [1, 0], nodes, boxes, b, faces, [1, 0], nodes, boxes, 0.0, 2,
+        mut stack, mut flags, mut ids, mut limited,
+    ) == 2
+    assert limited.tested == 3 && limited.crossings == 2 && flags[..].eq([0, 2])
+    // Even when a partial page contains a crossing, the whole measurement
+    // must return a budget error before the owner can append that page.
+    let budget = blank_scan()
+    budget.sampled = a.len()
+    let under = [0u8; 3]
+    let offsets = [a[0]; 3]
+    flags = [0u8; 2]
+    assert measure_stage(a, faces, [1, 0], nodes, boxes, b, faces, [0, 0], [1, 0],
+        nodes, boxes, a, 0.0, 1.5, 2, mut stack, mut flags, mut ids, mut under,
+        mut offsets, mut budget) { _ => false } == 3
+    assert budget.tested == 3 && budget.distinct == 1 && budget.summarized == 0
+    budget.sampled = 0xffffffffffffffff
+    budget.visited = 1
+    assert measure_stage(a, faces, [1, 0], nodes, boxes, b, faces, [0, 0], [1, 0],
+        nodes, boxes, a, 0.0, 1.5, 4, mut stack, mut flags, mut ids, mut under,
+        mut offsets, mut budget) { _ => false } == 0
+    let malformed = blank_scan()
+    assert contact_pairs(
+        a, faces, [2, 0], nodes, boxes, b, faces, [1, 0], nodes, boxes, 0.0, 4,
+        mut stack, mut flags, mut ids, mut malformed,
+    ) == 0
+}
+
+test "contacts choose the first face at the deepest point and preserve stretch edge labels" {
+    let before = test_points()
+    let after = test_points()
+    after[1].x = 2.0
+    let scan = blank_scan()
+    scan.deepest = 0
+    scan.depth_mm = 1.0
+    scan.deepest_body = 42
+    scan.kind = CROSSING_PAIR
+    let under = [1u8, 0, 0, 0, 0]
+    let flags = [0u8, 0]
+    let faces = [tri(0, 1, 2), tri(0, 1, 3)]
+    let out = [0u32]
+    assert contact_summary(before, after, faces, mut under, 1024, 1.5, mut flags, mut scan, mut out) == 1
+    assert scan.faces == 2 && scan.total_area == 6.0 && scan.affected_area == 6.0
+    assert scan.kind == INSIDE_SAMPLE && scan.garment == 1024 && scan.body == 42
+    assert scan.stretch == 2.0 && scan.stretch_face == 1024
+    assert scan.stretch_a == 0 && scan.stretch_b == 1
+    assert flags[..].eq([1, 3])
+    assert under[..].eq([5, 4, 0, 4, 0]) && scan.percent == 100.0
+    assert contact_summary(before, after, faces, mut under, 0, 1.5, mut flags[..1], mut scan, mut out) == 0
+}
+
+test "clip summaries stream unique faces in source order across batches" {
+    let p = test_points()
+    let faces = [tri(0, 1, 2); 6]
+    let flags = [2u8, 1, 0, 2, 2, 1]
+    let scan = blank_scan()
+    let under = [0u8; 5]
+    let out = [4u32, 0]
+    scan.distinct = 3
+    let s = audit_selection(2)
+    s.retained = 65534
+    s.stored = 65534
+    assert audit_select(mut s, scan.distinct)
+    scan.selection = s
+    assert contact_summary(p, p, faces[..3], mut under, 0, 1.5, mut flags[..3], mut scan, mut out) == 1
+    assert scan.selection.take == 2 && scan.selection.written == 1 && scan.selection.retained == 65537
+    assert contact_summary(p, p, faces[3..], mut under, 3, 1.5, mut flags[3..], mut scan, mut out) == 1
+    assert scan.selection.written == 2 && scan.selection.stored == 65536 && out[..].eq([0, 3])
+    assert contact_summary(p, p, faces[3..], mut under, 3, 1.5, mut flags[3..], mut scan, mut out[..1]) == 0
+}
+
+test "the final pair batch reserves exactly the remaining source-ordered marks" {
+    let a = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let b = [point3(0.4, -1.0, -1.0), point3(0.4, 2.0, -1.0), point3(0.4, 0.0, 1.0)]
+    let faces = [tri(0, 1, 2); 2]
+    let nodes = [test_node(0, 2, 0, 0)]
+    let boxes = [test_box(0.0); 2]
+    let stack = [NodePair { garment: 0, body: 0 }]
+    for previous in [AUDIT_MARKS - 1, AUDIT_LIMIT - 1] {
+        let flags = [0u8; 2]
+        let ids = [9u32; 2]
+        let scan = blank_scan()
+        scan.selection = audit_selection(2)
+        scan.selection.retained = previous
+        scan.selection.stored = AUDIT_MARKS - 1
+        assert contact_pairs(a, faces, [1, 0], nodes, boxes, b, faces, [1, 0], nodes, boxes, 0.0, 4,
+            mut stack, mut flags, mut ids, mut scan) == 3
+        assert scan.pending == 0 && scan.distinct == 2 && scan.crossings == 4
+        assert ids[..].eq([9, 9])
+        let expected = if previous == AUDIT_LIMIT - 1 { 0u64 } else { 1u64 }
+        assert scan.selection.take == expected && scan.selection.written == 0
+        assert scan.selection.retained == previous + 2
+        let under = [0u8; 3]
+        let out = [9u32]
+        assert contact_summary(a, a, faces, mut under, 0, 1.5, mut flags, mut scan, mut out[..expected]) == 1
+        assert scan.selection.written == expected && out[0] == (if expected == 0 { 9u32 } else { 0u32 })
+    }
+}
+
+test "contact measurement owns its ordered face cursor and rejects a replay" {
+    let pose = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let faces = [tri(0,1,2); 1025]
+    let flags = [0u8; 1025]
+    flags[0] = 2
+    flags[1024] = 2
+    let ids = [99u32; 2]
+    let under = [0u8; 3]
+    let offsets = [pose[0]; 3]
+    let stack = [NodePair { garment: 0, body: 0 }]
+    let scan = blank_scan()
+    scan.pending = 0
+    scan.visited = 1
+    scan.sampled = 3
+    scan.selection = audit_selection(1)
+    scan.distinct = 2
+    assert audit_select(mut scan.selection, 2)
+    assert measure_stage(pose, faces, [], [], [], [], [], [], [], [], [], pose,
+        0.003, 1.5, 5, mut stack, mut flags, mut ids[..1], mut under, mut offsets, mut scan) { _ => false } == 0
+    assert scan.summarized == 0 && ids[0] == 99 && flags[0] == 2
+    assert measure_stage(pose, faces, [], [], [], [], [], [], [], [], [], pose,
+        0.003, 1.5, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) { first => first == 1024 } == 2
+    assert scan.summarized == 1024 && scan.faces == 1 && ids == [0u32,99]
+    assert flags[0] == 0 && flags[1024] == 2
+    scan.pending = 1
+    assert measure_stage(pose, faces, [], [], [], [], [], [], [], [], [], pose,
+        0.003, 1.5, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) { _ => false } == 0
+    scan.pending = 0
+    assert measure_stage(pose, faces, [], [], [], [], [], [], [], [], [], pose,
+        0.003, 1.5, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) { _ => false } == 1
+    assert scan.summarized == 1025 && scan.faces == 2 && ids == [0u32,1024]
+    assert scan.total_area == 1025.0 && scan.affected_area == 2.0
+    assert measure_stage(pose, faces, [], [], [], [], [], [], [], [], [], pose,
+        0.003, 1.5, 5, mut stack, mut flags, mut ids, mut under, mut offsets, mut scan) { _ => false } == 0
+    assert scan.total_area == 1025.0
+}
+
+test "a contact traversal owns all point batches and observes cancellation before pairs" {
+    let a = point3(0.0,0.0,-0.002)
+    let cloth = [a; 257]
+    cloth[1].x = 0.5
+    cloth[2].y = 0.5
+    let skin = [point3(-1.0,-1.0,0.0), point3(1.0,-1.0,0.0), point3(0.0,1.0,0.0)]
+    let face = [tri(0,1,2)]
+    let nodes = [test_node(0,1,0,0)]
+    let boxes = [test_box(0.0)]
+    let stack = [NodePair { garment: 0, body: 0 }]
+    let flags = [0u8]
+    let ids = [9u32]
+    let under = [0u8; 257]
+    let offsets = [a; 257]
+    for cancel in [0u64, 256, 257, 258] {
+        let scan = blank_scan()
+        scan.selection = audit_selection(2)
+        let result = measure_stage(cloth, face, [0], nodes, boxes, skin, face, [0], [0],
+            nodes, boxes, cloth, 0.003, 1.5, 5, mut stack, mut flags, mut ids,
+            mut under, mut offsets, mut scan) { n => n == cancel }
+        if cancel < 258 {
+            assert result == 2 && scan.sampled == cancel && scan.visited == 0
+            assert scan.pending == 1
+        } else {
+            assert result == 1 && scan.pending == 0 && scan.sampled == 257
+            assert scan.visited == 1 && scan.tested == 1 && scan.nearby == 1
+        }
+        assert ids[0] == 9
+    }
+}
+
+test "a full output suspends before the next leaf and a refill preserves visitation order" {
+    let a = [point3(0.0,0.0,0.0), point3(1.0,0.0,0.0), point3(0.0,1.0,0.0)]
+    let b = [point3(0.4,-1.0,-1.0), point3(0.4,2.0,-1.0), point3(0.4,0.0,1.0)]
+    let faces = [tri(0,1,2); 10]
+    let order = [0u64,1,2,3,4,5,6,7,8,9]
+    let nodes = [test_node(0,10,1,2), test_node(0,5,0,0), test_node(5,10,0,0)]
+    let wearer = [test_node(0,1,0,0)]
+    let boxes = [test_box(0.0); 10]
+    let stack = [NodePair { garment: 0, body: 0 }; 2]
+    let flags = [0u8; 10]
+    let ids = [99u32; 8]
+    let under = [0u8; 3]
+    let offsets = [panel_zero(); 3]
+    let scan = blank_scan()
+    scan.sampled = 3
+    for part in 0..2u64 {
+        let status = measure_stage(a, faces, order, nodes, boxes, b, faces[..1], [0], [0],
+            wearer, boxes[..1], a, 0.0, 1.5, 10, mut stack, mut flags, mut ids, mut under,
+            mut offsets, mut scan) { _ => false }
+        if part == 0 {
+            assert status == 4 && scan.pending == 1 && scan.distinct == 5
+            assert ids[..5].eq([5,6,7,8,9])
+        } else {
+            assert status == 1 && scan.pending == 0 && scan.distinct == 10
+            assert ids[..5].eq([0,1,2,3,4])
+        }
+        assert ids[5] == 99
+    }
+    assert scan.tested == 10 && scan.visited == 3 && scan.crossings == 10
+}

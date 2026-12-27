@@ -1,0 +1,378 @@
+namespace ad_core
+
+// Absent optional joints are distinct
+// from bone zero, which can be a real attachment in a compact rig.
+priv const ACCESSORY_ABSENT: u64 = 0xffffffffffffffff
+
+@repr(C) @derive(Copy)
+pub struct AccessoryJoint {
+    pub id: u64
+    pub position: Position
+}
+
+priv struct AccessoryRig {
+    root: AccessoryJoint
+    ball: AccessoryJoint
+    twist: AccessoryJoint
+    calf: AccessoryJoint
+    thigh: AccessoryJoint
+    spine: [AccessoryJoint; 5]
+}
+
+priv struct AccessoryFrame {
+    root: AccessoryJoint
+    ball: u64
+    calf: u64
+    thigh: u64
+    axis: Position
+    span: f64
+    knee: f64
+    spine: [AccessoryJoint; 5]
+    count: u64
+}
+
+priv fn accessory_frame(rig: AccessoryRig, bones: u32) -> Option<AccessoryFrame> {
+    if rig.root.id >= bones.to_u64() || !finite3(rig.root.position) { return .None }
+    for joint in [rig.ball, rig.twist, rig.calf, rig.thigh] {
+        if joint.id != ACCESSORY_ABSENT &&
+            (joint.id >= bones.to_u64() || !finite3(joint.position)) { return .None }
+    }
+    let frame = AccessoryFrame {
+        root: rig.root, ball: rig.ball.id, calf: ACCESSORY_ABSENT, thigh: ACCESSORY_ABSENT,
+        axis: panel_zero(), span: 0.0, knee: 0.0, spine: [rig.root; 5], count: 0,
+    }
+    if rig.ball.id != ACCESSORY_ABSENT {
+        let v = sub3(rig.ball.position, rig.root.position)
+        frame.axis = point3(v.x, 0.0, v.z)
+        frame.span = panel_norm(frame.axis).max(0.001)
+        if !frame.span.is_finite() { return .None }
+        frame.calf = if rig.twist.id == ACCESSORY_ABSENT { rig.calf.id } else { rig.twist.id }
+        if rig.calf.id != ACCESSORY_ABSENT && rig.thigh.id != ACCESSORY_ABSENT &&
+            rig.calf.position.y > rig.root.position.y && rig.thigh.position.y > rig.calf.position.y {
+            frame.thigh = rig.thigh.id
+            frame.knee = rig.calf.position.y - rig.root.position.y
+        }
+    }
+    // A tie follows the available spine anchors, stably sorted by height.
+    // Preserve total ordering at equal signed zeros as well.
+    for joint in rig.spine {
+        if joint.id == ACCESSORY_ABSENT { continue }
+        if joint.id >= bones.to_u64() || !finite3(joint.position) || rig.ball.id != ACCESSORY_ABSENT {
+            return .None
+        }
+        let y = joint.position.y
+        let i = frame.count
+        while i > 0 {
+            let prev = frame.spine[i - 1].position.y
+            if prev < y || (prev == y && prev.to_bits() >= y.to_bits()) { break }
+            frame.spine[i] = frame.spine[i - 1]
+            i -= 1
+        }
+        frame.spine[i] = joint
+        frame.count += 1
+    }
+    .Some(frame)
+}
+
+// The thigh and calf can precede the foot in the rig. Insert only
+// positive weights, without renormalizing after rounding to f32.
+priv fn shoe_add(mut row: [Influence], n: u64, id: u64, w: f32) -> u64 {
+    if w <= 0.0 { return n }
+    let i = n
+    while i > 0 && row[i - 1].bone > id.to_u32() {
+        row[i] = row[i - 1]
+        i -= 1
+    }
+    row[i] = Influence { bone: id.to_u32(), weight: w }
+    n + 1
+}
+
+// The toe box follows the ball across the entire shoe width. A high
+// shaft follows the shin even when a wide cuff extends over the toe.
+priv fn shoe_weights(f: AccessoryFrame, p: Position, mut row: [Influence]) -> u64 {
+    let v = sub3(p, f.root.position)
+    let along = dot3(v, f.axis) / (f.span * f.span)
+    let height = v.y / f.span
+    if !along.is_finite() || !height.is_finite() { return 0 }
+    let shin = f.calf != ACCESSORY_ABSENT
+    let shaft = if shin { dress_ease((height - 0.32) / 0.55) } else { 0.0 }
+    let toe = ((1.0 - shaft) * dress_ease((along - 0.845) / 0.40)).to_f32()
+    let cuff = if shin {
+        (shaft + (1.0 - shaft)
+            * dress_ease(0.5 + (height + 0.03) / 0.46)
+            * (1.0 - dress_ease((along - 0.31) / 0.53))
+            * (0.75 + 0.25 * dress_ease((height - 0.26) / 0.6))).to_f32()
+    } else { 0.0f32 }
+    let n = shoe_add(mut row, 0, f.root.id, 1.0f32 - toe - cuff)
+    n = shoe_add(mut row, n, f.ball, toe)
+    if !shin { return n }
+    if f.thigh == ACCESSORY_ABSENT { return shoe_add(mut row, n, f.calf, cuff) }
+    let above = cuff * dress_ease(0.5 + (v.y - f.knee) / (f.knee * 0.36)).to_f32()
+    n = shoe_add(mut row, n, f.calf, cuff - above)
+    shoe_add(mut row, n, f.thigh, above)
+}
+
+priv fn accessory_row(f: AccessoryFrame, p: Position, mut row: [Influence]) -> u64 {
+    if f.ball != ACCESSORY_ABSENT { return shoe_weights(f, p, mut row) }
+    if f.count < 2 {
+        row[0] = Influence { bone: f.root.id.to_u32(), weight: 1.0 }
+        return 1
+    }
+    let i: u64 = 1
+    while i + 1 < f.count && f.spine[i].position.y < p.y { i += 1 }
+    let a = f.spine[i - 1]
+    let b = f.spine[i]
+    let t = dress_ease((p.y - a.position.y) / (b.position.y - a.position.y).max(0.001)).to_f32()
+    // Ties preserve the order of the adjacent anchors in height space.
+    let n: u64 = 0
+    if t < 1.0 {
+        row[0] = Influence { bone: a.id.to_u32(), weight: 1.0f32 - t }
+        n += 1
+    }
+    if t > 0.0 {
+        row[n] = Influence { bone: b.id.to_u32(), weight: t }
+        n += 1
+    }
+    n
+}
+
+// Rigid mounts use already resolved joints and a vertex count. They do
+// not inspect geometry before the basis refresh, which owns mesh errors.
+priv fn rigid_rows(
+    left: u32, right: u32, pair: bool, n: u64, sides: [u8], points: [Position],
+    mut offsets: [u32], mut output: [Influence],
+) -> u32 {
+    if n > 5_000_000 || offsets.len() != n + 1 || output.len() < n ||
+        (points.len() != 0 && points.len() != n) ||
+        (if pair { sides.len() != n } else { sides.len() != 0 }) { return 0 }
+    let base = offsets[0].to_u64()
+    if n > 0xffffffff - base { return 0 }
+    for i in 0..n {
+        if (points.len() != 0 && !finite3(points[i])) || (pair && sides[i] > 1) { return 0 }
+        let bone = if pair && sides[i] == 0 { right } else { left }
+        output[i] = Influence { bone, weight: 1.0 }
+        offsets[i + 1] = (base + i + 1).to_u32()
+    }
+    1
+}
+
+// Resolve the palette once per garment. The first ASCII-insensitive
+// match in palette order wins. Optional anchors never shadow bone zero.
+priv fn prop_anchor(names: [u8], ends: [u32], origins: [Position], name: str) -> AccessoryJoint {
+    for i in 0..origins.len() {
+        if ascii_extension(offset_field(names, ends, i), name) {
+            return AccessoryJoint { id: i, position: origins[i] }
+        }
+    }
+    AccessoryJoint { id: ACCESSORY_ABSENT, position: panel_zero() }
+}
+
+priv fn prop_root(kind: u8) -> str {
+    if kind == 0 { "foot_l" } else if kind == 1 { "foot_r" }
+    else if kind == PROP_GLOVES + 1 { "hand_l" } else if kind == PROP_GLOVE_RIGHT { "hand_r" }
+    else if kind == PROP_BELT { "spine_01" }
+    else if kind == PROP_TIE || kind == PROP_PACK { "spine_05" }
+    else { "head" }
+}
+
+priv fn absent_attachment() -> AccessoryRig {
+    let absent = AccessoryJoint { id: ACCESSORY_ABSENT, position: panel_zero() }
+    AccessoryRig {
+        root: absent, ball: absent, twist: absent, calf: absent,
+        thigh: absent, spine: [absent; 5],
+    }
+}
+
+priv fn resolve_attachment(
+    kind: u8, names: [u8], ends: [u32], origins: [Position], mut target: AccessoryRig,
+) -> str {
+    let root = prop_root(kind)
+    target = absent_attachment()
+    target.root = prop_anchor(names, ends, origins, root)
+    if target.root.id == ACCESSORY_ABSENT { return root }
+    if kind < PROP_PAIR {
+        let side = if kind == 0 { "l" } else { "r" }
+        target.ball = prop_anchor(names, ends, origins, "ball_$side")
+        if target.ball.id == ACCESSORY_ABSENT { return "ball_$side" }
+        target.twist = prop_anchor(names, ends, origins, "calf_twist_01_$side")
+        target.calf = prop_anchor(names, ends, origins, "calf_$side")
+        target.thigh = prop_anchor(names, ends, origins, "thigh_$side")
+    } else if kind == PROP_TIE {
+        let spine = ["spine_02", "spine_03", "spine_04", "spine_05", "neck_01"]
+        for i in 0..5u64 { target.spine[i] = prop_anchor(names, ends, origins, spine[i]) }
+    }
+    ""
+}
+
+priv fn attachment_table(names: [u8], ends: [u32], origins: [Position]) -> bool {
+    if ends.len() != origins.len() + 1 || ends[0] != 0 ||
+        ends[origins.len()].to_u64() != names.len() { return false }
+    for i in 0..origins.len() { if ends[i] > ends[i + 1] { return false } }
+    true
+}
+
+// Resolve both sides in a single request before allocating any skin.
+// Rig outputs are unpublished on error. Subsequent pages borrow these
+// frames without rescanning the names or retaining pointers into the host.
+priv fn attachment_pair(
+    kind: u8, supplied: u8, names: [u8], ends: [u32], origins: [Position],
+    mut rigs: [AccessoryRig], mut issue: [u8],
+) -> u32 {
+    if kind > PROP_TIE || supplied > 1 || rigs.len() != 2 ||
+        !attachment_table(names, ends, origins) { return 0 }
+    let pair = kind == PROP_PAIR || kind == PROP_GLOVES
+    if pair && supplied == 0 {
+        let reason = if kind == PROP_PAIR { "Choose a foot for each shoe." } else { "Choose the hand for each glove." }
+        let _ = write_label(mut issue, reason)
+        return 0
+    }
+    let count = if pair { 2u64 } else { 1u64 }
+    for i in 0..count {
+        let part = if kind == PROP_PAIR { i.to_u8() }
+            else if kind == PROP_GLOVES { PROP_GLOVES + 1 + i.to_u8() } else { kind }
+        let name = resolve_attachment(part, names, ends, origins, mut rigs[i])
+        if name.len() != 0 {
+            let _ = write_label(mut issue, "This rig has no $name joint. Choose manual fitting.")
+            return 0
+        }
+    }
+    // A rigid pair of gloves does not consume any source positions.
+    if kind == PROP_GLOVES { 3 } else { count.to_u32() }
+}
+
+@repr(C)
+pub struct SkinPalette {
+    pub bones: u32
+    pub first: u32 = 0
+    pub kind: u8
+    pub supplied: u8
+    pub width: u8 = 0
+    pub issue: [u8; 96] = [0; 96]
+}
+
+priv fn rigid_pair_error(mut plan: SkinPalette) -> u32 {
+    let _ = write_label(mut plan.issue, "Could not bind the accessory to the skeleton.")
+    0
+}
+
+// One binding owns the complete point and side arrays. Only the caller
+// can grow its final CSR storage. Resume at an absolute row boundary on
+// exhaustion, retaining neither borrowed memory nor geometry in the plan.
+@export("ad_accessory_skin")
+pub fn accessory_binding(
+    mut plan: SkinPalette, names: [u8], ends: [u32], origins: [Position],
+    points: [Position], sides: [u8], anchors: [u32], mut offsets: [u32], mut output: [Influence],
+    stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let n = points.len()
+    let first = plan.first.to_u64()
+    if anchors.len() != 0 {
+        if ends.len() != 0 || names.len() != 0 || origins.len() != 0 || first != 0 { return 0 }
+        plan.width = 1
+        return bind_accessory([], plan.bones, points, sides, anchors, mut offsets, mut output)
+    }
+    if origins.len() != plan.bones.to_u64() || first > n { return 0 }
+    let rigs = [absent_attachment(), absent_attachment()]
+    let count = attachment_pair(plan.kind, plan.supplied, names, ends, origins, mut rigs, mut plan.issue)
+    if count == 0 { return 0 }
+    if count == 3 {
+        // Both gloves attach rigidly even on a stopped job. Resolve their
+        // named joints before checking the mask, without inspecting points.
+        plan.width = 1
+        if n > 5_000_000 || sides.len() != n || first != 0 { return rigid_pair_error(mut plan) }
+        if offsets.len() == 0 && output.len() == 0 { return 2 }
+        if offsets.len() != n + 1 || rigid_rows(rigs[0].root.id.to_u32(), rigs[1].root.id.to_u32(),
+            true, n, sides, [], mut offsets, mut output) != 1 { return rigid_pair_error(mut plan) }
+        return 1
+    }
+    let mask = if count == 2 { sides } else { sides[..0] }
+    let frames = rigs[..count.to_u64()]
+    let width = accessory_skin(frames, plan.bones, points, mask, mut offsets[..0], mut output[..0])
+    if width == 0 || stopped(stop) { return 0 }
+    plan.width = width.to_u8()
+    if offsets.len() == 0 && output.len() == 0 && first == 0 { return 2 }
+    if offsets.len() != n + 1 || offsets[0] != 0 { return 0 }
+    let i = first
+    while i < n {
+        if stopped(stop) { return 0 }
+        let start = offsets[i].to_u64()
+        if start > output.len() || start < i || start > i * width.to_u64() { return 0 }
+        let end = if n - i > 4096 { i + 4096 } else { n }
+        let batch = if count == 2 { mask[i..end] } else { mask }
+        let status = accessory_page(frames, plan.bones, points[i..end], batch,
+            mut offsets[i..end + 1], mut output[start..])
+        if status == 0 { return 0 }
+        if status != 1 {
+            plan.first = i.to_u32() + (status - 2)
+            return 2
+        }
+        i = end
+    }
+    if stopped(stop) { 0 } else { 1 }
+}
+
+// Supply either one or two joint IDs for a rigid mount or the full frames
+// for a fitted attachment. Paired inputs are in left, right order.
+priv fn bind_accessory(
+    rigs: [AccessoryRig], bones: u32, points: [Position], sides: [u8], anchors: [u32],
+    mut offsets: [u32], mut output: [Influence],
+) -> u32 {
+    if anchors.len() == 0 {
+        return accessory_skin(rigs, bones, points, sides, mut offsets, mut output)
+    }
+    if anchors.len() > 2 || rigs.len() != 0 || points.len() != 0 || offsets.len() == 0 ||
+        anchors[0] >= bones || anchors[anchors.len() - 1] >= bones { return 0 }
+    return rigid_rows(anchors[0], anchors[anchors.len() - 1], anchors.len() == 2,
+        offsets.len() - 1, sides, [], mut offsets, mut output)
+}
+
+priv fn accessory_skin(
+    rigs: [AccessoryRig], bones: u32, points: [Position], sides: [u8],
+    mut offsets: [u32], mut output: [Influence],
+) -> u32 {
+    let status = accessory_page(rigs, bones, points, sides, mut offsets, mut output)
+    if offsets.len() == 0 || status == 1 { status } else { 0 }
+}
+
+priv fn accessory_page(
+    rigs: [AccessoryRig], bones: u32, points: [Position], sides: [u8],
+    mut offsets: [u32], mut output: [Influence],
+) -> u32 {
+    let pair = rigs.len() == 2
+    if (!pair && rigs.len() != 1) || points.len() > 5_000_000 ||
+        (pair && sides.len() != points.len()) || (!pair && sides.len() != 0) { return 0 }
+    let .Some(left) = accessory_frame(rigs[0], bones) else { return 0 }
+    let .Some(right) = accessory_frame(rigs[rigs.len() - 1], bones) else { return 0 }
+    let rigid = left.ball == ACCESSORY_ABSENT && right.ball == ACCESSORY_ABSENT &&
+        left.count < 2 && right.count < 2
+    // Empty output slices ask for the maximum row width before allocation.
+    // The full batch is borrowed here but no points are inspected yet.
+    if offsets.len() == 0 && output.len() == 0 {
+        if rigid { return 1 }
+        if left.ball == ACCESSORY_ABSENT && right.ball == ACCESSORY_ABSENT { return 2 }
+        return 4
+    }
+    if offsets.len() != points.len() + 1 { return 0 }
+    let base = offsets[0].to_u64()
+    if rigid {
+        return rigid_rows(left.root.id.to_u32(), right.root.id.to_u32(), pair,
+            points.len(), sides, points, mut offsets, mut output)
+    }
+    let written: u64 = 0
+    let row = [Influence { bone: 0, weight: 0.0 }; 4]
+    for i in 0..points.len() {
+        if !finite3(points[i]) || (pair && sides[i] > 1) { return 0 }
+        let n = if !pair || sides[i] == 1 {
+            accessory_row(left, points[i], mut row)
+        } else {
+            accessory_row(right, points[i], mut row)
+        }
+        if n == 0 || base + written + n > 0xffffffff { return 0 }
+        // Never split a row. The next loan retries just this point.
+        if written + n > output.len() { return 2 + i.to_u32() }
+        for j in 0..n { output[written + j] = row[j] }
+        written += n
+        offsets[i + 1] = (base + written).to_u32()
+    }
+    1
+}

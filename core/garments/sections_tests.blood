@@ -1,0 +1,93 @@
+namespace ad_core
+
+priv fn section_scan() -> SectionScan {
+    SectionScan {
+        space: DressBody { origin: panel_zero(), height: 1.0 }, cursor: [0u64; 121], total: 0,
+    }
+}
+
+test "section rows split batches on complete triangles and retain endpoint duplicates" {
+    let v = [panel_zero(), point3(0.01, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 150]
+    let scan = section_scan()
+    let values = [dress_axis(0.0, 0.0); 300]
+    assert section_rows(mut scan, v, faces[..1], [], mut values[..0]) == 4
+    let n = scan.total
+    assert n > 242 && n < 300
+    assert scan.cursor[0] == 3 && scan.cursor[120] == 2
+    let offsets = [0u64; 122]
+    for i in 0..121u64 { offsets[i + 1] = offsets[i] + scan.cursor[i] }
+    for i in 0..121u64 { scan.cursor[i] = offsets[i] }
+    scan.total = 0
+    assert section_rows(mut scan, v, faces[..1], offsets, mut values[..n]) == 4
+    assert scan.total == n && values[0].x == 0.01 && values[1].x == 0.005 && values[2].x == 0.0
+    assert values[n - 2].x == 0.0 && values[n - 1].x == 0.0
+    for i in 0..121u64 { assert scan.cursor[i] == offsets[i + 1] }
+    assert section_rows(mut scan, v, faces[..1], offsets, mut values[..n]) == 0
+    assert section_rows(mut scan, v, faces[..1], offsets, mut values[..5]) == 0
+    assert section_rows(mut scan, v[..2], faces, [], mut values[..0]) == 0
+    scan = section_scan()
+    let done = section_rows(mut scan, v, faces, [], mut values[..0])
+    assert done.to_u64() == 3 + 32768 / n
+    assert scan.total == (32768 / n) * n
+    assert section_rows(mut scan, v, faces[32768 / n..], [], mut values[..0]) > 3
+    assert scan.total == n * 150
+}
+
+test "sections preserve space, exact sample budget and offset validation" {
+    let v = [point3(-1.0, 3.0, -0.5), point3(1.0, 3.0, -0.5), point3(0.0, 7.0, 1.5)]
+    let face = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let scan = section_scan()
+    let empty = [dress_axis(0.0, 0.0)]
+    assert section_rows(mut scan, v[..2], [], [], mut empty[..0]) == 1
+    assert section_rows(mut scan, v, [], [], mut empty[..0]) == 3
+    assert scan.space.height == 4.0 && scan.space.origin.y == 3.0 && scan.space.origin.z == 0.5
+    assert section_rows(mut scan, v, face, [], mut empty[..0]) == 4
+    scan.total = SECTION_LIMIT - scan.total
+    assert section_rows(mut scan, v, face, [], mut empty[..0]) == 4
+    assert scan.total == SECTION_LIMIT
+    assert section_rows(mut scan, v, face, [], mut empty[..0]) == 2
+    let offsets = [0u64; 122]
+    assert section_layout(offsets, 0)
+    assert !section_layout(offsets[..121], 0)
+    offsets[1] = 1
+    assert !section_layout(offsets, 0)
+}
+
+test "whole section scan preserves height errors and stops before malformed later pages" {
+    let v = [panel_zero(), point3(0.0, 0.0, 0.25), point3(0.0, 1.0, 0.0)]
+    let space = DressBody { origin: panel_zero(), height: 0.0 }
+    let offsets = [123u64; 122]
+    let empty = [dress_axis(0.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 0, c: 1, slot: 0 }; 513]
+    faces[512].c = 99
+    assert cut_rows(v[..2], faces, mut space, mut offsets, mut empty[..0]) { _ => true } == 1
+    assert cut_rows(v, faces, mut space, mut offsets, mut empty[..0]) { at => at == 512 } == 3
+    assert cut_rows(v, faces, mut space, mut offsets, mut empty[..0]) { _ => false } == 0
+    assert offsets[121] == 123 && space.height == 0.0
+    assert cut_rows(v, faces[..512], mut space, mut offsets, mut empty[..0]) { _ => false } == 4
+    assert space.height == 1.0 && section_layout(offsets, 0)
+    assert cut_rows(v, [], mut space, mut offsets[..121], mut empty[..0]) { _ => false } == 0
+}
+
+test "complete section passes require the approved row boundaries and sample count" {
+    let v = [panel_zero(), point3(0.0, 0.0, 0.25), point3(0.0, 1.0, 0.0)]
+    let space = DressBody { origin: panel_zero(), height: 0.0 }
+    let offsets = [0u64; 122]
+    let values = [dress_axis(0.0, 0.0); 244]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 136]
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..0]) { _ => false } == 246
+    assert section_layout(offsets, 242)
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..242]) { _ => true } == 3
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..242]) { _ => false } == 246
+    assert values[0].z == 0.125 && values[1].z == -0.125
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..241]) { _ => false } == 0
+    offsets[1] = 3
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..242]) { _ => false } == 0
+    offsets[1] = 2
+    offsets[121] = 243
+    assert cut_rows(v, faces[..1], mut space, mut offsets, mut values[..243]) { _ => false } == 0
+    // Each face emits 242 samples. Pause at a complete triangle below 32K.
+    assert cut_rows(v, faces, mut space, mut offsets, mut values[..0]) { at => at == 135 } == 3
+    assert cut_rows(v, faces, mut space, mut offsets, mut values[..0]) { _ => false } == 4 + 136 * 242
+}

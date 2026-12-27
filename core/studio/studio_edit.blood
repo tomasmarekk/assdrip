@@ -1,0 +1,525 @@
+namespace ad_core
+
+// The host resolves opaque layer IDs to slots while holding its workspace
+// lock. Missing slots are represented by count. The plan is never applied
+// before admission, and the original outfits remain intact until remapping
+// succeeds. A layer command has no authority over the source mesh.
+@repr(C)
+pub struct StudioTransaction {
+    pub count: u64 = 0
+    pub index: u64 = 0
+    pub target: u64 = 0
+    pub distance: f64 = 0.0
+    pub outfits: u64 = 0
+    pub selected: u64 = 0
+    pub passes: u8 = 0
+    pub clip: u8 = 0
+    pub session: u8 = 0
+    pub option: u8 = 0
+    pub shown: u8 = 0
+    pub effect: u8 = 0
+    pub dirty: u8 = 0
+    // Zero after acquiring the workspace. Submission happens before
+    // spawning a worker, with the foreground slot idle (1) or busy (2).
+    pub queue: u8 = 0
+    pub initial: u8 = 0
+    pub profile: u8 = 0
+    pub quality: u8 = 0
+    pub copy: u8 = 0
+    pub asset: u8 = 0
+    pub refit: u8 = 0
+    pub loading: u8 = 0
+    pub missing: u8 = 0
+    // A live edit carries the current layer under the same workspace lock.
+    // A writer must supply 1 and receive either 3 or 4.
+    pub current: u64 = 0
+    pub requested: u64 = 0
+    pub previous: EditSettings = wardrobe_defaults()
+    pub patch: EditSettings = wardrobe_defaults()
+    pub pending: u8 = 0
+    pub solved: u8 = 0
+    pub update: u8 = 0
+    pub completion: [u8; 16] = [0u8; 16]
+}
+
+// Document readers occupy the high range. The basename is borrowed
+// directly from the OS and may contain a non-UTF-8 stem.
+priv fn studio_reader(name: [u8], wardrobe: bool, inspect: bool) -> u8 {
+    16u8 + document_input(name, wardrobe, inspect).to_u8()
+}
+
+// The snapshot records missing project, index, captures, matching engine
+// and body in that order. Check requirements in the order of the original
+// reads. Neither a rejected command nor an in-flight stroke acquires files.
+priv fn studio_source(action: str, path: [u8], mut layer: StudioTransaction) -> u32 {
+    let absent = layer.missing
+    if absent > 31 { return 0 }
+    let source = 0u8
+    let refit = layer.refit
+    match action {
+        "ImportProject" | "Garments" | "Index" => {
+            if absent & 1 != 0 { return 23 }
+            if action != "Index" && absent & 2 != 0 { return 24 }
+            // Schedule a second, recoverable read after character capture.
+            // Selection of the reference body already belongs to inventory.
+            if action == "ImportProject" && layer.option == 1 { source = 9 }
+        },
+        "BrowseWardrobe" => if absent & 2 != 0 { return 25 },
+        "ImportCaptures" => if absent & 4 != 0 { return 26 },
+        "Capture" => {
+            let (engine, reader) = if layer.asset != 0 { (2u8, 8u8) } else { (8u8, 7u8) }
+            if absent & engine != 0 { return 27 }
+            source = reader
+            if layer.count == 0 { refit = 0 }
+        },
+        "Motion" => if absent & 16 != 0 { return 28 },
+        "LoadMotions" => if absent & 16 != 0 { return 29 },
+        // Explicit quality wins over the legacy copy flag. An existing
+        // workspace survives a second Start without a file.
+        "Start" => {
+            if layer.initial != 0 { source = studio_reader(path, true, true) }
+            else if layer.profile == 0 && layer.count == 0 { source = 2 }
+        },
+        "Open" => source = studio_reader(path, true, false),
+        "Add" => {
+            source = match layer.quality {
+                1 => 5u8,
+                2 => 6u8,
+                _ => if layer.copy != 0 { 4u8 } else { studio_reader(path, false, false) },
+            }
+        },
+        _ => {},
+    }
+    // Preserve prerequisite errors even when the remaining flags are
+    // malformed. Do not publish a reader until the request is valid.
+    if (layer.initial | layer.profile | layer.copy | layer.asset | layer.refit) > 1 ||
+        layer.quality > 2 { return 0 }
+    layer.loading = source
+    layer.refit = refit
+    1
+}
+
+priv fn needs_transfer(flags: u8, visible_only: u8) -> bool {
+    flags == 1 || (flags == 0 && visible_only == 0)
+}
+
+// Input bits describe the visible and weighted state of each layer in
+// document order. Return the complete selection before any solver runs.
+// Existing weights are never a candidate, even for an all-layer request.
+priv fn transfer_selection(mut layer: StudioTransaction, mut state: [u8]) -> u32 {
+    if state.len() != layer.count { return 0 }
+    if !(layer.distance >= 1.0 && layer.distance <= 300.0) { return 21 }
+    let any = false
+    for flags in state {
+        if flags > 3 { return 0 }
+        if needs_transfer(flags, layer.option) { any = true }
+    }
+    if !any { return 22 }
+    for flags in mut state {
+        flags = layer_flag(needs_transfer(flags, layer.option))
+    }
+    layer.dirty = 1
+    1
+}
+
+// Check the property after the session and slot but before publishing any
+// mutation. Both the single-layer editor and the independent history API
+// consume the same partial update rules.
+priv fn studio_property(action: str, mut layer: StudioTransaction) -> u32 {
+    let kind = match action {
+        "Gravity" => 1u8,
+        "Detail" => 2u8,
+        "SetFabricResponse" => 3u8,
+        "SetLayering" => 4u8,
+        _ => return 0,
+    }
+    let access = EditAccess {
+        current: layer.current, requested: layer.requested, visible: layer.shown,
+        preview: layer.pending, solved: layer.solved,
+    }
+    let patch = layer.patch
+    let empty: [MaterialEdit; 0] = []
+    let status = update_settings(kind, access, layer.previous, mut patch, mut empty, "")
+    if status >= 5 && status <= 8 { return 33 + status - 5 }
+    if status != 3 && status != 4 { return 0 }
+    layer.update = status.to_u8()
+    layer.patch = if status == 4 { patch } else { layer.previous }
+    1
+}
+
+priv fn layer_transaction(action: str, title: [u8], mut layer: StudioTransaction, mut visibility: [u8]) -> u32 {
+    let count = layer.count
+    let index = layer.index
+    if index > count || layer.target > count || (layer.option | layer.shown) > 1 { return 0 }
+    layer.effect = 0
+    layer.dirty = 0
+    // The original assignment evaluates the new name before looking up
+    // its destination. Session admission has already taken precedence.
+    if action == "Rename" && !valid_title(title) { return 18 }
+    match action {
+        "Reorder" | "MoveLayer" | "Remove" | "Show" | "Solo" | "Rename" => {
+            if action == "Reorder" {
+                if index == count || layer.target == count { return 15 }
+            } else if index == count { return 14 }
+        },
+        // Resolve every direct scene edit against this same snapshot.
+        // Session and solver errors have precedence over a stale layer ID.
+        "BeginBrush" | "Brush" | "Fabric" | "EndBrush" | "History" | "Gravity" |
+        "SetFabricResponse" | "Detail" | "SetLayering" | "Place" | "Neckline" |
+        "Solve" | "Scan" | "SetMaterials" | "ReviewMask" | "ApplyMask" | "Stage" => {
+            if index == count { return 14 }
+            if layer.shown == 0 {
+                if action == "BeginBrush" || action == "Brush" { return 16 }
+                if action == "Fabric" { return 17 }
+                if action == "ReviewMask" { return 31 }
+            }
+            if action == "ReviewMask" && (layer.missing & 16) != 0 { return 32 }
+            if action == "EndBrush" && layer.session == 0 { return 30 }
+            if action is "Gravity" | "Detail" | "SetFabricResponse" | "SetLayering" {
+                if layer.update != 1 { return 0 }
+                let status = studio_property(action, mut layer)
+                if status != 1 { return status }
+            }
+            // A discarded group stages the outer frame before the host
+            // releases either undo timeline. Commit needs no preparation.
+            layer.effect = if action == "EndBrush" && layer.option != 0 { 9u8 } else { 8u8 }
+            // The property gate already knows whether it admitted a change.
+            // Deferred editors publish their own result after staging, so
+            // only those commands need a revision comparison.
+            layer.dirty = match action {
+                "Solve" | "Neckline" => 1u8,
+                "Gravity" | "SetFabricResponse" | "Detail" | "SetLayering" => layer_flag(layer.update == 4),
+                "Brush" | "Fabric" | "History" | "SetMaterials" | "ApplyMask" => 2u8,
+                _ => 0u8,
+            }
+            return 1
+        },
+        "Tailor" | "AdjustFit" => {
+            if index == count { return 14 }
+            // Adjustment validates visibility together with revision and ease.
+            // Tailoring must reject a hidden layer before checking the gap.
+            if action == "Tailor" && layer.shown == 0 { return 17 }
+            // The chosen preview and its progress text belong to the
+            // subsequent document check. Only the clip is known here.
+            layer.option = layer_flag(action == "AdjustFit" && layer.option != 0 && layer.clip != 0)
+            layer.effect = 7
+            layer.dirty = 1
+            return 1
+        },
+        // Only a successful insertion can apply the pending visibility
+        // change. The source index is from the same locked wardrobe.
+        "ExtractItem" | "OpenCopy" => {
+            if index == count { return 14 }
+            layer.effect = 3
+            layer.option = 0
+            return 1
+        },
+        "TransferMissing" => return transfer_selection(mut layer, mut visibility),
+        // File-backed documents start clean. Only a loose import owns
+        // unsaved work on open. An Add can return a copy offer instead,
+        // so its successful insertion alone marks the wardrobe changed.
+        "Start" | "Open" => {
+            if layer.loading >= 16 { layer.dirty = layer_flag(garment_input(layer.loading.to_u32() - 16)) }
+            return 1
+        },
+        "New" | "Motion" | "RefreshAppearance" => {
+            layer.dirty = 1
+            return 1
+        },
+        _ => return 1,
+    }
+    if action == "Solo" {
+        if visibility.len() != count { return 0 }
+        let status = select_layers([index], mut visibility)
+        if status == 0 { return 0 }
+        layer.dirty = layer_flag(status == 2)
+        layer.effect = 4
+        return 1
+    }
+    if action == "Rename" {
+        layer.effect = 5
+    } else if action == "Show" {
+        // Explicit Show and Rename always mark the wardrobe modified.
+        layer.effect = 3
+    } else if action == "Remove" {
+        layer.effect = 2
+    } else {
+        if action == "MoveLayer" {
+            if layer.option == 1 {
+                if index + 1 == count { return 1 }
+                layer.target = index + 1
+            } else {
+                if index == 0 { return 1 }
+                layer.target = index - 1
+            }
+        }
+        if layer.target == index { return 1 }
+        layer.effect = 1
+    }
+    layer.dirty = 1
+    1
+}
+
+// A foreground edit is exclusive. Each preview replaces its own worker,
+// and positioning invalidates inspection of the old fit. A conflicting
+// edit still interrupts fitting, but never closes a live preset worker.
+// Low byte: foreground, fitting, inspection, proximity or busy.
+// Bits 9..11 cancel the corresponding preview slots; bit 12 closes UE.
+priv fn studio_submission(action: str, busy: bool) -> u32 {
+    match action {
+        "dress_preview" => return 2 | 512 | 1024,
+        "fit_contacts" => return 3 | 1024,
+        "body_distances" => return 4 | 2048,
+        _ => {},
+    }
+    if edit_scope(action) == .Unknown { return 0 }
+    let cancel = match action {
+        "Show" | "Reorder" | "MoveLayer" => 0u32,
+        _ => 512u32,
+    }
+    if busy { return 5 | cancel }
+    match action {
+        "Capture" | "Presets" | "ImportProject" => 1 | cancel | 4096,
+        _ => 1 | cancel,
+    }
+}
+
+priv fn command_error(code: u32) -> str {
+    match code {
+        10 => "Finish or discard the brush session first.",
+        11 => "Invalid fitting parameters.",
+        12 => "Unknown tool.",
+        13 => "Choose a clip.",
+        14 => "Select a garment.",
+        15 => "This layer is no longer available.",
+        16 => "Show this garment before brushing.",
+        17 => "Show this garment first.",
+        18 => "Choose a short, non-empty name.",
+        19 => "Select a saved outfit.",
+        20 => "Could not select the saved layers.",
+        21 => "Choose a transfer range from 1 to 300 mm.",
+        22 => "All garments already have weights.",
+        23 => "Choose a project.",
+        24 => "Scan the project first.",
+        25 => "Scan the character project first.",
+        26 => "Refresh the project captures.",
+        27 => "Select a matching Unreal Engine installation.",
+        28 => "Select a body.",
+        29 => "Choose a character.",
+        30 => "No active brush session.",
+        31 => "Show this layer first.",
+        32 => "Choose a body.",
+        33 => "Choose an editable layer and check the value.",
+        34 => "Choose an editable layer and check the fabric settings.",
+        35 => "Select the fitted layer again before changing its spacing.",
+        36 => "Use thickness from 0 to 12 mm and flexibility from 0 to 100%.",
+        _ => "",
+    }
+}
+
+priv fn command_stage(action: str, layer: StudioTransaction) -> str {
+    match action {
+        "LoadMotions" => if layer.option != 0 { "Reading MetaHuman movements in Unreal" }
+            else { "Reading project animations in Unreal" },
+        "SaveToLibrary" => "Saving a copy to My garments",
+        "TryOn" => if layer.option != 0 { "Opening the original garment" } else { "Dressing your character" },
+        "Add" => match layer.loading {
+            4 => "Preparing a lighter working copy",
+            5 => "Importing full geometry",
+            6 => "Preparing a working copy",
+            _ => "",
+        },
+        "ExtractItem" => "Separating the selected item",
+        "AttachRigid" => "Attaching the rigid accessory",
+        "WearAccessory" => "Attaching accessory to the skeleton",
+        "OpenAccessory" => "Opening and fitting an accessory copy",
+        "OpenCopy" => "Checking blocked openings and fitting a separate copy",
+        "Neckline" => "Fitting the collar and shoulder straps",
+        _ => "",
+    }
+}
+
+priv fn command_success(action: str) -> str {
+    match action {
+        "SetMaterials" => "Materials updated.",
+        "ApplyMask" => "Body visibility updated. Contact checks still use the full body.",
+        "SaveToLibrary" => "Saved to My garments.",
+        "RefreshAppearance" => "Loaded the library appearance. Save to keep it in this wardrobe.",
+        "ExtractItem" => "Original hidden. Continue fitting the separate copy.",
+        "CreateProject" => "Authoring project ready. Open its .uproject file to use Tools > AssDrip in Unreal Editor.",
+        _ => "",
+    }
+}
+
+// Only a brush command supplies this record. The selected piece and its
+// history are borrowed under the same lock as the command's layer table.
+@repr(C)
+pub struct StrokeRequest {
+    pub input: StrokeInput
+    pub path: StrokePath
+}
+
+// Finish under the same lock as admission. The host can report the actual
+// revision and cache identities only after executing the command. No second
+// fallible kernel call is allowed after a save or a completed history write.
+// Inputs: already dirty, watched revision changed, origin live, drag live.
+// Outputs: document dirty, retain origin, retain drag.
+priv fn document_completion(dirty: u8, forget: bool, facts: u64) -> u8 {
+    let changed = dirty == 1 || (dirty == 2 && facts & 2 != 0)
+    let unsaved = layer_flag(facts & 1 != 0 || changed)
+    if forget { return unsaved }
+    unsaved | ((facts >> 1).to_u8() & 6)
+}
+
+@export("ad_studio_action")
+pub fn studio_action(
+    name: [u8], mode: [u8], subject: [u8], members: [u64],
+    mut layer: StudioTransaction, mut visibility: [u8], mut stage: [u8], mut notice: [u8],
+    mut stroke: [StrokeRequest],
+) -> u32 {
+    layer.completion = [0u8; 16]
+    let result = admit_studio_action(name, mode, subject, members, mut layer,
+        mut visibility, mut stage, mut notice, mut stroke)
+    let code = result & 255
+    if layer.queue == 0 && code >= 1 && code <= 9 {
+        if layer.dirty > 2 { return 0 }
+        for facts in 0..16 {
+            layer.completion[facts] = document_completion(layer.dirty, result & 512 != 0, facts)
+        }
+    }
+    result
+}
+
+priv fn admit_studio_action(
+    name: [u8], mode: [u8], subject: [u8], members: [u64],
+    mut layer: StudioTransaction, mut visibility: [u8], mut stage: [u8], mut notice: [u8],
+    mut stroke: [StrokeRequest],
+) -> u32 {
+    if stroke.len() > 1 { return 0 }
+    if stroke.len() == 1 {
+        // A rejected envelope must not carry a previous decision.
+        stroke[0].path.command = 0
+        if layer.queue != 0 || !std.slice.eq(name, "Brush") || mode.len() != 0 { return 0 }
+    }
+    let bits = plan_studio_action(name, mode, subject, members, mut layer,
+        mut visibility, mut stage, mut notice)
+    if bits & 255 != 1 || layer.queue != 0 { return bits }
+    if stroke.len() == 0 {
+        // A missing piece has no stroke data. Let the session and layer checks
+        // above report it before requiring the input for an admitted edit.
+        if !std.slice.eq(name, "Brush") { return bits }
+        reset_command(mut layer)
+        return 0
+    }
+    let decision = plan_studio_stroke(subject, stroke[0].input, mut stroke[0].path, mut notice)
+    // An invalid stroke has no edit or revision to publish. The label
+    // remains in the brush error domain, separate from session failures.
+    if decision is 1 | 2 | 3 | 4 | 18 {
+        stroke[0].path.command = 0
+        layer.effect = 0
+        layer.dirty = 0
+        return (bits & 0xffffff00) | 37
+    }
+    if decision < 5 || decision > 17 { return 0 }
+    bits | (decision << 16)
+}
+
+priv fn plan_studio_action(
+    name: [u8], mode: [u8], subject: [u8], members: [u64],
+    mut layer: StudioTransaction, mut visibility: [u8], mut stage: [u8], mut notice: [u8],
+) -> u32 {
+    // Registration never renders the operation or obtains document access.
+    if layer.queue != 0 {
+        if stage.len() != 0 || notice.len() != 0 { return 0 }
+    } else if stage.len() != 64 || notice.len() != 112 { return 0 }
+    if layer.update > 1 || (layer.update != 0 && layer.queue != 0) { return 0 }
+    if name.len() > 32 || layer.session > 2 || layer.clip > 1 { return 0 }
+    let action = try {
+        std.text.from_utf8_slice(name)?
+    } catch {
+        std.Malformed { .. } => {
+            reset_command(mut layer)
+            return 0
+        },
+    }
+    let bits = studio_dispatch(action, mode, subject, members, mut layer, mut visibility)
+    if bits == 0 || layer.queue != 0 { return bits }
+    let code = bits & 255
+    // Collar fitting starts before the layer lookup, but a conflicting
+    // brush session is rejected before that task can start.
+    if code == 1 && layer.loading == 9 {
+        if !write_label(mut stage, "Reading wardrobe items from a private copy") ||
+            !write_label(mut notice, "Could not add the garments. ") { return 0 }
+        return bits
+    }
+    let started = code < 10 || code == 29 ||
+        (code == 14 && (action is "Neckline" | "ExtractItem" | "OpenCopy"))
+    let label = if started { command_stage(action, layer) } else { "" }
+    let text = if code < 10 { command_success(action) } else { command_error(code) }
+    if (code >= 10 && text.len() == 0) || !write_label(mut stage, label) ||
+        !write_label(mut notice, text) { return 0 }
+    // The fit controller uses its own error domain for range and weight errors.
+    if code == 21 || code == 22 { return bits | 2048 }
+    // Bit 12 applies only to admitted commands, never submissions.
+    // On an idle Start the lists *are* the requested result. Once a
+    // document, edit or external write has succeeded, failures loading
+    // the ancillary lists must not turn it into a retryable command.
+    if action == "Start" && layer.loading == 0 && code == 1 { return bits | 4096 }
+    bits
+}
+
+priv fn reset_command(mut layer: StudioTransaction) {
+    layer.effect = 0
+    layer.dirty = 0
+    layer.loading = 0
+}
+
+/// Admit one command on the same snapshot used for its effects. Membership
+/// is the exact-name lookup in the borrowed catalog. A missing selection is
+/// the end of the catalog, distinct from a malformed row of zero layers.
+priv fn studio_dispatch(
+    action: str, mode: [u8], subject: [u8], members: [u64],
+    mut layer: StudioTransaction, mut visibility: [u8],
+) -> u32 {
+    reset_command(mut layer)
+    if layer.queue != 0 {
+        if layer.queue > 2 || mode.len() != 0 || subject.len() != 0 ||
+            members.len() != 0 || visibility.len() != 0 { return 0 }
+        return studio_submission(action, layer.queue == 2)
+    }
+    let admission = studio_admission(action, mode, layer.distance, layer.passes, layer.clip, layer.session)
+    let tool = admission & 255
+    if tool == 0 || tool >= 10 { return admission }
+    let context = studio_source(action, subject, mut layer)
+    if context == 0 { return 0 }
+    if context != 1 { return (admission & 0xffffff00) | context }
+    let result = if action == "Wear" || action == "ForgetOutfit" {
+        select_outfit(action, members, mut layer, mut visibility)
+    } else {
+        if members.len() != 0 { return 0 }
+        layer_transaction(action, subject, mut layer, mut visibility)
+    }
+    if result == 0 { return 0 }
+    if result != 1 { return (admission & 0xffffff00) | result }
+    if layer.update == 1 { return 0 }
+    admission
+}
+
+priv fn select_outfit(action: str, members: [u64], mut layer: StudioTransaction, mut visibility: [u8]) -> u32 {
+    if layer.selected > layer.outfits { return 0 }
+    if layer.selected == layer.outfits { return 19 }
+    if action == "ForgetOutfit" {
+        layer.effect = 6
+        layer.dirty = 1
+        return 1
+    }
+    if !ordered_layers(members, layer.count) { return 20 }
+    // A caller may check the selected row before obtaining visibility.
+    if visibility.len() == 0 { return 1 }
+    if visibility.len() != layer.count { return 0 }
+    let status = select_layers(members, mut visibility)
+    if status == 0 { return 0 }
+    layer.effect = 4
+    layer.dirty = layer_flag(status == 2)
+    1
+}

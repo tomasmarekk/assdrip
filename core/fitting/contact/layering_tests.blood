@@ -1,0 +1,603 @@
+namespace ad_core
+
+priv fn zero_pressure() -> LayerPressure {
+    LayerPressure { direction: point3(0.0, 0.0, 0.0), peak: 0.0 }
+}
+
+priv fn layer_cell_zero() -> LayerCell {
+    LayerCell { x: 0, y: 0, z: 0, fraction: point3(0.0, 0.0, 0.0) }
+}
+
+test "layer cells reproduce trilinear weights at negative and positive coordinates" (seed: u64) {
+    let v = (seed % 1025).to_f64() / 1024.0
+    let p = point3(-0.0055, 0.011, v * 0.022)
+    let cells = [layer_cell_zero()]
+    assert layer_cells([p], mut cells) == 1
+    assert cells[0].x == -1 && cells[0].y == 0
+    let f = cells[0].fraction
+    assert f.x == 0.75 && f.y == 0.5
+    let sum = 0.0f64
+    for i in 0..8u64 { sum += layer_weight(f, i) }
+    assert (sum - 1.0).abs() <= 2e-15
+    assert layer_cells([p], mut cells[..0]) == 0
+    assert layer_cells([point3(0.0, std.f64.INFINITY, 0.0)], mut cells) == 0
+    assert layer_cells([point3(0.0, 0.0, 1.0e24)], mut cells) == 0
+}
+
+test "pressure lattice covers negative cells, signed limits and exact reused sites" {
+    let high = 0x8000000000000000u64
+    assert layer_word(std.i64.MIN) == 0
+    assert layer_word(-1) == high - 1
+    assert layer_word(0) == high
+    assert layer_word(std.i64.MAX) == std.u64.MAX
+    let x = head_axis(0)
+    let p = point3(-0.0055,0.011,0.0)
+    let samples = [LayerPressure { direction: x, peak: 0.003 }]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 16]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 16]
+    assert layer_seed([p], samples,mut sites,mut buckets,0,mut field) == 9
+    assert sites[0].key == [high-1,high,high] && sites[7].key == [high,high+1,high+1]
+    let active = [layer_cell_zero()]
+    assert layer_cells([p],mut active) == 1
+    assert layer_scatter(active,samples,mut sites,mut buckets,8,mut field) == 9
+    assert field[0].peak == 0.003 && field[4].peak == 0.003 && field[4].direction == panel_zero()
+    let out = [p]
+    assert layer_gather([p],sites[..8],buckets,field[..8],[0],mut out) == 1
+    assert (out[0].x - (p.x + 0.003)).abs() < 1e-16 && out[0].y == p.y
+    assert layer_gather([p],sites[..8],buckets,field[..7],[0],mut out) == 0
+    active[0].x = std.i64.MIN + 1
+    active[0].y = std.i64.MAX - 2
+    assert layer_scatter(active,samples,mut sites,mut buckets,8,mut field) == 17
+    assert sites[8].key[0] == 1 && sites[15].key[1] == std.u64.MAX - 1
+    let next = [zero_pressure(); 16]
+    assert layer_sweep(field,sites,buckets,0,mut next) == 1
+    assert layer_sweep(field,sites,buckets,15,mut next[..2]) == 0
+    active[0].x = std.i64.MIN
+    assert layer_scatter(active,samples,mut sites,mut buckets,16,mut field) == 0
+    active[0].x = 0
+    active[0].y = std.i64.MAX - 1
+    assert layer_scatter(active,samples,mut sites,mut buckets,16,mut field) == 0
+}
+
+test "pressure grid rejects corrupt links, insufficient space and inconsistent inputs" {
+    let p = panel_zero()
+    let samples = [LayerPressure { direction: head_axis(1), peak: 0.005 }]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 8]
+    assert layer_seed([p],samples[..0],mut sites,mut buckets,0,mut field) == 0
+    assert layer_seed([p], samples,mut sites,mut buckets,9,mut field) == 0
+    assert layer_seed([p], samples,mut sites,mut buckets,0,mut field[..7]) == 0
+    assert layer_seed([p], samples,mut sites[..7],mut buckets,0,mut field[..7]) == 0
+    buckets[0] = 0
+    assert layer_seed([p], samples,mut sites,mut buckets,0,mut field) == 9
+    buckets[0] = 9
+    let out = [p]
+    assert layer_gather([p],sites,buckets,field,[0],mut out) == 0
+    let next = [zero_pressure()]
+    assert layer_sweep(field,sites,buckets,0,mut next) == 0
+    assert layer_seed([p], samples,mut sites,mut buckets,8,mut field) == 0
+}
+
+test "layer pressure keeps a common peak across seams and decays above nine millimetres" {
+    let z = point3(0.0, 0.0, 1.0)
+    let p = point3(0.0, 0.0, 0.0)
+    let cells = [layer_cell_zero(), layer_cell_zero()]
+    let field = Vec.filled<LayerPressure>(8, zero_pressure())
+    let ids: [u32; 16] = [0,1,2,3,4,5,6,7,0,1,2,3,4,5,6,7]
+    let samples = [
+        LayerPressure { direction: z, peak: 0.012 },
+        LayerPressure { direction: z, peak: 0.003 },
+    ]
+    assert layer_push(cells, ids, samples, mut field) == 1
+    assert field[0].peak == 0.012 && field[1].peak == 0.009
+    assert field[1].direction == p
+    let result = [p, p]
+    assert layer_apply([p, p], cells, ids, field, [0,0], mut result) == 1
+    assert result[0] == result[1] && (result[0].z - 0.012).abs() < 1e-16
+    let absent = [NO_LAYER_NODE; 8]
+    assert layer_apply([p], cells[..1], absent, field, [0], mut result[..1]) == 1
+    assert result[0] == p
+    let pinned = point3(-0.0, 0.0, 0.0)
+    assert layer_apply([pinned], cells[..1], ids[..8], field, [1], mut result[..1]) == 1
+    assert result[0].x.to_bits() == 0x8000000000000000 && result[0].z == 0.0
+    assert layer_apply([pinned], cells[..1], ids[..8], field, [0,1], mut result[..1]) == 0
+    ids[0] = 8
+    assert layer_push(cells, ids, samples, mut field) == 0
+    assert layer_apply([p, p], cells, ids, field, [0,0], mut result) == 0
+    assert layer_apply([p, p], cells, ids[..15], field, [0,0], mut result) == 0
+}
+
+priv fn zero_contact() -> LayerContact {
+    LayerContact { point: panel_zero(), direction: panel_zero(), peak: 0.0 }
+}
+
+test "layer pressure prioritizes body contact then projection then local arm exits" {
+    let z = panel_zero()
+    let p = point3(0.0,0.0,-0.003)
+    let surface = [point3(-1.0,-1.0,0.0),point3(1.0,-1.0,0.0),point3(0.0,1.0,0.0)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let faces = [tri(0,1,2)]
+    let push = point3(0.01,0.0,0.0)
+    let out = [zero_contact();4]
+    let probes = [p,p,p,p]
+    assert layer_pressure(surface,faces,[0],[0],nodes,[],probes,[1,2,2,3],[z,push,z,push],
+        [0u8;4],1.0,mut out,{ _ => false }) == (4u64 << 9) + 5
+    assert out[0].direction == head_axis(2) && out[0].peak == 0.005
+    assert out[1].direction == head_axis(0) && out[1].peak == 0.006
+    assert out[2].direction == head_axis(2) && out[2].peak == 0.003
+    assert out[3].direction == out[0].direction && out[3].peak == out[0].peak
+    let far = point3(0.0,0.0,-0.016)
+    assert layer_pressure(surface,faces,[0],[0],nodes,[],[far],[1],[],[0],1.0,mut out[..1],{ _ => false }) == (1u64 << 9) + 2
+    assert out[0].direction.z < -0.999 && out[0].peak == 0.004
+}
+
+test "layer pressure bounds accept a complete batch and reject the second invalid exit" {
+    let p = point3(0.015,-0.13,0.01)
+    let surface = [point3(-1.0,-1.0,0.0),point3(1.0,-1.0,0.0),point3(0.0,1.0,0.0)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let faces = [tri(0,1,2)]
+    let arms = [
+        LayerArm { origin: panel_zero(), outward: head_axis(0), down: point3(0.0,-1.0,0.0),
+            front: head_axis(2), span: 0.26 },
+        LayerArm { origin: panel_zero(), outward: head_axis(0), down: point3(0.0,-1.0,0.0),
+            front: head_axis(2), span: 0.0 },
+    ]
+    let out = [zero_contact();129]
+    let probes = [p;129]
+    assert layer_pressure(surface,faces,[0],[0],nodes,arms[..1],probes[..128],[1u8;128],[],
+        [0u8;128],1.0,mut out[..128],{ _ => false }) == (128u64 << 9) + 129
+    assert out[127].direction.y < -0.75
+    assert layer_pressure(surface,faces,[0],[0],nodes,arms[..1],probes,[1u8;129],[],
+        [0u8;129],1.0,mut out,{ _ => false }) == 0
+    assert layer_pressure(surface,faces,[0],[0],nodes,arms[..1],[p],[2],[p,p],
+        [0],1.0,mut out[..1],{ _ => false }) == 0
+    assert layer_pressure(surface,faces,[0],[0],nodes,arms[..1],[p],[1],[],
+        [0],1.0,mut out,{ _ => false }) == 0
+    assert layer_pressure(surface,faces,[0],[0],nodes,arms,[p],[1],[],
+        [0],1.0,mut out[..1],{ _ => false }) == 0
+}
+
+test "layer diffusion reads a single prior pass and preserves isolated nodes" {
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let field = [
+        LayerPressure { direction: x, peak: 1.0 },
+        LayerPressure { direction: y, peak: 2.0 },
+        LayerPressure { direction: x, peak: 0.004 },
+    ]
+    let ids = [NO_LAYER_NODE; 18]
+    ids[1] = 1
+    ids[6] = 0
+    let next = [zero_pressure(); 3]
+    assert layer_diffuse(field, 0, ids, mut next) == 1
+    assert next[0].direction == point3(0.60, 0.80, 0.0) && next[0].peak == 1.0
+    assert next[1].direction == point3(0.40, 1.20, 0.0)
+    assert next[2].direction == x && next[2].peak == 0.004
+    assert layer_diffuse(field, 1, ids, mut next) == 0
+    ids[1] = 3
+    assert layer_diffuse(field, 0, ids, mut next) == 0
+}
+
+test "layer clearance checks near and distant obstacles in either winding" {
+    let p = point3(0.0, 0.0, 0.0)
+    let dir = point3(0.0, 0.0, 1.0)
+    for z in [0.0f64, -0.004, 0.045, 0.046] {
+        let surface = [point3(-1.0, -1.0, z), point3(1.0, -1.0, z), point3(0.0, 1.0, z)]
+        let nodes = [BvhNode { low: surface[0], high: point3(1.0, 1.0, z), left: 0, right: 0, start: 0, end: 1 }]
+        for f in [tri(0, 1, 2), tri(2, 1, 0)] {
+            let expected = if z >= -0.003 && z <= 0.045 { z + 0.003 } else { 0.0 }
+            if layer_distance(surface, [f], [16], [0], nodes, p, dir, 0.003) is .Some(d) {
+                assert (d - expected).abs() < 1e-15
+            } else { assert false }
+            assert layer_distance(surface, [f], [16], [1], nodes, p, dir, 0.003) is .None
+            assert layer_distance(surface, [f], [16], [0], nodes, p, dir, -0.003) is .None
+        }
+    }
+}
+
+test "layer tuck spends only reliable inward clearance above the two millimetre margin" {
+    let z = point3(0.0, 0.0, 0.0)
+    let p = point3(0.0, 0.0, 0.01)
+    let hit = SurfaceHit { point: z, normal: point3(0.0,0.0,1.0), bary: z, distance: 0.01, face: 0, ambiguous: 0 }
+    let out = layer_tuck(p, hit, point3(0.0, 0.0, -0.01))
+    assert (out.z - 0.002).abs() < 1e-15
+    hit.ambiguous = 1
+    assert layer_tuck(p, hit, out) == p
+    hit.ambiguous = 0
+    hit.distance = 0.05
+    assert layer_tuck(p, hit, z) == p
+}
+
+test "layer armhole directs opposing normals toward the crease exit" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let arm = LayerArm {
+        origin: zero, outward: point3(1.0, 0.0, 0.0), down: point3(0.0, -1.0, 0.0),
+        front: point3(0.0, 0.0, 1.0), span: 0.26,
+    }
+    let p = point3(0.015, -0.13, 0.01)
+    let dirs = [arm.outward, point3(-1.0, 0.0, 0.0)]
+    let shares = [0.0f64; 2]
+    assert layer_arm(1, mut arm, [p,p], mut dirs, mut shares[..0]) == 1
+    assert dot3(dirs[0], dirs[1]) > 0.99 && dirs[0].y < -0.75
+    assert layer_arm(1, mut arm, [point3(0.0, -0.15, 0.041), zero], mut dirs[..0], mut shares) == 1
+    assert shares[0] > 0.9 && shares[1] == 0.0
+    arm.span = 0.0
+    assert layer_arm(1, mut arm, [p,p], mut dirs, mut shares) == 0
+}
+
+test "layer collar seats only the unlocked band and reserves folded thickness" {
+    let z = point3(0.0, 0.0, 0.0)
+    let surface = [point3(-1.0, -1.0, 0.0), point3(1.0, -1.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0, 1.0, 0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let f = [tri(0, 1, 2)]
+    let neck = point3(0.0, 0.0, 0.07)
+    let p = point3(0.0, 0.0, 0.012)
+    let points = [p, p, point3(0.0, 0.0, 0.16)]
+    let out = [zero_pressure(); 3]
+    let mask = [0u8, 1, 0]
+    let active = 9u64
+    assert layer_collar(surface, f, [0], [0], nodes, points, mask, neck, 1, 0.007, 1.0, mut out, mut active) == 1
+    assert active == 1
+    assert out[0].direction.z < 0.0 && out[0].peak > 0.0
+    assert out[1].peak == 0.0 && out[2].peak == 0.0
+    let seated = points
+    assert layer_move(surface, f, [0], [0], nodes, [], [neck], mask, 0.007, 0.0, [], [], [], [], mut seated) == 1
+    assert seated[0] == add3(p, scale3(out[0].direction, out[0].peak))
+    assert seated[1] == points[1] && seated[2] == points[2]
+    assert layer_move(surface, f, [0], [0], nodes, [], [neck], mask[..1], 0.007, 0.0, [], [], [], [], mut seated) == 0
+    assert layer_move(surface, f, [0], [0], nodes, [], [neck], mask, 0.007, 0.0, [], [], [], points, mut seated) == 0
+    assert layer_collar(surface, f, [0], [0], nodes, points, mask, neck, 2, 0.02, 0.5, mut out, mut active) == 1
+    assert active == 1
+    assert out[0].direction.z > 0.0 && (out[0].peak - 0.0025).abs() < 1e-14
+    assert layer_collar(surface, f, [0], [0], nodes, points, mask, neck, 0, 0.003, 100.0, mut out, mut active) == 2
+    assert layer_collar(surface, f, [0], [0], nodes, points, mask, z, 3, 0.003, 100.0, mut out, mut active) == 0
+}
+
+test "arm frames reject collapsed or lowered limbs and preserve outward sign" {
+    let zero = panel_zero()
+    let down = point3(0.0, -1.0, 0.0)
+    let origin = point3(0.25, 0.0, 0.0)
+    let elbow = point3(0.50, 0.0, 0.0)
+    let arm = LayerArm { origin: zero, outward: zero, down: zero, front: zero, span: 0.0 }
+    let dir = [zero]
+    let share = [0.0f64]
+    assert layer_arm(0, mut arm, [origin, elbow, down, zero], mut dir[..0], mut share[..0]) == 1
+    assert arm.origin == origin && arm.down == down && arm.span == 0.25
+    assert arm.outward == point3(1.0, 0.0, 0.0) && arm.front == point3(0.0, 0.0, 1.0)
+    assert layer_arm(0, mut arm, [origin, elbow, zero, zero], mut dir[..0], mut share[..0]) == 0
+    assert layer_arm(0, mut arm, [zero, elbow, down, zero], mut dir[..0], mut share[..0]) == 0
+    assert layer_arm(0, mut arm, [origin, origin, down, zero], mut dir[..0], mut share[..0]) == 0
+    assert layer_arm(0, mut arm, [origin, down, down, zero], mut dir[..0], mut share[..0]) == 0
+    assert layer_arm(0, mut arm, [elbow, down, zero], mut dir[..0], mut share[..0]) == 0
+}
+
+test "layer adjustment freezes eligibility before either sleeve moves" {
+    let p = panel_zero()
+    let surface = [point3(-1.0,-1.0,0.0), point3(1.0,-1.0,0.0), point3(0.0,1.0,0.0)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let dir = point3(1.0, 0.0, 0.0)
+    let arm = LayerArm {
+        origin: point3(0.0, 0.15, -0.041), outward: dir, down: point3(0.0, -1.0, 0.0),
+        front: point3(0.0, 0.0, 1.0), span: 0.26,
+    }
+    let other = LayerArm {
+        origin: arm.origin, outward: scale3(dir, -1.0), down: arm.down,
+        front: arm.front, span: arm.span,
+    }
+    let arms = [arm, other]
+    let outside = point3(0.001, 0.0, 0.0)
+    let next = [p, p, outside]
+    let locked: [u8; 3] = [0, 1, 0]
+    assert layer_adjust(surface, [tri(0,1,2)], [16], [0], nodes,
+        arms, [p, p], locked, 0.012, surface[..0], mut next) == 1
+    assert next[0].x > 0.0 && next[0].x < 0.01
+    assert next[1] == p && next[2] == outside
+    assert layer_adjust(surface, [tri(0,1,2)], [16], [0], nodes,
+        arms, [p, p], locked[..2], 0.012, surface[..0], mut next) == 0
+
+    // Compare the fused page with the original two operations for a free
+    // and a fixed point at the same site, including the allowance cap.
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 8]
+    let force = [LayerPressure { direction: point3(0.0,0.0,1.0), peak: 0.001 }]
+    assert layer_seed([p], force, mut sites, mut buckets, 0, mut field) == 9
+    let bounds = [surface[0], point3(1.0,1.0,1.0)]
+    let old = [p, p]
+    let staged = [p, p]
+    let fused = [p, p]
+    for gap in [0.002f64, 0.006] {
+        assert layer_gather(old, sites, buckets, field, locked[..2], mut staged) == 1
+        assert layer_adjust(surface, [tri(0,1,2)], [16], [0], nodes,
+            arms[..1], bounds, locked[..2], (gap * 5.5).min(0.0165) * 0.5, [], mut staged) == 1
+        assert layer_move(surface, [tri(0,1,2)], [16], [0], nodes,
+            arms[..1], bounds, locked[..2], gap, 0.5, sites, buckets, field, old, mut fused) == 1
+        assert fused == staged && fused[0].x > 0.0 && fused[0].z == 0.001 && fused[1] == p
+    }
+}
+
+test "clearance and inward tuck share a surface while retaining opposite signs" {
+    let p = panel_zero()
+    let surface = [point3(-1.0,-1.0,0.0), point3(1.0,-1.0,0.0), point3(0.0,1.0,0.0)]
+    let faces = [tri(0,1,2)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let arms = [LayerArm { origin: p, outward: p, down: p, front: p, span: 0.0 }]
+    let pressure = [zero_pressure(); 2]
+    let active = 8u64
+    for power in [-0.5f64, 0.5] {
+        assert layer_clearance(surface, faces, [0], [0], nodes, surface, faces, [16], [0], nodes,
+            arms[..0], [p,p], 0.003, power, [p,p], [0,1], mut pressure, mut active) == 1
+        assert active == 1
+        assert pressure[0].direction.z == power.signum() && (pressure[0].peak - 0.0015).abs() < 1e-15
+        assert pressure[1].peak == 0.0
+    }
+    let old = [point3(0.0, 0.0, 0.01)]
+    let next = [p]
+    let locked = [0u8]
+    assert layer_adjust(surface, faces, [0], [0], nodes,
+        arms[..0], surface[..0], locked[..0], 0.0, old, mut next) == 1
+    assert (next[0].z - 0.002).abs() < 1e-15
+    assert layer_adjust(surface, faces, [16], [0], nodes,
+        arms[..0], surface[..0], locked[..0], 0.0, old, mut next) == 1 && next[0] == old[0]
+    assert layer_adjust(surface, faces, [16], [0], nodes,
+        arms[..0], surface[..0], locked[..0], 0.0, old[..0], mut next) == 0
+
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 8]
+    let force = [LayerPressure { direction: point3(0.0,0.0,-1.0), peak: 0.020 }]
+    assert layer_seed(old, force, mut sites, mut buckets, 0, mut field) == 9
+    assert layer_move(surface, faces, [0], [0], nodes, [], [p,p], locked, 0.003, -0.5,
+        sites, buckets, field, old, mut next) == 1
+    assert (next[0].z - 0.002).abs() < 1e-15
+    assert layer_move(surface, faces, [0], [0], nodes, [], [p,p], [1], 0.003, -0.5,
+        sites, buckets, field, old, mut next) == 1 && next == old
+    assert layer_move(surface, faces, [0], [0], nodes, [], [p], locked, 0.003, -0.5,
+        sites, buckets, field, old, mut next) == 0
+    assert layer_move(surface, faces, [0], [0], nodes, [], [p,p], locked, 0.003, -0.5,
+        sites, buckets, field[..7], old, mut next) == 0
+}
+
+test "layer residual compacts active contacts in source order before quantizing" {
+    let z = panel_zero()
+    let bad = point3(std.f64.INFINITY,0.0,0.0)
+    let p = point3(-0.0055,0.0,-0.003)
+    let q = point3(0.011,0.0,-0.003)
+    let surface = [point3(-1.0,-1.0,0.0),point3(1.0,-1.0,0.0),point3(0.0,1.0,0.0)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let faces = [tri(0,1,2)]
+    let probes = [bad,p,bad,q]
+    let pushes = [bad,head_axis(0),bad,z]
+    let out = [zero_contact();4]
+    assert layer_pressure(surface,faces,[0],[0],nodes,[],probes,[0,2,1,1],pushes,
+        [0,0,1,0],1.0,mut out,{ _ => false }) == (4u64 << 9) + 3
+    assert out[0].point == p && out[1].point == q
+    assert out[0].direction == head_axis(0) && out[0].peak == 0.006
+    assert out[1].direction == head_axis(2) && out[1].peak == 0.005
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 16]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 16]
+    let scratch = [zero_pressure()]
+    assert layer_scan(surface,faces,[0],[0],nodes,[],[],[],[],[],[],[],0.0,0.5,3,
+        probes,[0,0,1,0],[0,2,1,1],pushes,mut scratch[..0],mut out,{ _ => false }) == (4u64 << 9) + 3
+    assert layer_page([], [], out[..2], 2, mut sites, mut buckets, 0, mut field) == 13
+    assert sites[0].key[0] == layer_word(-1) && sites[1].key[0] == layer_word(0)
+    assert field[0].peak == 0.003 && field[8].peak == 0.0025
+    let keys = [layer_cell_zero(); 2]
+    assert layer_cells([p,q],mut keys) == 1
+    assert keys[0].x == -1 && keys[0].fraction.x == 0.75
+    assert keys[1].x == 0 && keys[1].fraction.x == 0.5
+    assert layer_pressure(surface,faces,[0],[0],nodes,[],probes,[0,1,0,0],[],
+        [0,0,0,0],1.0,mut out,{ _ => false }) == (4u64 << 9) + 2
+    assert out[0].point == p && out[0].direction == head_axis(2) && out[0].peak == 0.004
+    buckets[0] = 0
+    assert layer_scan(surface,faces,[0],[0],nodes,[],[],[],[],[],[],[],0.0,0.5,3,
+        probes,[0,0,0,0],[0,1,0,0],[],mut scratch[..0],mut out,{ _ => false }) == (4u64 << 9) + 2
+    assert layer_page([], [], out[..1], 1, mut sites, mut buckets, 0, mut field) == 9
+    assert field[0].peak == 0.002
+    buckets[0] = 0
+    assert layer_scan(surface,faces,[0],[0],nodes,[],[],[],[],[],[],[],0.0,0.0,3,
+        probes,[0,0,0,0],[0,1,0,0],[],mut scratch[..0],mut out,{ _ => false }) == (4u64 << 9) + 2
+    assert layer_page([], [], out[..1], 1, mut sites, mut buckets, 0, mut field) == 9
+    assert field[0].peak == 0.0 && field[0].direction == z
+    assert layer_pressure([],[],[],[],[],[],probes,[0,1,0,0],[],
+        [0,1,0,0],1.0,mut out,{ _ => false }) == (4u64 << 9) + 1
+}
+
+test "layer residual rejects invalid masks, lengths and grid overflow" {
+    let p = panel_zero()
+    let out = [zero_contact();129]
+    let points = [p;129]
+    let push = [head_axis(1);129]
+    let tags = [2u8;129]
+    let locks = [0u8;129]
+    assert layer_pressure([],[],[],[],[],[],points[..128],tags[..128],push[..128],
+        locks[..128],1.0,mut out[..128],{ _ => false }) == (128u64 << 9) + 129
+    assert layer_pressure([],[],[],[],[],[],points,tags,push,locks,1.0,mut out,{ _ => false }) == 0
+    assert layer_pressure([],[],[],[],[],[],[p],[2],push,[0],1.0,mut out[..1],{ _ => false }) == 0
+    assert layer_pressure([],[],[],[],[],[],[p],[2],push[..1],[2],1.0,mut out[..1],{ _ => false }) == 0
+    assert layer_pressure([],[],[],[],[],[],[p],[4],push[..1],[0],1.0,mut out[..1],{ _ => false }) == 0
+    assert layer_pressure([],[],[],[],[],[],[p],[2],push[..1],[0],1.0,mut out[..0],{ _ => false }) == 0
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 8]
+    let scratch = [zero_pressure()]
+    for power in [std.f64.INFINITY, -1.0] {
+        assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,power,3,
+            [p],[1],[2],push[..1],mut scratch[..0],mut out[..1],{ _ => false }) == 0
+    }
+    assert layer_page([p], [zero_pressure()], out[..1], 1, mut sites, mut buckets, 0, mut field) == 0
+    assert layer_page([], [], out[..1], 0, mut sites, mut buckets, 0, mut field) == 0
+    out[0].peak = -0.5
+    assert layer_page([], [], out[..1], 1, mut sites, mut buckets, 0, mut field) == 0
+    out[0].peak = 0.006
+    out[0].point = point3(0.0,0.0,1e24)
+    assert layer_page([], [], out[..1], 1, mut sites, mut buckets, 0, mut field) == 0
+}
+
+test "layer pressure packs only active points in original order and rejects inconsistent pages" {
+    let z = panel_zero()
+    let q = point3(0.13,0.0,0.0)
+    let push = LayerPressure { direction: head_axis(1), peak: 0.007 }
+    let points = [q; 129]
+    let pressures = [zero_pressure(); 129]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 16]
+    let buckets = [0u32]
+    let field = [zero_pressure(); 16]
+    assert layer_page(points[..128], pressures[..128], [], 0, mut sites, mut buckets, 0, mut field) == 1
+    points[1] = z
+    pressures[1] = push
+    pressures[127] = LayerPressure { direction: head_axis(0), peak: 0.006 }
+    assert layer_page(points[..128], pressures[..128], [], 1, mut sites, mut buckets, 0, mut field) == 0
+    assert layer_page(points[..128], pressures[..128], [], 2, mut sites, mut buckets, 0, mut field) == 17
+    assert field[0].direction.y == 0.007 && field[8].direction.x > 0.0 && field[8].direction.y == 0.0
+    assert layer_page(points, pressures, [], 2, mut sites, mut buckets, 16, mut field) == 0
+    assert layer_page(points[..128], pressures, [], 2, mut sites, mut buckets, 16, mut field) == 0
+    pressures[0].peak = -1.0
+    assert layer_page(points[..1], pressures[..1], [], 0, mut sites, mut buckets, 16, mut field) == 0
+    assert layer_page(points[..1], pressures[..1], [], 2, mut sites, mut buckets, 16, mut field) == 0
+}
+
+test "layer diffusion needs no extra buffer below the strict first-site tolerance" {
+    let sites = [ExactSite { key: [5; 3], child: [0; 2] }; 2]
+    let field = [zero_pressure(); 2]
+    let out = [zero_pressure()]
+    assert layer_spread(mut field[..0], sites[..0], [0], mut out[..0], { _ => false }) == 1
+    field[1].peak = 0.99999e-7
+    assert layer_spread(mut field, sites, [0], mut out[..0], { _ => false }) == 1
+    field[1].peak = 1e-7
+    assert layer_spread(mut field, sites, [0], mut out[..0], { _ => false }) == 2
+}
+
+test "pressure pages share the contact count and preserve the collar seat without a displacement" {
+    let z = panel_zero()
+    let q = point3(0.0,0.01,0.0)
+    let out = [zero_pressure();2]
+    let contacts = [zero_contact();2]
+    let surface = [point3(-1.0,-1.0,0.0),point3(1.0,-1.0,0.0),point3(0.0,1.0,0.0)]
+    let faces = [tri(0,1,2)]
+    let nodes = [BvhNode { low: surface[0], high: point3(1.0,1.0,0.0), left: 0, right: 0, start: 0, end: 1 }]
+    assert layer_scan(surface,faces,[0],[0],nodes,surface,faces,[16],[0],nodes,[],
+        [z,z],0.003,0.5,1,[z,z],[0,1],[],[],mut out, mut contacts[..0],{ _ => false }) == (2u64 << 9) + 2
+    assert out[0].direction.z == 1.0 && out[1].peak == 0.0
+    assert layer_scan([],[],[],[],[],surface,faces,[0],[0],nodes,[],
+        [z],0.003,100.0,0,[q,q],[0,1],[],[],mut out[..0], mut contacts,{ _ => false }) == (2u64 << 9) + 257
+    assert contacts[0].peak == 0.0 && contacts[1].peak == 0.0
+    assert layer_scan([],[],[],[],[],surface,faces,[0],[0],nodes,[],
+        [z],0.003,0.5,2,[q,q],[0,1],[],[],mut out[..0], mut contacts,{ _ => false }) == (2u64 << 9) + 1
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],
+        [],0.0,1.0,3,[q,z],[1,0],[2,2],[q,head_axis(2)],mut out[..0],mut contacts,{ _ => false }) == (2u64 << 9) + 2
+    assert contacts[0].point == z && contacts[0].direction == head_axis(2) && contacts[0].peak == 0.006
+}
+
+test "layer pressure rejects mismatched pages before publishing active counts" {
+    let z = panel_zero()
+    let out = [zero_pressure();129]
+    let contacts = [zero_contact();129]
+    let p = [z;129]
+    let mask = [0u8;129]
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,1.0,3,
+        p,mask,mask,[],mut out[..0],mut contacts,{ _ => false }) == 0
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,1.0,3,
+        p[..128],mask[..128],mask[..128],[],mut out[..0],mut contacts[..128],{ _ => false }) == (128u64 << 9) + 1
+    assert layer_scan([],[],[],[],[],[z],[],[],[],[],[],[],0.0,1.0,3,
+        [z],[0],[0],[],mut out[..0],mut contacts[..1],{ _ => false }) == 0
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[z,z],0.0,1.0,1,
+        [z],[1],[],[],mut out[..0], mut contacts[..0],{ _ => false }) == 0
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[z,z],0.0,1.0,1,
+        [z],[2],[],[],mut out[..1], mut contacts[..0],{ _ => false }) == 0
+    for mode in [0u32,2,4] {
+        assert layer_scan([z],[],[],[],[],[],[],[],[],[],[],[z],0.0,1.0,mode,
+            [z],[1],[],[],mut out[..0], mut contacts[..1],{ _ => false }) == 0
+        assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[z],0.0,1.0,mode,
+            [z],[1],[0],[],mut out[..0], mut contacts[..1],{ _ => false }) == 0
+    }
+}
+
+test "layer diffusion interrupts either ordered sweep without exposing a partial result" {
+    let sites = Vec.filled(1025, ExactSite { key: [2; 3], child: [0; 2] })
+    let original = LayerPressure { direction: head_axis(0), peak: 0.005 }
+    let field = Vec.filled(1025, original)
+    let next = Vec.filled(1025, zero_pressure())
+    assert layer_spread(mut field, sites, [0], mut next[..1024], { _ => false }) == 0
+    assert layer_spread(mut field, sites, [0], mut next[..0], { start => start == 1024 }) == 0
+    for target in 1..6u64 {
+        let calls = 0u64
+        let result = layer_spread(mut field, sites, [0], mut next) { start =>
+            assert start == (calls % 2) * 1024
+            calls += 1
+            calls == target
+        }
+        if target <= 2 {
+            assert calls == target && result == 0
+            assert field[0].peak == original.peak && field[1024].peak == original.peak
+        } else if target <= 4 {
+            assert calls == target && result == 3
+            assert next[0].peak == original.peak && next[1024].peak == original.peak
+        } else {
+            assert result == 1 && calls == 4
+        }
+    }
+}
+
+test "a residual window crosses empty pages and stops before a malformed or cancelled tail" {
+    let n = 4096u64
+    let out = [zero_pressure()]
+    let contacts = [zero_contact();128]
+    let points = Vec.filled(n, panel_zero())
+    let tags = Vec.filled(n, 0u8)
+    let locks = Vec.filled(n, 0u8)
+    let impulses = Vec.filled(n, head_axis(0))
+    let selected = [0u64, 1, 200, 4095]
+    for i in selected {
+        points[i] = point3(i.to_f64(), 0.0, 0.0)
+        tags[i] = 2
+    }
+    locks[1] = 1
+    let checks = 0u64
+    let result = layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+        points,locks,tags,impulses,mut out[..0],mut contacts) { at =>
+        assert at <= checks * 128
+        checks += 1
+        false
+    }
+    assert result == (n << 9) + 4 && checks >= 32
+    assert contacts[0].point.x == 0.0 && contacts[1].point.x == 200.0 && contacts[2].point.x == 4095.0
+    assert contacts[0].peak == 0.003 && contacts[2].peak == 0.003
+    for target in [0u64, 127, 3780, 3968] {
+        assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+            points,locks,tags,impulses,mut out[..0],mut contacts,{ at => at >= target }) == 0
+    }
+    locks[n - 2] = 2
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+        points,locks,tags,impulses,mut out[..0],mut contacts,{ _ => false }) == 0
+    locks[n - 2] = 0
+    tags[n - 1] = 4
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+        points,locks,tags,impulses,mut out[..0],mut contacts,{ _ => false }) == 0
+    tags[n - 1] = 2
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+        points,locks,tags,impulses,mut out[..0],mut contacts[..127],{ _ => false }) == 0
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[],0.0,0.5,3,
+        points,locks,tags[..n-1],impulses,mut out[..0],mut contacts,{ _ => false }) == 0
+}
+
+test "a collar seat survives late empty pages without adding pressure" {
+    let n = 513u64
+    let z = panel_zero()
+    let out = [zero_pressure()]
+    let contacts = [zero_contact();128]
+    let points = Vec.filled(n, head_axis(1))
+    let locks = Vec.filled(n, 0u8)
+    points[128] = point3(0.0, 0.01, 0.0)
+    assert layer_scan([],[],[],[],[],[],[],[],[],[],[],[z],0.01,100.0,0,
+        points,locks,[],[],mut out[..0],mut contacts,{ at => at == 256 }) == 0
+    for lock in [0u8, 1] {
+        locks[128] = lock
+        let actual = layer_scan([],[],[],[],[],[],[],[],[],[],[],[z],0.01,100.0,0,
+            points,locks,[],[],mut out[..0],mut contacts,{ _ => false })
+        assert actual == (n << 9) + (if lock == 1 { 1u64 } else { 257u64 })
+    }
+}

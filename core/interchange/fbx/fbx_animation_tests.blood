@@ -1,0 +1,109 @@
+namespace ad_core
+
+test "reference take resolves scene node slots and preserves target error order" {
+    let source = [
+        FbxSourceBone { node: 1, parent: NO_PARENT },
+        FbxSourceBone { node: 6, parent: 0 },
+        FbxSourceBone { node: 7, parent: 0 },
+    ]
+    let names = [2u64, 0, 1]
+    let parents = [1u64, NO_PARENT, 1]
+    let take = FbxTake { begin: 1.0, end: 2.0, rate: 30000.0 / 1001.0 }
+    assert fbx_take(source, names, mut parents, mut take) == 1
+    assert parents == [7u64, 1, 6]
+    parents = [1u64, NO_PARENT, 1]
+    assert take.frames == 31 && take.numerator == 30000 && take.denominator == 1001
+    names = [0u64, 1, NO_PARENT]
+    take.end = -1.0
+    assert fbx_take(source, names, mut parents, mut take) == 2
+    parents = [NO_PARENT, 0, 0]
+    assert fbx_take(source, names, mut parents, mut take) == 7
+    assert names == [0u64, 1, NO_PARENT]
+    assert parents == [NO_PARENT, 0, 0]
+    names[2] = 2
+    assert fbx_take(source, names, mut parents, mut take) == 3
+    take.end = 9999.0
+    assert fbx_take(source, names, mut parents, mut take) == 4
+    parents[1] = 99
+    assert fbx_take(source, names, mut parents, mut take) == 2
+    assert fbx_take(source, names[..1], mut parents, mut take) == 0
+    assert fbx_take(source, names, mut parents[..0], mut take) == 0
+}
+
+test "reference page changes basis in place and rejects incomplete matrices" {
+    let basis = [
+        1.0f64, 0.0, 0.0, 0.0,
+        0.0, 0.0, -1.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let inv = [
+        1.0f64, 0.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, -1.0, 0.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let page = [0.0f64; 32]
+    page[12] = 1.0
+    page[13] = -4.0
+    page[30] = 7.0
+    assert fbx_components(basis, inv, mut page[..31]) == 0
+    assert fbx_components(basis[..15], inv, mut page) == 0
+    assert fbx_components(basis, inv[..15], mut page) == 0
+    assert page[13] == -4.0
+    assert fbx_components(basis, inv, mut page) == 1
+    assert page[12] == 1.0 && page[14] == 4.0 && page[29] == 7.0
+}
+
+test "FBX garment palette checks only used binds and orders rows without losing weights" {
+    let source = [
+        FbxSourceBone { node: 0, parent: NO_PARENT },
+        FbxSourceBone { node: 1, parent: 0 },
+        FbxSourceBone { node: 2, parent: 0 },
+    ]
+    let skin = [Influence { bone: 1, weight: 0.25 }, Influence { bone: 2, weight: 0.75 }]
+    let take = [FbxTake { begin: 0.0, end: 1.0, rate: 30.0 }]
+    let names = [0u64, 2, 1, NO_PARENT]
+    let parents = [NO_PARENT, 0, 0, 0]
+    let bind = [0.0f64; 112]
+    bind[0] = 5.0
+    bind[15 + 16] = 1e-4
+    let ends = [0u32, 2]
+    assert fbx_correspondence(source, names, mut parents, mut take[..0], bind, ends, mut skin) == 1
+    assert parents == [NO_PARENT, 2, 1, NO_PARENT]
+    assert skin[0].bone == 1 && skin[0].weight == 0.75
+    assert skin[1].bone == 2 && skin[1].weight == 0.25
+    bind[15 + 16] = 1.01e-4
+    parents = [NO_PARENT, 0, 0, 0]
+    assert fbx_correspondence(source, names, mut parents, mut take[..0], bind, ends, mut skin) == 2
+    bind[15 + 16] = 0.0
+    parents = [NO_PARENT, 0, 1, 0]
+    assert fbx_correspondence(source, names, mut parents, mut take[..0], bind, ends, mut skin) == 2
+    assert skin[0].bone == 1 && skin[0].weight == 0.75
+    assert skin[1].bone == 2 && skin[1].weight == 0.25
+}
+
+test "FBX correspondence rejects mixed modes and malformed last rows before changing the first" {
+    let source = [
+        FbxSourceBone { node: 5, parent: NO_PARENT },
+        FbxSourceBone { node: 8, parent: 0 },
+    ]
+    let take = [FbxTake { begin: 0.0, end: 1.0, rate: 30.0 }]
+    let skin = [Influence { bone: 0, weight: 1.0 }, Influence { bone: 2, weight: 1.0 }]
+    let names = [1u64, 0]
+    let parents = [1u64, NO_PARENT]
+    let bind = [0.0f64; 64]
+    let ends = [0u32, 1, 2]
+    assert fbx_correspondence(source, names, mut parents, mut take, bind, ends, mut skin) == 0
+    assert fbx_correspondence(source, names, mut parents, mut take[..0], bind[..63], ends, mut skin) == 0
+    assert fbx_correspondence(source, names, mut parents, mut take[..0], bind, ends, mut skin) == 0
+    skin[1].bone = 1
+    for invalid in [[1u32, 1, 2], [0, 1, 3], [0, 2, 2], [0, 3, 2]] {
+        parents = [1u64, NO_PARENT]
+        assert fbx_correspondence(source, names, mut parents, mut take[..0], bind, invalid, mut skin) == 0
+    }
+    assert skin[0].bone == 0 && skin[1].bone == 1
+    parents = [1u64, NO_PARENT]
+    assert fbx_correspondence(source, names, mut parents, mut take, [], [], mut skin[..0]) == 1
+    assert parents == [8u64, 5] && take[0].frames == 31
+}

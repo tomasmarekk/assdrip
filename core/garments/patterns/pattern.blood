@@ -1,0 +1,398 @@
+namespace ad_core
+
+// Work in the same right-handed half-space on both sides. A sleeve carries
+// its lining and trim through the same smooth blend as the outer panel.
+@repr(C)
+pub struct PatternBasis {
+    pub x: Position
+    pub y: Position
+    pub z: Position
+}
+
+@repr(C)
+pub struct PatternArm {
+    pub shoulder: Position
+    pub direction: Position
+    pub length: f64
+    pub root: Position
+    pub span: Position
+    pub rotation: PatternBasis
+    pub curve: Position
+    pub tip: f64
+    pub horizontal: u32
+}
+
+@derive(Copy)
+priv struct PatternBand {
+    priv lo: Position
+    priv hi: Position
+}
+
+priv fn empty_band() -> PatternBand {
+    let v = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    PatternBand { lo: v, hi: scale3(v, -1.0) }
+}
+
+priv fn include_point(mut band: PatternBand, p: Position) {
+    band.lo = low3(band.lo, p)
+    band.hi = high3(band.hi, p)
+}
+
+priv fn pattern_bounds(points: [Position], ids: [u64]) -> Option<PatternBand> {
+    let band = empty_band()
+    for i in ids {
+        if i >= points.len() || !finite3(points[i]) { return .None }
+        include_point(mut band, points[i])
+    }
+    if band.lo.x > band.hi.x { return .None }
+    .Some(band)
+}
+
+priv fn band_center(band: PatternBand) -> Option<Position> {
+    if band.lo.x > band.hi.x { return .None }
+    .Some(scale3(add3(band.lo, band.hi), 0.5))
+}
+
+priv fn pattern_ramp(a: f64, b: f64, t: f64) -> f64 {
+    dress_ease((t - a) / (b - a))
+}
+
+priv fn pattern_norm(v: Position) -> f64 { dot3(v, v).sqrt() }
+
+priv fn pattern_clamp(v: Position, limit: f64) -> Position {
+    let sq = dot3(v, v)
+    if sq > limit * limit { return scale3(divide3(v, sq.sqrt()), limit) }
+    v
+}
+
+priv fn mirrored(p: Position) -> Position { point3(p.x.abs(), p.y, p.z) }
+
+priv fn pattern_mix(a: Position, b: Position, t: f64) -> Position {
+    add3(scale3(a, 1.0 - t), scale3(b, t))
+}
+
+priv fn pattern_rotate(r: PatternBasis, v: Position) -> Position {
+    columns3([r.x, r.y, r.z], v)
+}
+
+priv fn pattern_frame(axis: Position) -> Option<PatternBasis> {
+    let .Some(x) = unit3(cross3(point3(0.0, 0.0, 1.0), axis)) else { return .None }
+    .Some(PatternBasis { x, y: axis, z: cross3(x, axis) })
+}
+
+priv fn pattern_rotation(direction: Position, span: Position) -> Option<PatternBasis> {
+    let .Some(axis) = unit3(span) else { return .None }
+    let .Some(to) = pattern_frame(axis) else { return .None }
+    let .Some(from) = pattern_frame(direction) else { return .None }
+    .Some(PatternBasis {
+        x: pattern_rotate(to, point3(from.x.x, from.y.x, from.z.x)),
+        y: pattern_rotate(to, point3(from.x.y, from.y.y, from.z.y)),
+        z: pattern_rotate(to, point3(from.x.z, from.y.z, from.z.z)),
+    })
+}
+
+// Keep the full elbow bend for hanging sleeves. Other cuffs are located
+// along the forearm, so their bend follows only that fraction of its span.
+priv fn pattern_arm(
+    shoulder: Position, direction: Position, length: f64, bow: Position,
+    root: Position, elbow: Position, wrist: Position,
+    scale: f64, height: f64, cuff: f64, hanging: bool,
+) -> Option<PatternArm> {
+    let upper = sub3(elbow, root)
+    let portion = 1.0f64
+    let span = sub3(wrist, root)
+    if !hanging {
+        let reach = pattern_norm(sub3(wrist, elbow))
+        if reach < height * 0.05 || wrist.x <= elbow.x || elbow.x <= root.x { return .None }
+        let ratio = (length * scale / (pattern_norm(upper) + reach)).clamp(0.5, 1.0)
+        portion = if cuff > 0.64 { 0.06 } else { ((ratio - 0.5) * 2.0).max(0.12) }
+        span = sub3(pattern_mix(elbow, wrist, portion), root)
+    }
+    let .Some(rotation) = pattern_rotation(direction, span) else { return .None }
+    let curve = sub3(scale3(sub3(upper, scale3(span, 0.5)), portion),
+        scale3(pattern_rotate(rotation, bow), scale))
+    .Some(PatternArm {
+        shoulder, direction, length, root, span, rotation, curve, tip: 0.0, horizontal: 0,
+    })
+}
+
+// Keep the arm frame in the vertex loop instead of copying it for every point.
+@inline(always)
+priv fn map_sleeve(a: PatternArm, p: Position, scale: f64) -> Position {
+    let v = sub3(p, a.shoulder)
+    let d = dot3(v, a.direction)
+    let u = d / a.length
+    let radial = sub3(v, scale3(a.direction, d))
+    let bulge = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0)
+    let dst = add3(add3(a.root, scale3(a.span, u)), scale3(pattern_rotate(a.rotation, radial), scale))
+    add3(dst, scale3(a.curve, bulge * bulge))
+}
+
+priv struct ShirtTube {
+    priv shoulder: Position
+    priv direction: Position
+    priv length: f64
+    priv bow: Position
+}
+
+// A band at the distal end is less sensitive to an angled cuff than
+// the single lowest or widest point. Ignore the broad hem in compact mode.
+priv fn shirt_tube(points: [Position], sign: f64, compact: bool) -> Option<ShirtTube> {
+    let shoulder_band = empty_band()
+    let ends = empty_band()
+    let band = if compact { 0.11f64 } else { 0.05 }
+    let outer = if compact { 0.81f64 } else { 0.59 }
+    for p in points {
+        let x = p.x * sign
+        if (x - 0.38).abs() < band && p.y > -0.34 { include_point(mut shoulder_band, p) }
+        if x > 0.82 { include_point(mut ends, mirrored(p)) }
+    }
+    let .Some(center) = band_center(shoulder_band) else { return .None }
+    let .Some(end) = band_center(ends) else { return .None }
+    let shoulder = point3(0.365, -0.18, center.z)
+    let .Some(axis) = unit3(point3(end.x - shoulder.x, end.y - shoulder.y, 0.0)) else {
+        return .None
+    }
+    let reach = -std.f64.INFINITY
+    for p in points {
+        if p.x * sign > outer { reach = reach.max(along(mirrored(p), shoulder, axis)) }
+    }
+    let tips = empty_band()
+    for p in points {
+        if p.x * sign > outer && along(mirrored(p), shoulder, axis) > reach - 0.085 {
+            include_point(mut tips, mirrored(p))
+        }
+    }
+    let .Some(tip) = band_center(tips) else { return .None }
+    let delta = sub3(tip, shoulder)
+    delta = add3(delta, scale3(axis, reach - dot3(delta, axis) - 0.016))
+    let length = pattern_norm(delta)
+    if !(length >= 0.45 && length < 1.55 && delta.x >= 0.35) { return .None }
+    let direction = divide3(delta, length)
+    let mid = add3(shoulder, scale3(delta, 0.53))
+    if !compact {
+        let middle = empty_band()
+        for p in points {
+            if p.x * sign > 0.52 && (along(mirrored(p), shoulder, direction) - length * 0.53).abs() < 0.06 {
+                include_point(mut middle, mirrored(p))
+            }
+        }
+        let .Some(m) = band_center(middle) else { return .None }
+        mid = m
+    }
+    let v = sub3(mid, shoulder)
+    let bow = pattern_clamp(sub3(v, scale3(direction, dot3(v, direction))), 0.16)
+    .Some(ShirtTube { shoulder, direction, length, bow })
+}
+
+priv fn shirt_pair(points: [Position], compact: bool) -> Option<[ShirtTube; 2]> {
+    let .Some(a) = shirt_tube(points, -1.0, compact) else { return .None }
+    let .Some(b) = shirt_tube(points, 1.0, compact) else { return .None }
+    .Some([a, b])
+}
+
+priv fn limit_hem(scale: f64, breadth: f64, short: f64, hem: f64, rise: f64) -> f64 {
+    if rise <= 0.0 || hem <= 0.0 { return scale }
+    let blend = pattern_ramp(0.18, 0.20, breadth) * pattern_ramp(0.15, 0.80, short)
+    scale - blend * (scale - rise / hem).max(0.0)
+}
+
+priv fn neckline_drop(points: [Position], shoulder_z: f64, depth: f64, hem: f64) -> Option<f64> {
+    if hem >= 0.9 || depth <= 0.0 { return .None }
+    let band = empty_band()
+    for p in points {
+        if p.x.abs() < 0.16 { include_point(mut band, p) }
+    }
+    let lo = band.lo
+    let hi = band.hi
+    if hi.y < -0.02 && hi.y > -0.15 && lo.x < -0.08 && hi.x > 0.08 &&
+        hi.z - lo.z > depth * 0.65 && (hi.z + lo.z) * 0.5 - shoulder_z > depth * 0.18 {
+        return .Some(-hi.y)
+    }
+    .None
+}
+
+@repr(C)
+pub struct ShirtSource {
+    pub lo: Position
+    pub hi: Position
+    pub high: f64
+    pub low: f64
+    pub cuff: f64
+    pub slope: f64
+    pub grade: u32
+    pub low_neck: u32
+}
+
+@repr(C)
+pub struct ShirtFit {
+    pub pivot: Position
+    pub scale: f64
+    pub pull: f64
+    pub extend: f64
+    pub hem: f64
+    pub bottom: f64
+    pub height: f64
+}
+
+// The cap, rather than a hood or an isolated high seam, anchors the
+// shoulder. ordered_sample preserves total order even for signed zeros.
+priv fn shirt_origin(points: [Position], lo: Position, hi: Position, half: f64) -> Option<Position> {
+    let origin = scale3(add3(lo, hi), 0.5)
+    let cap: Vec<f64> = []
+    for p in points {
+        let x = (p.x - origin.x).abs() / half
+        if x >= 0.36 && x < 0.47 { cap.push(p.y) }
+    }
+    if cap.len() < 8 { return .None }
+    origin.y = ordered_sample(cap, cap.len() * 99 / 100)
+    .Some(origin)
+}
+
+/// Resolve both cuffs together. On cap sleeves, the torso occupies most of
+/// the span, so shorten the arms and bound the hem independently.
+/// A grade mismatch (2) precedes cancellation. An unsuitable tube or body
+/// (3) follows the first cancellation check in the registration workflow.
+@export("ad_shirt_plan")
+pub fn shirt_plan(
+    source: ShirtSource, mut points: [Position], body: [Position], joints: [Position],
+    mut arms: [PatternArm], mut fit: ShirtFit, mut page: PatternPage,
+) -> u32 {
+    let n = points.len()
+    let width = 1024u64
+    if !pattern_window(page, n, width) { return 0 }
+    if page.end != 0 {
+        let status = shirt_map(source, fit, arms, mut points[page.next..page.end])
+        return pattern_progress(mut page, n, width, status)
+    }
+    if (joints.len() != 0 && joints.len() != 6) || arms.len() != 2 || source.grade > 2 ||
+        !finite3(source.lo) || !finite3(source.hi) {
+        return 0
+    }
+    let size = sub3(source.hi, source.lo)
+    let half = size.x * 0.5
+    let broad = source.grade == 2
+    let max_height = if broad { 2.65f64 } else { 2.18 }
+    let max_depth = if broad { 1.31f64 } else { 1.10 }
+    if half < 1e-8 || size.y > half * max_height || size.z > half * max_depth { return 2 }
+    let .Some(origin) = shirt_origin(points, source.lo, source.hi, half) else { return 2 }
+    let hood = (source.hi.y - origin.y) / half > 0.42
+    let depth = size.z / half
+    // Narrow long sleeves first use the section solver. Reserve the
+    // extended tube fit for a second trial after a rejected section fit.
+    let extended = depth >= 0.52 && depth < 0.70 && size.y > half * 1.08 && !hood
+    if (!broad && !hood && size.y > half * 1.95) ||
+        (broad && (hood || size.y < half * 1.08)) ||
+        (!broad && extended != (source.grade == 1)) { return 2 }
+    if joints.len() == 0 || body.len() == 0 { return 3 }
+    for p in mut points { p = divide3(sub3(p, origin), half) }
+    let tubes = shirt_pair(points, false)
+    if broad && tubes is .None { tubes = shirt_pair(points, true) }
+    let .Some(pair) = tubes else { return 3 }
+    if (pair[0].length - pair[1].length).abs() > 0.24 { return 3 }
+    let bottom = body[0].y
+    let top = bottom
+    for p in body {
+        if p.y < bottom { bottom = p.y }
+        if p.y > top { top = p.y }
+    }
+    let height = top - bottom
+    if height < 1e-8 { return 3 }
+    let length = 0.5 * (pair[0].length + pair[1].length)
+    let reach = height * 0.315 / length
+    let scale = reach.clamp(height * 0.24, height * (if hood { 0.35f64 } else { 0.29 }))
+    let span_scale = if (size.z < half * 0.52 && !hood) || extended {
+        scale.max(reach)
+    } else { scale }
+    let hem = (origin.y - source.lo.y) / half
+    let short = 0.0f64
+    if broad && size.z > half * 0.78 {
+        let rib = 0.0f64
+        for p in points {
+            if p.y >= -0.88 * hem && p.y < -0.64 * hem { rib = rib.max(p.x.abs()) }
+        }
+        short = pattern_ramp(0.48, 0.61, rib) * pattern_ramp(0.96, 0.74, rib)
+    }
+    for i in 0..2u64 {
+        let t = pair[i]
+        let root = joints[3 * i]
+        let elbow = joints[3 * i + 1]
+        let .Some(a) = pattern_arm(t.shoulder, t.direction, t.length, t.bow, root, elbow,
+            joints[3 * i + 2], span_scale, height, source.cuff, false) else { return 3 }
+        a.span = pattern_mix(a.span, scale3(sub3(elbow, root), 0.64), short)
+        arms[i] = a
+    }
+    if broad {
+        let span = joints[0].x + joints[3].x
+        let width = pair[0].shoulder.x + pair[1].shoulder.x + 0.06
+        let fitted = (span / width).clamp(scale * 0.70, scale) * (1.0 - 0.21 * short)
+        scale = limit_hem(fitted, span / height, short, hem, height * (source.high - source.low))
+    }
+    let roots = scale3(add3(joints[0], joints[3]), 0.5)
+    let z = (pair[0].shoulder.z + pair[1].shoulder.z) * 0.5
+    let high = bottom + height * (source.high - 0.012)
+    if !hood && source.high == 0.852 && source.low_neck != 0 {
+        if neckline_drop(points, z, depth, hem) is .Some(drop) {
+            high = (roots.y + drop * scale).clamp(high - 0.04 * height, high)
+        }
+    }
+    let pivot = point3(0.0, high, roots.z - z * scale)
+    let extend = high - hem * scale - (bottom + source.low * height)
+    let pull = if broad { 0.42f64 } else {
+        0.21 + 0.21 * pattern_ramp(1.16, 1.3, length) + 0.26 * pattern_ramp(1.32, 1.41, length)
+    }
+    if !finite3(pivot) || !scale.is_finite() || !extend.is_finite() { return 0 }
+    fit = ShirtFit { pivot, scale, pull, extend, hem, bottom, height }
+    pattern_progress(mut page, n, width, 1)
+}
+
+/// Continuous underarm blend keeps adjacent sleeve and torso triangles short.
+priv fn shirt_map(
+    source: ShirtSource, fit: ShirtFit, arms: [PatternArm], mut points: [Position],
+) -> u32 {
+    if arms.len() != 2 || !(fit.height > 0.0) { return 0 }
+    let h = fit.height
+    for p in mut points {
+        let sign = if p.x > 0.0 { 1.0f64 } else { -1.0 }
+        let a = arms[if sign > 0.0 { 1u64 } else { 0 }]
+        let q = mirrored(p)
+        let core = add3(fit.pivot, scale3(q, fit.scale))
+        if source.grade == 2 {
+            core.y -= fit.extend.clamp(0.0, 0.06 * h) * pattern_ramp(-0.54, -fit.hem.min(1.40), q.y)
+        }
+        core.x *= 1.0 + 0.08 * pattern_ramp(-0.65, -1.05, q.y)
+        let diagonal = source.slope * (core.y - fit.bottom - 0.706 * h) *
+            pattern_ramp(0.106, 0.036, core.x / h) * pattern_ramp(-0.02, 0.035, (core.z - fit.pivot.z) / h)
+        core.x += sign * diagonal
+        let d = sub3(q, a.shoulder)
+        let inner = d.y * a.direction.x - d.x * a.direction.y
+        let mix = pattern_ramp(0.36, 0.64, q.x) * pattern_ramp(-0.46, -0.24, inner)
+        p = pattern_mix(core, map_sleeve(a, q, fit.scale), mix)
+        p.x *= sign
+        if !finite3(p) { return 0 }
+    }
+    1
+}
+
+// A measurement is followed by cancellable projections. The request names
+// the only pending range. After a successful call next confirms the prefix
+// already written and end requests the storage needed for the next page.
+@repr(C) @derive(Copy)
+pub struct PatternPage {
+    pub next: u64 = 0
+    pub end: u64 = 0
+}
+
+priv fn pattern_window(page: PatternPage, count: u64, width: u64) -> bool {
+    if page.end == 0 { return page.next == 0 }
+    page.next < count && page.next % width == 0 &&
+        page.end == page.next + std.num.min(width, count - page.next)
+}
+
+priv fn pattern_progress(mut page: PatternPage, count: u64, width: u64, status: u32) -> u32 {
+    if status != 1 { return status }
+    page.next = page.end
+    if page.next == count { return 1 }
+    page.end += std.num.min(width, count - page.next)
+    4
+}

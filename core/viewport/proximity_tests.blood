@@ -1,0 +1,72 @@
+namespace ad_core
+
+priv fn vacant_voxel() -> DistanceVoxel {
+    DistanceVoxel { point: [0.0f32;3], normal: [0.0f32;3], distance2: std.f32.INFINITY }
+}
+
+test "distance sweep retains the signed closest point in both directions" {
+    let g = DistanceGrid { origin: point3(-0.02,0.0,0.0), pitch: 0.01, size: [5,1,1] }
+    let data = [vacant_voxel();5]
+    data[2] = DistanceVoxel { point: [0.0f32;3],normal: [1.0,0.0,0.0], distance2: 0.0 }
+    assert distance_sweep(g,0,0,mut data) == 1
+    assert !data[0].distance2.is_finite() && data[4].distance2.is_finite()
+    assert distance_sweep(g,0,1,mut data) == 1
+    let out = [0u8;33]
+    assert distance_encode(g,data,mut out) == 1
+    assert word(out,16) == 5 && word(out,20) == 1 && word(out,24) == 1
+    assert out[28] == 88 && out[29] == 108 && out[30] == 128 && out[31] == 148 && out[32] == 168
+    assert distance_sweep(g,1,0,mut data) == 0
+    assert distance_encode(g,data,mut out[..32]) == 0
+}
+
+test "distance seed checks the voxel budget before writing and orients to corner normals" {
+    let g = DistanceGrid { origin: panel_zero(), pitch: 0.01, size: [2,2,2] }
+    let points = [panel_zero(),point3(0.01,0.0,0.0),point3(0.0,0.01,0.0)]
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 }]
+    let data = [vacant_voxel();8]
+    let corners = [SizeCorner { frame: [0.0,0.0,-1.0,0.0,0.0,0.0,1.0], uv: [0.0f32;8] };3]
+    assert distance_seed(g,points,faces,corners,7,mut data) == 1
+    for v in data { assert !v.distance2.is_finite() }
+    assert distance_seed(g,points,faces,corners,8,mut data) == 2
+    assert data[0].distance2 == 0.0 && data[0].normal[2] == -1.0
+    assert distance_seed(g,points[..2],faces,corners,8,mut data) == 0
+    assert distance_seed(g,points,faces,corners[..2],8,mut data) == 0
+}
+
+test "distance grid adapts the pitch to a bounded binary32 texture" {
+    let zero = panel_zero()
+    assert distance_grid([zero, point3(0.0099, 0.0, 0.0)]) is .None
+    assert distance_grid([zero, point3(1e42, 0.0, 0.0)]) is .None
+    let .Some(small) = distance_grid([zero, point3(0.01, 0.0, 0.0)]) else { assert false; return }
+    assert small.pitch == 0.007 && small.size[0] == 26 && small.size[1] == 24
+    let .Some(big) = distance_grid([zero, point3(2.5, 2.5, 2.5)]) else { assert false; return }
+    assert big.pitch > 2.5 / 224.0
+    assert valid_grid(big, big.size[0].to_u64() * big.size[1].to_u64() * big.size[2].to_u64())
+}
+
+test "distance texture resumes between directions and rejects a short destination" {
+    let points = [panel_zero(), point3(0.01, 0.0, 0.0), point3(0.0, 0.01, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [SizeCorner { frame: [0.0,0.0,1.0,0.0,0.0,0.0,1.0], uv: [0.0f32;8] };3]
+    let grid = DistanceGrid { origin: panel_zero(), pitch: 0.01, size: [2,1,1] }
+    let state = DistanceWork { grid, remaining: 0, cursor: 0 }
+    let data = [vacant_voxel(); 2]
+    let out = [0u8; 30]
+    assert distance_texture(points, faces, corners[..2], mut state, mut data[..0], mut out[..0]) == 5
+    assert distance_texture(points, faces, corners, mut state, mut data[..0], mut out[..0]) == 2
+    assert state.remaining == 30000000 && state.cursor == 1
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..0]) == 0
+    state.grid = grid
+    state.remaining = 1
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..0]) == 6
+    assert state.cursor == 1 && state.remaining == 1
+    state.remaining = 2
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..0]) == 3
+    assert state.cursor == 2 && state.remaining == 0
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..0]) == 3
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..0]) == 4
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out[..29]) == 0
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out) == 1
+    assert word(out,16) == 2 && out[28] == 128 && out[29] == 128
+    assert distance_texture(points, faces, corners, mut state, mut data, mut out) == 0
+}

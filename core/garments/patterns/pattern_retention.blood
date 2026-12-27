@@ -1,0 +1,148 @@
+namespace ad_core
+
+// A partial scan is local to one optional fit. The host checks cancellation
+// between batches and discards all pending values on a failed call.
+@export("ad_retention_bounds")
+pub fn retention_bounds(points: [Position], mut box: Bounds) -> u32 {
+    extend_bounds(points, mut box)
+}
+
+priv fn extend_bounds(points: [Position], mut box: Bounds) -> u32 {
+    for p in points {
+        // Fall back to the full check when large finite values overflow the sum.
+        if !(p.x + p.y + p.z).is_finite() && !finite3(p) { return 0 }
+        box.low = low3(box.low, p)
+        box.high = high3(box.high, p)
+    }
+    1
+}
+
+@repr(C)
+pub struct VestEdges {
+    pub opening: [[f64; 12]; 2]
+    pub neck: [f64; 2]
+}
+
+// Thick, sideways vests have an empty core along Z. Two adjacent rows
+// must be clear on both sides, with cloth by the shoulder and the waist.
+// Status 3 excludes a vest even if later batches reveal more openings.
+@export("ad_retention_vest")
+pub fn retention_vest(
+    box: Bounds, points: [Position], mut edges: VestEdges, mut axis: PatternBasis,
+) -> u32 {
+    let size = sub3(box.high, box.low)
+    let mid = scale3(add3(box.low, box.high), 0.5)
+    if !finite3(size) || !finite3(mid) || size.x.min(size.y).min(size.z) < 0.0 { return 0 }
+    if size.x.min(size.y).min(size.z) == 0.0 || size.z < size.x.max(size.y) * 1.08 ||
+        size.y < size.x * 0.62 || size.y > size.x * 1.12 || size.x < size.z * 0.44 { return 3 }
+    for p in points {
+        let q = hood_local(p, mid, size)
+        if !finite3(q) { return 0 }
+        if q.x * q.x + q.y * q.y < 0.09 * 0.09 { return 3 }
+        let row = ((q.z + 0.5) * 12.0).clamp(0.0, 11.0).to_u64()
+        let side = if q.x > 0.0 { 1u64 } else { 0 }
+        edges.opening[side][row] = edges.opening[side][row].min(q.y.abs())
+        if q.x.abs() < 0.10 && q.y.abs() >= 0.18 {
+            let front = if q.y > 0.0 { 1u64 } else { 0 }
+            edges.neck[front] = edges.neck[front].min(q.z)
+        }
+    }
+    for side in 0..2u64 {
+        if edges.opening[side][0].min(edges.opening[side][1]) >= 0.08 { return 2 }
+        let cloth = 0u32
+        for row in 7..11u64 {
+            if edges.opening[side][row] < 0.08 { cloth += 1 }
+        }
+        if cloth < 3 { return 2 }
+    }
+    let previous = false
+    for i in 1..6u64 {
+        let left = edges.opening[0][i]
+        let right = edges.opening[1][i]
+        let clear = left >= 0.10 && left < 0.5 && right >= 0.10 && right < 0.5
+        if previous && clear {
+            // The neckline dips farther at the front. Flip both horizontal
+            // axes together to preserve the winding of the source triangles.
+            let sign = if edges.neck[0] > edges.neck[1] + 0.045 { -1.0 } else { 1.0 }
+            axis = PatternBasis {
+                x: scale3(head_axis(0), sign), y: scale3(head_axis(2), sign), z: negative_axis(1),
+            }
+            return 1
+        }
+        previous = clear
+    }
+    2
+}
+
+@repr(C)
+@derive(Copy)
+pub struct CuffExtents {
+    pub low: [f64; 4]
+    pub high: [f64; 4]
+}
+
+// A flared hem or broad neckline cannot qualify as long sleeves. Compare
+// the upper and outer bands on each side in the same oriented frame.
+priv fn retention_cuffs(
+    box: Bounds, up: PatternBasis, points: [Position], mut bands: CuffExtents,
+) -> u32 {
+    let size = sub3(box.high, box.low)
+    let span = pattern_rotate(up, size)
+    let mid = pattern_rotate(up, scale3(add3(box.low, box.high), 0.5))
+    if !finite3(span) || !finite3(mid) || size.x.min(size.y).min(size.z) < 0.0 { return 0 }
+    let width = span.x.abs()
+    if width < 1e-8 || span.z.abs() > 0.46 * width ||
+        span.y.abs() > width || span.y.abs() < 0.24 * width { return 3 }
+    for p in points {
+        let q = divide3(sub3(pattern_rotate(up, p), mid), width)
+        if !finite3(q) { return 0 }
+        let x = q.x.abs()
+        if (x >= 0.25 && x < 0.32) || x > 0.415 {
+            let side = if q.x > 0.0 { 2u64 } else { 0 }
+            let i = if x > 0.415 { side + 1 } else { side }
+            bands.low[i] = bands.low[i].min(q.y)
+            bands.high[i] = bands.high[i].max(q.y)
+        }
+    }
+    for i in [0u64, 2] {
+        let lo = bands.low[i]
+        let hi = bands.high[i]
+        let tip = bands.low[i + 1]
+        let cap = bands.high[i + 1]
+        if !(hi > lo && cap - tip > 0.042 && hi - cap > 0.055 && lo + hi - tip - cap > 0.09) {
+            return 2
+        }
+    }
+    1
+}
+
+// Keep one source radius through the chest. Treating a narrow bow as a
+// full section would move one of its tails through the stomach.
+priv fn chest_point(q: Position, y: f64, target: PatternOval, radius: DressAxis, close: bool) -> Position {
+    let width = if close { target.radius.x.min(0.074) + 0.003 } else { target.radius.x.min(0.083) + 0.008 }
+    let depth = if close { target.radius.z.max(0.05) + 0.008 } else { target.radius.z.max(0.052) + 0.012 }
+    point3(target.mid.x + q.x * width / radius.x, y, target.mid.z + q.z * depth / radius.z)
+}
+
+@export("ad_retention_chest")
+pub fn retention_chest(
+    range: SkirtRange, box: Bounds, trunk: [PatternOval], close: u32,
+    points: [Position], mut output: [Position],
+) -> u32 {
+    if !valid_dress(range.source) || !valid_dress(range.body) || close > 1 ||
+        trunk.len() != 121 || output.len() != points.len() { return 0 }
+    let a = divide3(sub3(box.low, range.source.origin), range.source.height)
+    let b = divide3(sub3(box.high, range.source.origin), range.source.height)
+    if !finite3(a) || !finite3(b) || a.x > b.x || a.y > b.y || a.z > b.z { return 0 }
+    let radius = dress_axis(a.x.abs().max(b.x.abs()).max(0.06), a.z.abs().max(b.z.abs()).max(0.06))
+    for i in 0..points.len() {
+        let q = divide3(sub3(points[i], range.source.origin), range.source.height)
+        let y = range.low + q.y * (range.high - range.low)
+        if !finite3(q) || !y.is_finite() { return 0 }
+        let target = pattern_oval(trunk, y.min(0.798))
+        let v = chest_point(q, y, target, radius, close == 1)
+        output[i] = add3(range.body.origin, scale3(v, range.body.height))
+        if !finite3(output[i]) { return 0 }
+    }
+    1
+}

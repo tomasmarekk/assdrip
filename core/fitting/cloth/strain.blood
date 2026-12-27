@@ -1,0 +1,340 @@
+namespace ad_core
+
+// Seam handles are labelled by their first exact source position. Keep the
+// input winding and visit each face's three edges in order on every sweep.
+@repr(C) @derive(Copy)
+pub struct StrainEdge {
+    pub a: u32
+    pub b: u32
+    pub limit: f64
+}
+
+@repr(C)
+pub struct StrainBuild {
+    pub face: u64
+    pub count: u64
+    pub x: u64
+    pub xy: u64
+    pub stage: u64
+    pub graded: u64
+    pub scales: [f64; 3]
+    pub excessive: u64
+}
+
+priv fn dominant_axis(p: Position) -> u64 {
+    let x = p.x.abs()
+    let y = p.y.abs()
+    let z = p.z.abs()
+    if z > x && z > y { return 2 }
+    if y > x { 1 } else { 0 }
+}
+
+// Keep the ratios in three contiguous runs [x | y | z]. A new x value
+// displaces the first y and z, a new y displaces only the first z.
+// The output edges themselves must remain in their exact source order.
+priv fn collect_strain(
+    source: [Position], points: [Position], seam: [u64], faces: [Triangle],
+    mut edges: [StrainEdge], mut ratios: [f64], mut state: StrainBuild,
+) -> bool {
+    let count = state.count
+    let x = state.x
+    let xy = state.xy
+    if faces.len() > (edges.len() - count) / 3 { return false }
+    for f in faces {
+        if f.a.to_u64() >= seam.len() || f.b.to_u64() >= seam.len() || f.c.to_u64() >= seam.len() {
+            return false
+        }
+        let ids = [seam[f.a.to_u64()], seam[f.b.to_u64()], seam[f.c.to_u64()], seam[f.a.to_u64()]]
+        for k in 0..3u64 {
+            let a = ids[k]
+            let b = ids[k + 1]
+            if a >= source.len() || b >= source.len() { return false }
+            let edge = sub3(source[a], source[b])
+            let length = dot3(edge, edge).sqrt()
+            if length <= 1e-12 { continue }
+            let moved = sub3(points[a], points[b])
+            let ratio = dot3(moved, moved).sqrt() / length
+            if !ratio.is_finite() { return false }
+            edges[count] = StrainEdge { a: a.to_u32(), b: b.to_u32(), limit: length }
+            let axis = dominant_axis(edge)
+            let at = count
+            if axis < 2 {
+                ratios[at] = ratios[xy]
+                at = xy
+                xy += 1
+                if axis == 0 {
+                    ratios[at] = ratios[x]
+                    at = x
+                    x += 1
+                }
+            }
+            ratios[at] = ratio
+            count += 1
+        }
+    }
+    state.count = count
+    state.x = x
+    state.xy = xy
+    true
+}
+
+priv fn excessive_strain(a: Position, b: Position, limit: f64) -> bool {
+    let span = sub3(b, a)
+    let threshold = 1.2 * limit
+    dot3(span, span) > threshold * threshold
+}
+
+priv fn grade_edges(
+    source: [Position], points: [Position], slack: f64, mut edges: [StrainEdge], mut state: StrainBuild,
+) -> u32 {
+    if points.len() != source.len() { return 0 }
+    for scale in state.scales {
+        if !scale.is_finite() || scale <= 0.0 { return 0 }
+    }
+    for edge in mut edges {
+        let a = edge.a.to_u64()
+        let b = edge.b.to_u64()
+        if a >= source.len() || b >= source.len() { return 0 }
+        let axis = dominant_axis(sub3(source[a], source[b]))
+        edge.limit = edge.limit * state.scales[axis] * 1.65 + slack
+        // The first severe edge triggers a final relaxation. Later pages
+        // still need grading, but no longer need to read the fitted pose.
+        if state.excessive == 0 && excessive_strain(points[a], points[b], edge.limit) {
+            state.excessive = 1
+        }
+    }
+    1
+}
+
+/// Return 2 between face batches, median selections and grading batches,
+/// 1 on completion or 0 on invalid input. No partial links are published.
+@export("ad_strain_build")
+pub fn strain_build(
+    source: [Position], points: [Position], seam: [u64], faces: [Triangle],
+    slack: f64, mut edges: [StrainEdge], mut ratios: [f64], mut state: StrainBuild,
+) -> u32 {
+    if source.len() != points.len() || seam.len() != points.len() ||
+        points.len() > 0xffffffff || faces.len() > 0xffffffff || !slack.is_finite() || slack < 0.0 ||
+        ratios.len() != edges.len() || state.face > faces.len() || state.x > state.xy ||
+        state.xy > state.count || state.count > edges.len() || state.count > state.face * 3 ||
+        state.stage > 4 || state.graded > state.count || state.excessive > 1 { return 0 }
+    if state.face < faces.len() {
+        let end = std.num.min(faces.len(), state.face + 2048)
+        if state.stage != 0 || state.graded != 0 ||
+            !collect_strain(source, points, seam, faces[state.face..end], mut edges, mut ratios, mut state) {
+            return 0
+        }
+        state.face = end
+        return 2
+    }
+    if state.count == 0 { return 1 }
+    // A single spike touching half the edges cannot determine the scale.
+    // Take the lower median of each well-supported axis before reusing the
+    // same storage for the lower median across all edges.
+    if state.stage < 3 {
+        let axis = state.stage
+        let ends = [0u64, state.x, state.xy, state.count]
+        let lo = ends[axis]
+        let hi = ends[axis + 1]
+        state.scales[axis] = if hi - lo < 16 { 0.0f64 }
+            else { ratio_at(mut ratios[lo..hi], (hi - lo - 1) / 2) }
+        state.stage += 1
+        return 2
+    }
+    if state.stage == 3 {
+        let common = ratio_at(mut ratios[0..state.count], (state.count - 1) / 2)
+        if !common.is_finite() { return 0 }
+        if common <= 0.0 {
+            state.count = 0
+            return 1
+        }
+        for axis in 0..3u64 {
+            state.scales[axis] = common.max(state.scales[axis])
+        }
+        state.stage = 4
+        return 2
+    }
+    let start = state.graded
+    let end = std.num.min(state.count, start + 8192)
+    if grade_edges(source, points, slack, mut edges[start..end], mut state) == 0 { return 0 }
+    state.graded = end
+    if end == state.count { 1 } else { 2 }
+}
+
+/// Restore one-sided stretch constraints in place. The second edge sees
+/// the first correction, even across a batch boundary. Negative means failure.
+priv fn strain_sweep(edges: [StrainEdge], mut points: [Position]) -> f64 {
+    let maximum: f64 = 0.0
+    for edge in edges {
+        let a = edge.a.to_u64()
+        let b = edge.b.to_u64()
+        if a >= points.len() || b >= points.len() || edge.limit <= 0.0 { return -1.0 }
+        let span = sub3(points[b], points[a])
+        let squared = dot3(span, span)
+        if squared > edge.limit * edge.limit {
+            let length = squared.sqrt()
+            let excess = length - edge.limit
+            if excess > maximum { maximum = excess }
+            let delta = scale3(span, excess * 0.5 / length)
+            points[a] = add3(points[a], delta)
+            points[b] = sub3(points[b], delta)
+        }
+    }
+    maximum
+}
+
+/// Compare the sum of squared relative excess in source order.
+priv fn strain_cost(edges: [StrainEdge], points: [Position]) -> f64 {
+    let result: f64 = 0.0
+    for edge in edges {
+        let a = edge.a.to_u64()
+        let b = edge.b.to_u64()
+        if a >= points.len() || b >= points.len() || edge.limit <= 0.0 { return -1.0 }
+        let span = sub3(points[b], points[a])
+        let squared = dot3(span, span)
+        let ratio = squared.sqrt() / edge.limit - 1.0
+        if ratio > 0.0 { result += ratio * ratio }
+    }
+    result
+}
+
+@repr(C) @derive(Copy)
+pub struct StrainSweep {
+    pub passes: u64
+    pub round: u64
+    pub first: u64
+    pub changed: u32
+    pub share: u32
+}
+
+// Edge constraints use one degree of freedom per UV seam. Later faces
+// must see only the completed sweep, never a partially propagated pose.
+priv fn follow_strain(seam: [u64], base: [Position], mut trial: [Position]) -> bool {
+    for i in 0..seam.len() {
+        let j = seam[i]
+        if j >= trial.len() { return false }
+        if i == j && base.len() != 0 {
+            trial[i] = add3(base[i], panel_clamp(sub3(trial[i], base[i]), 0.0, 0.012))
+        } else {
+            trial[i] = trial[j]
+        }
+    }
+    true
+}
+
+/// Drive an entire constraint pass. Check cancellation before populated
+/// edge and triangle pages, including every new area repair round.
+@export("ad_strain_sweep")
+pub fn strain_constraints(
+    edges: [StrainEdge], source: [Position], faces: [Triangle], seam: [u64],
+    mut trial: [Position], passes: u64, share: u32, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    solve_constraints(edges, source, faces, seam, mut trial, passes, share) { _ => stopped(stop) }
+}
+
+priv fn solve_constraints(
+    edges: [StrainEdge], source: [Position], faces: [Triangle], seam: [u64],
+    mut trial: [Position], passes: u64, share: u32, cancelled: u64 -> bool,
+) -> u32 {
+    let state = StrainSweep { passes, round: 0, first: 0, changed: 0, share }
+    loop {
+        if (if state.passes > 0 { edges.len() } else { faces.len() }) != 0 && cancelled(state.first) {
+            return 6
+        }
+        let prior = state
+        let status = constrain_strain(edges, source, faces, seam, mut trial, mut state)
+        if status != 2 { return status }
+        if state.passes == prior.passes && state.round == prior.round && state.first <= prior.first {
+            return 0
+        }
+    }
+}
+
+/// Yield at each edge or triangle batch. Registration relaxes the links
+/// before repairing area, while a pressure patch bounds the displacement
+/// across each face and clamps the seam handles once at convergence.
+pub fn constrain_strain(
+    edges: [StrainEdge], source: [Position], faces: [Triangle], seam: [u64],
+    mut trial: [Position], mut state: StrainSweep,
+) -> u32 {
+    let patch = state.share == 1
+    let rounds = if patch { 8u64 } else { 3u64 }
+    if seam.len() != trial.len() || state.changed > 1 || state.share > 1 || state.round >= rounds ||
+        ((patch || faces.len() != 0) && source.len() != trial.len()) { return 0 }
+    if state.passes > 0 {
+        if patch || state.round != 0 || state.first > edges.len() { return 0 }
+        let end = std.num.min(edges.len(), state.first + 8192)
+        let peak = strain_sweep(edges[state.first..end], mut trial)
+        if peak < 0.0 || !peak.is_finite() { return 0 }
+        if peak >= 0.00005 { state.changed = 1 }
+        state.first = end
+        if end < edges.len() { return 2 }
+        state.first = 0
+        state.passes = if state.changed == 0 { 0 } else { state.passes - 1 }
+        state.changed = 0
+        if state.passes > 0 { return 2 }
+        if !follow_strain(seam, [], mut trial) { return 0 }
+        return if faces.len() == 0 { 1 } else { 2 }
+    }
+    if state.first > faces.len() { return 0 }
+    let width = if patch { 2048u64 } else { 4096u64 }
+    let end = std.num.min(faces.len(), state.first + width)
+    let batch = faces[state.first..end]
+    let status = if patch { strain_share(source, batch, seam, mut trial) }
+        else { strain_area(source, batch, seam, mut trial) }
+    if status == 0 { return 0 }
+    if status == 2 { state.changed = 1 }
+    state.first = end
+    if end < faces.len() { return 2 }
+    if state.changed != 0 {
+        if !patch && !follow_strain(seam, [], mut trial) { return 0 }
+        state.first = 0
+        state.round += 1
+        state.changed = 0
+        if state.round < rounds { return 2 }
+    }
+    if patch && !follow_strain(seam, source, mut trial) { return 0 }
+    1
+}
+
+/// Keep all previously frozen seam handles on subsequent attempts. Only a
+/// proposal free of new crossings can compete on elastic energy. Equal
+/// energies retain the original pose. A malformed trial is never published.
+@export("ad_strain_accept")
+pub fn strain_accept(
+    edges: [StrainEdge], faces: [Triangle], seam: [u64], existing: [u8], hits: [u32],
+    mut base: [Position], mut trial: [Position], mut locked: [u8], attempt: u32,
+) -> u32 {
+    if seam.len() != base.len() || trial.len() != base.len() || locked.len() != base.len() ||
+        existing.len() != faces.len() || attempt >= 6 { return 0 }
+    let blocked = false
+    for hit in hits {
+        let i = hit.to_u64()
+        if i >= faces.len() || existing[i] > 1 { return 0 }
+        if existing[i] == 1 { continue }
+        blocked = true
+        let f = faces[i]
+        for v in [f.a, f.b, f.c] {
+            let at = v.to_u64()
+            if at >= seam.len() || seam[at] >= locked.len() { return 0 }
+            locked[seam[at]] = 1
+        }
+    }
+    if blocked {
+        if attempt == 5 { return 1 }
+        for i in 0..seam.len() {
+            let j = seam[i]
+            if j >= locked.len() || locked[j] > 1 { return 0 }
+            if locked[j] == 1 { trial[i] = base[i] }
+        }
+        return 2
+    }
+    let next = strain_cost(edges, trial)
+    if next < 0.0 || !next.is_finite() { return 0 }
+    let previous = strain_cost(edges, base)
+    if previous < 0.0 || !previous.is_finite() { return 0 }
+    if next < previous {
+        for i in 0..base.len() { base[i] = trial[i] }
+    }
+    1
+}

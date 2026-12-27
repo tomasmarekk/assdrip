@@ -1,0 +1,776 @@
+namespace ad_core
+
+// The open dress is a continuous surface in metres. A radial support lattice
+// shares the displacement of coincident points without welding their seams.
+priv const DRESS_SIDES: u64 = 48
+priv const DRESS_RINGS: u64 = 160
+priv const DRESS_CELLS: u64 = 7728
+priv const DRESS_TAU: f64 = 6.283185307179586
+
+// Keep the Windows desktop's existing UCRT rounding. A one-ulp change to
+// an angular coordinate can change the later iterative contact solve.
+priv extern service DressMath {
+    fn acos(x: f64) -> f64 = "acos"
+    fn atan2(y: f64, x: f64) -> f64 = "atan2"
+    fn sin(x: f64) -> f64 = "sin"
+    fn cos(x: f64) -> f64 = "cos"
+    fn exp(x: f64) -> f64 = "exp"
+    fn hypot(x: f64, y: f64) -> f64 = "_hypot"
+}
+
+@repr(C) @derive(Copy)
+pub struct DressBody {
+    pub origin: Position
+    pub height: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct DressAxis {
+    pub x: f64
+    pub z: f64
+}
+
+@repr(C)
+pub struct DressPlan {
+    pub body: DressBody
+    pub center: DressAxis
+    pub collar: DressAxis
+    pub bottom: f64
+    pub highest: f64
+    pub height: f64
+    pub top: f64
+    pub scale: f64
+    pub length: f64
+    pub gap: f64
+    pub hem: f64
+    pub align: u32
+    pub narrow: u32
+    pub halter: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct DressVertex {
+    pub row: f64
+    pub col: f64
+    pub depth: f64
+    pub offset: DressAxis
+    pub y: f64
+    pub fraction: f64
+}
+
+priv fn dress_axis(x: f64, z: f64) -> DressAxis { DressAxis { x, z } }
+
+priv fn dress_dot(a: DressAxis, b: DressAxis) -> f64 {
+    a.x * b.x + a.z * b.z
+}
+
+priv fn dress_mix(a: f64, b: f64, t: f64) -> f64 { a * (1.0 - t) + b * t }
+
+priv fn dress_ease(value: f64) -> f64 {
+    let t = value.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn dress_bounds(points: [Position]) -> (Position, Position) {
+    let lo = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let hi = scale3(lo, -1.0)
+    for p in points {
+        lo = low3(lo, p)
+        hi = high3(hi, p)
+    }
+    (lo, hi)
+}
+
+priv fn valid_dress(body: DressBody) -> bool {
+    body.height.is_finite() && body.height > 0.0 && finite3(body.origin)
+}
+
+priv fn dress_limb(name: [u8]) -> bool {
+    for token in ["arm", "hand", "thumb", "pinky", "index", "middle", "ring_", "finger", "wrist"] {
+        if std.bytes.find(name, 0, name.len(), token) != name.len() { return true }
+    }
+    false
+}
+
+// A missing pelvis is only an error when the user asks for panel weights.
+// A preview and a resize still have a valid surface without that joint.
+@repr(C) @derive(Copy)
+pub struct DressRig {
+    pub side: f64
+    pub pelvis: u32
+    pub left: u32
+    pub right: u32
+    pub limit: u32
+}
+
+@repr(C)
+pub struct DressGuides {
+    pub waist_z: f64 = 0.0
+    pub chest_z: f64 = 0.0
+    pub calf: f64 = 0.0
+    pub arms: [Position; 6] = [panel_zero(); 6]
+    pub paired: u32 = 0
+}
+
+@repr(C)
+pub struct DressEnvelope {
+    pub body: DressBody
+    pub rig: DressRig
+    pub guides: DressGuides
+    pub next: u64
+}
+
+priv const DRESS_MISSING: u32 = 0xffffffff
+
+/// Match the first exact ASCII bone names in the same scan that marks the
+/// arm fragments. A single thigh cannot define a left/right coordinate.
+priv fn dress_profile(
+    points: [Position], offsets: [u32], skin: [Influence], names: [u8], fields: [u32],
+    joints: [Position], limit: u64, mut scan: DressEnvelope, mut torso: [u8],
+) -> u32 {
+    if !proof_table(names, fields) || fields.len() - 1 != joints.len() ||
+        joints.len() > DRESS_MISSING.to_u64() { return 0 }
+    let lower: Vec<u8> = Vec.with_capacity(names.len())
+    for b in names { lower.push(std.text.ascii_lower(b)) }
+    let limbs: Vec<u8> = Vec.with_capacity(joints.len())
+    let pelvis = DRESS_MISSING
+    let left = DRESS_MISSING
+    let right = DRESS_MISSING
+    // Negative garment X maps to the wearer's right arm. Unlike the leg
+    // lookup, these six names are case-sensitive.
+    let keys = ["upperarm_r", "lowerarm_r", "hand_r", "upperarm_l", "lowerarm_l", "hand_l"]
+    let found = [false; 6]
+    let count = 0u32
+    scan.guides = DressGuides {}
+    for i in 0..joints.len() {
+        let name = offset_field(lower, fields, i)
+        limbs.push(layer_flag(dress_limb(name)))
+        if count < 6 {
+            let raw = offset_field(names, fields, i)
+            for k in 0..6u64 {
+                if !found[k] && std.bytes.eq(raw, keys[k]) {
+                    found[k] = true
+                    count += 1
+                    scan.guides.arms[k] = joints[i]
+                    break
+                }
+            }
+        }
+        if pelvis == DRESS_MISSING && std.bytes.eq(name, "pelvis") { pelvis = i.to_u32() }
+        if left == DRESS_MISSING && std.bytes.eq(name, "thigh_l") { left = i.to_u32() }
+        if right == DRESS_MISSING && std.bytes.eq(name, "thigh_r") { right = i.to_u32() }
+    }
+    if count == 6 { scan.guides.paired = 1 }
+    let side = 0.0f64
+    if left != DRESS_MISSING && right != DRESS_MISSING {
+        side = if joints[left.to_u64()].x > joints[right.to_u64()].x { 1.0 } else { -1.0 }
+    } else {
+        left = 0
+        right = 0
+    }
+    scan.rig = DressRig { side, pelvis, left, right, limit: std.num.min(limit, 8u64).to_u32() }
+    dress_body(points, offsets, skin, limbs, mut scan.body, mut torso)
+}
+
+/// Tag torso vertices using the original single-precision limb weight sum.
+/// A missing skin row contributes zero, as for a body without arm influences.
+priv fn dress_body(
+    points: [Position], offsets: [u32], skin: [Influence], limbs: [u8],
+    mut body: DressBody, mut torso: [u8],
+) -> u32 {
+    if torso.len() != points.len() { return 0 }
+    let (lo, hi) = dress_bounds(points)
+    let height = hi.y - lo.y
+    if !(height >= 0.5 && height <= 3.0) { return 2 }
+    let center = (hi.x + lo.x) * 0.5
+    body = DressBody { origin: point3(center, lo.y, 0.0), height }
+    for i in 0..points.len() {
+        let p = points[i]
+        if !finite3(p) { return 0 }
+        let t = (p.y - lo.y) / height
+        let width = if t > 0.79 { 0.124f64 } else if t > 0.69 { 0.089 } else { 0.155 }
+        let arm = 0.0f32
+        if i + 1 < offsets.len() {
+            let a = offsets[i].to_u64()
+            let b = offsets[i + 1].to_u64()
+            if a <= b && b <= skin.len() {
+                for w in skin[a..b] {
+                    if w.bone.to_u64() >= limbs.len() { return 0 }
+                    if limbs[w.bone.to_u64()] != 0 { arm += w.weight }
+                }
+            }
+        }
+        torso[i] = if (p.x - center).abs() < width * height && (arm < 0.4 || t > 0.79) &&
+            t < 0.868 { 1 } else { 0 }
+    }
+    1
+}
+
+// The original x64 support update retains the later value on a tie,
+// including signed zeros. Each row is initialized to negative infinity.
+@inline(always)
+priv fn dress_support(previous: f64, value: f64) -> f64 {
+    if value >= previous { value } else { previous }
+}
+
+// One row of original values suffices to widen the current one. Keep
+// the previous, current, next order even when two supports are equal.
+priv fn widen_dress(mut support: [f64]) {
+    let previous = [std.f64.NEG_INFINITY; 48]
+    for j in 0..DRESS_RINGS {
+        let start = j * DRESS_SIDES
+        for k in 0..DRESS_SIDES {
+            let at = start + k
+            let here = support[at]
+            let high = dress_support(previous[k], here)
+            support[at] = dress_support(high, support[at + DRESS_SIDES])
+            previous[k] = here
+        }
+    }
+    let start = DRESS_RINGS * DRESS_SIDES
+    for k in 0..DRESS_SIDES {
+        support[start + k] = dress_support(previous[k], support[start + k])
+    }
+}
+
+@inline(always)
+priv fn dress_row(axes: [DressAxis], x: f64, z: f64, mut row: [f64]) {
+    for j in 0..DRESS_SIDES {
+        let value = axes[j].x * x + axes[j].z * z
+        row[j] = dress_support(row[j], value)
+    }
+}
+
+/// Prepare the body before the first cancellation point. Each resume handles
+/// up to 1024 faces, then the final pass widens the support grid exactly once.
+/// A one-based face cursor distinguishes the first batch from initialization.
+@export("ad_dress_envelope")
+pub fn dress_scan(
+    points: [Position], offsets: [u32], skin: [Influence], names: [u8], fields: [u32],
+    joints: [Position], limit: u64, faces: [Triangle], mut scan: DressEnvelope,
+    mut torso: [u8], mut axes: [DressAxis], mut support: [f64],
+) -> u32 {
+    if axes.len() != DRESS_SIDES || support.len() != DRESS_CELLS ||
+        points.len() != torso.len() || faces.len() > 0xffffffff { return 0 }
+    if scan.next == 0 {
+        let result = dress_profile(points, offsets, skin, names, fields, joints, limit, mut scan, mut torso)
+        if result != 1 { return result }
+        provide { DressMath } {
+            for i in 0..DRESS_SIDES {
+                let t = DRESS_TAU * i.to_f64() / DRESS_SIDES.to_f64()
+                axes[i] = dress_axis(DressMath.cos(t), DressMath.sin(t))
+            }
+        }
+        for i in 0..DRESS_CELLS { support[i] = std.f64.NEG_INFINITY }
+        scan.next = 1
+        if faces.len() != 0 { return 3 }
+        dress_guides(scan.body, support, mut scan.guides)
+        return 1
+    }
+    let first = scan.next - 1
+    if first >= faces.len() || first % 1024 != 0 { return 0 }
+    let end = first + std.num.min(1024u64, faces.len() - first)
+    let last = end == faces.len()
+    let ok = dress_envelope(scan.body, axes, points, faces[first..end], torso,
+        if last { 1 } else { 0 }, mut support)
+    if ok != 1 { return 0 }
+    scan.next = end + 1
+    if !last { return 3 }
+    dress_guides(scan.body, support, mut scan.guides)
+    1
+}
+
+// Sample only the sections used by gown coverage and sleeve registration.
+// Keep the original addition followed by subtraction of the floor.
+priv fn dress_guides(body: DressBody, support: [f64], mut guides: DressGuides) {
+    let floor = body.origin.y
+    let waist = dress_section(body, floor + body.height * 0.63)
+    let chest = dress_section(body, floor + body.height * 0.73)
+    let calf = dress_section(body, floor + body.height * 0.21)
+    guides.waist_z = body.origin.z + dress_mid(waist, support)
+    guides.chest_z = body.origin.z + dress_mid(chest, support)
+    guides.calf = dress_distance(calf, support, 36)
+}
+
+priv fn dress_envelope(
+    body: DressBody, axes: [DressAxis], points: [Position], faces: [Triangle], torso: [u8],
+    last: u32, mut support: [f64],
+) -> u32 {
+    if !valid_dress(body) || axes.len() != DRESS_SIDES || support.len() != DRESS_CELLS ||
+        points.len() != torso.len() || last > 1 { return 0 }
+    for f in faces {
+        let ids = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        for id in ids {
+            if id >= points.len() { return 0 }
+        }
+        for k in 0..3u64 {
+            let a = ids[k]
+            let b = ids[(k + 1) % 3]
+            if torso[a] == 0 || torso[b] == 0 { continue }
+            let p = points[a]
+            let q = points[b]
+            let count = ((q.y - p.y).abs() / body.height * 160.0).ceil().max(1.0)
+            if !finite3(p) || !finite3(q) || !(count <= 161.0) { return 0 }
+            for step in 0..count.to_u64() {
+                let t = step.to_f64() / count
+                let y = dress_mix(p.y, q.y, t)
+                let row = ((y - body.origin.y) / body.height * 160.0).round().clamp(0.0, 160.0)
+                let at = row.to_u64() * DRESS_SIDES
+                let x = dress_mix(p.x, q.x, t) - body.origin.x
+                let z = dress_mix(p.z, q.z, t) - body.origin.z
+                dress_row(axes, x, z, mut support[at..at + DRESS_SIDES])
+            }
+        }
+    }
+    if last != 0 { widen_dress(mut support) }
+    1
+}
+
+@derive(Copy)
+priv struct DressSection {
+    priv start: u64
+    priv t: f64
+}
+
+priv fn dress_section(body: DressBody, y: f64) -> DressSection {
+    let t = ((y - body.origin.y) / body.height * 160.0).clamp(0.0, 159.0)
+    DressSection { start: t.to_u64() * DRESS_SIDES, t: t.fract() }
+}
+
+priv fn dress_distance(s: DressSection, support: [f64], i: u64) -> f64 {
+    let at = s.start + i
+    dress_mix(support[at], support[at + DRESS_SIDES], s.t)
+}
+
+priv fn dress_mid(s: DressSection, support: [f64]) -> f64 {
+    (dress_distance(s, support, 12) - dress_distance(s, support, 36)) * 0.5
+}
+
+/// Choose the bodice, halter and neckline from source geometry, independently
+/// of its file name or authoring units. A manually aligned skirt may lack a
+/// bodice band, including a two-ring garment with only a waist and hem.
+priv fn dress_plan(
+    body: DressBody, points: [Position], align: u32, hem: f64, gap: f64,
+    cut: u32, mut plan: DressPlan,
+) -> u32 {
+    if !valid_dress(body) || align > 1 || !hem.is_finite() || !gap.is_finite() ||
+        cut > 2 || (cut != 2 && align != 0) { return 0 }
+    let (lo, hi) = dress_bounds(points)
+    if cut == 2 && align == 0 && hi.y < body.origin.y + body.height * 0.68 { return 9 }
+    let h = hi.y - lo.y
+    if !(h > 0.0) || !h.is_finite() { return 2 }
+    let min = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let max = scale3(min, -1.0)
+    let a = min
+    let b = max
+    for p in points {
+        if !finite3(p) { return 0 }
+        let t = (p.y - lo.y) / h
+        if t >= 0.56 && t < 0.83 {
+            min = low3(min, p)
+            max = high3(max, p)
+        }
+        if p.y >= hi.y - h * 0.035 {
+            a = low3(a, p)
+            b = high3(b, p)
+        }
+    }
+    if !finite3(min) {
+        if align == 1 { return 2 }
+        min = lo
+        max = hi
+    }
+    let center = dress_axis((min.x + max.x) * 0.5, (min.z + max.z) * 0.5)
+    let narrow = b.x - a.x < (max.x - min.x) * 0.65 && b.z - a.z > (b.x - a.x) * 0.58
+    let halter = align == 1 && !narrow && b.z < center.z - h * 0.055 &&
+        b.x - a.x < (max.x - min.x) * 0.66
+    let top = if narrow { 0.876f64 } else if halter { 0.864 } else { 0.842 }
+    let short = if narrow { 0.0f64 } else { ((hem - 0.226) / 0.17).clamp(0.0, 1.0) }
+    let length = if halter { 0.445f64 } else { 0.65 - (0.876 - top) - short * (hem - 0.226) }
+    plan = DressPlan {
+        body, center, collar: dress_axis((a.x + b.x) * 0.5, (a.z + b.z) * 0.5),
+        bottom: lo.y, highest: hi.y, height: h, top,
+        scale: if align == 1 { body.height * length / h } else { 1.0 },
+        length, gap: gap.max(if cut == 2 { 0.012 } else { 0.009 }), hem, align, narrow: if narrow { 1 } else { 0 },
+        halter: if halter { 1 } else { 0 },
+    }
+    1
+}
+
+priv fn neckline_lift(t: f64, narrow: bool) -> f64 {
+    if !narrow { return 0.0 }
+    0.024 * dress_ease((t - 0.8) / 0.13) * dress_ease((1.0 - t) / 0.07) -
+        0.012 * dress_ease((t - 0.85) / 0.10)
+}
+
+priv fn dress_offset(plan: DressPlan, p: Position, t: f64) -> DressAxis {
+    let upper = ((t - 0.8) * 8.0).clamp(0.0, 1.0)
+    let lift = if plan.narrow != 0 { plan.height * 0.047 * upper } else { 0.0 }
+    let blend = if plan.narrow != 0 { dress_ease((t - 0.915) / 0.07) * 0.78 } else { 0.0 }
+    let x = (p.x - dress_mix(plan.center.x, plan.collar.x, blend)) * plan.scale
+    let z = (p.z - dress_mix(plan.center.z - lift, plan.collar.z, blend)) * plan.scale
+    if plan.halter != 0 {
+        let front = dress_ease((t - 0.73) / 0.11) * dress_ease((1.0 - t) / 0.09)
+        z += front * plan.body.height * 0.079
+        x *= 1.0 - 0.42 * dress_ease((t - 0.78) / 0.12)
+        z *= 1.0 - 0.52 * dress_ease((t - 0.91) / 0.08)
+    }
+    dress_axis(x, z)
+}
+
+// Find the limiting half-plane along this ray. The smooth positive part
+// preserves the thickness of overlapping folds even inside the body.
+priv fn dress_radius(
+    axes: [DressAxis], support: [f64], section: DressSection, mid: f64, offset: DressAxis, gap: f64,
+) -> f64 {
+    let r = dress_dot(offset, offset).sqrt()
+    let dir = dress_axis(offset.x / r, offset.z / r)
+    let radius = std.f64.INFINITY
+    for i in 0..DRESS_SIDES {
+        let t = dress_dot(dir, axes[i])
+        if t > 0.00001 {
+            radius = radius.min((dress_distance(section, support, i) - axes[i].z * mid + gap) / t)
+        }
+    }
+    radius
+}
+
+priv fn radial_point(origin: DressAxis, offset: DressAxis, radius: f64) -> DressAxis {
+    let r = dress_dot(offset, offset).sqrt()
+    let diff = radius - r
+    let push = 0.5 * (diff + (diff * diff + 0.000064).sqrt())
+    dress_axis(origin.x + offset.x / r * (r + push), origin.z + offset.z / r * (r + push))
+}
+
+priv fn diffuse_dress(mut required: [f64]) {
+    let old = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    for _ in 0..3u64 {
+        for i in 0..DRESS_CELLS { old[i] = required[i] }
+        for j in 1..DRESS_RINGS {
+            let base = j * DRESS_SIDES
+            for k in 0..DRESS_SIDES {
+                let i = base + k
+                let next = (old[i - DRESS_SIDES] + old[i + DRESS_SIDES] +
+                    old[base + (k + 1) % DRESS_SIDES] + old[base + (k + 47) % DRESS_SIDES]) * 0.25
+                required[i] = next.max(old[i] - 0.0015)
+            }
+        }
+    }
+}
+
+/// Stage radial offsets and required displacements for each source vertex.
+/// Do all three diffusion sweeps after the final batch populated the lattice.
+priv fn dress_project(
+    plan: DressPlan, axes: [DressAxis], support: [f64], points: [Position], last: u32,
+    mut staged: [DressVertex], mut required: [f64],
+) -> u32 needs { DressMath } {
+    if !valid_dress(plan.body) || axes.len() != DRESS_SIDES || support.len() != DRESS_CELLS ||
+        required.len() != DRESS_CELLS || points.len() != staged.len() || last > 1 ||
+        !(plan.height > 0.0) { return 0 }
+    let body = plan.body
+    for i in 0..points.len() {
+        let p = points[i]
+        let t = (p.y - plan.bottom) / plan.height
+        let y = p.y
+        if plan.align != 0 {
+            let lift = neckline_lift(t, plan.narrow != 0)
+            let fraction = plan.top + lift + (p.y - plan.highest) * plan.scale / body.height
+            let bottom = plan.top - plan.length
+            let skirt = ((0.54 - fraction) / (0.54 - bottom)).clamp(0.0, 1.0)
+            y = body.origin.y + body.height * (fraction + skirt * (plan.hem - bottom))
+        }
+        if !y.is_finite() { return 0 }
+        let section = dress_section(body, y)
+        let mid = dress_mid(section, support)
+        let off = if plan.align != 0 { dress_offset(plan, p, t) } else {
+            dress_axis(p.x - body.origin.x, p.z - body.origin.z - mid)
+        }
+        let r = dress_dot(off, off).sqrt()
+        if !mid.is_finite() || !r.is_finite() || r < 1e-6 { return 3 }
+        let radius = dress_radius(axes, support, section, mid, off, plan.gap)
+        if !(radius >= 0.0 && radius < body.height * 0.5) { return 4 }
+        let base = dress_axis(body.origin.x, body.origin.z + mid)
+        let target = radial_point(base, off, radius)
+        let unit = 1.0 / r
+        let push = ((target.x - base.x - off.x) * (off.x * unit) +
+            (target.z - base.z - off.z) * (off.z * unit)).max(0.0)
+        let row = (y - body.origin.y) / body.height * 160.0
+        if !row.is_finite() || row >= 160.0 { return 5 }
+        let angle = DressMath.atan2(off.z, off.x) / DRESS_TAU
+        let col = (if angle < 0.0 { angle + 1.0 } else { angle }) * 48.0
+        let j = row.max(0.0).to_u64()
+        let k = col.to_u64() % DRESS_SIDES
+        for row_id in j..j + 2 {
+            let base_at = row_id * DRESS_SIDES
+            let a = base_at + k
+            let b = base_at + (k + 1) % DRESS_SIDES
+            required[a] = required[a].max(push)
+            required[b] = required[b].max(push)
+        }
+        staged[i] = DressVertex { row, col, depth: base.z, offset: off, y, fraction: t }
+    }
+    if last != 0 { diffuse_dress(mut required) }
+    1
+}
+
+priv fn dress_inside(
+    body: DressBody, axes: [DressAxis], support: [f64], p: Position, gap: f64,
+) -> bool {
+    let s = dress_section(body, p.y)
+    let d = dress_axis(p.x - body.origin.x, p.z - body.origin.z)
+    for i in 0..DRESS_SIDES {
+        if !(dress_dot(axes[i], d) < dress_distance(s, support, i) + gap) { return false }
+    }
+    true
+}
+
+// Keep strap spacing. Find clearance in a vertical shoulder section instead
+// of continuing to push the straps sideways along a horizontal radius.
+priv fn dress_shoulder(
+    body: DressBody, axes: [DressAxis], support: [f64], p: Position, gap: f64,
+) -> Position {
+    let start = body.origin.y + body.height * 0.728
+    let origin = body.origin.z + dress_mid(dress_section(body, start), support)
+    let dy = (p.y - start).max(0.0)
+    let dz = p.z - origin
+    let initial = point3(p.x, start + dy, origin + dz)
+    if !dress_inside(body, axes, support, initial, gap) { return initial }
+    let lo = 1.0f64
+    let hi = 1.65f64
+    for _ in 0..12u64 {
+        let m = (lo + hi) * 0.5
+        let probe = point3(p.x, start + dy * m, origin + dz * m)
+        if dress_inside(body, axes, support, probe, gap) { lo = m } else { hi = m }
+    }
+    point3(p.x, start + dy * hi, origin + dz * hi)
+}
+
+priv fn dress_strap(
+    plan: DressPlan, axes: [DressAxis], support: [f64], v: DressVertex,
+    dir: DressAxis, radius: f64, mut p: Position,
+) {
+    let body = plan.body
+    let t = v.fraction
+    let origin = body.origin
+    if t > 0.928 {
+        let amount = dress_ease((t - 0.928) / 0.05)
+        let s = dress_section(body, origin.y + body.height * 0.863)
+        let mid = dress_mid(s, support)
+        let offset = dress_axis(dir.x * 0.01, dir.z * 0.01)
+        let neck = dress_radius(axes, support, s, mid, offset, plan.gap)
+        if mid.is_finite() && neck >= 0.0 && neck < body.height * 0.5 {
+            let q = radial_point(dress_axis(origin.x, origin.z + mid), offset, neck)
+            let detail = (radius - 0.05 * body.height).clamp(-0.02, 0.02)
+            p.x = dress_mix(p.x, q.x + dir.x * detail * 0.25, amount)
+            p.z = dress_mix(p.z, q.z + dir.z * detail * 0.25, amount)
+            p.y += (origin.y + body.height * (0.869 + (t - 1.0) * 0.11) - p.y) * amount
+        }
+    }
+    let influence = dress_ease((t - 0.81) / 0.08)
+    let x = p.x - origin.x
+    let excess = (x.abs() - body.height * 0.027).max(0.0)
+    let next = origin.x + x - x.signum() * excess * 0.47 * influence
+    let keep = dress_ease((v.offset.x.abs() / body.height - 0.053) / 0.014) *
+        dress_ease((0.933 - t) / 0.018)
+    next += (origin.x + v.offset.x * 0.94 - next) * keep
+    let q = dress_shoulder(body, axes, support, point3(next, p.y, p.z), plan.gap * 0.38)
+    p.x = dress_mix(p.x, q.x, influence)
+    p.z = dress_mix(p.z, q.z, influence)
+    p.y += (q.y - p.y) * influence
+}
+
+priv fn dress_apply(
+    plan: DressPlan, axes: [DressAxis], support: [f64], required: [f64],
+    staged: [DressVertex], short_skirt: [Position], mut points: [Position],
+) -> u32 {
+    if !valid_dress(plan.body) || axes.len() != DRESS_SIDES || support.len() != DRESS_CELLS ||
+        required.len() != DRESS_CELLS || points.len() != staged.len() ||
+        (short_skirt.len() != 0 && short_skirt.len() != points.len()) { return 0 }
+    let body = plan.body
+    for i in 0..points.len() {
+        let v = staged[i]
+        if !v.row.is_finite() || v.row >= 160.0 || !(v.col >= 0.0 && v.col <= 48.0) { return 0 }
+        let j = v.row.max(0.0).to_u64() * DRESS_SIDES
+        let k = v.col.to_u64() % DRESS_SIDES
+        let a = j + k
+        let b = j + (k + 1) % DRESS_SIDES
+        let lower = dress_mix(required[a], required[b], v.col.fract())
+        let upper = dress_mix(required[a + DRESS_SIDES], required[b + DRESS_SIDES], v.col.fract())
+        let delta = dress_mix(lower, upper, v.row.fract())
+        let r = dress_dot(v.offset, v.offset).sqrt()
+        if !(r >= 1e-6) || !r.is_finite() { return 0 }
+        let unit = 1.0 / r
+        let dir = dress_axis(v.offset.x * unit, v.offset.z * unit)
+        let p = point3(body.origin.x + v.offset.x + delta * dir.x, v.y,
+            v.depth + v.offset.z + delta * dir.z)
+        // Leave arm clearance behind the opening, strongest at the side seam.
+        let q = ((v.y - body.origin.y) / body.height - 0.735) / 0.065
+        let a0 = (1.0 - q * q).max(0.0)
+        let side = dir.x.abs() * dir.x.abs() * dir.x.abs()
+        let back = (-dir.z * 1.8).clamp(0.0, 1.0)
+        p.x -= body.height * (0.0035 + 0.0020 * back) * (a0 * a0) * side * dir.x.signum()
+        if plan.narrow != 0 && plan.align != 0 && v.fraction > 0.81 {
+            dress_strap(plan, axes, support, v, dir, r, mut p)
+        }
+        if short_skirt.len() > 0 {
+            let raw = short_skirt[i]
+            let t = dress_ease(((raw.y - body.origin.y) / body.height - 0.37) / 0.12)
+            p = add3(scale3(raw, 1.0 - t), scale3(p, t))
+        }
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    1
+}
+
+@repr(C)
+pub struct DressShape {
+    pub plan: DressPlan
+    pub next: u64
+    pub phase: u32
+    // 0 full skirt, 1 short skirt, 2 dress with a neckline.
+    pub cut: u32
+}
+
+/// One complete bodice scan, then at most 1024 vertices per call. The host
+/// checks cancellation on every yield and allocates only the buffers needed
+/// for the next pass. State contains no references into those buffers.
+/// 1 completes the fit. 2..5 identify bodice, axis, outline and height errors.
+/// 6 requests staging and a zeroed grid, 7 requests output, 8 resumes a pass.
+/// 9 identifies a manually placed neckline below the shoulder band.
+@export("ad_dress_shape")
+pub fn dress_shape(
+    mut task: DressShape, axes: [DressAxis], support: [f64], points: [Position],
+    mut staged: [DressVertex], mut required: [f64], mut output: [Position],
+) -> u32 {
+    if task.cut > 2 || (task.cut != 2 && task.plan.align != 0) || task.phase > 2 || axes.len() != DRESS_SIDES ||
+        support.len() != DRESS_CELLS { return 0 }
+    let start = task.next
+    if task.phase == 0 {
+        if start != 0 || staged.len() != 0 || required.len() != 0 || output.len() != 0 { return 0 }
+        let body = task.plan.body
+        let align = task.plan.align
+        let hem = if task.cut == 2 { task.plan.hem } else { 0.226 }
+        let gap = task.plan.gap
+        let cut = task.cut
+        let status = dress_plan(body, points, align, hem, gap, cut, mut task.plan)
+        if status != 1 { return status }
+        task.phase = 1
+        return 6
+    }
+    let n = points.len()
+    if start >= n || staged.len() != n || required.len() != DRESS_CELLS { return 0 }
+    let end = start + std.num.min(n - start, 1024)
+    if task.phase == 1 {
+        if output.len() != 0 { return 0 }
+        let last = if end == n { 1u32 } else { 0 }
+        let status = provide { DressMath } {
+            dress_project(task.plan, axes, support, points[start..end], last,
+                mut staged[start..end], mut required)
+        }
+        if status != 1 { return status }
+        if end == n {
+            task.phase = 2
+            task.next = 0
+            return 7
+        }
+    } else {
+        if output.len() != n { return 0 }
+        let raw = if task.cut == 1 { points[start..end] } else { points[..0] }
+        let status = dress_apply(task.plan, axes, support, required, staged[start..end],
+            raw, mut output[start..end])
+        if status != 1 { return status }
+    }
+    task.next = end
+    if end == n { 1 } else { 8 }
+}
+
+/// Contact scans compare the undeformed garment at the wearer's scale.
+/// Preserve all bits of manually placed references and metre-scale imports.
+@export("ad_dress_compare")
+pub fn dress_compare(
+    source: [Position], fitted: [Position], height: f64, align: u32, mut output: [Position],
+) -> u32 {
+    if source.len() != output.len() || source.len() != fitted.len() || align > 1 { return 0 }
+    let (a, b) = dress_bounds(source)
+    let h = b.y - a.y
+    if align == 0 || h <= 0.0 || (h >= 0.1 * height && h <= 2.0 * height) {
+        for i in 0..source.len() { output[i] = source[i] }
+        return 1
+    }
+    let (lo, hi) = dress_bounds(fitted)
+    let scale = (hi.y - lo.y) / h
+    let from = scale3(add3(a, b), 0.5)
+    let to = scale3(add3(lo, hi), 0.5)
+    for i in 0..source.len() {
+        let p = add3(to, scale3(sub3(source[i], from), scale))
+        if !finite3(p) { return 0 }
+        output[i] = p
+    }
+    1
+}
+
+priv fn dress_factor(mut values: [f64], ratio: f64) -> f64 {
+    std.slice.sort_unstable_by(mut values) { a, b => a.cmp(b) }
+    values[values.len() * 4 / 5].clamp(0.9 * ratio, 1.35 * ratio)
+}
+
+/// The first call maps a mesh between the two torso envelopes. Later
+/// calls consume the contact count and the unprojected candidate. State
+/// 1 asks for a scan, 2 a projection, 3..5 an expansion, 6/7 finish.
+@export("ad_dress_resize")
+pub fn dress_transport(
+    bodies: [DressBody], a: [f64], b: [f64],
+    points: [Position], trial: u32, crossings: u64, mut output: [Position],
+) -> u32 {
+    if trial == 0 {
+        if bodies.len() != 2 || crossings != 0 { return 0 }
+        return dress_resize(bodies[0], bodies[1], a, b, points, mut output)
+    }
+    if bodies.len() != 1 || a.len() != 0 || b.len() != 0 || points.len() != 0 ||
+        trial > 5 || !valid_dress(bodies[0]) { return 0 }
+    let target = bodies[0]
+    let center = dress_axis(target.origin.x, target.origin.z)
+    let decision = dress_retry(trial - 1, crossings, center, mut output)
+    if decision == 0 { 0u32 } else { decision + 1 }
+}
+
+/// Estimate cross-axis scales from the upper quantile of matched torso
+/// sections. One affine transformation preserves seams through every layer.
+priv fn dress_resize(
+    source: DressBody, target: DressBody, a: [f64], b: [f64],
+    points: [Position], mut output: [Position],
+) -> u32 {
+    if !valid_dress(source) || !valid_dress(target) || a.len() != DRESS_CELLS ||
+        b.len() != DRESS_CELLS || points.len() != output.len() { return 0 }
+    let ratio = target.height / source.height
+    let xs: Vec<f64> = []
+    let zs: Vec<f64> = []
+    let depth: Vec<DressAxis> = []
+    for row in 48..80u64 {
+        let t = row.to_f64() * 0.01
+        let u = dress_section(source, source.origin.y + t * source.height)
+        let v = dress_section(target, target.origin.y + t * target.height)
+        let from = dress_mid(u, a)
+        let to = dress_mid(v, b)
+        let x = dress_distance(u, a, 0) + dress_distance(u, a, 24)
+        let z = dress_distance(u, a, 12) + dress_distance(u, a, 36)
+        if !from.is_finite() || !to.is_finite() || !(x > 0.0 && z > 0.0) { return 0 }
+        xs.push((dress_distance(v, b, 0) + dress_distance(v, b, 24)) / x)
+        zs.push((dress_distance(v, b, 12) + dress_distance(v, b, 36)) / z)
+        depth.push(dress_axis(from, to))
+    }
+    let sx = dress_factor(mut xs, ratio)
+    let sz = dress_factor(mut zs, ratio)
+    let shift = 0.0f64
+    for d in depth { shift += d.z - d.x * sz }
+    shift /= 32.0
+    for i in 0..points.len() {
+        let v = sub3(points[i], source.origin)
+        let p = point3(target.origin.x + v.x * sx, target.origin.y + v.y * ratio,
+            target.origin.z + v.z * sz + shift)
+        if !finite3(p) { return 0 }
+        output[i] = p
+    }
+    1
+}

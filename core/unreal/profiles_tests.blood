@@ -1,0 +1,205 @@
+namespace ad_core
+
+priv fn capture_row(name: [u8]) -> CaptureRow {
+    let row = CaptureRow { title: [0u8; 128], size: name.len().to_u8(), preset: 0, clip: 0, count: 0, outcome: 0 }
+    for i in 0..name.len() { row.title[i] = name[i] }
+    row
+}
+
+priv fn target(key: [u8], value: f64) -> BodyTarget {
+    let out = BodyTarget { key: [0u8; 23], size: key.len().to_u8(), value }
+    for i in 0..key.len() { out.key[i] = key[i] }
+    out
+}
+
+test "preset authorization and measurement bounds are independent" {
+    let mesh = InventoryChoice { entry: 1, classes: CLASS_SKELETAL | CLASS_GARMENT }
+    let body = InventoryChoice { entry: 2, classes: CLASS_CHARACTER }
+    let clip = InventoryChoice { entry: 3, classes: CLASS_MOTION }
+    let row = capture_row("A")
+    row.preset = 1
+    assert capture_request(clip,clip,[target("Height",100.0)],mut row) == 1
+    row.clip = 1
+    assert capture_request(clip,clip,[target("Height",170.0)],mut row) == 2
+    row.preset = 0
+    assert capture_request(body,clip,[target("Height",250.0)],mut row) == 1
+    assert capture_request(body,body,[],mut row) == 2
+    assert capture_request(mesh,clip,[],mut row) == 1
+    assert capture_request(mesh,clip,[target("Height",170.0)],mut row) == 2
+    row.clip = 0
+    assert capture_request(clip,clip,[],mut row) == 2
+    assert capture_request(body,clip,[target("Fat",-5.0),target("Height",99.9)],mut row) == 6
+    assert capture_request(body,clip,[target("Fat",5.0),target("Unknown",0.0)],mut row) == 5
+    assert capture_request(body,clip,[target("Fat",5.1),target("Unknown",0.0)],mut row) == 4
+    assert capture_request(body,clip,[target("Height",std.f64.NAN)],mut row) == 4
+    assert capture_request(body,clip,[target("Chest",0.0)],mut row) == 4
+    assert capture_request(body,clip,[target("Chest",1.0)],mut row) == 1
+    let bad = target("Chest",1.0)
+    bad.size = 24
+    assert capture_request(body,clip,[bad],mut row) == 0
+}
+
+priv fn matching_size() -> SizePair {
+    SizePair { topology: 1, main: 1, inputs: 1, profile: 0, mesh: 0, skeleton: 1,
+        build: 1, hierarchy: 1, detail: 1, finishes: 1 }
+}
+
+test "size export reports the first mismatch before comparing masks" {
+    let same = matching_size()
+    let map = [1u16,2,3]
+    assert size_pair(same, [], [], map, map, [], [], []) == 1
+    assert size_pair(same, [], [], map, [], [], [], []) == 8
+    assert size_pair(same, [0], [1], map, [], [], [], []) == 7
+    same.finishes = 0
+    assert size_pair(same, [0], [1], map, [], [], [], []) == 6
+    same.detail = 0
+    assert size_pair(same, [], [], [], [], [], [], []) == 5
+    same.hierarchy = 0
+    assert size_pair(same, [], [], [], [], [], [], []) == 4
+    same.mesh = 1
+    assert size_pair(same, [], [], [], [], [], [], []) == 3
+    same.inputs = 0
+    assert size_pair(same, [], [], [], [], [], [], []) == 2
+}
+
+test "size review keeps ordered reasons and rejects truncated detail" {
+    let same = matching_size()
+    let message = [0u8; 80]
+    assert review_size_pair(same, [], [], [], [], [], [], [], mut message) == 1
+    assert review_size_pair(same, [], [], [], [], [], [], [1], mut message) == 3
+    let duplicate = "Duplicate Full Body in the size set."
+    assert std.bytes.eq(message[..duplicate.len()], duplicate)
+    same.inputs = 0
+    let inputs = "All sizes must use the same original garment and material inputs."
+    assert review_size_pair(same, [], [], [], [], [], [], [1], mut message) == 2
+    assert std.bytes.eq(message[..inputs.len()], inputs)
+    assert review_size_pair(same, [], [], [], [], [], [], [1,4], mut message) == 11
+    let missing = "Missing Full Body"
+    assert std.bytes.eq(message[..missing.len()], missing)
+    assert review_size_pair(same, [], [], [], [], [], [], [4u8;7], mut message) == 10
+    let too_many = "Up to eight source sizes per outfit."
+    assert std.bytes.eq(message[..too_many.len()], too_many)
+    assert review_size_pair(same, [], [], [], [], [], [], [1], mut message) == 2
+    assert std.bytes.eq(message[..inputs.len()], inputs)
+    assert review_size_pair(same, [], [], [], [], [], [], [], mut message[..inputs.len()-1]) == 0
+    assert review_size_pair(matching_size(), [], [], [], [], [], [], [], mut message) == 1
+    for byte in message { assert byte == 0 }
+}
+
+test "resize checks all UV sets and winding, mask sharing checks only the first" {
+    let base = SizeCorner { frame: [0.0f32;7], uv: [0.0f32;8] }
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let a = [base;3]
+    let b = [base;3]
+    let map = [0u16,0,1]
+    b[0].frame[0] = 1.0
+    b[0].uv[0] = -0.0
+    assert size_surface(3,1,1,faces,a,3,1,1,faces,b) == 1
+    b[1].uv[7] = 1.0
+    assert size_surface(3,1,1,faces,a,3,1,1,faces,b) == 0
+    assert size_pair(matching_size(), [], [], map, map, a, b, []) == 1
+    b[1].uv[0] = 0.125
+    assert size_pair(matching_size(), [], [], map, map, a, b, []) == 9
+    assert size_pair(matching_size(), [], [], [], [], a, b, []) == 1
+    let other = [Triangle { a: 0, b: 2, c: 1, slot: 0 }]
+    assert size_surface(3,1,1,faces,a,3,1,1,other,a) == 0
+}
+
+test "a repeated secondary size cannot preempt a primary material or mask error" {
+    let same = matching_size()
+    let map = [5u16, 6, 7]
+    for i in 0..6u64 {
+        for kind in [1u8, 2, 3] {
+            let prior = [0u8; 6]
+            prior[i] = kind
+            assert size_pair(same, [], [], map, map, [], [], prior) == 3
+            assert size_pair(same, [1], [2], map, map, [], [], prior) == 7
+            assert size_pair(same, [], [], map, [], [], [], prior) == 8
+        }
+    }
+    assert size_pair(same, [], [], [], [], [], [], [0u8; 6]) == 1
+    assert size_pair(same, [], [], [], [], [], [], [0u8; 7]) == 0
+    assert size_pair(same, [], [], [], [], [], [], [4]) == 0
+}
+
+test "capture authorizes the source before validating the name and filtering the label" {
+    let a = InventoryChoice { entry: 1, classes: CLASS_CHARACTER | CLASS_SKELETAL | CLASS_GARMENT }
+    let b = InventoryChoice { entry: 0, classes: CLASS_MOTION }
+    let row = capture_row("_9a!")
+    row.clip = 1
+    assert capture_request(a,b,[target("Height",150.0)],mut row) == 1
+    assert std.bytes.eq(row.title[..row.size.to_u64()], "_9a")
+    row = capture_row("?!")
+    row.preset = 1
+    assert capture_request(b,b,[],mut row) == 1
+    assert std.bytes.eq(row.title[..row.size.to_u64()], "Custom")
+    row = capture_row("123456789012345678901234567890123")
+    assert capture_request(a,b,[],mut row) == 1
+    assert std.bytes.eq(row.title[..row.size.to_u64()], "12345678901234567890123456789012")
+    row = capture_row("")
+    assert capture_request(a,b,[target("Height",80.0)],mut row) == 4
+    assert capture_request(a,b,[],mut row) == 65
+    row.preset = 1
+    row.clip = 1
+    assert capture_request(a,b,[],mut row) == 2
+    row = capture_row("A")
+    row.preset = 2
+    assert capture_request(a,b,[],mut row) == 2
+    row.preset = 0
+    row.clip = 1
+    assert capture_request(a,a,[],mut row) == 2
+    row.preset = 3
+    assert capture_request(b,b,[],mut row) == 0
+    row.preset = 1
+    row.clip = 2
+    assert capture_request(b,b,[],mut row) == 0
+}
+
+test "batch capture distinguishes the thumbnail from the first eligible character" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 4]
+    let hits = [inventory_hit(0, 3, ""), inventory_hit(0, 7, "SkeletalMesh"),
+        inventory_hit(0, 9, "MetaHumanCharacter"), inventory_hit(1, 10, "AnimSequence")]
+    let requests = [capture_row("A!"),capture_row("B!")]
+    let notice = [0u8; 128]
+    requests[0].count = 1
+    requests[1].clip = 1
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[target("Height",129.0)],mut requests, [], mut notice) == 1
+    assert requests[0].outcome == 1 && requests[1].outcome == 1
+    assert rows[0].entry == 4 && rows[2].entry == 4 && rows[0].classes & CLASS_SKELETAL != 0
+    assert inventory_plan(0,[0,1,0,1],hits[..3],[],mut rows,[target("Height",0.0)],mut requests, [], mut notice) == 7
+    assert requests[0].outcome == 4
+    assert std.bytes.eq(notice[..28], "Check the target for Height.")
+    requests[0] = capture_row("A!")
+    requests[0].count = 1
+    assert inventory_plan(0,[0,1,0,1],hits[..3],[],mut rows,[target("Height",129.0)],mut requests, [], mut notice) == 7
+    assert requests[0].outcome == 1 && requests[1].outcome == 2
+    assert std.bytes.eq(notice[..57], "Select an installed preset or refresh the Unreal project.")
+    requests[1] = capture_row("B!")
+    requests[1].clip = 1
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[],mut requests, [], mut notice) == 0
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[target("Fat",1.0); 2],mut requests, [], mut notice) == 0
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[],mut requests[..1], [], mut notice) == 0
+    assert inventory_plan(1,[0,1,0,1],hits,[],mut rows,[],mut requests, [], mut notice) == 0
+    requests[0].count = 32
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[target("Fat",1.0); 32],mut requests, [], mut notice) == 0
+    requests[0].count = 0
+    requests[0].size = 129
+    assert inventory_plan(0,[0,1,0,1],hits,[],mut rows,[],mut requests, [], mut notice) == 0
+}
+
+test "a rejected batch reports just the first failing request and never accepts a truncated diagnostic" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 6]
+    let hits = [inventory_hit(0, 0, "MetaHumanCharacter")]
+    let targets = [target("Height",99.0)]
+    let requests = [capture_row("A!"),capture_row(""),capture_row("Later")]
+    requests[1].count = 1
+    requests[2].clip = 1
+    let report = [0xffu8; 128]
+    let expected = [0u8; 128]
+    assert inventory_plan(0,[0,1,0,1,0,1],hits,[],mut rows,targets,mut requests,[],mut report) == 7
+    assert write_label(mut expected, "Check the target for Height.")
+    assert std.bytes.eq(expected, report)
+    assert requests[0].outcome == 1 && requests[1].outcome == 4 && requests[1].size == 0
+    assert requests[2].outcome == 0
+    assert inventory_plan(0,[0,1,0,1,0,1],hits,[],mut rows,targets,mut requests,[],mut report[..4]) == 0
+}

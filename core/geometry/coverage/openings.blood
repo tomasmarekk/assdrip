@@ -1,0 +1,226 @@
+namespace ad_core
+
+// Keep the first corner's root, including the original path-halving order.
+// The limit also handles bad incoming parent indices without an unbounded walk.
+priv fn opening_root(mut parent: [u64], start: u64) -> u64 {
+    let i = start
+    for _ in 0..parent.len() {
+        if i >= parent.len() || parent[i] >= parent.len() { return parent.len() }
+        if parent[i] == i { return i }
+        parent[i] = parent[parent[i]]
+        i = parent[i]
+    }
+    parent.len()
+}
+
+priv fn join_island(f: Triangle, mut parent: [u64]) -> bool {
+    let a = opening_root(mut parent, f.a.to_u64())
+    let b = opening_root(mut parent, f.b.to_u64())
+    let c = opening_root(mut parent, f.c.to_u64())
+    if a >= parent.len() || b >= parent.len() || c >= parent.len() { return false }
+    parent[b] = a
+    parent[c] = a
+    true
+}
+
+/// Input faces are chunked for cancellation. Only flatten the forest after
+/// the last chunk. The same forest is used to distinguish both glove sides.
+priv fn opening_islands(faces: [Triangle], finish: u32, mut parent: [u64]) -> u32 {
+    if finish > 1 { return 0 }
+    for f in faces {
+        if !join_island(f, mut parent) { return 0 }
+    }
+    if finish == 1 {
+        for i in 0..parent.len() {
+            let root = opening_root(mut parent, i)
+            if root >= parent.len() { return 0 }
+            parent[i] = root
+        }
+    }
+    1
+}
+
+@derive(Copy)
+priv struct OpeningCount {
+    priv size: u64
+    priv hits: u64
+}
+
+/// A large sheet with a few body contacts is not a plug. Return 2 for
+/// proposals covering more than 5% of all faces, 0 for malformed indices.
+priv fn opening_components(
+    faces: [Triangle], parent: [u64], crossings: [u32], mut mask: [u8],
+) -> u32 {
+    if faces.len() != mask.len() || parent.len() > 5_000_000 { return 0 }
+    let counts = Vec.filled<OpeningCount>(parent.len(), OpeningCount { size: 0, hits: 0 })
+    for f in faces {
+        let i = f.a.to_u64()
+        if i >= parent.len() || parent[i] >= counts.len() { return 0 }
+        counts[parent[i]].size += 1
+    }
+    for raw in crossings {
+        let id = raw.to_u64()
+        if id >= faces.len() { return 0 }
+        counts[parent[faces[id].a.to_u64()]].hits += 1
+    }
+    let n: u64 = 0
+    for i in 0..faces.len() {
+        let c = counts[parent[faces[i].a.to_u64()]]
+        let remove = c.size <= faces.len() / 35 && c.hits >= 5 && c.hits * 32 >= c.size
+        mask[i] = if remove { 1 } else { 0 }
+        if remove { n += 1 }
+    }
+    if n > faces.len() / 20 { 2 } else { 1 }
+}
+
+/// Compute connected components, optionally restricting joins to corners
+/// below a horizontal cut on a seam-welded mesh. Only the whole mesh can
+/// propose detached faces. 0 invalid, 1 complete, 2 too many, 3 cancelled.
+@export("ad_opening_islands")
+pub fn mesh_islands(
+    points: [Position], faces: [Triangle], cut: [f64], mut parent: [u64],
+    crossed: [u32], mut mask: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    connected_panels(points, faces, cut, mut parent, crossed, mut mask) { _ => stopped(stop) }
+}
+
+priv fn connected_panels(
+    points: [Position], faces: [Triangle], cut: [f64], mut parent: [u64],
+    crossed: [u32], mut mask: [u8], cancelled: u64 -> bool,
+) -> u32 {
+    let first = 0u64
+    while first < faces.len() {
+        if cancelled(first) { return 3 }
+        let result = opening_island_page(points, faces, cut, first, mut parent, crossed, mut mask)
+        if result != 1 { return result }
+        first += std.num.min(2048u64, faces.len() - first)
+    }
+    1
+}
+
+priv fn opening_island_page(
+    points: [Position], faces: [Triangle], cut: [f64], start: u64,
+    mut parent: [u64], crossed: [u32], mut mask: [u8],
+) -> u32 {
+    if start >= faces.len() || start % 2048 != 0 || points.len() != parent.len() { return 0 }
+    let end = start + std.num.min(2048u64, faces.len() - start)
+    let finish = end == faces.len()
+    if cut.len() != 0 {
+        if cut.len() != 1 || mask.len() != 0 || crossed.len() != 0 { return 0 }
+        return contour_panels(points, faces[start..end], cut[0], if finish { 1u8 } else { 0u8 }, mut parent)
+    }
+    if mask.len() == 0 {
+        if crossed.len() != 0 { return 0 }
+    } else if mask.len() != faces.len() { return 0 }
+    if opening_islands(faces[start..end], if finish { 1u32 } else { 0u32 }, mut parent) != 1 { return 0 }
+    if finish && mask.len() != 0 { return opening_components(faces, parent, crossed, mut mask) }
+    1
+}
+
+priv fn opening_area(points: [Position], faces: [Triangle], mask: [u8]) -> f64 {
+    if mask.len() == 0 { return 0.0 }
+    if mask.len() != faces.len() { return -1.0 }
+    let part = 0.0f64
+    let total = 0.0f64
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return -1.0 }
+        let area = panel_norm(face_cross(t[0], t[1], t[2]))
+        total += area
+        if mask[i] != 0 { part += area }
+    }
+    if total > 0.0 { part / total } else { 1.0 }
+}
+
+@repr(C)
+pub struct OpeningScan {
+    pub low: Position
+    pub high: Position
+    pub center: f64
+    pub centered: u64
+    pub axis: u32
+    pub positive: u8
+    pub sides: u8 = 0
+}
+
+priv fn opening_rounded(p: Position) -> Position {
+    point3(p.x.to_f32().to_f64(), p.y.to_f32().to_f64(), p.z.to_f32().to_f64())
+}
+
+priv fn opening_plane(edges: [i64], span: f64, mut scan: OpeningScan) -> bool {
+    let lo = component3(scan.low, scan.axis)
+    if scan.centered != 0 {
+        scan.center = lo + span * 0.5
+        return true
+    }
+    let depth: i64 = 0
+    let run: u64 = 0
+    let best: u64 = 0
+    let second: u64 = 0
+    for i in 0..256u64 {
+        depth += edges[i]
+        if depth == 0 {
+            run += 1
+            continue
+        }
+        if run > best {
+            second = best
+            best = run
+            scan.center = lo + (i.to_f64() - run.to_f64() * 0.5) * span / 256.0
+        } else {
+            second = std.num.max(second, run)
+        }
+        run = 0
+    }
+    let size = sub3(scan.high, scan.low)
+    best.to_f64() * span >= 25.6 * size.x.max(size.y).max(size.z) && second * 5 < best * 4
+}
+
+/// Find a clear split on the f32 preview, then recheck every f64 corner.
+/// Stages: 0 bounds, 1 occupied bins, 2 choose a plane, 3 classify faces.
+/// Return 1 for success, 2 for no unambiguous gap, 0 for an invalid call.
+priv fn opening_split(
+    points: [Position], faces: [Triangle], stage: u32,
+    mut scan: OpeningScan, mut edges: [i64], mut skip: [u8],
+) -> u32 {
+    if stage > 3 || scan.axis > 2 || scan.positive > 1 || edges.len() != 257 ||
+        (stage == 3 && skip.len() != faces.len()) { return 0 }
+    let lo = component3(scan.low, scan.axis)
+    let span = component3(scan.high, scan.axis) - lo
+    if stage != 0 && !(span > 0.0 && span.is_finite()) { return 2 }
+    if stage == 2 {
+        return if opening_plane(edges, span, mut scan) { 1 } else { 2 }
+    }
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return 0 }
+        if stage == 0 {
+            for p in t {
+                let rounded = opening_rounded(p)
+                if !finite3(rounded) { return 2 }
+                scan.low = low3(scan.low, rounded)
+                scan.high = high3(scan.high, rounded)
+            }
+        } else if stage == 1 {
+            let a = component3(t[0], scan.axis).to_f32().to_f64()
+            let b = component3(t[1], scan.axis).to_f32().to_f64()
+            let c = component3(t[2], scan.axis).to_f32().to_f64()
+            let low = a.min(b).min(c)
+            let high = a.max(b).max(c)
+            let center = lo + span * 0.5
+            if !(high < center - span * 0.08 || low > center + span * 0.08) { scan.centered = 0 }
+            if !(low >= lo && high <= component3(scan.high, scan.axis)) { return 0 }
+            let start = std.num.min(((low - lo) * 256.0 / span).to_u64(), 255)
+            let end = std.num.min(((high - lo) * 256.0 / span).to_u64(), 255)
+            edges[start] += 1
+            edges[end + 1] -= 1
+        } else {
+            let right = component3(t[0], scan.axis) > scan.center
+            for p in t {
+                let d = component3(p, scan.axis) - scan.center
+                if d == 0.0 || (d > 0.0) != right { return 2 }
+            }
+            scan.sides |= if right { 2u8 } else { 1u8 }
+            skip[i] = if right != (scan.positive != 0) { 1 } else { 0 }
+        }
+    }
+    1
+}

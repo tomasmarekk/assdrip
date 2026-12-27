@@ -1,0 +1,59 @@
+namespace ad_core
+
+priv fn loose_test_arm() -> LooseSleeve {
+    let o = panel_zero()
+    LooseSleeve {
+        start: o, delta: o, root: o, elbow: o, wrist: o,
+        rotation: PatternBasis { x: o, y: o, z: o }, scale: 0.0,
+    }
+}
+
+priv fn loose_test_fit() -> LooseFit {
+    let o = panel_zero()
+    LooseFit { turn: PatternBasis { x: o, y: o, z: o }, center: o, pivot: o, scale: 0.0 }
+}
+
+test "loose outfit sleeves distinguish a missing partner from invalid islands" {
+    let fit = loose_test_fit()
+    let arms = [loose_test_arm(), loose_test_arm()]
+    let p = [point3(-0.2, -0.1, 0.0), point3(-0.24, -0.7, 0.0)]
+    let panels = [empty_band(); 2]
+    let starts = [0u64; 2]
+    let stops = [0u64; 2]
+    assert loose_panels(p, [0, 1], [2], mut panels, mut starts, mut stops) == 2
+    assert loose_panels(p, [0, 2], [2], mut panels, mut starts, mut stops) == 0
+    assert loose_panels(p, [0, 1], [3], mut panels, mut starts, mut stops) == 0
+    let out = [panel_zero(); 2]
+    assert loose_map(fit, arms, [3, 0], p, mut out) == 0
+}
+
+@tag("native")
+test "loose outfit sleeves carry nearby trim and leave the skirt on the torso" {
+    let fit = loose_test_fit()
+    let arms = [loose_test_arm(), loose_test_arm()]
+    let root = point3(0.15, 1.4, 0.0)
+    let elbow = point3(0.37, 1.12, -0.03)
+    let wrist = point3(0.50, 0.95, 0.01)
+    let joints = [root, elbow, wrist, root, elbow, wrist]
+    let p = [
+        point3(-0.2, -0.1, 0.0), point3(-0.24, -0.7, 0.0),
+        point3(0.2, -0.1, 0.0), point3(0.24, -0.7, 0.0),
+        point3(0.24, -0.74, 0.0), point3(-0.24, -0.74, 0.0),
+        point3(0.04, -0.7, 0.0),
+    ]
+    let labels = [0u8; 7]
+    let ids = [0u64, 1, 2, 3, 4, 5, 6]
+    let page = PatternPage {}
+    let out = [panel_zero(); 7]
+    assert loose_plan(p, ids, [2, 4, 5, 6, 7], joints, 1.8, 0.8,
+        mut fit, mut arms, mut labels, mut out[..0], mut page) == 4
+    assert labels[4] == 2 && labels[5] == 1 && labels[6] == 0
+    assert loose_plan(p, ids, [2, 4, 5, 6, 7], joints, 1.8, 0.8,
+        mut fit, mut arms, mut labels, mut out[..6], mut page) == 0
+    assert loose_plan(p, ids, [2, 4, 5, 6, 7], joints, 1.8, 0.8,
+        mut fit, mut arms, mut labels, mut out, mut page) == 1
+    assert p[4].y == -0.74 && page.next == 7
+    assert pattern_norm(sub3(out[4], wrist)) < 1e-12
+    assert pattern_norm(sub3(mirrored(out[5]), wrist)) < 1e-12
+    assert out[6].x < 0.10
+}

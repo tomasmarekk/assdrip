@@ -1,0 +1,71 @@
+namespace ad_core
+
+@tag("native")
+test "two detached bands move as one rigid piece only when both are open" {
+    let source = [point3(0.0, 0.0, 0.0); 128]
+    let roots = [0u64; 128]
+    provide { DressMath } {
+        for i in 0..128u64 {
+            let angle = (i % 64).to_f64() * DRESS_TAU / 64.0
+            let z = if i < 64 { 0.0f64 } else { 0.17 }
+            source[i] = point3(DressMath.cos(angle) * 0.085, DressMath.sin(angle) * 0.09, z)
+            roots[i] = i
+        }
+        let placed = source
+        suit_bands(source, roots, mut placed)
+        for p in placed { assert p.y >= 0.50 && p.y < 0.71 }
+        for i in 0..64u64 { assert (pattern_norm(sub3(placed[i], placed[i + 64])) - 0.17).abs() < 1e-10 }
+        source[0] = point3(0.0, 0.0, 0.0)
+        placed = source
+        suit_bands(source, roots, mut placed)
+        for i in 0..128u64 { assert placed[i] == source[i] }
+    }
+}
+
+test "ensemble recovery validates faces before a split" {
+    let raw = [point3(0.1, -1.8, 0.0), point3(-0.1, -1.8, 0.0)]
+    let points = raw
+    let bad = [Triangle { a: 0, b: 1, c: 2, slot: 1 }]
+    let cuffs = 0u64
+    assert ensemble_source(raw, bad, mut points, mut cuffs) == 0
+    assert ensemble_source(raw, bad[..0], mut points, mut cuffs) == 2
+}
+
+@tag("native")
+test "ensemble recovery rejects broken forests and mismatched cuff counts" {
+    let raw = [point3(0.1, -1.8, 0.0), point3(-0.1, -1.8, 0.0)]
+    let points = raw
+    let ids = [1u64, 0]
+    let gloves = [0u64; 1]
+    provide { DressMath } {
+        assert ensemble_details(raw, ids, 3, mut points, mut gloves[..0]) == 0
+        assert ensemble_details(raw, ids[..0], 4, mut points, mut gloves) == 0
+        assert ensemble_details(raw, ids[..0], 4, mut points, mut gloves[..0]) == 2
+    }
+}
+
+@tag("native")
+test "suit recovery lends a forest only until the last face and never skips the detail check" {
+    let source = [
+        point3(-0.1,-1.8,0.0), point3(-0.5,-1.05,0.0), point3(-0.24,-0.04,0.0),
+        point3(0.1,-1.8,0.0), point3(0.5,-1.05,0.0), point3(0.24,-0.04,0.0),
+        point3(-0.3,0.1,-1.35), point3(0.3,-0.2,-1.36),
+    ]
+    let points = source
+    let faces = Vec.filled<Triangle>(2049, tri(0,1,2))
+    faces[2048] = tri(2,3,4)
+    let roots = [0u64,1,2,3,4,5,6,7]
+    let ids = [0u64]
+    let scan = EnsembleScan {}
+    assert ensemble_scan(source,faces,mut points,mut roots[..0],mut ids[..0],mut scan) == 3
+    assert scan.roots == 8 && scan.cuffs == 0 && scan.next == 0
+    assert ensemble_scan(source,faces,mut points,mut roots[..7],mut ids[..0],mut scan) == 0
+    assert ensemble_scan(source,faces,mut points,mut roots,mut ids[..0],mut scan) == 4
+    assert scan.next == 2048 && roots[2] == 0 && roots[3] == 3
+    scan.next = 2047
+    assert ensemble_scan(source,faces,mut points,mut roots,mut ids[..0],mut scan) == 0
+    scan.next = 2048
+    assert ensemble_scan(source,faces,mut points,mut roots,mut ids[..0],mut scan) == 4
+    assert scan.next == 2049 && roots[4] == 0
+    assert ensemble_scan(source,faces,mut points,mut roots,mut ids[..0],mut scan) == 1
+}

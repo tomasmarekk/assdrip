@@ -1,0 +1,320 @@
+namespace ad_core
+
+test "source frame rejects malformed outputs and keeps raised and ground cues independent" {
+    let lo = point3(-0.33, -0.16, -1.17)
+    let hi = point3(0.33, 0.16, -0.12)
+    let axis = [panel_zero(); 3]
+    assert pattern_orient(AXIS_GROUND, lo, hi, [], mut axis) == 1
+    assert axis[0].x == 1.0 && axis[1].z == 1.0 && axis[2].y == -1.0
+    assert pattern_orient(AXIS_RAISED, lo, hi, [], mut axis) == 2
+    assert pattern_orient(AXIS_GROUND, lo, panel_zero(), [], mut axis) == 2
+    assert pattern_orient(AXIS_GROUND, lo, hi, [], mut axis[..2]) == 0
+    assert pattern_orient(8, lo, hi, [], mut axis) == 0
+    assert pattern_orient(GRADE_UPPER, head_splat(std.f64.INFINITY), hi, [], mut axis) == 0
+    let a = point3(1.02, -0.13, -0.42)
+    let b = point3(1.64, 0.15, 0.42)
+    assert pattern_orient(AXIS_SHOULDERS, a, b, [], mut axis) == 1
+    assert axis[0].y == 1.0 && axis[1].z == 1.0 && axis[2].x == 1.0
+    assert pattern_orient(AXIS_RAISED, a, b, [], mut axis) == 2
+}
+
+test "source frame uses broad shoulders before checking an outfit collar gap" {
+    let points = [
+        point3(0.04, 0.0, -0.5), point3(0.4, 0.0, -0.5),
+        point3(0.0, 0.0, 0.5), point3(0.15, 0.0, 0.5),
+    ]
+    let extent = point3(0.5, 0.1, 0.5)
+    let lo = scale3(extent, -1.0)
+    let axis = [panel_zero(); 3]
+    assert pattern_orient(AXIS_OUTFIT, lo, extent, points, mut axis) == 1
+    assert axis[2].y == -1.0
+    assert pattern_orient(GRADE_SKIRT, lo, extent, points, mut axis) == 1
+    assert axis[2].y == 1.0
+    assert pattern_orient(GRADE_LEGS, lo, extent, points, mut axis) == 1
+    assert axis[2].y == 1.0
+}
+
+test "source frame waistcoat needs three bands with at least twenty four strong votes each" {
+    let extent = point3(0.6, 0.5, 0.8)
+    let lo = scale3(extent, -1.0)
+    let axis = [panel_zero(); 3]
+    let points = [panel_zero(); 74]
+    points[0] = point3(0.6, 0.5, -0.8)
+    points[1] = point3(0.42, 0.5, 0.8)
+    for i in 0..72u64 {
+        points[i + 2] = point3(0.0, 0.34, (i / 24).to_f64() * 0.28 - 0.4)
+    }
+    assert pattern_orient(GRADE_UPPER, lo, extent, points[..73], mut axis) == 1
+    assert axis[1].y == 1.0
+    assert pattern_orient(GRADE_UPPER, lo, extent, points, mut axis) == 1
+    assert axis[0].x == -1.0 && axis[1].z == 1.0 && axis[2].y == 1.0
+}
+
+test "source frame requires independent votes on at least three horizontal sections" {
+    let gap = [dress_axis(-0.07, 0.2), dress_axis(-0.05, -0.04),
+        dress_axis(0.05, -0.2), dress_axis(0.07, 0.04)]
+    let scratch = [0.0f64; 4]
+    assert pattern_sideways(gap, [], gap, gap[..3], [], mut scratch) == 1
+    assert pattern_sideways(gap, [], gap, gap[..3], gap, mut scratch) == 2
+    assert pattern_sideways(gap, [], gap, gap, [], mut scratch[..3]) == 0
+}
+
+test "source frame yaw skips identity multiplication to retain signed zero" {
+    let p = [point3(-0.0, 2.0, 3.0)]
+    assert pattern_apply([], 1, mut p) == 1
+    assert p[0].x == -3.0 && p[0].y == 2.0 && p[0].z.to_bits() == 0x8000000000000000u64
+    assert pattern_apply([], 3, mut p) == 1
+    assert p[0].x.to_bits() == 0x8000000000000000u64 && p[0].z == 3.0
+    assert pattern_apply([head_axis(1)], 1, mut p) == 0
+    let up = [head_axis(0), negative_axis(2), head_axis(1)]
+    assert pattern_apply(up, 2, mut p) == 1
+    assert p[0].x == 0.0 && p[0].y == 3.0 && p[0].z == 2.0
+}
+
+@tag("native")
+test "forced angles defer invalid requests and bypass automatic frame selection" {
+    provide { DressMath } {
+        let lo = point3(-0.33, -0.16, -1.17)
+        let hi = point3(0.33, 0.16, -0.12)
+        let source = Bounds { low: lo, high: hi }
+        let scan = empty_frame()
+        let scratch = [0.0f64; 1]
+        assert source_frame(GRADE_LEGS, 0, source, [], mut scan, mut scratch) == 1
+        assert scan.axis[1].z == 1.0 && scan.axis[2].y == -1.0
+        for turn in [4u8, 7, 8, 255] {
+            assert source_frame(GRADE_LEGS, turn, source, [], mut scan, mut scratch) == 1
+            for i in 0..3u64 { assert scan.axis[i] == head_axis(i.to_u32()) }
+            assert source_frame(GRADE_SKIRT, turn, source, [], mut scan, mut scratch) == 1
+        }
+        assert source_frame(GRADE_SKIRT, 0, source, [], mut scan, mut scratch) == 0
+        assert source_frame(99, 0, source, [], mut scan, mut scratch) == 0
+        assert source_frame(AXIS_TRIAL, 0, Bounds { low: lo, high: head_splat(std.f64.NAN) }, [], mut scan, mut scratch) == 0
+        let extent = point3(0.1, 0.2, 0.3)
+        let low = scale3(extent, -1.0)
+        assert source_frame(GRADE_SLEEVES, 0, Bounds { low, high: extent }, [], mut scan, mut scratch) == 4
+        assert source_frame(GRADE_SLEEVES, 1, Bounds { low, high: extent }, [], mut scan, mut scratch) == 1
+    }
+}
+
+@tag("native")
+test "a long sleeve candidate is not decided by a partial page" {
+    provide { DressMath } {
+        let lo = point3(-0.5, -0.42, -0.12)
+        let hi = point3(0.5, 0.07, 0.12)
+        let source = Bounds { low: lo, high: hi }
+        let points = [panel_zero(); 2049]
+        let left = [point3(-0.29, -0.1, 0.0), point3(-0.29, 0.06, 0.0),
+            point3(-0.47, -0.18, 0.0), point3(-0.5, -0.3, 0.0)]
+        for i in 0..4u64 {
+            points[i] = left[i]
+            points[4 + i] = point3(-left[i].x, left[i].y, 0.0)
+        }
+        let scratch = [0.0f64; 1]
+        for status in [1u32, 2] {
+            let scan = empty_frame()
+            assert source_frame(AXIS_EXTENDED, 0, source, points, mut scan, mut scratch) == 3
+            assert scan.pass == 1 && scan.next == 0
+            assert source_frame(AXIS_EXTENDED, 0, source, points, mut scan, mut scratch) == 3
+            assert scan.pass == 1 && scan.next == 2048
+            assert source_frame(AXIS_EXTENDED, 0, source, points, mut scan, mut scratch) == status
+            assert source_frame(AXIS_EXTENDED, 0, source, points, mut scan, mut scratch) == 0
+            points[2048] = point3(0.416, 0.04, 0.0)
+        }
+    }
+}
+
+test "leg row selection validates the grid before committing a source angle" {
+    let gap = [dress_axis(-0.07, 0.2), dress_axis(-0.05, -0.04),
+        dress_axis(0.05, -0.2), dress_axis(0.07, 0.04)]
+    let points = [gap[0]; 12]
+    for i in 0..12u64 { points[i] = gap[i % 4] }
+    let ends = [0u64; 122]
+    for i in 0..121u64 {
+        let picked = i == 10 || i == 17 || i == 38
+        ends[i + 1] = ends[i] + if picked { 4u64 } else { 0u64 }
+    }
+    assert pattern_yaw(0, 0, points, ends) == 2
+    assert pattern_yaw(3, 0, points, ends) == 1
+    assert pattern_yaw(4, 0, points, ends) == 1
+    assert pattern_yaw(7, 0, points, ends) == 4
+    assert pattern_yaw(8, 0, points, ends) == 5
+    assert pattern_yaw(8, 0, points, ends[..121]) == 0
+    assert pattern_yaw(0, 1, points, ends) == 0
+    ends[100] = 13
+    assert pattern_yaw(0, 0, points, ends) == 0
+    assert pattern_yaw(0, 0, points, []) == 0
+    assert pattern_yaw(0, 4, [], []) == 0
+    for auto in 0..4u8 {
+        for relative in 0..4u8 {
+            assert pattern_yaw(relative, auto, [], []) == 1 + ((relative + auto) % 4).to_u32()
+            assert pattern_yaw(relative + 4, auto, [], []) == 1 + relative.to_u32()
+        }
+    }
+}
+
+// Match the private channel probe in the dress differential before
+// source_frame applies its box-based fallback. A zero-width silhouette
+// must stay inconclusive even when its eventual basis is the identity.
+@tag("native")
+test "skirt channel admission across complete and partial pages" {
+    let x = point3(1.0, 0.0, 0.0)
+    let up_axes = [point3(0.0, 1.0, 0.0), point3(0.0, -1.0, 0.0),
+        point3(0.0, 0.0, 1.0), point3(0.0, 0.0, -1.0)]
+    let accepted = 0u64
+    for n in [159u64, 160, 8191, 8192, 8193, 16384, 16385] {
+        let points = Vec.filled(n, panel_zero())
+        let depths = Vec.filled(n, 0.0f64)
+        for up in up_axes {
+            for i in 0..n {
+                let t = (i / 16).to_f64() / ((n - 1) / 16).to_f64()
+                let a = DRESS_TAU * (i % 16).to_f64() / 16.0
+                let (s, c) = provide { DressMath } { (DressMath.sin(a), DressMath.cos(a)) }
+                let radius = 0.30 - 0.13 * t
+                points[i] = add3(add3(scale3(up, t), scale3(x, c * radius)), scale3(cross3(up, x), s * radius))
+            }
+            for flat in [false, true] {
+                if flat { for p in mut points { p.x = 0.0 } }
+                let (lo, hi) = dress_bounds(points)
+                let scan = empty_frame()
+                let basis = PatternBasis { x: lo, y: lo, z: lo }
+                let status = 3u32
+                for _ in 0..13u64 {
+                    status = provide { DressMath } {
+                        skirt_upright(lo, hi, points, mut scan, mut depths, mut basis)
+                    }
+                    if status != 3 { break }
+                }
+                if n < 160 || flat {
+                    assert status == 2
+                } else {
+                    assert status == 1
+                    assert basis.x.y == up.x && basis.y.y == up.y && basis.z.y == up.z
+                    accepted += 1
+                }
+            }
+        }
+    }
+    assert accepted == 24
+}
+
+test "a preset can select alternative lengths but a manual shoulder match only affects binding" {
+    let p = [PatternRoute { cut: CUT_OUTFIT, low: 0.052, high: 0.879, cuff: 0.58 }]
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1
+    assert p[0].valid == 1 && p[0].outfit == 1 && p[0].relief == 1 && p[0].probe == 1
+    p[0].sleeves = 1
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1
+    assert p[0].outfit == 0 && p[0].probe == 0 && p[0].relief == 0
+    p[0].sleeves = 0
+    assert pattern_plan(4, 0, [], [], mut p, [], []) == 1 && p[0].outfit == 0
+    p[0].cut = CUT_EXACT
+    p[0].posed = 1
+    p[0].low = std.f64.NAN
+    assert pattern_plan(8, 0, [], [], mut p, [], []) == 5
+    assert p[0].valid == 0 && p[0].manual == 1 && p[0].exact == 1 && p[0].correct == 0
+    assert p[0].armholes == 1 && p[0].compare == 0 && p[0].probe == 0
+    p[0].cut = CUT_PLACED
+    p[0].posed = 0
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1
+    assert p[0].manual == 1 && p[0].exact == 0 && p[0].armholes == 0
+}
+
+test "fasteners require enough points while stockings can precede zone validation" {
+    let p = [PatternRoute { cut: CUT_SKIRT, low: 0.226, high: 0.57, points: 99 }]
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1
+    assert p[0].valid == 0 && p[0].stockings == 1 && p[0].refine == 1 && p[0].fastening == 0
+    p[0].points = 100
+    p[0].cuff = 0.4
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].valid == 1 && p[0].fastening == 1
+    p[0].straighten = -10.0
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].valid == 1
+    assert p[0].stockings == 1 && p[0].refine == 0 && p[0].fastening == 0
+    p[0].skip = 1
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].stockings == 0
+    p[0].skip = 2
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 0
+    p[0].skip = 0
+    p[0].cut = 7
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 0
+}
+
+test "probes and relief use the admitted cut and stop for a custom pose" {
+    let p = [PatternRoute { low: 0.0, high: 0.02, cuff: 0.73, points: 100 }]
+    for cut in [CUT_UPPER, CUT_SLEEVES, CUT_LEGS] {
+        p[0].cut = cut
+        p[0].posed = 0
+        assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].valid == 1
+        assert p[0].relief == 1 && p[0].correct == 1
+        assert (p[0].compare == 1) == (cut != CUT_LEGS)
+        assert (p[0].probe == 1) == (cut == CUT_UPPER)
+        assert (p[0].fastening == 1) == (cut != CUT_SLEEVES)
+        p[0].posed = 1
+        assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].correct == 1
+        assert p[0].compare == 0 && p[0].probe == 0 && p[0].relief == 0 && p[0].fastening == 0
+    }
+    let old = p[0].valid
+    p[0].low = 0.9
+    assert pattern_plan(0, 4, [], [], mut p, [], []) == 0 && p[0].valid == old
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].valid == 0
+}
+
+test "pattern transfer shares profile limits and balances only an unlined full length outfit" {
+    for limit in [0u64, 1, 3, 4, 8, 9, std.u64.MAX] {
+        for lined in [0u8, 1] {
+            let p = [PatternRoute { cut: CUT_OUTFIT, low: 0.052, high: 0.879, cuff: 0.58,
+                maximum: limit, lined, balance: 99 }]
+            assert pattern_plan(0, 0, [], [], mut p, [], []) == 1
+            assert p[0].maximum == (if limit > 8 { 8u64 } else { limit })
+            assert p[0].balance == layer_flag(lined == 0 && limit >= 4)
+            assert pattern_plan(4, 0, [], [], mut p, [], []) == 1 && p[0].balance == 0
+            p[0].high = 0.878
+            assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].balance == 0
+        }
+    }
+    let p = [PatternRoute { cut: CUT_SLEEVES, maximum: 8, lined: 2 }]
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 0
+    p[0].lined = 0
+    assert pattern_plan(0, 0, [], [], mut p, [], []) == 1 && p[0].armholes == 1 && p[0].balance == 0
+}
+
+test "fitted upper panels need six nearby samples on each arm and a complete rig" {
+    let joints = [point3(0.0, 0.0, 0.0), point3(0.3, 0.0, 0.0), point3(0.55, 0.0, 0.0),
+        point3(0.0, 0.0, 0.0), point3(0.3, 0.0, 0.0), point3(0.55, 0.0, 0.0)]
+    let points = [point3(0.405, 0.0, 0.0); 12]
+    for i in 0..6u64 { points[i].x = -0.405 }
+    let p = [PatternRoute { cut: CUT_UPPER }]
+    assert pattern_plan(0, 0, [], [], mut p, points, joints) == 1 && p[0].armholes == 1
+    assert pattern_plan(0, 0, [], [], mut p, points[..11], joints) == 1 && p[0].armholes == 0
+    assert pattern_plan(0, 0, [], [], mut p, points, []) == 1 && p[0].armholes == 0
+    assert pattern_plan(0, 0, [], [], mut p, points, joints[..5]) == 0
+    assert pattern_plan(0, 0, [], [], mut p, points, joints) == 1 && p[0].armholes == 1
+    assert pattern_plan(4, 0, [], [], mut p, points, joints) == 1 && p[0].armholes == 0
+    p[0].cut = CUT_LEGS
+    assert pattern_plan(0, 0, [], [], mut p, points, joints) == 1 && p[0].armholes == 0
+}
+
+@tag("native")
+test "cancelled frame scans do not publish partial columns" {
+    let lo = point3(-0.5, -0.42, -0.12)
+    let hi = point3(0.5, 0.07, 0.12)
+    let source = Bounds { low: lo, high: hi }
+    let points = [panel_zero(); 2049]
+    let axis = [lo; 3]
+    let scratch = [0.0f64; 1]
+    provide { DressMath } {
+        assert orient_pattern_frame(AXIS_EXTENDED, 0, source, points, mut axis, mut scratch) { at => at == 2048 } == 3
+        assert orient_pattern_frame(GRADE_SKIRT, 0, source, points, mut axis, mut scratch) { _ => true } == 3
+        assert orient_pattern_frame(GRADE_SKIRT, 0, source, points, mut axis, mut scratch) { _ => false } == 0
+        assert orient_pattern_frame(GRADE_UPPER, 0, source, points, mut axis[..2], mut scratch) { _ => false } == 0
+        for col in axis { assert col.x == lo.x && col.y == lo.y && col.z == lo.z }
+        assert orient_pattern_frame(GRADE_SKIRT, 4, source, points, mut axis, mut scratch) { _ => true } == 1
+        for i in 0..3u64 { assert axis[i] == head_axis(i.to_u32()) }
+    }
+}
+
+test "turns stop at the old write boundary and keep the sign of zero" {
+    let v = point3(-0.0, 2.0, 3.0)
+    let points = Vec.filled(8193, v)
+    assert rotate_pattern([], 1, mut points) { at => at == 8192 } == 3
+    assert points[8191].x == -3.0 && points[8191].z.to_bits() == 0x8000000000000000u64
+    assert points[8192].x.to_bits() == 0x8000000000000000u64 && points[8192].z == 3.0
+}

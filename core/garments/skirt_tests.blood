@@ -1,0 +1,148 @@
+namespace ad_core
+
+test "ordered samples keep ranks at repeated distances, extremes and signed zeros" {
+    let v = [0.2f64, -1.0, 0.2, 0.2, -0.0, 0.0, 0.8, 0.2, 0.2, 0.2,
+        1.0, 0.8, 0.5, 0.2, 0.1, 0.1, 0.1, 0.1, 0.6, 0.2]
+    assert ordered_sample(v, 0) == -1.0
+    assert ordered_sample(v, v.len() / 20).to_bits() == 0x8000000000000000
+    assert ordered_sample(v, 2).to_bits() == 0
+    assert ordered_sample(v, 3) == 0.1 && ordered_sample(v, 6) == 0.1
+    assert ordered_sample(v, 7) == 0.2 && ordered_sample(v, 14) == 0.2
+    assert ordered_sample(v, 15) == 0.5 && ordered_sample(v, 19) == 1.0
+}
+
+@tag("native")
+test "a flared skirt keeps its passage through a split scan and a flipped axis" {
+    let origin = dress_axis(0.0, 0.0)
+    let empty = SkirtBand { low: origin, high: origin, count: 0, written: 0, sectors: 0 }
+    let y = [empty; 10]
+    let z = [empty; 10]
+    let vertical = [0.0f64; 240]
+    let depth = [0.0f64; 240]
+    let p = [panel_zero(); 240]
+    let lo = point3(-0.4, -1.0, -0.35)
+    let hi = point3(0.4, 0.0, 0.35)
+    for i in 0..10u64 {
+        for j in 0..24u64 {
+            let a = DRESS_TAU * j.to_f64() / 24.0
+            let (s, c) = provide { DressMath } { (DressMath.sin(a), DressMath.cos(a)) }
+            let t = (i.to_f64() + 0.5) * 0.1
+            let r = 0.4 - (1.0 - t) * 0.2
+            p[i * 24 + j] = point3(r * c, t - 1.0, r * s * 0.875)
+        }
+    }
+    for pass in 0..2u32 {
+        assert provide { DressMath } { skirt_channel(p[..113], lo, hi, 1, pass, mut y, mut vertical) } == 1
+        assert provide { DressMath } { skirt_channel(p[113..], lo, hi, 1, pass, mut y, mut vertical) } == 1
+        assert provide { DressMath } { skirt_channel(p, lo, hi, 2, pass, mut z, mut depth) } == 1
+    }
+    let axis = PatternBasis { x: lo, y: lo, z: lo }
+    let .Some((a, ay)) = skirt_score(y, mut vertical) else { assert false; return }
+    let .Some((b, bz)) = skirt_score(z, mut depth) else { assert false; return }
+    assert skirt_axis(lo, hi, a, ay, b, bz, mut axis) == 1
+    assert axis.y == point3(0.0, -1.0, 0.0)
+    assert provide { DressMath } { skirt_channel(p, lo, hi, 2, 1, mut z, mut depth) } == 0
+    assert skirt_score(y, mut vertical[..230]).is_none()
+    let scan = empty_frame()
+    scan.bands = y
+    let result = PatternBasis { x: lo, y: lo, z: lo }
+    for _ in 0..4 {
+        assert provide { DressMath } { skirt_upright(lo, hi, p, mut scan, mut vertical, mut result) } == 3
+        assert result.y == lo
+    }
+    assert provide { DressMath } { skirt_upright(lo, hi, p, mut scan, mut vertical, mut result) } == 1
+    assert result.x == axis.x && result.y == axis.y && result.z == axis.z
+    assert provide { DressMath } { skirt_upright(lo, hi, p, mut scan, mut vertical[..239], mut result) } == 0
+    scan.next = 1
+    assert provide { DressMath } { skirt_upright(lo, hi, p, mut scan, mut vertical, mut result) } == 0
+    scan.next = 0
+    scan.pass = 5
+    assert provide { DressMath } { skirt_upright(lo, hi, p, mut scan, mut vertical, mut result) } == 0
+}
+
+@tag("native")
+test "a narrow pleat cannot pull the fitted center into fabric" {
+    let zero = dress_axis(0.0, 0.0)
+    let pivot = dress_axis(0.02, -0.04)
+    let state = SkirtHole { low: zero, high: zero, pivot: zero, radius: 0.0, sectors: 0 }
+    let grid = [0.0f64; 25]
+    let row = [zero; 129]
+    for i in 0..128u64 {
+        let a = i.to_f64() * DRESS_TAU / 128.0
+        let (s, c) = provide { DressMath } { (DressMath.sin(a), DressMath.cos(a)) }
+        row[i] = dress_axis(pivot.x + 0.15 * c, pivot.z + 0.10 * s)
+    }
+    row[128] = dress_axis(pivot.x, pivot.z + 0.29)
+    provide { DressMath } {
+        for pass in 0..5u32 {
+            assert skirt_centre(row[..64], pivot, 0, 129, pass, mut state, mut grid) == 1
+            assert skirt_centre(row[64..], pivot, 64, 129, pass, mut state, mut grid) == 1
+        }
+        let dx = state.pivot.x - pivot.x
+        let dz = state.pivot.z - pivot.z
+        assert (dx * dx + dz * dz).sqrt() < 0.02 && state.radius > 0.08
+        assert skirt_centre(row, pivot, 1, 129, 1, mut state, mut grid) == 0
+        assert skirt_centre(row[..14], pivot, 0, 14, 0, mut state, mut grid) == 2
+    }
+}
+
+priv fn empty_skirt_plan() -> SkirtPlan {
+    let zero = dress_axis(0.0, 0.0)
+    SkirtPlan {
+        hole: SkirtHole { low: zero, high: zero, pivot: zero, radius: 0.0, sectors: 0 },
+        grid: [0.0f64; 25], line: [zero; 15], previous: zero,
+        waist: 0.0, low: 0.0, high: 0.0, cursor: 0, row: 0, pass: 0,
+    }
+}
+
+test "a detached top requires three substantial sections and a real waist gap" {
+    let plan = empty_skirt_plan()
+    let source = DressBody { origin: point3(-0.1, 0.78, 0.0), height: 1.0 }
+    let offsets = [0u64; 122]
+    let points = [dress_axis(0.0, 0.0); 242]
+    for i in 0..121u64 {
+        let w = if i == 13 { 0.29 } else { 0.15 }
+        points[2 * i] = dress_axis(-w, -0.07)
+        points[2 * i + 1] = dress_axis(w, 0.07)
+        offsets[i + 1] = 2 * i + 2
+    }
+    assert skirt_parts(source, points, offsets, mut plan) == 2
+    offsets[69] = offsets[68]
+    assert skirt_parts(source, points, offsets, mut plan) == 1
+    assert plan.low == 0.868 * (0.78 / 1.78) && plan.high == 0.868
+    assert skirt_parts(source, points, offsets, mut plan) == 0
+    plan = empty_skirt_plan()
+    points[2 * 89 + 1].z = -0.07
+    assert skirt_parts(source, points, offsets, mut plan) == 2
+    plan = empty_skirt_plan()
+    plan.cursor = 3
+    assert skirt_parts(source, points, offsets, mut plan) == 0
+}
+
+@tag("native")
+test "passage selection resumes inside a search and retains the complete centre line" {
+    let source = DressBody { origin: panel_zero(), height: 1.0 }
+    let offsets = [0u64; 122]
+    let points = Vec.filled(121 * 64, dress_axis(0.0, 0.0))
+    let plan = empty_skirt_plan()
+    for i in 0..121u64 {
+        for j in 0..64u64 {
+            let a = DRESS_TAU * j.to_f64() / 64.0
+            let (s, c) = provide { DressMath } { (DressMath.sin(a), DressMath.cos(a)) }
+            points[i * 64 + j] = dress_axis(0.15 * c, 0.10 * s)
+        }
+        offsets[i + 1] = (i + 1) * 64
+    }
+    assert skirt_plan(source, points, offsets[..121], 1, mut plan) == 0
+    assert skirt_plan(source, points, offsets, 2, mut plan) == 0
+    plan.cursor = 65
+    assert skirt_plan(source, points, offsets, 0, mut plan) == 0
+    plan.cursor = 0
+    assert skirt_plan(source, points, offsets, 0, mut plan) == 3
+    assert plan.row == 6 && plan.pass == 2 && plan.cursor == 0
+    assert skirt_plan(source, points, offsets, 0, mut plan) == 3
+    assert skirt_plan(source, points, offsets, 0, mut plan) == 1
+    assert plan.waist > 0.09 && plan.waist <= 0.10
+    for p in plan.line { assert p.x.abs() < 1e-14 && p.z.abs() < 1e-14 }
+    assert skirt_plan(source, points, offsets, 0, mut plan) == 0
+}

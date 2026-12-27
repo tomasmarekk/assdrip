@@ -1,0 +1,287 @@
+namespace ad_core
+
+// Keep the full face list in the editor. Studio needs just the leading
+// IDs in source order. Both views hit the *same* 32 MiB logical boundary,
+// even when most of a Studio frame is never sent over IPC.
+priv const AUDIT_LIMIT: u64 = 8388608
+priv const AUDIT_MARKS: u64 = 65536
+priv const AUDIT_FRAME: u64 = 256
+
+@repr(C) @derive(Copy)
+pub struct AuditSelection {
+    pub mode: u64
+    pub retained: u64
+    pub stored: u64
+    pub take: u64
+    pub written: u64
+}
+
+priv fn audit_marks(count: u64, remaining: u64) -> u64 {
+    std.num.min(count, std.num.min(AUDIT_FRAME, remaining))
+}
+
+// Mode zero preserves BVH traversal order for interactive editing and
+// ordinary measurements. The sentinel above the limit closes the list
+// permanently, including on subsequent frames with no crossings.
+priv fn audit_select(mut s: AuditSelection, count: u64) -> bool {
+    if s.mode > 3 || s.stored > s.retained || s.retained > AUDIT_LIMIT + 1 ||
+        (s.mode == 2 && s.stored > AUDIT_MARKS) { return false }
+    s.written = 0
+    s.take = 0
+    if s.mode == 0 || s.mode == 3 { return true }
+    if s.retained > AUDIT_LIMIT || count > AUDIT_LIMIT - s.retained {
+        s.retained = AUDIT_LIMIT + 1
+        return true
+    }
+    s.retained += count
+    s.take = if s.mode == 2 { audit_marks(count, AUDIT_MARKS - s.stored) } else { count }
+    s.stored += s.take
+    true
+}
+
+// The scan and Studio use the same peaks. Retain the first frame on
+// exact ties and order floating point contact fields including signed zero.
+@repr(C) @derive(Copy)
+pub struct AuditFrame {
+    pub depth: f64
+    pub minimum: f64
+    pub percent: f64
+    pub stretch: f64
+    pub crossings: u64
+    pub touches: u64
+    pub folds: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct AuditBar {
+    pub depth: f32
+    pub pairs: f32
+    pub marks: u16
+    pub partial: u8
+    pub focus: u8
+}
+
+// Input ends describe the logical budget. Output ends index the actual
+// face IDs for this view. A closed editor range stays unavailable, while
+// a Studio frame with no more markers has an empty range.
+@repr(C)
+pub struct AuditEntry {
+    pub frame: AuditFrame
+    pub end: u32
+    pub bar: AuditBar
+}
+
+@repr(C)
+pub struct AuditPeaks {
+    pub worst: u64
+    pub stretch: u64
+    pub fold: u64
+    pub total: u64
+    pub depth: f64 = 0.0
+    pub revision: u64 = 0
+    pub previous: u64 = 0
+    pub depth_delta: f64 = 0.0
+    pub pair_delta: i64 = 0
+}
+
+priv fn signed_rank(x: f64) -> u64 {
+    let sign = 0x8000000000000000u64
+    let bits = x.to_bits()
+    if (bits & sign) == 0 { bits ^ sign } else { bits ^ 0xffffffffffffffff }
+}
+
+priv fn worse_frame(a: AuditFrame, b: AuditFrame) -> bool {
+    if a.depth.to_bits() != b.depth.to_bits() { return signed_rank(a.depth) > signed_rank(b.depth) }
+    if a.crossings != b.crossings { return a.crossings > b.crossings }
+    if a.touches != b.touches { return a.touches > b.touches }
+    if a.percent.to_bits() != b.percent.to_bits() { return signed_rank(a.percent) > signed_rank(b.percent) }
+    signed_rank(a.minimum) < signed_rank(b.minimum)
+}
+
+// Tightening and sliding guard the old self-contact count. An automatic
+// correction may leave unresolved points. A neckline edit must also avoid
+// every crossing face touched by the edit, even at unchanged total depth.
+priv const CHECK_PLACEMENT: u32 = 1
+priv const CHECK_CORRECTION: u32 = 2
+priv const CHECK_NECKLINE: u32 = 3
+
+/// Return 1 to reject, 2 to accept, 3 for an unchanged placement and
+/// 4 for a partial correction. Invalid evidence is a separate error (0).
+priv fn audit_adjust(
+    before: AuditFrame, after: AuditFrame, mode: u32, unresolved: u64,
+    previous: [Position], proposal: [Position], faces: [Triangle], crossings: [u32], changed: [u8],
+) -> u32 {
+    if mode < CHECK_PLACEMENT || mode > CHECK_NECKLINE || !before.depth.is_finite() ||
+        !after.depth.is_finite() || previous.len() != proposal.len() { return 0 }
+    let tolerance = if mode == CHECK_NECKLINE { 1e-6f64 } else { 0.1 }
+    if after.crossings > before.crossings || after.depth > before.depth + tolerance { return 1 }
+    if mode == CHECK_CORRECTION {
+        return if after.crossings != 0 || unresolved != 0 { 4 } else { 2 }
+    }
+    if mode == CHECK_PLACEMENT {
+        if after.folds > before.folds { return 1 }
+        for i in 0..previous.len() {
+            if previous[i] != proposal[i] { return 2 }
+        }
+        return 3
+    }
+    for raw in crossings {
+        let id = raw.to_u64()
+        if id >= faces.len() { return 0 }
+        let f = faces[id]
+        for i in [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()] {
+            if i >= changed.len() { return 0 }
+            if changed[i] != 0 { return 1 }
+        }
+    }
+    2
+}
+
+/// The retained crossing indices can end before the clip. This affects the
+/// list of highlights, never the main finding or the measured severity.
+@export("ad_audit_clip")
+pub fn audit_clip(
+    mut entries: [AuditEntry], mode: u64, stored: u64, revision: u64, prior: [AuditPeaks], mut peaks: AuditPeaks,
+) -> u32 {
+    if entries.len() == 0 || mode < 1 || mode > 3 || stored > AUDIT_LIMIT || prior.len() > 1 { return 0 }
+    let top = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    let pairs = 1u64
+    for i in 0..entries.len() {
+        let f = entries[i].frame
+        // Revision comparisons display a signed difference. Compute the
+        // sum once here so accepting a report never revisits the frames.
+        if f.crossings > 0x7fffffffffffffffu64 - top.total { return 0 }
+        top.total += f.crossings
+        if worse_frame(f, entries[top.worst].frame) { top.worst = i }
+        if f.stretch > entries[top.stretch].frame.stretch { top.stretch = i }
+        if f.folds > entries[top.fold].frame.folds { top.fold = i }
+        if f.crossings > pairs { pairs = f.crossings }
+    }
+    top.depth = entries[top.worst].frame.depth
+    top.revision = revision
+    top.previous = revision
+    if prior.len() == 1 && prior[0].revision != revision {
+        if prior[0].total > 0x7fffffffffffffffu64 { return 0 }
+        top.previous = prior[0].revision
+        top.depth_delta = top.depth - prior[0].depth
+        top.pair_delta = top.total.to_i64() - prior[0].total.to_i64()
+    }
+    let depth = top.depth.max(0.1)
+    let marks = 0u64
+    let start = 0u64
+    let closed = false
+    for entry in mut entries {
+        let raw = entry.end.to_u64()
+        if raw == 0xffffffff { closed = true }
+        else if closed || mode == 3 || raw < start || raw > AUDIT_LIMIT { return 0 }
+        let end = if closed { start } else { raw }
+        let count = end - start
+        let n = audit_marks(count, AUDIT_MARKS - marks)
+        marks += n
+        if mode == 2 { entry.end = marks.to_u32() }
+        let f = entry.frame
+        entry.bar = AuditBar {
+            depth: (f.depth / depth).to_f32() * 32.0
+            pairs: f.crossings.to_f32() / pairs.to_f32() * 10.0
+            marks: n.to_u16()
+            partial: if n < count || (f.crossings > 0 && count == 0) { 1 } else { 0 }
+            focus: if f.crossings > 0 || f.depth > 0.0 { 1 } else { 0 }
+        }
+        start = end
+    }
+    let expected = if mode == 2 { marks } else { start }
+    if expected != stored { return 0 }
+    peaks = move top
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct AuditFocus {
+    pub center: Position
+    pub vertex: u32
+    pub face: u32
+    pub span: f32 = 0.0
+}
+
+// Only the editor requests a successor. It supplies the complete sorted
+// range for one frame. A stale selection starts at the first face.
+priv fn next_crossing(hits: [u32], previous: u32) -> u32 {
+    let lo = 0u64
+    let hi = hits.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let key = hits[mid]
+        if key == previous {
+            return if mid + 1 == hits.len() { hits[0] } else { hits[mid + 1] }
+        }
+        if key < previous { lo = mid + 1 } else { hi = mid }
+    }
+    hits[0]
+}
+
+priv const AIM_POINT: u32 = 1
+priv const AIM_FACE: u32 = 2
+priv const AIM_EDGE: u32 = 3
+priv const AIM_NEXT: u32 = 4
+
+/// Locate a finding on the prepared mesh before committing the frame.
+/// Bind lookup keeps the first topological vertex. Explicit detail requests
+/// center the triangle or edge. Fold navigation uses the first of its faces.
+priv fn audit_aim(
+    points: [Position], faces: [Triangle], hits: [u32], mode: u32,
+    first: u32, second: u32, detail: u32, mut out: AuditFocus,
+) -> u32 {
+    if detail > 1 || mode < AIM_POINT || mode > AIM_NEXT { return 0 }
+    let face = 0xffffffffu32
+    let vertex = first
+    if mode == AIM_FACE || mode == AIM_NEXT {
+        if mode == AIM_NEXT {
+            if hits.len() == 0 || detail == 0 { return 0 }
+            face = next_crossing(hits, first)
+        } else { face = first }
+        if face.to_u64() >= faces.len() { return 0 }
+        vertex = faces[face.to_u64()].a
+    }
+    if vertex.to_u64() >= points.len() { return 0 }
+    let center = points[vertex.to_u64()]
+    if detail != 0 && mode == AIM_EDGE {
+        if second.to_u64() >= points.len() { return 0 }
+        center = scale3(add3(center, points[second.to_u64()]), 0.5)
+    } else if detail != 0 && face != 0xffffffff {
+        let tri = faces[face.to_u64()]
+        let b = tri.b.to_u64()
+        let c = tri.c.to_u64()
+        if b >= points.len() || c >= points.len() { return 0 }
+        let sum = add3(add3(center, points[b]), points[c])
+        center = point3(sum.x / 3.0, sum.y / 3.0, sum.z / 3.0)
+    }
+    if !finite3(center) { return 0 }
+    out = AuditFocus { center, vertex, face, span: if detail == 1 { 0.18f32 } else { 0.28f32 } }
+    1
+}
+
+// A timeline jump clears the selection. Bind preserves a detail only on
+// the same frame. Cycling remembers a crossing face but never a fold.
+// Result 1 selects the primary vertex, 2 keeps the supplied detail,
+// 3 selects the next crossing, 4 seeks without changing the camera.
+@export("ad_audit_focus")
+pub fn audit_focus(
+    points: [Position], faces: [Triangle], hits: [u32], action: u32,
+    kind: u32, first: u32, second: u32, primary: u32, mut out: AuditFocus,
+) -> u32 {
+    if action > 3 || kind > 3 { return 0 }
+    if action == 3 {
+        let previous = if kind == 1 { first } else { 0xffffffffu32 }
+        if audit_aim(points, faces, hits, AIM_NEXT, previous, 0, 1, mut out) == 0 { return 0 }
+        return 3
+    }
+    if action == 0 || (action == 1 && kind == 0) {
+        if primary == 0xffffffff { return 4 }
+        return audit_aim(points, faces, hits, AIM_POINT, primary, 0, 0, mut out)
+    }
+    if kind == 0 { return 0 }
+    let mode = if kind == 3 { AIM_EDGE } else { AIM_FACE }
+    let detail = if action == 2 { 1u32 } else { 0u32 }
+    if audit_aim(points, faces, hits, mode, first, second, detail, mut out) == 0 { return 0 }
+    2
+}

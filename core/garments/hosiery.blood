@@ -1,0 +1,196 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct HosieryBounds {
+    pub low: DressAxis
+    pub high: DressAxis
+}
+
+@repr(C) @derive(Copy)
+pub struct HosieryScan {
+    pub low: f64
+    pub high: f64
+    pub bottom: f64
+    pub top: f64
+    pub hem: f64
+    pub seen: u64
+    pub next: u64
+    pub pass: u32
+    pub found: u32
+}
+
+// Reject an ordinary skirt before requesting seam connectivity. Only a
+// complete pair of shin channels needs a forest (3). Each other unfinished
+// page (4) returns at 4096 points or 2048 triangles for cancellation.
+@export("ad_hosiery_parts")
+pub fn hosiery_parts(
+    points: [Position], lo: Position, hi: Position, axis: PatternBasis, faces: [Triangle],
+    seam: [u64], mut scan: HosieryScan, mut parent: [u64], mut bands: [HosieryBounds], mut parts: [u8],
+) -> u32 {
+    let n = points.len()
+    if scan.pass > 3 || !finite3(lo) || !finite3(hi) { return 0 }
+    let start = scan.next
+    let size = pattern_rotate(axis, sub3(hi, lo))
+    let h = size.y.abs()
+    if n == 0 || h < 1.55 * size.x.abs().max(size.z.abs()) || h < 1e-8 { return 2 }
+    let origin = pattern_rotate(axis, scale3(add3(hi, lo), 0.5))
+    origin.y -= 0.5 * h
+    if scan.pass != 0 && (seam.len() != n || parent.len() != n || bands.len() != n || parts.len() != n) {
+        return 0
+    }
+    if scan.pass == 1 {
+        if start > faces.len() { return 0 }
+        let end = start + std.num.min(faces.len() - start, 2048)
+        // UV chart boundaries retain distinct vertices. Only incident
+        // vertices are joined to their matching seam representatives.
+        for f in faces[start..end] {
+            let root = opening_root(mut parent, f.a.to_u64())
+            if root >= n { return 0 }
+            for i in [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()] {
+                if i >= n { return 0 }
+                let a = opening_root(mut parent, i)
+                let b = opening_root(mut parent, seam[i])
+                if a >= n || b >= n { return 0 }
+                parent[a] = root
+                parent[b] = root
+            }
+        }
+        scan.next = end
+        if end == faces.len() { scan.pass = 2; scan.next = 0 }
+        return 4
+    }
+    if start >= n { return 0 }
+    let end = start + std.num.min(n - start, 4096)
+    if scan.pass == 0 && start == 0 {
+        scan.bottom = std.f64.INFINITY
+        scan.top = std.f64.NEG_INFINITY
+        scan.hem = std.f64.INFINITY
+        scan.seen = 0
+        scan.found = 0
+    }
+    for i in start..end {
+        if scan.pass == 0 {
+            let up = pattern_rotate(axis, points[i])
+            let q = divide3(sub3(up, origin), h)
+            if !finite3(q) { return 0 }
+            scan.bottom = scan.bottom.min(up.y)
+            scan.top = scan.top.max(up.y)
+            if q.y > 0.5 { continue }
+            if q.x.abs() < 0.006 || q.x.abs() > 0.20 { return 2 }
+            let offset = if q.x > 0.0 { 5u64 } else { 0 }
+            scan.seen |= 1u64 << (offset + (q.y * 10.0).clamp(0.0, 4.0).to_u64())
+        } else if scan.pass == 2 {
+            let root = opening_root(mut parent, i)
+            if root >= n { return 0 }
+            parent[i] = root
+            let up = pattern_rotate(axis, points[i])
+            if !up.x.is_finite() || !up.y.is_finite() { return 0 }
+            let old = bands[root]
+            bands[root].low = dress_axis(old.low.x.min(up.x), old.low.z.min(up.y))
+            bands[root].high = dress_axis(old.high.x.max(up.x), old.high.z.max(up.y))
+            parts[i] = 2
+        } else {
+            let root = parent[i]
+            if root >= n || parent[root] != root || parts[root] > 2 { return 0 }
+            if parts[root] != 2 {
+                parts[i] = parts[root]
+                continue
+            }
+            // Normalization is monotone for positive height. Transform only
+            // the two endpoints, once per island, and keep the raw hem.
+            let band = bands[root]
+            let a = dress_axis((band.low.x - origin.x) / h, (band.low.z - origin.y) / h)
+            let b = dress_axis((band.high.x - origin.x) / h, (band.high.z - origin.y) / h)
+            if !(a.x <= b.x && a.z <= b.z) { return 0 }
+            // In these projected bounds the second component is height.
+            if a.x * b.x > 0.0 && b.z < 0.84 && b.x - a.x < 0.19 &&
+                (a.z < 0.57 || b.x.abs().max(a.x.abs()) < 0.145 && b.z < 0.77) {
+                parts[root] = 1
+                if a.z < 0.12 && b.z > 0.49 { scan.found |= if a.x > 0.0 { 2 } else { 1 } }
+            } else {
+                parts[root] = 0
+                scan.hem = scan.hem.min(band.low.z)
+                if a.z < 0.52 { return 2 }
+                if a.x < -0.07 && b.x > 0.07 && b.z > 0.9 { scan.found |= 4 }
+            }
+            parts[i] = parts[root]
+        }
+    }
+    scan.next = end
+    if end < n { return 4 }
+    scan.next = 0
+    scan.pass += 1
+    if scan.pass == 1 { return if scan.seen == 1023 { 3 } else { 2 } }
+    if scan.pass == 3 { return 4 }
+    if scan.found != 7 { return 2 }
+    if !(scan.top > scan.bottom) || !scan.hem.is_finite() { return 0 }
+    // Preserve the authored ankle-to-hem interval, including the default
+    // skirt setting which anchors the stocking at the ankle instead.
+    if scan.low == 0.226 { scan.low = 0.045 }
+    scan.hem = scan.low + (scan.high - scan.low) * (scan.hem - scan.bottom) / (scan.top - scan.bottom)
+    1
+}
+
+// Source and target have separate 121-section tables for each leg. Keep
+// the authored distance from the hem to the ankle when grading.
+@export("ad_hosiery_map")
+pub fn hosiery_map(
+    range: SkirtRange, span: HosieryScan, gap: f64, source: [PatternOval], body: [PatternOval],
+    points: [Position], mut target: [Position],
+) -> u32 {
+    if !valid_dress(range.source) || !valid_dress(range.body) || source.len() != 242 || body.len() != 242 ||
+        points.len() != target.len() || !(span.top > span.bottom) || !gap.is_finite() { return 0 }
+    let extra = gap.max(0.005) / range.body.height
+    for i in 0..points.len() {
+        let p = points[i]
+        let q = divide3(sub3(p, range.source.origin), range.source.height)
+        let side = if q.x > 0.0 { 121u64 } else { 0 }
+        let sign = if side == 0 { -1.0f64 } else { 1.0 }
+        let y = range.low + (range.high - range.low) * (p.y - span.bottom) / (span.top - span.bottom)
+        if !finite3(q) || !y.is_finite() { return 0 }
+        let a = pattern_oval(source[side..side + 121], q.y.clamp(0.01, 0.98))
+        let b = pattern_oval(body[side..side + 121], y)
+        let sx = (b.radius.x + extra) / a.radius.x.max(0.02)
+        let sz = (b.radius.z + extra) / a.radius.z.max(0.02)
+        let x = b.mid.x + (sign * q.x - a.mid.x) * sx
+        let z = b.mid.z + (q.z - a.mid.z) * sz
+        target[i] = add3(range.body.origin, scale3(point3(x * sign, y, z), range.body.height))
+        if !finite3(target[i]) { return 0 }
+    }
+    1
+}
+
+// Rebind the leg tubes only. Keep the skirt's accepted influences exactly
+// as supplied, including rows longer than the current transfer budget.
+@export("ad_hosiery_bind")
+pub fn hosiery_bind(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    offsets: [u32], body: [Influence], points: [Position], stocking: [u8],
+    existing: [u32], rows: [Influence], limit: u64, mut output: [Influence], mut ends: [u32],
+) -> u32 {
+    if points.len() != stocking.len() || ends.len() != points.len() ||
+        existing.len() != points.len() + 1 || limit == 0 || limit > 8 { return 0 }
+    let capacity = output.len()
+    let terms: Vec<Weight> = []
+    let written = 0u64
+    for i in 0..points.len() {
+        if stocking[i] == 1 {
+            let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, points[i]) else { return 0 }
+            if !sparse_sample(hit.face, hit.bary, faces, offsets, body, mut terms) { return 0 }
+            let (n, _) = budget(mut terms, [], limit, false, mut output[written..capacity])
+            if n == 0 { return 0 }
+            written += n
+        } else if stocking[i] == 0 {
+            let a = existing[i].to_u64()
+            let b = existing[i+1].to_u64()
+            if a > b || b > rows.len() || b - a > capacity - written { return 0 }
+            for j in a..b {
+                output[written] = rows[j]
+                written += 1
+            }
+        } else { return 0 }
+        if written > 0xffffffff { return 0 }
+        ends[i] = written.to_u32()
+    }
+    1
+}

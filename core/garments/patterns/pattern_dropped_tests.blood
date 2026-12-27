@@ -1,0 +1,78 @@
+namespace ad_core
+
+test "dropped cuff gap needs two panels and cannot cut across a broad face" {
+    let crossings = [0i64; 202]
+    assert dropped_channel(crossings, 0.68) is .None
+    crossings[75] += 1
+    crossings[122] -= 1
+    assert dropped_channel(crossings, 0.68) is .None
+    crossings[125] += 1
+    crossings[187] -= 1
+    let .Some(rib) = dropped_channel(crossings, 0.68) else { assert false; return }
+    assert rib == 0.615
+    crossings[122] += 1
+    crossings[125] -= 1
+    assert dropped_channel(crossings, 0.68) is .None
+}
+
+test "dropped sleeves distinguish a missing cuff from malformed topology" {
+    let fit = DroppedFit {
+        ends: [0.0, 0.0], ribs: [0.0, 0.0], length: 0.0, pivot: panel_zero(), scale: 0.0,
+    }
+    let lo = point3(-1.0, -2.5, -0.5)
+    let hi = point3(1.0, 0.0, 0.5)
+    let p = [
+        point3(-0.9, -0.2, 0.0), point3(-0.9, -2.0, 0.0),
+        point3(0.9, -0.2, 0.0), point3(0.9, -2.0, 0.0),
+        point3(0.54, -1.96, 0.0), point3(0.81, -1.9, 0.0),
+    ]
+    assert dropped_measure(lo, hi, mut p[0..3], mut fit) == 2
+    assert dropped_measure(lo, hi, mut p, mut fit) == 1
+    let counts = [0i64; 404]
+    let tri = [Triangle { a: 3, b: 4, c: 5, slot: 0 }]
+    assert dropped_faces(fit, p, tri, mut counts) == 1
+    assert counts[202 + 108] == 1 && counts[202 + 181] == -1
+    assert counts[108] == 0 && counts[181] == 0
+    assert dropped_faces(fit, p[0..5], tri, mut counts) == 0
+    assert dropped_faces(fit, p, tri, mut counts[0..202]) == 0
+}
+
+test "dropped sleeves flip both low cuffs together in a reversed export" {
+    let up = PatternBasis {
+        x: point3(1.0, 0.0, 0.0), y: point3(0.0, 1.0, 0.0), z: point3(0.0, 0.0, 1.0),
+    }
+    let span = point3(0.6, 0.74, 0.32)
+    let p = [
+        point3(0.30, -0.23, 0.0), point3(0.29, -0.06, 0.0),
+        point3(-0.30, -0.22, 0.0), point3(-0.28, -0.05, 0.0),
+    ]
+    assert dropped_reverse(up, panel_zero(), span, p) == 1
+    assert dropped_reverse(up, panel_zero(), span, p[0..3]) == 2
+    assert dropped_reverse(up, panel_zero(), panel_zero(), p) == 0
+}
+
+test "dropped coat validates page boundaries and yields before an empty binding" {
+    let fit = DroppedFit {
+        ends: [0.0, 0.0], ribs: [0.0, 0.0], length: 0.0, pivot: panel_zero(), scale: 0.0,
+    }
+    let lo = point3(-1.0, -2.5, -0.5)
+    let hi = point3(1.0, 0.0, 0.5)
+    let p = [
+        point3(-0.9, -0.2, 0.0), point3(-0.9, -2.0, 0.0),
+        point3(0.9, -0.2, 0.0), point3(0.9, -2.0, 0.0),
+    ]
+    let counts = [0i64; 404]
+    let arms = [pattern_test_arm(), pattern_test_arm()]
+    let joints = [panel_zero(); 6]
+    let next = 0u64
+    assert dropped_fit(lo, hi, joints, 0.0, 1.7, 0.25, 0.85, [], mut p, mut counts,
+        mut fit, mut arms, mut next) == 3 && next == 1
+    assert dropped_fit(lo, hi, joints, 0.0, 1.7, 0.25, 0.85, [], mut p, mut counts,
+        mut fit, mut arms, mut next) == 2 && next == 1
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 2]
+    for cursor in [2u64, 5, 8, 0xffffffffffffffff] {
+        next = cursor
+        assert dropped_fit(lo, hi, joints, 0.0, 1.7, 0.25, 0.85, faces, mut p, mut counts,
+            mut fit, mut arms, mut next) == 0 && next == cursor
+    }
+}

@@ -1,0 +1,88 @@
+namespace ad_core
+
+// Phases count incidences, build row ends, fill rows backwards and visit
+// them breadth-first. During the last phase [head,tail) is the live queue.
+@repr(C)
+@derive(Copy)
+pub struct ComponentPass {
+    pub phase: u64
+    pub next: u64
+    pub head: u64
+    pub tail: u64
+}
+
+priv fn count_link(mut offsets: [u32], a: u64, b: u64) {
+    if a == b { return }
+    offsets[a] += 1
+    offsets[b] += 1
+}
+
+// Points with the same bit pattern can be split across multiple UV charts.
+// First traverse triangle incidences. Then use the same traversal on pairs
+// of charts linked by consecutive occurrences of each position. Both streams
+// keep all incidences: only the first encounter matters to a BFS.
+priv fn ground_components(
+    faces: [Triangle], pairs: [u32], mut offsets: [u32], mut storage: [u32],
+    mut marks: [u8], mut pass: ComponentPass,
+) -> u32 {
+    let n = marks.len()
+    if n > INCOMING.to_u64() || offsets.len() != n + 1 ||
+        faces.len() > 0xffffffffu64 / 6 || pairs.len() > 0xffffffff ||
+        pairs.len() % 2 != 0 || (faces.len() != 0 && pairs.len() != 0) { return 0 }
+    let base = 6 * faces.len() + pairs.len()
+    if storage.len() != base + n || pass.phase > 3 { return 0 }
+    if pass.phase == 3 {
+        let labels = [0u32]
+        return ordered_components(offsets, mut storage, mut marks, mut pass, 32768, mut labels[..0])
+    }
+
+    let total = if pass.phase == 1 { n } else { faces.len() + pairs.len() / 2 }
+    if pass.next > total { return 0 }
+    let end = std.num.min(pass.next + 8192, total)
+    if pass.phase == 1 {
+        for i in pass.next..end {
+            pass.tail += offsets[i].to_u64()
+            if pass.tail > base { return 0 }
+            offsets[i] = pass.tail.to_u32()
+        }
+        if end == total { offsets[n] = pass.tail.to_u32() }
+    } else {
+        let count = pass.phase == 0
+        for j in pass.next..end {
+            let i = if count { j } else { total - 1 - j }
+            if pairs.len() != 0 {
+                let a = pairs[2 * i].to_u64()
+                let b = pairs[2 * i + 1].to_u64()
+                if a >= n || b >= n { return 0 }
+                if count { count_link(mut offsets, a, b) }
+                else { prepend_edge(mut offsets, mut storage, a, b) }
+            } else {
+                let f = faces[i]
+                let a = f.a.to_u64()
+                let b = f.b.to_u64()
+                let c = f.c.to_u64()
+                // As in the original topology, discard a whole incomplete face.
+                if a >= n || b >= n || c >= n { continue }
+                if count {
+                    count_link(mut offsets, a, b)
+                    count_link(mut offsets, b, c)
+                    count_link(mut offsets, c, a)
+                } else {
+                    prepend_edge(mut offsets, mut storage, c, a)
+                    prepend_edge(mut offsets, mut storage, b, c)
+                    prepend_edge(mut offsets, mut storage, a, b)
+                }
+            }
+        }
+    }
+    pass.next = end
+    if end == total {
+        pass.next = 0
+        pass.phase += 1
+        if pass.phase == 3 {
+            pass.head = base
+            pass.tail = base
+        }
+    }
+    2
+}

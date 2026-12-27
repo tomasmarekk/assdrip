@@ -1,0 +1,97 @@
+namespace ad_core
+
+priv fn test_box(x: f64) -> Bounds {
+    Bounds { low: point3(x, x, x), high: point3(x + 1.0, x + 1.0, x + 1.0) }
+}
+
+priv fn test_node(start: u64, end: u64, left: u64, right: u64) -> BvhNode {
+    let zero = point3(0.0, 0.0, 0.0)
+    BvhNode { low: zero, high: zero, start, end, left, right }
+}
+
+test "refit returns exact face boxes and the first collapse in source order" {
+    let points = test_points()
+    let faces = [tri(0, 1, 2), tri(2, 4, 1), tri(1, 3, 0)]
+    let boxes = [test_box(5.0), test_box(5.0), test_box(5.0)]
+    let nodes = [test_node(0, 3, 0, 0)]
+    let out = [test_box(10.0)]
+    let order: [u64; 3] = [2, 0, 1]
+    let stage = stage_pose(points, faces, nodes, order, mut boxes, mut out) { _ => false }
+    assert stage == 1
+    assert out[0].high == point3(1.0, 2.0, 4.0)
+    assert boxes[0].low == point3(0.0, 0.0, 0.0)
+    assert boxes[0].high == point3(1.0, 2.0, 0.0)
+    assert boxes[1].low == point3(0.0, 0.0, 0.0)
+    assert boxes[1].high == point3(1.0, 2.0, 4.0)
+    assert boxes[2].high == point3(1.0, 0.0, 1.0)
+    faces[1] = tri(0, 3, 4)
+    faces[2] = tri(0, 0, 0)
+    assert stage_pose(points, faces, nodes, order, mut boxes, mut out) { _ => false } == (1u64 << 32) + 2
+    assert stage_pose(points, faces, [], [], mut boxes[..0], mut out[..0]) { _ => false } == (1u64 << 32) + 2
+    faces[1] = tri(1, 2, 5)
+    assert stage_pose(points, faces, nodes, order, mut boxes, mut out) { _ => false } == 0
+    assert stage_pose(points, faces, nodes, order, mut boxes[..2], mut out) { _ => false } == 0
+}
+
+test "refit evaluates leaves by permuted face order and merges children" {
+    let nodes = [test_node(0, 3, 1, 2), test_node(0, 1, 0, 0), test_node(1, 3, 0, 0)]
+    let faces = [test_box(1.0), test_box(19.0), test_box(3.0), test_box(-7.0)]
+    let out = [test_box(0.0), test_box(0.0), test_box(0.0)]
+    assert refit_nodes(nodes, [2, 0, 3], faces, mut out) == 1
+    assert out[1].low == faces[2].low && out[1].high == faces[2].high
+    assert out[2].low == faces[3].low && out[2].high == faces[0].high
+    assert out[0].low == faces[3].low && out[0].high == faces[2].high
+}
+
+test "refit rejects invalid leaves, cycles, order and capacity" {
+    let nodes = [test_node(0, 3, 1, 2), test_node(0, 1, 0, 0), test_node(1, 3, 0, 0)]
+    let faces = [test_box(1.0), test_box(2.0), test_box(3.0)]
+    let out = [test_box(0.0), test_box(0.0), test_box(0.0)]
+    let order: [u64; 3] = [2, 0, 1]
+    assert refit_nodes(nodes[..0], order, faces, mut out[..0]) == 0
+    assert refit_nodes(nodes, order, faces, mut out[..2]) == 0
+    assert refit_nodes(nodes, order[..2], faces, mut out) == 0
+    assert refit_nodes(nodes, [3, 0, 1], faces, mut out) == 0
+    assert refit_nodes(nodes, [2, 0, 3], faces, mut out) == 0
+    nodes[0].right = 3
+    assert refit_nodes(nodes, order, faces, mut out) == 0
+    nodes[0].right = 2
+    nodes[0].left = 0
+    assert refit_nodes(nodes, order, faces, mut out) == 0
+    nodes[0].left = 1
+    nodes[1].end = 2
+    assert refit_nodes(nodes, order, faces, mut out) == 0
+    nodes[1].end = 0
+    assert refit_nodes(nodes, order, faces, mut out) == 0
+}
+
+test "a refit checks the full pose and respects cancellation at each stage" {
+    let points = test_points()
+    let faces = [tri(0, 1, 2)]
+    let nodes = [test_node(0, 1, 0, 0)]
+    let boxes = [test_box(5.0)]
+    let out = [test_box(10.0)]
+    for cancel in 0..4 {
+        let status = stage_pose(points, faces, nodes, [0], mut boxes, mut out) { n => n == cancel }
+        assert status == (if cancel < 3 { 3u64 } else { 1u64 })
+        assert nodes[0].high == point3(0.0, 0.0, 0.0)
+    }
+    points[4].x = std.f64.INFINITY
+    assert stage_pose(points, faces, nodes, [0], mut boxes, mut out) { _ => false } == 0
+}
+
+test "a cancellation before the last refit block leaves the candidate tree unpublished" {
+    let pose = test_points()
+    let faces = [tri(0, 1, 2); 1025]
+    faces[1024] = tri(0, 0, 0)
+    let nodes = [test_node(0, 1, 0, 0)]
+    let boxes = [test_box(5.0); 1025]
+    let out = [test_box(10.0)]
+    let status = stage_pose(pose, faces, nodes, [0], mut boxes, mut out) { n => n == 1024 }
+    assert status == 3
+    assert boxes[1023].low == pose[0] && boxes[1024].low == test_box(5.0).low
+    assert out[0].low == test_box(10.0).low
+    let retry = stage_pose(pose, faces, nodes, [0], mut boxes, mut out) { _ => false }
+    assert retry == (1024u64 << 32) + 2
+    assert out[0].low == test_box(10.0).low
+}

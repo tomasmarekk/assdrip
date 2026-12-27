@@ -1,0 +1,192 @@
+namespace ad_core
+
+priv fn join_sample() -> MeshLayout {
+    MeshLayout { vertices: 3, faces: 1, sets: 2, slots: 2, bones: 5, influences: 6 }
+}
+
+test "combined outfit counts preserve rig and reject overflow before publication" {
+    let a = join_sample()
+    let b = join_sample()
+    let result = join_sample()
+    a.sets = 1
+    assert combine_plan(a, b, 0, mut result) == 1
+    assert result.vertices == 6 && result.faces == 2 && result.sets == 2
+    assert result.slots == 4 && result.bones == 5 && result.influences == 12
+    a.vertices = 4999997
+    a.faces = 4999999
+    a.slots = 30
+    assert combine_plan(a, b, 3, mut result) == 1
+    assert combine_plan(a, b, 2, mut result) == 4
+    a.slots = 31
+    assert combine_plan(a, b, 3, mut result) == 3
+    a.slots = 30
+    a.vertices = 0xffffffff
+    assert combine_plan(a, b, 3, mut result) == 3
+    a.bones = 0
+    assert combine_plan(a, b, 3, mut result) == 2
+    assert result.slots == 32 && result.vertices == 5000000 && result.faces == 5000000
+}
+
+test "combined layers use separate face material and weight index spaces" {
+    let a = join_sample()
+    let b = join_sample()
+    a.vertices = 45
+    a.influences = 98
+    a.slots = 8
+    let ends = [1u32, 4, 6]
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 1 }]
+    assert combine_indices(a, b, mut faces, mut ends) == 1
+    assert ends[0] == 99 && ends[1] == 102 && ends[2] == 104
+    assert faces[0].a == 47 && faces[0].b == 45 && faces[0].c == 46 && faces[0].slot == 9
+    assert combine_indices(a, b, mut faces, mut ends) == 0
+}
+
+test "combined layers reject malformed trailing weights and face references" {
+    let a = join_sample()
+    let ends = [2u32, 1, 6]
+    let faces = [Triangle { a: 1, b: 0, c: 2, slot: 1 }]
+    assert combine_indices(a, a, mut faces, mut ends) == 0
+    ends = [2u32, 4, 5]
+    assert combine_indices(a, a, mut faces, mut ends) == 0
+    ends = [2u32, 4, 6]
+    faces[0].c = 3
+    assert combine_indices(a, a, mut faces, mut ends) == 0
+    ends = [2u32, 4, 6]
+    faces[0].c = 2
+    faces[0].slot = 2
+    assert combine_indices(a, a, mut faces, mut ends) == 0
+}
+
+test "mask union joins adjacent runs and preserves disjoint rows" {
+    let runs = [
+        MaskRun { row: 4, first: 3, end: 9 },
+        MaskRun { row: 2, first: 1, end: 50 },
+        MaskRun { row: 4, first: 3, end: 23 },
+        MaskRun { row: 4, first: 1, end: 3 },
+        MaskRun { row: 4, first: 24, end: 1024 },
+    ]
+    assert combine_mask(mut runs) == 4
+    assert runs[0] == MaskRun { row: 2, first: 1, end: 50 }
+    assert runs[1] == MaskRun { row: 4, first: 1, end: 23 }
+    assert runs[2] == MaskRun { row: 4, first: 24, end: 1024 }
+    runs[1].row = 1024
+    assert combine_mask(mut runs) == 0
+}
+
+test "topology preserves all imported bits and rejects mismatched rows before writing" {
+    let faces = [Triangle { a: 3, b: 0xffffffff, c: 1, slot: 0x81726354 }; 2]
+    let source = [Provenance { polygon: 0xffffffff, corners: [2, 0, 0xffffffff] }; 2]
+    let none: [Provenance; 0] = []
+    let words = [7u32; 16]
+    assert combine_topology(faces, source[..1], 0, mut none, mut words) == 0
+    assert combine_topology(faces, source, 0, mut none, mut words[..15]) == 0
+    assert combine_topology(faces, source, 1, mut none, mut words) == 0
+    assert words[0] == 7 && words[15] == 7
+    assert combine_topology(faces, source, 0, mut none, mut words) == 1
+    assert words[0] == 3 && words[1] == 0xffffffff && words[2] == 1 && words[3] == 0x81726354
+    assert words[12] == 0xffffffff && words[13] == 2 && words[14] == 0 && words[15] == 0xffffffff
+}
+
+test "synthetic topology guards the last corner and writes optional provenance" {
+    let faces = [Triangle { a: 1, b: 2, c: 3, slot: 4 }]
+    let output = [Provenance { polygon: 0, corners: [0; 3] }; 2]
+    let empty: [Provenance; 0] = []
+    let words = [0u32; 8]
+    let limit = 0x100000000u64 / 3
+    assert combine_topology(faces, empty, std.u64.MAX, mut output[..1], mut words) == 0
+    assert combine_topology(faces, empty, limit, mut output[..1], mut words) == 0
+    assert combine_topology(faces, empty, 1, mut output, mut words) == 0
+    assert output[0].polygon == 0 && words[1] == 0
+    assert combine_topology(faces, empty, limit - 1, mut output[..1], mut words) == 1
+    assert words[7] == 0xfffffffe && output[0].corners[2] == 0xfffffffe
+    assert combine_topology(faces, empty, 1024, mut output[..0], mut words) == 1
+    assert words[4] == 1024 && words[5] == 3072 && words[7] == 3074
+}
+
+test "appending a layer admits the full skin before requesting a private suffix" {
+    let a = join_sample()
+    let prefix = [0u32, 1, 3, 6]
+    let offsets = [0u32, 2, 4, 6]
+    let next = a
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 1 }]
+    let ends = [2u32, 4, 6]
+    for n in 0..4u64 {
+        assert combine_layer(a, a, [0,0,0], 3, prefix[..n], offsets, mut faces, mut ends, mut next) == 0
+        assert combine_layer(a, a, [0,0,0], 3, prefix, offsets[..n], mut faces, mut ends, mut next) == 0
+    }
+    prefix[3] = 5
+    assert combine_layer(a, a, [0,0,0], 3, prefix, offsets, mut faces, mut ends, mut next) == 0
+    prefix[3] = 6
+    offsets[0] = 1
+    assert combine_layer(a, a, [0,0,0], 3, prefix, offsets, mut faces, mut ends, mut next) == 0
+    offsets[0] = 0
+    assert combine_layer(a, a, [0,0,0], 2, prefix, offsets, mut faces, mut ends, mut next) == 0
+    assert combine_layer(a, a, [0], 2, prefix, offsets, mut faces, mut ends, mut next) == 4
+    assert faces[0].a == 2 && ends[2] == 6 && next.vertices == 3
+    assert combine_layer(a, a, [0,0,0], 3, prefix, offsets, mut faces[..0], mut ends[..0], mut next) == 5
+    assert next.vertices == 6 && next.slots == 4 && next.influences == 12
+    assert combine_layer(a, a, [], 3, prefix, offsets, mut faces[..0], mut ends[..0], mut next) == 5
+    assert combine_layer(a, a, [0,0,255], 3, prefix, offsets, mut faces[..0], mut ends[..0], mut next) == 6
+    assert combine_layer(a, a, [255], 3, prefix, offsets, mut faces[..0], mut ends[..0], mut next) == 4
+    assert faces[0].a == 2 && ends[2] == 6
+    assert combine_layer(a, a, [0,0,0], 3, prefix, offsets, mut faces, mut ends, mut next) == 1
+    assert faces[0].a == 5 && faces[0].slot == 3 && ends[2] == 12
+}
+
+test "a zero-length outfit layer publishes no phantom weights or mutable suffix" {
+    let a = join_sample()
+    let prefix = [0u32, 1, 3, 6]
+    let offsets = [0u32]
+    let next = a
+    let faces: [Triangle; 0] = []
+    let ends: [u32; 0] = []
+    let empty = MeshLayout { vertices: 0, faces: 0, sets: 1, slots: 1, bones: 5, influences: 0 }
+    assert combine_layer(a, empty, [], 0, prefix, offsets, mut faces, mut ends, mut next) == 1
+    assert next.vertices == a.vertices && next.slots == 3 && next.influences == 6
+    empty.influences = 1
+    assert combine_layer(a, empty, [], 0, prefix, offsets, mut faces, mut ends, mut next) == 0
+    assert next.influences == 6
+    empty.bones = 4
+    assert combine_layer(a, empty, [1], 0, prefix, offsets, mut faces, mut ends, mut next) == 2
+}
+
+test "outfit approval checks the full fitted stream and prioritizes edits over a missing fit" {
+    let source = [Triangle { a: 2, b: 3, c: 1, slot: 1 }; 2]
+    let fitted = [Triangle { a: 2, b: 3, c: 1, slot: 1 }; 2]
+    let empty: [Provenance; 0] = []
+    let generated: [Provenance; 0] = []
+    let words: [u32; 0] = []
+    let facts = OutfitCheck { pending: 0, solved: 1, profile: 1, detail: 100, slots: 1, materials: 1 }
+    assert outfit_topology(source, empty, 0, mut generated, mut words, [facts], fitted) == 1
+    facts.detail = 99
+    assert outfit_topology(source, empty, 0, mut generated, mut words, [facts], fitted) == 4
+    facts.detail = 0
+    assert combine_source(source, fitted, facts) == 4
+    facts.detail = 255
+    assert combine_source(source, fitted, facts) == 1
+    assert combine_source(source, fitted[..1], facts) == 0
+    assert combine_source(source[..1], fitted, facts) == 0
+    assert outfit_topology(source, empty, 0, mut generated, mut words, [facts, facts], fitted) == 0
+    facts.materials = std.u64.MAX
+    assert combine_source(source, fitted, facts) == 0
+    facts.materials = 1
+    facts.profile = 2
+    assert combine_source(source, fitted, facts) == 0
+    facts.profile = 1
+    fitted[1].slot = 0
+    assert combine_source(source, fitted, facts) == 0
+    fitted[1].slot = 1
+    fitted[1].c = 5
+    assert combine_source(source, fitted, facts) == 0
+    facts.profile = 0
+    facts.solved = 0
+    assert combine_source(source, fitted, facts) == 3
+    facts.pending = 1
+    assert combine_source(source, fitted, facts) == 2
+    assert outfit_topology(source, empty, 1, mut generated, mut words, [facts], fitted) == 0
+    let dirty = [75u32; 16]
+    assert outfit_topology(source, empty, 0, mut generated, mut dirty, [facts], fitted) == 0
+    let unchecked: [OutfitCheck; 0] = []
+    assert outfit_topology(source, empty, 0, mut generated, mut dirty, unchecked, fitted) == 0
+    assert dirty[0] == 75 && dirty[15] == 75
+}

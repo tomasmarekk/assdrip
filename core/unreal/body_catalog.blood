@@ -1,0 +1,383 @@
+namespace ad_core
+
+// The catalogue spans many independent files. None of their per-file
+// limits bounds the combined UTF-8 bytes of a complete discovery.
+priv fn catalog_layout(ends: [u64], bytes: u64) -> bool {
+    if ends.len() == 0 || ends[0] != 0 || ends[ends.len() - 1] != bytes { return false }
+    for i in 1..ends.len() {
+        if ends[i] < ends[i - 1] { return false }
+    }
+    true
+}
+
+priv fn catalog_field(text: [u8], ends: [u64], i: u64) -> [u8] {
+    text[ends[i]..ends[i + 1]]
+}
+
+// Raw catalogue rows are [hash, name, mesh, project, build, working rig].
+priv fn size_candidate(text: [u8], offsets: [u64], base: u64, row: u64) -> bool {
+    for field in [0u64, 2, 3, 4, 5] {
+        let same = std.bytes.eq(
+            catalog_field(text, offsets, base * 6 + field),
+            catalog_field(text, offsets, row * 6 + field),
+        )
+        if same != (field >= 3) { return false }
+    }
+    true
+}
+
+// The editor receives the existing order. A new menu (12) starts with
+// the first candidate. A reopened one (13) may be deliberately empty.
+// Its low bit carries checkbox state, even after reordering the shelf.
+priv fn companion_bodies(
+    text: [u8], offsets: [u64], active: [u8], mut rows: [u64], query: u32,
+) -> u64 {
+    for i in 0..rows.len() {
+        let base = rows[i]
+        if !std.bytes.eq(active, catalog_field(text, offsets, base * 6)) { continue }
+        let count = 0u64
+        for j in 0..rows.len() {
+            let row = rows[j]
+            if !size_candidate(text, offsets, base, row) { continue }
+            if query == 3 {
+                rows[count] = row
+            } else {
+                let key = catalog_field(text, offsets, row * 6)
+                let selected = for k in rows.len() * 6..offsets.len() - 1 {
+                    if std.bytes.eq(key, catalog_field(text, offsets, k)) { break true }
+                } else { query == 12 && count == 0 }
+                rows[count] = 2 * row + if selected { 1u64 } else { 0u64 }
+            }
+            count += 1
+        }
+        return count + 1
+    }
+    1
+}
+
+// A single folder contributes one card per hash. No ordering or sort
+// scratch is needed. Each request has its own output slot. Stop at the
+// first missing or ambiguous label, keeping repeated requests separate.
+// Refresh (11) checks identity only, irrespective of renamed profiles.
+priv fn size_prefix(
+    text: [u8], offsets: [u64], active: [u8], mut rows: [u64], names: bool,
+) -> u64 {
+    let fields = offsets.len() - 1
+    if fields < rows.len() || (fields - rows.len()) % 6 != 0 { return 0 }
+    let count = (fields - rows.len()) / 6
+    let base = for i in 0..count {
+        if std.bytes.eq(active, catalog_field(text, offsets, 6 * i)) { break i }
+    } else { return 1 }
+    for i in 0..rows.len() {
+        let key = catalog_field(text, offsets, 6 * count + i)
+        let found = count
+        for j in 0..count {
+            if !std.bytes.eq(key, catalog_field(text, offsets, 6 * j)) &&
+                !(names && std.bytes.eq(key, catalog_field(text, offsets, 6 * j + 1))) { continue }
+            if !size_candidate(text, offsets, base, j) { continue }
+            if found != count { return i + 1 }
+            found = j
+            if !names { break }
+        }
+        if found == count { return i + 1 }
+        rows[i] = found
+    }
+    rows.len() + 1
+}
+
+// Earlier libraries shadow later copies by profile hash, before checking
+// startup preferences. The low bit records the presence of studio.json.
+// Only the host opens the chosen profile or reads optional appearance data.
+priv fn starter_rank(name: [u8], location: u64) -> u64 {
+    let named = if std.bytes.eq(name, "Ada") { 0u64 } else { 1u64 }
+    2 * (1 - (location & 1)) + named
+}
+
+// A clip is identified by its directory entry, even when two motions
+// have the same display name. The host supplies only that last native
+// component and the result of comparing each profile identity.
+priv fn motion_order(name: [u8]) -> u8 {
+    if std.bytes.eq(name, "Custom") { return 0 }
+    if std.bytes.eq(name, "Walk") { return 1 }
+    if std.bytes.eq(name, "Run") { return 2 }
+    if std.bytes.eq(name, "Body_ROM") { return 3 }
+    4
+}
+
+priv fn compare_motion(
+    text: [u8], offsets: [u64], query: u32, active: [u8], a: u64, b: u64,
+) -> Ordering {
+    let first = catalog_field(text, offsets, 2 * a + 1)
+    let second = catalog_field(text, offsets, 2 * b + 1)
+    let prefer_a = query == 5 && std.bytes.eq(active, first)
+    let prefer_b = query == 5 && std.bytes.eq(active, second)
+    layer_flag(prefer_b).cmp(layer_flag(prefer_a))
+        .then(motion_order(first).cmp(motion_order(second)))
+        .then(std.bytes.cmp(first, second))
+        .then(std.bytes.cmp(catalog_field(text, offsets, 2 * a), catalog_field(text, offsets, 2 * b)))
+        .then(a.cmp(b))
+}
+
+priv fn library_motions(
+    text: [u8], offsets: [u64], linked: [u64], query: u32, active: [u8], mut rows: [u64],
+) -> u64 {
+    // Switching bodies prefers a named clip but may fall back. Startup
+    // requires an exact match. Both need just the first in catalogue
+    // order, while the size editor needs every match to detect ambiguity.
+    let one = query == 5 || query == 9
+    let count = 0u64
+    for i in 0..linked.len() {
+        if linked[i] > 1 { return 0 }
+        if linked[i] == 0 { continue }
+        if (query == 6 || query == 9) && !std.bytes.eq(active, catalog_field(text, offsets, 2 * i + 1)) {
+            continue
+        }
+        if one {
+            if count == 0 || compare_motion(text, offsets, query, active, i, rows[0]) is .Less {
+                rows[0] = i
+            }
+            count = 1
+        } else {
+            rows[count] = i
+            count += 1
+        }
+    }
+    if count > 1 {
+        std.slice.sort_unstable_by(mut rows[..count]) { a, b =>
+            compare_motion(text, offsets, query, active, a, b)
+        }
+    }
+    count + 1
+}
+
+// The local garment library retains every readable card, including entries
+// with identical timestamps. Ties use the original case-sensitive key.
+priv fn garment_order(text: [u8], offsets: [u64], created: [u64], mut rows: [u64]) -> u64 {
+    if rows.len() != created.len() { return 0 }
+    for i in 0..rows.len() {
+        if !library_id(catalog_field(text, offsets, i), 6) { return 0 }
+        rows[i] = i
+    }
+    std.slice.sort_unstable_by(mut rows) { a, b =>
+        if created[a] == created[b] {
+            std.bytes.cmp(catalog_field(text, offsets, a), catalog_field(text, offsets, b)).then(a.cmp(b))
+        } else {
+            created[b].cmp(created[a])
+        }
+    }
+    rows.len() + 1
+}
+
+// Never issue editor instructions for a foreign capture or mixed roots.
+// A browse request cannot simultaneously submit an explicit selection.
+priv fn motion_request(text: [u8], offsets: [u64], flags: [u64], capture: [u8]) -> u64 {
+    if flags.len() != 2 || flags[0] > 1 || flags[1] > 1 || !library_id(capture, 6) ||
+        (flags[1] == 1 && offsets.len() != 1) { return 0 }
+    let root = if flags[0] == 1 { "/MetaHumanCharacter/Optional/Animation/" } else { "/Game/" }
+    for i in 0..offsets.len() - 1 {
+        let path = catalog_field(text, offsets, i)
+        if !capture_path(path, root) || std.bytes.find(path, 0, path.len(), "..") < path.len() {
+            return 0
+        }
+    }
+    1
+}
+
+// The desktop asks for two indexes over the same list. Both refer to
+// positions in the final, alphabetic list (not the OS enumeration). The
+// host interns opaque, potentially unbounded body IDs for exact equality.
+@repr(C) @derive(Copy)
+pub struct BodySlot {
+    pub origin: u64
+    pub body: u64
+    pub by_hash: u64
+    pub grouped: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct BodyGroup {
+    pub first: u64
+    pub end: u64
+    pub distinct: u64
+    pub required: u64
+}
+
+priv fn body_groups(
+    rows: [u64], mut slots: [BodySlot], mut groups: [BodyGroup],
+) {
+    let required = [0u64, 2, 4, 0]
+    let next = 0u64
+    for kind in 0..4u64 {
+        let first = next
+        let distinct = 0u64
+        // The labels only distinguish incomplete sets. Stop searching
+        // for novel identities once a set is complete.
+        let seen = [0u64; 4]
+        for i in 0..rows.len() {
+            let slot = slots[rows[i]]
+            if slot.origin != kind { continue }
+            slots[next].grouped = i
+            next += 1
+            if distinct >= required[kind] { continue }
+            let known = for j in 0..distinct {
+                if seen[j] == slot.body { break true }
+            } else { false }
+            if !known {
+                seen[distinct] = slot.body
+                distinct += 1
+            }
+        }
+        groups[kind] = BodyGroup { first, end: next, distinct, required: required[kind] }
+    }
+}
+
+// Once the catalogue indexes refer to the final display order, the two
+// input columns are dead. Reuse them as inverse permutations. Each swap
+// places the next survivor in its final slot, moving the displaced entry
+// back into the suffix. Even a filtered list needs no second card table.
+priv fn arrange_cards(mut rows: [u64], mut slots: [BodySlot]) {
+    for i in 0..slots.len() {
+        slots[i].origin = i
+        slots[i].body = i
+    }
+    for i in 0..rows.len() {
+        let take = slots[rows[i]].body
+        let displaced = slots[i].origin
+        slots[take].origin = displaced
+        slots[displaced].body = take
+        rows[i] = take
+    }
+}
+
+// Ordinary catalogue order also breaks ties between startup candidates.
+priv fn compare_card(
+    text: [u8], offsets: [u64], width: u64, locations: [u64], a: u64, b: u64,
+) -> Ordering {
+    let roots = if locations.len() == 0 { Ordering.Equal } else {
+        (locations[a] >> 1).cmp(locations[b] >> 1)
+    }
+    roots.then(std.bytes.cmp(catalog_field(text, offsets, width * a + 1), catalog_field(text, offsets, width * b + 1)))
+        .then(std.bytes.cmp(catalog_field(text, offsets, width * a), catalog_field(text, offsets, width * b)))
+}
+
+/// Query 0 lists all registered bodies, 1 selects a startup body and 2
+/// looks up an exact profile without receiving its display name. Query 3
+/// adds the mesh, project, build and working skeleton to select other sizes.
+/// It may also filter an already ordered catalogue without the OS locations.
+/// For motions, 4 lists, 5 chooses one with fallback and 6 finds all
+/// exact matches. Query 7 orders garment cards. Query 8 checks an editor
+/// motion request and takes no output rows. Query 9 requires the first
+/// exact clip in library order. Queries 10–13 append request keys to
+/// the six-field bodies of a single library. A local list supplies one
+/// slot per input. The shelf also requests four groups. A fresh capture
+/// list has no groups and must keep every source, including duplicate IDs.
+/// For these two in-place lists each output row is a forward swap, not an
+/// original index. The consumed origin and body columns are scratch.
+/// Return retained count plus one or zero on error.
+@export("ad_library_catalog")
+pub fn body_catalog(
+    text: [u8], offsets: [u64], locations: [u64], query: u32, active: [u8], mut rows: [u64],
+    mut slots: [BodySlot], mut groups: [BodyGroup],
+) -> u64 {
+    if query > 13 || !catalog_layout(offsets, text.len()) || (query == 8 && rows.len() != 0) { return 0 }
+    let desktop = groups.len() != 0
+    let captures = !desktop && slots.len() != 0
+    if desktop || captures {
+        if query != 0 || slots.len() != rows.len() || (desktop && groups.len() != 4) ||
+            locations.len() != 0 { return 0 }
+        for slot in slots { if slot.origin >= 4 { return 0 } }
+    }
+    if query >= 10 {
+        if locations.len() != 0 { return 0 }
+        if query <= 11 { return size_prefix(text, offsets, active, mut rows, query == 10) }
+        let fields = offsets.len() - 1
+        if rows.len() > fields / 6 || fields - rows.len() * 6 > (if query == 12 { 0u64 } else { 7u64 }) {
+            return 0
+        }
+        for i in 0..rows.len() { rows[i] = i }
+        return companion_bodies(text, offsets, active, mut rows, query)
+    }
+    let one = query == 2 || query == 5 || query == 9
+    let n = if one { locations.len() } else if query == 8 { offsets.len() - 1 } else { rows.len() }
+    // Existing callers may supply a full row table for a single choice.
+    if one && rows.len() != n && (n == 0 || rows.len() != 1) { return 0 }
+    if (query == 4 || query == 6) && locations.len() != n { return 0 }
+    // The exact lookup accepts both compact hashes and original [hash, name] rows.
+    let hashes = query == 2 && offsets.len() - 1 == n
+    let width = if query == 3 { 6u64 } else if hashes || query == 7 || query == 8 { 1u64 } else { 2u64 }
+    if (offsets.len() - 1) / width != n || offsets.len() != n * width + 1 { return 0 }
+    if query == 8 { return motion_request(text, offsets, locations, active) }
+    if query == 7 { return garment_order(text, offsets, locations, mut rows) }
+    if query >= 4 { return library_motions(text, offsets, locations, query, active, mut rows) }
+    let supplied = query == 3 && locations.len() == 0
+    if !desktop && !captures && !supplied && locations.len() != n { return 0 }
+    for i in 1..locations.len() {
+        if locations[i] >> 1 < locations[i - 1] >> 1 { return 0 }
+    }
+    if query == 2 {
+        // Rows are collected in root order. Within a root each directory
+        // is the lowercase hash of its card, hence at most one match.
+        for i in 0..n {
+            if std.bytes.eq(active, catalog_field(text, offsets, width * i)) {
+                rows[0] = i
+                return 2
+            }
+        }
+        return 1
+    }
+
+    for i in 0..n { rows[i] = i }
+    if captures {
+        std.slice.sort_unstable_by(mut rows) { a, b =>
+            compare_card(text, offsets, width, locations, a, b).then(a.cmp(b))
+        }
+        arrange_cards(mut rows, mut slots)
+        return n + 1
+    }
+    if supplied { return companion_bodies(text, offsets, active, mut rows, query) }
+    std.slice.sort_unstable_by(mut rows) { a, b =>
+        std.bytes.cmp(catalog_field(text, offsets, width * a), catalog_field(text, offsets, width * b))
+            .then(a.cmp(b))
+    }
+    let count = 0u64
+    for i in 0..n {
+        let row = rows[i]
+        if count > 0 && std.bytes.eq(
+            catalog_field(text, offsets, width * rows[count - 1]),
+            catalog_field(text, offsets, width * row),
+        ) { continue }
+        if desktop { slots[row].grouped = count }
+        rows[count] = row
+        count += 1
+    }
+    if query == 1 && count > 0 {
+        // Defeat shadowed duplicates before ranking. A tie uses ordinary
+        // catalogue order. No second sort is needed for one selection.
+        let best = rows[0]
+        let rank = starter_rank(catalog_field(text, offsets, 2 * best + 1), locations[best])
+        for i in 1..count {
+            let row = rows[i]
+            let next = starter_rank(catalog_field(text, offsets, 2 * row + 1), locations[row])
+            if next < rank || (next == rank && compare_card(text, offsets, 2, locations, row, best) is .Less) {
+                best = row
+                rank = next
+            }
+        }
+        rows[0] = best
+        return 2
+    }
+    std.slice.sort_unstable_by(mut rows[..count]) { a, b =>
+        compare_card(text, offsets, width, locations, a, b)
+    }
+    if desktop {
+        // Invert the earlier hash ranks before constructing the group index.
+        for i in 0..count {
+            let rank = slots[rows[i]].grouped
+            slots[rank].by_hash = i
+        }
+        body_groups(rows[..count], mut slots, mut groups)
+        arrange_cards(mut rows[..count], mut slots)
+    }
+    if query == 3 { return companion_bodies(text, offsets, active, mut rows[..count], query) }
+    count + 1
+}

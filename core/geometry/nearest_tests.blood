@@ -1,0 +1,45 @@
+namespace ad_core
+
+priv fn empty_hit() -> SurfaceHit {
+    let v = point3(0.0, 0.0, 0.0)
+    SurfaceHit { point: v, normal: v, bary: v, face: 0, distance: 0.0, ambiguous: 0 }
+}
+
+test "nearest projects to each Voronoi region and resolves coincident faces by ID" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let t = [a, b, c]
+    assert closest_bary(t, a) == point3(1.0, 0.0, 0.0)
+    assert closest_bary(t, b) == point3(0.0, 1.0, 0.0)
+    assert closest_bary(t, c) == point3(0.0, 0.0, 1.0)
+    assert closest_bary(t, point3(0.5, -0.5, 0.0)) == point3(0.5, 0.5, 0.0)
+    assert closest_bary(t, point3(-0.5, 0.5, 1.0)) == point3(0.5, 0.0, 0.5)
+    assert closest_bary(t, point3(0.6, 0.6, 2.0)) == point3(0.0, 0.5, 0.5)
+    let tri = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let root = BvhNode { low: a, high: add3(b, c), start: 0, end: 2, left: 1, right: 2 }
+    let left = BvhNode { low: a, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }
+    let right = BvhNode { low: a, high: add3(b, c), start: 1, end: 2, left: 0, right: 0 }
+    let nodes = [root, left, right]
+    let query = [point3(0.25, 0.25, -0.125)]
+    let hits = [empty_hit()]
+    assert nearest_surface(t, [tri,tri], [8,0], [1,0], nodes, query, 1, mut hits) == 1
+    assert hits[0].face == 0 && hits[0].ambiguous == 1 && hits[0].normal.z == -1.0
+    assert hits[0].bary == point3(0.5, 0.25, 0.25) && hits[0].distance == 0.125
+    assert nearest_surface(t, [tri,tri], [8,0], [1,0], nodes, query, 0, mut hits) == 1
+    assert hits[0].face == 0 && hits[0].normal == a && hits[0].ambiguous == 1
+}
+
+test "nearest rejects bad permutations and detects open edges" {
+    let a = point3(0.0, 0.0, 0.0)
+    let t = [a, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: a, high: t[1], start: 0, end: 1, left: 0, right: 0 }]
+    let hits = [empty_hit()]
+    assert nearest_surface(t, faces, [2], [0], nodes, [a], 1, mut hits) == 1
+    assert hits[0].ambiguous == 1
+    assert nearest_surface(t, faces, [1], [0], nodes, [a], 1, mut hits) == 1
+    assert hits[0].ambiguous == 0
+    assert nearest_surface(t, faces, [2], [4], nodes, [a], 1, mut hits) == 0
+    assert nearest_surface(t, faces, [], [0], nodes, [a], 1, mut hits) == 0
+}

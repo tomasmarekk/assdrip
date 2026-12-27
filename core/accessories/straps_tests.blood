@@ -1,0 +1,136 @@
+namespace ad_core
+
+priv fn strap_basis() -> PatternBasis {
+    PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) }
+}
+
+priv fn empty_belt() -> BandFrame {
+    BandFrame { turn: strap_basis(), origin: panel_zero(), width: 0.0, depth: 0.0,
+        seat: panel_zero(), fit: panel_zero() }
+}
+
+test "strap radii suppress a buckle and tolerate an open sector opposite the inner edge" {
+    let v = [0.2f64; 24]
+    v[0] = 0.9
+    assert band_radius(v, 0) == 0.2
+    v[1] = std.f64.INFINITY
+    v[23] = std.f64.INFINITY
+    assert band_radius(v, 0) == std.f64.INFINITY
+    let (width, shift) = band_extent(v, 0, 0.8)
+    assert (width - 0.46).abs() < 1e-14 && (shift - 0.03).abs() < 1e-14
+    v[11] = std.f64.INFINITY
+    v[12] = std.f64.INFINITY
+    let (missing, _) = band_extent(v, 0, 0.8)
+    assert !missing.is_finite()
+}
+
+test "strap seat distinguishes a missing body slice and an invalid band frame" {
+    let frame = empty_belt()
+    let joint = head_axis(1)
+    let pts = [point3(-0.2, 1.0, -0.02), point3(0.2, 1.0, 0.02)]
+    assert band_seat(pts, joint, 2.0, 0, mut frame) == 0
+    frame.width = 0.3
+    frame.depth = 0.22
+    assert band_seat(pts, joint, 2.0, 1, mut frame) == 2
+    assert band_seat(pts, joint, 2.0, 0, mut frame) == 1
+    assert frame.seat.y == 1.054 && frame.fit.x == frame.fit.y * 1.1 && frame.fit.z == frame.fit.y * 0.9
+    let out = [panel_zero()]
+    assert band_apply(frame, mut out, 0) == 1 && out[0] == frame.seat
+    assert band_apply(frame, mut out, 1) == 0
+    assert band_apply(frame, mut out, std.u64.MAX) == 0
+}
+
+@tag("native")
+test "strap scan requires sixteen angular sectors across batches and validates each slice" {
+    let frame = empty_belt()
+    let r = [std.f64.INFINITY; 24]
+    let level = [std.f64.NEG_INFINITY; 24]
+    let lo = point3(-0.1,-0.1,-1.0)
+    let hi = point3(0.1,0.1,-0.8)
+    assert provide { DressMath } { band_scan([], lo, hi, 0, 0, mut r[..23], mut level, mut frame) } == 0
+    assert provide { DressMath } { band_scan([], lo, hi, 0, 0, mut r, mut level[..23], mut frame) } == 0
+    assert provide { DressMath } { band_scan([lo;2049], lo, hi, 0, 0, mut r, mut level, mut frame) } == 0
+    let rim = [lo;24]
+    for i in 0..24u64 {
+        let angle = DRESS_TAU * i.to_f64() / 24.0
+        rim[i] = point3(0.1 * angle.cos(), 0.1 * angle.sin(), -1.0)
+    }
+    assert provide { DressMath } { band_scan(rim[..15], lo, hi, 0, 1, mut r, mut level, mut frame) } == 2
+    assert provide { DressMath } { band_scan(rim[15..], lo, hi, 0, 1, mut r, mut level, mut frame) } == 1
+    assert frame.origin.z == -1.0 && (frame.width - 0.2).abs() < 1e-14
+}
+
+test "strap ends stay fixed while the middle lifts over the shoulder" {
+    let a = point3(0.12, 0.1, -0.15)
+    let b = point3(0.41, 0.82, 0.15)
+    for anchor in [point3(0.14, b.y, 0.0), point3(0.34, a.y, a.z)] {
+        assert open_strap(anchor, a, b) == anchor
+    }
+    let p = open_strap(point3(0.18, 0.5, 0.14), a, b)
+    let q = open_strap(point3(-0.18, 0.5, 0.14), a, b)
+    assert p.y > 0.85 && p.z > 0.4
+    assert p == point3(-q.x, q.y, q.z)
+}
+
+test "strap islands share a bend domain across separate seams and reject stale IDs" {
+    let z = panel_zero()
+    let frame = PackFrame { turn: strap_basis(), mid: z, offset: z, origin: z,
+        height: 1.0, depth: 0.20, scale: 1.0, mode: PACK_FOLDED }
+    let empty = StrapSpan { lo: head_splat(std.f64.INFINITY), hi: head_splat(std.f64.NEG_INFINITY) }
+    let spans = [empty;7]
+    let sides = [empty;2]
+    let a = point3(0.12, 0.1, -0.15)
+    let b = point3(0.30, 0.82, 0.15)
+    let common = point3(0.18, 0.5, 0.14)
+    let pts = [a, common, b, point3(0.15,0.16,-0.08), common, point3(0.18,0.77,0.12), z]
+    let ids = [0u64,0,0,1,1,1,2]
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, 0) == 7
+    assert sides[1].lo == a && sides[1].hi == b
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, 7) == 14
+    assert pts[1] == pts[4] && pts[1].y > 0.85 && pts[6] == z
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, 14) == 0
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, std.u64.MAX) == 0
+    assert pack_apply(frame, ids, mut spans[..6], mut sides, mut pts, 0) == 0
+    assert pack_apply(frame, ids, mut spans, mut sides[..1], mut pts, 0) == 0
+    assert pack_apply(frame, [], mut spans, mut sides, mut pts, 0) == 0
+    ids[0] = 7
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, 7) == 0
+    assert pack_apply(frame, ids, mut spans, mut sides, mut pts, 0) == 0
+}
+
+test "strap panel search resolves ties in source order and keeps planes between batches" {
+    let planes = [std.f64.NEG_INFINITY;4]
+    let mid = panel_zero()
+    let size = head_splat(1.0)
+    assert pack_panels([mid], mid, size, mut planes) == 1
+    assert pack_panels([point3(0.0,0.0,0.5)], mid, size, mut planes) == 2
+    assert pack_panels([head_axis(0)], mid, size, mut planes) == 2
+    assert pack_panels([mid], mid, size, mut planes[..3]) == 0
+    assert pack_panels([mid;2049], mid, size, mut planes) == 0
+}
+
+test "strap projection polls before the first bend and discards an invalid last island" {
+    let z = panel_zero()
+    let frame = PackFrame { turn: strap_basis(), mid: z, offset: z, origin: head_axis(0),
+        height: 1.0, depth: 0.20, scale: 1.0, mode: PACK_FOLDED }
+    let empty = StrapSpan { lo: head_splat(std.f64.INFINITY), hi: head_splat(std.f64.NEG_INFINITY) }
+    let ids = [0u64;3]
+    let spans = [empty;3]
+    let pts = [z;3]
+    assert project_straps(frame, ids, mut spans, mut pts, { first => first == 3 }) == std.u64.MAX
+    assert pts[0] == z && pts[2] == z && spans[0].lo == z
+    ids[2] = 3
+    assert project_straps(frame, ids, mut spans, mut pts, { _ => false }) == 0
+    ids[2] = 2
+    assert project_straps(frame, ids, mut spans, mut pts, { _ => false }) == 6
+    assert pts[0] == head_axis(0) && pts[2] == head_axis(0)
+}
+
+@tag("native")
+test "strap measurement distinguishes a negative probe and cancellation before the first page" {
+    let frame = empty_belt()
+    let lo = point3(-0.1,-0.1,-1.0)
+    let hi = point3(0.1,0.1,-0.8)
+    assert provide { DressMath } { measure_band([lo,hi], lo, hi, 0, mut frame, { _ => true }) } == 3
+    assert provide { DressMath } { measure_band([lo,hi], lo, head_axis(1), 0, mut frame, { _ => true }) } == 2
+}

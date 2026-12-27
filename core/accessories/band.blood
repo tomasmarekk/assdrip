@@ -1,0 +1,179 @@
+namespace ad_core
+
+// A raised band can have a buckle, a dangling pouch or a long tail. Measure
+// opposite radii at its upper edge before placing it on the neck or waist.
+@repr(C)
+pub struct BandFrame {
+    pub turn: PatternBasis
+    pub origin: Position
+    pub width: f64
+    pub depth: f64
+    pub seat: Position
+    pub fit: Position
+}
+
+priv fn band_radius(radius: [f64], i: u64) -> f64 {
+    let a = radius[(i + 23) % 24]
+    let b = radius[i]
+    let c = radius[i + 1]
+    a.min(b).max(a.max(b).min(c))
+}
+
+priv fn band_extent(radius: [f64], i: u64, width: f64) -> (f64, f64) {
+    let a = band_radius(radius, i)
+    let b = band_radius(radius, i + 12)
+    let inner = a.min(b)
+    if !inner.is_finite() { return (std.f64.INFINITY, 0.0) }
+    // A missing buckle can expose the wider outer edge on one side.
+    let shift = ((a.min(1.3 * inner) - b.min(1.3 * inner)) * 0.5).clamp(-width, width)
+    (2.0 * (inner + shift.abs()), shift)
+}
+
+// Status 2 is a normal negative identification. The empty first call
+// preserves the original bounds check before the first cancellation point.
+priv fn band_scan(
+    points: [Position], lo: Position, hi: Position, tie: u32, finish: u32,
+    mut radius: [f64], mut level: [f64], mut frame: BandFrame,
+) -> u32 needs { DressMath } {
+    if radius.len() != 24 || level.len() != 24 || points.len() > 2048 ||
+        tie > 1 || finish > 1 { return 0 }
+    let span = sub3(hi, lo)
+    let width = span.x.max(span.y)
+    let center = scale3(add3(hi, lo), 0.5)
+    if width < 1e-8 || hi.z >= -0.44 * width || center.z.abs() > width * 15.0 ||
+        center.x.abs().max(center.y.abs()) > 0.24 * width ||
+        lo.x >= 0.0 || hi.x <= 0.0 || lo.y >= 0.0 || hi.y <= 0.0 { return 2 }
+    if !finite3(lo) || !finite3(hi) { return 0 }
+    let tail = frame.origin
+    for p in points {
+        if !finite3(p) { return 0 }
+        let angle = DressMath.atan2(p.y, p.x)
+        let bin = ((angle / DRESS_TAU * 24.0).round() + 24.0).to_u64() % 24
+        if p.z < lo.z + 0.38 * span.z {
+            let r = DressMath.hypot(p.x, p.y)
+            radius[bin] = radius[bin].min(r)
+        }
+        level[bin] = level[bin].max(-p.z)
+        if p.z > hi.z - span.z * 0.2 { tail = add3(tail, point3(p.x, p.y, 0.0)) }
+    }
+    if finish == 0 {
+        frame.origin = tail
+        return 1
+    }
+    let seen: u32 = 0
+    for r in radius { if r.is_finite() { seen += 1 } }
+    if seen < 16 { return 2 }
+    let (x, dx) = band_extent(radius, 0, width)
+    let (y, dy) = band_extent(radius, 6, width)
+    if !x.is_finite() || !y.is_finite() || x.min(y) < 0.26 * width { return 2 }
+    let side = if tie == 1 { tail.x.abs() > tail.y.abs() } else { y > x * 1.08 }
+    let turn = if side {
+        [head_axis(2), scale3(head_axis(0), -1.0), scale3(head_axis(1), -1.0)]
+    } else {
+        [head_axis(0), head_axis(2), scale3(head_axis(1), -1.0)]
+    }
+    if tie == 1 && columns3(turn, tail).z < 0.0 {
+        let flip = foot_yaw(3.141592653589793)
+        turn = foot_compose(flip, turn)
+    }
+    frame.turn = PatternBasis { x: turn[0], y: turn[1], z: turn[2] }
+    frame.origin = point3(dx, dy, -head_middle(level))
+    frame.width = if side { y } else { x }
+    frame.depth = if side { x } else { y }
+    1
+}
+
+priv fn band_seat(
+    body: [Position], joint: Position, height: f64, tie: u32, mut frame: BandFrame,
+) -> u32 {
+    if !finite3(joint) || !height.is_finite() || height <= 0.0 || tie > 1 ||
+        !(frame.width > 0.0) || !(frame.depth > 0.0) { return 0 }
+    let dy = height * (if tie == 1 { 0.016 } else { 0.0 })
+    let limit = height * (if tie == 1 { 0.05 } else { 0.13 })
+    let band = empty_band()
+    for p in body {
+        if (p.y - joint.y - dy).abs() <= height * 0.009 && (p.x - joint.x).abs() <= limit {
+            include_point(mut band, p)
+        }
+    }
+    if !finite3(band.lo) || !finite3(band.hi) { return 2 }
+    let cap = height * (if tie == 1 { 0.084 } else { 0.192 })
+    let ease = if tie == 1 { 0.016f64 } else { 0.008f64 }
+    let across = (band.hi.x - band.lo.x + ease).min(cap) / frame.width
+    let along = (band.hi.z - band.lo.z + ease).min(cap) / frame.depth
+    let scale = (across * along).sqrt()
+    frame.fit = point3(across.clamp(scale * 0.9, scale * 1.1), scale, along.clamp(scale * 0.9, scale * 1.1))
+    frame.seat = scale3(add3(band.lo, band.hi), 0.5)
+    frame.seat.y = joint.y + height * (if tie == 1 { 0.015 } else { 0.027 })
+    if finite3(frame.fit) && finite3(frame.seat) { 1 } else { 0 }
+}
+
+// A shared projection cursor always names the next unvisited point.
+// Zero is reserved for invalid input, including a stale final cursor.
+priv fn strap_end(first: u64, count: u64) -> u64 {
+    first + std.num.min(count - first, 2048u64)
+}
+
+priv fn band_apply(frame: BandFrame, mut points: [Position], first: u64) -> u64 {
+    if first >= points.len() || !(frame.fit.y > 0.0) { return 0 }
+    let end = strap_end(first, points.len())
+    for i in first..end {
+        let point = points[i]
+        let p = pattern_rotate(frame.turn, sub3(point, frame.origin))
+        let q = add3(frame.seat, point3(p.x * frame.fit.x, p.y * frame.fit.y, p.z * frame.fit.z))
+        if !finite3(q) { return 0 }
+        points[i] = q
+    }
+    end
+}
+
+// Preserve the negative bounds probe before the first poll. The 24
+// angular bins span every page, including a partial final one.
+priv fn measure_band(
+    points: [Position], lo: Position, hi: Position, tie: u32,
+    mut frame: BandFrame, cancelled: u64 -> bool,
+) -> u32 needs { DressMath } {
+    let radius = [std.f64.INFINITY; 24]
+    let level = [std.f64.NEG_INFINITY; 24]
+    let first = 0u64
+    let end = 0u64
+    loop {
+        let last = end == points.len()
+        let status = band_scan(points[first..end], lo, hi, tie, if last { 1u32 } else { 0u32 },
+            mut radius, mut level, mut frame)
+        if last || status != 1 { return status }
+        first = end
+        if cancelled(first) { return 3 }
+        end = strap_end(first, points.len())
+    }
+}
+
+priv fn project_band(
+    body: [Position], joint: Position, height: f64, tie: u32, mut frame: BandFrame,
+    mut points: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    let status = band_seat(body, joint, height, tie, mut frame)
+    if status != 1 { return status }
+    let first = 0u64
+    while first < points.len() {
+        if cancelled(first) { return 3 }
+        let next = band_apply(frame, mut points, first)
+        if next <= first || next > points.len() || next - first > 2048 { return 0 }
+        first = next
+    }
+    1
+}
+
+// An independent measurement accepts externally supplied bounds. The
+// caller can reuse that exact frame to project against a particular slice.
+@export("ad_band_scan")
+pub fn band_frame(
+    source: [Position], lo: Position, hi: Position, tie: u32, mut frame: BandFrame,
+    body: [Position], joint: Position, height: f64, mut points: [Position], stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    if height == 0.0 && points.len() == 0 && body.len() == 0 {
+        return measure_band(source, lo, hi, tie, mut frame, { _ => stopped(stop) })
+    }
+    if source.len() != 0 { return 0 }
+    project_band(body, joint, height, tie, mut frame, mut points, { _ => stopped(stop) })
+}

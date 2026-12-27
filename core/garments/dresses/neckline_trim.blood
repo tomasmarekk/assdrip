@@ -1,0 +1,402 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct NeckNode {
+    pub point: Position
+    pub shift: Position
+    pub influence: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct NeckBand {
+    pub low: Position
+    pub high: Position
+    pub scale: f64
+    pub center: f64
+}
+
+priv fn neck_clear(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    initial: Position,
+) -> Option<Position> {
+    let v = initial
+    for _ in 0..4 {
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, v) else { return .None }
+        let d = dot3(hit.normal, sub3(v, hit.point))
+        if d >= 0.0058 { break }
+        v = add3(v, scale3(hit.normal, 0.0058 - d))
+    }
+    if !finite3(v) { return .None }
+    .Some(v)
+}
+
+// Sample a bounded number of points once, before the first batch changes any
+// coordinates. Smooth displacement alone so the original pleats stay intact.
+priv fn neckline_trim(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    source: [Position], collar: [u64], start: u64, shape: NeckBand,
+    mut band: [NeckNode], mut target: [Position],
+) -> u32 needs { DressMath } {
+    let h = shape.high.y - shape.low.y
+    let scale = shape.scale
+    if !(h > 0.0 && scale > 0.0) || source.len() != target.len() ||
+        start >= collar.len() || band.len() != 480 { return 0 }
+    let stride = (collar.len() - 1) / 480 + 1
+    let count = (collar.len() - 1) / stride + 1
+    if start == 0 {
+        for j in 0..count {
+            let i = collar[j * stride]
+            if i >= source.len() { return 0 }
+            let p = source[i]
+            let a = ((shape.high.y - p.y) / h - 0.45) / 0.17
+            let weight = DressMath.exp(-(a * a))
+            band[j] = NeckNode {
+                point: p, shift: sub3(target[i], scale3(p, scale)), influence: weight + 0.01,
+            }
+        }
+    }
+    let width = 0.23 * h
+    let spread = 0.5 / (width * width)
+    let end = if collar.len() - start > 128 { start + 128 } else { collar.len() }
+    for i in collar[start..end] {
+        if i >= source.len() { return 0 }
+        let p = source[i]
+        let norm = 0.0f64
+        let shift = panel_zero()
+        for q in band[..count] {
+            let d = sub3(p, q.point)
+            let weight = DressMath.exp(-dot3(d, d) * spread)
+            let w = q.influence * weight
+            shift = add3(shift, scale3(q.shift, w))
+            norm += w
+        }
+        if norm <= 1e-20 { continue }
+        let u = (p.y - shape.low.y) / h
+        let goal = add3(scale3(p, scale), divide3(shift, norm))
+        goal.y += 0.03 * h * scale
+        let v = pattern_mix(target[i], goal, dress_ease((u - 0.18) / 0.42))
+        let forward = (p.z - (shape.high.z + shape.low.z) * 0.5) / h
+        v.z += h * scale * 0.078 * dress_ease((forward - 0.30) / 0.24) * dress_ease((u - 0.48) / 0.17)
+        let x = v.x - shape.center
+        v.x -= x * 0.125 * dress_ease((x.abs() / (h * scale) - 0.43) / 0.36)
+        let .Some(out) = neck_clear(skin, faces, flags, order, nodes, v) else { return 0 }
+        target[i] = out
+    }
+    1
+}
+
+@repr(C)
+pub struct NeckRigid {
+    pub origin: Position
+    pub target: Position
+    pub axis: Position
+    pub w: f64
+    pub scale: f64
+    pub push: Position
+    pub low: Position
+    pub high: Position
+}
+
+priv fn neck_spin(q: [f64; 4], v: Position, w: f64) -> [f64; 4] {
+    unit_quat([
+        w * q[0] + v.x * q[3] + v.y * q[2] - v.z * q[1],
+        w * q[1] - v.x * q[2] + v.y * q[3] + v.z * q[0],
+        w * q[2] + v.x * q[1] - v.y * q[0] + v.z * q[3],
+        w * q[3] - v.x * q[0] - v.y * q[1] - v.z * q[2],
+    ])
+}
+
+priv fn neck_place(frame: NeckRigid, p: Position) -> Position {
+    let q = [frame.axis.x, frame.axis.y, frame.axis.z, frame.w]
+    add3(frame.target, scale3(rotate_anchor(q, sub3(p, frame.origin)), frame.scale))
+}
+
+@repr(C) @derive(Copy)
+pub struct NeckTorque {
+    pub sum: Position
+    pub norm: f64
+}
+
+priv const NECK_CONTACT: u64 = 33
+priv const NECK_PLACE: u64 = 37
+
+// Pass zero accumulates centroids and bounds. Each of the next 32 passes
+// keeps its partial torque until the last vertex, so cutting a batch never
+// changes the rotation or the order of the four subsequent contact passes.
+priv fn neckline_rigid(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    source: [Position], ids: [u64], scale: f64, mode: u32,
+    mut step: NeckStep, mut torque: NeckTorque, mut frame: NeckRigid, mut target: [Position],
+) -> u32 needs { DressMath } {
+    if source.len() != target.len() || ids.len() < 3 || !(scale > 0.0 && scale.is_finite()) ||
+        mode > 2 || step.pass > NECK_PLACE || step.next >= ids.len() { return 0 }
+    let pass = step.pass
+    let start = step.next
+    let limit = if pass >= NECK_CONTACT && pass < NECK_PLACE { 256u64 } else { 4096 }
+    let end = start + std.num.min(limit, ids.len() - start)
+    let batch = ids[start..end]
+    if pass == 0 {
+        if start == 0 {
+            let zero = panel_zero()
+            let range = empty_band()
+            frame = NeckRigid {
+                origin: zero, target: zero, axis: zero, w: 1.0,
+                scale, push: zero, low: range.lo, high: range.hi,
+            }
+        }
+        for i in batch {
+            if i >= source.len() || !finite3(source[i]) { return 0 }
+            frame.low = low3(frame.low, source[i])
+            frame.high = high3(frame.high, source[i])
+            frame.origin = add3(frame.origin, source[i])
+            frame.target = add3(frame.target, target[i])
+        }
+        if end == ids.len() {
+            frame.origin = divide3(frame.origin, ids.len().to_f64())
+            frame.target = divide3(frame.target, ids.len().to_f64())
+            if !finite3(frame.origin) || !finite3(frame.target) { return 0 }
+        }
+    } else if pass < NECK_CONTACT {
+        if start == 0 { torque = NeckTorque { sum: panel_zero(), norm: 0.0 } }
+        let spin = [frame.axis.x, frame.axis.y, frame.axis.z, frame.w]
+        for i in batch {
+            if i >= source.len() { return 0 }
+            let x = rotate_anchor(spin, sub3(source[i], frame.origin))
+            let y = sub3(target[i], frame.target)
+            torque.sum = add3(torque.sum, cross3(x, y))
+            torque.norm += pattern_norm(x) * pattern_norm(y)
+        }
+        if end == ids.len() {
+            let delta = divide3(torque.sum, torque.norm.max(1e-16))
+            let sq = dot3(delta, delta)
+            if !sq.is_finite() { return 0 }
+            if sq < 1e-14 {
+                step.pass = NECK_CONTACT - 1
+            } else {
+                let length = sq.sqrt()
+                let (s, c) = (DressMath.sin(length * 0.5), DressMath.cos(length * 0.5))
+                let q = neck_spin(spin, scale3(divide3(delta, length), s), c)
+                frame.axis = point3(q[0], q[1], q[2])
+                frame.w = q[3]
+            }
+        }
+    } else if pass < NECK_PLACE {
+        for i in batch {
+            if i >= source.len() { return 0 }
+            let p = add3(neck_place(frame, source[i]), frame.push)
+            let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+            let d = dot3(hit.normal, sub3(p, hit.point))
+            frame.push = add3(frame.push, scale3(hit.normal, (0.007 - d).max(0.0)))
+        }
+        if !finite3(frame.push) { return 0 }
+    } else {
+        let height = frame.high.y - frame.low.y
+        if mode == 2 && !(height > 0.0) { return 0 }
+        for i in batch {
+            if i >= source.len() { return 0 }
+            let placed = add3(neck_place(frame, source[i]), frame.push)
+            if mode == 2 {
+                // Return to the original drape along the free tail below a clasp.
+                let u = (source[i].y - frame.low.y) / height
+                target[i] = pattern_mix(target[i], placed, dress_ease((u - 0.4) / 0.10))
+            } else { target[i] = placed }
+            if !finite3(target[i]) { return 0 }
+        }
+    }
+    if end == ids.len() { step.pass += 1; step.next = 0 } else { step.next = end }
+    // A refit takes only the rotation. Contact is then measured on the cloth.
+    if step.pass > NECK_PLACE || (step.pass == NECK_CONTACT && mode == 1) { 1 } else { 2 }
+}
+
+priv fn neckline_follow(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    source: [Position], ids: [u64], cloth: [u64], height: f64, frame: NeckRigid, mut target: [Position],
+) -> u32 {
+    if source.len() != target.len() || ids.len() < 3 || !(height > 0.0) { return 0 }
+    for i in cloth {
+        if i >= source.len() { return 0 }
+        let p = source[i]
+        let d = neck_distance(source, ids, p, 512)
+        if d < 0.0 { return 0 }
+        let amount = 1.0 - dress_ease((d / height - 0.009) / 0.025)
+        if amount <= 0.0 { continue }
+        let goal = add3(neck_place(frame, p), frame.push)
+        let v = pattern_mix(target[i], goal, amount)
+        let .Some(out) = neck_clear(skin, faces, flags, order, nodes, v) else { return 0 }
+        target[i] = out
+    }
+    1
+}
+
+// Keep the contact reduction in vertex order across batches. Do not write
+// targets until the displacement of the entire assembly has been bounded.
+priv fn neckline_move(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    current: [Position], ids: [u64], start: u64, mut frame: NeckRigid,
+    mut grip: [f64], mut target: [Position],
+) -> u32 {
+    if current.len() != target.len() || grip.len() != current.len() || ids.len() < 3 ||
+        start >= current.len() { return 0 }
+    let end = if current.len() - start > 1024 { start + 1024 } else { current.len() }
+    for i in start..end {
+        let p = current[i]
+        grip[i] = 0.0
+        let v = sub3(p, low3(high3(p, frame.low), frame.high))
+        if dot3(v, v) > 0.035 * 0.035 { continue }
+        let d = neck_distance(current, ids, p, 192)
+        if d < 0.0 { return 0 }
+        let amount = 1.0 - dress_ease((d - 0.015) / 0.020)
+        if amount <= 0.0 { continue }
+        grip[i] = amount
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, target[i]) else { return 0 }
+        if hit.distance < 0.010 {
+            let lost = dot3(sub3(sub3(target[i], neck_place(frame, p)), frame.push), hit.normal)
+            frame.push = add3(frame.push, scale3(hit.normal, amount * lost.max(0.0)))
+        }
+    }
+    if end != current.len() { return 1 }
+    let push = pattern_clamp(frame.push, 0.004)
+    for i in 0..current.len() {
+        if grip[i] > 0.0 {
+            let goal = add3(neck_place(frame, current[i]), push)
+            target[i] = pattern_mix(target[i], goal, grip[i])
+            if !finite3(target[i]) { return 0 }
+        }
+    }
+    for i in ids {
+        if i >= current.len() { return 0 }
+        target[i] = add3(neck_place(frame, current[i]), push)
+        if !finite3(target[i]) { return 0 }
+    }
+    1
+}
+
+// One resumable operation carries a rigid frame through registration,
+// contact and the attached cloth. An edit uses the already fitted source.
+// A clasp follows the nearer strap. Exact ties keep discovery order.
+priv fn neck_hardware(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    source: [Position], ids: [u64], first: [u64], second: [u64],
+    scale: f64, height: f64, mode: u32,
+    mut step: NeckStep, mut torque: NeckTorque, mut frame: NeckRigid,
+    mut grip: [f64], mut target: [Position],
+) -> u32 needs { DressMath } {
+    if source.len() != target.len() || ids.len() < 3 || mode > 3 ||
+        !(scale > 0.0 && scale.is_finite()) || step.pass > NECK_PLACE + 1 { return 0 }
+    let editing = mode == 1
+    let standalone = mode == 3
+    if editing && grip.len() != source.len() { return 0 }
+    if !editing && !standalone && (first.len() == 0 || !(height > 0.0)) { return 0 }
+    if step.pass <= NECK_PLACE {
+        let factor = frame.scale
+        if step.pass == 0 && step.next == 0 {
+            factor = scale
+            if !editing && !standalone {
+                let .Some(box) = pattern_bounds(source, ids) else { return 0 }
+                let .Some(now) = pattern_bounds(target, ids) else { return 0 }
+                let h = box.hi.y - box.lo.y
+                if !(h > 0.0) { return 0 }
+                let ceiling = if mode == 0 { 1.16f64 } else { 1.075 }
+                factor = ((now.hi.y - now.lo.y) / h).clamp(0.94 * scale, ceiling * scale)
+            }
+        }
+        let status = neckline_rigid(skin, faces, flags, order, nodes, source, ids, factor,
+            if standalone { 0u32 } else { mode }, mut step, mut torque, mut frame, mut target)
+        if status != 1 || standalone { return status }
+        step.pass = NECK_PLACE + 1
+        step.next = 0
+        return 2
+    }
+    let start = step.next
+    if editing {
+        if neckline_move(skin, faces, flags, order, nodes, source, ids, start,
+            mut frame, mut grip, mut target) != 1 { return 0 }
+        if source.len() - start <= 1024 { return 1 }
+        step.next += 1024
+        return 2
+    }
+    if standalone { return 0 }
+    let nearer = false
+    if mode == 2 {
+        if second.len() == 0 || first[0] >= source.len() || second[0] >= source.len() { return 0 }
+        let a = (source[first[0]].x - frame.origin.x).abs()
+        let b = (source[second[0]].x - frame.origin.x).abs()
+        nearer = b < a
+    }
+    let cloth = if nearer { second } else { first }
+    if start >= cloth.len() { return 0 }
+    let end = start + std.num.min(256u64, cloth.len() - start)
+    if neckline_follow(skin, faces, flags, order, nodes, source, ids, cloth[start..end],
+        height, frame, mut target) != 1 { return 0 }
+    step.next = end
+    if end == cloth.len() { 1 } else { 2 }
+}
+
+// Piece zero smooths the collar. The left clasp, right clasp and pendant
+// follow in order. All settings reuse a single torque, frame and grip.
+// An edit uses only the rigid upper sections selected at classification.
+@export("ad_neckline_trim")
+pub fn neck_finish(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    plan: NeckPlan, source: [Position], ids: [u64], height: f64, center: f64, mode: u32,
+    mut step: NeckStep, mut shape: NeckBand, mut band: [NeckNode],
+    mut torque: NeckTorque, mut frame: NeckRigid, mut grip: [f64], mut target: [Position],
+) -> u32 {
+    if source.len() != target.len() || mode > 2 || step.piece > 3 { return 0 }
+    // A standalone rigid fit has no cloth support or imported scale.
+    if mode == 2 {
+        if step.piece != 0 { return 0 }
+        return provide { DressMath } {
+            neck_hardware(skin, faces, flags, order, nodes, source, ids, [], [], height, 0.0,
+                3, mut step, mut torque, mut frame, mut grip, mut target)
+        }
+    }
+    if !neck_layout(plan, source.len(), ids.len()) { return 0 }
+    let collar = ids[..plan.ends[0]]
+    let scale = if mode == 1 { 1.0f64 } else { height / plan.guide.height * 0.65 }
+    if step.piece == 0 {
+        if step.pass != 0 { return 0 }
+        if mode == 0 {
+            if step.next == 0 {
+                let .Some(box) = pattern_bounds(source, collar) else { return 0 }
+                if box.hi.y <= box.lo.y { step.piece = 4; return 1 }
+                shape = NeckBand { low: box.lo, high: box.hi, scale, center }
+            }
+            let status = provide { DressMath } {
+                neckline_trim(skin, faces, flags, order, nodes, source, collar, step.next,
+                    shape, mut band, mut target)
+            }
+            if status != 1 { return 0 }
+            if collar.len() - step.next > 128 { step.next += 128; return 2 }
+            step.piece = 1
+            step.next = 0
+            if plan.ends[2] == ids.len() { step.piece = 4; return 1 }
+            return 2
+        }
+        if step.next != 0 { return 0 }
+        step.piece = 1
+    }
+    while step.piece <= 3 {
+        let k = step.piece - 1
+        let setting = ids[plan.ends[k + 2]..plan.ends[k + 3]]
+        if setting.len() == 0 {
+            if step.pass != 0 || step.next != 0 { return 0 }
+            step.piece += 1
+            continue
+        }
+        let central = plan.parts[k].central != 0
+        let first = if central { collar } else { ids[plan.ends[0]..plan.ends[1]] }
+        let second = ids[plan.ends[1]..plan.ends[2]]
+        let action = if mode == 1 { 1u32 } else if central { 0 } else { 2 }
+        let status = provide { DressMath } {
+            neck_hardware(skin, faces, flags, order, nodes, source, setting, first, second,
+                scale, plan.guide.height, action, mut step, mut torque, mut frame, mut grip, mut target)
+        }
+        if status != 1 { return status }
+        step = NeckStep { piece: k + 2, pass: 0, next: 0 }
+        if plan.ends[k + 3] < ids.len() { return 2 }
+        step.piece = 4
+        return 1
+    }
+    1
+}

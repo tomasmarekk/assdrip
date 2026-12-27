@@ -1,0 +1,292 @@
+namespace ad_core
+
+// Opposing panels can occupy the same space. The upper 32 bits of each
+// key always belong to its own connected component. Zero means no site.
+@repr(C) @derive(Copy)
+pub struct ArmSite {
+    pub id: u64
+    pub amount: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct ArmPage {
+    pub keys: u64 = 0
+    pub active: u64 = 0
+    pub blend: u8 = 0
+}
+
+priv fn arm_mass(weights: [Weight], arm: [u8]) -> Option<f64> {
+    let mass = 0.0
+    for w in weights {
+        let bone = w.bone.to_u64()
+        if bone >= arm.len() || !w.value.is_finite() { return .None }
+        if arm[bone] != 0 { mass += w.value }
+    }
+    if mass.is_finite() { .Some(mass) } else { .None }
+}
+
+/// Only geometric candidates need their three full resolution weight rows.
+/// Reject a linear transition along the longest edge, even on a thin face.
+priv fn armhole_select(
+    edge: ArmEdge, ids: [u64; 3], rows: [BoundaryRow], weights: [Weight],
+    arm: [u8], mut marked: [u8],
+) -> bool {
+    if edge.edge == 3 { return true }
+    if edge.edge > 3 || !edge.threshold.is_finite() || edge.threshold < 0.0 ||
+        !edge.fraction.is_finite() || edge.fraction < 0.0 || edge.fraction > 1.0 { return false }
+    let w = [0.0f64, 0.0, 0.0]
+    for j in 0..3 {
+        if ids[j] >= rows.len() || ids[j] >= marked.len() { return false }
+        let span = rows[ids[j]]
+        if span.start > span.end || span.end > weights.len() { return false }
+        let .Some(mass) = arm_mass(weights[span.start..span.end], arm) else { return false }
+        w[j] = mass
+    }
+    let i = edge.edge
+    let j = (i + 1) % 3
+    let k = (i + 2) % 3
+    if (w[k] - (w[i] + edge.fraction * (w[j] - w[i]))).abs() <= edge.threshold { return true }
+    for v in ids { marked[v] = 1 }
+    true
+}
+
+/// Eight corners per point, in x,y,z bit order. Active triangles have a
+/// vertex in the shoulder mask and an edge at most 1/12 of the span, so
+/// all their sites fit in this box. A zero coefficient still opens a site.
+@inline(always)
+priv fn armhole_corners(p: Position, group: u32, mut sites: [ArmSite; 8]) -> bool {
+    if !finite3(p) { return false }
+    if p.x.abs().max(p.y.abs()).max(p.z.abs()) > 1.25 {
+        for j in 0..8 { sites[j] = ArmSite { id: 0, amount: 0.0 } }
+        return true
+    }
+    let q = scale3(p, 22.0)
+    let base = point3(q.x.floor(), q.y.floor(), q.z.floor())
+    let frac = sub3(q, base)
+    let key = (group.to_u64() << 32) + (base.x + 32.0).to_u64() +
+        ((base.y + 32.0).to_u64() << 8) + ((base.z + 32.0).to_u64() << 16)
+    for j in 0..8 {
+        let x = j & 1
+        let y = (j >> 1) & 1
+        let z = j >> 2
+        let id = key + x + (y << 8) + (z << 16)
+        let wx = 1.0 - (x.to_f64() - frac.x).abs()
+        let wy = 1.0 - (y.to_f64() - frac.y).abs()
+        let wz = 1.0 - (z.to_f64() - frac.z).abs()
+        sites[j] = ArmSite { id, amount: wx * wy * wz }
+    }
+    true
+}
+
+/// The first pass registers every corner on a selected face. Later passes
+/// sample only occupied sites with positive coefficients. Keys never cross
+/// connected components. Success returns one plus the occupied site count.
+@export("ad_armhole_sites")
+pub fn armhole_sites(
+    points: [ArmPoint], groups: [u32], marked: [u8],
+    mut sites: [ExactSite], mut buckets: [u32], used: u64, mut page: ArmPage,
+    mut local: [u16], mut keys: [u32], mut active: [u16], mut out: [ArmSite],
+) -> u64 {
+    let n = points.len()
+    let register = marked.len() != 0
+    if n > 1024 || n != groups.len() || !grid_capacity(buckets.len()) ||
+        sites.len() > 0xffffffff || used > sites.len() { return 0 }
+    if register {
+        if marked.len() != n || out.len() != 0 || local.len() != 0 ||
+            keys.len() != 0 || active.len() != 0 { return 0 }
+    } else if page.blend > 1 || out.len() != n * 8 || local.len() != used ||
+        active.len() != n || keys.len() != (if used < n * 8 { used } else { n * 8 }) { return 0 }
+    let count = used
+    let rows = 0u64
+    let nodes = 0u64
+    let empty = ArmSite { id: 0, amount: 0.0 }
+    let corners = [empty; 8]
+    for i in 0..n {
+        if register {
+            if marked[i] > 1 { return 0 }
+            if marked[i] == 0 { continue }
+        }
+        if !armhole_corners(points[i].local, groups[i], mut corners) { return 0 }
+        let touched = false
+        let skip = page.blend != 0 && points[i].mask == 0.0
+        for j in 0..8 {
+            let c = corners[j]
+            let key = [c.id, 0u64, 0u64]
+            if register {
+                if c.id == 0 { continue }
+                let .Some(id) = exact_insert(key, mut sites, mut buckets, count) else { return 0 }
+                if id == count { count += 1 }
+            } else {
+                let slot = 8 * rows + j
+                out[slot] = empty
+                if c.amount == 0.0 { continue }
+                let .Some(id) = exact_lookup(key, sites[..count], buckets) else { return 0 }
+                if id >= count || skip { continue }
+                // The reverse map survives pages, even rejected ones. Only
+                // the fresh prefix proves membership in this page. Its
+                // one-based ranks fit in u16 (at most 1024 * 8 sites).
+                let rank = local[id].to_u64()
+                if rank == 0 || rank > nodes || keys[rank - 1].to_u64() != id {
+                    keys[nodes] = id.to_u32()
+                    nodes += 1
+                    rank = nodes
+                    local[id] = rank.to_u16()
+                }
+                out[slot] = ArmSite { id: rank, amount: c.amount }
+                touched = true
+            }
+        }
+        if touched {
+            active[rows] = i.to_u16()
+            rows += 1
+        }
+    }
+    page.active = rows
+    page.keys = nodes
+    count + 1
+}
+
+priv fn arm_sparse(rows: [u64], values: [Weight]) -> bool {
+    let start = 0u64
+    for end in rows {
+        if end < start || end > values.len() { return false }
+        start = end
+    }
+    start == values.len()
+}
+
+priv fn arm_start(ends: [u64], i: u64) -> u64 {
+    if i == 0 { 0 } else { ends[i - 1] }
+}
+
+/// Accumulate in vertex order. The first contribution of a later batch
+/// continues from the exact unnormalized binary64 sums of the previous one.
+priv fn armhole_deposit(
+    sites: [ArmSite], active: [u16], rows: [BoundaryRow], weights: [Weight], old: [u64], sums: [Weight],
+    mut next: [u64], mut out: [Weight],
+) -> u32 {
+    if next.len() != old.len() { return 0 }
+    // Prepend references in reverse vertex order. Walking a site's chain
+    // then reproduces the exact floating-point addition order without a
+    // separate growing vector for every node on every page.
+    let first = Vec.filled(old.len(), sites.len())
+    let link = Vec.filled(sites.len(), sites.len())
+    let i = sites.len()
+    while i != 0 {
+        i -= 1
+        let site = sites[i]
+        if site.id == 0 { continue }
+        if site.id > old.len() || !site.amount.is_finite() || site.amount <= 0.0 { return 0 }
+        let node = site.id - 1
+        link[i] = first[node]
+        first[node] = i
+    }
+    let written = 0u64
+    let row: Vec<Weight> = []
+    for node in 0..old.len() {
+        row.clear()
+        for term in sums[arm_start(old, node)..old[node]] { row.push(term) }
+        let at = first[node]
+        while at < sites.len() {
+            let span = rows[active[at / 8].to_u64()]
+            let source = weights[span.start..span.end]
+            sparse_mix(mut row, source, sites[at].amount, true)
+            at = link[at]
+        }
+        if row.len() > out.len() - written { return 0 }
+        for term in row {
+            out[written] = term
+            written += 1
+        }
+        next[node] = written
+    }
+    1
+}
+
+/// Deposit into the field before reading it back. Both passes take compact
+/// one-based site IDs and borrow the active vertices in the original page.
+/// Pass 0 returns one row per node. Pass 1 returns one row per vertex.
+/// On a short buffer, report the sparse bound before touching any sums.
+/// The host may retry once with the same unnormalized rows.
+@export("ad_armhole_field")
+pub fn armhole_field(
+    pass: u32, sites: [ArmSite], points: [ArmPoint], active: [u16], rows: [BoundaryRow],
+    weights: [Weight], arm: [u8], nodes: [u64], mut sums: [Weight], mut next: [u64], mut out: [Weight],
+) -> u32 {
+    if points.len() > 1024 || rows.len() != points.len() || active.len() > rows.len() ||
+        sites.len() != 8 * active.len() || !arm_sparse(nodes, sums) { return 0 }
+    if pass > 1 || next.len() != (if pass == 0 { nodes.len() } else { active.len() }) { return 0 }
+    let bound = if pass == 0 { sums.len() } else { 0u64 }
+    for i in 0..active.len() {
+        let vertex = active[i].to_u64()
+        if vertex >= rows.len() || (i > 0 && active[i - 1] >= active[i]) { return 0 }
+        let span = rows[vertex]
+        if span.start > span.end || span.end > weights.len() { return 0 }
+        let width = span.end - span.start
+        let needed = if pass == 0 { 0u64 } else { width }
+        for site in sites[8 * i..8 * i + 8] {
+            if site.id == 0 { continue }
+            if site.id > nodes.len() || !site.amount.is_finite() || site.amount <= 0.0 { return 0 }
+            let node = site.id - 1
+            let terms = if pass == 0 { width } else { nodes[node] - arm_start(nodes, node) }
+            if terms > std.u64.MAX - needed { return 0 }
+            needed += terms
+        }
+        if pass == 1 { needed = std.num.min(needed, arm.len()) }
+        if needed > std.u64.MAX - bound { return 0 }
+        bound += needed
+    }
+    // A retry must see the exact original sums. Confirm the totals even
+    // when the output is too short, and divide only on the accepted pass.
+    if pass == 1 {
+        for i in 0..nodes.len() {
+            let start = arm_start(nodes, i)
+            let total = 0.0
+            for w in sums[start..nodes[i]] { total += w.value }
+            if start != nodes[i] && (!total.is_finite() || total <= 0.0) { return 0 }
+            if bound <= out.len() {
+                for j in start..nodes[i] { sums[j].value /= total }
+            }
+        }
+    }
+    if bound > out.len() {
+        if next.len() == 0 { return 0 }
+        next[next.len() - 1] = bound
+        return 2
+    }
+    if pass == 0 { return armhole_deposit(sites, active, rows, weights, nodes, sums, mut next, mut out) }
+    let written = 0u64
+    let row: Vec<Weight> = []
+    let target: Vec<Weight> = []
+    for i in 0..active.len() {
+        let vertex = active[i].to_u64()
+        let mask = points[vertex].mask
+        let span = rows[vertex]
+        if !mask.is_finite() || mask <= 0.0 || mask > 1.0 { return 0 }
+        target.clear()
+        let blend = 0.0
+        for site in sites[8 * i..8 * i + 8] {
+            if site.id == 0 { continue }
+            if site.id > nodes.len() || !site.amount.is_finite() || site.amount <= 0.0 { return 0 }
+            let n = site.id - 1
+            let amount = site.amount * mask
+            blend += amount
+            sparse_mix(mut target, sums[arm_start(nodes, n)..nodes[n]], amount, true)
+        }
+        row.clear()
+        sparse_mix(mut row, weights[span.start..span.end], 1.0 - 0.70 * blend, true)
+        sparse_mix(mut row, target, 0.70, true)
+        let .Some(mass) = arm_mass(row, arm) else { return 0 }
+        if row.len() > out.len() - written { return 0 }
+        // Keep a small part of a mixed sleeve on the ribs as the arm closes.
+        for term in row {
+            let b = term.bone
+            let side = if arm[b.to_u64()] != 0 { 1.0f64 } else { 0.0 }
+            let value = term.value * (1.0 + 0.12 * blend * (mass - side))
+            out[written] = Weight { bone: b, value }
+            written += 1
+        }
+        next[i] = written
+    }
+    1
+}

@@ -1,0 +1,389 @@
+namespace ad_core
+
+priv fn initial(limit: u64, ssor: u64) -> Iteration {
+    Iteration { index: 0, limit, ssor, norm: 0.0, previous: 0.0 }
+}
+
+priv fn empty_column() -> HarmonicColumn {
+    HarmonicColumn { pcg: initial(0,0), ready: 0, bone: 0, next: 0, pending: 0 }
+}
+
+test "harmonic components assemble before binding pins in pages and solving" {
+    let source = [Weight { bone: 3, value: 0.25 }, Weight { bone: 1, value: 1.0 }]
+    let spans = [BoundaryRow { start: 0, end: 0 }, BoundaryRow { start: 0, end: 1 },
+        BoundaryRow { start: 1, end: 2 }]
+    for packed in [false, true] {
+        let offsets = [0u32, 4, 4, 4]
+        let extent = if packed { 0u64 } else { 4u64 }
+        let links = [1u32, 1, 2, 2]
+        let index = [0xffffffffu32; 3]
+        let rows = [0u64, 4]
+        let edges = [0u64; 4]
+        let cursors = [BoundaryRow { start: 99, end: 99 }; 4]
+        let system = [0.0f64; 2]
+        let x = [9.0f64]
+        let rp = [0.0f64; 2]
+        let z = [0.0f64]
+        let column = empty_column()
+        assert harmonic_matrix(offsets[..extent], links, [0], mut index, mut rows,
+            mut edges, mut system[..1]) == 1
+        assert index == [0xffffffffu32; 3] && rows == [0u64, 0]
+        assert harmonic_step(mut column, rows, edges, spans, mut cursors[..2], source,
+            mut system, mut x, mut rp, mut z) == ADVANCED
+        assert column.ready == NO_BONE && column.pending == 2 && column.next == 3
+        assert x[0] == 9.0 && column.pcg.index == 0
+        assert harmonic_step(mut column, rows, edges, spans, mut cursors[..2], source,
+            mut system, mut x, mut rp, mut z) == INVALID_SYSTEM
+        assert cursors[0].start == 0 && cursors[1].start == 0 && cursors[2].start == 99
+        for status in [ADVANCED, ADVANCED, ADVANCED, CONVERGED] {
+            assert harmonic_step(mut column, rows, edges, spans, mut cursors, source,
+                mut system, mut x, mut rp, mut z) == status
+            assert column.pending == 0
+            if column.ready == 1 { assert x[0] == 0.5 && column.next == 3 }
+        }
+        assert column.ready == 3 && x[0] == 0.125
+        assert cursors[0].start == 1 && cursors[1].start == 1 && cursors[2].start == 2 && cursors[3].start == 2
+        assert spans[1].start == 0 && spans[2].start == 1
+    }
+}
+
+test "harmonic binding rejects an invalid vertex before reading its span" {
+    let spans = [BoundaryRow { start: 0, end: 0 }]
+    let cursors = [BoundaryRow { start: 9, end: 9 }]
+    let rows = [0u64, 0]
+    let edges = [1u64]
+    let system = [1.0f64, 0.0]
+    let x = [9.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    let column = empty_column()
+    column.pending = 1
+    assert harmonic_step(mut column, rows, edges, spans, mut cursors, [],
+        mut system, mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert column.pcg.limit == 0 && cursors[0].start == 9
+    column.pcg.limit = HARMONIC_LIMIT
+    for pending in [2u64, 1] {
+        column.pending = pending
+        assert harmonic_step(mut column, rows, edges,
+            spans, mut cursors, [], mut system, mut x, mut rp, mut z) == INVALID_SYSTEM
+        assert column.pending == pending && column.ready == NO_BONE
+        assert cursors[0].start == 9 && x[0] == 9.0
+    }
+}
+
+test "harmonic columns merge shared neighbours and preserve signed zero" {
+    let x = [9.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    let system = [3.0f64, 1.0]
+    let fixed = [BoundaryRow { start: 0, end: 0 }; 9]
+    let rows = [0u64, 0]
+    let edges = [4u64, 8, 4]
+    let source = [Weight { bone: 1, value: 0.125 }, Weight { bone: 19, value: -0.0 },
+        Weight { bone: 1, value: 0.5 }, Weight { bone: 0xffffffff, value: 0.75 }]
+    fixed[4] = BoundaryRow { start: 0, end: 2 }
+    fixed[8] = BoundaryRow { start: 2, end: 4 }
+    let spans = [BoundaryRow { start: 0, end: 0 }; 3]
+    let column = empty_column()
+    for id in [1u64, 19, 0xffffffff, NO_BONE] {
+        let status = harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+            mut system, mut x, mut rp, mut z)
+        assert column.bone == id
+        if id == 0xffffffff { assert column.next == NO_BONE }
+        if id == NO_BONE {
+            assert status == CONVERGED && column.ready == NO_BONE
+        } else if id == 19 {
+            assert status == ADVANCED && x[0] == 0.0 && column.ready == id
+            assert system[1].to_bits() == 0x8000000000000000u64
+        } else {
+            assert status == ADVANCED && system[1] == 0.75 && column.ready == NO_BONE
+            let done = harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+                mut system, mut x, mut rp, mut z)
+            assert done == if id == 1 { ADVANCED } else { CONVERGED }
+            assert column.bone == id && column.ready == id && x[0] == 0.25
+        }
+        assert column.pcg.index == 0 && system[0] == 3.0
+    }
+}
+
+test "harmonic columns reject invalid spans, order and row indices" {
+    let rows = [0u64, 0]
+    let edges = [1u64]
+    let fixed = [BoundaryRow { start: 0, end: 0 }; 2]
+    let source = [Weight { bone: 5, value: 0.5 }; 2]
+    let rhs = [0.0f64]
+    let spans = [BoundaryRow { start: 0, end: 2 }]
+    let column = empty_column()
+    column.next = 5
+    assert !harmonic_column([0], mut spans, source, mut column, mut rhs)
+    spans[0].end = 3
+    assert !harmonic_column([0], mut spans, source, mut column, mut rhs)
+    spans[0].end = 1
+    spans[0].start = 2
+    assert !harmonic_column([0], mut spans, source, mut column, mut rhs)
+    spans[0].start = 0
+    assert !harmonic_column([0x100000000], mut spans, source, mut column, mut rhs)
+    let system = [1.0f64, 0.0]
+    let x = [0.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    assert harmonic_step(mut column, rows, edges, fixed, mut spans[..0], source,
+        mut system, mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+        mut system, mut x[..0], mut rp, mut z) == INVALID_SYSTEM
+    assert harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+        mut system[..1], mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+        mut system, mut x, mut rp[..1], mut z) == INVALID_SYSTEM
+    assert harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+        mut system, mut x, mut rp, mut z[..0]) == INVALID_SYSTEM
+    assert column.ready == NO_BONE && spans[0].start == 0
+}
+
+test "harmonic acceptance thresholds are inclusive at both endpoints" {
+    for estimate in [-1.1e-6f64, -1e-6, -1e-12, 1e-16, 1e-10, 1.1e-10, 1.0] {
+        let rows = [0u64, 0]
+        let edges = [1u64]
+        let fixed = [BoundaryRow { start: 0, end: 0 }; 2]
+        let x = [0.0f64]
+        let source = [Weight { bone: 5, value: estimate }]
+        fixed[1] = BoundaryRow { start: 0, end: 1 }
+        let spans = [BoundaryRow { start: 0, end: 0 }]
+        let column = empty_column()
+        let rp = [0.0f64; 2]
+        let z = [0.0f64]
+        let system = [1.0f64, 0.0]
+        assert harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+            mut system, mut x, mut rp, mut z) == ADVANCED
+        assert column.ready == NO_BONE
+        let status = harmonic_step(mut column, rows, edges, fixed, mut spans, source,
+            mut system, mut x, mut rp, mut z)
+        if estimate < -1e-6 {
+            assert status == NO_CONVERGENCE && column.ready == NO_BONE
+        } else {
+            assert status == CONVERGED && column.ready == 5
+            let expected = if estimate <= 1e-10 { 0.0 } else { estimate }
+            assert x[0] == expected
+        }
+    }
+}
+
+test "harmonic rows preserve both repeated fixed and free neighbours in order" {
+    let index = [0xffffffffu32; 5]
+    let offsets = [0u32, 0, 1, 1, 6, 8]
+    let links = [3u32, 2, 4, 0, 1, 2, 3, 0]
+    let rows = [99u64; 4]
+    let edges = [99u64; 8]
+    let d = [0.0f64; 3]
+    assert harmonic_matrix(offsets, links, [3,1,4], mut index, mut rows, mut edges, mut d) == 1
+    assert rows == [0u64, 2, 3, 4]
+    assert d == [5.0f64, 1.0, 2.0]
+    assert edges == [2u64, 1, 0, 0, 2, 0, 2, 2u64 << 32]
+    assert index == [0xffffffffu32; 5]
+    // The next component reuses the map and all output storage. This
+    // time every edge ends on a pin, with one repeated pin in the middle.
+    assert harmonic_matrix(offsets, links, [3], mut index, mut rows[..2], mut edges[..5], mut d[..1]) == 1
+    assert edges[..5] == [2u64, 4, 0, 1, 2]
+    assert rows[0] == 0 && rows[1] == 0 && d[0] == 5.0
+    assert index == [0xffffffffu32; 5]
+}
+
+test "packed directed rows follow the selected order and ignore unrelated vertices" {
+    let rows = [0u64, 3, 5]
+    let edges = [0u64; 5]
+    let index = [0xffffffffu32; 4]
+    let d = [0.0f64; 2]
+    assert harmonic_matrix([], [0,2,0,3,1], [3,0], mut index, mut rows, mut edges, mut d) == 1
+    assert index == [0xffffffffu32; 4]
+    assert rows == [0u64, 2, 3]
+    assert edges == [1u64, 1, 0, 2, (1u64 << 32) | 1]
+    assert d == [3.0f64, 2.0]
+    assert harmonic_matrix([], [0,2,0,3,1], [3,0], mut index, mut rows, mut edges, mut d) == 0
+}
+
+test "harmonic assembly rejects invalid global and component indices" {
+    let rows = [0u64, 1, 2]
+    let edges = [1u64, 2]
+    let d = [0.0f64; 2]
+    let offsets = [0u32, 1, 2]
+    let clean = [0xffffffffu32; 2]
+    let index = clean
+    assert harmonic_matrix(offsets, [2,0], [0,1], mut index, mut rows, mut edges, mut d) == 0
+    index = clean
+    assert harmonic_matrix(offsets, [1,0], [0,2], mut index, mut rows, mut edges, mut d) == 0
+    index = clean
+    assert harmonic_matrix(offsets, [1,0], [1,1], mut index, mut rows, mut edges, mut d) == 0
+    index = clean
+    assert harmonic_matrix(offsets, [1,0], [0,1], mut index, mut rows[..2], mut edges, mut d) == 0
+    assert harmonic_matrix(offsets, [1,0], [0,1], mut index, mut rows, mut edges[..1], mut d) == 0
+    index = clean
+    assert harmonic_matrix([0,3,2], [1,0], [1,0], mut index, mut rows, mut edges, mut d) == 0
+    index = [0xffffffffu32, 0]
+    assert harmonic_matrix(offsets, [1,0], [0], mut index, mut rows[..2], mut edges[..1], mut d[..1]) == 0
+}
+
+test "both preconditioners solve a coupled pair from a nonzero guess" (seed: u64) {
+    let s = initial(10, seed % 2)
+    let x = [seed.to_f64(), -1.0]
+    let rp = [0.0f64; 4]
+    let z = [0.0f64, 0.0]
+    let result = ADVANCED
+    for i in 0..11 {
+        assert s.index == i
+        result = pcg_step(mut s, [0, 1, 2], [1, 0], [2.0, 2.0], [0.0, 3.0],
+            mut x, mut rp, mut z)
+        if result != ADVANCED { break }
+    }
+    assert result == CONVERGED
+    assert (x[0] - 1.0).abs() < 1e-10
+    assert (x[1] - 2.0).abs() < 1e-10
+}
+
+test "reject invalid CSR before modifying the initial solution" {
+    let s = initial(10, 0)
+    let x = [7.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    assert pcg_step(mut s, [0, 1], [1], [1.0], [1.0],
+        mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert pcg_step(mut s, [0, 2], [0], [1.0], [1.0],
+        mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert pcg_step(mut s, [0, 0], [], [-1.0], [1.0],
+        mut x, mut rp, mut z) == INVALID_SYSTEM
+    assert x[0] == 7.0
+}
+
+test "the zero budget still checks the exact residual and zero RHS" {
+    let s = initial(0, 1)
+    let x = [2.0f64, 2.0]
+    let rp = [0.0f64; 4]
+    let z = [0.0f64, 0.0]
+    assert pcg_step(mut s, [0, 1, 2], [1, 0], [0.0, 2.0], [0.0, 3.0],
+        mut x, mut rp, mut z) == NO_CONVERGENCE
+    assert x[0] == 0.0 && x[1] == 2.0
+    assert pcg_step(mut s, [0, 1, 2], [1, 0], [0.0, 2.0], [0.0, 4.0],
+        mut x, mut rp, mut z) == CONVERGED
+    assert pcg_step(mut s, [0, 1, 2], [1, 0], [0.0, 2.0], [0.0, 0.0],
+        mut x, mut rp, mut z) == CONVERGED
+    assert x[0] == 0.0 && x[1] == 0.0
+}
+
+test "an apparently converged recurrence cannot hide a bad solution" {
+    let s = initial(3, 0)
+    s.index = 1
+    s.norm = 1.0
+    let x = [0.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    assert pcg_step(mut s, [0, 0], [], [1.0], [1.0],
+        mut x, mut rp, mut z) == NO_CONVERGENCE
+}
+
+test "a full solve polls before work and the final true residual" {
+    for cut in 0..3u64 {
+        let x = [-3.0f64]
+        let rp = [0.0f64;2]
+        let z = [0.0f64]
+        let status = solve_system([0,0], [], [2.0], [1.0], mut x,
+            mut rp, mut z, 1, 0) { i => i == cut }
+        if cut < 2 { assert status == SOLVE_CANCELLED } else { assert status == CONVERGED }
+        assert x[0] == (if cut == 0 { -3.0 } else { 0.5 })
+    }
+}
+
+test "harmonic solve hands back only complete columns and rejects invalid continuations" {
+    let source = [Weight { bone: 0, value: 0.25 }, Weight { bone: 0xffffffff, value: 0.75 }]
+    let spans = [BoundaryRow { start: 0, end: 0 }, BoundaryRow { start: 0, end: 2 }]
+    for cut in 0..3u64 {
+        let batch = HarmonicBatch { ready: 0, next: 0 }
+        let index = [0xffffffffu32;2]
+        let rows = [0u64,1]
+        let edges = [0u64]
+        let cursors = [BoundaryRow { start: 99, end: 99 }]
+        let system = [0.0f64;2]
+        let x = [9.0f64]
+        let rp = [0.0f64;2]
+        let z = [0.0f64]
+        assert solve_column(mut batch, [], [1], [0], mut index, mut rows, mut edges, spans,
+            mut cursors[..0], source, mut system, mut x, mut rp, mut z) { _ => false } == NEED_CURSORS
+        assert rows == [0u64,0] && batch.ready == NO_BONE && batch.next == NO_BONE
+        let status = solve_column(mut batch, [], [1], [0], mut index, mut rows, mut edges, spans,
+            mut cursors, source, mut system, mut x, mut rp, mut z) { i => i == cut }
+        if cut < 2 {
+            assert status == SOLVE_CANCELLED && batch.ready == NO_BONE
+            continue
+        }
+        assert status == ADVANCED && batch.ready == 0 && batch.next == 0xffffffff && x[0] == 0.25
+        assert solve_column(mut batch, [], [1], [0], mut index, mut rows, mut edges, spans,
+            mut cursors, source, mut system, mut x, mut rp, mut z) { _ => false } == CONVERGED
+        assert batch.ready == 0xffffffff && batch.next == NO_BONE && x[0] == 0.75
+        assert solve_column(mut batch, [], [1], [0], mut index, mut rows, mut edges, spans,
+            mut cursors, source, mut system, mut x, mut rp, mut z) { _ => false } == INVALID_SYSTEM
+    }
+}
+
+test "a harmonic component resumes after a short column and scatters once in vertex order" {
+    let source = [Weight { bone: 0, value: 1.0 }, Weight { bone: 0xffffffff, value: 2.0 },
+        Weight { bone: 11, value: 2.0 }, Weight { bone: 0xffffffff, value: 4.0 }]
+    let empty = BoundaryRow { start: 0, end: 0 }
+    let spans = [empty, empty, BoundaryRow { start: 0, end: 2 }, BoundaryRow { start: 2, end: 4 }]
+    let index = [0xffffffffu32;4]
+    let rows = [0u64, 2, 3]
+    let edges = [0u64;3]
+    let cursors = [empty;3]
+    let system = [0.0f64;4]
+    let x = [0.0f64;2]
+    let rp = [0.0f64;4]
+    let z = [0.0f64;2]
+    let batch = HarmonicBatch { ready: 0, next: 0 }
+    let terms = [HarmonicTerm { row: 0, bone: 0, value: 0.0 };5]
+    let values = [Weight { bone: 42, value: -1.0 };5]
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors[..0], source, mut system, mut x, mut rp, mut z,
+        mut terms[..0], mut values[..0]) { _ => false } == NEED_CURSORS
+    // The second column has only one non-zero term. Re-entering with
+    // more storage must not restart its solve or lose the leading column.
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z,
+        mut terms[..2], mut values[..0]) { _ => false } == NEED_TERMS
+    assert batch.ready == 11 && batch.used == 2 && batch.needed == 3
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z,
+        mut terms[..2], mut values[..0]) { _ => false } == INVALID_SYSTEM
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z,
+        mut terms[..4], mut values[..0]) { _ => false } == NEED_TERMS
+    assert batch.ready == 0xffffffff && batch.used == 3 && batch.needed == 5 && batch.next == NO_BONE
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z,
+        mut terms, mut values[..0]) { _ => false } == NEED_ROWS
+    assert batch.used == 5 && batch.needed == 0 && values[0].value == -1.0
+    assert solve_component(mut batch, [], [2,3,2], [1,0], mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z,
+        mut terms, mut values) { _ => false } == CONVERGED
+    assert rows == [0u64,3,5]
+    assert values[0].bone == 0 && values[0].value == 0.5
+    assert values[1].bone == 11 && values[1].value == 1.0
+    assert values[2].bone == 0xffffffff && values[2].value == 3.0
+    assert values[3].bone == 0 && values[3].value == 1.0
+    assert values[4].bone == 0xffffffff && values[4].value == 2.0
+}
+
+test "harmonic transpose rejects corrupt row IDs and cancels before its tail" {
+    let rows = [0u64;3]
+    let terms = Vec.filled<HarmonicTerm>(4097, HarmonicTerm { row: 0, bone: 0, value: 1.0 })
+    for i in 0..terms.len() { terms[i].bone = i.to_u32() }
+    let values = Vec.filled<Weight>(4097, Weight { bone: 0, value: -1.0 })
+    assert harmonic_rows(mut rows, terms, mut values) { i => i == 4096 } == SOLVE_CANCELLED
+    assert values[0].value == -1.0 && values[4096].value == -1.0
+    terms[4096].row = 2
+    assert harmonic_rows(mut rows, terms, mut values) { _ => false } == INVALID_SYSTEM
+    assert values[0].value == -1.0 && values[4096].value == -1.0
+    terms[4096].row = 0
+    terms[4096].bone = 4095
+    assert harmonic_rows(mut rows, terms, mut values) { _ => false } == INVALID_SYSTEM
+    terms[4096].bone = 4096
+    terms[4096].row = 1
+    assert harmonic_rows(mut rows, terms, mut values) { _ => false } == CONVERGED
+    assert rows == [0u64,4096,4097] && values[4096].bone == 4096
+}

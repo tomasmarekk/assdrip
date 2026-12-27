@@ -1,0 +1,18 @@
+[package]
+name = "ad-geometry"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Preserve the standalone Rust API. The desktop uses checked operations only.
+default = ["inspection"]
+inspection = []
+
+[dependencies]
+ad-domain.workspace = true
+glam.workspace = true

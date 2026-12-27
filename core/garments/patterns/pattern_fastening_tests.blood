@@ -1,0 +1,35 @@
+namespace ad_core
+
+test "fastening moves as a unit but a second panel is left alone" {
+    let points = [
+        point3(-0.2, -0.15, -1.15), point3(0.2, 0.13, -0.15), point3(0.0, 0.12, -1.115),
+        point3(0.0, 0.21, -1.65), point3(0.005, 0.215, -1.638),
+    ]
+    let clasp = Fastening { split: 0.0, origin: panel_zero(), anchor: panel_zero(), scale: 0.0 }
+    assert fastening_plan(points, 0, mut clasp) == 1
+    assert clasp.scale == 1.0 && clasp.split < -1.15 && clasp.split > -1.638
+    assert pattern_norm(sub3(clasp.anchor, points[2])) < 0.003
+    points[3] = scale3(points[3], 10.0)
+    points[4] = scale3(points[4], 10.0)
+    assert fastening_plan(points, 0, mut clasp) == 1
+    assert clasp.scale < 0.1
+    assert pattern_norm(sub3(clasp.anchor, points[2])) < 0.003
+    points[4].x = 0.45
+    assert fastening_plan(points, 0, mut clasp) == 2
+}
+
+test "fastening respects the face budget and detects an invalid vertex before accessing it" {
+    let clasp = Fastening { split: -1.0, origin: panel_zero(), anchor: panel_zero(), scale: 1.0 }
+    let points = [
+        point3(0.0, 0.0, -1.0), point3(0.0, 0.1, -2.0),
+        point3(0.1, 0.0, -2.0), point3(0.0, 0.0, -2.0),
+    ]
+    let detail = [Triangle { a: 1, b: 2, c: 3, slot: 0 }]
+    let bridge = [Triangle { a: 1, b: 2, c: 0, slot: 0 }]
+    let n = 0u64
+    assert fastening_faces(clasp, points, detail, 30, mut n) == 1
+    assert n == 1
+    assert fastening_faces(clasp, points, bridge, 90, mut n) == 2
+    assert fastening_faces(clasp, points, detail, 30, mut n) == 2
+    assert fastening_faces(clasp, points[0..3], detail, 90, mut n) == 0
+}

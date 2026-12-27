@@ -1,0 +1,106 @@
+namespace ad_core
+
+@derive(Copy)
+priv struct TexturePlan {
+    width: u32
+    height: u32
+    columns: u32
+    rows: u32
+    channels: u32
+    roughness: f32
+    metallic: f32
+}
+
+// Match nearest sampling at the pixel centre, in binary32. Integer
+// ratios can select a different texel near a rounding boundary.
+priv fn texture_sample(pixel: u64, ratio: f32, size: u64) -> u64 {
+    std.num.min(((pixel.to_f32() + 0.5f32) * ratio).to_u64(), size - 1)
+}
+
+// The original material conversion rounds before saturating to a byte.
+priv fn texture_channel(value: u64, factor: f32) -> u8 {
+    let v = (value.to_f32() * factor).round()
+    if !(v > 0.0) { return 0 }
+    if v >= 255.0 { return 255 }
+    v.to_u8()
+}
+
+/// The same material request measures the allocation and then fills it.
+/// Keep the aspect ratio with integer truncation and never enlarge a map.
+/// Check the measured shape again before touching the destination.
+@export("ad_material_pixels")
+pub fn material_map(
+    width: u32, height: u32, limit: u32, channels: u32, roughness: f32, metallic: f32,
+    rgba: [u8], mut size: [u32], mut out: [u8],
+) -> u32 {
+    if size.len() != 2 || width == 0 || height == 0 || width > 8192 || height > 8192 ||
+        limit == 0 || limit > 2048 || (channels != 3 && channels != 4) ||
+        rgba.len() != 4 * width.to_u64() * height.to_u64() { return 0 }
+    let largest = std.num.max(width, height)
+    let side = std.num.min(limit, largest)
+    let columns = std.num.max(1u32, width * side / largest)
+    let rows = std.num.max(1u32, height * side / largest)
+    if out.len() == 0 {
+        size[0] = columns
+        size[1] = rows
+        return 1
+    }
+    if size[0] != columns || size[1] != rows { return 0 }
+    let plan = TexturePlan {
+        width: width, height: height, columns: columns, rows: rows,
+        channels: channels, roughness: roughness, metallic: metallic,
+    }
+    material_pixels(plan, rgba, mut out)
+}
+
+/// Sample the original RGBA bytes directly into the final upload or PNG
+/// input buffer. For ORM maps scaling commutes with nearest sampling.
+priv fn material_pixels(plan: TexturePlan, rgba: [u8], mut out: [u8]) -> u32 {
+    let width = plan.width.to_u64()
+    let height = plan.height.to_u64()
+    let columns = plan.columns.to_u64()
+    let rows = plan.rows.to_u64()
+    let channels = plan.channels.to_u64()
+    if width > 8192 || height > 8192 || columns == 0 || columns > width || columns > 2048 ||
+        rows == 0 || rows > height || rows > 2048 || (channels != 3 && channels != 4) ||
+        rgba.len() != 4 * width * height || out.len() != channels * columns * rows { return 0 }
+    let scale = channels == 3 && (plan.roughness != 1.0 || plan.metallic != 1.0)
+    // Full-size colour and normal maps need no coordinate table or scaling.
+    if channels == 3 && !scale && columns == width && rows == height {
+        for i in 0..width * height {
+            out[3 * i] = rgba[4 * i]
+            out[3 * i + 1] = rgba[4 * i + 1]
+            out[3 * i + 2] = rgba[4 * i + 2]
+        }
+        return 1
+    }
+    let rough = [0u8; 256]
+    let metal = [0u8; 256]
+    if scale {
+        for i in 0..256u64 {
+            rough[i] = texture_channel(i, plan.roughness)
+            metal[i] = texture_channel(i, plan.metallic)
+        }
+    }
+    let dx = width.to_f32() / columns.to_f32()
+    let dy = height.to_f32() / rows.to_f32()
+    let offsets = [0u64; 2048]
+    for x in 0..columns {
+        offsets[x] = 4 * texture_sample(x, dx, width)
+    }
+    for y in 0..rows {
+        let start = 4 * width * texture_sample(y, dy, height)
+        let target = y * columns * channels
+        for x in 0..columns {
+            let from = start + offsets[x]
+            let to = target + channels * x
+            out[to] = rgba[from]
+            let g = rgba[from + 1]
+            let b = rgba[from + 2]
+            out[to + 1] = if scale { rough[g.to_u64()] } else { g }
+            out[to + 2] = if scale { metal[b.to_u64()] } else { b }
+            if channels == 4 { out[to + 3] = rgba[from + 3] }
+        }
+    }
+    1
+}

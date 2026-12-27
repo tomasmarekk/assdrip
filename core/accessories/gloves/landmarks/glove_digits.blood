@@ -1,0 +1,281 @@
+namespace ad_core
+
+// Finger order is thumb, index, middle, ring, pinky. Joint positions
+// use the palm frame. Bone indices begin with hand, wrist and elbow.
+@repr(C)
+pub struct DigitRig {
+    pub root: Position
+    pub frame: PatternBasis
+    pub length: f64
+    pub forearm: Position
+    pub cuff: Position
+    pub joints: [Position; 15]
+    pub bones: [u32; 18]
+    pub start: [Position; 5]
+    pub end: [Position; 5]
+    pub minimum: [f64; 5]
+}
+
+priv fn digit_axis(rig: DigitRig, d: u64) -> Option<Position> {
+    let end = rig.joints[3 * d + 2]
+    let .Some(axis) = unit3(sub3(end, rig.joints[3 * d + 1])) else { return .None }
+    if axis.y > -0.25 || rig.joints[3 * d].y < end.y { return .None }
+    .Some(axis)
+}
+
+// Project each body point once for all five fingertips. Reach is the
+// maximum forward projection among points in a narrow cylinder.
+priv fn digit_reach(rig: DigitRig, points: [Position], mut reach: [f64]) -> u32 {
+    if reach.len() != 5 || !rig.length.is_finite() || rig.length <= 0.0 ||
+        !finite3(rig.root) || !finite3(rig.frame.x) || !finite3(rig.frame.y) || !finite3(rig.frame.z) {
+        return 0
+    }
+    let axes = [panel_zero(); 5]
+    for d in 0..5u64 {
+        let .Some(axis) = digit_axis(rig, d) else { return 1 }
+        axes[d] = axis
+    }
+    let r = rig.length * 0.068
+    for p in points {
+        let delta = sub3(p, rig.root)
+        let q = point3(dot3(rig.frame.x, delta), dot3(rig.frame.y, delta), dot3(rig.frame.z, delta))
+        if !finite3(q) { return 0 }
+        for d in 0..5u64 {
+            let v = sub3(q, rig.joints[3 * d + 2])
+            if panel_sq(cross3(v, axes[d])) < r * r {
+                let t = dot3(v, axes[d])
+                if t > reach[d] && t < rig.length * 0.26 { reach[d] = t }
+            }
+        }
+    }
+    2
+}
+
+priv struct DigitChain {
+    joints: [Position; 3]
+    bones: [u32; 3]
+    tip: Position
+    delta: Position
+}
+
+priv fn digit_bend(c: DigitChain, t: f64) -> (Position, Influence, Influence) {
+    let p = c.joints[0]
+    let q = c.joints[1]
+    let r = c.joints[2]
+    let u = t.clamp(0.0, 1.0) * (p.y - c.tip.y)
+    let k = 0u64
+    let v = u
+    if u >= p.y - q.y {
+        if u >= p.y - r.y {
+            let a = ((u - (p.y - r.y)) / (r.y - c.tip.y).max(0.00001)).clamp(0.0, 1.0)
+            return (pattern_mix(r, c.tip, a),
+                Influence { bone: c.bones[2], weight: 1.0 }, Influence { bone: c.bones[2], weight: 0.0 })
+        }
+        k = 1
+        v -= p.y - q.y
+    }
+    let a = c.joints[k]
+    let b = c.joints[k + 1]
+    let w = (v / (a.y - b.y).max(0.00001)).clamp(0.0, 1.0)
+    let weight = dress_ease((w - 0.37) / 0.62).to_f32()
+    (pattern_mix(a, b, w),
+        Influence { bone: c.bones[k], weight: 1.0f32 - weight },
+        Influence { bone: c.bones[k + 1], weight })
+}
+
+// The untagged web blends positions from all chains but keeps only the
+// strongest finger's two joint weights. Strict comparison preserves ties.
+priv fn digit_web(
+    rig: DigitRig, chains: [DigitChain], width: f64, v: Position, base: Position, tag: u8,
+    mut weights: [Influence],
+) -> Position {
+    let total = 0.0f64
+    let strongest = 0.0f64
+    let projected = panel_zero()
+    for d in 0..5u64 {
+        if tag != 5 && tag.to_u64() != d { continue }
+        let thumb = d == 0
+        let start = rig.start[d]
+        let end = rig.end[d]
+        let base_y = if thumb { 0.102f64 } else { -0.064 }
+        let t = (base_y - v.y) / (base_y - rig.minimum[d])
+        let axis = add3(start, scale3(chains[d].delta, v.y.clamp(end.y, start.y) - start.y))
+        let offset = point3(v.x - axis.x, 0.0, v.z - axis.z)
+        let (centre, first, second) = digit_bend(chains[d], t)
+        let transverse = width * (if thumb { 1.32f64 } else { 1.05 })
+        let thumb_shift = if thumb {
+            scale3(scale3(point3(0.022, 0.0, 0.015), rig.length), dress_ease((0.55 - t) / 0.28))
+        } else { panel_zero() }
+        let anchor = add3(add3(centre, scale3(offset, transverse)), thumb_shift)
+        let fraction = if thumb { dress_ease((0.21 - v.y) / 0.295) } else { dress_ease((0.135 - v.y) / 0.32) }
+        let score = 1.0f64
+        if tag == 5 {
+            let distance = panel_norm(offset) / (if thumb { 0.10f64 } else { 0.125 })
+            let sq = distance * distance
+            score = 1.0 / (1.0 + sq * (sq * sq))
+        }
+        anchor.y += (v.y - base_y).max(0.0) * rig.length * 1.52
+        projected = add3(projected, scale3(pattern_mix(base, anchor, fraction), score))
+        total += score
+        let flex = (dress_ease((t + 0.06) / 0.42) * dress_ease(score * 1.65)).to_f32()
+        if score > strongest && flex > 0.0 {
+            strongest = score
+            weights[0] = Influence { bone: rig.bones[0], weight: 1.0f32 - flex }
+            weights[1] = Influence { bone: first.bone, weight: first.weight * flex }
+            weights[2] = Influence { bone: second.bone, weight: second.weight * flex }
+        }
+    }
+    divide3(projected, total)
+}
+
+priv fn digit_place(
+    rig: DigitRig, reach: [f64], ids: [u64], local: [Position], tags: [u8],
+    mut out: [Position], mut weights: [Influence],
+) -> u32 {
+    let n = local.len()
+    if n > 5_000_000 || out.len() != n || tags.len() != n || weights.len() != n * 3 ||
+        reach.len() != 5 || !rig.length.is_finite() || rig.length <= 0.0 { return 0 }
+    let width = (rig.joints[3].x - rig.joints[12].x) / (rig.start[1].x - rig.start[4].x)
+    if !width.is_finite() || width <= 0.0 || !finite3(rig.cuff) { return 1 }
+    width = width.clamp(rig.length * 1.35, rig.length * 1.72)
+    let chains: Vec<DigitChain> = []
+    for d in 0..5u64 {
+        let k = d * 3
+        let .Some(axis) = digit_axis(rig, d) else { return 1 }
+        if reach[d] <= 0.0 { return 1 }
+        if !reach[d].is_finite() || !finite3(rig.start[d]) || !finite3(rig.end[d]) ||
+            rig.end[d].y > rig.start[d].y || !rig.minimum[d].is_finite() { return 0 }
+        let delta = divide3(sub3(rig.start[d], rig.end[d]), (rig.start[d].y - rig.end[d].y).max(0.06))
+        let tip = add3(rig.joints[k + 2], scale3(axis, reach[d] + rig.length * 0.028))
+        chains.push(DigitChain {
+            joints: [rig.joints[k], rig.joints[k + 1], rig.joints[k + 2]],
+            bones: [rig.bones[k + 3], rig.bones[k + 4], rig.bones[k + 5]],
+            tip, delta,
+        })
+    }
+    for i in ids {
+        if i >= n || tags[i] > 5 || !finite3(local[i]) { return 0 }
+        let v = local[i]
+        let along = (v.y - 0.28) * rig.length * 1.53
+        let base = scale3(point3(v.x - rig.cuff.x, 0.0, v.z - rig.cuff.z), width)
+        base = add3(base, scale3(rig.forearm, along.max(0.0)))
+        base = add3(base, scale3(head_axis(1), along.min(0.0)))
+        base = add3(base, scale3(scale3(head_axis(2), rig.length), 0.038))
+        let arm = dress_ease((along / rig.length + 0.13) / 0.34).to_f32()
+        let turn = if rig.bones[1] == rig.bones[2] { 0.0f32 } else {
+            arm * (along / rig.length * 0.8).clamp(0.0, 0.35).to_f32()
+        }
+        let k = i * 3
+        weights[k] = Influence { bone: rig.bones[0], weight: 1.0f32 - arm }
+        weights[k + 1] = Influence { bone: rig.bones[1], weight: arm - turn }
+        weights[k + 2] = Influence { bone: rig.bones[2], weight: turn }
+        let point = if v.y < 0.24 {
+            digit_web(rig, chains, width, v, base, tags[i], mut weights[k..k + 3])
+        } else { base }
+        out[i] = add3(rig.root, pattern_rotate(rig.frame, point))
+        if !finite3(out[i]) { return 0 }
+    }
+    2
+}
+
+// Ranges refer to the original depth-first traversal. Borrow its visit
+// markers for digit tags. The remaining vertices are the untagged web.
+@repr(C)
+pub struct DigitPass {
+    pub groups: [[u64; 2]; 5]
+    pub reach: [f64; 5] = [0.0; 5]
+    pub step: u64 = 0
+    pub next: u64 = 0
+}
+
+priv fn digit_band(mut rig: DigitRig, d: u64, local: [Position], group: [u32], mut tags: [u8]) -> bool {
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for id in group {
+        let i = id.to_u64()
+        if i >= local.len() || tags[i] != 5 || !finite3(local[i]) { return false }
+        tags[i] = d.to_u8()
+        let y = local[i].y
+        if y <= low { low = y }
+        if y >= high { high = y }
+    }
+    let start = empty_band()
+    let end = empty_band()
+    for id in group {
+        let i = id.to_u64()
+        let p = local[i]
+        if p.y > high - 0.045 { include_point(mut start, p) }
+        if p.y < low + 0.042 { include_point(mut end, p) }
+    }
+    let .Some(a) = band_center(start) else { return false }
+    let .Some(b) = band_center(end) else { return false }
+    rig.start[d] = a
+    rig.end[d] = b
+    rig.minimum[d] = low
+    true
+}
+
+// Prepare the five sections, scan the body for fingertip reach, then
+// place one page at a time. Return 3 to poll cancellation before resuming.
+@export("ad_digit_place")
+pub fn fit_digits(
+    mut rig: DigitRig, body: [Position], ids: [u64], local: [Position], order: [u32],
+    mut tags: [u8], mut out: [Position], mut weights: [Influence], mut pass: DigitPass,
+) -> u32 {
+    let n = local.len()
+    if n > 5_000_000 || ids.len() > n || order.len() > ids.len() || tags.len() != n ||
+        out.len() != n || weights.len() != 3 * n { return 0 }
+    if pass.step == 0 {
+        if pass.next != 0 { return 0 }
+        // Only vertices from this hand may become web (5), and then at
+        // most one finger (0..4). Stale visit marks are not membership.
+        std.slice.fill(mut tags, 255)
+        let cuff = empty_band()
+        for i in ids {
+            if i >= n || tags[i] != 255 { return 0 }
+            tags[i] = 5
+            let p = local[i]
+            if (p.y - 0.3).abs() < 0.065 { include_point(mut cuff, p) }
+        }
+        // A missing cuff is a non-match after reach, as for the original
+        // empty bounds. A malformed body still takes precedence.
+        rig.cuff = scale3(add3(cuff.lo, cuff.hi), 0.5)
+        pass.step = 1
+        if ids.len() > 1024 { return 3 }
+    }
+    if pass.step <= 5 {
+        while pass.step <= 5 {
+            let d = pass.step - 1
+            let range = pass.groups[d]
+            let (a, b) = (range[0], range[1])
+            if a >= b || b > order.len() || pass.next > order.len() ||
+                !digit_band(mut rig, d, local, order[a..b], mut tags) { return 0 }
+            pass.next += b - a
+            pass.step += 1
+            if pass.step <= 5 && order.len() > 1024 { return 3 }
+        }
+        if pass.next != order.len() { return 0 }
+        pass.next = 0
+        return 3
+    }
+    if pass.step == 6 {
+        if pass.next > body.len() { return 0 }
+        let end = pass.next + std.num.min(4096u64, body.len() - pass.next)
+        if end > pass.next {
+            let status = digit_reach(rig, body[pass.next..end], mut pass.reach)
+            if status != 2 { return status }
+        }
+        pass.next = end
+        if end == body.len() {
+            pass.step = 7
+            pass.next = 0
+        }
+        return 3
+    }
+    if pass.step != 7 || pass.next >= ids.len() { return 0 }
+    let end = std.num.min(pass.next + 1024, ids.len())
+    let status = digit_place(rig, pass.reach, ids[pass.next..end], local, tags, mut out, mut weights)
+    if status != 2 { return status }
+    pass.next = end
+    if end == ids.len() { 2 } else { 3 }
+}

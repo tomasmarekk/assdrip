@@ -1,0 +1,206 @@
+namespace ad_core
+
+// The two loose sleeve panels determine the common turn for the sleeves
+// and the skirt. A fold next to a cuff can be just as wide as the cuff.
+@repr(C) @derive(Copy)
+pub struct DrapedFit {
+    pub pivot: Position
+    pub floor: f64
+    pub scale: f64
+}
+
+// Reuse the consumed component labels as linked lists. Zero terminates a
+// list, other values are vertex numbers plus one. Prepending in reverse
+// preserves the original point order within a panel, including seam ties.
+priv fn draped_panels(points: [Position], mut labels: [u64]) -> u32 {
+    let n = points.len()
+    if n > 4294967295u64 || labels.len() != n { return 0 }
+    let first = Vec.filled(n, 0u32)
+    let compact = true
+    for k in 0..n {
+        let i = n - 1 - k
+        let group = labels[i]
+        if group >= n || !finite3(points[i]) { return 0 }
+        if points[i].x.abs() >= 0.176 { compact = false }
+        labels[i] = first[group].to_u64()
+        first[group] = (i + 1).to_u32()
+    }
+    let reaches = [false; 2]
+    let width = if compact { 0.102f64 } else { 0.123 }
+    for head in first {
+        let next = head.to_u64()
+        if next == 0 { continue }
+        let band = empty_band()
+        while next != 0 {
+            let i = next - 1
+            let p = points[i]
+            if p.y <= -0.195 { include_point(mut band, p) }
+            next = labels[i]
+        }
+        let arm = 0u64
+        if band_center(band) is .Some(c) {
+            let (a, b) = (band.lo, band.hi)
+            let size = sub3(b, a)
+            if a.y >= -0.56 && c.x.abs() >= width && a.x.abs().min(b.x.abs()) >= 0.055 &&
+                a.x * b.x > 0.0 && size.x.max(size.z) <= 0.20 {
+                arm = 1
+                // Loose trim follows its sleeve. Only a long enough panel
+                // reaching back to the shoulder can establish that sleeve.
+                let long = if compact { size.y >= 0.068 && a.y < -0.268 }
+                    else { size.y >= 0.15 && a.y < -0.36 }
+                if long && b.y > -0.235 && size.z > 0.038 {
+                    reaches[if c.x > 0.0 { 1u64 } else { 0 }] = true
+                }
+            }
+        }
+        // Consume this list in place, including copies above the cut.
+        next = head.to_u64()
+        while next != 0 {
+            let i = next - 1
+            next = labels[i]
+            labels[i] = arm
+        }
+    }
+    if reaches[0] && reaches[1] { 1 } else { 2 }
+}
+
+priv fn draped_arm(
+    points: [Position], mask: [u64], joints: [Position], fit: DrapedFit, sign: f64,
+) -> Option<PatternArm> {
+    let bottom = std.f64.INFINITY
+    for i in 0..points.len() {
+        if mask[i] != 0 && points[i].x * sign > 0.0 { bottom = bottom.min(points[i].y) }
+    }
+    let ends = empty_band()
+    let mids = empty_band()
+    for i in 0..points.len() {
+        if mask[i] == 0 || points[i].x * sign <= 0.0 { continue }
+        let v = mirrored(points[i])
+        if v.y < bottom + 0.034 { include_point(mut ends, v) }
+        if (v.y - 0.58 * bottom).abs() < 0.027 { include_point(mut mids, v) }
+    }
+    let .Some(end) = band_center(ends) else { return .None }
+    let .Some(mid) = band_center(mids) else { return .None }
+    let shoulder = point3(0.103 * (1.0 + fit.floor), -0.068 * (1.0 + fit.floor), -0.018)
+    let delta = sub3(point3(end.x, bottom, end.z), shoulder)
+    let .Some(dir) = unit3(delta) else { return .None }
+    let v = sub3(mid, shoulder)
+    let bow = pattern_clamp(sub3(v, scale3(dir, dot3(v, dir))), 0.064)
+    pattern_arm(shoulder, dir, pattern_norm(delta), bow, joints[0], joints[1], joints[2],
+        fit.scale, 0.0, 0.0, true)
+}
+
+priv fn draped_offsets(
+    points: [Position], body: [Position], fit: DrapedFit, height: f64, mut lower: [Position],
+) {
+    for j in 0..lower.len() {
+        lower[j] = point3(0.0, 0.0, 0.0)
+        let t = 0.48 + 0.035 * j.to_f64()
+        let row = empty_band()
+        for v in points {
+            if (v.y + t).abs() < 0.023 { include_point(mut row, mirrored(v)) }
+        }
+        if row.lo.x > row.hi.x { continue }
+        let y = fit.pivot.y - t * fit.scale
+        let target = empty_band()
+        for p in body {
+            if (p.y - y).abs() < 0.018 * height { include_point(mut target, mirrored(p)) }
+        }
+        if target.lo.x > target.hi.x { continue }
+        let radius = if row.lo.x > 0.004 {
+            0.5 * (target.lo.x + target.hi.x - (row.lo.x + row.hi.x) * fit.scale)
+        } else { (target.hi.x + height * 0.009 - row.hi.x * fit.scale).max(0.0) }
+        let z = 0.5 * (target.hi.z + target.lo.z - (row.lo.z + row.hi.z) * fit.scale) - fit.pivot.z
+        lower[j] = pattern_clamp(point3(radius, 0.0, z), 0.10)
+    }
+    smooth_offsets(mut lower, 3)
+}
+
+priv fn sleeve_turn(axis: Position) -> PatternBasis needs { DressMath } {
+    let angle = DressMath.atan2(axis.z, axis.x)
+    let sin = DressMath.sin(angle)
+    let cos = DressMath.cos(angle)
+    PatternBasis {
+        x: point3(cos, 0.0, -sin), y: point3(0.0, 1.0, 0.0), z: point3(sin, 0.0, cos),
+    }
+}
+
+@export("ad_draped_plan")
+pub fn draped_plan(
+    points: [Position], mut mask: [u64], body: [Position], joints: [Position],
+    floor: f64, ground: f64, height: f64, mut local: [Position],
+    mut arms: [PatternArm], mut lower: [Position], mut fit: DrapedFit, mut page: PatternPage,
+) -> u32 {
+    let n = points.len()
+    let width = 2048u64
+    if !pattern_window(page, n, width) || mask.len() != n || local.len() != n { return 0 }
+    if page.end != 0 {
+        let status = draped_map(fit, arms, lower, mask[page.next..page.end], mut local[page.next..page.end])
+        return pattern_progress(mut page, n, width, status)
+    }
+    if local.len() != points.len() || joints.len() != 6 ||
+        arms.len() != 2 || lower.len() != 16 || !(floor >= 0.035 && floor < 0.38) { return 0 }
+    let status = draped_panels(points, mut mask)
+    if status != 1 { return status }
+    let left = empty_band()
+    let right = empty_band()
+    for i in 0..points.len() {
+        let p = points[i]
+        if mask[i] != 0 && (p.y + 0.27).abs() < 0.030 {
+            if p.x < 0.0 { include_point(mut left, p) }
+            if p.x > 0.0 { include_point(mut right, p) }
+        }
+    }
+    let .Some(a) = band_center(left) else { return 2 }
+    let .Some(b) = band_center(right) else { return 2 }
+    let axis = sub3(b, a)
+    if axis.x < 0.24 || axis.z.abs() > 0.18 { return 2 }
+    let turn = provide { DressMath } { sleeve_turn(axis) }
+    let chest = empty_band()
+    for i in 0..points.len() {
+        let p = pattern_rotate(turn, points[i])
+        local[i] = p
+        if p.x.abs() < 0.075 && p.y >= -0.23 && p.y < -0.09 { include_point(mut chest, p) }
+    }
+    let center = point3(0.0, 0.0, 0.0)
+    if band_center(chest) is .Some(m) { center = point3(m.x, 0.0, m.z) }
+    for p in mut local { p = sub3(p, center) }
+    let scale = 0.885 * height / (1.0 + floor)
+    let pivot = point3(0.0, ground + 0.885 * height, 0.008 * height)
+    if !finite3(pivot) || !scale.is_finite() { return 0 }
+    fit = DrapedFit { pivot, floor, scale }
+    let .Some(negative) = draped_arm(local, mask, joints[0..3], fit, -1.0) else { return 2 }
+    let .Some(positive) = draped_arm(local, mask, joints[3..6], fit, 1.0) else { return 2 }
+    if (negative.length - positive.length).abs() > 0.056 { return 2 }
+    arms[0] = negative
+    arms[1] = positive
+    draped_offsets(local, body, fit, height, mut lower)
+    pattern_progress(mut page, n, width, 1)
+}
+
+priv fn draped_map(
+    fit: DrapedFit, arms: [PatternArm], lower: [Position], mask: [u64], mut points: [Position],
+) -> u32 {
+    if mask.len() != points.len() || arms.len() != 2 || lower.len() != 16 ||
+        !(fit.floor >= 0.035 && fit.floor < 0.38) { return 0 }
+    for i in 0..points.len() {
+        let v = points[i]
+        if !finite3(v) { return 0 }
+        let q = mirrored(v)
+        let a = arms[if v.x < 0.0 { 0u64 } else { 1 }]
+        let base = pattern_ramp(0.045, 0.17, q.x / (1.0 + fit.floor)) * pattern_ramp(0.0, 0.19, -q.y)
+        let outer = if mask[i] != 0 { 1.0f64 } else { 0.0 }
+        let blend = base + (outer - base) * pattern_ramp(0.195, 0.25, -q.y)
+        let t = ((-q.y - 0.48) / 0.035).clamp(0.0, 15.0)
+        let j = t.min(14.0).to_u64()
+        let shift = pattern_mix(lower[j], lower[j + 1], t - j.to_f64())
+        shift.x *= pattern_ramp(0.0, 0.085, q.x)
+        shift.y = 0.0
+        let core = add3(add3(fit.pivot, scale3(q, fit.scale)), scale3(shift, pattern_ramp(0.42, 0.64, -q.y)))
+        let dst = pattern_mix(core, map_sleeve(a, q, fit.scale), blend)
+        dst.x *= v.x.signum()
+        if !finite3(dst) { return 0 }
+        points[i] = dst
+    }
+    1
+}

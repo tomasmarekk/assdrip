@@ -1,0 +1,134 @@
+namespace assdrip
+
+test "editor retains original text positions and ordered operations" {
+    let args: Vec<str> = [
+        "--body", "Žaneta", "--home", "--garment", "D:\\oděvy\\雪.glb",
+        "--place", "1.25", "-2", "3e2", ".4", "--stretch", "1", "2", "3",
+        "--link", "0", "7", "--link", "8", "9", "--anchor", "5", "+6",
+        "--align-preview", "--match", "póza.json", "--fit-controls", "0", "100",
+        "--fit", "--fit-island", "9", "--fit-zone", "左腕", "--transfer", "0.5",
+        "--review-weights", "--smooth-folds", "4", "--clip", "走る",
+        "--body-mask", "maska", "--save-project", "D:\\šaty", "--show-mask",
+        "--inspect", "--scan", "--peak-fold", "--section", "z", "-1e7", "--flip",
+        "--light", "180", "--opacity", ".25", "--normals", "--solo", "2",
+        "--gizmo", "rotate", "--snapshot", "snímek.png", "100",
+    ]
+    let request = parse_editor(args)?
+    let p = request.plan
+    assert p.initial == 0 && args[p.body - 1] == "Žaneta"
+    assert args[p.garment - 1] == "D:\\oděvy\\雪.glb"
+    assert p.placement[0] == 1.25 && p.placement[1] == -2.0
+    assert p.placement[2] == 300.0 && p.placement[3] == 0.4
+    assert p.factors[0] == 1.0 && p.factors[1] == 2.0 && p.factors[2] == 3.0
+    assert p.link_count == 2 && request.pairs.len() == 3
+    assert request.pairs[0].first == 0 && request.pairs[0].second == 7
+    assert request.pairs[1].first == 8 && request.pairs[1].second == 9
+    assert request.pairs[2].first == 5 && request.pairs[2].second == 6
+    assert args[p.matching_file - 1] == "póza.json"
+    assert p.fit_controls[0] == 0 && p.fit_controls[1] == 100
+    assert p.has_island && p.island == 9 && p.has_zone && args[p.zone - 1] == "左腕"
+    assert p.transfer == 0.5 && p.passes == 4
+    assert args[p.clip - 1] == "走る" && args[p.mask_file - 1] == "maska"
+    assert args[p.output - 1] == "D:\\šaty" && p.peak == 2
+    assert std.slice.eq(p.steps, [10u8, 20, 30, 40, 50, 70, 75, 80, 92, 100, 111, 120,
+        130, 140, 151, 160, 170, 180, 190, 200, 210, 220])
+    assert p.axis == 3 && p.offset_mm == -10000000.0 && p.flip && p.normals
+    assert p.light == 180.0 && p.opacity == 0.25 && p.part == 2 && p.gizmo == 2
+    assert args[p.capture - 1] == "snímek.png" && p.frame_index == 100
+}
+
+test "editor preserves lookahead, absent operands and late validation" {
+    let base = parse_editor(["profile.json"])?
+    assert base.plan.initial == 1 && base.plan.body == 0 && base.plan.steps[0] == 11
+    assert base.plan.opacity == 1.0 && base.plan.gizmo == 0 && base.plan.axis == 0
+    assert base.plan.light == 0.0 && base.plan.capture == 0 && base.plan.frame_index == 0
+    let partial = parse_editor(["--home", "--place", "?", "-0"])?
+    assert partial.plan.steps[0] == 30 && partial.plan.placement[0].is_nan()
+    assert partial.plan.placement[1].to_bits() == 0x8000000000000000
+    assert partial.plan.placement[2].is_nan() && partial.plan.placement[3].is_nan()
+    let empty = parse_editor(["--home", "--fit-zone"])?
+    assert empty.plan.has_zone && empty.plan.zone == 0
+    let invalid = parse_editor(["x", "--stretch", "a", "1", "1", "--link", "-1", "6",
+        "--fit-controls", "256", "invalid", "--fit-island", "18446744073709551616",
+        "--transfer", "bad", "--smooth-weights", "256", "--scan", "--peak-stretch"])?
+    assert invalid.plan.factors[0].is_nan() && invalid.pairs[0].first == std.u64.MAX
+    assert invalid.plan.fit_controls[0] == 255 && invalid.plan.fit_controls[1] == 255
+    assert invalid.plan.island == std.u64.MAX && invalid.plan.transfer == 20.0
+    assert invalid.plan.steps[6] == 110 && invalid.plan.passes == 0 && invalid.plan.peak == 1
+    let incomplete = parse_editor(["x", "--anchor", "3"])?
+    assert incomplete.pairs[0].first == 3 && incomplete.pairs[0].second == std.u64.MAX
+    let order = parse_editor(["x", "--fit", "--garment", "73", "--scan"])?
+    assert order.plan.steps[1] == 90 && order.plan.garment == 0 && order.plan.steps[3] == 0 && order.plan.frame_index == 73
+    let peek = parse_editor(["x", "--peak-fold", "--snapshot", "name", "4"])?
+    assert peek.plan.peak == 0 && peek.plan.capture == 0 && peek.plan.frame_index == 0
+    let missing = parse_editor(["--body"])?
+    assert missing.plan.body == 0 && missing.plan.initial == 0
+}
+
+test "editor inspection uses the last occurrence, exact f32 rounding and one-based parts" {
+    let request = parse_editor(["--home", "--opacity", "0", "--light", "-180",
+        "--section", "X", "4", "--gizmo", "move", "--section", "Y", "1e7",
+        "--gizmo", "scale", "--opacity", "1.00000001", "--solo", "18446744073709551615"])?
+    assert request.plan.opacity == 1.0 && request.plan.light == -180.0
+    assert request.plan.gizmo == 3 && request.plan.axis == 2 && request.plan.offset_mm == 10000000.0
+    assert request.plan.part == std.u64.MAX
+}
+
+test "editor fails on the first invalid inspection switch" {
+    for bad in ["--gizmo", "--section", "--light", "--opacity", "--solo"] {
+        let empty = try { parse_editor(["x", bad.clone()])? }
+        assert empty is .Err(e) && e.flag_index == 1
+        let invalid = try { parse_editor(["x", "--normals", bad.clone(), "NaN", "--solo", "0"])? }
+        assert invalid is .Err(e) && e.flag_index == 2
+    }
+    let part = try { parse_editor(["x", "--solo", "0"])? }
+    let opacity = try { parse_editor(["x", "--opacity", "-0.01"])? }
+    let light = try { parse_editor(["x", "--light", "180.01"])? }
+    let offset = try { parse_editor(["x", "--section", "Z", "-10000000.01"])? }
+    let nonfinite = try { parse_editor(["x", "--section", "Y", "inf"])? }
+    let gizmo = try { parse_editor(["x", "--gizmo", "Move"])? }
+    assert part is .Err(_) && opacity is .Err(_) && light is .Err(_)
+    assert offset is .Err(_) && nonfinite is .Err(_) && gizmo is .Err(_)
+}
+
+test "matching and local fit errors run only after the required scene and controls" {
+    let a = parse_editor(["profile.json", "--match", "pose", "--fit-controls", "101", "80",
+        "--fit", "--fit-zone", "arm", "--save-project", "ignored"])?
+    assert std.slice.eq(a.plan.steps[..7], [11u8, 70, 75, 81, 92, 120, 150])
+    assert a.plan.transfer == 20.0
+    let b = parse_editor(["--home", "--match", "pose", "--smooth-weights", "3"])?
+    assert std.slice.eq(b.plan.steps[..5], [70u8, 76, 110, 120, 0])
+    let c = parse_editor(["x", "--match", "pose", "--fit-island", "0", "--transfer", "5"])?
+    assert std.slice.eq(c.plan.steps[..7], [11u8, 70, 75, 91, 100, 120, 0])
+    assert c.plan.transfer == 5.0 && c.plan.has_island && c.plan.island == 0
+}
+
+test "capture and delayed anchor previews preserve the original camera order" {
+    let a = parse_editor(["a", "--anchor", "1", "2", "--align-preview", "--clip", "Walk",
+        "--save-project", "saved", "--opacity", "1", "--snapshot", "out", "18"])?
+    assert std.slice.eq(a.plan.steps[..7], [12u8, 120, 130, 151, 161, 220, 0])
+    assert a.plan.frame_index == 18
+    let b = parse_editor(["--home", "--align-preview", "--snapshot", "out"])?
+    assert std.slice.eq(b.plan.steps[..3], [160u8, 220, 0])
+    let c = parse_editor(["x", "--anchor", "1", "2", "--solo", "1"])?
+    assert std.slice.eq(c.plan.steps[..5], [11u8, 60, 120, 210, 0])
+}
+
+test "matching chooses bind once for every fit or transfer combination" {
+    for flags in 0u64..8 {
+        let args: Vec<str> = ["--home", "--match", "pose"]
+        if flags & 1 != 0 { args.push("--fit") }
+        if flags & 2 != 0 {
+            args.push("--fit-island")
+            args.push("4")
+        }
+        if flags & 4 != 0 {
+            args.push("--transfer")
+            args.push("8")
+        }
+        let request = parse_editor(args)?
+        assert request.plan.steps[0] == 70
+        assert request.plan.steps[1] == (if flags != 0 { 75u8 } else { 76u8 })
+        assert request.plan.transfer == (if flags & 4 != 0 { 8.0 } else { 20.0 })
+    }
+}

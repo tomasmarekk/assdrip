@@ -1,0 +1,129 @@
+namespace ad_core
+
+// The host supplies first-occurrence IDs for exact source positions.
+// Only repeated endpoints can belong to a UV cut. Partition candidates by
+// their lower endpoint and store just the other endpoint and face corner.
+priv fn seam_corner(faces: [Triangle], edge: u64) -> [u64; 3] {
+    let c = edge & 0xffffffff
+    let face = faces[c / 3]
+    let ids = [face.a.to_u64(), face.b.to_u64(), face.c.to_u64()]
+    let i = c % 3
+    [ids[i], ids[(i + 1) % 3], ids[(i + 2) % 3]]
+}
+
+priv fn seam_connect(mut parents: [u64], a: u64, b: u64) {
+    let p = opening_root(mut parents, a)
+    let q = opening_root(mut parents, b)
+    parents[std.num.max(p, q)] = std.num.min(p, q)
+}
+
+// At most 15,000,000 directed edges fit well below bit 31. Carry the
+// repeated-position flag alongside each bucket count and later its cursor.
+priv const SPLIT_POINT: u32 = 0x80000000
+priv const EDGE_OFFSET: u32 = 0x7fffffff
+
+/// Weld reversed pairs for brush traversal only. A shared point, an
+/// overlapping copy or an edge with a third incident face stays separate.
+pub fn brush_seams(
+    faces: [Triangle], position: [u64], mut parents: [u64],
+) -> u32 {
+    let empty: [u64; 0] = []
+    seam_buckets(faces, position, mut parents, mut empty, false)
+}
+
+priv fn seam_buckets(
+    faces: [Triangle], position: [u64], mut parents: [u64], mut scratch: [u64], inspection: bool,
+) -> u32 {
+    let n = position.len()
+    if n > 5_000_000 || faces.len() > 5_000_000 || parents.len() != n {
+        return 0
+    }
+    let starts = Vec.filled(n, 0u32)
+    for i in 0..n {
+        let id = position[i]
+        if id > i || position[id] != id { return 0 }
+        if id != i { starts[id] = SPLIT_POINT }
+        parents[i] = i
+    }
+    let omitted = false
+    for f in faces {
+        if f.a.to_u64() >= n || f.b.to_u64() >= n || f.c.to_u64() >= n {
+            if !inspection { return 0 }
+            omitted = true
+            continue
+        }
+        let v = [position[f.a.to_u64()], position[f.b.to_u64()], position[f.c.to_u64()]]
+        for k in 0..3u64 {
+            let a = v[k]
+            let b = v[(k + 1) % 3]
+            if a != b && ((starts[a] | starts[b]) & SPLIT_POINT) != 0 {
+                starts[std.num.min(a, b)] += 1
+            }
+        }
+    }
+    let total = 0u32
+    for end in mut starts {
+        total += end & EDGE_OFFSET
+        end = total | (end & SPLIT_POINT)
+    }
+    // Isolated copies can leave the table empty. Every input face has
+    // been checked and the identity mapping is already complete.
+    // Only the inspection API accepts partial panels. A strict edit
+    // must not use a seam that depends on a triangle we couldn't read.
+    if total < 2 { return if omitted { 3u32 } else { 1u32 } }
+    // The Studio graph already reserves six links per triangle. At most
+    // three are needed here, before the graph writes its first neighbour.
+    let count = total.to_u64()
+    if scratch.len() >= count {
+        return weld_buckets(faces, position, mut parents, mut starts, mut scratch[..count], omitted)
+    }
+    let links = Vec.filled(count, 0u64)
+    weld_buckets(faces, position, mut parents, mut starts, mut links, omitted)
+}
+
+priv fn weld_buckets(
+    faces: [Triangle], position: [u64], mut parents: [u64], mut starts: [u32], mut links: [u64], omitted: bool,
+) -> u32 {
+    let n = position.len()
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if omitted && (f.a.to_u64() >= n || f.b.to_u64() >= n || f.c.to_u64() >= n) { continue }
+        let v = [position[f.a.to_u64()], position[f.b.to_u64()], position[f.c.to_u64()]]
+        for k in 0..3u64 {
+            let a = v[k]
+            let b = v[(k + 1) % 3]
+            if a == b || ((starts[a] | starts[b]) & SPLIT_POINT) == 0 { continue }
+            let j = std.num.min(a, b)
+            starts[j] -= 1
+            links[(starts[j] & EDGE_OFFSET).to_u64()] = (std.num.max(a, b) << 32) | (3 * i + k)
+        }
+    }
+    for i in 0..n {
+        let from = (starts[i] & EDGE_OFFSET).to_u64()
+        let end = if i + 1 < n { (starts[i + 1] & EDGE_OFFSET).to_u64() } else { links.len() }
+        if end - from < 2 { continue }
+        std.slice.sort_unstable_by(mut links[from..end]) { a, b => a.cmp(b) }
+        while from < end {
+            let start = from
+            let key = links[start] >> 32
+            from += 1
+            while from < end && (links[from] >> 32) == key { from += 1 }
+            if from - start != 2 { continue }
+            let left = seam_corner(faces, links[start])
+            let right = seam_corner(faces, links[start + 1])
+            if position[left[0]] != position[right[1]] || position[left[2]] == position[right[2]] {
+                continue
+            }
+            seam_connect(mut parents, left[0], right[1])
+            seam_connect(mut parents, left[1], right[0])
+        }
+    }
+    for i in 0..n {
+        // Each union chose the smaller root. All earlier entries are
+        // flattened already, so a single lookup resolves the whole chain.
+        let p = parents[i]
+        if p > i { return 0 }
+        parents[i] = parents[p]
+    }
+    if omitted { 3 } else { 1 }
+}

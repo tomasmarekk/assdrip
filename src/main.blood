@@ -1,0 +1,37 @@
+namespace assdrip
+
+// Paths stay in the host's UTF-16 argument vector. The count guards against
+// disagreement about quoting before the host uses any positional argument.
+priv extern service Desktop {
+    fn run(desktop: DesktopPlan, argc: u64, plan: EditorPlan, pairs: [EditorPair]) -> u8 = "ad_run"
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let launch = parse(args)?
+        let message = operand_error(launch, args.len())
+        if message.len() != 0 {
+            std.sys.Stdio.eprintln(message)
+            return 1
+        }
+        let editor = if launch.command == .Editor { parse_editor(args)? } else { EditorRequest {} }
+        provide { Desktop } {
+            Desktop.run(desktop_plan(args, launch), args.len(), editor.plan, editor.pairs)
+        }
+    } catch {
+        InspectionError { flag_index } => {
+            let flag = args[flag_index]
+            std.sys.Stdio.eprintln("Invalid inspection option \"$flag\"")
+            1
+        },
+        Usage.MissingSize => {
+            std.sys.Stdio.eprintln("Specify at least one additional .adwardrobe for --sizes")
+            1
+        },
+        Usage.ConflictingTargets => {
+            std.sys.Stdio.eprintln("Specify one preset, --visible, --all-imported or --sizes after the optional --opaque and --visible-only")
+            1
+        },
+    }
+}

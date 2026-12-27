@@ -1,0 +1,154 @@
+namespace ad_core
+
+// Normalize the open dress from its highest point. Retain the source
+// floor only when the hem indicates that the garment stood on the ground.
+@export("ad_dress_sleeve_source")
+pub fn dress_sleeve_source(points: [Position], height: f64, mut scale: f64, mut source: [Position]) -> u32 {
+    if source.len() != points.len() || !height.is_finite() || height <= 0.0 { return 0 }
+    let (lo, hi) = dress_bounds(points)
+    let d = sub3(hi, lo)
+    if d.y <= 1e-8 || d.x / d.y < 0.235 || d.x / d.y >= 0.72 ||
+        d.z / d.y < 0.11 || d.z / d.y >= 0.58 { return 2 }
+    let origin = scale3(add3(lo, hi), 0.5)
+    origin.y = hi.y
+    scale = height * (if lo.y.abs() < 0.17 * d.y { (0.879 * d.y / hi.y).clamp(0.70, 0.837) } else { 0.66 })
+    for i in 0..points.len() {
+        let q = divide3(sub3(points[i], origin), d.y)
+        if !finite3(q) { return 0 }
+        source[i] = q
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct DressRegion {
+    pub lo: Position
+    pub hi: Position
+    pub count: u64
+}
+
+@repr(C)
+pub struct DressSleeve {
+    pub top: Position
+    pub elbow: Position
+    pub end: Position
+    pub width: f64
+}
+
+priv fn dress_region() -> DressRegion {
+    DressRegion { lo: panel_zero(), hi: panel_zero(), count: 0 }
+}
+
+priv fn dress_include(mut r: DressRegion, p: Position) {
+    if r.count == 0 {
+        r.lo = p
+        r.hi = p
+    } else {
+        r.lo = low3(r.lo, p)
+        r.hi = high3(r.hi, p)
+    }
+    r.count += 1
+}
+
+priv fn dress_panel_mid(r: DressRegion) -> Position {
+    scale3(add3(r.lo, r.hi), 0.5)
+}
+
+// Choose the most lateral panel on each side. Equal positions prefer
+// the later component in label order, matching the original max_by.
+priv fn dress_panel(regions: [DressRegion], sign: f64) -> Option<u64> {
+    let best = 0.105f64
+    let found: Option<u64> = .None
+    for i in 0..regions.len() {
+        if regions[i].count < 24 { continue }
+        let r = regions[i]
+        if r.hi.y <= -0.217 || r.lo.y < -0.72 || r.lo.y >= -0.33 ||
+            r.lo.x * sign <= 0.055 || r.hi.x * sign <= 0.055 { continue }
+        let x = dress_panel_mid(r).x * sign
+        let span = sub3(r.hi, r.lo)
+        if x >= best && x < 0.25 && span.x >= 0.04 && span.x < 0.15 && span.z >= 0.04 && span.z < 0.21 {
+            found = .Some(i)
+            best = x
+        }
+    }
+    found
+}
+
+priv fn dress_panel_section(r: DressRegion) -> bool {
+    r.count >= 8 && r.hi.x - r.lo.x > 0.026 && r.hi.z - r.lo.z > 0.024
+}
+
+priv fn dress_trace_side(
+    points: [Position], labels: [u64], regions: [DressRegion], sign: f64, mut sleeve: DressSleeve,
+) -> bool {
+    let .Some(id) = dress_panel(regions, sign) else { return false }
+    let low = regions[id].lo.y
+    let cuff = dress_region()
+    let top = dress_region()
+    let elbow = dress_region()
+    for i in 0..points.len() {
+        if labels[i] != id { continue }
+        let p = points[i]
+        if (p.y - (low + 0.021)).abs() < 0.027 { dress_include(mut cuff, p) }
+        if (p.y - -0.196).abs() < 0.027 { dress_include(mut top, p) }
+        if (p.y - (low - 0.055) * 0.5).abs() < 0.027 { dress_include(mut elbow, p) }
+    }
+    if !dress_panel_section(cuff) || !dress_panel_section(top) || !dress_panel_section(elbow) { return false }
+    let end = dress_panel_mid(cuff)
+    let start = dress_panel_mid(top)
+    let span = sub3(cuff.hi, cuff.lo)
+    let width = span.x.min(span.z) * 0.5
+    if end.x.abs() <= start.x.abs() - 0.024 || end.z <= start.z - 0.04 ||
+        end.z - start.z >= 0.15 || width <= 0.015 { return false }
+    sleeve = DressSleeve { top: start, elbow: dress_panel_mid(elbow), end, width }
+    true
+}
+
+priv fn dress_outer(r: DressRegion, p: Position, side: DressSleeve) -> bool {
+    let reach = sub3(side.end, side.top)
+    let t = (dot3(sub3(p, side.top), reach) / dot3(reach, reach)).clamp(0.0, 1.0)
+    let d = sub3(p, add3(side.top, scale3(reach, t)))
+    r.lo.y > side.end.y - 0.089 && p.x.signum() == r.lo.x.signum() && p.x.signum() == r.hi.x.signum() &&
+        p.x.abs() > 0.087 && d.x.abs() < 0.057 && d.z.abs() < 0.078
+}
+
+priv fn dress_asymmetry(a: Position, b: Position) -> f64 {
+    pattern_norm(sub3(point3(-a.x, a.y, a.z), b))
+}
+
+/// Scan panel bounds in cancellable batches. On the final batch include
+/// the sleeve's own lining and fasteners while excluding the skirt.
+@export("ad_dress_sleeve_trace")
+pub fn dress_sleeve_trace(
+    points: [Position], labels: [u64], begin: u64, end: u64, mut regions: [DressRegion],
+    mut sleeves: [DressSleeve], mut mask: [u8],
+) -> u32 {
+    let n = points.len()
+    if begin > end || end > n || labels.len() != n || regions.len() != n ||
+        sleeves.len() != 2 || mask.len() != n { return 0 }
+    for i in begin..end {
+        let id = labels[i]
+        if id >= n || !finite3(points[i]) || regions[id].count >= n { return 0 }
+        dress_include(mut regions[id], points[i])
+    }
+    if end < n { return 1 }
+    if !dress_trace_side(points, labels, regions, -1.0, mut sleeves[0]) ||
+        !dress_trace_side(points, labels, regions, 1.0, mut sleeves[1]) { return 2 }
+    if (sleeves[0].end.y - sleeves[1].end.y).abs() > 0.046 ||
+        dress_asymmetry(sleeves[0].end, sleeves[1].end) > 0.10 ||
+        dress_asymmetry(sleeves[0].elbow, sleeves[1].elbow) > 0.10 { return 2 }
+    for i in 0..n {
+        let id = labels[i]
+        if id >= n || regions[id].count == 0 { return 0 }
+        // A seam's root is normally its lowest vertex. Reuse its
+        // classification after processing the first member of a panel.
+        if id < i && labels[id] == id {
+            mask[i] = mask[id]
+            continue
+        }
+        let p = dress_panel_mid(regions[id])
+        let side: u64 = if p.x > 0.0 { 1 } else { 0 }
+        mask[i] = if dress_outer(regions[id], p, sleeves[side]) { 1 } else { 0 }
+    }
+    1
+}

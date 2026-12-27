@@ -1,0 +1,159 @@
+namespace ad_core
+
+// One inspection owns these counters until all cancellation batches finish.
+// Zero layers is the single-fit mode. Otherwise first == 0 denotes the body
+// and first > 0 denotes the obstacle at layer first - 1.
+@repr(C)
+pub struct ReviewState {
+    pub layers: u64
+    pub first: u64
+    pub outer: u64
+    pub checks: u64
+    pub inside: u64
+    pub uncertain: u64
+    pub depth_mm: f64
+    pub marked: u64
+    pub cursor: u64
+    pub seen: u64
+    pub written: u64
+}
+
+priv fn review_triangle(
+    points: [Position], faces: [Triangle], id: u64, index: u64, mut out: [Position],
+) -> bool {
+    if index >= out.len() / 3 { return false }
+    let .Some(tri) = load_triangle(points, faces, id) else { return false }
+    for j in 0..3u64 {
+        if !finite3(tri[j]) { return false }
+        out[index * 3 + j] = tri[j]
+    }
+    true
+}
+
+// Process one obstacle pair without constructing an O(layers²) list.
+// The original sampler partitions the entire ordered hit list, including
+// non-adjacent layers. A large stack still gets at least one mark per pair.
+priv fn review_pair(
+    points: [Position], faces: [Triangle], hits: [u32],
+    mut state: ReviewState, mut out: [Position],
+) -> u64 {
+    let n = state.layers
+    if n > 0xffffffff || state.first > state.outer || state.outer >= n { return 0 }
+    state.checks = n * (n + 1) / 2
+    let limit = std.num.min(256u64, std.num.max(1u64, 8192u64 / state.checks))
+    let count = std.num.min(limit, hits.len())
+    if out.len() / 3 < count { return count + 2 }
+    for i in 0..count {
+        let face = hits[i * hits.len() / count].to_u64()
+        if !review_triangle(points, faces, face, i, mut out) { return 0 }
+    }
+    state.written = count
+    state.outer += 1
+    if state.outer == n {
+        state.first += 1
+        state.outer = state.first
+    }
+    1
+}
+
+priv fn review_bit(i: u64) -> u8 { 1u8 << (i % 8).to_u8() }
+
+// Return 0 for rejected input, 1 on completion, 2 at a cancellation boundary
+// or 2 + the requested triangle capacity before writing the first corner.
+priv fn review_marks(
+    points: [Position], faces: [Triangle], hits: [u32], gaps: [f64],
+    mut bits: [u8], mut state: ReviewState, mut out: [Position],
+) -> u64 {
+    let n = faces.len()
+    let v = points.len()
+    if n > 0xffffffff || v > 0xffffffff || hits.len() > n || out.len() % 3 != 0 { return 0 }
+    if state.layers != 0 { return review_pair(points, faces, hits, mut state, mut out) }
+    if bits.len() != (n + 7) / 8 || gaps.len() != v || state.marked > n ||
+        state.inside > v || state.uncertain > v || state.seen > state.marked { return 0 }
+
+    // Seed one bit per face. The order of the crossing list is irrelevant
+    // here, whereas the overlay below must follow the original face order.
+    if state.cursor < hits.len() {
+        let end = std.num.min(state.cursor + 2048, hits.len())
+        for j in state.cursor..end {
+            let i = hits[j].to_u64()
+            if i >= n { return 0 }
+            bits[i / 8] |= review_bit(i)
+        }
+        state.cursor = end
+        return 2
+    }
+    let width = std.num.max(n, v)
+    let start = state.cursor - hits.len()
+    if start < width {
+        let end = std.num.min(start + 2048, width)
+        for i in std.num.min(start, v)..std.num.min(end, v) {
+            let d = gaps[i]
+            if d == std.f64.INFINITY { state.uncertain += 1; continue }
+            let depth = -d * 1000.0
+            if !depth.is_finite() { return 0 }
+            if d < -0.0001 { state.inside += 1 }
+            if depth > state.depth_mm { state.depth_mm = depth }
+        }
+        for i in std.num.min(start, n)..std.num.min(end, n) {
+            let f = faces[i]
+            let a = f.a.to_u64()
+            let b = f.b.to_u64()
+            let c = f.c.to_u64()
+            if a >= v || b >= v || c >= v { return 0 }
+            let bit = review_bit(i)
+            if gaps[a] < -0.0001 || gaps[b] < -0.0001 || gaps[c] < -0.0001 {
+                bits[i / 8] |= bit
+            }
+            if bits[i / 8] & bit != 0 { state.marked += 1 }
+        }
+        state.cursor = hits.len() + end
+        if end < width { return 2 }
+    }
+
+    // Count all marked faces, then emit every k-th one, starting with the
+    // first. The ordinal, rather than the face ID, continues across batches.
+    if state.marked == 0 { return 1 }
+    let stride = (state.marked - 1) / 2048 + 1
+    let count = (state.marked - 1) / stride + 1
+    if out.len() / 3 < count { return 2 + count }
+    let from = state.cursor - hits.len() - width
+    if from >= n { return 0 }
+    let end = std.num.min(from + 2048, n)
+    for i in from..end {
+        if bits[i / 8] & review_bit(i) == 0 { continue }
+        if state.seen % stride == 0 {
+            if !review_triangle(points, faces, i, state.written, mut out) { return 0 }
+            state.written += 1
+        }
+        state.seen += 1
+    }
+    state.cursor += end - from
+    if end < n { return 2 }
+    if state.seen == state.marked && state.written == count { 1 } else { 0 }
+}
+
+// Review a complete inspection, yielding only when the owner must grow its
+// output. Resuming at the first corner is not a new cancellation boundary.
+// A stack already polls between surface scans and never yields mid-pair.
+priv fn inspect_marks(
+    points: [Position], faces: [Triangle], hits: [u32], gaps: [f64],
+    mut bits: [u8], mut state: ReviewState, mut out: [Position], cancelled: u64 -> bool,
+) -> u64 {
+    if state.layers == 0 && state.cursor == 0 && cancelled(0) { return 2 }
+    loop {
+        let start = state.cursor
+        let code = review_marks(points, faces, hits, gaps, mut bits, mut state, mut out)
+        if code != 2 { return code }
+        if state.layers != 0 || state.cursor <= start { return 0 }
+        if cancelled(state.cursor) { return 2 }
+    }
+}
+
+@export("ad_review_marks")
+pub fn inspect_surface_marks(
+    points: [Position], faces: [Triangle], hits: [u32], gaps: [f64],
+    mut bits: [u8], mut state: ReviewState, mut out: [Position], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    inspect_marks(points, faces, hits, gaps, mut bits, mut state, mut out, { _ => stopped(stop) })
+}

@@ -1,0 +1,105 @@
+namespace ad_core
+
+// The editor keeps this record for every vertex. On input, a rigid row
+// uses rank for its assigned bone. Check that bone before scoring, then
+// replace it with the final navigation rank. This avoids another sparse
+// table or a second per-vertex allocation. Output rank is one-based and
+// zero for unflagged vertices. The ordered list has a copy of the last
+// item before the first and the first after the last. Thus rank zero
+// has the same previous item as the first, and advances to the first.
+@repr(C) @derive(Copy)
+pub struct TransferPoint {
+    pub loss: f64
+    pub rank: u32
+    pub source: u8
+    pub locked: u8
+    pub warning: u8
+    pub indirect: u8
+}
+
+priv fn mark_transfer(mut points: [TransferPoint], selection: [u64], source: u8) -> bool {
+    for id in selection {
+        if id >= points.len() { return false }
+        if points[id].source != 4 { points[id].source = source }
+    }
+    true
+}
+
+// Build the overlay permissions with the map. The renderer and controls
+// consult the same word even if tools have changed since the transfer.
+// No DLL call is needed in an idle frame or for a navigation click.
+priv fn review_modes() -> u32 {
+    let allowed = 0u32
+    for mode in 0u32..32 {
+        let matching = mode & 1 != 0
+        let anchoring = mode & 2 != 0
+        let editing = mode & 4 != 0
+        let brushing = mode & 8 != 0
+        let ready = mode & 16 != 0
+        if !matching && !anchoring && !editing && !(brushing && ready) {
+            allowed |= 1u32 << mode
+        }
+    }
+    allowed
+}
+
+/// Review the transfer against the same ordered rows used for correction.
+/// A rigid assignment pins one whole bone. A partial lock or a second
+/// locked bone must reject the entire proposal before the review is shown.
+/// Return one plus the number of findings, MAX for a lock conflict,
+/// or zero for a malformed transfer.
+@export("ad_weight_review")
+pub fn weight_review(
+    interpolated: [u64], extended: [u64], linked: [u64],
+    locks: [EditRow], pins: [Weight], mut points: [TransferPoint],
+    mut flagged: [u32], mut modes: u32, mut note: [u8],
+) -> u64 {
+    let count = points.len()
+    if !edit_shape(locks, count, pins.len()) { return 0 }
+    let start = 0u64
+    for row in locks {
+        let v = row.vertex
+        if points[v].source == 4 && (row.end != start + 1 ||
+            pins[start].bone != points[v].rank || pins[start].value != 1.0) {
+            return std.u64.MAX
+        }
+        points[v].locked = 1
+        start = row.end
+    }
+    if flagged.len() < 2 || points.len() > 0xffffffff || !mark_transfer(mut points, interpolated, 2) ||
+        !mark_transfer(mut points, extended, 1) || !mark_transfer(mut points, linked, 3) { return 0 }
+    let used = 0u64
+    let heavy = 0u64
+    let fixed = 0u64
+    for i in 0..points.len() {
+        let p = points[i]
+        if !p.loss.is_finite() || p.loss < 0.0 || p.source > 4 || p.locked > 1 { return 0 }
+        let removed = p.loss > 0.02
+        let warning = removed || p.source == 1
+        let indirect = p.source == 2 || p.source == 3
+        if removed { heavy += 1 }
+        if p.source == 4 { fixed += 1 }
+        points[i].rank = 0
+        points[i].warning = if warning { 1 } else { 0 }
+        points[i].indirect = if indirect { 1 } else { 0 }
+        if warning || indirect {
+            if used >= flagged.len() - 2 { return 0 }
+            used += 1
+            flagged[used] = i.to_u32()
+        }
+    }
+    let view = points[..]
+    std.slice.sort_unstable_by(mut flagged[1..used + 1]) { a, b =>
+        signed_rank(view[b.to_u64()].loss).cmp(signed_rank(view[a.to_u64()].loss)).then(a.cmp(b))
+    }
+    for i in 1..used + 1 { points[flagged[i].to_u64()].rank = i.to_u32() }
+    if used != 0 {
+        flagged[0] = flagged[used]
+        flagged[used + 1] = flagged[1]
+    }
+    let blended = interpolated.len()
+    let panels = linked.len()
+    if !write_label(mut note, "$count vertices · $blended interpolated · $panels linked · $fixed pinned · $heavy lost over 2% weight. Check motion before export.") { return 0 }
+    modes = review_modes()
+    used + 1
+}

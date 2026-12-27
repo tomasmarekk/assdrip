@@ -1,0 +1,236 @@
+namespace ad_core
+
+priv fn matches_label(label: AssetLabel, text: [u8]) -> bool {
+    std.bytes.eq(label.bytes[..label.count.to_u64()], text)
+}
+
+test "asset labels preserve case and count only ASCII after filtering" {
+    let dst = empty_label()
+    assert asset_label(" 42 A-__!", "Fabric", mut dst) == 1
+    assert matches_label(dst, "Fabric42A__")
+    assert asset_label("!@#$", "Character", mut dst) == 1
+    assert matches_label(dst, "Character")
+    assert asset_label("A BCDEFGH_123456789012345678901234567890", "Item", mut dst) == 1
+    assert matches_label(dst, "ABCDEFGH_12345678901234567890123")
+    assert asset_label("Hat", "../Item", mut dst) == 0
+}
+
+test "asset names reserve a generated suffix and skip an earlier literal suffix" {
+    let labels = [empty_label(); 6]
+    assert asset_names("WI_CoatcoatCOAT_2Coat_3Coat3",
+        [0, 7, 11, 17, 23, 27, 28], 5, mut labels) == 1
+    assert matches_label(labels[0], "Coat")
+    assert matches_label(labels[1], "coat_2")
+    assert matches_label(labels[2], "COAT_2_2")
+    assert matches_label(labels[3], "Coat_3")
+    assert matches_label(labels[4], "Coat_4")
+    assert matches_label(labels[5], "Outfit3")
+}
+
+test "names remain unique across a long series of empty labels" {
+    let out = [empty_label(); 100]
+    let offsets = [0u32; 101]
+    assert asset_names("", offsets, 100, mut out) == 1
+    assert matches_label(out[0], "Item")
+    assert matches_label(out[9], "Item_10")
+    assert matches_label(out[99], "Item_100")
+}
+
+test "asset labels reject truncated and unordered tables" {
+    let out = [empty_label(); 2]
+    assert asset_names("ab", [0, 1, 3], 1, mut out) == 0
+    assert asset_names("ab", [0, 3, 2], 1, mut out) == 0
+    assert asset_names("ab", [1, 1, 2], 1, mut out) == 0
+    assert asset_names("ab", [0, 2], 1, mut out) == 0
+    assert asset_names("ab", [0, 1, 2], 3, mut out) == 0
+}
+
+test "selection requires distinct entries and exact registry keys" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 2]
+    let hits = [inventory_hit(1, 0, ""), inventory_hit(0, 1, ""), inventory_hit(0, 2, "")]
+    assert inventory(4, [0, 1], hits, [], mut rows, false) == 1
+    assert inventory(4, [0, 1], [], [], mut rows, false) == 0
+    assert inventory(4, [0, 0], hits[1..], [], mut rows, false) == 0
+    assert inventory(4, [], [], [], mut rows[..0], false) == 0
+    assert inventory(4, [0], [], [], mut rows[..1], false) == 0
+}
+
+test "collection requires every wardrobe item in registry and dependency closure" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 3]
+    let hits = [inventory_hit(0, 1, ""), inventory_hit(1, 2, "")]
+    assert inventory(5, [0, 1, 1], hits, [1, 0], mut rows, false) == 1
+    assert inventory(5, [0, 1, 1], hits, [1, 0, 0], mut rows, false) == 1
+    assert inventory(5, [0, 1, 1], hits[..1], [1, 0], mut rows, false) == 0
+    assert inventory(5, [0, 1, 1], hits, [1, 1], mut rows, false) == 0
+    assert inventory(5, [0], hits[..1], [], mut rows[..1], false) == 0
+}
+
+test "selection rejects malformed aliases and out of range package keys" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 2]
+    let hit = [inventory_hit(0, 0, "")]
+    assert inventory(5, [0, 0], hit, [0, 1], mut rows, false) == 0
+    assert inventory(5, [0, 0], hit, [0, 2], mut rows, false) == 0
+    assert inventory(5, [0, 0], hit, [0, 0xffffffff], mut rows, false) == 0
+    assert inventory(5, [0, 2], hit, [0], mut rows, false) == 0
+    assert inventory(5, [0], hit, [0], mut rows, false) == 0
+    assert inventory(7, [0], hit, [], mut rows[..1], false) == 0
+    assert inventory(4, [0], hit, [0], mut rows[..1], false) == 0
+    assert inventory(0, [0], hit, [0], mut rows[..1], false) == 0
+}
+
+priv fn inventory_hit(key: u32, index: u32, name: [u8]) -> InventoryHit {
+    let hit = InventoryHit { key, index, size: name.len().to_u8(), kind: [0u8; 23] }
+    for i in 0..name.len() { hit.kind[i] = name[i] }
+    hit
+}
+
+test "registry keeps the first character label but all eligible asset classes" {
+    let rows = [InventoryChoice { entry: 99, classes: 255, activate: 9 }; 3]
+    let hits = [
+        inventory_hit(0, 0, "AnimSequence"),
+        inventory_hit(0, 3, "SkeletalMesh"),
+        inventory_hit(0, 4, "MetaHumanCharacter"),
+        inventory_hit(1, 7, "ChaosOutfitAsset"),
+    ]
+    assert inventory(0, [0, 1, 0], hits, [], mut rows, false) == 1
+    assert rows[0].activate == 0 && rows[1].activate == 0 && rows[2].activate == 0
+    assert rows[0].entry == 4 && rows[0].classes & CLASS_SKELETAL != 0 && rows[0].classes & CLASS_CHARACTER != 0
+    assert rows[2].entry == 4 && rows[2].classes & CLASS_MOTION != 0 && rows[2].classes & CLASS_GARMENT != 0
+    assert rows[1].entry == 0 && rows[1].classes & CLASS_CHARACTER == 0 && rows[1].classes & CLASS_GARMENT != 0
+    assert inventory(3, [0, 1, 0], hits, [], mut rows, false) == 1
+    // A standalone skeletal mesh cannot replace a captured character.
+    assert inventory(6, [0], hits[..2], [], mut rows[..1], false) == 6
+    assert inventory(6, [0], hits[..3], [], mut rows[..1], false) == 1
+    assert rows[0].entry == 4
+    // Duplicate character requests take precedence over a stale key.
+    assert inventory(2, [0, 1, 0], hits, [], mut rows, false) == 2
+    assert inventory(2, [0, 1], hits, [], mut rows[..2], false) == 3
+    assert inventory(2, [0], hits[..3], [], mut rows[..1], false) == 1
+}
+
+test "inventory rejects invalid aliases, truncated outputs and disordered records" {
+    let row = [InventoryChoice { entry: 0, classes: 0 }]
+    let hits = [inventory_hit(0, 0, "MetaHumanCharacter"), inventory_hit(0, 1, "StaticMesh")]
+    assert inventory(2, [0], hits, [], mut row, false) == 4
+    assert inventory(3, [0], hits[..1], [], mut row, false) == 5
+    assert inventory(0, [1], hits, [], mut row, false) == 0
+    assert inventory(1, [0, 1], hits, [], mut row, false) == 0
+    assert inventory(4, [0], hits, [], mut row, false) == 0
+    hits[1].index = 0
+    assert inventory(0, [0], hits, [], mut row, false) == 0
+    hits[1].index = 0xffffffff
+    assert inventory(0, [0], hits, [], mut row, false) == 0
+    hits[0].size = 24
+    assert inventory(0, [0], hits[..1], [], mut row, false) == 0
+    hits[0].size = 1
+    hits[0].key = 1
+    assert inventory(0, [0], hits[..1], [], mut row, false) == 0
+}
+
+test "profile registration retains discovery order, skipped rows and repeated hashes" {
+    let requests: [CaptureRow; 0] = []
+    let notice = [0u8; 128]
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 5]
+    let hits = [inventory_hit(2, 0, "Profile"), inventory_hit(1, 2, "Profile"),
+        inventory_hit(1, 4, "Profile")]
+    assert inventory_plan(7, [0, 1, 2, 1, 4], hits, [], mut rows, [], mut requests, [], mut notice) == 1
+    assert rows[0].entry == 0 && rows[1].entry == 3 && rows[2].entry == 1
+    assert rows[3].entry == 3 && rows[4].entry == 0
+    assert rows[0].activate == 0 && rows[1].activate == 1
+    assert rows[2].activate == 0 && rows[3].activate == 0 && rows[4].activate == 0
+    assert inventory_plan(7, [0, 1, 2, 1, 4], [], [], mut rows, [], mut requests, [], mut notice) == 1
+    for row in rows { assert row.activate == 0 && row.entry == 0 }
+    assert inventory_plan(7, [0, 1, 2, 1, 4], [inventory_hit(1, 0, "SkeletalMesh")], [], mut rows, [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0, 1, 2, 1, 4], hits, [], mut rows, [], mut requests, [], mut notice) == 0
+}
+
+test "garment import claims once on extraction and commits only decoded LOD0" {
+    let empty: [u8; 0] = []
+    let requests: [CaptureRow; 0] = []
+    let rows = [
+        InventoryChoice { entry: 0, classes: CLASS_GARMENT },
+        InventoryChoice { entry: 5, classes: CLASS_GARMENT },
+        InventoryChoice { entry: 1, classes: CLASS_GARMENT },
+        InventoryChoice { entry: 5, classes: CLASS_GARMENT },
+        InventoryChoice { entry: 4, classes: CLASS_GARMENT },
+        InventoryChoice { entry: 4, classes: CLASS_GARMENT },
+    ]
+    assert inventory_plan(3, [], [], [], mut rows, [], mut requests, [], mut empty) == 1
+    assert rows[0].activate == 0 && rows[1].activate == 1 && rows[2].activate == 1
+    assert rows[3].activate == 0 && rows[4].activate == 1 && rows[5].activate == 0
+    // A duplicate must not substitute for the failed decode at position 4.
+    rows[1].decoded = 2
+    rows[2].decoded = 1
+    let report = [0u8; 320]
+    let expected = [0u8; 320]
+    assert inventory_plan(3, [], [], [], mut rows, [], mut requests, [3,0], mut report) == 1
+    assert write_label(mut expected, "Added 2 garment(s) from Unreal LOD0. Kept original weights on 1. Fit and transfer weights to animate the remaining 1. 3 material slots use base colors without vertex shading.")
+    assert std.bytes.eq(expected, report)
+    assert garment_delivery(mut rows, [3,0], mut report[..16]) == 0
+    assert garment_delivery(mut rows, [3], mut report) == 0
+    assert garment_delivery(mut rows, [3,0,9], mut report) == 0
+    rows[5].decoded = 1
+    assert garment_delivery(mut rows, [3,0,9], mut report) == 0
+    rows[5].decoded = 0
+    assert garment_delivery(mut rows, [0xffffffffffffffffu64,1], mut report) == 0
+}
+
+test "garment import rejects malformed claims and mixed inventory queries" {
+    let requests: [CaptureRow; 0] = []
+    let rows = [InventoryChoice { entry: 1, classes: CLASS_GARMENT }]
+    let report = [0xffu8; 320]
+    assert inventory_plan(1, [], [], [], mut rows, [], mut requests, [], mut report) == 0
+    assert inventory_plan(3, [], [], [0], mut rows, [], mut requests, [], mut report) == 0
+    assert garment_delivery(mut rows, [], mut report) == 0
+    assert garment_delivery(mut rows, [], mut report[..0]) == 1
+    assert garment_delivery(mut rows, [], mut report) == 1 && report[0] == 0
+    rows[0].entry = 2
+    assert garment_delivery(mut rows, [], mut report[..0]) == 0
+    rows[0].entry = 1
+    rows[0].classes = CLASS_CHARACTER
+    assert garment_delivery(mut rows, [], mut report) == 0
+    rows[0].classes = CLASS_GARMENT
+    rows[0].decoded = 3
+    assert garment_delivery(mut rows, [], mut report) == 0
+    rows[0].decoded = 1
+    assert garment_delivery(mut rows, [], mut report[..0]) == 0
+}
+
+test "capture receipts retain failed requests and prioritize invalid selections" {
+    let requests: [CaptureRow; 0] = []
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 3]
+    let hits = [inventory_hit(1, 0, "Profile")]
+    let report = [0xffu8; 128]
+    let expected = [0u8; 128]
+    assert inventory_plan(7, [0,1,1], hits, [], mut rows, [], mut requests, [], mut report) == 1
+    assert write_label(mut expected, "Imported 2 of 3 characters. Use Change body to try this wardrobe on the others.")
+    assert std.bytes.eq(expected, report)
+    assert rows[0].activate == 0 && rows[1].activate == 1 && rows[2].activate == 0
+    assert inventory_plan(7, [0,1,1], [], [], mut rows, [], mut requests, [], mut report) == 1
+    assert report[0] == 0
+    assert inventory_plan(2, [0,0,2], [], [], mut rows, [], mut requests, [], mut report) == 2
+    assert write_label(mut expected, "Select one or more distinct characters.")
+    assert std.bytes.eq(expected, report)
+    assert inventory_plan(2, [0,1,2], [], [], mut rows, [], mut requests, [], mut report) == 3
+    assert write_label(mut expected, "Refresh the character list.")
+    assert std.bytes.eq(expected, report)
+    assert inventory_plan(2, [0,1,2], [], [], mut rows, [], mut requests, [], mut report[..1]) == 0
+}
+
+test "editable source dependencies include the exact asset and clip but never a Wardrobe Item" {
+    let rows = [InventoryChoice { entry: 0, classes: 0 }; 5]
+    let hits = [inventory_hit(0, 0, ""), inventory_hit(2, 1, ""), inventory_hit(3, 5, "")]
+    let requests: [CaptureRow; 0] = []
+    let notice = [0u8; 128]
+    assert inventory_plan(8, [0,0,2,3,3], hits[..2], [], mut rows, [], mut requests, [], mut notice) == 1
+    assert inventory_plan(8, [0,0,0], hits[..1], [], mut rows[..3], [], mut requests, [], mut notice) == 1
+    assert inventory_plan(8, [0,0,2], hits[..1], [], mut rows[..3], [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0,2], hits[1..2], [], mut rows[..3], [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,1,2], hits[..2], [], mut rows[..3], [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0,2,3,3], hits, [], mut rows, [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0,2,3,2], hits[..2], [], mut rows, [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0,2,3,0], hits[..2], [], mut rows, [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0], hits[..1], [], mut rows[..2], [], mut requests, [], mut notice) == 0
+    assert inventory_plan(8, [0,0,2], hits[..2], [0], mut rows[..3], [], mut requests, [], mut notice) == 0
+    assert inventory_plan(9, [0,0,2], hits[..2], [], mut rows[..3], [], mut requests, [], mut notice) == 0
+}

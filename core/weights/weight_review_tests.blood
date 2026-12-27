@@ -1,0 +1,89 @@
+namespace ad_core
+
+priv fn review_fixture() -> TransferPoint {
+    TransferPoint { loss: 0.0, rank: 0, source: 0, locked: 0, warning: 0, indirect: 0 }
+}
+
+test "transfer prioritizes rigid assignments and lining over extension" {
+    let points = [review_fixture(); 7]
+    points[0].source = 4
+    let locked = [EditRow { vertex: 1, end: 1 }]
+    let pins = [Weight { bone: 1, value: 0.8 }]
+    points[2].loss = 0.02
+    points[4].loss = 0.02
+    points[5].loss = 0.020000000000000004
+    points[6].loss = points[5].loss
+    let ids = [0u64, 1, 2, 3]
+    let flagged = [0u32; 7]
+    let modes = 0u32
+    let note = [0u8; 256]
+    assert weight_review(ids, ids[..3], ids[..2], locked, pins, mut points, mut flagged, mut modes, mut note) == 6
+    let expected = "7 vertices · 4 interpolated · 2 linked · 1 pinned · 2 lost over 2% weight. Check motion before export."
+    assert std.bytes.eq(note[..expected.len()], expected) && note[expected.len()] == 0
+    // Ordinary editing, brushing during a task, or ready without a brush.
+    assert modes == (1u32 | (1u32 << 8) | (1u32 << 16))
+    assert points[0].source == 4 && points[0].rank == 0
+    assert points[1].source == 3 && points[1].locked == 1 && points[1].warning == 0
+    assert points[2].source == 1 && points[2].warning == 1 && points[2].indirect == 0
+    assert points[3].source == 2 && points[3].indirect == 1
+    assert points[4].source == 0 && points[4].warning == 0 && points[4].rank == 0
+    let expected = [5u32, 6, 2, 1, 3]
+    assert flagged[0] == 3 && flagged[6] == 5
+    for i in 0..5u64 {
+        assert flagged[i + 1] == expected[i]
+        assert points[flagged[i + 1].to_u64()].rank == (i + 1).to_u32()
+    }
+}
+
+test "transfer validates sparse keys and never truncates the review" {
+    let points = [review_fixture(); 2]
+    let ids = [0u64, 1, 2]
+    let flagged = [0u32; 3]
+    let modes = 0u32
+    let note = [0u8; 256]
+    let empty = ids[..0]
+    assert weight_review(empty, empty, empty, [], [], mut points, mut flagged, mut modes, mut note) == 1
+    assert weight_review(empty, empty, ids, [], [], mut points, mut flagged, mut modes, mut note) == 0
+    assert weight_review(ids[..2], empty, empty, [], [], mut points, mut flagged, mut modes, mut note) == 0
+    points[1].loss = -0.5
+    assert weight_review(empty, empty, empty, [], [], mut points, mut flagged, mut modes, mut note) == 0
+}
+
+test "one transfer finding wraps to itself and both neighbors fit before publication" {
+    let points = [review_fixture(); 2]
+    let cycle = [8u32; 3]
+    let modes = 0u32
+    let note = [0u8; 256]
+    assert weight_review([], [1], [], [], [], mut points, mut cycle[..2], mut modes, mut note) == 0
+    assert weight_review([], [1], [], [], [], mut points, mut cycle, mut modes, mut note) == 2
+    assert cycle == [1u32; 3] && points[1].rank == 1
+    assert weight_review([], [], [], [], [], mut points[..0], mut cycle[..1], mut modes, mut note) == 0
+    assert weight_review([], [], [], [], [], mut points[..0], mut cycle[..2], mut modes, mut note) == 1
+}
+
+test "rigid transfer admits exact unit locks before scoring the review" {
+    let points = [review_fixture(); 4]
+    points[0].source = 4
+    points[2].source = 4
+    points[2].rank = 1
+    let locked = [EditRow { vertex: 1, end: 1 }, EditRow { vertex: 2, end: 2 }]
+    let pins = [Weight { bone: 0, value: 0.5 }, Weight { bone: 1, value: 1.0 }]
+    let flagged = [0u32; 6]
+    let modes = 0u32
+    let note = [0u8; 256]
+    assert weight_review([2], [], [2], locked, pins, mut points, mut flagged, mut modes, mut note) == 1
+    assert points[2].locked == 1 && points[2].source == 4
+    assert points[0].locked == 0 && points[0].source == 4
+    assert points[1].locked == 1 && points[1].source == 0
+    assert points[2].rank == 0
+    points[2].rank = 1
+    assert weight_review([], [], [], locked, pins, mut points, mut flagged, mut modes, mut note[..10]) == 0
+    points[2].rank = 1
+    pins[1].value = 0.99
+    assert weight_review([4], [], [], locked, pins, mut points, mut flagged, mut modes, mut note) == std.u64.MAX
+    pins[1].value = 1.0
+    pins[1].bone = 3
+    assert weight_review([], [], [], locked, pins, mut points, mut flagged, mut modes, mut note) == std.u64.MAX
+    assert weight_review([], [], [], locked[1..], pins, mut points, mut flagged, mut modes, mut note) == std.u64.MAX
+    assert weight_review([], [], [], locked, pins[..1], mut points, mut flagged, mut modes, mut note) == 0
+}

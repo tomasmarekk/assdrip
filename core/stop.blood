@@ -1,0 +1,16 @@
+namespace ad_core
+
+// The descriptor is immutable. Only the native service can inspect the
+// borrowed atomic flag. No pointer is retained beyond the call.
+@repr(C)
+pub struct StopToken {
+    priv flag: std.ffi.Ptr<u8>
+}
+
+priv extern service Cancellation {
+    fn load(stop: StopToken) -> u8 = "poll_stop";
+}
+
+priv fn stopped(stop: StopToken) -> bool needs { Cancellation } {
+    Cancellation.load(stop) != 0
+}

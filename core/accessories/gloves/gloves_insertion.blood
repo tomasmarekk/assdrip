@@ -1,0 +1,283 @@
+namespace ad_core
+
+// Finger insertion deforms a material graph with welded seam IDs. The
+// solver uses the original face order and updates shared corners in place.
+@repr(C) @derive(Copy)
+pub struct GloveTri {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveProbe {
+    pub centre: Position
+    pub radius: f64
+}
+
+@derive(Copy)
+priv struct GloveContact {
+    priv bary: Position
+    priv normal: Position
+    priv distance: f64
+}
+
+priv fn glove_clamp(delta: Position, limit: f64) -> Position {
+    let squared = dot3(delta, delta)
+    if squared <= limit * limit { return delta }
+    let len = squared.sqrt()
+    point3(limit * (delta.x / len), limit * (delta.y / len), limit * (delta.z / len))
+}
+
+priv fn glove_mix(t: [Position; 3], w: Position) -> Position {
+    add3(add3(scale3(t[0], w.x), scale3(t[1], w.y)), scale3(t[2], w.z))
+}
+
+priv fn glove_apply(
+    ids: GloveTri, contact: GloveContact, current: [Position], mut push: [Position], limit: f64,
+) {
+    let weight = contact.bary
+    let a = sub3(push[ids.a], current[ids.a])
+    let b = sub3(push[ids.b], current[ids.b])
+    let c = sub3(push[ids.c], current[ids.c])
+    let done = dot3(contact.normal, glove_mix([a, b, c], weight))
+    let d = ((contact.distance - done) / dot3(weight, weight)).clamp(0.0, limit)
+    push[ids.a] = add3(push[ids.a], scale3(contact.normal, d * weight.x))
+    push[ids.b] = add3(push[ids.b], scale3(contact.normal, d * weight.y))
+    push[ids.c] = add3(push[ids.c], scale3(contact.normal, d * weight.z))
+}
+
+priv fn glove_contact(probe: GloveProbe, tri: [Position; 3]) -> Option<GloveContact> {
+    let p = probe.centre
+    let bounds = bounds3(tri)
+    let diff = sub3(p, low3(high3(p, bounds.0), bounds.1))
+    if dot3(diff, diff) >= probe.radius * probe.radius { return .None }
+    let bary = closest_bary(tri, p)
+    let delta = sub3(glove_mix(tri, bary), p)
+    let len = dot3(delta, delta).sqrt()
+    if !(len >= 1e-10 && len < probe.radius) { return .None }
+    let normal = point3(delta.x / len, delta.y / len, delta.z / len)
+    .Some(GloveContact { bary, normal, distance: probe.radius - len })
+}
+
+priv fn glove_probes(
+    triangles: [GloveTri], points: [Position], probes: [GloveProbe], current: [Position],
+    limit: f64, mut push: [Position],
+) -> u32 {
+    if current.len() != points.len() || push.len() != points.len() || probes.len() > 10 ||
+        !(limit > 0.0 && limit.is_finite()) { return 0 }
+    for probe in probes {
+        if !finite3(probe.centre) || !(probe.radius > 0.0 && probe.radius.is_finite()) { return 0 }
+    }
+    for t in triangles {
+        if t.a >= points.len() || t.b >= points.len() || t.c >= points.len() { return 0 }
+        let tri = [points[t.a], points[t.b], points[t.c]]
+        for probe in probes {
+            let .Some(contact) = glove_contact(probe, tri) else { continue }
+            glove_apply(t, contact, current, mut push, limit)
+        }
+    }
+    1
+}
+
+priv fn glove_length(a: Position, b: Position) -> f64 {
+    let v = sub3(a, b)
+    dot3(v, v).sqrt()
+}
+
+/// Sample the three segments of a finger at 2 mm intervals, ending 20 mm
+/// beyond its last joint. Only reliable interior points can push the glove.
+/// A count plus one distinguishes an empty track from a rejected query.
+@export("ad_glove_track")
+pub fn glove_track(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    joints: [Position], thumb: u32, mut probes: [GloveProbe],
+) -> u32 {
+    if joints.len() != 3 || thumb > 1 { return 0 }
+    for joint in joints { if !finite3(joint) { return 0 } }
+    let .Some(direction) = unit3(sub3(joints[2], joints[1])) else { return 1 }
+    let tip = add3(joints[2], scale3(direction, 0.020))
+    let chain = [joints[0], joints[1], joints[2], tip]
+    let limit = if thumb == 1 { 0.015f64 } else { 0.011 }
+    let written = 0u64
+    for k in 0..3u64 {
+        let a = chain[k]
+        let b = chain[k + 1]
+        let steps = (glove_length(a, b) / 0.002).ceil().min(64.0).to_u64()
+        for j in 0..steps {
+            let p = pattern_mix(a, b, j.to_f64() / steps.to_f64())
+            let .Some(hit) = opening_hit(points, faces, flags, order, nodes, p) else { return 0 }
+            let .Some(gap) = opening_gap(hit, p) else { continue }
+            if gap >= -0.003 { continue }
+            if written >= probes.len() { return 0 }
+            probes[written] = GloveProbe { centre: p, radius: (-gap + 0.0015).min(limit) }
+            written += 1
+        }
+    }
+    written.to_u32() + 1
+}
+
+/// A finger can catch the middle of a triangle with clear corners. Check
+/// its interior at approximately 2 mm spacing and keep the deepest reliable
+/// signed contact. Apply faces sequentially to honour their common corners.
+priv fn glove_skin(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    triangles: [GloveTri], trial: [Position], current: [Position], finish: u32,
+    limit: f64, mut active: [u8], mut push: [Position],
+) -> u32 {
+    if finish > 1 || triangles.len() > 128 || current.len() != trial.len() ||
+        push.len() != trial.len() || active.len() != trial.len() ||
+        !(limit > 0.0 && limit.is_finite()) { return 0 }
+    let zero = point3(0.0, 0.0, 0.0)
+    let hits = [SurfaceHit { bary: zero, point: zero, normal: zero, distance: 0.0, face: 0, ambiguous: 1 }]
+    for t in triangles {
+        if t.a >= trial.len() || t.b >= trial.len() || t.c >= trial.len() { return 0 }
+        let tri = [trial[t.a], trial[t.b], trial[t.c]]
+        let ab = glove_length(tri[0], tri[1])
+        let ac = glove_length(tri[0], tri[2])
+        let bc = glove_length(tri[1], tri[2])
+        let len = ab.max(ac).max(bc)
+        if !len.is_finite() { return 0 }
+        let n = (len / 0.002).ceil().clamp(2.0, 12.0).to_u64()
+        let m = n.to_f64()
+        let level = if finish == 1 { 0.0015f64 } else { 0.0f64 }
+        let best: Option<GloveContact> = .None
+        for u in 0..n + 1 {
+            for v in 0..n - u + 1 {
+                let w = point3(u.to_f64() / m, v.to_f64() / m, (n - u - v).to_f64() / m)
+                let p = glove_mix(tri, w)
+                if query_surface(points, faces, flags, order, nodes, [p], 1, mut hits) != 1 { return 0 }
+                let h = hits[0]
+                let .Some(d) = opening_gap(h, p) else { continue }
+                if d >= level { continue }
+                level = d
+                best = .Some(GloveContact { bary: w, normal: h.normal, distance: 0.0008 - d })
+            }
+        }
+        let .Some(contact) = best else { continue }
+        active[t.a] = 1
+        active[t.b] = 1
+        active[t.c] = 1
+        glove_apply(t, contact, current, mut push, limit)
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveEdge {
+    pub a: u64
+    pub b: u64
+    pub rest: f64
+}
+
+/// Project a contiguous segment of the ordered edges, longest first.
+/// Return 1 for a settled batch, 2 if a correction was necessary.
+priv fn glove_relax(edges: [GloveEdge], mut points: [Position]) -> u32 {
+    let status: u32 = 1
+    for e in edges {
+        if e.a >= points.len() || e.b >= points.len() || !(e.rest >= 0.0 && e.rest.is_finite()) { return 0 }
+        let edge = sub3(points[e.b], points[e.a])
+        let length = dot3(edge, edge).sqrt()
+        let target = length.clamp(e.rest * 0.61, e.rest * 1.65)
+        if length < 1e-12 || (length - target).abs() < e.rest * 0.0001 { continue }
+        let correction = scale3(edge, 0.5 * (1.0 - target / length))
+        points[e.a] = add3(points[e.a], correction)
+        points[e.b] = sub3(points[e.b], correction)
+        status = 2
+    }
+    status
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveLink {
+    pub vertex: u64
+    pub length: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveEnvelope {
+    pub low: Position
+    pub high: Position
+    pub queued: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveWave {
+    pub head: u64
+    pub tail: u64
+    pub slack: f64
+    pub slope: f64
+    pub limit: f64
+}
+
+priv fn glove_enqueue(i: u64, mut wave: GloveWave, mut bounds: [GloveEnvelope], mut queue: [u32]) -> bool {
+    if bounds[i].queued != 0 { return true }
+    if wave.tail - wave.head >= queue.len() { return false }
+    queue[wave.tail % queue.len()] = i.to_u32()
+    wave.tail += 1
+    bounds[i].queued = 1
+    true
+}
+
+/// Propagate upper and lower envelopes across material edges only. The
+/// ring holds each vertex at most once. Yield every 4096 pops to check
+/// cancellation. Return 0 for invalid data, 1 for completion, 2 to resume,
+/// 3 for the original 64 visits per vertex work limit.
+priv fn glove_extend(
+    offsets: [u64], links: [GloveLink], push: [Position], mut current: [Position],
+    mut wave: GloveWave, mut bounds: [GloveEnvelope], mut queue: [u32],
+) -> u32 {
+    let n = current.len()
+    if n > 350_000 || offsets.len() != n + 1 || offsets[0] != 0 || offsets[n] != links.len() ||
+        push.len() != n || bounds.len() != n || queue.len() != n ||
+        wave.head > wave.tail || wave.head > 64 * n || wave.tail - wave.head > n ||
+        !(wave.slack >= 0.0 && wave.slope >= 0.0 && wave.limit > 0.0) { return 0 }
+    if wave.tail == 0 {
+        let spare = point3(wave.slack, wave.slack, wave.slack)
+        for i in 0..n {
+            let d = glove_clamp(push[i], wave.limit)
+            if d != current[i] {
+                bounds[i] = GloveEnvelope { low: d, high: d, queued: 1 }
+                queue[wave.tail] = i.to_u32()
+                wave.tail += 1
+            } else {
+                bounds[i] = GloveEnvelope { low: add3(d, spare), high: sub3(d, spare), queued: 0 }
+            }
+        }
+    }
+    let stop = wave.head + 4096
+    while wave.head < wave.tail {
+        if wave.head == stop { return 2 }
+        if wave.head >= n * 64 { return 3 }
+        let i = queue[wave.head % n].to_u64()
+        wave.head += 1
+        if i >= n || offsets[i] > offsets[i + 1] || offsets[i + 1] > links.len() { return 0 }
+        bounds[i].queued = 0
+        for k in offsets[i]..offsets[i + 1] {
+            let j = links[k].vertex
+            let d = links[k].length * wave.slope
+            if j >= n || !(d >= 0.0 && d.is_finite()) { return 0 }
+            let room = point3(d, d, d)
+            let lo = low3(bounds[j].low, add3(bounds[i].low, room))
+            let hi = high3(bounds[j].high, sub3(bounds[i].high, room))
+            if lo != bounds[j].low || hi != bounds[j].high {
+                bounds[j].low = lo
+                bounds[j].high = hi
+                if !glove_enqueue(j, mut wave, mut bounds, mut queue) { return 0 }
+            }
+            let back_low = low3(bounds[i].low, add3(bounds[j].low, room))
+            let back_high = high3(bounds[i].high, sub3(bounds[j].high, room))
+            if back_low != bounds[i].low || back_high != bounds[i].high {
+                bounds[i].low = back_low
+                bounds[i].high = back_high
+                if !glove_enqueue(i, mut wave, mut bounds, mut queue) { return 0 }
+            }
+        }
+    }
+    for i in 0..n {
+        let a = high3(low3(current[i], bounds[i].low), bounds[i].high)
+        let b = low3(high3(current[i], bounds[i].high), bounds[i].low)
+        current[i] = add3(scale3(a, 0.5), scale3(b, 0.5))
+    }
+    1
+}

@@ -1,0 +1,157 @@
+namespace ad_core
+
+priv fn clearance_search() -> HeadSearch {
+    let z = panel_zero()
+    HeadSearch {
+        stage: 0, trial: 0, cursor: 0, best: 0, height: 0.0, shift: z,
+        accepted: z, delta: z, pivot: z, offsets: [z, z, z, z, z],
+    }
+}
+
+@tag("native")
+test "accessory clearance resumes at 32 faces and commits only a lower crossing count" {
+    let z = panel_zero()
+    let skin = [z, point3(0.2, 0.0, 0.0), point3(0.0, 0.2, 0.0)]
+    let body = [tri(0, 1, 2)]
+    let nodes = [test_node(0, 1, 0, 0)]
+    let faces = Vec.filled(33, tri(0, 1, 2))
+    let ids = Vec.filled(33, 0u32)
+    let p = point3(0.04, 0.03, -0.003)
+    let points = [p, p, p]
+    let trial = [p, p, p]
+    let saved = [z, z, z]
+    let search = clearance_search()
+    assert head_adjust(skin, body, [0], [0], nodes, faces, ids, [z], 0,
+        mut points, mut trial, mut saved, mut search) == HEAD_CONTINUE
+    assert search.cursor == 32 && points[0] == p && trial[0] == p
+    assert head_adjust(skin, body, [0], [0], nodes, faces, ids, [z], 0,
+        mut points, mut trial, mut saved, mut search) == HEAD_SCORE
+    assert trial[0] != p && points[0] == p
+    assert head_adjust(skin, body, [0], [0], nodes, faces, [], [z], 0,
+        mut points, mut trial, mut saved, mut search) == HEAD_DONE
+    assert points[0] == trial[0] && search.best == 0
+}
+
+@tag("native")
+test "accessory clearance recenters the shell and preserves the best ear trial on ties" {
+    let z = panel_zero()
+    let p = point3(0.08, 0.036, 0.0)
+    let low = point3(0.0, -0.19, 0.0)
+    let faces = [tri(0, 1, 2), tri(0, 1, 2), tri(0, 1, 2)]
+    let points = [p, low, z]
+    let saved = [p, low, z]
+    let trial = [p, low, z]
+    let s = clearance_search()
+    s.stage = HEAD_OFFSET
+    s.height = 0.2
+    s.trial = 5
+    s.best = 3
+    assert head_adjust([z], [], [], [], [], faces, [0, 1, 2], [z], 0,
+        mut points, mut trial, mut saved, mut s) == HEAD_CONFORM
+    let shell = trial[0]
+    assert shell.x > p.x && points[0] == p
+    assert head_adjust([z], [], [], [], [], faces, [0, 1], [z], 0,
+        mut points, mut trial, mut saved, mut s) == HEAD_SCORE
+    assert points[0] == shell && trial[0].x > shell.x
+    let ear = trial[0]
+    assert head_adjust([z], [], [], [], [], faces, [0], [z], 0,
+        mut points, mut trial, mut saved, mut s) == HEAD_SCORE
+    assert points[0] == ear && trial[0].x > ear.x
+    assert head_adjust([z], [], [], [], [], faces, [0], [z], 0,
+        mut points, mut trial, mut saved, mut s) == HEAD_SCORE
+    assert points[0] == ear
+    assert head_adjust([z], [], [], [], [], faces, [0], [z], 0,
+        mut points, mut trial, mut saved, mut s) == HEAD_DONE
+    assert points[0] == ear
+}
+
+@tag("native")
+test "accessory clearance rejects bad trial dimensions and face references" {
+    let z = panel_zero()
+    let skin = [point3(0.0, 0.2, 0.0)]
+    let points = [z]
+    let trial = [z]
+    let saved = [z]
+    let s = clearance_search()
+    assert head_adjust(skin, [], [], [], [], [], [], [z], 1,
+        mut points, mut trial[..0], mut saved, mut s) == 0
+    assert head_adjust(skin, [], [], [], [], [tri(0, 1, 2)], [7], [z], 1,
+        mut points, mut trial, mut saved, mut s) == 0
+}
+
+@tag("native")
+test "accessory clearance keeps the bridge fixed when rotating the temples" {
+    let bridge = point3(0.006, 0.12, 0.03)
+    let ear = point3(0.07, 0.12, -0.08)
+    let trial = [bridge, ear]
+    provide { DressMath } { head_rotate([bridge, ear], bridge, 0.21, 3, mut trial) }
+    assert trial[0] == bridge && trial[1].y > ear.y
+    assert (panel_sq(sub3(trial[1], bridge)) - panel_sq(sub3(ear, bridge))).abs() < 1e-14
+}
+
+priv fn clearance_hand(side: f64) -> Palm {
+    Palm { root: panel_zero(), y: head_axis(1), z: scale3(head_axis(2), side), length: 0.15 }
+}
+
+test "accessory clearance gives tied points to the right palm without inflating the cuff" {
+    let skin = [point3(-1.0, -1.0, 0.0), point3(1.0, -1.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let nodes = [test_node(0, 1, 0, 0)]
+    let hands = [clearance_hand(-1.0), clearance_hand(1.0)]
+    let p = point3(0.0, -0.075, 0.003)
+    let back = point3(0.0, -0.075, -0.003)
+    let cuff = point3(0.0, 0.012, 0.003)
+    let result = [p, back, cuff]
+    assert glove_palms(skin, [tri(0, 1, 2)], [0], [0], nodes, hands, mut result) == 1
+    assert result[0].z > p.z && result[1] == back && result[2] == cuff
+    assert glove_palms(skin, [tri(0, 1, 2)], [0], [0], nodes, hands[..1], mut result) == 0
+    assert glove_palms(skin, [tri(0, 1, 2)], [0], [4], nodes, hands, mut result) == 0
+}
+
+priv fn outline_search() -> GloveOutline {
+    let z = panel_zero()
+    GloveOutline { turn: [z, z, z], shift: z, axis: z, across: z, vertical: z,
+        old: 0.0, best: 0.0, step: 0 }
+}
+
+@tag("native")
+test "accessory clearance keeps an accurate outline and cancels an active fit" {
+    let z = panel_zero()
+    let points = [z, head_axis(0), point3(0.0, -1.0, 0.0), head_axis(2)]
+    let s = outline_search()
+    assert glove_outline(points, points, points, 1.0, 0, 1, mut s) == 1
+    assert glove_outline(points, [head_splat(2.0)], points, -1.0, 1, 1, mut s) == 4
+    s.step = 16
+    assert glove_outline(points, points, points, 1.0, 0, 0, mut s) == 0
+}
+
+@tag("native")
+test "accessory clearance refines the outline with a proper rotation" {
+    let s = outline_search()
+    s.turn = [head_axis(0), head_axis(1), head_axis(2)]
+    s.best = 0.0
+    s.step = 9
+    let p = point3(0.1, -0.50, 0.0)
+    assert glove_outline([p], [p], [p], 1.0, 1, 0, mut s) == 3
+    assert s.step == 10 && dot3(cross3(s.turn[0], s.turn[1]), s.turn[2]) > 0.0
+}
+
+test "accessory clearance scales relative to the nose and lifts only along the chosen axis" {
+    let b = point3(0.0, 0.2, 0.04)
+    let side = point3(0.05, 0.1, -0.02)
+    let out = [b, side]
+    head_scale([b, side], b, 0.2, true, 1, mut out)
+    assert out[0].x == b.x && out[0].y == b.y && out[0].z == b.z + 0.015 * 0.2
+    assert out[1].x == side.x * 1.08
+    head_scale([b, side], b, 0.2, false, 1, mut out)
+    assert out[0].z == b.z && out[0].y == b.y + 0.015 * 0.2
+}
+
+test "accessory clearance measures both sides of the glove outline" {
+    let pose = [head_axis(0), head_axis(1), head_axis(2)]
+    let p = panel_zero()
+    let q = point3(0.5, 0.0, 0.0)
+    let costs = [1.0f64, 1.0]
+    assert outline_cost([p], pose, p, [p, q], 1.0, mut costs, 1.0) == 1.5 * (4.0 * 0.16 / 2.0)
+    assert outline_cost([p, q], pose, p, [p], 1.0, mut costs[..1], 1.0) == 0.16 / 2.0
+    assert outline_cost([q, p], pose, p, [p], 1.0, mut costs[..1], 0.05) == 0.05
+}

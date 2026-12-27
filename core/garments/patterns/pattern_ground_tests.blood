@@ -1,0 +1,114 @@
+namespace ad_core
+
+test "a raised hem keeps its distance from the exporter origin across unit changes" {
+    let o = panel_zero()
+    let axis = PatternBasis { x: o, y: o, z: o }
+    let level = 0.0f64
+    for scale in [0.01f64, 1.0, 1000.0] {
+        let a = scale3(point3(0.64, -0.4, -0.14), scale)
+        let b = scale3(point3(1.6, 0.4, 0.12), scale)
+        assert ground_frame(a, b, [], 0, mut axis, mut level) == 1
+        assert axis.x == point3(0.0, 1.0, 0.0) && (level - 0.4).abs() < 1e-12
+        assert ground_frame(a, b, [], 1, mut axis, mut level) == 2
+    }
+    let short = [
+        point3(-0.31, 1.13, -0.15), point3(0.31, 1.13, 0.15),
+        point3(-0.17, 1.56, -0.15), point3(0.17, 1.56, 0.15),
+        point3(-0.20, 1.78, -0.15), point3(0.20, 1.78, 0.15),
+    ]
+    let a = point3(-0.31, 1.0, -0.15)
+    let b = point3(0.31, 2.0, 0.15)
+    assert ground_frame(a, b, short, 1, mut axis, mut level) == 1 && level == 2.0
+    assert ground_frame(a, b, short[..4], 1, mut axis, mut level) == 2
+}
+
+test "a short skirt maps from its original ground, including a nonzero body origin" {
+    let axis = PatternBasis { x: head_axis(0), y: head_axis(2), z: negative_axis(1) }
+    let src = [point3(-0.2, 0.3, -1.0), point3(0.2, 0.25, -2.0)]
+    let out = [panel_zero(); 2]
+    assert ground_project(axis, 2.0, -0.5, 1.5, src, mut out) == 1
+    assert out[0] == point3(-0.2 * 0.855, -0.5 + 0.855, 0.018 + 0.3 * 0.855)
+    assert out[1].y == -0.5 + 1.71
+    assert ground_project(axis, 0.0, -0.5, 1.5, src, mut out) == 0
+    assert ground_project(axis, 2.0, 1.5, 1.5, src, mut out) == 0
+    assert ground_project(axis, 2.0, -0.5, 1.5, src, mut out[..1]) == 0
+    assert ground_project(axis, 2.0, -0.5, std.f64.INFINITY, src, mut out) == 0
+}
+
+test "a component crossing the hat or glove gap suppresses only that accessory" {
+    let hand = GroundHand { center: panel_zero(), direction: panel_zero() }
+    let scan = GroundScan { left: hand, right: hand, ankles: 0.0, crown: 0, brim: 0,
+        paired: 0, gloves: 0, boots: 0, detached: 0 }
+    let points = [
+        point3(-0.16, -0.09, -0.12), point3(0.16, 0.0, 0.15),
+        point3(-0.06, -0.16, -0.02), point3(0.06, -0.16, -0.02),
+        point3(-0.25, -0.24, 0.0), point3(-0.37, -0.35, 0.06),
+        point3(0.25, -0.24, 0.0), point3(0.37, -0.35, 0.06),
+    ]
+    let ids = [0u64, 1, 2, 3, 4, 5, 6, 7]
+    assert ground_scan(points, ids, [2, 4, 6, 8], mut scan) == 1
+    assert scan.brim == 1 && scan.gloves == 1 && scan.crown == 0
+    assert scan.left.direction.x < 0.0 && scan.right.direction.x > 0.0
+    assert ground_scan(points, ids, [4, 6, 8], mut scan) == 1
+    assert scan.brim == 0 && scan.gloves == 1
+    assert ground_scan(points, ids, [2, 6, 8], mut scan) == 1
+    assert scan.brim == 1 && scan.gloves == 0
+    assert ground_scan(points, ids, [2, 4, 3, 8], mut scan) == 0
+    assert ground_scan(points[..7], ids, [2, 4, 6, 8], mut scan) == 0
+    let f = blank_outfit()
+    let s = CostumeSource { scale: 0.0, high: 0.0, ground: 0.0, height: 0.0,
+        cuff: 0.0, head: 0, brim: 0, narrow: 0, grounded: 0, off_center: 0 }
+    // An ungrounded trial uses only the point cloud. A grounded one must
+    // inspect the panel rows and refuse an invalid split before projection.
+    assert outfit_source(points, ids, [4, 6, 8], 0.1, 0.9, 0.58, [], 0.0, 1.0, mut f, mut scan, mut s) == 1
+    assert scan.brim == 1 && s.brim == 0 && s.high == 0.9
+    f.grounded = 1
+    assert outfit_source(points, ids, [4, 6, 8], 0.1, 0.9, 0.58, [], 0.0, 1.0, mut f, mut scan, mut s) == 1
+    assert scan.brim == 0 && s.brim == 0 && s.high == 0.9
+    assert outfit_source(points, ids, [2, 4, 6, 8], 0.1, 0.9, 0.58, [], 0.0, 1.0, mut f, mut scan, mut s) == 1
+    assert scan.gloves == 1 && s.brim == 1 && s.high == 1.03
+    assert outfit_source(points, ids, [3, 2, 8], 0.1, 0.9, 0.58, [], 0.0, 1.0, mut f, mut scan, mut s) == 0
+}
+
+test "only a complete sleeve pair protects the adjacent lower panels" {
+    let points = [
+        point3(-0.15, -0.1, 0.0), point3(-0.27, -0.66, 0.0),
+        point3(0.15, -0.1, 0.0), point3(0.27, -0.66, 0.0),
+        point3(0.18, -0.65, 0.0), point3(0.0, -0.8, 0.0),
+    ]
+    let ids = [0u64, 1, 2, 3, 4, 5]
+    let fixed = [0u8; 6]
+    assert ground_panels(points, ids, [2, 4, 6], 1, mut fixed) == 1
+    for i in 0..4u64 { assert fixed[i] == 0 }
+    assert fixed[4] == 1 && fixed[5] == 1
+    assert ground_panels(points, ids[2..], [2, 4], 1, mut fixed) == 2
+    assert ground_panels(points, ids, [2, 4, 6], 1, mut fixed[..5]) == 0
+    assert ground_panels(points, ids, [2, 4], 1, mut fixed) == 0
+}
+
+test "a buried trim island moves rigidly out of the torso and distant pieces stay put" {
+    let skin = [point3(-1.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 2.0, 0.0)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let nodes = [BvhNode { low: skin[0], high: point3(1.0, 2.0, 0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let raw = [
+        point3(-0.001, 1.10, -0.010), point3(0.001, 1.103, -0.012),
+        point3(0.11, 1.10, -0.010), point3(-0.03, 1.10, -0.7),
+    ]
+    let p = raw
+    let next = 0u64
+    assert ground_trim(skin, [face], [0], [0], nodes, 1.75, 0.0, [0, 1, 2, 3], [2, 3, 4], mut p, mut next) == 1
+    assert next == 3
+    assert (p[1].z - 0.006).abs() < 1e-12 && (p[0].z - 0.008).abs() < 1e-12
+    assert pattern_norm(sub3(sub3(p[1], p[0]), sub3(raw[1], raw[0]))) < 1e-12
+    assert p[2] == raw[2] && p[3] == raw[3]
+    assert ground_trim(skin, [face], [0], [0], nodes, 1.75, 0.0, [0], [1], mut p, mut next) == 0
+    next = 0
+    assert ground_trim(skin, [face], [0], [0], nodes, 1.75, 0.0, [4], [1], mut p, mut next) == 0
+    let ends = Vec.filled<u64>(1025, 1)
+    ends[1024] = 3
+    let pages = raw
+    assert ground_trim(skin, [face], [0], [0], nodes, 1.75, 0.0, [2,0,1], ends, mut pages, mut next) == 1
+    assert next == 1024 && pages == raw
+    assert ground_trim(skin, [face], [0], [0], nodes, 1.75, 0.0, [2,0,1], ends, mut pages, mut next) == 1
+    assert next == 1025 && pages == p
+}

@@ -1,0 +1,232 @@
+namespace ad_core
+
+priv fn empty_issue() -> EdgeIssue {
+    EdgeIssue { vertex: 0, first: 0, second: 0, count: 0 }
+}
+
+priv fn empty_incidence() -> InspectEdge {
+    InspectEdge { a: 0, b: 0, directed_face: 0 }
+}
+
+priv fn empty_winding() -> WindingRow {
+    WindingRow { a: 0, b: 0, c: 0, count: 0, same_a: 0, same_b: 0, same_c: 0 }
+}
+
+priv fn edge_totals() -> EdgeTotals {
+    EdgeTotals { count: 0, open: 0, winding: 0, manifold_errors: 0 }
+}
+
+test "edge inspection separates reversed pairs from non-manifold runs" {
+    let a = Triangle { a: 0, b: 1, c: 2, slot: 1 }
+    let b = Triangle { a: 0, b: 1, c: 3, slot: 2 }
+    let c = Triangle { a: 1, b: 0, c: 4, slot: 0 }
+    let faces = [a, b, c]
+    let rows = [empty_winding(); 3]
+    let edges = [empty_incidence(); 9]
+    let ends = [0u32; 5]
+    let issues = Vec.filled(2048, empty_issue())
+    let out = edge_totals()
+    assert inspect_edges(faces, [0, 2, 1], mut rows, mut edges, mut ends, mut issues, mut out, { _ => false }) == 1
+    assert out.open == 4 && out.count == 6 && out.winding == 1 && out.manifold_errors == 0
+    assert rows[0].a == 1 && rows[0].count == 1 && rows[0].same_a == 1 && rows[2].count == 0
+    assert issues[0].first == 0 && issues[0].second == 1 && issues[0].count == 2
+    assert inspect_edges(faces, [0, 1, 0], mut rows, mut edges, mut ends, mut issues, mut out, { _ => false }) == 1
+    assert out.open == 4 && out.winding == 0 && rows[0].a == 2 && rows[0].same_a == 0
+    assert inspect_edges(faces, [0, 0, 0], mut rows, mut edges, mut ends, mut issues, mut out, { _ => false }) == 1
+    assert out.open == 6 && out.count == 9 && out.winding == 0 && out.manifold_errors == 1
+    assert rows[0].count == 0 && issues[1024].count == 3 && issues[1024].second == 1
+    assert inspect_edges(faces, [0, 0, 0], mut rows, mut edges, mut ends[..4], mut issues, mut out, { _ => false }) == 0
+    assert inspect_edges(faces, [0, 0, 0], mut rows, mut edges[..8], mut ends, mut issues, mut out, { _ => false }) == 0
+}
+
+test "large incidence runs preserve face IDs and do not overrun the report" {
+    let faces = Vec.new<Triangle>()
+    for j in 1..1101u32 {
+        let f = Triangle { a: 0, b: 2 * j, c: 2 * j - 1, slot: 0 }
+        faces.push(f)
+        faces.push(f)
+    }
+    let classes = Vec.filled(faces.len(), 0u8)
+    let rows = Vec.filled(faces.len(), empty_winding())
+    let edges = Vec.filled(faces.len() * 3, empty_incidence())
+    let ends = Vec.filled(2201, 0u32)
+    let issues = Vec.filled(2048, empty_issue())
+    let out = edge_totals()
+    assert inspect_edges(faces, classes, mut rows, mut edges, mut ends, mut issues, mut out, { _ => false }) == 1
+    assert out.open == 0 && out.winding == 3300 && out.manifold_errors == 0
+    assert issues[1023].vertex == 0 && issues[1023].first == 1022 && issues[1023].second == 1023
+    assert issues[1024].count == 0 && rows[2199].count == 3
+    for i in 0..2200u64 {
+        assert edges[2 * i].b == i.to_u32() + 1
+        assert edges[2 * i + 1].directed_face == edges[2 * i].directed_face + 2
+    }
+}
+
+test "the report validates isolated points and preserves face IDs before reusing its slots" {
+    let points = test_points()
+    let faces = [tri(0, 1, 2), tri(0, 3, 4)]
+    let used = [0u8; 5]
+    let classes = [0u8; 2]
+    let rows = [empty_winding(); 2]
+    let edges = [empty_incidence(); 6]
+    let sites = Vec.filled(2048, empty_issue())
+    let counts = [0u64; 6]
+    let corners = Vec.filled(360, 0u8)
+    let ends = [0u32; 5]
+    let graph: Vec<Connectivity> = Vec.new()
+    let links: Vec<BoundaryLink> = Vec.new()
+    let invalid = [points[0], points[1], points[2], points[3], points[4], point3(std.f64.NAN, 1.0, 0.0)]
+    assert inspect_pass(invalid, faces, corners, 1, mut used[..0], mut classes[..0], mut rows[..0],
+        mut edges[..0], mut sites[..0], mut counts, mut ends[..0], mut graph, mut links, { _ => false }) == 0
+    assert counts[5] == std.u64.MAX
+    counts = [0u64; 6]
+    assert inspect_pass(points, faces, corners, 1, mut used[..0], mut classes[..0], mut rows[..0],
+        mut edges[..0], mut sites[..0], mut counts, mut ends[..0], mut graph, mut links, { _ => false }) == 1
+    assert counts[5] == INSPECT_FACES
+    let stale = counts
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut stale, mut ends, mut graph, mut links, { _ => false }) == 0
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows[..0],
+        mut edges[..0], mut sites, mut counts, mut ends[..0], mut graph, mut links, { _ => false }) == 1
+    assert counts[..].eq([1,1,2,0,0,INSPECT_EDGES]) && sites[0].first == 1 && sites[1024].first == 0
+    assert sites[0].second == 0xffffffff && sites[1024].second == 0xffffffff
+    stale = counts
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows[..0],
+        mut edges[..0], mut sites, mut stale, mut ends[..0], mut graph, mut links, { _ => false }) == 0
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends, mut graph, mut links, { _ => false }) == 1
+    assert counts[..].eq([0,0,3,3,0,INSPECT_GRAPH])
+    faces[1] = faces[0]
+    counts = [0u64; 6]
+    assert inspect_pass(points, faces, corners, 1, mut used[..0], mut classes[..0], mut rows[..0],
+        mut edges[..0], mut sites[..0], mut counts, mut ends[..0], mut graph, mut links, { _ => false }) == 1
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows[..0],
+        mut edges[..0], mut sites, mut counts, mut ends[..0], mut graph, mut links, { _ => false }) == 1
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends, mut graph, mut links, { _ => false }) == 1
+    assert counts[..].eq([3,0,6,0,0,INSPECT_ORIENT]) && sites[0].first == 0 && sites[0].second == 1
+    // Neither the old offsets nor a short BFS queue can complete a repair.
+    for size in [1u64,5] {
+        stale = counts
+        assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+            mut edges, mut sites, mut stale, mut ends[..size], mut graph, mut links, { _ => false }) == 0
+        assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+            mut edges, mut sites, mut stale, mut ends[..2], mut graph, mut links, { _ => false }) == 0
+    }
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends[..2], mut graph, mut links, { _ => false }) == 1
+    assert counts[5] == INSPECT_GRAPH && counts[4] == 1 && ends[0] == 1
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends[..2], mut graph, mut links, { _ => false }) == 0
+}
+
+test "component examples cap independent classes and preserve branch identity" {
+    let edges = Vec.new<InspectEdge>()
+    for j in 1..4u32 {
+        edges.push(InspectEdge { a: 0, b: j, directed_face: 1 })
+    }
+    edges.push(InspectEdge { a: 4, b: 5, directed_face: 1 })
+    edges.push(InspectEdge { a: 4, b: 6, directed_face: 1 })
+    edges.push(InspectEdge { a: 5, b: 6, directed_face: 1 })
+    let used = Vec.filled(1034, 0u8)
+    for i in 0..8 { used[i] = 1 }
+    let counts = [3u64; 4]
+    let graph = Vec.filled(used.len(), Connectivity { parent: 0, members: 0, head: 0, boundary: 0, branch: 0 })
+    let links = Vec.filled(14, BoundaryLink { vertex: 0, next: 0 })
+    let stack = Vec.filled(used.len(), 0u32)
+    let sites = Vec.filled(4096, empty_issue())
+    assert inspect_graph(edges, used, mut graph, mut links[..12], mut stack, mut sites, mut counts, { _ => false }) == 1
+    assert counts[..].eq([2,1026,1,1])
+    assert sites[0].count == 4 && sites[1].vertex == 4
+    assert sites[1024].vertex == 8 && sites[2047].vertex == 1031
+    assert sites[1024].first == 0xffffffff && sites[2048].second == 0xffffffff
+    assert sites[2048].vertex == 4 && sites[2048].count == 3
+    assert sites[3072].vertex == 1 && sites[3072].count == 4
+    assert inspect_graph(edges, used, mut graph, mut links[..14], mut stack, mut sites, mut counts, { _ => false }) == 0
+    assert inspect_graph(edges, used, mut graph, mut links[..10], mut stack, mut sites, mut counts, { _ => false }) == 0
+    assert inspect_graph(edges, used, mut graph, mut links[..12], mut stack, mut sites[..4095], mut counts, { _ => false }) == 0
+    used[7] = 2
+    assert inspect_graph(edges, used, mut graph, mut links[..12], mut stack, mut sites, mut counts, { _ => false }) == 0
+}
+
+test "one inspection advances through the final graph only after releasing winding storage" {
+    let points = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 1 }]
+    let corners = Vec.filled(180, 0u8)
+    let used = [0u8; 3]
+    let classes = [0u8; 1]
+    let rows = [empty_winding(); 1]
+    let edges = [empty_incidence(); 3]
+    let sites = Vec.filled(4096, empty_issue())
+    let counts = [0u64; 6]
+    let ends = [0u32; 3]
+    let graph = [Connectivity { parent: 0, members: 0, head: 0, boundary: 0, branch: 0 }; 3]
+    let links = [BoundaryLink { vertex: 0, next: 0 }; 6]
+    assert inspect_pass(points, faces, corners, 1, mut used[..0], mut classes[..0],
+        mut rows[..0], mut edges[..0], mut sites[..0], mut counts, mut ends[..0],
+        mut graph[..0], mut links[..0], { _ => false }) == 1
+    let bad = counts
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes,
+        mut rows[..0], mut edges[..0], mut sites[..2048], mut bad, mut ends[..0],
+        mut graph, mut links, { _ => false }) == 0
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes,
+        mut rows[..0], mut edges[..0], mut sites[..2048], mut counts, mut ends[..0],
+        mut graph[..0], mut links[..0], { _ => false }) == 1
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes,
+        mut rows, mut edges, mut sites[..2048], mut counts, mut ends,
+        mut graph[..0], mut links[..0], { _ => false }) == 1
+    bad = counts
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes[..0],
+        mut rows, mut edges, mut sites, mut bad, mut ends, mut graph, mut links, { _ => false }) == 0
+    bad = counts
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes[..0],
+        mut rows[..0], mut edges, mut sites, mut bad, mut ends, mut graph, mut links[..5], { _ => false }) == 0
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes[..0],
+        mut rows[..0], mut edges, mut sites, mut counts, mut ends, mut graph, mut links, { _ => false }) == 1
+    assert counts[5] == INSPECT_CROSSINGS
+    assert counts[..4].eq([1, 0, 1, 0])
+    assert sites[0].first == 0xffffffff && sites[2048].second == 0xffffffff
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes[..0],
+        mut rows[..0], mut edges, mut sites, mut counts, mut ends, mut graph, mut links, { _ => false }) == 0
+    assert counts[5] == std.u64.MAX
+}
+
+test "a cancelled face page or connected winding traversal cannot publish a graph" {
+    let n = 1025u64
+    let points = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = Vec.filled(n, tri(0, 1, 2))
+    let corners = Vec.filled(n * 180, 0u8)
+    let used = [0u8; 3]
+    let classes = Vec.filled(n, 0u8)
+    let rows = Vec.filled(n, empty_winding())
+    let edges = Vec.filled(3*n, empty_incidence())
+    let sites = Vec.filled(2048, empty_issue())
+    let ends = Vec.filled(n, 0u32)
+    let graph: Vec<Connectivity> = Vec.new()
+    let links: Vec<BoundaryLink> = Vec.new()
+    let counts = [0u64; 6]
+    assert inspect_pass(points, faces, corners, 1, mut used[..0], mut classes[..0],
+        mut rows[..0], mut edges[..0], mut sites[..0], mut counts, mut ends[..0],
+        mut graph, mut links, { _ => false }) == 1
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes,
+        mut rows[..0], mut edges[..0], mut sites, mut counts, mut ends[..0],
+        mut graph, mut links, { first => first == 1024 }) == 0
+    assert counts[5] == std.u64.MAX && counts[1] == 1024
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes,
+        mut rows, mut edges, mut sites, mut counts, mut ends[..3], mut graph, mut links, { _ => false }) == 0
+    for i in 0..n-1 {
+        rows[i].a = (i+1).to_u32()
+        rows[i].count = 1
+        rows[i].same_a = 1
+    }
+    counts = [1u64, 0, n*3, 0, 0, INSPECT_ORIENT]
+    let visits = 0u64
+    let result = inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends, mut graph, mut links) { seed =>
+        if seed == 0 { visits += 1 }
+        visits == 3
+    }
+    assert result == 0 && visits == 3 && counts[5] == std.u64.MAX && counts[4] == 0
+    assert inspect_pass(points, faces, corners, 1, mut used, mut classes, mut rows,
+        mut edges, mut sites, mut counts, mut ends, mut graph, mut links, { _ => false }) == 0
+}

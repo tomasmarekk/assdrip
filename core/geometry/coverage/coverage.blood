@@ -1,0 +1,204 @@
+namespace ad_core
+
+// The coverage proposal is conservative. A normal ray must meet opaque,
+// fixed cloth within 35 mm of the original skin. Both endpoints count.
+// Cache 0 = unknown, 1 = exposed, 2 = covered for the current pose only.
+priv const SKIN_REACH: f64 = 0.035
+priv const COVERAGE_BATCH: u64 = 1024
+
+priv fn coverage_intersection(start: Position, delta: Position, tri: [Position; 3]) -> bool {
+    let ab = sub3(tri[1], tri[0])
+    let ac = sub3(tri[2], tri[0])
+    let h = cross3(delta, ac)
+    let det = dot3(ab, h)
+    if det.abs() < 1e-14 { return false }
+    let s = sub3(start, tri[0])
+    let u = dot3(s, h) / det
+    if !(u >= 0.0 && u <= 1.0) { return false }
+    let q = cross3(s, ab)
+    let v = dot3(delta, q) / det
+    let t = dot3(ac, q) / det
+    v >= 0.0 && u + v <= 1.0 && t >= 0.0 && t <= 1.0
+}
+
+priv fn coverage_ray(
+    start: Position, normal: Position, points: [Position], faces: [Triangle],
+    order: [u64], nodes: [BvhNode],
+) -> u8 {
+    let delta = scale3(normal, SKIN_REACH)
+    let finish = add3(start, delta)
+    let low = low3(start, finish)
+    let high = high3(start, finish)
+    let pending = [0u64; 64]
+    let depth: u64 = 1
+    while depth > 0 {
+        depth -= 1
+        let i = pending[depth]
+        let lo = nodes[i].low
+        let hi = nodes[i].high
+        if lo.x > high.x || lo.y > high.y || lo.z > high.z ||
+            hi.x < low.x || hi.y < low.y || hi.z < low.z { continue }
+        let first = nodes[i].start
+        let end = nodes[i].end
+        if first >= end || end > order.len() { return 0 }
+        let left = nodes[i].left
+        let right = nodes[i].right
+        if left == 0 && right == 0 {
+            if end - first > 8 { return 0 }
+            for k in first..end {
+                let .Some(tri) = load_triangle(points, faces, order[k]) else { return 0 }
+                if coverage_intersection(start, delta, tri) { return 2 }
+            }
+        } else {
+            // Preorder, median split. Defer the right child so traversal
+            // and early exit follow the original left-to-right order.
+            if left <= i || right <= left || right >= nodes.len() || depth + 2 > 64 ||
+                nodes[left].start != first || nodes[left].end != nodes[right].start ||
+                nodes[right].end != end { return 0 }
+            pending[depth] = right
+            pending[depth + 1] = left
+            depth += 2
+        }
+    }
+    1
+}
+
+/// Intersect a candidate batch with one pose. A face stays hidden only if
+/// rays from all its vertices and its own centre reach the filtered cloth.
+priv fn coverage_narrow(
+    points: [Position], normals: [Position], faces: [Triangle],
+    cloth: [Position], surface: [Triangle], order: [u64], nodes: [BvhNode],
+    mut cache: [u8], mut keep: [u8],
+) -> u32 {
+    if faces.len() != keep.len() || faces.len() > COVERAGE_BATCH || normals.len() != points.len() ||
+        points.len() != cache.len() || nodes.len() == 0 || nodes[0].start != 0 ||
+        nodes[0].end != order.len() || order.len() == 0 { return 0 }
+    for i in 0..faces.len() {
+        if keep[i] == 0 { continue }
+        if keep[i] != 1 { return 0 }
+        let f = faces[i]
+        for id in [f.a, f.b, f.c] {
+            let j = id.to_u64()
+            if j >= points.len() { return 0 }
+            if cache[j] == 0 {
+                cache[j] = coverage_ray(points[j], normals[j], cloth, surface, order, nodes)
+            }
+            if cache[j] == 1 {
+                keep[i] = 0
+                break
+            }
+            if cache[j] != 2 { return 0 }
+        }
+        if keep[i] == 0 { continue }
+        let a = points[f.a.to_u64()]
+        let b = points[f.b.to_u64()]
+        let c = points[f.c.to_u64()]
+        let sum = add3(add3(a, b), c)
+        let center = point3(sum.x / 3.0, sum.y / 3.0, sum.z / 3.0)
+        let .Some(normal) = unit3(face_cross(a, b, c)) else {
+            keep[i] = 0
+            continue
+        }
+        let hit = coverage_ray(center, normal, cloth, surface, order, nodes)
+        if hit == 0 { return 0 }
+        keep[i] = hit - 1
+    }
+    1
+}
+
+/// Intersect the current mask with one complete pose. The adapter supplies
+/// fresh, zeroed scratch for each pose. Normals and vertex hits must span
+/// page boundaries, but neither can carry over to another pose.
+priv fn coverage_pose(
+    cloth: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], body: [Triangle], mut normals: [Position], mut cache: [u8],
+    mut keep: [u8], mut state: SurfacePass,
+) -> u32 {
+    if flags.len() != faces.len() || points.len() != normals.len() ||
+        points.len() != cache.len() || body.len() != keep.len() { return 0 }
+    if state.stage == 0 {
+        if state.next != 0 || state.total != 0 ||
+            vertex_normals(points, body, [], true, mut normals) != 1 { return 0 }
+        state.stage = 1
+        state.total = body.len()
+        // Check for cancellation after the full normal pass, before any rays.
+        return if body.len() == 0 { 1 } else { 2 }
+    }
+    if state.stage != 1 || state.total != body.len() || state.next >= state.total ||
+        state.next % COVERAGE_BATCH != 0 { return 0 }
+    let end = state.next + std.num.min(COVERAGE_BATCH, state.total - state.next)
+    if coverage_narrow(points, normals, body[state.next..end], cloth, faces, order, nodes,
+        mut cache, mut keep[state.next..end]) != 1 { return 0 }
+    state.next = end
+    if end == state.total { 1 } else { 2 }
+}
+
+/// Complete the normal pass and all ray batches before returning control
+/// to the provider of the next deformed pair of meshes.
+@export("ad_coverage_narrow")
+pub fn intersect_coverage(
+    cloth: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], body: [Triangle], mut normals: [Position], mut cache: [u8],
+    mut keep: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let state = SurfacePass { stage: 0, next: 0, total: 0 }
+    loop {
+        if stopped(stop) { return 4 }
+        let status = coverage_pose(cloth, faces, flags, order, nodes, points, body,
+            mut normals, mut cache, mut keep, mut state)
+        if status != 2 { return status }
+    }
+}
+
+/// Grow the exposed region by exactly one vertex ring, after all poses.
+@export("ad_coverage_ring")
+pub fn coverage_ring(faces: [Triangle], vertices: u64, mut keep: [u8]) -> u32 {
+    if faces.len() != keep.len() || vertices > 5_000_000 { return 0 }
+    let edge = Vec.filled<u8>(vertices, 0)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if keep[i] > 1 { return 0 }
+        for id in [f.a, f.b, f.c] {
+            let j = id.to_u64()
+            if j >= vertices { return 0 }
+            if keep[i] == 0 { edge[j] = 1 }
+        }
+    }
+    for i in 0..faces.len() {
+        let f = faces[i]
+        if edge[f.a.to_u64()] != 0 || edge[f.b.to_u64()] != 0 || edge[f.c.to_u64()] != 0 {
+            keep[i] = 0
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct CoverageEdge {
+    pub a: u64
+    pub b: u64
+}
+
+/// Sample each open or non-manifold garment edge, including both endpoints.
+/// Aim for 3 mm spacing and cap at 64 steps. Return one plus query count.
+priv fn coverage_queries(
+    points: [Position], edges: [CoverageEdge], mut output: [Position],
+) -> u64 {
+    if edges.len() > 64 { return 0 }
+    let written: u64 = 0
+    for edge in edges {
+        if edge.a >= points.len() || edge.b >= points.len() { return 0 }
+        let p = points[edge.a]
+        let q = points[edge.b]
+        if !finite3(p) || !finite3(q) { return 0 }
+        let v = sub3(p, q)
+        let steps = (dot3(v, v).sqrt() / 0.003).ceil().clamp(1.0, 64.0).to_u64()
+        if written + steps + 1 > output.len() { return 0 }
+        for i in 0..steps + 1 {
+            let t = i.to_f64() / steps.to_f64()
+            output[written] = add3(scale3(p, 1.0 - t), scale3(q, t))
+            written += 1
+        }
+    }
+    written + 1
+}

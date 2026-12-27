@@ -1,0 +1,337 @@
+namespace ad_core
+
+// Callers have checked that the face has three corners. Unlike the FBX
+// basis vote, geometry tests promote each normal before adding the three.
+priv fn reverse_normal(n: Position, corners: [SizeCorner], face: u64) -> bool {
+    let at = 3 * face
+    let first = add3(preview_normal(corners[at]), preview_normal(corners[at + 1]))
+    dot3(n, add3(first, preview_normal(corners[at + 2]))) < 0.0
+}
+
+// The host supplies face IDs in import order, after applying any editor
+// filter. Reuse the tail of that list for non-degenerate face IDs. Bit 3
+// reverses the normal. Bit 4 disables signed distance at incomplete frames.
+@export("ad_surface_faces")
+pub fn surface_faces(
+    points: [Position], faces: [Triangle], corners: [SizeCorner],
+    mut order: [u64], mut flags: [u8], mut ends: [u32],
+) -> u64 {
+    let signed = ends.len() != 0
+    if faces.len() != flags.len() || (signed && ends.len() != points.len() + 1) ||
+        faces.len() > 0xffffffffu64 / 3 { return 0 }
+    let count = 0u64
+    for i in 0..order.len() {
+        let id = order[i]
+        if id >= faces.len() { return 0 }
+        let face = faces[id]
+        let a = face.a.to_u64()
+        let b = face.b.to_u64()
+        let c = face.c.to_u64()
+        if a >= points.len() || b >= points.len() || c >= points.len() { return 0 }
+        let area = face_cross(points[a], points[b], points[c])
+        if dot3(area, area) < 1e-28 { continue }
+        let bits = if signed { 7u8 } else { 16u8 }
+        if signed {
+            ends[std.num.min(a, b)] += 1
+            ends[std.num.min(b, c)] += 1
+            ends[std.num.min(c, a)] += 1
+        }
+        if id < corners.len() / 3 {
+            if reverse_normal(area, corners, id) { bits |= 8 }
+        } else {
+            bits |= 16
+        }
+        flags[id] = bits
+        order[count] = id
+        count += 1
+    }
+    count + 1
+}
+
+// Bucket by the smaller endpoint. A corner ID fits in u32 and the two
+// endpoints can be recovered from the original mesh in constant time.
+priv fn surface_edge(
+    a: u32, b: u32, corner: u64, mut ends: [u32], mut edges: [u32],
+) -> bool {
+    let low = std.num.min(a, b).to_u64()
+    if low + 1 >= ends.len() || ends[low] == 0 { return false }
+    ends[low] -= 1
+    let at = ends[low].to_u64()
+    if at >= edges.len() { return false }
+    edges[at] = corner.to_u32()
+    true
+}
+
+@repr(C) @derive(Copy)
+pub struct SurfacePass {
+    pub stage: u64
+    pub next: u64
+    pub total: u64
+}
+
+// The state for a high endpoint is local to the current low endpoint.
+// 1 and 2 are the two directions of a single edge. 3 is a valid pair, 4
+// a bad winding or a non-manifold run. A second visit closes a valid pair
+// and resets the table. No hash table or sort, even on a large fan.
+priv fn surface_pairs(
+    faces: [Triangle], mut flags: [u8], ends: [u32], edges: [u32],
+    mut seen: [u8], mut state: SurfacePass,
+) -> u32 {
+    let budget = 8192u64
+    while state.next < seen.len() && budget > 0 {
+        let start = ends[state.next].to_u64()
+        let end = ends[state.next + 1].to_u64()
+        if start > end || end > edges.len() || state.total < start || state.total > end {
+            return 0
+        }
+        let limit = std.num.min(end, state.total + budget)
+        let counting = state.stage == 2
+        for i in state.total..limit {
+            let corner = edges[i].to_u64()
+            let id = corner / 3
+            if id >= faces.len() { return 0 }
+            let f = faces[id]
+            let side = corner % 3
+            let a = if side == 0 { f.b } else if side == 1 { f.c } else { f.a }
+            let b = if side == 0 { f.c } else if side == 1 { f.a } else { f.b }
+            let high = std.num.max(a, b).to_u64()
+            if high >= seen.len() { return 0 }
+            let previous = seen[high]
+            if counting {
+                let direction = if a < b { 1u8 } else { 2u8 }
+                seen[high] = if previous == 0 { direction }
+                    else if (previous ^ direction) == 3 { 3u8 } else { 4u8 }
+            } else {
+                if previous == 3 || previous == 5 {
+                    flags[id] &= 255u8 ^ (1u8 << side.to_u8())
+                }
+                // Value 5 leaves the second member of a pair to close.
+                seen[high] = if previous == 3 { 5u8 } else { 0u8 }
+            }
+        }
+        budget -= limit - state.total
+        state.total = limit
+        if limit == end {
+            if counting && end != start {
+                state.stage = 3
+                state.total = start
+            } else {
+                state.stage = 2
+                state.next += 1
+            }
+            if budget > 0 { budget -= 1 }
+        }
+    }
+    if state.next == seen.len() { 1 } else { 2 }
+}
+
+/// Each stage has a bounded work budget. A single high-valence vertex may
+/// span calls so cancellation can be checked even inside its incident list.
+@export("ad_surface_connect")
+pub fn surface_connect(
+    faces: [Triangle], order: [u64], mut flags: [u8], mut ends: [u32],
+    mut edges: [u32], mut seen: [u8], mut state: SurfacePass,
+) -> u32 {
+    if faces.len() != flags.len() || faces.len() > 0xffffffffu64 / 3 ||
+        order.len() > faces.len() || edges.len() != 3 * order.len() ||
+        ends.len() != seen.len() + 1 || state.stage > 3 || state.total > edges.len() {
+        return 0
+    }
+    if state.stage >= 2 {
+        if state.next > seen.len() { return 0 }
+        return surface_pairs(faces, mut flags, ends, edges, mut seen, mut state)
+    }
+    let limit = if state.stage == 0 { ends.len() } else { order.len() }
+    if state.next > limit { return 0 }
+    let end = std.num.min(limit, state.next + 1024)
+    if state.stage == 0 {
+        for i in state.next..end {
+            state.total += ends[i].to_u64()
+            if state.total > edges.len() { return 0 }
+            ends[i] = state.total.to_u32()
+        }
+        if end == limit && state.total != edges.len() { return 0 }
+    } else {
+        for i in state.next..end {
+            let id = order[i]
+            if id >= faces.len() { return 0 }
+            let f = faces[id]
+            if !surface_edge(f.b, f.c, id * 3, mut ends, mut edges) ||
+                !surface_edge(f.c, f.a, id * 3 + 1, mut ends, mut edges) ||
+                !surface_edge(f.a, f.b, id * 3 + 2, mut ends, mut edges) { return 0 }
+        }
+    }
+    state.next = end
+    if end == limit {
+        state.stage += 1
+        state.next = 0
+        state.total = 0
+    }
+    2
+}
+
+// The first level with at most 16 faces per node has m ranges
+// differing in size by at most one face. Above 8m faces, exactly
+// min(m, n - 8m) of those nodes need a final split.
+priv fn surface_nodes(n: u64) -> u64 {
+    if n <= 8 { return 1 }
+    let m = 1u64
+    while 16 * m < n { m *= 2 }
+    2 * (m + std.num.min(m, n - 8 * m)) - 1
+}
+
+@repr(C) @derive(Copy)
+pub struct SurfaceTree {
+    pub at: u64 = 0
+    pub next: u64 = 0
+    pub remaining: u64 = 0
+}
+
+priv fn pending_node(start: u64, end: u64, link: u64) -> BvhNode {
+    let v = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    BvhNode { low: v, high: scale3(v, -1.0), left: link, right: 0, start, end }
+}
+
+priv fn surface_axis(low: Position, high: Position) -> u64 {
+    let d = sub3(high, low)
+    if d.y > d.x { if d.z > d.y { 2 } else { 1 } }
+    else { if d.z > d.x { 2 } else { 0 } }
+}
+
+// A cached key is indexed by the original face ID. Keep at most 64 bytes
+// per selected face, and never let disjoint splits overwrite a shared key.
+// Check the boundary pair once, even when it straddles two pages.
+priv fn surface_keys(order: [u64], faces: u64, mut next: u64) -> u64 {
+    let n = order.len()
+    let start = next
+    next = 0
+    if n <= 8 || faces > n * 8 || start >= n - 1 { return 0 }
+    let end = std.num.min(start + 8192, n - 1)
+    for i in start..end {
+        if order[i] >= order[i + 1] { return 0 }
+    }
+    if end == n - 1 { return faces }
+    next = end
+    0
+}
+
+/// Build a preorder BVH in bounded pages. An empty node slice asks for
+/// the exact storage size. Supply a single output word to also plan the
+/// key capacity, resuming until tree.next is zero. A zero capacity selects
+/// direct comparisons. For the build return one plus the number of
+/// median splits to perform on disjoint ranges before resuming the queue.
+/// Pending nodes borrow their left field as the queue link. Never expose
+/// this private tree to queries until the last node has been completed.
+/// Each split carries its node ID and either an axis (0..2) or 3 for
+/// cached keys. Only consume those keys once the split is emitted.
+@export("ad_surface_partition")
+pub fn surface_partition(
+    points: [Position], faces: [Triangle], order: [u64], mut nodes: [BvhNode],
+    mut sums: [f64], mut splits: [u64], mut tree: SurfaceTree,
+) -> u64 {
+    let n = order.len()
+    if n == 0 || n > faces.len() || faces.len() > 0xffffffff { return 0 }
+    let total = surface_nodes(n)
+    if nodes.len() == 0 {
+        if splits.len() == 1 {
+            if tree.at != 0 || tree.remaining != 0 || tree.next >= n { return 0 }
+            splits[0] = surface_keys(order, faces.len(), mut tree.next)
+        }
+        return total
+    }
+    if sums.len() != 0 && sums.len() != faces.len() { return 0 }
+    if nodes.len() != total || splits.len() < 2 || tree.remaining > total ||
+        tree.at >= total { return 0 }
+    if tree.remaining == 0 {
+        if tree.at != 0 || tree.next != 0 { return 0 }
+        nodes[0] = pending_node(0, n, 0)
+        tree.remaining = total
+    }
+
+    // Work on one local group at a time. Only follow children on a
+    // later call, after their associated median splits have completed.
+    let head = 0u64
+    let tail = 0u64
+    let count = 0u64
+    let budget = 4096u64
+    while budget > 0 && 2 * count + 1 < splits.len() {
+        let at = tree.at
+        if at >= total || tree.remaining == 0 { return 0 }
+        let start = nodes[at].start
+        let end = nodes[at].end
+        if start >= end || end > n { return 0 }
+        let length = end - start
+        let key_page = tree.next >= length
+        if key_page && (length <= 4096 || sums.len() == 0 || tree.next >= 2 * length) { return 0 }
+        if head != 0 && length > budget { break }
+        let first = if key_page { end } else { start + tree.next }
+        let stop = std.num.min(end, first + budget)
+        let low = nodes[at].low
+        let high = nodes[at].high
+        for i in first..stop {
+            let .Some(tri) = load_triangle(points, faces, order[i]) else { return 0 }
+            low = low3(low3(low3(low, tri[0]), tri[1]), tri[2])
+            high = high3(high3(high3(high, tri[0]), tri[1]), tri[2])
+        }
+        nodes[at].low = low
+        nodes[at].high = high
+        if stop < end {
+            tree.next = stop - start
+            break
+        }
+        budget -= end - first
+        let axis = surface_axis(low, high)
+        let cached = length > 8 && sums.len() > 0
+        if cached {
+            // The second pass computes exact selection keys. A cursor
+            // beyond the range length resumes that pass on a large row.
+            let from = if key_page { start + tree.next - length } else { start }
+            let until = std.num.min(end, from + 4096)
+            for j in from..until {
+                let .Some(tri) = load_triangle(points, faces, order[j]) else { return 0 }
+                let sum = add3(add3(tri[0], tri[1]), tri[2])
+                let key = if axis == 0 { sum.x } else if axis == 1 { sum.y } else { sum.z }
+                // total_cmp observes NaN payloads. Keep Rust's own
+                // arithmetic for exceptional values in this range.
+                if !key.is_finite() {
+                    cached = false
+                    break
+                }
+                sums[order[j]] = key
+            }
+            if cached && until < end {
+                tree.next = length + until - start
+                break
+            }
+        }
+        tree.next = 0
+        tree.remaining -= 1
+        let next = nodes[at].left
+        if end - start > 8 {
+            let half = (end - start) / 2
+            let left = at + 1
+            let right = left + surface_nodes(half)
+            if right >= total || tree.remaining < 2 { return 0 }
+            nodes[left] = pending_node(start, start + half, right)
+            nodes[right] = pending_node(start + half, end, 0)
+            if head == 0 { head = left }
+            else { nodes[tail].left = left }
+            tail = right
+            nodes[at].left = left
+            nodes[at].right = right
+            splits[2 * count] = at
+            splits[2 * count + 1] = if cached { 3 } else { axis }
+            count += 1
+        } else {
+            nodes[at].left = 0
+        }
+        tree.at = next
+        if next == 0 { break }
+    }
+    if head != 0 {
+        nodes[tail].left = tree.at
+        tree.at = head
+    }
+    if (tree.at == 0 && tree.next == 0) != (tree.remaining == 0) { return 0 }
+    count + 1
+}

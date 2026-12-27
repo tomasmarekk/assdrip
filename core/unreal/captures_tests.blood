@@ -1,0 +1,239 @@
+namespace ad_core
+
+test "matching a preset or custom working character keeps the exact UTF-8 name" {
+    let identity = [1u64; 4]
+    let span = [0u64; 2]
+    let package = "/Game/AssDripLab/Profiles/P_Č/MH_MH_Žofie.MH_MH_Žofie"
+    let asset = "/Game/AssDripLab/Profiles/P_Č/Source/MH_MH_Žofie_FullBody.MH_MH_Žofie_FullBody"
+    let preset = "/MetaHumanCharacter/Optional/Presets/Žofie.Žofie"
+    assert discovered_name(identity, "Creator", preset, package, "", "", "ue", asset, mut span) == 1
+    assert std.bytes.eq(package[span[0]..span[1]], "Žofie")
+    assert discovered_name(identity, "Custom", "/Game/X", package, "", "", "ue", asset, mut span) == 2
+    assert std.bytes.eq(package[span[0]..span[1]], "Žofie")
+    assert discovered_name(identity, "Custom", preset, package, "", "", "ue", asset, mut span) == 7
+    assert discovered_name(identity, "Custom", "/Game/X", package, "", "", "ue", asset[..asset.len()-1], mut span) == 10
+    identity[3] = 0
+    assert discovered_name(identity, "Custom", "/Game/X", package, "", "", "ue", asset, mut span) == 10
+}
+
+test "skeletal meshes use the final object name and exact source and skeleton paths" {
+    let identity = [1u64; 4]
+    let span = [0u64; 2]
+    let mesh = "/Game/Folder.01/Mesh.LOD0.本体"
+    let rig = "/Game/Rig.Rig"
+    assert discovered_name(identity, "SkeletalMesh", "", "", mesh, rig, "ue", mesh, mut span) == 3
+    assert std.bytes.eq(mesh[span[0]..span[1]], "本体")
+    for bad in ["/Game/../Object.Test", "/game/Mesh.M", "C:/Windows/Mesh.M"] {
+        assert discovered_name(identity, "SkeletalMesh", "", "", bad, rig, "ue", bad, mut span) == 5
+        assert discovered_name(identity, "SkeletalMesh", "", "", mesh, bad, "ue", mesh, mut span) == 5
+    }
+    for bad in ["/Game/Mesh", "/Game/Mesh.", "/Game/Object.X/Y"] {
+        assert discovered_name(identity, "SkeletalMesh", "", "", bad, rig, "ue", bad, mut span) == 6
+        assert discovered_name(identity, "SkeletalMesh", "", "", bad, rig, "ue", mesh, mut span) == 5
+    }
+}
+
+test "discovery rejects the earliest mismatched identity before malformed working paths" {
+    let identity = [1u64; 4]
+    let span = [88u64, 99]
+    for i in 0..3u64 {
+        identity[i] = 0
+        assert discovered_name(identity, "", "", "", "", "", "", "", mut span) == 4
+        identity[i] = 1
+    }
+    assert discovered_name(identity, "", "", "", "", "", "", "", mut span) == 7
+    assert discovered_name(identity, "Custom", "/Game/A", "bad", "", "", "", "", mut span) == 8
+    assert discovered_name(identity, "Custom", "/Game/A", "bad/", "", "", "", "", mut span) == 9
+    assert discovered_name(identity, "Custom", "/Game/A", "bad/x.y", "", "", "", "", mut span) == 10
+    assert discovered_name(identity[..3], "", "", "", "", "", "", "", mut span) == 0
+    assert discovered_name(identity, "", "", "", "", "", "", "", mut span[..1]) == 0
+    identity[2] = 2
+    assert discovered_name(identity, "", "", "", "", "", "", "", mut span) == 0
+    assert span[0] == 88 && span[1] == 99
+}
+
+priv fn card_fields(values: [str]) -> (Vec<u8>, Vec<u32>) {
+    let bytes: Vec<u8> = Vec.with_capacity(128)
+    let fields: Vec<u32> = Vec.with_capacity(values.len() + 1)
+    fields.push(0)
+    for value in values {
+        for i in 0..value.len() { bytes.push(value.byte(i)) }
+        fields.push(bytes.len().to_u32())
+    }
+    (bytes, fields)
+}
+
+test "catalog names and LOD0 map dimensions differ for Unreal profiles and references" {
+    let source = "/Game/A.MH_MH_Žofie_FullBody_FullBody"
+    let values = ["ue", "", "", "", "a", source.clone(), "", "5.9", "", "5.9", "a", "available", ""]
+    let out = [0u64; 3]
+    let (a, fa) = card_fields(values)
+    assert admit_capture("", a, fa, [2,3,7], 0, mut out) == 1
+    assert std.bytes.eq(source[out[0]..out[1]], "Žofie")
+    assert out[2] == 132
+    values[0] = "ue_fbx"
+    values[1] = "assdrip.reference/1"
+    let (b, fb) = card_fields(values)
+    assert admit_capture("", b, fb, [], 0, mut out) == 1
+    assert std.bytes.eq(source[out[0]..out[1]], "MH_MH_Žofie_FullBody_FullBody")
+    assert out[2] == 0
+    values[0] = "ue"
+    values[5] = "MH_Žofie"
+    values[11] = "proven"
+    let (c, fc) = card_fields(values)
+    assert admit_capture("", c, fc, [2,0,0], 0, mut out) == 1
+    assert out == [3u64,9,8]
+}
+
+test "catalog rejects a mismatched probe before touching the map" {
+    let out = [7u64; 3]
+    let values = ["ue", "", "", "", "b", "body", "", "a", "", "a", "b", "proven", ""]
+    let (data, fields) = card_fields(values)
+    assert admit_capture("", data, fields, [], 0, mut out) == 2
+    for i in [0u64, 9, 10, 11] {
+        let changed = values.clone()
+        changed[i] = "unknown"
+        let (bad, cuts) = card_fields(changed)
+        assert admit_capture("", bad, cuts, [1,1,1], 0, mut out) == if i == 0 { 3u32 } else { 4u32 }
+    }
+    assert admit_capture("", data, fields, [1,1], 0, mut out) == 0
+    assert admit_capture("", data, fields, [0xffffffffffffffff,1,1], 0, mut out) == 0
+    assert admit_capture("", data, fields, [1,1,1], 0, mut out[..2]) == 0
+    assert admit_capture("", data, fields, [1,1,1], 5, mut out) == 0
+    assert admit_capture("", data, fields, [1,1,1], 1, mut out) == 0
+    fields[2] = 100
+    assert admit_capture("", data, fields, [1,1,1], 0, mut out) == 0
+    assert out == [7u64; 3]
+}
+
+test "catalog pairs each stored card only after admission to its own source" {
+    let out = [7u64; 3]
+    let values = ["ue", "", "hash", "body", "b", "mesh", "skel", "a", "id",
+        "a", "b", "proven", "project", "hash", "body", "b", "mesh", "skel", "a", "project"]
+    for i in 13..21u64 {
+        let changed = values.clone()
+        if i < 20 { changed[i] = "wrong" }
+        let (data, fields) = card_fields(changed)
+        let native = admit_capture("", data, fields, [1,1,1], 3, mut out)
+        assert native == if i == 18 || i == 20 { 1u32 } else { 6u32 }
+        changed[0] = "ue_fbx"
+        changed[1] = "assdrip.reference/1"
+        if i != 19 { changed[19] = "reference-id" }
+        let (refdata, reffields) = card_fields(changed)
+        assert admit_capture("", refdata, reffields, [], 3, mut out) == 5
+        let reference = admit_capture("", refdata, reffields, [], 4, mut out)
+        assert reference == if i == 20 { 1u32 } else { 5u32 }
+    }
+    out = [7u64; 3]
+    values[13] = "stale"
+    let (data, fields) = card_fields(values)
+    assert admit_capture("", data, fields, [1,1,1], 3, mut out) == 6
+    values[11] = "unknown"
+    let (bad, cuts) = card_fields(values)
+    assert admit_capture("", bad, cuts, [1,1,1], 3, mut out) == 4
+    assert out == [7u64; 3]
+}
+
+test "selected identity and receipt must authorize every path before opening the map" {
+    let values = ["ue", "", "hash", "body", "b", "mesh", "skel", "a", "id",
+        "a", "b", "proven", "project", "project", "hash"]
+    for i in [13u64, 14, 15] {
+        let changed = values.clone()
+        if i < 15 { changed[i] = "wrong" }
+        let (data, fields) = card_fields(changed)
+        let out = [7u64; 3]
+        let step = admit_capture("", data, fields, [2,3,7], 1, mut out)
+        assert step == if i == 15 { 1u32 } else { 7u32 }
+        assert out == if i == 15 { [0u64,4,132] } else { [7u64; 3] }
+        assert admit_capture("", data, fields, [], 2, mut out[..0]) == 0
+    }
+    let receipt = ["project", "hash", "id", "project", "hash", "id", "profile.json", "indices.bin", "body.admesh"]
+    let out = [77u64; 3]
+    for i in 0..10u64 {
+        let changed = receipt.clone()
+        if i < 9 { changed[i] = "wrong" }
+        let (data, fields) = card_fields(changed)
+        let step = admit_capture("", data, fields, [], 2, mut out[..0])
+        assert step == if i == 9 { 1u32 } else { 8u32 }
+        assert admit_capture("", data, fields, [2,3,7], 2, mut out[..0]) == 0
+        assert admit_capture("", data, fields, [], 2, mut out) == 0
+        assert out == [77u64; 3]
+    }
+}
+
+test "discovery distinguishes a working name from the verified direct mesh" {
+    let working = "/Game/AssDripLab/Profiles/P_Test/MH_Č.MH_Č"
+    let source = "/Game/AssDripLab/Profiles/P_Test/Source/MH_Č_FullBody.MH_Č_FullBody"
+    let values = ["ue", source, "Custom", "/Game/X", "", ""]
+    let out = [0u64; 2]
+    let identity = [1u64; 4]
+    let (a, fa) = card_fields(values)
+    assert admit_capture(working, a, fa, identity, 6, mut out) == 2
+    assert std.bytes.eq(working[out[0]..out[1]], "Č")
+    let (b, fb) = card_fields(["ue", "/Game/B.B", "SkeletalMesh", "", "/Game/B.B", "/Game/R.R"])
+    assert admit_capture("", b, fb, identity, 6, mut out) == 3
+    assert out == [8u64,9]
+    assert admit_capture("", b, fb, identity[..3], 6, mut out) == 0
+    assert admit_capture("", b, fb, identity, 7, mut out) == 0
+    fb[3] = 900
+    assert admit_capture("", b, fb, identity, 6, mut out) == 0
+    assert out == [8u64,9]
+}
+
+test "wardrobe display names and reconnect identities remain separate" {
+    let out = [0u64; 5]
+    let mesh = "/Game/AssDripLab/Profiles/P_Test/Source/MH_MH_Žofie_FullBody.MH_MH_Žofie_FullBody"
+    assert admit_capture(mesh, "ue", [], [], 5, mut out) == 12
+    assert std.bytes.eq(mesh[out[0]..out[1]], "Žofie")
+    assert std.bytes.eq(mesh[..out[2]], "/Game/AssDripLab/Profiles/P_Test")
+    assert std.bytes.eq(mesh[out[3]..out[4]], "MH_MH_Žofie")
+    assert admit_capture(mesh, "ue_fbx", [], [], 5, mut out) == 11
+    assert out[2] == 0 && out[3] == 0 && out[4] == 0
+    assert std.bytes.eq(mesh[out[0]..out[1]], "Žofie")
+    for path in ["MH_A_FullBody_FullBody.b", "a/MH_MH_A.ignored.other", "A"] {
+        assert admit_capture(path, "ue", [], [], 5, mut out) == 11
+        assert std.bytes.eq(path[out[0]..out[1]], "A")
+    }
+    for path in ["", "a/", ".missing", "MH_MH__FullBody.name"] {
+        assert admit_capture(path, "ue", [], [], 5, mut out) == 11
+        assert out[0] == out[1]
+    }
+    assert admit_capture(mesh[..mesh.len()-1], "ue", [], [], 5, mut out) == 11
+    assert admit_capture(mesh, "ue", [], [], 5, mut out[..4]) == 0
+    assert admit_capture(mesh, "ue", [0,2], [], 5, mut out) == 0
+}
+
+test "catalog distinguishes project replacement from a stale or partial capture" {
+    let output = [0u64; 1]
+    let note = [0u8; 1]
+    for mask in 0..8u64 {
+        let facts = [mask & 1, (mask >> 1) & 1, mask >> 2]
+        let expected = if mask & 1 == 0 { 4u32 }
+            else if mask & 3 != 3 { 3u32 } else if mask == 7 { 2u32 } else { 1u32 }
+        assert inspect_capture("", "", [], facts, 7, mut output[..0], mut note[..0]) == expected
+    }
+    assert inspect_capture("", "", [], [], 7, mut output[..0], mut note[..0]) == 1
+    assert inspect_capture("", "", [], [1], 7, mut output[..0], mut note[..0]) == 0
+    assert inspect_capture("", "", [], [1,1,2], 7, mut output[..0], mut note[..0]) == 0
+    assert inspect_capture("", "", [], [], 7, mut output, mut note[..0]) == 0
+    assert inspect_capture("", "", [], [], 7, mut output[..0], mut note) == 0
+}
+
+test "capture errors preserve identity priority and require a complete explanation" {
+    let out = [88u64, 99, 77]
+    let note = [0u8; 128]
+    let (a, fa) = card_fields(["ue", "", "Unknown", "", "", ""])
+    let mismatch = "Capture belongs to another engine build or folder."
+    assert inspect_capture("", a, fa, [0,0,0,0], 6, mut out, mut note) == 20
+    assert std.bytes.eq(note[..mismatch.len()], mismatch) && note[mismatch.len()] == 0
+    assert inspect_capture("", a, fa, [0,0,0,0], 6, mut out, mut note[..1]) == 0
+    let (b, fb) = card_fields(["test", "", "", "", "", "", "", "", "", "", "", "", ""])
+    assert inspect_capture("", b, fb, [1,1,1], 0, mut out, mut note) == 21
+    let synthetic = "Only Unreal captures can enter My Bodies"
+    assert std.bytes.eq(note[..synthetic.len()], synthetic) && note[synthetic.len()] == 0
+    let (c, fc) = card_fields(["p", "h", "id", "q", "h", "id", "profile.json", "indices.bin", "body.admesh"])
+    assert inspect_capture("", c, fc, [], 2, mut out, mut note) == 20
+    let receipt = "Capture identity differs from the original profile"
+    assert std.bytes.eq(note[..receipt.len()], receipt) && note[receipt.len()] == 0
+    assert out == [88u64,99,77]
+}

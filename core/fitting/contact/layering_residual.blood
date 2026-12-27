@@ -1,0 +1,429 @@
+namespace ad_core
+
+// Apply one plane immediately. A shared corner must see all earlier
+// corrections in obstacle, source face and neighbour order.
+priv fn project_sheet(
+    upper: [Position], faces: [Triangle], face_id: u64, outward: Position,
+    lower: [Position], sheets: [Triangle], ids: [u32], mut impulses: [Position],
+) -> bool {
+    if impulses.len() != upper.len() || !finite3(outward) { return false }
+    let .Some(a) = load_triangle(upper, faces, face_id) else { return false }
+    let .Some(na) = unit3(face_cross(a[0], a[1], a[2])) else { return true }
+    let face = faces[face_id]
+    for id in ids {
+        let .Some(b) = load_triangle(lower, sheets, id.to_u64()) else { return false }
+        let .Some(nb) = unit3(face_cross(b[0], b[1], b[2])) else { continue }
+        if classify(a, b, na, nb) != 1 { continue }
+        let n = if dot3(nb, outward) < 0.0 { scale3(nb, -1.0) } else { nb }
+        for vertex in [face.a, face.b, face.c] {
+            let v = vertex.to_u64()
+            let distance = dot3(n, sub3(add3(upper[v], impulses[v]), b[0]))
+            if distance < 0.0015 {
+                impulses[v] = add3(impulses[v], scale3(n, 0.0015 - distance))
+            }
+        }
+    }
+    true
+}
+
+// Only the common plane budget and obstacle order survive a call.
+// BVH cursors and scratch always belong to one obstacle.
+@repr(C) @derive(Copy)
+pub struct LayerPass {
+    pub budget: u64
+    pub pass: u64
+    pub row: u64
+}
+
+@derive(Copy)
+priv struct LayerProjection {
+    pub next: u64
+    pub pending: u64
+    pub budget: u64
+    pub pass: u64
+    pub marked: u64
+    pub row: u64 = 0
+    pub resume: u64 = 0
+}
+
+// A single obstacle is the lift pass. With several, the wearer's skin
+// comes first and each subsequent row belongs to a lower garment. Keep
+// a candidate only if it improves at least one row and worsens none.
+// Return 1 to continue, 3 to remember, 4 to keep the current positions,
+// 5 to restore the saved ones, or 6 to restart projection from them.
+priv fn layer_candidate(
+    pass: u64, counts: [u64], mut lowest: [u64], current: [Position], best: [Position],
+) -> u32 {
+    if counts.len() == 0 || counts.len() != lowest.len() { return 0 }
+    let lift = counts.len() == 1
+    let limit = if lift { 8u64 } else { 12u64 }
+    if pass > limit || (pass != 0 && current.len() != best.len()) { return 0 }
+    let clear = true
+    let better = false
+    let worse = false
+    for i in 0..counts.len() {
+        if counts[i] != 0 { clear = false }
+        if counts[i] < lowest[i] { better = true }
+        if counts[i] > lowest[i] { worse = true }
+    }
+    if clear { return 4 }
+    let save = pass == 0 || (better && !worse)
+    if pass == limit { return if save { 4 } else { 5 } }
+    if save {
+        for i in 0..counts.len() { lowest[i] = counts[i] }
+        return 3
+    }
+    // Discard the first plane impulses when the preceding whole-panel
+    // lifts left a worse pose. Equal totals need not mean equal points.
+    if !lift && pass == 6 {
+        for i in 0..current.len() {
+            if current[i] != best[i] { return 6 }
+        }
+    }
+    1
+}
+
+/// Mark one obstacle in cancellable pages, then resume its plane queries.
+/// The last obstacle also decides how the complete candidate will be used.
+/// Status 2 requests another page with unchanged input and private scratch.
+priv fn layer_project(
+    upper: [Position], faces: [Triangle], crossed: [u32],
+    lower: [Position], sheets: [Triangle], order: [u64], nodes: [BvhNode],
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8], wearer_order: [u64], wearer_nodes: [BvhNode],
+    arms: [LayerArm], mut task: LayerProjection, mut stack: [u64], mut impulses: [Position],
+    mut affected: [u8], counts: [u64], mut lowest: [u64], best: [Position],
+) -> u32 {
+    let n = counts.len()
+    let lift = lowest.len() == 1
+    if n == 0 || n > lowest.len() || counts[n - 1] != crossed.len() { return 0 }
+    // A row can be paged, and the host need not call for an empty row.
+    // Never let that optimization skip evidence or restart a spent budget.
+    if task.row > n || (task.resume != 0 && (task.row != n || task.resume != crossed.len())) { return 0 }
+    if n > task.row {
+        for i in task.row..n-1 { if counts[i] != 0 { return 0 } }
+        if task.row == 0 { task.budget = 100000 }
+        task.row = n
+        task.next = 0
+        task.pending = 0
+        task.marked = 0
+    }
+    if task.marked > crossed.len() || task.budget > 100000 || task.pass > 12 ||
+        task.next > crossed.len() || task.pending > stack.len() ||
+        (task.pending != 0 && task.next == crossed.len()) ||
+        (lift && task.pass > 8) || (crossed.len() != 0 && affected.len() != upper.len()) ||
+        (!lift && impulses.len() != upper.len()) { return 0 }
+    let tag = if n == 1 { 1u8 } else { 2u8 }
+    let end = std.num.min(task.marked + 2048, crossed.len())
+    for i in task.marked..end {
+        let id = crossed[i].to_u64()
+        if id >= faces.len() { return 0 }
+        let f = faces[id]
+        for vertex in [f.a, f.b, f.c] {
+            let at = vertex.to_u64()
+            if at >= affected.len() { return 0 }
+            affected[at] = affected[at] | tag
+        }
+    }
+    task.marked = end
+    task.resume = crossed.len()
+    if end < crossed.len() { return 2 }
+    if n > 1 && task.pass >= 6 && task.pass < 12 && crossed.len() != 0 &&
+        (task.budget != 0 || task.pending != 0) {
+        // Orient planes from the wearer's skin. Always finish the last
+        // started triangle, even when it exhausts the shared budget.
+        let zero = point3(0.0, 0.0, 0.0)
+        let ids = [0u32; 128]
+        let cache: [FaceWork; 0] = []
+        let visited = 0u64
+        let projected = 0u64
+        for _ in 0..128u64 {
+            if task.next == crossed.len() || (task.budget == 0 && task.pending == 0) { break }
+            let i = crossed[task.next].to_u64()
+            let .Some(a) = load_triangle(upper, faces, i) else { return 0 }
+            let center = layer_div(add3(add3(a[0], a[1]), a[2]), 3.0)
+            let .Some(sample) = layer_contact(wearer, wearer_faces, wearer_flags, wearer_order, wearer_nodes, arms,
+                center, 0, zero) else { return 0 }
+            let scan = ProbeState {
+                next: 0, pending: task.pending, visited: 0, tested: 0, node_start: 0, test_start: 0,
+            }
+            let count = probe_faces(lower, sheets, order, nodes, upper, faces[i..i+1], [],
+                0, 0.0, mut cache, mut stack, mut ids, mut scan)
+            if count == 0 || count > ids.len() + 1 || scan.visited == 0 { return 0 }
+            let n = count - 1
+            if n != 0 && !project_sheet(upper, faces, i, sample.direction, lower, sheets,
+                ids[..n], mut impulses) { return 0 }
+            task.budget -= std.num.min(task.budget, n)
+            task.pending = scan.pending
+            if scan.pending == 0 { task.next += 1 }
+            visited += scan.visited
+            projected += n
+            if scan.pending != 0 || visited >= 512 || projected >= 512 { break }
+        }
+        if task.pending != 0 || (task.budget != 0 && task.next < crossed.len()) { return 2 }
+    }
+    task.resume = 0
+    if n < lowest.len() { return 1 }
+    let decision = layer_candidate(task.pass, counts, mut lowest, upper, best)
+    // Only application, saving and restart authorize another pass. A
+    // finished or rejected trial must never be scored again.
+    task.row = 0
+    task.pass = if decision == 1 || decision == 3 || decision == 6 { task.pass + 1 } else { 13u64 }
+    decision
+}
+
+/// Process all crossings of this obstacle before returning to the scan
+/// owner. The first non-skipped row starts a fresh correction and the
+/// last one scores the trial. A failed trial publishes no resume state.
+@export("ad_layer_project")
+pub fn layer_obstacle(
+    upper: [Position], faces: [Triangle], crossed: [u32],
+    lower: [Position], sheets: [Triangle], order: [u64], nodes: [BvhNode],
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8], wearer_order: [u64], wearer_nodes: [BvhNode],
+    arms: [LayerArm], mut trial: LayerPass, mut impulses: [Position],
+    mut affected: [u8], counts: [u64], mut lowest: [u64], best: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    if trial.row >= counts.len() || counts.len() > lowest.len() ||
+        (affected.len() != 0 && affected.len() != upper.len()) ||
+        (impulses.len() != 0 && impulses.len() != upper.len()) { return 0 }
+    let task = LayerProjection {
+        next: 0, pending: 0, budget: trial.budget, pass: trial.pass, marked: 0, row: trial.row,
+    }
+    if trial.row == 0 && trial.pass != 0 {
+        for i in 0..affected.len() {
+            if i % 2048 == 0 && stopped(stop) { return 0 }
+            affected[i] = 0
+        }
+        for i in 0..impulses.len() {
+            if i % 2048 == 0 && stopped(stop) { return 0 }
+            impulses[i] = panel_zero()
+        }
+    }
+    let stack = [0u64;64]
+    loop {
+        if stopped(stop) { return 0 }
+        let status = layer_project(upper, faces, crossed, lower, sheets, order, nodes,
+            wearer, wearer_faces, wearer_flags, wearer_order, wearer_nodes, arms,
+            mut task, mut stack, mut impulses, mut affected, counts, mut lowest, best)
+        if status == 0 { return 0 }
+        if status == 2 { continue }
+        trial.budget = task.budget
+        trial.pass = task.pass
+        trial.row = task.row
+        return status
+    }
+}
+
+priv fn layer_blade(r: Position) -> f64 {
+    let blade = band_ease((-r.y - 0.032) / 0.045)
+    let knot = band_ease((0.025 - r.x.abs()) / 0.012) * band_ease((r.z - 0.035) / 0.027)
+    blade.max(knot)
+}
+
+/// Restrict travel after a whole-panel correction. Modes 0 and 1 cap the
+/// remaining motion, without or with the tie mask. Mode 2 transfers only
+/// the blade and knot after the initial lift through the collar.
+priv fn layer_limit(
+    original: [Position], neck: Position, mode: u32, power: f64, mut next: [Position],
+) -> u32 {
+    if mode > 2 || original.len() != next.len() || !finite3(neck) ||
+        !(power >= 0.0 && power <= 1.0) { return 0 }
+    for i in 0..original.len() {
+        let q = original[i]
+        if !finite3(q) || !finite3(next[i]) { return 0 }
+        let amount = if mode == 0 { 1.0f64 } else { layer_blade(sub3(q, neck)) }
+        if mode == 2 {
+            next[i] = panel_mix(q, next[i], amount)
+        } else {
+            let limit = 0.018 * power * amount
+            let delta = sub3(next[i], q)
+            let sq = dot3(delta, delta)
+            if sq > limit * limit { delta = scale3(layer_div(delta, sq.sqrt()), limit) }
+            next[i] = add3(q, delta)
+        }
+        if !finite3(next[i]) { return 0 }
+    }
+    1
+}
+
+priv fn layer_unsafe_face(a: [Position; 3], b: [Position; 3]) -> bool {
+    let n = face_cross(a[0], a[1], a[2])
+    if dot3(n, face_cross(b[0], b[1], b[2])) < dot3(n, n) * 0.18 { return true }
+    for k in 0..3u64 {
+        let j = (k + 1) % 3
+        let rest = panel_norm(sub3(a[k], a[j]))
+        let length = panel_norm(sub3(b[k], b[j]))
+        if length > 1.6 * rest + 0.0002 || length + 0.0002 < 0.55 * rest { return true }
+    }
+    false
+}
+
+/// Mark entire stitches for rollback before evaluating adjacent faces.
+/// Return 1 for a safe batch, 2 for a rollback, 0 for malformed input.
+priv fn layer_protect(
+    faces: [Triangle], original: [Position], next: [Position], seam: [u64], mut rejected: [u8],
+) -> u32 {
+    let n = original.len()
+    if next.len() != n || seam.len() != n || rejected.len() != n { return 0 }
+    let status: u32 = 1
+    for i in 0..faces.len() {
+        let .Some(a) = load_triangle(original, faces, i) else { return 0 }
+        let .Some(b) = load_triangle(next, faces, i) else { return 0 }
+        if a[0] == b[0] && a[1] == b[1] && a[2] == b[2] { continue }
+        if !layer_unsafe_face(a, b) { continue }
+        let f = faces[i]
+        for id in [f.a, f.b, f.c] {
+            let parent = seam[id.to_u64()]
+            if parent >= n { return 0 }
+            rejected[parent] = 1
+        }
+        status = 2
+    }
+    status
+}
+
+@derive(Copy)
+priv struct LayerShape {
+    pub next: u64
+    pub stage: u32
+    pub retries: u32
+    pub unsafe_face: u32
+}
+
+// The scans are sorted by face ID. Merge their cursors without allocating
+// a face mask. Only a new crossing can roll back its three vertices.
+// A correction can reopen a neighbour, so ask for a fresh scan (3), or
+// discard the entire proposal (4) after the fourth unsuccessful scan.
+priv fn layer_tuck_review(
+    original: [Position], faces: [Triangle], before: [u32], crossed: [u32],
+    mut next: [Position], mut task: LayerShape,
+) -> u32 {
+    let a = task.stage.to_u64()
+    let b = task.next
+    if next.len() != original.len() || task.retries >= 4 || task.unsafe_face > 1 ||
+        before.len() > 0xffffffff || before.len() > faces.len() || crossed.len() > faces.len() ||
+        a > before.len() || b > crossed.len() { return 0 }
+    for _ in 0..1024u64 {
+        if a == before.len() && b == crossed.len() { break }
+        if a < before.len() && (before[a].to_u64() >= faces.len() ||
+            (a != 0 && before[a] <= before[a-1])) { return 0 }
+        if b < crossed.len() && (crossed[b].to_u64() >= faces.len() ||
+            (b != 0 && crossed[b] <= crossed[b-1])) { return 0 }
+        if a < before.len() && (b == crossed.len() || before[a] <= crossed[b]) {
+            if b < crossed.len() && before[a] == crossed[b] { b += 1 }
+            a += 1
+            continue
+        }
+        let face = faces[crossed[b].to_u64()]
+        for id in [face.a,face.b,face.c] {
+            let i = id.to_u64()
+            if i >= next.len() { return 0 }
+            next[i] = original[i]
+        }
+        task.unsafe_face = 1
+        b += 1
+    }
+    task.stage = a.to_u32()
+    task.next = b
+    if a < before.len() || b < crossed.len() { return 2 }
+    if task.unsafe_face == 0 { return 1 }
+    if task.retries == 3 { 4 } else { 3 }
+}
+
+/// Limit the proposed motion, then check one batch of faces at a time.
+/// A split stitch shares one rejection flag across all its UV copies.
+/// Rolling it back can stretch a neighbour, so repeat up to six times.
+/// 1 completes the correction, 2 requests another batch, 0 rejects it.
+priv fn layer_shape(
+    original: [Position], faces: [Triangle], seam: [u64], neck: Position, mode: u32, power: f64,
+    before: [u32], crossed: [u32], mut next: [Position], mut rejected: [u8], mut task: LayerShape,
+) -> u32 {
+    if mode == 3 {
+        if seam.len() != 0 || rejected.len() != 0 || power != 0.0 { return 0 }
+        return layer_tuck_review(original, faces, before, crossed, mut next, mut task)
+    }
+    if before.len() != 0 || crossed.len() != 0 { return 0 }
+    let n = original.len()
+    if next.len() != n || mode > 2 || task.stage > 2 || task.retries >= 6 ||
+        task.unsafe_face > 1 || (mode == 2 && task.stage != 0) ||
+        (mode != 2 && (seam.len() != n || rejected.len() != n)) { return 0 }
+    let start = task.next
+    let length = if task.stage == 1 { faces.len() } else { n }
+    if start > length { return 0 }
+    let end = start + std.num.min(length - start, 1024u64)
+    if task.stage == 0 {
+        if layer_limit(original[start..end], neck, mode, power, mut next[start..end]) == 0 { return 0 }
+        if mode != 2 { for i in start..end { rejected[i] = 0 } }
+    } else if task.stage == 1 {
+        let result = layer_protect(faces[start..end], original, next, seam, mut rejected)
+        if result == 0 { return 0 }
+        if result == 2 { task.unsafe_face = 1 }
+    } else {
+        for i in start..end {
+            let parent = seam[i]
+            if parent >= n { return 0 }
+            if task.retries == 5 || rejected[parent] != 0 { next[i] = original[i] }
+        }
+    }
+    task.next = end
+    if end < length { return 2 }
+    if mode == 2 { return 1 }
+    if task.stage == 1 {
+        if task.unsafe_face == 0 { return 1 }
+        task.stage = 2
+    } else {
+        if task.stage == 2 {
+            task.retries += 1
+            if task.retries == 6 { return 1 }
+        }
+        task.unsafe_face = 0
+        task.stage = 1
+    }
+    task.next = 0
+    2
+}
+
+// Both sorted lists must progress together. A completed scan cannot
+// silently discard a new crossing or request an unbounded retry.
+priv fn valid_tuck(
+    status: u32, pass: u32, prior: LayerShape, task: LayerShape, old: u64, new: u64,
+) -> bool {
+    if task.retries != pass || pass >= 4 || task.unsafe_face > 1 ||
+        task.stage < prior.stage || task.stage.to_u64() > old ||
+        task.next < prior.next || task.next > new { return false }
+    let done = task.stage.to_u64() == old && task.next == new
+    match status {
+        1 => done && task.unsafe_face == 0,
+        2 => !done && (task.stage != prior.stage || task.next != prior.next),
+        3 => done && task.unsafe_face == 1 && pass < 3,
+        4 => done && task.unsafe_face == 1 && pass == 3,
+        _ => false,
+    }
+}
+
+/// Finish a correction, including seam rollback, before releasing the
+/// proposal. Only an external crossing scan can require another call.
+priv fn review_layer(
+    original: [Position], faces: [Triangle], seam: [u64], neck: Position, mode: u32, power: f64,
+    before: [u32], crossed: [u32], mut next: [Position], mut rejected: [u8],
+    pass: u32, cancelled: u64 -> bool,
+) -> u32 {
+    if mode != 3 && pass != 0 { return 0 }
+    let task = LayerShape { next: 0, stage: 0, retries: pass, unsafe_face: 0 }
+    loop {
+        if cancelled(task.next) { return 0 }
+        let prior = task
+        let status = layer_shape(original, faces, seam, neck, mode, power, before, crossed,
+            mut next, mut rejected, mut task)
+        if mode == 3 && !valid_tuck(status, pass, prior, task, before.len(), crossed.len()) { return 0 }
+        if status != 2 { return status }
+    }
+}
+
+@export("ad_layer_shape")
+pub fn layer_correction(
+    original: [Position], faces: [Triangle], seam: [u64], neck: Position, mode: u32, power: f64,
+    before: [u32], crossed: [u32], mut next: [Position], mut rejected: [u8], pass: u32, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    review_layer(original, faces, seam, neck, mode, power, before, crossed,
+        mut next, mut rejected, pass) { _ => stopped(stop) }
+}

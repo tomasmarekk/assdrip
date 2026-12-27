@@ -1,0 +1,92 @@
+namespace ad_core
+
+test "refit requires both silhouettes and both body checks only for a skin" {
+    let points = [
+        point3(-0.2, 1.0, -0.1), point3(0.2, 1.0, 0.1),
+        point3(-0.2, 0.0, -0.1), point3(0.2, 0.0, 0.1),
+        point3(-0.6, 0.0, -0.3), point3(0.6, 0.0, 0.3),
+    ]
+    for mask in 0..64u8 {
+        let pending = mask & 1
+        let skin = (mask >> 1) & 1
+        let surface = (mask >> 2) & 1
+        let skeleton = (mask >> 3) & 1
+        let source = if mask & 16 == 0 { 4u64 } else { 6 }
+        let fitted = if mask & 32 == 0 { 4u64 } else { 6 }
+        let row = RefitLayer { revision: 19, pending, bones: skin.to_u32(), surface, skeleton }
+        let action = wardrobe_refit(mut row, points[..source], points[..fitted])
+        if pending == 1 { assert action == 4 }
+        else if skin == 0 { assert action == 1 }
+        else if surface + skeleton < 2 { assert action == 5 }
+        else if source + fitted == 12 { assert action == 3 }
+        else { assert action == 2 }
+        assert row.revision == (if action <= 3 { 20u64 } else { 19 })
+    }
+}
+
+test "refit never rolls a revision over or accepts malformed flags" {
+    let empty: [Position] = []
+    let row = RefitLayer { revision: std.u64.MAX - 1, pending: 0, bones: 0, surface: 0, skeleton: 0 }
+    assert wardrobe_refit(mut row, empty, empty) == 1
+    assert row.revision == std.u64.MAX
+    assert wardrobe_refit(mut row, empty, empty) == 6
+    row.surface = 2
+    assert wardrobe_refit(mut row, empty, empty) == 0
+    assert row.revision == std.u64.MAX
+}
+
+test "refit checks the captured surfaces only for a transferable garment" {
+    let c = SizeCorner { frame: [0.0f32;7], uv: [0.0f32;8] }
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [c;3]
+    let other = [c;3]
+    other[1].uv[7] = 1.0
+    let row = RefitLayer { revision: 6, pending: 0, skeleton: 1, bones: 0 }
+    let query = [row]
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut query[..0],[],[]) == 1
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,other,mut query[..0],[],[]) == 0
+    let layers = [row;2]
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut layers,[],[]) == 0
+    let page = [row]
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut page,[],[]) == 1
+    assert page[0].revision == 7 && page[0].surface == 0
+    page[0].bones = std.u32.MAX
+    page[0].pending = 1
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut page,[],[]) == 4
+    assert page[0].revision == 7 && page[0].surface == 0
+    page[0].pending = 0
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,other,mut page,[],[]) == 5
+    assert page[0].revision == 7 && page[0].surface == 0
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut page,[],[]) == 2
+    assert page[0].revision == 8 && page[0].surface == 1
+    page[0].bones = 0
+    assert refit_surface(3,1,1,faces,corners,3,1,1,faces,corners,mut page,[],[]) == 1
+    assert page[0].revision == 9 && page[0].surface == 1
+}
+
+test "dress recovery tries the shoulders first then three affine expansions" {
+    let center = dress_axis(0.25, -0.75)
+    for first_clear in 0..6u32 {
+        let points = [point3(-1.25, 0.875, 3.25), point3(0.25, 2.0, -0.75)]
+        let x = -1.25f64
+        let z = 3.25f64
+        for trial in 0..5u32 {
+            let hits = if trial == first_clear { 0u64 } else { 4 }
+            let next = dress_retry(trial, hits, center, mut points)
+            if hits == 0 { assert next == 5 }
+            else if trial == 4 { assert next == 6 }
+            else {
+                assert next == trial + 1
+                if trial != 0 {
+                    x += (x - 0.25) * 0.01
+                    z += (z + 0.75) * 0.01
+                }
+            }
+            assert points[0].x == x && points[0].z == z && points[0].y == 0.875
+            assert points[1].x == 0.25 && points[1].z == -0.75
+            if hits == 0 { break }
+        }
+        assert dress_retry(5, 0, center, mut points) == 0
+        assert dress_retry(2, 1, dress_axis(0.0, std.f64.NAN), mut points) == 0
+    }
+}

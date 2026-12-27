@@ -1,0 +1,508 @@
+namespace ad_core
+
+test "rigid islands use component ends, equal bones and strict binary32 weight tolerance" {
+    let order = [2u32,0x80000000,1,0x80000003,0x80000004,0x80000005,0x80000006]
+    let offsets = [0u32,1,2,3,4,5,6,6]
+    let unit = Influence { bone: 41, weight: 1.0 }
+    let skin = [
+        unit,unit,Influence { bone: 41, weight: 0.99999905 },
+        Influence { bone: 42, weight: 1.0 },
+        Influence { bone: 41, weight: 0.99999899 },
+        Influence { bone: 41, weight: std.f32.NAN },
+    ]
+    let mask = [9u8; 7]
+    assert rigid_islands(order,offsets,skin,mut mask) == 1
+    assert mask == [1,0,1,0,0,0,0]
+    assert rigid_islands(order,[],[],mut mask) == 1
+    assert mask == [0,0,0,0,0,0,0]
+    assert rigid_islands([0u32],offsets,skin,mut mask[..1]) == 0
+    assert rigid_islands([0x80000001u32],offsets,skin,mut mask[..1]) == 0
+    assert rigid_islands([0x80000000u32,0x80000000],offsets,skin,mut mask[..2]) == 0
+    assert rigid_islands(order,offsets,skin,mut mask[..6]) == 0
+}
+
+test "weight adaptation protects fabric, both seam copies and unusable skin rows" {
+    let parents = [2u64,1,2,3,4,5,6,7,8,9]
+    let offsets = [0u32,2,4,6,14,23,24,26,25,27]
+    let mask = [9u8; 10]
+    assert reweight_mask(parents,offsets,26,[0,255],mut mask) == 1
+    assert mask == [1,1,1,0,1,1,0,1,1,1]
+    assert reweight_mask([1u64],offsets,26,[],mut mask[..1]) == 0
+    assert reweight_mask(parents,offsets,26,[],mut mask[..9]) == 0
+}
+
+test "resize uses the last longest labelled edge and preserves the normal distance" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let from = [zero, point3(1.0, 0.0, 0.0), point3(0.5, 1.0, 0.0)]
+    assert bind_edge(from) == 2
+    let to = [zero, point3(2.0, 0.0, 0.0), point3(1.0, 2.0, 0.0)]
+    let p = point3(0.5, 0.25, 0.003)
+    let hit = empty_hit()
+    hit.point = point3(0.5, 0.25, 0.0)
+    hit.bary = point3(0.375, 0.375, 0.25)
+    hit.face = 1
+    let group = [0u32]
+    let delta = [zero]
+    let faces = [tri(0, 1, 2), tri(0, 1, 2)]
+    assert resize_transport(from, to, faces, [p], hit, p, 0, group[..0], mut delta) == 1
+    assert delta[0] == point3(0.5, 0.25, 0.0)
+    to[2].y = -2.0
+    assert resize_transport(from, to, faces, [p], hit, p, 0, group, mut delta) == 0x100000004
+    to[2].y = 0.0
+    assert resize_transport(from, to, faces, [p], hit, p, 0, group, mut delta) == 0x100000003
+    assert resize_transport(from, to, faces[..1], [p], hit, p, 0, group, mut delta) == 0
+}
+
+test "resize centroid uses component order and refuses invalid or empty membership" {
+    let points = test_points()
+    let center = points[0]
+    let ids = [3u32, 4]
+    assert resize_center(points, ids, mut center) == 1
+    assert center == point3(0.0, 0.0, 2.5)
+    assert resize_center(points, ids[..0], mut center) == 0
+    assert resize_center(points, [0u32, 5], mut center) == 0
+}
+
+test "resize smooths unassigned anchors without a spring and respects fixed offsets" {
+    let offsets = [0u64, 1, 3, 4]
+    let cols = [1u64, 0, 2, 1]
+    let delta = [point3(2.0, 3.0, 5.0), point3(0.0, 0.0, 0.0), point3(1.0, 1.0, 1.0)]
+    let fixed = [1u8, 0, 0]
+    let unknown = [0u8, 1, 0]
+    let system = [0.0f64; 6]
+    assert resize_axis(offsets, cols, delta, fixed, unknown, 2, mut system) == 1
+    assert system[..3].eq([0.0, 2.0, 2.0]) && system[3..].eq([0.0, 5.0, 1.0])
+    assert resize_axis(offsets, cols, delta, fixed, unknown[..0], 1, mut system) == 1
+    assert system[..3].eq([0.0, 3.0, 2.0]) && system[3..].eq([0.0, 3.0, 1.0])
+    let positions = test_points()
+    assert resize_apply(delta, fixed, [0.0f64, 2.0, 3.0], 0, mut positions[..3]) == 1
+    assert positions[0].x == 2.0 && positions[1].x == 3.0 && positions[2].x == 3.0
+    cols[0] = 3
+    assert resize_axis(offsets, cols, delta, fixed, unknown, 0, mut system) == 0
+    assert resize_apply(delta, fixed, system[3..], 3, mut positions[..3]) == 0
+}
+
+test "resize solves all axes with separate assembly and iteration boundaries" {
+    let offsets = [0u64, 0]
+    let delta = [point3(2.0, 0.0, -3.0)]
+    let points = [point3(1.0, 4.0, 8.0)]
+    let state = initial(0,0)
+    let axis = 0u32
+    let system = [0.0f64; 2]
+    let x = [-5.0f64]
+    let rp = [0.0f64; 2]
+    let z = [0.0f64]
+    for i in 0u32..3 {
+        assert axis == i && state.limit == 0 && state.index == 0
+        assert resize_smooth(mut state,mut axis,offsets,[],delta,[0],[],mut points,
+            mut system,mut x,mut rp,mut z) == ADVANCED
+        assert state.limit == 300 && state.index == 0 && x[0] == 0.0
+        if i != 1 {
+            assert resize_smooth(mut state,mut axis,offsets,[],delta,[0],[],mut points,
+                mut system,mut x,mut rp,mut z) == ADVANCED
+            assert state.index == 1
+        }
+        let status = resize_smooth(mut state,mut axis,offsets,[],delta,[0],[],mut points,
+            mut system,mut x,mut rp,mut z)
+        assert status == if i == 2 { CONVERGED } else { ADVANCED }
+    }
+    assert axis == 3 && points[0] == point3(3.0,4.0,5.0)
+    assert resize_smooth(mut state,mut axis,offsets,[],delta,[0],[],mut points,
+        mut system,mut x,mut rp,mut z) == INVALID_SYSTEM
+}
+
+test "resize face repair needs a confirming sweep and preserves pinned vertices" {
+    let initial = test_points()
+    let candidate = test_points()
+    let fixed = [1u8, 1, 0, 0, 0]
+    let faces = [tri(0, 1, 2)]
+    candidate[2].y = -0.5
+    let stats = ResizeStats { adjusted: 9, largest: 9.0 }
+    let before = candidate
+    assert resize_protect([],initial,faces,fixed,[],mut candidate,mut stats) == 5
+    assert candidate[2].y == -0.5
+    assert resize_protect([],initial,faces,fixed,before,mut candidate,mut stats) == 2
+    assert candidate[0] == initial[0] && candidate[1] == initial[1]
+    assert resize_protect([],initial,faces,fixed,before,mut candidate,mut stats) == 1
+    assert stats.adjusted == 1 && (stats.largest - 900.0).abs() < 1e-10
+    assert resize_stats(initial, candidate, mut stats) == 1
+    assert stats.adjusted == 1 && (stats.largest - 1600.0).abs() < 1e-10
+    fixed[2] = 1
+    candidate[2].y = -0.5
+    stats = ResizeStats { adjusted: 0, largest: 0.0 }
+    assert resize_protect([],initial,faces,fixed,[],mut candidate,mut stats) == 4
+    assert resize_protect([],initial,[tri(0,1,1)],fixed,[],mut candidate,mut stats) == 3
+    assert resize_protect([],initial,[tri(0,1,5)],fixed,[],mut candidate,mut stats) == 0
+}
+
+test "resize clean pages never ask for a snapshot and errors retain global face IDs" {
+    let rest = test_points()
+    let moved = rest
+    let fixed = [0u8; 5]
+    let faces = Vec.filled<Triangle>(1025, tri(0,1,2))
+    let state = ResizeStats { adjusted: 9, largest: 9.0 }
+    assert resize_protect([],rest,faces,fixed,[],mut moved,mut state) == 2
+    assert state.first == 1024 && state.sweep == 0
+    assert resize_protect([],rest,faces,fixed,[],mut moved,mut state) == 1
+    assert state.adjusted == 0 && state.largest == 0.0
+    faces[1024] = tri(0,1,1)
+    state = ResizeStats { adjusted: 0, largest: 0.0 }
+    assert resize_protect([],rest,faces,fixed,[],mut moved,mut state) == 2
+    assert resize_protect([],rest,faces,fixed,[],mut moved,mut state) == invalid_row(3,1024)
+    state.first = 1023
+    assert resize_protect([],rest,faces,fixed,[],mut moved,mut state) == 0
+    state.first = 0
+    moved[4].x = std.f64.INFINITY
+    assert resize_protect([],rest,[],fixed,[],mut moved,mut state) == 0
+}
+
+test "resize retries motion only after eighty complete sweeps and exhausts all widths" {
+    // The pinned edges exchange order, so their common soft point cannot
+    // simultaneously lie above the first and below the second edge.
+    let rest = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0),
+                point3(0.0,2.0,0.0),point3(1.0,2.0,0.0)]
+    let before = rest
+    before[3].y = -1.0
+    before[4].y = -1.0
+    let points = before
+    let fixed = [1u8,1,0,1,1]
+    let faces = [tri(0,1,2),tri(3,4,2)]
+    let state = ResizeStats { adjusted: 0, largest: 0.0 }
+    let expected = [0.028f64,0.056,0.112]
+    for width in 0u64..4 {
+        for pass in 0u64..80 {
+            assert state.sweep == pass && state.attempt == width
+            let code = resize_protect(rest,rest,faces,fixed,before,mut points,mut state)
+            if pass < 79 { assert code == 2 }
+            else if width == 3 { assert code == 7 }
+            else {
+                assert code == 6 && state.width == expected[width]
+                points = before
+            }
+        }
+    }
+}
+
+test "resize motion grid interpolates coincident seams across negative cell boundaries" {
+    let p = point3(-0.25, 0.5, 0.0)
+    let original = [p, p, p]
+    let proposal = [point3(-0.25, 1.5, 0.0), point3(-0.25, -0.5, 0.0), point3(-0.25, 9.0, 0.0)]
+    let fixed = [0u8, 0, 1]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let grid = [MotionSum { sum: panel_zero(), total: 0.0 }; 8]
+    let output = [p, p, p]
+    assert resize_motion(original, proposal, fixed, 0.0, mut sites, mut buckets, 0, mut grid, mut output[..0]) == 0
+    assert resize_motion(original, proposal, fixed, 1.0, mut sites, mut buckets, 0, mut grid, mut output) == 0
+    assert resize_motion(original, proposal, fixed, 1.0, mut sites, mut buckets, 0, mut grid, mut output[..0]) == 5
+    // Four corners on the zero-weight upper plane must not allocate IDs.
+    let high = 0x8000000000000000u64
+    assert sites[0].key == [high-1,high,high] && grid[0].total == 2.0 * 0.125
+    assert sites[1].key == [high,high,high] && grid[1].total == 2.0 * 0.375
+    assert resize_motion(original, proposal, fixed, 1.0, mut sites, mut buckets, 4, mut grid, mut output) == 5
+    assert output[0] == p && output[1] == p && output[2] == proposal[2]
+    grid[0].total = 0.0
+    assert resize_motion(original, proposal, fixed, 1.0, mut sites, mut buckets, 4, mut grid, mut output) == 0
+    grid[0].total = 0.25
+    buckets[0] = 9
+    assert resize_motion(original, proposal, fixed, 1.0, mut sites, mut buckets, 4, mut grid, mut output) == 0
+}
+
+test "resize repair resumes a shared lattice and polls both passes without publishing a partial gather" {
+    let n = 257u64
+    let p = point3(-0.25, 0.5, 0.0)
+    let rest = [p; 257]
+    let fixed = [1u8; 257]
+    let proposed = rest
+    proposed[0].y = 1.5
+    proposed[256].y = -0.5
+    let out = [panel_zero(); 257]
+    let state = ResizeStats { adjusted: 0, largest: 0.0, width: 1.0 }
+    let sites = Vec.filled<ExactSite>(2056, ExactSite { key: [0; 3], child: [0; 2] })
+    let grid = Vec.filled<MotionSum>(2056, MotionSum { sum: panel_zero(), total: 0.0 })
+    let buckets = Vec.filled<u32>(4096, 0)
+    // A fully rigid proposal needs no lattice, even with separate pages.
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..0],
+        mut buckets[..0], mut grid[..0], { _ => false }) == 1
+    assert out == proposed
+    fixed[0] = 0
+    fixed[256] = 0
+    state.width = 1.0
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..0],
+        mut buckets[..0], mut grid[..0], { _ => false }) == invalid_row(6, 2048)
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..2048],
+        mut buckets, mut grid[..2048], { page => page == 256 }) == 8
+    assert out == proposed
+    buckets = Vec.filled<u32>(4096, 0)
+    state.used = 0
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..2048],
+        mut buckets, mut grid[..2048], { page => page == n }) == 8
+    assert out == proposed
+    buckets = Vec.filled<u32>(4096, 0)
+    state.used = 0
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..2048],
+        mut buckets, mut grid[..2048], { _ => false }) == 1
+    assert out == rest && state.used == 0 && state.width == 0.0
+    // A dense first page forces growth before the last point. Resuming must
+    // neither forget nor duplicate the eight contributions from vertex zero.
+    for i in 0..256u64 {
+        rest[i] = point3(p.x, p.y, i.to_f64() * 2.0 + 0.5)
+        fixed[i] = 0
+        proposed[i] = rest[i]
+    }
+    rest[256] = rest[0]
+    proposed[0].y = 1.5
+    proposed[256] = rest[256]
+    proposed[256].y = -0.5
+    buckets = Vec.filled<u32>(4096, 0)
+    state.width = 1.0
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites[..2048],
+        mut buckets, mut grid[..2048], { _ => false }) == invalid_row(6, 2056)
+    assert state.used == 2048 && state.first == 256
+    assert repair_bind([], rest, [], fixed, proposed, mut out, mut state, mut sites,
+        mut buckets, mut grid, { _ => false }) == 1
+    assert out == rest && state.first == 0 && state.used == 0
+}
+
+test "resize repair checks global face errors and interruption while the proposal is private" {
+    let rest = test_points()
+    let moved = rest
+    let fixed = [0u8; 5]
+    let faces = Vec.filled<Triangle>(1025, tri(0,1,2))
+    let state = ResizeStats { adjusted: 0, largest: 0.0 }
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let grid = [MotionSum { sum: panel_zero(), total: 0.0 }]
+    let buckets = [0u32]
+    faces[1024] = tri(0,1,1)
+    assert repair_bind([], rest, faces, fixed, [], mut moved, mut state,
+        mut sites, mut buckets, mut grid, { page => page == 1024 }) == 8
+    assert state.first == 1024 && moved == rest
+    assert repair_bind([], rest, faces, fixed, [], mut moved, mut state,
+        mut sites, mut buckets, mut grid, { _ => false }) == invalid_row(3, 1024)
+    state.width = 0.05
+    state.first = 0
+    state.used = 2
+    assert repair_bind([], rest, faces, fixed, rest, mut moved, mut state,
+        mut sites, mut buckets, mut grid, { _ => false }) == 0
+}
+
+test "resize motion admits the full negative i64 limit and rejects an out-of-range floor" {
+    let bound = 9223372036854775808.0f64
+    let edge = point3(-bound,bound - 1024.0,0.0)
+    let above = point3(bound,0.0,0.0)
+    let below = point3(-bound - 2048.0,0.0,0.0)
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let buckets = [0u32]
+    let grid = [MotionSum { sum: panel_zero(), total: 0.0 }]
+    let proposal = point3(edge.x,edge.y,0.5)
+    let output = [panel_zero()]
+    assert resize_motion([edge],[proposal],[0],1.0,mut sites,mut buckets,0,mut grid,mut output[..0]) == 2
+    assert sites[0].key == [0,std.u64.MAX - 1023,0x8000000000000000]
+    assert resize_motion([edge],[proposal],[0],1.0,mut sites,mut buckets,1,mut grid,mut output) == 2
+    assert output[0] == proposal && grid[0].total == 1.0
+    for invalid in [above,below,point3(0.0,0.0,std.f64.NAN)] {
+        assert resize_motion([invalid],[proposal],[0],1.0,mut sites,mut buckets,1,mut grid,mut output[..0]) == 0
+        assert resize_motion([invalid],[proposal],[1],1.0,mut sites,mut buckets,1,mut grid,mut output) == 2
+        assert output[0] == proposal
+    }
+    let other = panel_zero()
+    assert resize_motion([other],[proposal],[0],1.0,mut sites,mut buckets,1,mut grid,mut output) == 0
+    assert resize_motion([other],[proposal],[0],1.0,mut sites,mut buckets,1,mut grid,mut output[..0]) == 0
+    assert resize_motion([edge],[proposal],[0],1.0,mut sites,mut buckets,2,mut grid,mut output) == 0
+    assert resize_motion([edge],[proposal],[0],1.0,mut sites,mut buckets,1,mut grid[..0],mut output) == 0
+    assert resize_motion([edge],[proposal],[],1.0,mut sites,mut buckets,1,mut grid,mut output) == 0
+    assert resize_motion([edge],[],[0],1.0,mut sites,mut buckets,1,mut grid,mut output) == 0
+}
+
+test "diagnosis records collapsed vertices but skips their nonfinite UVs" {
+    let points = test_points()
+    let faces = [tri(0, 1, 2), tri(0, 3, 4)]
+    let used = [0u8, 0, 0, 0, 0]
+    let result = [9u8, 9]
+    let corners = Vec.filled(360, 0u8)
+    std.bytes.store_u32_le_slice(mut corners, 208, std.f32.NAN.to_bits())
+    assert inspect_faces(points, faces, corners, 1, mut used, mut result) == 1
+    assert result[..].eq([2, 1]) && used[..].eq([1, 1, 1, 1, 1])
+    std.bytes.store_u32_le_slice(mut corners, 88, 1.0f32.to_bits())
+    std.bytes.store_u32_le_slice(mut corners, 152, 1.0f32.to_bits())
+    assert inspect_faces(points, faces, corners, 1, mut used, mut result) == 1
+    assert result[..].eq([0, 1])
+    assert inspect_faces(points, faces, corners, 0, mut used, mut result) == 1
+    assert result[..].eq([2, 1])
+    std.bytes.store_u32_le_slice(mut corners, 28, std.f32.INFINITY.to_bits())
+    assert inspect_faces(points, faces, corners, 1, mut used, mut result) == 0
+}
+
+priv fn winding(a: u32, b: u32, count: u8) -> WindingRow {
+    WindingRow { a, b, c: 0, count, same_a: 1, same_b: 1, same_c: 0 }
+}
+
+test "orientation minimizes reversals per island, keeps ties and rejects odd cycles" {
+    let rows = [winding(1, 2, 2), winding(0, 0, 1), winding(0, 0, 1), winding(4, 0, 1), winding(3, 0, 1)]
+    let seen = [0u8, 0, 0, 0, 0]
+    let queue = [0u32, 0, 0, 0, 0]
+    assert inspect_orient(rows, 0, 1, mut queue, mut seen, { _ => false }) == 1
+    assert seen[..].eq([2, 1, 1, 0, 0])
+    assert inspect_orient(rows, 1, 5, mut queue, mut seen, { _ => false }) == 1
+    assert seen[..].eq([2, 1, 1, 1, 2])
+    rows[1] = winding(0, 2, 2)
+    rows[2] = winding(0, 1, 2)
+    for state in mut seen { state = 0 }
+    assert inspect_orient(rows, 0, 5, mut queue, mut seen, { _ => false }) == 2
+    for state in mut seen { state = 0 }
+    rows[0] = winding(5, 0, 1)
+    assert inspect_orient(rows, 0, 5, mut queue, mut seen, { _ => false }) == 0
+}
+
+test "diagnosis counts islands and follows the last branch in sorted DFS order" {
+    let edges = Vec.new<InspectEdge>()
+    for j in 1..4u64 {
+        edges.push(InspectEdge { a: 0, b: j.to_u32(), directed_face: 1 })
+    }
+    // The closed edge joins 4 and 5 but never enters the open boundary.
+    for i in 0..2u64 { edges.push(InspectEdge { a: 4, b: 5, directed_face: 2 * i.to_u32() + 1 }) }
+    let graph = Vec.filled(7, Connectivity { parent: 0, members: 0, head: 0, boundary: 0, branch: 0 })
+    let links = Vec.filled(6, BoundaryLink { vertex: 0, next: 0 })
+    let stack = Vec.filled(7, 0u32)
+    assert inspect_components(edges, mut graph, mut links, mut stack, { _ => false }) == 1
+    assert graph[0].members == 4 && graph[0].boundary == 4 && graph[0].branch == 1
+    assert graph[4].members == 2 && graph[4].boundary == 0
+    assert graph[5].members == 0 && graph[6].members == 1
+    assert inspect_components(edges, mut graph, mut links[..4], mut stack, { _ => false }) == 0
+    assert inspect_components(edges, mut graph[..4], mut links, mut stack[..4], { _ => false }) == 0
+}
+
+test "project a whole resize page before mapping and mark open boundaries" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let t = [a, b, c]
+    let faces = [tri(0, 1, 2)]
+    let nodes = [BvhNode { low: a, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }]
+    let target = [a, scale3(b, 2.0), scale3(c, 2.0)]
+    let q = [point3(0.25, 0.25, 0.1), point3(-0.2, 0.0, 0.1)]
+    let group = [1u32, 0]
+    let hits = [empty_hit(), empty_hit()]
+    let delta = [a, b]
+    let missing = [1u8, 0]
+    assert resize_project(t, faces, [7u8], [0u64], nodes, t, target, q, group, 0,
+        mut hits, mut delta, mut missing) == 2
+    assert missing == [0, 1]
+    assert delta[0] == point3(0.25, 0.25, 0.0) && delta[1] == a
+    assert resize_project(t, faces, [7u8], [0u64], nodes, t, target, q, group[..1], 0,
+        mut hits, mut delta, mut missing) == 1
+    assert resize_project(t, faces, [7u8], [0u64], nodes, t, target, q, group, 0,
+        mut hits[..1], mut delta, mut missing) == 0
+    assert resize_project(t, faces, [7u8], [0u64], nodes, t, target, q, [3u32], 1,
+        mut hits, mut delta, mut missing) == 0
+    q[1].x = std.f64.NAN
+    assert resize_project(t, faces, [0u8], [0u64], nodes, t, [a,a,a], q, [0u32, 1], 0,
+        mut hits, mut delta, mut missing) == 0
+    assert resize_project(t, faces, [0u8], [0u64], nodes, t, [a,a,a], q, [0u32], 0,
+        mut hits, mut delta, mut missing) == 3
+}
+
+test "rigid transfer moves an entire island about its centroid" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let t = [a, b, c]
+    let nodes = [BvhNode { low: a, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }]
+    let target = [a, scale3(b, 2.0), scale3(c, 2.0)]
+    let q = [point3(-0.25, 0.25, 0.0), point3(0.75, 0.25, 0.0)]
+    let hits = [empty_hit()]
+    let delta = [a, a]
+    let missing = [0u8, 0]
+    assert resize_project(t, [tri(0,1,2)], [7u8], [0u64], nodes, t, target, q, [0u32,1], 1,
+        mut hits, mut delta, mut missing) == 2
+    assert missing == [0, 0]
+    for v in delta {
+        assert (v.x - 0.25).abs() < 1e-14 && (v.y - 0.25).abs() < 1e-14 && v.z == 0.0
+    }
+}
+
+test "resize islands reject mixed masks, repeats and partial groups and preserve failure order" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let t = [a, b, c]
+    let faces = [tri(0, 1, 2)]
+    let nodes = [BvhNode { low: a, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }]
+    let inside = point3(0.25, 0.25, 0.1)
+    let outside = point3(-0.2, 0.0, 0.1)
+    let q = [outside, inside, outside]
+    let hits = [empty_hit(),empty_hit(),empty_hit()]
+    let delta = [a; 3]
+    let missing = [2u8; 3]
+    let ids = [0x80000001u32, 2, 0x80000000]
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [0, 1, 0], mut hits,
+        mut delta, mut missing) { _ => false } == 0x100000005
+    missing = [2u8; 3]
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [1, 0, 1], mut hits,
+        mut delta, mut missing) { _ => false } == 0x200000007
+    missing = [2u8; 3]
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [1, 0, 0], mut hits,
+        mut delta, mut missing) { _ => false } == 0
+    missing = [2u8; 3]
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [1, 0, 1], mut hits,
+        mut delta, mut missing) { k => k == 1 } == 6
+    assert missing == [2, 0, 2]
+    for bad in [[1u32, 2, 0], [1u32, 1, 0x80000000], [1u32, 0, 0x80000003]] {
+        missing = [2u8; 3]
+        assert project_islands(t, faces, [7], [0], nodes, t, t, q, bad, [0, 0, 0], mut hits,
+            mut delta, mut missing) { _ => false } == 0
+    }
+    missing = [2u8; 3]
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [0, 0], mut hits,
+        mut delta, mut missing) { _ => false } == 0
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [0, 2, 0], mut hits,
+        mut delta, mut missing) { _ => false } == 0
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, [0, 0, 0], mut hits,
+        mut delta, mut missing) { _ => true } == 6
+}
+
+test "resize islands accept a late soft anchor and poll before its query" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let t = [a, b, c]
+    let faces = [tri(0, 1, 2)]
+    let nodes = [BvhNode { low: a, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }]
+    let q = Vec.filled(258, point3(-0.2, 0.0, 0.1))
+    q[256] = point3(0.25, 0.25, 0.1)
+    q[257] = q[256]
+    let hits = Vec.filled(256, empty_hit())
+    let delta = Vec.filled(258, b)
+    let missing = Vec.filled(258, 2u8)
+    let fixed = Vec.filled(258, 0u8)
+    let ids = Vec.filled(258, 0u32)
+    for i in 0..258u64 { ids[i] = i.to_u32() }
+    ids[256] |= 0x80000000
+    ids[257] |= 0x80000000
+    fixed[257] = 1
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, fixed, mut hits,
+        mut delta, mut missing) { k => k == 256 } == 6
+    assert missing[255] == 1 && delta[255] == a && delta[256] == b && missing[257] == 2
+    for v in mut missing { v = 2 }
+    assert project_islands(t, faces, [7], [0], nodes, t, t, q, ids, fixed, mut hits,
+        mut delta, mut missing) { _ => false } == 2
+    assert missing[255] == 1 && missing[256] == 0 && missing[257] == 0
+    assert delta[256] == a && delta[257] == a
+}
+
+test "smoothing keeps all assembly and PCG cancellation boundaries across axes" {
+    for cut in 0..9u64 {
+        let delta = [point3(2.0,0.0,-3.0)]
+        let points = [point3(1.0,4.0,8.0)]
+        let system = [0.0f64;2]
+        let x = [-5.0f64]
+        let rp = [0.0f64;2]
+        let z = [0.0f64]
+        let status = smooth_axes([0,0], [], delta, [0], [], mut points,
+            mut system, mut x, mut rp, mut z) { i => i == cut }
+        if cut < 8 { assert status == SOLVE_CANCELLED } else { assert status == CONVERGED }
+        assert points[0].x == (if cut < 3 { 1.0 } else { 3.0 })
+        assert points[0].y == 4.0
+        assert points[0].z == (if cut < 8 { 8.0 } else { 5.0 })
+    }
+}

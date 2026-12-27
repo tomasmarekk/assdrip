@@ -1,0 +1,179 @@
+namespace ad_core
+
+// FBX 7.4 absolute offsets, uncompressed little-endian arrays. Only the
+// small records and a table of bulk transfers live in this builder. Large
+// arrays stream from the accepted mesh at the indicated insertion points.
+@repr(C) @derive(Copy)
+pub struct FbxSpan {
+    pub at: u32
+    pub kind: u32
+    pub start: u32
+    pub count: u32
+}
+
+priv struct Fbx {
+    priv meta: std.bytes.Bytes
+    priv spans: Vec<FbxSpan>
+    priv bulk: u64
+}
+
+@derive(Copy)
+priv struct FbxBlock {
+    priv record: u64
+    priv properties: u64
+}
+
+priv fn fbx_begin(mut b: Fbx, name: str, properties: u32) -> FbxBlock {
+    let record = b.meta.len()
+    b.meta.push_u32_le(0)
+    b.meta.push_u32_le(properties)
+    b.meta.push_u32_le(0)
+    b.meta.push_byte(name.len().to_u8())
+    b.meta.push_str(name)
+    FbxBlock { record, properties: b.meta.len() }
+}
+
+priv fn fbx_patch(mut b: Fbx, offset: u64, value: u64) {
+    // The builder keeps counting in u64 so layout can report an oversized
+    // 7.4 file without narrowing a bad offset or returning partial output.
+    if value > 0xffffffff { return }
+    let dest = b.meta.slice_mut(offset, offset + 4)
+    std.bytes.store_u32_le_slice(mut dest, 0, value.to_u32())
+}
+
+priv fn fbx_fields(mut b: Fbx, h: FbxBlock) {
+    let length = b.meta.len() - h.properties
+    fbx_patch(mut b, h.record + 8, length)
+}
+
+priv fn fbx_close(mut b: Fbx, h: FbxBlock) {
+    let end = b.meta.len() + b.bulk
+    fbx_patch(mut b, h.record, end)
+}
+
+priv fn fbx_end(mut b: Fbx, h: FbxBlock) {
+    b.meta.push_bytes([0u8; 13])
+    fbx_close(mut b, h)
+}
+
+priv fn fbx_leaf(mut b: Fbx, h: FbxBlock) {
+    fbx_fields(mut b, h)
+    fbx_close(mut b, h)
+}
+
+priv fn fbx_int(mut b: Fbx, n: u32) {
+    b.meta.push_byte('I')
+    b.meta.push_u32_le(n)
+}
+
+priv fn fbx_long(mut b: Fbx, n: u64) {
+    b.meta.push_byte('L')
+    b.meta.push_u64_le(n)
+}
+
+priv fn fbx_double(mut b: Fbx, n: f64) {
+    b.meta.push_byte('D')
+    b.meta.push_u64_le(n.to_bits())
+}
+
+priv fn fbx_text(mut b: Fbx, value: str) {
+    b.meta.push_byte('S')
+    b.meta.push_u32_le(value.len().to_u32())
+    b.meta.push_str(value)
+}
+
+priv fn fbx_number(mut b: Fbx, key: str, number: u32) {
+    let h = fbx_begin(mut b, key, 1)
+    fbx_int(mut b, number)
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_label(mut b: Fbx, key: str, value: str) {
+    let h = fbx_begin(mut b, key, 1)
+    fbx_text(mut b, value)
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_id(mut b: Fbx, key: str, id: u64) {
+    let h = fbx_begin(mut b, key, 1)
+    fbx_long(mut b, id)
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_class(mut b: Fbx, label: str, class: str) {
+    b.meta.push_byte('S')
+    b.meta.push_u32_le((label.len() + class.len() + 2).to_u32())
+    b.meta.push_str(label)
+    b.meta.push_u16_le(256)
+    b.meta.push_str(class)
+}
+
+priv fn fbx_object(mut b: Fbx, name: str, id: u64, label: str, ty: str) -> FbxBlock {
+    let h = fbx_begin(mut b, name, 3)
+    fbx_long(mut b, id)
+    if name == "Deformer" && ty == "Cluster" {
+        fbx_class(mut b, label, "SubDeformer")
+    } else {
+        fbx_class(mut b, label, name)
+    }
+    fbx_text(mut b, ty)
+    fbx_fields(mut b, h)
+    h
+}
+
+priv fn fbx_property(mut b: Fbx, key: str, kind: str, attributes: [str; 2], count: u32) -> FbxBlock {
+    let h = fbx_begin(mut b, "P", 4 + count)
+    fbx_text(mut b, key)
+    fbx_text(mut b, kind)
+    for text in attributes { fbx_text(mut b, text) }
+    h
+}
+
+priv fn fbx_vector(mut b: Fbx, key: str, kind: str, v: [f64; 3]) {
+    let h = fbx_property(mut b, key, kind, ["", "A"], 3)
+    for x in v { fbx_double(mut b, x) }
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_array(mut b: Fbx, key: str, count: u32, width: u32) -> FbxBlock {
+    let h = fbx_begin(mut b, key, 1)
+    b.meta.push_byte(if width == 8 { 'd' } else { 'i' })
+    b.meta.push_u32_le(count)
+    b.meta.push_u32_le(0)
+    b.meta.push_u32_le(count * width)
+    h
+}
+
+priv fn fbx_matrix(mut b: Fbx, key: str, values: [f64; 16]) {
+    let h = fbx_array(mut b, key, 16, 8)
+    for x in values { b.meta.push_u64_le(x.to_bits()) }
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_wide(kind: u32) -> bool {
+    kind == 1 || kind == 5 || (kind >= 7 && kind <= 10) || kind == 13
+}
+
+priv fn fbx_span(mut b: Fbx, key: str, kind: u32, start: u32, count: u32) {
+    let width = if fbx_wide(kind) { 8u32 } else { 4u32 }
+    let h = fbx_array(mut b, key, count, width)
+    let bytes = (count * width).to_u64()
+    fbx_patch(mut b, h.record + 8, 13 + bytes)
+    if count > 0 {
+        b.spans.push(FbxSpan { at: b.meta.len().to_u32(), kind, start, count })
+        b.bulk += bytes
+    }
+    fbx_close(mut b, h)
+}
+
+priv fn fbx_footer(mut b: Fbx) {
+    b.meta.push_bytes([0u8; 13])
+    b.meta.push_bytes([0xfau8, 0xbc, 0xab, 0x09, 0xd0, 0xc8, 0xd4, 0x66,
+                       0xb1, 0x76, 0xfb, 0x83, 0x1c, 0xf7, 0x26, 0x7e])
+    while (b.meta.len() + b.bulk) % 16 != 0 { b.meta.push_byte(0) }
+    b.meta.push_u32_le(0)
+    b.meta.push_u32_le(7400)
+    b.meta.push_bytes([0u8; 120])
+    b.meta.push_bytes([0xf8u8, 0x5a, 0x8c, 0x6a, 0xde, 0xf5, 0xd9, 0x7e,
+                       0xec, 0xe9, 0x0c, 0xe3, 0x75, 0x8f, 0x29, 0x0b])
+}

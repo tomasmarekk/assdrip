@@ -1,0 +1,125 @@
+namespace ad_core
+
+test "obj polygon preserves source corner order and the first ear" {
+    let points = [
+        point3(0.0, 0.0, 0.0),
+        point3(2.0, 0.0, 0.0),
+        point3(2.0, 2.0, 0.0),
+        point3(1.0, 1.0, 0.0),
+        point3(0.0, 2.0, 0.0),
+    ]
+    let corners: [u32; 15] = [0, 1, 0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5, 0]
+    let work = Vec.new<ObjPoint>()
+    let out: [u32; 9] = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+    assert obj_polygon(points, corners, mut out, mut work) == 1
+    let expected: [u32; 9] = [1, 2, 3, 0, 1, 3, 0, 3, 4]
+    for i in 0..9u64 { assert out[i] == expected[i] }
+}
+
+test "obj polygon rejects bad corner IDs nonplanarity and crossings" {
+    let points = [
+        point3(0.0, 0.0, 0.0),
+        point3(3.0, 0.0, 0.0),
+        point3(2.0, 2.0, 0.0),
+        point3(0.0, 2.0, 0.0),
+    ]
+    let work = Vec.new<ObjPoint>()
+    let out: [u32; 6] = [0, 0, 0, 0, 0, 0]
+    let ids: [u32; 12] = [0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0]
+    assert obj_polygon(points, ids, mut out, mut work) == 1
+    assert out[0] == 3 && out[1] == 0 && out[2] == 1
+    assert out[3] == 1 && out[4] == 2 && out[5] == 3
+    points[3].z = 0.2
+    assert obj_polygon(points, ids, mut out, mut work) == 3
+    points[3].z = 0.0
+    ids[6] = 3
+    ids[9] = 2
+    assert obj_polygon(points, ids, mut out, mut work) == 4
+    ids[9] = 4
+    assert obj_polygon(points, ids, mut out, mut work) == 0
+    assert obj_polygon(points, ids, mut out[0..3], mut work) == 0
+}
+
+test "face runs retain split attributes and global provenance across mixed polygons" {
+    let points = [
+        point3(0.0, 0.0, 0.0),
+        point3(1.0, 0.0, 0.0),
+        point3(1.0, 1.0, 0.0),
+        point3(0.0, 1.0, 0.0),
+    ]
+    let uv = [0.0f32, 0.75, 0.5, 0.25]
+    let n = [0.0f32, 1.0, 0.0]
+    let rows = [blank_record(); 2]
+    rows[0].kind = OBJ_FACE
+    rows[0].start = 1
+    rows[0].end = 5
+    rows[1].kind = OBJ_FACE
+    rows[1].start = 5
+    rows[1].end = 8
+    let ids = [
+        0u32, 0, 0, 0, 0, 0, 1, 0, 0, 2, 0, 0, 3, 0, 0,
+        0, 1, OBJ_MISSING, 1, OBJ_MISSING, 0, 2, 1, 0,
+    ]
+    let span = ObjSpan { polygon: 7, corner: 101, slot: 2, written: 0, missing_uv: 0,
+        base: 9, part: 7, label: 1, marked: 0 }
+    let marks = [0u32; 27]
+    let faces = [tri(0,0,0); 3]
+    let corners = [basis_corner(); 9]
+    let source = [Provenance { polygon: 0, corners: [0; 3] }; 3]
+    assert obj_faces(points, uv, n, rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 1
+    assert span.written == 3 && span.corner == 108 && span.polygon == 9 && span.missing_uv == 1
+    assert faces[0].a == 3 && faces[1].b == 2 && faces[2].slot == 2
+    assert source[0].polygon == 7 && source[0].corners == [104, 101, 102]
+    assert source[1].corners == [102, 103, 104]
+    assert source[2].polygon == 8 && source[2].corners == [105, 106, 107]
+    assert corners[1].uv[1] == 0.25 && corners[6].uv[1] == 0.75
+    assert corners[6].frame[1] == 0.0 && corners[7].frame[1] == 1.0 && corners[7].uv[1] == 0.0
+    assert corners[0].frame[6] == 1.0 && corners[8].frame[3] == 0.0
+    assert corners[6].frame[2] == 1.0 && span.marked == 1
+    assert marks[..3].eq([33u32, 1, 7])
+    assert obj_faces(points, uv, n, rows, ids, mut span, mut faces[..1],
+        mut corners[..3], mut source[..1], mut marks[..9]) == 7
+    assert span.written == 1
+    rows[1].end = 7
+    assert obj_faces(points, uv, n, rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 6
+    assert span.written == 2
+    rows[1].end = 8
+    ids[16] = 2
+    assert obj_faces(points, uv, n, rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 8
+    assert span.written == 2
+    span.corner = 0xfffffffe
+    assert obj_faces(points, uv, n, rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 0
+    assert span.written == 0
+}
+
+test "OBJ checks mark capacity and reports the first failing polygon before a short row" {
+    let points = [
+        point3(0.0, 0.0, 0.0),
+        point3(1.0, 0.0, 0.0),
+        point3(0.0, 1.0, 0.0),
+    ]
+    let rows = [blank_record(); 2]
+    rows[0].kind = OBJ_FACE
+    rows[0].end = 3
+    rows[1].kind = OBJ_FACE
+    rows[1].start = 3
+    rows[1].end = 4
+    let ids = [OBJ_MISSING; 12]
+    ids[0] = 0
+    ids[3] = 0
+    ids[6] = 2
+    let span = ObjSpan { polygon: 17, corner: 54, slot: 1, written: 0, missing_uv: 0,
+        base: 18, part: 13, label: 0, marked: 0 }
+    let marks = [0u32; 9]
+    let faces = [tri(0,0,0)]
+    let corners = [basis_corner(); 3]
+    let source = [Provenance { polygon: 0, corners: [0; 3] }]
+    assert obj_faces(points, [], [], rows, ids, mut span, mut faces, mut corners, mut source, mut marks[..8]) == 0
+    assert span.marked == 0
+    assert obj_faces(points, [], [], rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 9
+    assert span.polygon == 17 && span.written == 0
+    ids[3] = 1
+    assert obj_faces(points, [], [], rows, ids, mut span, mut faces, mut corners, mut source, mut marks) == 6
+    assert span.polygon == 18 && span.written == 1 && span.marked == 3
+    assert marks == [54,0,13, 55,0,13, 56,0,13]
+}

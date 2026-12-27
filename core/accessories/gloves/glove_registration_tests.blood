@@ -1,0 +1,74 @@
+namespace ad_core
+
+priv fn pending_glove() -> GloveRegistration {
+    let v = panel_zero()
+    GloveRegistration {
+        root: v, length: 1.0, middle: v, span: 1.0, pivot: v, count: 0,
+        frame: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        rotation: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        anchors: [GloveAnchor { point: v, shift: v }; 27],
+    }
+}
+
+test "glove registration requires a wrist and all four fingertip reaches" {
+    let fit = pending_glove()
+    let row = empty_glove_row()
+    row.along = head_axis(1)
+    row.across = head_axis(0)
+    let heights = [0.14f64, 0.22, 0.30, 0.26]
+    let joints = [panel_zero(); 12]
+    let samples: Vec<Position> = [point3(0.0, -0.69, 0.0)]
+    let body: Vec<Position> = []
+    for i in 0..4u64 {
+        let x = -0.15 + i.to_f64() * 0.10
+        let base = point3(x, 0.01, 0.0)
+        let tip = point3(x, 0.01 + heights[i], 0.0)
+        row.digits[i] = GloveFinger { base, tip, height: heights[i] }
+        samples.push(tip)
+        samples.push(point3(x, -0.39, -0.05))
+        samples.push(point3(x, -0.39, 0.05))
+        for j in 0..3u64 { joints[3 * i + j] = point3(x, -0.4 - 0.3 * j.to_f64(), 0.0) }
+        body.push(point3(x, -1.10, 0.0))
+    }
+    assert glove_register(samples, row, body, joints, mut fit) == 2
+    assert fit.count == 12 && (fit.pivot.y + 0.39).abs() < 1e-14
+    assert dot3(cross3(fit.rotation.x, fit.rotation.y), fit.rotation.z) > 0.0
+    assert glove_register(samples, row, body[..3], joints, mut fit) == 1 && fit.count == 0
+    assert glove_register(samples[..4], row, body, joints, mut fit) == 1
+    assert glove_register(samples, row, body, joints[..11], mut fit) == 0
+    joints[10] = joints[11]
+    assert glove_register(samples, row, body, joints, mut fit) == 1
+}
+
+test "glove registration ignores thumb depth but falls back outside the centre" {
+    let slices = [empty_palm_slice(); 5]
+    for i in 0..8u64 {
+        let z = if i == 7 { 0.33f64 } else { 0.05f64 }
+        let x = if i == 7 { 0.35f64 } else { -0.20f64 }
+        palm_slice(mut slices, point3(x, 0.0, z))
+        palm_slice(mut slices, point3(0.10, -0.24, z))
+    }
+    let .Some(a) = palm_mid(slices[2], 0.0) else { assert false; return }
+    let .Some(b) = palm_mid(slices[3], -0.24) else { assert false; return }
+    assert a.z == 0.05 && (b.z - 0.19).abs() < 1e-14
+    assert palm_mid(slices[0], 0.45).is_none()
+}
+
+@tag("native")
+test "glove registration orients only the selected hand and rejects stale anchors" {
+    let fit = pending_glove()
+    fit.count = 12
+    let points = [point3(-0.15, 0.01, 0.5), point3(0.24, 0.07, 0.5)]
+    let rigid = [panel_zero(); 2]
+    assert provide { DressMath } { glove_orient(fit, [1u8, 0], 1, mut points, mut rigid) } == 1
+    assert points[0].z == 0.65 && rigid[0].z == 0.5
+    assert points[1].z == 0.5 && rigid[1].z == 0.0
+    assert provide { DressMath } { glove_orient(fit, [1u8, 0], 0, mut points, mut rigid) } == 1
+    assert points[1].z == 0.65 && rigid[1].z == 0.5
+    assert points[0].z == 0.65 && rigid[0].z == 0.5
+    assert provide { DressMath } { glove_orient(fit, [1u8], 1, mut points, mut rigid) } == 0
+    assert provide { DressMath } { glove_orient(fit, [1u8, 2], 1, mut points, mut rigid) } == 0
+    assert provide { DressMath } { glove_orient(fit, [1u8, 0], 2, mut points, mut rigid) } == 0
+    fit.count = 28
+    assert provide { DressMath } { glove_orient(fit, [1u8, 1], 1, mut points, mut rigid) } == 0
+}

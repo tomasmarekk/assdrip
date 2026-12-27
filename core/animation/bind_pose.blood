@@ -1,0 +1,241 @@
+namespace ad_core
+
+// The fitting pose has five groups: stationary, left upper/lower, right
+// upper/lower. Group zero participates in the forward pose only.
+priv fn arm_transform(palette: [f64], group: u64, p: Position) -> Position {
+    let m = palette[16 * group..16 * group + 16]
+    let axes = [joint_column(m, 0), joint_column(m, 4), joint_column(m, 8)]
+    add3(columns3(axes, p), joint_column(m, 12))
+}
+
+// The first matching name wins even on old profiles with duplicate
+// bone names. Inherit from earlier parents only. Hands are landmarks,
+// not extra skin groups. The parent array becomes the group map.
+priv fn arm_groups(
+    names: [u8], ends: [u32], rest: [Position], mut groups: [u64], mut joints: [Position],
+) -> bool {
+    if ends.len() != rest.len() + 1 || groups.len() != rest.len() || joints.len() != 6 ||
+        !proof_table(names, ends) { return false }
+    let found = 0u32
+    for i in 0..rest.len() {
+        let parent = groups[i]
+        if parent != NO_PARENT && parent >= i { return false }
+        let group = if parent == NO_PARENT { 0u64 } else { groups[parent] }
+        let name = offset_field(names, ends, i)
+        let slot = 0u64
+        for key in ["upperarm_l", "lowerarm_l", "hand_l", "upperarm_r", "lowerarm_r", "hand_r"] {
+            let bit = 1u32 << slot.to_u32()
+            if found & bit == 0 && ascii_extension(name, key) {
+                joints[slot] = rest[i]
+                found |= bit
+                if slot % 3 != 2 { group = 1 + slot - slot / 3 }
+                break
+            }
+            slot += 1
+        }
+        groups[i] = group
+    }
+    found == 63
+}
+
+priv fn arm_rotate(q: [f64; 4], pivot: Position) -> Position {
+    let v = point3(q[0], q[1], q[2])
+    let a = scale3(pivot, q[3] * q[3] - dot3(v, v))
+    let b = scale3(v, dot3(pivot, v) * 2.0)
+    add3(add3(a, b), scale3(cross3(v, pivot), q[3] * 2.0))
+}
+
+// Shoulder rotation moves the elbow. Forearm rotation is absolute,
+// about the displaced elbow, rather than relative to the upper arm.
+// Return 2 for an identity palette so no body or field needs staging.
+priv fn arm_palette(joints: [Position], pose: [f64], mut palette: [f64]) -> u32 {
+    if joints.len() != 6 || pose.len() != 16 || palette.len() != 80 { return 0 }
+    let identity = joint_matrix([0.0, 0.0, 0.0, 1.0])
+    for i in 0..16u64 { palette[i] = identity[i] }
+    let changed = false
+    for i in 0..4u64 {
+        let at = i * 4
+        let q = [pose[at], pose[at + 1], pose[at + 2], pose[at + 3]]
+        let length = dot4(q, q)
+        if !length.is_finite() || (length - 1.0).abs() > 1e-5 || q[3].abs() < 0.5 { return 3 }
+        let pivot = joints[i + i / 2]
+        let target = if i % 2 == 0 { pivot } else { arm_transform(palette, i, pivot) }
+        let unit = unit_quat(q)
+        let shift = sub3(target, arm_rotate(unit, pivot))
+        let m = joint_matrix(unit)
+        m[12] = shift.x
+        m[13] = shift.y
+        m[14] = shift.z
+        for j in 0..16u64 {
+            palette[(i + 1) * 16 + j] = m[j]
+            if m[j] != identity[j] { changed = true }
+        }
+    }
+    if changed { 1 } else { 2 }
+}
+
+@repr(C)
+pub struct ArmFrame {
+    pub joints: [Position; 6]
+    pub palette: [f64; 80]
+    pub pitch: f64 = 0.0
+}
+
+@export("ad_bind_pose")
+pub fn fitting_pose(
+    mut frame: ArmFrame, mut groups: [u64], names: [u8], ends: [u32],
+    rest: [Position], pose: [f64], offsets: [u32], skin: [Influence],
+    mut points: [Position], mut weights: [f64], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    if offsets.len() == 0 {
+        if points.len() != 0 || skin.len() != 0 || weights.len() != 0 ||
+            !arm_groups(names, ends, rest, mut groups, mut frame.joints) { return 0 }
+        frame.pitch = 0.042
+        if pose.len() == 0 { return 2 }
+        return arm_palette(frame.joints, pose, mut frame.palette)
+    }
+    if names.len() != 0 || ends.len() != 0 || rest.len() != 0 || pose.len() != 0 { return 0 }
+    if offsets.len() <= points.len() || weights.len() % 5 != 0 ||
+        weights.len() / 5 != points.len() { return 0 }
+    let first = 0u64
+    while first < points.len() {
+        if stopped(stop) { return 0 }
+        let end = std.num.min(first + 1024, points.len())
+        let start = first
+        if arm_page(frame.palette, groups, offsets, skin, mut first,
+            mut points[start..end], mut weights[start*5..end*5]) != 1 { return 0 }
+    }
+    1
+}
+
+// Publish the row cursor only after every influence in the page was valid.
+priv fn arm_page(
+    palette: [f64], groups: [u64], offsets: [u32], skin: [Influence], mut next: u64,
+    mut points: [Position], mut weights: [f64],
+) -> u32 {
+    let start = next
+    if start >= offsets.len() || points.len() >= offsets.len() - start { return 0 }
+    let end = start + points.len()
+    if bind_pose(palette, groups, offsets[start..end + 1], skin, mut points, mut weights) != 1 {
+        return 0
+    }
+    next = end
+    1
+}
+
+priv fn bind_pose(
+    palette: [f64], groups: [u64], offsets: [u32], skin: [Influence],
+    mut points: [Position], mut weights: [f64],
+) -> u32 {
+    if palette.len() != 80 || points.len() > 1024 || offsets.len() != points.len() + 1 ||
+        weights.len() != points.len() * 5 { return 0 }
+    for i in 0..points.len() {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > skin.len() { return 0 }
+        let row = [0.0f64; 5]
+        for link in skin[start..end] {
+            let bone = link.bone.to_u64()
+            if bone >= groups.len() || groups[bone] >= 5 || !link.weight.is_finite() { return 0 }
+            row[groups[bone]] += link.weight.to_f64()
+        }
+        let p = panel_zero()
+        for j in 0..5u64 {
+            weights[5 * i + j] = row[j]
+            p = add3(p, scale3(arm_transform(palette, j, points[i]), row[j]))
+        }
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    1
+}
+
+/// Interpolate joint influences on the closest triangle, never the
+/// displacements. Both sides of an open seam see the same motion field.
+@export("ad_bind_sample")
+pub fn arm_field(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    weights: [f64], sites: [ExactSite], pitch: f64, mut samples: [f64],
+) -> u32 {
+    if !(pitch > 0.0) || !pitch.is_finite() || sites.len() > 128 || samples.len() != sites.len() * 5 ||
+        weights.len() % 5 != 0 || weights.len() / 5 != body.len() { return 0 }
+    let hits = selection_hits()
+    let positions = [panel_zero(); 16]
+    let start = 0u64
+    while start < sites.len() {
+        let end = std.num.min(start + hits.len(), sites.len())
+        let n = end - start
+        for i in 0..n {
+            let .Some(p) = lattice_position(sites[start+i], pitch) else { return 0 }
+            positions[i] = p
+        }
+        if query_surface(body, faces, flags, order, nodes, positions[..n], 1, mut hits[..n]) != 1 ||
+            !contour_hits_ok(hits[..n]) ||
+            bind_sample(faces, weights, hits[..n], mut samples[5*start..5*end]) != 1 { return 0 }
+        start = end
+    }
+    1
+}
+
+priv fn bind_sample(
+    faces: [Triangle], weights: [f64], hits: [SurfaceHit], mut samples: [f64],
+) -> u32 {
+    if weights.len() % 5 != 0 || samples.len() % 5 != 0 || samples.len() / 5 != hits.len() { return 0 }
+    let count = weights.len() / 5
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if hit.face >= faces.len() || !finite3(hit.bary) { return 0 }
+        let f = faces[hit.face]
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= count || b >= count || c >= count { return 0 }
+        for j in 0..5u64 {
+            samples[5 * i + j] = weights[5 * a + j] * hit.bary.x + weights[5 * b + j] * hit.bary.y +
+                weights[5 * c + j] * hit.bary.z
+        }
+    }
+    1
+}
+
+@export("ad_bind_restore")
+pub fn restore_pose(
+    inverse: [f64], samples: [f64], nodes: [LatticeNode], mut points: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    if nodes.len() % 8 != 0 || nodes.len() / 8 != points.len() { return 0 }
+    let first = 0u64
+    while first < points.len() {
+        if stopped(stop) { return 0 }
+        let end = std.num.min(first + 1024, points.len())
+        if bind_restore(inverse, samples, nodes[first*8..end*8], mut points[first..end]) != 1 { return 0 }
+        first = end
+    }
+    1
+}
+
+priv fn bind_restore(
+    inverse: [f64], samples: [f64], nodes: [LatticeNode], mut points: [Position],
+) -> u32 {
+    if inverse.len() != 80 || samples.len() % 5 != 0 || nodes.len() % 8 != 0 ||
+        nodes.len() / 8 != points.len() { return 0 }
+    for i in 0..points.len() {
+        let p = points[i]
+        let delta = panel_zero()
+        for group in 1..5u64 {
+            let weight = 0.0f64
+            for node in lattice_row(nodes, i) {
+                if node.id >= samples.len() / 5 { return 0 }
+                weight += samples[node.id * 5 + group] * node.weight
+            }
+            if !weight.is_finite() { return 0 }
+            if weight > 0.0 {
+                let d = sub3(arm_transform(inverse, group, p), p)
+                delta = add3(delta, scale3(d, weight))
+            }
+        }
+        let restored = add3(p, delta)
+        if !finite3(restored) { return 0 }
+        points[i] = restored
+    }
+    1
+}

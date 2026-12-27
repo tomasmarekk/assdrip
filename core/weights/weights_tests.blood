@@ -1,0 +1,328 @@
+namespace ad_core
+
+priv fn mass(bone: u32, value: f64) -> Weight { Weight { bone, value } }
+priv fn inf(bone: u32, weight: f32) -> Influence { Influence { bone, weight } }
+priv fn span(vertex: u64, end: u64) -> EditRow { EditRow { vertex, end } }
+priv fn locked(vertex: u64, bone: u32, weight: f32) -> Lock { Lock { vertex, bone, weight } }
+
+test "weight locks reject duplicates, invalid IDs and bad sums even out of order" {
+    let rows = [locked(1, 0, 0.75), locked(0, 2, 0.9), locked(0, 0, 0.1)]
+    assert weight_locks(mut rows, 2, 3) == 1
+    assert rows[0].bone == 0 && rows[1].bone == 2 && rows[2].vertex == 1
+    for bad in [locked(0, 0, 0.1), locked(0, 1, 0.91), locked(2, 0, 0.5),
+        locked(1, 3, 0.5), locked(1, 0, 0.0), locked(1, 0, std.f32.NAN)] {
+        let invalid = [locked(0, 0, 0.1), bad]
+        assert weight_locks(mut invalid, 2, 3) == 0
+    }
+}
+
+test "document locks form compact paint rows in the exact order of the validated map" {
+    let source = [locked(7, 1, 0.3), locked(0, 3, 0.7), locked(0, 0, 0.1)]
+    let target = LockTarget { vertices: 8, bones: 4 }
+    let rows = [span(99, 99); 3]
+    let pins = [mass(99, 0.0); 3]
+    assert prepare_locks(mut source, target, [], [], mut rows, mut pins) == 3
+    assert rows[0].vertex == 0 && rows[0].end == 2 && rows[1].vertex == 7 && rows[1].end == 3
+    assert rows[2].vertex == 99
+    for i in 0..3u64 {
+        assert pins[i].bone == source[i].bone && pins[i].value == source[i].weight.to_f64()
+    }
+    assert prepare_locks(mut source, target, [], [], mut rows[..1], mut pins) == 0
+    assert prepare_locks(mut source, target, [], [], mut rows, mut pins[..2]) == 0
+    assert prepare_locks(mut source, target, [], [], mut rows[..0], mut pins[..0]) == 1
+    assert prepare_locks(mut source[..0], LockTarget { vertices: 0, bones: 0 }, [], [], mut rows[..0], mut pins[..0]) == 1
+    source[1] = source[0]
+    assert prepare_locks(mut source, target, [], [], mut rows, mut pins) == 0
+    assert prepare_locks(mut source, target, [], [], mut rows[..0], mut pins[..0]) == 0
+}
+
+test "reopening checks locks before frozen vertices and labelled checkpoint faces" {
+    let locks = [locked(0, 1, 0.25), locked(0, 0, 0.75)]
+    let rows = [span(99, 99); 2]
+    let pins = [mass(99, 0.0); 2]
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 1 }]
+    let target = LockTarget { vertices: 3, bones: 2, frozen: 1, last: 2, saved: 1, working: 3 }
+    let saved = faces
+    assert prepare_locks(mut locks, target, faces, saved, mut rows[..0], mut pins[..0]) == 1
+    saved[0].slot = 0
+    assert prepare_locks(mut locks, target, faces, saved, mut rows, mut pins) == std.u64.MAX
+    assert rows[0].vertex == 99 && pins[0].bone == 99
+    target.last = std.u64.MAX
+    locks[0].weight = 1.0
+    assert prepare_locks(mut locks, target, faces, saved, mut rows, mut pins) == 0
+    locks[0].weight = 0.75
+    assert prepare_locks(mut locks, target, faces, faces, mut rows, mut pins) == std.u64.MAX
+    target.frozen = 0
+    assert prepare_locks(mut locks, target, faces, [], mut rows, mut pins) == std.u64.MAX
+    target.working = 2
+    assert prepare_locks(mut locks, target, faces, faces, mut rows, mut pins) == std.u64.MAX
+    target.saved = 0
+    assert prepare_locks(mut locks, target, faces, [], mut rows, mut pins) == 0
+    target.working = 0
+    assert prepare_locks(mut locks, target, faces, [], mut rows, mut pins) == 2
+    target.frozen = 2
+    assert prepare_locks(mut locks, target, faces, [], mut rows, mut pins) == 0
+}
+
+test "weight budget ties use bone order and reserve exact locked fractions" {
+    let source = [mass(0, 0.4), mass(1, 0.2), mass(2, 0.4)]
+    let pins = [mass(1, 0.75)]
+    let out = [inf(0, 0.0), inf(0, 0.0)]
+    let offsets: [u32; 2] = [0, 0]
+    let losses = [0.0f64]
+    let state = [0u8]
+    assert weight_reduce([BoundaryRow { start: 0, end: 3 }], mut state, 3, mut source, pins, 2, 0,
+        mut out, mut offsets, mut losses) == 1
+    assert out[0].bone == 0 && out[0].weight == 0.25
+    assert out[1].bone == 1 && out[1].weight == 0.75
+    assert losses[0] == 0.125 && offsets[1] == 2
+    let empty: Vec<Weight> = []
+    let (missing, _) = budget(mut empty, pins, 1, false, mut out)
+    assert missing == 0
+    let (full, _) = budget(mut empty, [mass(8, 1.0)], 1, false, mut out)
+    assert full == 1 && out[0].bone == 8 && out[0].weight == 1.0
+}
+
+test "taper uses the first discarded weight and never hides the original loss" {
+    for sign in [-1.0f64, 1.0f64] {
+        let row = [mass(0, 0.55), mass(1, 0.2), mass(2, 0.15),
+            mass(3, 0.05 + sign * 1e-6), mass(4, 0.05 - sign * 1e-6)]
+        let all: Vec<Weight> = []
+        for _ in 0..2 {
+            for w in row { all.push(w) }
+        }
+        let out: Vec<Influence> = []
+        for _ in 0..8 { out.push(inf(0, 0.0)) }
+        let offsets: [u32; 3] = [0, 0, 0]
+        let losses = [0.0f64; 2]
+        let rows = [BoundaryRow { start: 0, end: 5 }, BoundaryRow { start: 5, end: 10 }]
+        let state = [2u8, 1]
+        assert weight_reduce(rows, mut state, 10, mut all, [], 4, 1, mut out, mut offsets, mut losses) == 1
+        assert offsets[1] == 4 && offsets[2] == 8 && losses[0] == losses[1]
+        assert state == [2u8 | TRANSFER_LOSS, 1 | TRANSFER_LOSS]
+        assert out[3].bone == out[7].bone && out[3].weight > 0.05 && out[7].weight < 1e-5
+    }
+}
+
+test "weight budget rejects overflow and handles fully pinned taper without indexing an empty tail" {
+    let out = [inf(0, 0.0), inf(0, 0.0), inf(0, 0.0), inf(0, 0.0)]
+    let huge = [mass(0, 1e308), mass(1, 1e308)]
+    let (invalid, _) = budget(mut huge, [], 4, false, mut out)
+    assert invalid == 0
+    let pins = [mass(5, 0.25), mass(6, 0.25), mass(7, 0.25), mass(8, 0.25)]
+    let free = [mass(0, 0.5), mass(1, 0.2), mass(2, 0.15), mass(3, 0.1), mass(4, 0.05)]
+    let (n, loss) = budget(mut free, pins, 4, true, mut out)
+    assert n == 4 && loss == 0.0 && out[0].bone == 5 && out[3].bone == 8
+}
+
+test "paint preserves untouched rows and the exact locked part of the brush" {
+    let input = [inf(0, 0.5), inf(1, 0.5), inf(0, 1.0)]
+    let rows: [u32; 3] = [0, 2, 3]
+    let result: [u32; 3] = [0, 0, 0]
+    let out = [inf(0, 0.0), inf(0, 0.0), inf(0, 0.0), inf(0, 0.0)]
+    let locks = [span(0, 1), span(1, 2)]
+    let pins = [mass(0, 0.75), mass(1, 1.0)]
+    assert weight_paint(3, 3, rows, input, locks, pins, [span(0, 2)],
+        [mass(0, 0.0), mass(2, 0.1)], mut result, mut out) == 1
+    assert result[1] == 3 && result[2] == 4
+    assert out[0].weight == 0.75 && out[1].weight == 0.15 && out[2].weight == 0.1
+    assert out[3].bone == 0 && out[3].weight == 1.0
+    assert weight_paint(3, 3, rows, input, locks, pins, [], [], mut result, mut out) == 1
+    assert result[1] == 2 && result[2] == 3
+    assert out[0].weight == 0.75 && out[1].weight == 0.25 && out[2].bone == 1
+    assert weight_paint(3, 2, rows, input, [], [], [span(1, 1)],
+        [mass(0, 0.0)], mut result, mut out) == 0
+}
+
+test "paint rejects bad CSR, out-of-range edits and missing output capacity" {
+    let input = [inf(0, 1.0)]
+    let result: [u32; 2] = [0, 0]
+    let out = [inf(0, 0.0)]
+    assert weight_paint(2, 2, [1, 0], input, [], [], [], [], mut result, mut out) == 0
+    assert weight_paint(2, 2, [0, 1], input, [span(1, 0)], [], [], [], mut result, mut out) == 0
+    assert weight_paint(2, 2, [0, 1], input, [], [], [span(0, 1)],
+        [mass(1, 0.5)], mut result, mut out) == 0
+    assert weight_paint(2, 2, [0, 1], input, [], [], [span(0, 1)],
+        [mass(2, 1.0)], mut result, mut out) == 0
+}
+
+test "paint never publishes a corrupt pinned row with a misleading sum of one" {
+    let result: [u32; 2] = [0, 0]
+    let out = [inf(0, 0.0), inf(0, 0.0)]
+    assert weight_paint(2, 2, [0, 0], [], [span(0, 2)], [mass(0, 0.0), mass(1, 1.0)],
+        [span(0, 0)], [], mut result, mut out) == 0
+    assert weight_paint(2, 2, [0, 0], [], [span(0, 2)], [mass(0, -0.5), mass(1, 1.5)],
+        [span(0, 0)], [], mut result, mut out) == 0
+    // A valid rigid edit can assign an initially empty row.
+    assert weight_paint(2, 2, [0, 0], [], [], [], [span(0, 1)], [mass(1, 1.0)],
+        mut result, mut out) == 1
+    assert result[1] == 1 && out[0].bone == 1 && out[0].weight == 1.0
+}
+
+test "weight reduction bounds every row and rejects nonfinite inputs" {
+    let row = [BoundaryRow { start: 0, end: 1 }]
+    let out = [inf(0, 0.0)]
+    let offsets: [u32; 2] = [0, 0]
+    let losses = [0.0f64]
+    let short: Vec<Weight> = []
+    let state = [0u8]
+    assert weight_reduce(row, mut state, 1, mut short, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    let values = [mass(0, std.f64.NAN)]
+    assert weight_reduce(row, mut state, 1, mut values, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    let trailing = [mass(0, 1.0), mass(1, 1.0)]
+    assert weight_reduce(row, mut state, 2, mut trailing, [], 1, 0, mut out, mut offsets, mut losses) == 0
+}
+
+test "smoothing reads the original neighbors and keeps isolated or rigid rows" {
+    let skin = [inf(0, 1.0), inf(1, 1.0), inf(2, 1.0), inf(3, 1.0)]
+    let strokes = [Stroke { vertex: 0, end: 2, alpha: 1.0 }, Stroke { vertex: 1, end: 3, alpha: 1.0 },
+        Stroke { vertex: 2, end: 4, alpha: 0.5 }, Stroke { vertex: 3, end: 4, alpha: 1.0 }]
+    let result: [u32; 5] = [0, 0, 0, 0, 0]
+    let out = [inf(0, 0.0), inf(0, 0.0), inf(0, 0.0), inf(0, 0.0), inf(0, 0.0), inf(0, 0.0)]
+    assert weight_smooth(4, 3, 1.0, [0, 1, 2, 3, 4], skin, [span(0, 1), span(2, 2)],
+        [mass(0, 0.5), mass(2, 1.0)], strokes, [1, 2, 0, 1], [], mut result, mut out) == 1
+    assert result[1] == 3 && result[2] == 4 && result[4] == 6
+    assert out[0].bone == 0 && out[0].weight == 0.5
+    assert out[1].bone == 1 && out[1].weight == 0.25
+    assert out[2].bone == 2 && out[2].weight == 0.25
+    assert out[3].bone == 0 && out[3].weight == 1.0
+    assert out[4].bone == 2 && out[5].bone == 3
+}
+
+test "smoothing preserves a free row with no evidence and bounds all reads" {
+    let skin = [inf(0, 1.0), inf(1, 1.0)]
+    let strokes = [Stroke { vertex: 0, end: 1, alpha: 1.0 }]
+    let result: [u32; 3] = [0, 0, 0]
+    let out = [inf(0, 0.0), inf(0, 0.0)]
+    assert weight_smooth(2, 2, 1.0, [0, 1, 2], skin, [span(0, 1)], [mass(1, 0.25)],
+        strokes, [1], [], mut result, mut out) == 1
+    assert out[0].bone == 0 && out[0].weight == 1.0
+    assert weight_smooth(2, 2, 1.0, [0, 1, 2], skin, [], [], strokes, [2], [], mut result, mut out) == 0
+    assert weight_smooth(2, 2, 1.0, [0, 1, 2], skin, [], [], strokes, [], [], mut result, mut out) == 0
+    assert weight_smooth(2, 2, 1.0, [0, 1, 2], skin, [span(1, 1)], [mass(2, 1.0)],
+        [], [], [], mut result, mut out) == 0
+    assert weight_smooth(2, 2, 1.0, [0, 1, 2], skin, [], [],
+        [Stroke { vertex: 0, end: 1, alpha: std.f64.NAN }], [1], [], mut result, mut out) == 0
+}
+
+priv fn hit_weights(face: u32, x: f64, y: f64, z: f64) -> SurfaceHit {
+    let h = drape_hit()
+    h.face = face.to_u64()
+    h.bary = point3(x,y,z)
+    h.ambiguous = 1
+    h
+}
+
+test "body samples accumulate duplicate bones in face order and skip zero coefficients" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 2, b: 99, c: 98, slot: 0 }]
+    let skin = [inf(2, 0.75), inf(1, 0.25), inf(1, 1.0), inf(0, 0.5), inf(0, 0.5)]
+    let hits = [hit_weights(0, 0.5, 0.25, 0.25), hit_weights(1, 1.0, 0.0, -1e-11)]
+    let ends: [u64; 2] = [0, 0]
+    let out = [mass(0, 0.0), mass(0, 0.0), mass(0, 0.0), mass(0, 0.0)]
+    assert weight_sample(faces, [0, 2, 3, 5], skin, hits, 0, 0, mut ends, mut out) == 1
+    assert ends[0] == 3 && ends[1] == 4
+    assert out[0].bone == 0 && out[0].value == 0.25
+    assert out[1].bone == 1 && out[1].value == 0.375
+    assert out[2].bone == 2 && out[2].value == 0.375
+    assert out[3].bone == 0 && out[3].value == 1.0
+}
+
+test "body samples validate barycentrics, active corners and output capacity" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let ends: [u64; 1] = [0]
+    let out: Vec<Weight> = []
+    let skin = [inf(1, 1.0)]
+    for bad in [hit_weights(1, 1.0, 0.0, 0.0), hit_weights(0, 0.1, 0.1, 0.1),
+        hit_weights(0, std.f64.NAN, 1.0, 0.0), hit_weights(0, 1.0, -2e-10, 0.0)] {
+        assert weight_sample(faces, [0, 0, 0, 0], [], [bad], 0, 0, mut ends, mut out) == 0
+    }
+    let hit = [hit_weights(0, 1.0, 0.0, 0.0)]
+    assert weight_sample(faces, [0], [], hit, 0, 0, mut ends, mut out) == 0
+    assert weight_sample(faces, [0, 1], skin, hit, 0, 0, mut ends, mut out) == 2 && ends[0] == 1
+    assert weight_sample(faces, [0, 0], [], hit, 0, 0, mut ends, mut out) == 1 && ends[0] == 0
+}
+
+test "large body mixtures preserve the sum order within each bone" {
+    let skin: Vec<Influence> = []
+    let out: Vec<Weight> = []
+    for i in 0..40 {
+        skin.push(inf((39 - i).to_u32(), 0.25))
+        out.push(mass(0, 0.0))
+    }
+    for i in 0..40 { skin.push(inf(i.to_u32(), 0.75)) }
+    let ends: [u64; 1] = [0]
+    assert weight_sample([Triangle { a: 0, b: 1, c: 2, slot: 0 }], [0, 40, 80], skin,
+        [hit_weights(0, 0.5, 0.5, 0.0)], 0, 0, mut ends, mut out) == 1
+    assert ends[0] == 40
+    for i in 0..40 { assert out[i].bone == i.to_u32() && out[i].value == 0.5 }
+}
+
+test "appended weights keep absolute skin offsets and reject a u32 carry" {
+    let offsets = [0u32; 3]
+    let out = [inf(0, 0.0); 2]
+    let losses = [0.0f64; 2]
+    let rows = [BoundaryRow { start: 0, end: 1 }, BoundaryRow { start: 1, end: 2 }]
+    for base in [0u32, 932, 0xfffffffd, 0xfffffffe, 0xffffffff] {
+        let source = [mass(3, 0.5), mass(5, 0.75)]
+        offsets[0] = base
+        let state = [0u8, 0]
+        let result = weight_reduce(rows, mut state, 2, mut source, [], 1, 0, mut out, mut offsets, mut losses)
+        if base > 0xfffffffd { assert result == 0 }
+        else {
+            assert result == 1
+            assert offsets[0] == base && offsets[1] == base + 1 && offsets[2] == base + 2
+            assert out[0].bone == 3 && out[1].bone == 5 && out[0].weight == 1.0 && out[1].weight == 1.0
+            assert losses[0] == 0.0 && losses[1] == 0.0
+        }
+    }
+}
+
+test "fragmented budgets leave unrelated rows intact and require exact term counts" {
+    let offsets = [0u32; 3]
+    let out = [inf(0, 0.0); 2]
+    let losses = [0.0f64; 2]
+    let rows = [BoundaryRow { start: 3, end: 5 }, BoundaryRow { start: 0, end: 1 }]
+    let values = [mass(4, 1.0), mass(6, -1.0), mass(5, 0.25), mass(1, 0.25), mass(3, 0.75)]
+    let input = values
+    offsets[0] = 7
+    let state = [1u8, 0]
+    assert weight_reduce(rows, mut state, 3, mut input, [], 1, 0, mut out, mut offsets, mut losses) == 1
+    assert offsets[1] == 8 && offsets[2] == 9 && out[0].bone == 3 && out[1].bone == 4
+    assert losses[0] == 0.25 && losses[1] == 0.0
+    assert input[1].bone == 6 && input[1].value == -1.0
+    assert input[2].bone == 5 && input[2].value == 0.25
+    input = values
+    state = [1, 0]
+    assert weight_reduce(rows, mut state[..1], 3, mut input, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    let bad_origin = [3u8, 0]
+    assert weight_reduce(rows, mut bad_origin, 3, mut input, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    assert weight_reduce(rows, mut state, 1, mut input, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    for bad in [BoundaryRow { start: 4, end: 2 }, BoundaryRow { start: 3, end: std.u64.MAX }] {
+        rows[0] = bad
+        assert weight_reduce(rows, mut state, 3, mut input, [], 1, 0, mut out, mut offsets, mut losses) == 0
+    }
+}
+
+test "weight reports preserve tiny losses and reject malformed origin and taper" {
+    let offsets = [0u32, 0, 0, 0]
+    let out = [inf(0, 0.0); 3]
+    let rows = [BoundaryRow { start: 0, end: 2 }, BoundaryRow { start: 2, end: 4 },
+        BoundaryRow { start: 4, end: 5 }]
+    let values = [mass(0, 4.0), mass(1, 2e-12), mass(0, 0.5), mass(1, 2e-12), mass(2, 1.0)]
+    let losses = [0.0f64; 3]
+    for mode in [0u8, 1] {
+        let input = values
+        let origins = [1u8, 2, 0]
+        assert weight_reduce(rows, mut origins, 5, mut input, [], 1, mode, mut out, mut offsets, mut losses) == 1
+        assert origins == [1u8, 2 | TRANSFER_LOSS, 0]
+        assert losses[0] > 0.0 && losses[0] < 1e-12 && losses[1] > 1e-12 && losses[2] == 0.0
+    }
+    let input = values
+    let origins = [0u8, 1, 2]
+    assert weight_reduce(rows, mut origins, 5, mut input, [], 1, 2, mut out, mut offsets, mut losses) == 0
+    assert weight_reduce(rows, mut origins, 5, mut input, [], 1, 1, mut out, mut offsets, mut losses[..2]) == 0
+    origins[2] = 3
+    assert weight_reduce(rows, mut origins, 5, mut input, [], 1, 1, mut out, mut offsets, mut losses) == 0
+    // A failed final row must not publish the second row's review bit.
+    assert origins == [0u8, 1, 3]
+}

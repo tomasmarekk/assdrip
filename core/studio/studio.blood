@@ -1,0 +1,265 @@
+namespace ad_core
+
+// The host supplies the exact Serde variant after decoding an Action. No
+// item identifiers, paths or borrowed desktop objects cross this boundary.
+@derive(Copy, Eq)
+priv enum EditScope { Local, Presentation, Stroke, Accessory, Project, Unknown }
+
+priv fn edit_scope(action: str) -> EditScope {
+    match action {
+        "Brush" | "Fabric" | "Gravity" | "SetFabricResponse" | "History" | "EndBrush" => .Stroke,
+        // These commands preserve each piece's surface and movement map.
+        // Visibility and order may change. New operations default to a rescan.
+        "Reorder" | "Show" | "MoveLayer" | "Rename" | "Solo" | "Wear" |
+        "SaveOutfit" | "ForgetOutfit" | "ReviewMask" | "CheckOutfit" |
+        "SaveToLibrary" | "Scan" => .Presentation,
+        "Place" | "Tailor" | "BeginBrush" | "Neckline" | "Solve" | "Detail" |
+        "SetLayering" | "SetMaterials" | "ApplyMask" | "TryOn" | "Remove" => .Local,
+        "ExtractItem" | "AttachRigid" | "WearAccessory" | "OpenAccessory" | "OpenCopy" => .Accessory,
+        "Start" | "LoadMotions" | "Presets" | "Capture" | "ImportProject" | "Open" | "Add" |
+        "New" | "RefreshAppearance" | "Switch" | "Motion" | "AdjustFit" | "TransferMissing" |
+        "Save" | "SaveCopy" | "Inspect" | "Index" | "BrowseWardrobe" | "Share" | "Publish" |
+        "Reconnect" | "Exchange" | "Garments" | "ImportCaptures" | "CreateProject" |
+        "Reveal" | "Stage" | "Report" => .Project,
+        _ => .Unknown,
+    }
+}
+
+// Code 1 is an ordinary edit. Codes 2..9 select a solver. A rejected
+// command never calls into the editor or changes an undo stack.
+priv fn studio_solver(mode: [u8], distance: f64, passes: u8, clip: bool) -> u32 {
+    if !(distance >= 1.0 && distance <= 300.0) || passes == 0 || passes > 16 { return 11 }
+    if mode.len() > 12 { return 12 }
+    try {
+        match std.text.from_utf8_slice(mode)? {
+            "fit" => 2,
+            "conform" => 3,
+            "dress" => 4,
+            "dressPlaced" => 5,
+            "transfer" => 6,
+            "adaptWeights" => if clip { 7u32 } else { 13u32 },
+            "refine" => if clip { 8u32 } else { 13u32 },
+            "smooth" => 9,
+            _ => 12,
+        }
+    } catch {
+        std.Malformed { .. } => 12,
+    }
+}
+
+/// session = 0 outside a brush, 1 same layer, 2 other layer.
+/// Bit 8 forces metadata refresh on entry. Bit 9 invalidates cached
+/// positioning only after an accessory operation actually succeeded.
+/// Bit 10 permits reuse of a matching layer summary after the command.
+priv fn studio_admission(
+    action: str, mode: [u8], distance: f64, passes: u8, clip: u8, session: u8,
+) -> u32 {
+    let scope = edit_scope(action)
+    if scope == .Unknown { return 0 }
+    let refresh = if scope == .Project || scope == .Accessory { 256u32 } else { 0u32 }
+    if session != 0 && (session != 1 || scope != .Stroke) { return refresh | 10 }
+    if scope == .Accessory { return refresh | 512 | 1 }
+    if scope == .Presentation { return 1024 | 1 }
+    if action == "Solve" { return studio_solver(mode, distance, passes, clip != 0) }
+    refresh | 1
+}
+
+// The ABI carries the original Studio cut plus one. Zero is an unpatterned
+// fit. Derive a single placement policy for preview and confirmation.
+priv fn placement_style(pattern: u8) -> u8 {
+    if pattern == 0 { return 0 }
+    let cut = pattern - 1
+    if cut == CUT_PLACED || cut == CUT_EXACT { return 1 }
+    if cut == CUT_SKIRT { return 2 }
+    if cut <= CUT_SKIRT { return 3 }
+    255
+}
+
+// Style IDs are shared by the draft preview and commit paths. Zero is
+// the generic fit, 1 a manual cut, 2 a skirt, 3 another registered cut.
+// A separate hem is used for dresses without a pattern.
+priv fn tailor_plan(
+    current: u64, requested: u64, distance: f64, hem: f64, has_hem: u8,
+    cut: u8, solved: u8, valid: u8, locked: u8, dress: u8, place_only: u8, auto_range: u8,
+) -> u32 {
+    if cut > 3 || (has_hem | solved | valid | locked | dress | place_only | auto_range) > 1 { return 0 }
+    if current != requested || solved != 0 || valid == 0 ||
+        !(distance >= 1.0 && distance <= 300.0) { return 1 }
+    if place_only != 0 && cut == 0 { return 2 }
+    // A placed cut keeps the absolute transform for Reset. An automatic
+    // cut must never apply a relative transform to the original a second time.
+    if cut != 0 {
+        if dress != 0 || has_hem != 0 || locked != 0 { return 3 }
+        let source = if cut == 1 { 16u32 } else { 0u32 }
+        if place_only != 0 { return 7 | source }
+        if cut == 2 { return 8 }
+        if auto_range != 0 && cut != 1 { return 9 | 32 }
+        return 9 | source
+    }
+    if has_hem != 0 {
+        if dress == 0 || !(hem >= 0.02 && hem <= 0.46) || locked != 0 { return 4 }
+        return 6
+    }
+    if dress != 0 { 10u32 | 16 } else { 5u32 | 16 }
+}
+
+/// Plan an origin-relative preview after a miss in the exact-placement
+/// cache. The host verifies identity, revision and layout before supplying
+/// a matching base. Previous = 0 absent, 1 points, 2 accepted anchors,
+/// 3 registered anchors. Only anchors on an immutable accepted shape can
+/// survive a clearance change. Never displace the last drag a second time.
+// The source selects manual placement, a registered surface, an accepted
+// mesh, a dress or a pattern. Basis selects none, retained or new accepted
+// anchors. The placement step either leaves points alone, moves directly,
+// applies retained anchors or constructs anchors on one of the two surfaces.
+// Publication selects the origin, the drag, both, or a drag and anchor refresh.
+@repr(C) @derive(Copy, Eq)
+pub struct PreviewRoute {
+    pub source: u8 = 0
+    pub basis: u8 = 0
+    pub placing: u8 = 0
+    pub publish: u8 = 0
+}
+
+priv const PREVIEW_SHIFT: f64 = 1e-9
+
+priv fn preview_plan(
+    count: u64, delta: f64, solved: u8, cut: u8, has_hem: u8, origin: u8,
+    previous: u8, same_gap: u8,
+) -> PreviewRoute {
+    if cut > 3 || previous > 3 || (solved | has_hem | origin | same_gap) > 1 ||
+        !delta.is_finite() || (solved != 0 && (cut != 0 || has_hem != 0)) { return PreviewRoute {} }
+    // A manual drag computes absolute positions and cannot seed a later drag.
+    if cut == 1 && has_hem == 0 {
+        return PreviewRoute { source: 1, publish: if origin != 0 { 1u8 } else { 2u8 } }
+    }
+    let reuse = previous != 0 && same_gap != 0
+    let shift = solved != 0 && delta.abs() >= PREVIEW_SHIFT
+    let retained = previous >= 2 && (reuse || (solved != 0 && previous == 2))
+    let small = count <= 500000
+    let source = if reuse { 2u8 } else if solved != 0 { 3u8 } else if has_hem != 0 && cut == 0 {
+        4u8
+    } else if has_hem == 0 && cut != 0 { 5u8 } else if has_hem == 0 { 6u8 } else { 7u8 }
+    if source >= 6 { return PreviewRoute { source } }
+    let basis = if retained { 1u8 } else if shift && !reuse && small { 2u8 } else { 0u8 }
+    // A shifted surface needs its own positioning anchors. A large garment
+    // can still reuse accepted anchors without allocating a second set.
+    let placing = if origin != 0 { 0u8 }
+        else if small && (!retained || (shift && previous == 2)) {
+            if solved != 0 && !shift { 3u8 } else { 4u8 }
+        } else if retained { 2u8 } else { 1u8 }
+    let publish = if origin != 0 { 1u8 } else if reuse { 4u8 } else { 3u8 }
+    PreviewRoute { source, basis, placing, publish }
+}
+
+// A proposal borrows a complete document. An initial fit (kind 0) checks
+// the proposed clearance, a drag (2) checks the current one and may need a
+// reconstruction plan, and a slide (3) only needs the accepted clearance.
+// No prevalidated path bypasses the document checks.
+@repr(C)
+pub struct PlacementQuery {
+    pub gate: GapRequest
+    pub document: Document
+    pub accepted_mm: f64
+    pub count: u64 = 0
+    pub base_gap: f64 = 0.0
+    pub distance: f64 = 0.0
+    pub hem: f64 = 0.0
+    pub cut: u8 = 0
+    pub has_hem: u8 = 0
+    pub previous: u8 = 0
+    pub locked: u8 = 0
+    pub dress: u8 = 0
+    pub place_only: u8 = 0
+    pub auto_range: u8 = 0
+    pub mode: u8 = 6
+    pub plan: PreviewRoute = PreviewRoute {}
+    pub pending: u8 = 0
+    pub has_fit: u8 = 0
+    pub hit: u8 = 0
+    pub edit: PlacementEdit
+    pub fitted_gap: f64 = 0.0
+    pub delta: f64 = 0.0
+    pub completion: [u8; 16] = [0u8; 16]
+}
+
+// Source, body and exact cut identity were checked under the host's
+// workspace lock. Slot 1 is the registered origin, slot 2 the last drag.
+// Neither may supply points at another clearance, even when anchors are reusable.
+priv fn preview_hit(query: PlacementQuery, gate: GapRequest) -> u8 {
+    if gate.origin != 0 {
+        if query.previous != 0 && query.base_gap == gate.gap { 1u8 } else { 0u8 }
+    } else if query.has_fit == 1 && query.fitted_gap == gate.gap { 2u8 } else { 0u8 }
+}
+
+// The encoder runs outside the workspace lock. A cache hit must still own
+// the exact same buffer afterwards. A fresh drag may outlive its base, but
+// it may refresh anchors only on that matching base. Zero rejects the result.
+// Inputs: cancelled, visible, same document and buffer, matching origin.
+priv fn placement_completion(hit: u8, publish: u8, facts: u64) -> u8 {
+    if facts & 7 != 6 { return 0 }
+    if hit != 0 {
+        return if hit <= 2 && publish == 0 { 5u8 } else { 0u8 }
+    }
+    if publish > 4 { return 0 }
+    if publish == 4 && facts & 8 == 0 { return 2 }
+    publish
+}
+
+/// A commit returns its binding route or a placement diagnostic. Drags
+/// return admission first. Their anchor plan is read only on a cache miss.
+/// Reject a stale preview before its distance, but check an explicit new
+/// clearance before rejecting a stale commit.
+priv fn admit_placement(
+    mut query: PlacementQuery, checked: GapRequest, document_valid: bool, mut stage: [u8],
+) -> u32 {
+    let style = placement_style(query.cut)
+    if style == 255 { return 0 }
+    let gate = checked
+    query.plan = PreviewRoute {}
+    query.completion = [0u8; 16]
+    query.delta = 0.0
+    if gate.kind == 0 {
+        let valid = gate.current == gate.requested && gate.solved == 0 && document_valid
+        let route = tailor_plan(gate.current, gate.requested, query.distance, query.hem,
+            query.has_hem, style, gate.solved, layer_flag(valid), query.locked | gate.frozen,
+            query.dress, query.place_only, query.auto_range)
+        // Once the clearance passes, a confirmation consumes both preview
+        // slots even when binding subsequently fails. This is a private
+        // decision record. Nothing has been applied to the garment.
+        query.gate = gate
+        // An invalid binding still reports the matching preview, but
+        // never lends its points to the solver. No second label or
+        // special cache slot is needed to represent this case.
+        let hit = preview_hit(query, gate)
+        let text = if query.place_only != 0 { "Checking placement without weights" }
+            else if hit != 0 { "Checking the fit and binding to the skeleton" }
+            else { "Fitting fabric and binding to the skeleton" }
+        if route == 0 || !write_label(mut stage, text) { return 0 }
+        query.hit = if route <= 4 { 0u8 } else { hit }
+        return route
+    }
+    let prior = query.accepted_mm / 1000.0
+    gate.valid = layer_flag(gate.visible == 1 && gate.current == gate.requested && document_valid)
+    gate.recut = layer_flag(style != 0 || query.has_hem != 0)
+    let code = fit_gap(mut gate)
+    if code != 1 { return code }
+    query.gate = gate
+    query.hit = preview_hit(query, gate)
+    if gate.kind == 3 && !write_label(mut stage, "Preparing the adjustment") { return 0 }
+    // A direct hit and a slide never authorize publication. In particular
+    // a cached drag must not be offset or repositioned a second time.
+    if gate.kind == 2 && query.hit == 0 {
+        let same_gap = layer_flag(query.previous != 0 && query.base_gap == gate.gap)
+        let delta = gate.gap - prior
+        query.plan = preview_plan(query.count, delta, gate.solved, style,
+            query.has_hem, gate.origin, query.previous, same_gap)
+        if query.plan.source == 3 && delta.abs() >= PREVIEW_SHIFT { query.delta = delta }
+    }
+    if gate.kind == 2 {
+        for facts in 0..16 {
+            query.completion[facts] = placement_completion(query.hit, query.plan.publish, facts)
+        }
+    }
+    1
+}

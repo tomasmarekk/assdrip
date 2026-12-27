@@ -1,0 +1,276 @@
+namespace ad_core
+
+// Normalized source coordinates descend from the collar. Both arm
+// chains are stored in the same right half-space. Waist zero denotes a
+// long sleeve. Short cuffs have no wrist target or section cut table.
+@repr(C)
+@derive(Copy)
+pub struct HangingSource {
+    pub origin: Position
+    pub height: f64
+    pub floor: f64
+    pub body_height: f64
+    pub low: f64
+    pub high: f64
+}
+
+@repr(C)
+pub struct HangingFit {
+    pub pivot: Position
+    pub scale: f64
+    pub width: f64
+    pub depth: f64
+    pub turn: f64
+    pub pull: f64
+    pub waist: f64
+}
+
+@repr(C)
+pub struct HangingSegment {
+    pub source: Position
+    pub target: Position
+    pub rotation: PatternBasis
+    pub correction: Position
+    pub axis: Position
+}
+
+priv fn hanging_local(s: HangingSource, point: Position) -> Position {
+    sub3(divide3(sub3(point, s.origin), s.height), head_axis(1))
+}
+
+// Ignore the arms at both sampled heights. A displaced torso can affect
+// width and depth, never garment length or the location of arm axes.
+priv fn torso_depth(body: [Position], floor: f64, height: f64, fallback: f64, mut fit: HangingFit) -> f64 {
+    fit.width = 1.0
+    fit.depth = 1.0
+    fit.pull = 0.18
+    let waist = empty_band()
+    let chest = empty_band()
+    for p in body {
+        if p.x.abs() >= 0.064 * height { continue }
+        let y = (p.y - floor) / height
+        if (y - 0.62).abs() < 0.012 { include_point(mut waist, p) }
+        if (y - 0.76).abs() < 0.012 { include_point(mut chest, p) }
+    }
+    let normal = fallback * height
+    if waist.lo.x > waist.hi.x || chest.lo.x > chest.hi.x { return normal }
+    let z = 0.25 * (waist.lo.z + waist.hi.z + chest.lo.z + chest.hi.z)
+    let breadth = (waist.hi.z - waist.lo.z + chest.hi.z - chest.lo.z) / (2.0 * height)
+    if (z - normal).abs() < 0.019 * height || breadth < 0.07 || breadth >= 0.23 { return normal }
+    let scale = breadth / 0.115
+    fit.width = scale.clamp(0.95, 1.08)
+    fit.depth = scale.clamp(0.92, 1.15)
+    fit.pull = 0.37
+    z
+}
+
+// Uniform radial scale preserves the opening. The axial correction makes
+// both ends coincide with the new joints regardless of segment length.
+priv fn hanging_segment(
+    start: Position, tip: Position, target: Position, end: Position, scale: f64,
+    mut result: HangingSegment,
+) -> bool {
+    let v = sub3(tip, start)
+    let goal = sub3(end, target)
+    let .Some(axis) = unit3(v) else { return false }
+    let .Some(direction) = unit3(goal) else { return false }
+    let .Some(a) = pattern_frame(axis) else { return false }
+    let .Some(b) = pattern_frame(direction) else { return false }
+    result.source = start
+    result.target = target
+    result.axis = axis
+    result.rotation = PatternBasis {
+        x: scale3(pattern_rotate(b, point3(a.x.x, a.y.x, a.z.x)), scale),
+        y: scale3(pattern_rotate(b, point3(a.x.y, a.y.y, a.z.y)), scale),
+        z: scale3(pattern_rotate(b, point3(a.x.z, a.y.z, a.z.z)), scale),
+    }
+    result.correction = divide3(sub3(goal, pattern_rotate(result.rotation, v)), pattern_norm(v))
+    finite3(result.correction)
+}
+
+priv fn hanging_bend(b: HangingSegment, p: Position) -> Position {
+    let v = sub3(p, b.source)
+    add3(add3(b.target, pattern_rotate(b.rotation, v)), scale3(b.correction, dot3(v, b.axis)))
+}
+
+priv fn hanging_backwards(s: HangingSource, points: [Position], guide: HangingGuide) -> bool {
+    if guide.kind == 1 {
+        let tips = guide.tips
+        return (tips[1].z - tips[0].z) + (tips[3].z - tips[2].z) < -0.035
+    }
+    let chest = guide.chest.mid.z
+    let front = -1.0f64
+    let back = -1.0f64
+    for point in points {
+        let p = hanging_local(s, point)
+        if p.x.abs() >= 0.064 { continue }
+        if p.z - chest > 0.052 { front = front.max(p.y) }
+        if p.z - chest < -0.052 { back = back.max(p.y) }
+    }
+    back + 0.021 < front
+}
+
+@export("ad_hanging_plan")
+pub fn hanging_plan(
+    s: HangingSource, body: [Position], points: [Position], guide: HangingGuide, joints: [Position],
+    mut fit: HangingFit, mut segments: [HangingSegment], cuts: [f64], arms: [u8], cuffs: [f64],
+    mut output: [Position], mut page: PatternPage,
+) -> u32 {
+    let n = points.len()
+    let width = 2048u64
+    if !pattern_window(page, n, width) || output.len() != page.end ||
+        (arms.len() != 0 && arms.len() != n) || (cuffs.len() != 0 && cuffs.len() != n) { return 0 }
+    if page.end != 0 {
+        let labels = if arms.len() == 0 { arms } else { arms[page.next..page.end] }
+        let weights = if cuffs.len() == 0 { cuffs } else { cuffs[page.next..page.end] }
+        let status = hanging_map(s, fit, segments, cuts, labels, weights, points[page.next..page.end],
+            mut output[page.next..page.end])
+        return pattern_progress(mut page, n, width, status)
+    }
+    let short = guide.waist > 0.0
+    let count: u64 = if short { 2 } else { 4 }
+    if guide.kind > 1 || (guide.kind == 0) != short || segments.len() != 4 ||
+        joints.len() != 6 || !finite3(s.origin) ||
+        !s.body_height.is_finite() || !s.height.is_finite() || !guide.chest.mid.z.is_finite() ||
+        !s.floor.is_finite() || !guide.waist.is_finite() || guide.waist < 0.0 ||
+        !s.low.is_finite() || !s.high.is_finite() { return 0 }
+    let tips = guide.tips[..count]
+    for p in joints { if !finite3(p) { return 0 } }
+    for p in tips { if !finite3(p) { return 0 } }
+    if s.body_height <= 0.0 || s.height <= 0.0 || body.len() == 0 || guide.chest.radius.x == 0.0 { return 2 }
+    let h = s.body_height
+    let backwards = hanging_backwards(s, points, guide)
+    fit.waist = guide.waist
+    fit.turn = if backwards { -1.0 } else { 1.0 }
+    let center = guide.chest.mid.z * fit.turn
+    let fallback: f64 = if short { 0.010 } else { 0.015 }
+    let z = torso_depth(body, s.floor, h, fallback, mut fit)
+    let allowance: f64 = if short { 0.015 } else { 0.04 }
+    fit.scale = if short {
+        (h * (s.high - s.low - 0.017)).clamp(0.30 * h, 0.44 * h)
+    } else { h * (s.high - s.low + 0.035) }
+    fit.pivot = point3(0.0, s.floor + h * (s.high + allowance), z - center * fit.scale * fit.depth)
+    if !finite3(fit.pivot) { return 0 }
+    for side in 0..2u64 {
+        let source = if backwards { 1 - side } else { side }
+        let root = joints[3 * side]
+        let elbow = joints[3 * side + 1]
+        if short {
+            let shoulder = point3(0.215, -0.165, center - 0.035)
+            let tip = tips[source]
+            tip.z *= fit.turn
+            let reach = pattern_norm(sub3(tip, shoulder)) * fit.scale
+            let .Some(unit) = unit3(sub3(elbow, root)) else { return 2 }
+            let target = add3(root, scale3(unit, reach))
+            if !hanging_segment(shoulder, tip, root, target, fit.scale, mut segments[side]) { return 2 }
+        } else {
+            let shoulder = point3(0.23, -0.21, center - 0.037)
+            let mid = tips[2 * source]
+            mid.z *= fit.turn
+            let tip = tips[2 * source + 1]
+            tip.z *= fit.turn
+            let wrist = joints[3 * side + 2]
+            let t = (shoulder.y - mid.y) / (shoulder.y - tip.y + 0.055)
+            let hinge = pattern_mix(elbow, wrist, ((t - 0.53) * 2.0).clamp(0.0, 0.46))
+            let end = pattern_mix(elbow, wrist, 0.88)
+            if !hanging_segment(shoulder, mid, root, hinge, fit.scale, mut segments[2 * side]) ||
+                !hanging_segment(mid, tip, hinge, end, fit.scale, mut segments[2 * side + 1]) { return 2 }
+        }
+    }
+    pattern_progress(mut page, n, width, 1)
+}
+
+priv fn hanging_amount(cuts: [f64], p: Position) -> f64 {
+    let depth = (-p.y).clamp(0.0, 1.0)
+    let at = depth * (cuts.len() - 1).to_f64()
+    let i = at.min((cuts.len() - 2).to_f64()).to_u64()
+    let cut = cuts[i] + (cuts[i + 1] - cuts[i]) * (at - i.to_f64())
+    let width = 0.004 + 0.135 * pattern_ramp(0.55, 0.22, depth)
+    pattern_ramp(cut - width, cut + width, p.x)
+}
+
+priv fn hanging_map(
+    s: HangingSource, fit: HangingFit, segments: [HangingSegment], cuts: [f64],
+    arms: [u8], cuffs: [f64], points: [Position], mut output: [Position],
+) -> u32 {
+    let short = fit.waist > 0.0
+    let n = points.len()
+    if output.len() != n || (arms.len() != 0 && arms.len() != n) ||
+        (cuffs.len() != 0 && cuffs.len() != n) || s.height <= 0.0 { return 0 }
+    if segments.len() != 4 || cuts.len() != 242 ||
+        (short && arms.len() != 0) || (!short && cuffs.len() != 0) { return 0 }
+    for i in 0..n {
+        let v = hanging_local(s, points[i])
+        let side: u64 = if v.x * fit.turn > 0.0 { 1 } else { 0 }
+        let sign: f64 = if side == 1 { 1.0 } else { -1.0 }
+        v.x = v.x * fit.turn * sign
+        v.z *= fit.turn
+        let scaled = scale3(v, fit.scale)
+        let panel = add3(fit.pivot, point3(scaled.x * fit.width, scaled.y, scaled.z * fit.depth))
+        let sleeve = panel_zero()
+        let weight = 0.0f64
+        if short {
+            weight = pattern_ramp(fit.waist - 0.095, fit.waist + 0.091, v.x) * pattern_ramp(-0.57, -0.31, v.y)
+            if cuffs.len() != 0 { weight = weight.max(cuffs[i]) }
+            sleeve = hanging_bend(segments[side], v)
+        } else {
+            let at = 2 * side
+            let bend = pattern_ramp(0.10, -0.10, v.y - segments[at + 1].source.y)
+            sleeve = pattern_mix(hanging_bend(segments[at], v), hanging_bend(segments[at + 1], v), bend)
+            let len = cuts.len() / 2
+            let start = if fit.turn < 0.0 { (1 - side) * len } else { side * len }
+            weight = hanging_amount(cuts[start..start + len], v)
+            if arms.len() != 0 {
+                if arms[i] > 1 { return 0 }
+                let broad = pattern_ramp(0.102, 0.358, v.x)
+                let top = broad + 0.25 * (weight - broad)
+                weight = top + (arms[i].to_f64() - top) * pattern_ramp(0.46, 0.64, -v.y)
+            }
+        }
+        let p = pattern_mix(panel, sleeve, weight)
+        p.x *= sign
+        if !finite3(p) { return 0 }
+        output[i] = p
+    }
+    1
+}
+
+
+// One pass in each direction per host cancellation checkpoint. Equal
+// distances are common beyond the hem, where no edge length is needed.
+priv fn hanging_sweep(
+    points: [Position], seam: [u64], edges: [u64], mut distance: [f64], last: u32,
+) -> u32 {
+    if points.len() != distance.len() || seam.len() != points.len() || last > 1 { return 0 }
+    let changed = false
+    for reverse in [false, true] {
+        for j in 0..edges.len() {
+            let key = edges[if reverse { edges.len() - 1 - j } else { j }]
+            let a = key >> 32
+            let b = key & 0xffffffff
+            if a >= b || b >= distance.len() { return 0 }
+            if distance[a] == distance[b] { continue }
+            let d = pattern_norm(sub3(points[a], points[b]))
+            if !d.is_finite() { return 0 }
+            if distance[a] > distance[b] + d {
+                distance[a] = distance[b] + d
+                changed = true
+            }
+            if distance[b] > distance[a] + d {
+                distance[b] = distance[a] + d
+                changed = true
+            }
+        }
+    }
+    if changed && last == 0 { return 1 }
+    // A seam points to its first occurrence. Walking backwards reads
+    // every original distance before replacing it with a cuff weight.
+    let i = seam.len()
+    while i > 0 {
+        i -= 1
+        let root = seam[i]
+        if root > i || seam[root] != root { return 0 }
+        distance[i] = pattern_ramp(0.20, 0.038, distance[root])
+    }
+    2
+}

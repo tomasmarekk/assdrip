@@ -1,0 +1,152 @@
+namespace ad_core
+
+// The bind mesh fixes each face's orientation. Bits 0-2 mark open edges,
+// bit 3 reverses winding and bit 4 marks an unsigned obstacle.
+@repr(C)
+pub struct SurfaceHit {
+    pub bary: Position
+    pub point: Position
+    pub normal: Position
+    pub distance: f64
+    pub face: u64
+    pub ambiguous: u64
+}
+
+// Voronoi regions of a non-degenerate triangle, in labelled vertex order.
+priv fn closest_bary(t: [Position; 3], p: Position) -> Position {
+    let ab = sub3(t[1], t[0])
+    let ac = sub3(t[2], t[0])
+    let ap = sub3(p, t[0])
+    let d1 = dot3(ab, ap)
+    let d2 = dot3(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return point3(1.0, 0.0, 0.0) }
+    let bp = sub3(p, t[1])
+    let d3 = dot3(ab, bp)
+    let d4 = dot3(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return point3(0.0, 1.0, 0.0) }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 {
+        let v = d1 / (d1 - d3)
+        return point3(1.0 - v, v, 0.0)
+    }
+    let cp = sub3(p, t[2])
+    let d5 = dot3(ab, cp)
+    let d6 = dot3(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return point3(0.0, 0.0, 1.0) }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 {
+        let w = d2 / (d2 - d6)
+        return point3(1.0 - w, 0.0, w)
+    }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 >= d3 && d5 >= d6 {
+        let w = (d4 - d3) / (d4 - d3 + d5 - d6)
+        return point3(0.0, 1.0 - w, w)
+    }
+    let total = va + vb + vc
+    point3(va / total, vb / total, vc / total)
+}
+
+priv fn node_gap(node: BvhNode, p: Position) -> f64 {
+    let v = sub3(p, low3(high3(p, node.low), node.high))
+    dot3(v, v)
+}
+
+priv fn test_face(
+    t: [Position; 3], p: Position, id: u64, flags: u8, oriented: bool, mut best: SurfaceHit,
+) {
+    let w = closest_bary(t, p)
+    let q = add3(add3(scale3(t[0], w.x), scale3(t[1], w.y)), scale3(t[2], w.z))
+    let diff = sub3(q, p)
+    let distance = dot3(diff, diff).sqrt()
+    if distance > best.distance + 1e-7 { return }
+    let later = distance > best.distance || (distance == best.distance && id > best.face)
+    if !oriented {
+        if !later {
+            best.bary = w
+            best.point = q
+            best.face = id
+            best.distance = distance
+        }
+        return
+    }
+    let area = face_cross(t[0], t[1], t[2])
+    let n = scale3(area, (if flags & 8 == 0 { 1.0f64 } else { -1.0f64 }) / dot3(area, area).sqrt())
+    let conflict = (distance - best.distance).abs() <= 1e-7 && dot3(n, best.normal) < 0.0
+    if later {
+        if conflict { best.ambiguous = 1 }
+        return
+    }
+    let edge = (flags & 1 != 0 && w.x < 1e-8) || (flags & 2 != 0 && w.y < 1e-8) ||
+        (flags & 4 != 0 && w.z < 1e-8)
+    best = SurfaceHit {
+        bary: w, point: q, normal: n, distance, face: id,
+        ambiguous: if edge || conflict || flags & 16 != 0 { 1 } else { 0 },
+    }
+}
+
+/// Traverse the borrowed tree near child first. Defer the far child until
+/// the nearer candidate has tightened the cutoff. The host median-splits
+/// at most five million faces, so the fixed stack has ample spare depth.
+@export("ad_nearest")
+pub fn nearest_surface(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    queries: [Position], oriented: u32, mut hits: [SurfaceHit],
+) -> u32 {
+    query_surface(points, faces, flags, order, nodes, queries, oriented, mut hits)
+}
+
+priv fn query_surface(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    queries: [Position], oriented: u32, mut hits: [SurfaceHit],
+) -> u32 {
+    if queries.len() != hits.len() || nodes.len() == 0 || nodes[0].start != 0 ||
+        nodes[0].end != order.len() || order.len() == 0 || oriented > 1 ||
+        flags.len() != faces.len() { return 0 }
+    let zero = point3(0.0, 0.0, 0.0)
+    let pending = [0u64; 64]
+    let gaps = [0.0f64; 64]
+    for i in 0..queries.len() {
+        let p = queries[i]
+        if !finite3(p) { return 0 }
+        let best = SurfaceHit { point: zero, normal: zero, bary: zero,
+            distance: 1.7976931348623157e308, face: faces.len(), ambiguous: 1 }
+        let depth: u64 = 1
+        pending[0] = 0
+        gaps[0] = 0.0
+        while depth > 0 {
+            depth -= 1
+            let cutoff = best.distance + 1e-7
+            if gaps[depth] > cutoff * cutoff { continue }
+            let at = pending[depth]
+            let left = nodes[at].left
+            let right = nodes[at].right
+            let start = nodes[at].start
+            let end = nodes[at].end
+            if start >= end || end > order.len() { return 0 }
+            if left == 0 && right == 0 {
+                if end - start > 8 { return 0 }
+                for j in start..end {
+                    let id = order[j]
+                    let .Some(tri) = load_triangle(points, faces, id) else { return 0 }
+                    test_face(tri, p, id, flags[id], oriented == 1, mut best)
+                }
+                continue
+            }
+            if left <= at || right <= left || right >= nodes.len() || depth + 2 > 64 ||
+                nodes[left].start != start || nodes[left].end != nodes[right].start ||
+                nodes[right].end != end { return 0 }
+            let dl = node_gap(nodes[left], p)
+            let dr = node_gap(nodes[right], p)
+            let first = dl <= dr
+            pending[depth] = if first { right } else { left }
+            gaps[depth] = if first { dr } else { dl }
+            pending[depth + 1] = if first { left } else { right }
+            gaps[depth + 1] = if first { dl } else { dr }
+            depth += 2
+        }
+        if best.face >= faces.len() || !best.distance.is_finite() { return 0 }
+        hits[i] = best
+    }
+    1
+}

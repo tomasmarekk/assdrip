@@ -1,0 +1,348 @@
+namespace ad_core
+
+// Input positions are in metres. Both kernels deliberately ignore slots and render seams.
+@repr(C)
+@derive(Copy, Eq)
+pub struct Position {
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Triangle {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub slot: u32
+}
+
+priv fn point3(x: f64, y: f64, z: f64) -> Position {
+    Position { x, y, z }
+}
+
+priv fn finite3(p: Position) -> bool {
+    p.x.is_finite() && p.y.is_finite() && p.z.is_finite()
+}
+
+priv fn add3(a: Position, b: Position) -> Position {
+    point3(a.x + b.x, a.y + b.y, a.z + b.z)
+}
+
+// Passing these tiny vectors out of line on Windows spills three
+// temporaries per face in the pose and contact traversal loops.
+@inline(always)
+priv fn sub3(a: Position, b: Position) -> Position {
+    point3(a.x - b.x, a.y - b.y, a.z - b.z)
+}
+
+priv fn scale3(a: Position, k: f64) -> Position {
+    point3(a.x * k, a.y * k, a.z * k)
+}
+
+priv fn dot3(a: Position, b: Position) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+@inline(always)
+priv fn cross3(a: Position, b: Position) -> Position {
+    point3(a.y * b.z - b.y * a.z, a.z * b.x - b.z * a.x, a.x * b.y - b.x * a.y)
+}
+
+@inline(always)
+priv fn face_cross(a: Position, b: Position, c: Position) -> Position {
+    cross3(sub3(b, a), sub3(c, a))
+}
+
+// Keep y and z adjacent for the two edge loads. Evaluate the same
+// products and subtraction as face_cross for each component.
+@inline(always)
+priv fn normal_cross(a: Position, b: Position, c: Position) -> Position {
+    let v = std.simd.f64x2.from_array([a.y, a.z])
+    let uyz = std.simd.f64x2.from_array([b.y, b.z]) - v
+    let vyz = std.simd.f64x2.from_array([c.y, c.z]) - v
+    let ux = b.x - a.x
+    let vx = c.x - a.x
+    let uzx = std.simd.f64x2.from_array([uyz.lane(1), ux])
+    let vzx = std.simd.f64x2.from_array([vyz.lane(1), vx])
+    let xy = uyz * vzx - vyz * uzx
+    point3(xy.lane(0), xy.lane(1), ux * vyz.lane(0) - vx * uyz.lane(0))
+}
+
+// Keep the two adjacent doubles together without changing face accumulation order.
+@inline(always)
+priv fn accumulate_normal(mut v: Position, n: Position) {
+    let xy = std.simd.f64x2.from_array([v.x, v.y]) + std.simd.f64x2.from_array([n.x, n.y])
+    v.x = xy.lane(0)
+    v.y = xy.lane(1)
+    v.z += n.z
+}
+
+/// Accumulate area vectors in face order. Unreferenced, cancelled and
+/// non-normalizable sums become positive zero in all three coordinates.
+/// Set fresh to 1 only for output initialized entirely to positive zeros.
+/// With fresh set to 0 this call also clears a reused buffer.
+@export("ad_vertex_normals")
+pub fn normals(points: [Position], faces: [Triangle], fresh: u8, diagnostic: u8, mut output: [Position]) -> u32 {
+    if fresh > 1 || diagnostic > 1 { return 0 }
+    accumulate_faces(points, faces, [], fresh == 1, diagnostic == 1, mut output)
+}
+
+// Source indices outside the seam map keep their invalid value for the
+// caller's range check. Never truncate an untrusted u64 root to u32.
+priv fn welded_vertex(id: u32, leaders: [u64]) -> u64 {
+    let i = id.to_u64()
+    if i < leaders.len() { leaders[i] } else { i }
+}
+
+priv fn vertex_normals(
+    points: [Position], faces: [Triangle], leaders: [u64], fresh: bool, mut output: [Position],
+) -> u32 {
+    accumulate_faces(points, faces, leaders, fresh, false, mut output)
+}
+
+priv fn accumulate_faces(
+    points: [Position], faces: [Triangle], leaders: [u64], fresh: bool, diagnostic: bool,
+    mut output: [Position],
+) -> u32 {
+    if output.len() != points.len() { return 0 }
+    let zero = point3(0.0, 0.0, 0.0)
+    if !fresh { for p in mut output { p = zero } }
+    if faces.len() == 0 { return 1 }
+    for face in faces {
+        let a = welded_vertex(face.a, leaders)
+        let b = welded_vertex(face.b, leaders)
+        let c = welded_vertex(face.c, leaders)
+        if a >= points.len() || b >= points.len() || c >= points.len() {
+            if diagnostic { continue }
+            return 0
+        }
+        let n = normal_cross(points[a], points[b], points[c])
+        accumulate_normal(mut output[a], n)
+        accumulate_normal(mut output[b], n)
+        accumulate_normal(mut output[c], n)
+    }
+    for p in mut output {
+        // A positive finite squared length always has a finite reciprocal root.
+        let squared = dot3(p, p)
+        if squared > 0.0 && squared <= std.f64.MAX {
+            let r = 1.0 / squared.sqrt()
+            p.x *= r
+            p.y *= r
+            p.z *= r
+        } else {
+            p = zero
+        }
+    }
+    1
+}
+
+// The high bit of a temporary neighbour ID marks an incoming edge.
+priv const INCOMING: u32 = 0x80000000
+
+priv fn prepend_edge(mut offsets: [u32], mut edges: [u32], a: u64, b: u64) {
+    if a == b { return }
+    offsets[a] -= 1
+    offsets[b] -= 1
+    edges[offsets[a].to_u64()] = b.to_u32()
+    edges[offsets[b].to_u64()] = a.to_u32() | INCOMING
+}
+
+priv const OUTWARD: u8 = 1
+priv const INWARD: u8 = 2
+priv const OPPOSITE: u8 = 3
+priv const SAME: u8 = 4
+priv const MULTIPLE: u8 = 5
+
+// Retain the first incidence of each neighbour. Once a row is compacted,
+// classify each undirected edge at its lower endpoint and reset touched marks.
+priv fn compact_rows(mut offsets: [u32], mut edges: [u32], mut marks: [u8], mut counts: [u32]) {
+    let written: u64 = 0
+    for p in 0..marks.len() {
+        let start = offsets[p].to_u64()
+        let end = offsets[p + 1].to_u64()
+        let row = written
+        offsets[p] = row.to_u32()
+        for i in start..end {
+            let edge = edges[i]
+            let q = (edge & 0x7fffffff).to_u64()
+            let dir = if (edge & INCOMING) == 0 { OUTWARD } else { INWARD }
+            let prior = marks[q]
+            if prior == 0 {
+                edges[written] = q.to_u32()
+                written += 1
+                marks[q] = dir
+            } else if prior == OUTWARD || prior == INWARD {
+                marks[q] = if prior == dir { SAME } else { OPPOSITE }
+            } else {
+                marks[q] = MULTIPLE
+            }
+        }
+        for i in row..written {
+            let q = edges[i].to_u64()
+            if p < q {
+                let state = marks[q]
+                if state == OUTWARD || state == INWARD { counts[0] += 1 }
+                if state == SAME { counts[1] += 1 }
+                if state == MULTIPLE { counts[2] += 1 }
+            }
+            marks[q] = 0
+        }
+    }
+    offsets[marks.len()] = written.to_u32()
+}
+
+/// Build ordered, unique adjacency in CSR form in O(vertices + faces).
+/// Provide V+1 offsets, 6F neighbours, V scratch bytes, F degenerate IDs
+/// and 4 counts (open, inconsistent, non-manifold, degenerate). Only the
+/// prefixes indicated by offsets[V] and counts[3] are meaningful on success.
+priv fn topology(
+    points: [Position], faces: [Triangle], diagnostic: bool, mut offsets: [u32], mut edges: [u32],
+    mut marks: [u8], mut degenerate: [u32], mut counts: [u32],
+) -> u32 {
+    let v = points.len()
+    let f = faces.len()
+    if v > INCOMING.to_u64() || f > 0xffffffffu64 / 6 ||
+        offsets.len() != v + 1 || edges.len() != 6 * f || marks.len() != v ||
+        degenerate.len() != f || counts.len() != 4 {
+        return 0
+    }
+    for i in 0..v {
+        offsets[i] = 0
+        marks[i] = 0
+    }
+    for count in mut counts { count = 0 }
+    let skipped = false
+    for i in 0..f {
+        let a = faces[i].a.to_u64()
+        let b = faces[i].b.to_u64()
+        let c = faces[i].c.to_u64()
+        if a >= v || b >= v || c >= v {
+            if !diagnostic { return 0 }
+            // Keep the face ID, including on an empty vertex table. Unlike
+            // collinear triangles, damaged records contribute no edges.
+            degenerate[counts[3].to_u64()] = i.to_u32()
+            counts[3] += 1
+            skipped = true
+            continue
+        }
+        let n = face_cross(points[a], points[b], points[c])
+        if dot3(n, n) < 1e-28 {
+            degenerate[counts[3].to_u64()] = i.to_u32()
+            counts[3] += 1
+        }
+        if a != b {
+            offsets[a] += 1
+            offsets[b] += 1
+        }
+        if b != c {
+            offsets[b] += 1
+            offsets[c] += 1
+        }
+        if c != a {
+            offsets[c] += 1
+            offsets[a] += 1
+        }
+    }
+
+    // Turn incidence counts into row ends. Fill backwards so the same array
+    // becomes row starts, keeping source order without a second cursor table.
+    let total: u32 = 0
+    for i in 0..v {
+        total += offsets[i]
+        offsets[i] = total
+    }
+    offsets[v] = total
+    let i = f
+    while i > 0 {
+        i -= 1
+        let a = faces[i].a.to_u64()
+        let b = faces[i].b.to_u64()
+        let c = faces[i].c.to_u64()
+        if skipped && (a >= v || b >= v || c >= v) { continue }
+        prepend_edge(mut offsets, mut edges, c, a)
+        prepend_edge(mut offsets, mut edges, b, c)
+        prepend_edge(mut offsets, mut edges, a, b)
+    }
+    compact_rows(mut offsets, mut edges, mut marks, mut counts)
+    1
+}
+
+/// Keep the same seed and first-seen neighbour order for the harmonic
+/// solver, the island picker and every retry on unassigned panels.
+/// The final V entries in storage are both the queue and the result.
+/// The high bit closes each component, including an isolated point.
+@export("ad_mesh_topology")
+pub fn mesh_topology(
+    points: [Position], faces: [Triangle], diagnostic: u8, mut offsets: [u32], mut storage: [u32],
+    mut marks: [u8], mut degenerate: [u32], mut counts: [u32], mut labels: [u32],
+) -> u32 {
+    let start = 6 * faces.len()
+    if diagnostic > 1 || storage.len() != start + points.len() { return 0 }
+    if topology(points, faces, diagnostic == 1, mut offsets, mut storage[..start],
+        mut marks, mut degenerate, mut counts) != 1 { return 0 }
+    let pass = ComponentPass { phase: 3, next: 0, head: start, tail: start }
+    ordered_components(offsets, mut storage, mut marks, mut pass, 0, mut labels)
+}
+
+// Both topology and the seam graph visit vertices in the original insertion
+// order. Repeated incidences and incoming directions do not affect first
+// visits. A zero budget is the original one-shot topology operation.
+@inline(always)
+priv fn ordered_components(
+    offsets: [u32], mut storage: [u32], mut marks: [u8], mut pass: ComponentPass, budget: u64,
+    mut labels: [u32],
+) -> u32 {
+    let n = marks.len()
+    // Lining and armhole transfer need vertex-to-component IDs. Produce
+    // them on the one-shot walk only, at the same time as queue visits.
+    if labels.len() != 0 && (labels.len() != n || budget != 0) { return 0 }
+    let component = 0u32
+    let base = storage.len() - n
+    let seed = pass.next
+    let head = pass.head
+    let tail = pass.tail
+    if seed > n || head < base || head > tail || tail > storage.len() { return 0 }
+    let spent = 0u64
+    while seed < n || head < tail {
+        if budget != 0 && spent >= budget {
+            pass.next = seed
+            pass.head = head
+            pass.tail = tail
+            return 2
+        }
+        if head == tail {
+            let id = seed
+            seed += 1
+            if marks[id] != 0 {
+                spent += 1
+                continue
+            }
+            marks[id] = 1
+            storage[tail] = id.to_u32()
+            tail += 1
+        }
+        let i = storage[head].to_u64()
+        if labels.len() != 0 { labels[i] = component }
+        head += 1
+        let first = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if budget != 0 {
+            if end < first || end > base { return 0 }
+            spent += 1 + end - first
+        }
+        for j in first..end {
+            let id = storage[j] & 0x7fffffff
+            if marks[id.to_u64()] != 0 { continue }
+            marks[id.to_u64()] = 1
+            storage[tail] = id
+            tail += 1
+        }
+        if head == tail {
+            storage[tail - 1] |= INCOMING
+            component += 1
+        }
+    }
+    if tail == storage.len() { 1 } else { 0 }
+}

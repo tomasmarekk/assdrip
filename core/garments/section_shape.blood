@@ -1,0 +1,274 @@
+namespace ad_core
+
+// Sorted section points belong to the editing workspace. Consume each
+// row in place instead of flattening up to eight million samples per fit.
+// Each 121-row table is normalized by height. A zero radius marks a gap.
+@repr(C)
+pub struct SectionFit {
+    pub extent: [f64; 2]
+    pub pit: [f64; 2]
+    pub end: [f64; 2]
+    pub split: f64
+    pub cut: u32
+    pub body: u32
+    pub cursor: u32
+    pub padding: u32
+}
+
+@derive(Copy)
+priv struct SectionBounds {
+    priv low: DressAxis
+    priv high: DressAxis
+}
+
+priv fn section_bounds() -> SectionBounds {
+    let far = std.f64.INFINITY
+    SectionBounds { low: dress_axis(far, far), high: dress_axis(-far, -far) }
+}
+
+priv fn include_section(mut box: SectionBounds, x: f64, z: f64) {
+    box.low.x = box.low.x.min(x)
+    box.low.z = box.low.z.min(z)
+    box.high.x = box.high.x.max(x)
+    box.high.z = box.high.z.max(z)
+}
+
+priv fn no_section() -> PatternOval {
+    PatternOval { mid: dress_axis(0.0, 0.0), radius: dress_axis(0.0, 0.0) }
+}
+
+priv fn measured_oval(box: SectionBounds) -> PatternOval {
+    let rx = (box.high.x - box.low.x) * 0.5
+    let rz = (box.high.z - box.low.z) * 0.5
+    if rx <= 0.002 || rz <= 0.002 { return no_section() }
+    let x = (box.high.x + box.low.x) * 0.5
+    let z = (box.high.z + box.low.z) * 0.5
+    PatternOval { mid: dress_axis(x, z), radius: dress_axis(rx, rz) }
+}
+
+priv fn section_lerp(a: PatternOval, b: PatternOval, t: f64) -> PatternOval {
+    PatternOval { mid: skirt_mix(a.mid, b.mid, t), radius: skirt_mix(a.radius, b.radius, t) }
+}
+
+// Carry the nearest preceding section through a gap, then soften five
+// times. Keep the unmodified left neighbour rather than cloning each table.
+priv fn soften_table(mut rows: [PatternOval]) -> bool {
+    let first = 0u64
+    while first < rows.len() && rows[first].radius.x == 0.0 { first += 1 }
+    if first == rows.len() { return false }
+    let last = rows[first]
+    for row in mut rows {
+        if row.radius.x > 0.0 { last = row } else { row = last }
+    }
+    for _ in 0..5u64 {
+        let left = rows[0]
+        for i in 1..rows.len() - 1 {
+            let current = rows[i]
+            rows[i] = section_lerp(current, section_lerp(left, rows[i + 1], 0.5), 0.66)
+            left = current
+        }
+    }
+    true
+}
+
+// A mirrored row visits negative x in reverse order. Keep the first
+// maximum in traversal order to choose the same seam on an exact tie.
+priv fn section_gap(row: [DressAxis], sign: f64, cut: f64, far: f64) -> (f64, f64, bool) {
+    let previous = -1.0f64
+    let outside = true
+    let best = -1.0f64
+    let edge = 0.0f64
+    for p in row {
+        let x = p.x * sign
+        if x < 0.0 { continue }
+        if x <= cut { outside = false }
+        if previous >= 0.0 {
+            let center = (previous + x) * 0.5
+            let gap = (x - previous).abs()
+            if center >= cut && center <= far && gap > best {
+                best = gap
+                edge = center
+            }
+        }
+        previous = x
+    }
+    (edge, best, outside)
+}
+
+// On each side, find the actual gap between the torso and inner sleeve.
+// A detached sleeve can be the only component on that side of the row.
+priv fn measure_sleeve(
+    row: [DressAxis], sign: f64, width: f64, extent: f64, t: f64, body: bool,
+) -> (f64, PatternOval) {
+    if body && (t < 0.55 || t >= 0.76) { return (0.0, no_section()) }
+    if !body && (width < extent * 0.55 || t > 0.82) { return (0.0, no_section()) }
+    let cut = if body { 0.085f64 } else { (extent * 0.38).max(0.20) }
+    let far = width * 0.94
+    let (edge, best, outside) = section_gap(row, sign, cut, far)
+    let gap_limit = if body { 0.009f64 } else { 0.006f64 }
+    if best <= gap_limit || width - edge <= 0.02 {
+        if !outside { return (0.0, no_section()) }
+        edge = cut
+    }
+    let bounds = section_bounds()
+    for p in row {
+        let x = p.x * sign
+        if x >= edge { include_section(mut bounds, x, p.z) }
+    }
+    let oval = measured_oval(bounds)
+    if oval.radius.x == 0.0 || oval.radius.x > 0.18 || oval.radius.z > 0.16 {
+        return (0.0, no_section())
+    }
+    (edge, oval)
+}
+
+priv fn trace_sleeve(mut fit: SectionFit, side: u64, mut edge: [f64], mut rows: [PatternOval]) -> bool {
+    let last = 0u64
+    let total = 0u64
+    for i in 0..121u64 {
+        if edge[i] == 0.0 { continue }
+        let x = edge[last]
+        let y = edge[i]
+        if total == 0 {
+            fit.end[side] = i.to_f64() / 120.0
+            std.slice.fill(mut edge[..i], y)
+        } else {
+            for j in last..i { edge[j] = x + (y - x) * (j - last).to_f64() / (i - last).to_f64() }
+        }
+        total += 1
+        last = i
+    }
+    let pit = last.to_f64() / 120.0
+    if total < 3 || pit - fit.end[side] < 0.035 || pit >= 0.95 { return false }
+    let tip = edge[last]
+    std.slice.fill(mut edge[last..], tip)
+    fit.pit[side] = pit
+    soften_table(mut rows)
+}
+
+priv fn measure_core(
+    row: [DressAxis], t: f64, mut fit: SectionFit, boundary: [f64],
+    mut tables: [PatternOval], index: u64,
+) {
+    let trunk = section_bounds()
+    let left = section_bounds()
+    let right = section_bounds()
+    let body = fit.body == 1
+    let limit = if t > 0.69 {
+        0.087 + 0.052 * pattern_ramp(0.74, 0.79, t)
+    } else {
+        0.14 - 0.053 * pattern_ramp(0.62, 0.685, t)
+    }
+    let leg = fit.cut == GRADE_LEGS && t < (if body { 0.55f64 } else { 0.96f64 })
+    let both = false
+    let central = false
+    let prev = -1.0f64
+    let seen = false
+    for p in row {
+        if leg && seen {
+            if prev < 0.0 && p.x > 0.0 && p.x - prev > 0.009 { both = true }
+            if prev >= 0.0 && (prev + p.x) * 0.5 <= 0.03 { central = true }
+        }
+        prev = p.x
+        seen = true
+        if !body || p.x.abs() < 0.145 {
+            if p.x <= 0.0 { include_section(mut left, -p.x, p.z) }
+            if p.x >= 0.0 { include_section(mut right, p.x, p.z) }
+        }
+        if body {
+            if p.x.abs() >= limit { continue }
+        } else if fit.cut == GRADE_SLEEVES {
+            let side = if p.x > 0.0 { 1u64 } else { 0u64 }
+            let edge = boundary[side * 121..side * 121 + 121]
+            if grade_share(fit.pit[side], edge, point3(p.x, t, p.z)) >= 0.5 { continue }
+        }
+        include_section(mut trunk, p.x, p.z)
+    }
+    if both && central { fit.split = t }
+    let center = measured_oval(trunk)
+    center.radius.x += center.mid.x.abs()
+    center.mid.x = 0.0
+    tables[index] = center
+    tables[121 + index] = measured_oval(left)
+    tables[242 + index] = measured_oval(right)
+}
+
+/// A sleeve fit uses one pass for the divisions and a second for the
+/// trunk. All other cuts need just one. 1 = continue, 2 = ready,
+/// 3 = ambiguous sleeves, 4 = no section. Nothing is published on error.
+priv fn section_step(
+    row: [DressAxis], mut fit: SectionFit, mut boundary: [f64], mut tables: [PatternOval],
+) -> u32 {
+    if row.len() > 8000000 || fit.cut > GRADE_SLEEVES || fit.body > 1 ||
+        boundary.len() != 242 || tables.len() != 605 { return 0 }
+    let sleeves = fit.cut == GRADE_SLEEVES
+    if fit.cursor >= 242 || (!sleeves && fit.cursor >= 121) { return 0 }
+    // The second pass reads the exact same immutable slices.
+    if fit.cursor < 121 {
+        let previous = -std.f64.INFINITY
+        for p in row {
+            if !p.x.is_finite() || !p.z.is_finite() || p.x < previous { return 0 }
+            previous = p.x
+        }
+    }
+    let index = fit.cursor.to_u64() % 121
+    let t = index.to_f64() / 120.0
+    let arms = sleeves && fit.cursor < 121
+    fit.cursor += 1
+    if arms {
+        for side in 0..2u64 {
+            let sign = if side == 0 { -1.0f64 } else { 1.0f64 }
+            let width = if row.len() == 0 { 0.0f64 } else if side == 0 {
+                (-row[0].x).max(0.0)
+            } else { row[row.len() - 1].x.max(0.0) }
+            let (edge, oval) = measure_sleeve(row, sign, width, fit.extent[side], t, fit.body == 1)
+            boundary[side * 121 + index] = edge
+            tables[363 + side * 121 + index] = oval
+        }
+        if index == 120 {
+            for side in 0..2u64 {
+                let offset = side * 121
+                if !trace_sleeve(mut fit, side, mut boundary[offset..offset + 121],
+                    mut tables[363 + offset..484 + offset]) { return 3 }
+            }
+            fit.split = 0.5 * (fit.pit[0] + fit.pit[1])
+        }
+        return 1
+    }
+    measure_core(row, t, mut fit, boundary, mut tables, index)
+    if index != 120 { return 1 }
+    if fit.cut == GRADE_LEGS {
+        fit.split = if fit.body == 1 { fit.split.clamp(0.435, 0.493) } else { fit.split.clamp(0.53, 0.88) }
+    }
+    for i in 0..3u64 {
+        if !soften_table(mut tables[i * 121..i * 121 + 121]) { return 4 }
+    }
+    2
+}
+
+/// Measure the same ordered sections for both sleeve and trunk passes.
+/// Endpoint heights use the nearest interior row, but the outer rows
+/// still contribute to the maximum sleeve extent.
+@export("ad_section_shape")
+pub fn section_shape(
+    points: [DressAxis], offsets: [u64], mut fit: SectionFit,
+    mut boundary: [f64], mut tables: [PatternOval],
+) -> u32 {
+    if !section_layout(offsets, points.len()) || fit.cursor != 0 { return 0 }
+    fit.extent = [0.0f64; 2]
+    for i in 0..121u64 {
+        if offsets[i] == offsets[i + 1] { continue }
+        let left = points[offsets[i]].x
+        let right = points[offsets[i + 1] - 1].x
+        if !left.is_finite() || !right.is_finite() { return 0 }
+        fit.extent[0] = fit.extent[0].max(-left)
+        fit.extent[1] = fit.extent[1].max(right)
+    }
+    for step in 0..242u64 {
+        let index = step % 121
+        let i = if index == 0 { 1u64 } else if index == 120 { 119u64 } else { index }
+        let status = section_step(points[offsets[i]..offsets[i + 1]], mut fit, mut boundary, mut tables)
+        if status != 1 { return status }
+    }
+    0
+}

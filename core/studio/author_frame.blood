@@ -1,0 +1,107 @@
+namespace ad_core
+
+// Missing results carry the live revision. This leaves every u64 value,
+// including zero and the maximum, available to an actual edit.
+@repr(C) @derive(Copy)
+pub struct AuthorFrame {
+    pub revision: u64
+    pub worker: u64
+    pub preview: u64
+    pub inspection: u64
+    pub review: u64
+    pub editing: u8
+    pub playing: u8
+    pub matching: u8
+    pub profile: u8
+    pub weighted: u8
+    pub posed: u8
+    pub inbox: u8 = 0
+    pub proposal: u8 = 0
+    pub before: u8 = 0
+    pub action: u8 = 0
+}
+
+priv fn author_tools(frame: AuthorFrame) -> u16 {
+    if frame.playing != 0 { return 8 }
+    if frame.profile == 0 { return if frame.matching == 0 { 2u16 } else { 1u16 } }
+    if frame.matching == 0 { return if frame.weighted == 0 { 3u16 } else { 4u16 } }
+    if frame.weighted != 0 { return 7 }
+    if frame.posed == 0 { 5u16 } else { 6u16 }
+}
+
+// The first column describes a successful restore (or no restore), the
+// second an unsuccessful restore. An expired proposal cannot be recovered.
+// A current one survives a failed attempt to toggle or dismiss it.
+@repr(C) @derive(Copy)
+pub struct AuthorUpdate {
+    pub cancel: u8 = 0
+    pub expire_inspection: u8 = 0
+    pub expire_review: u8 = 0
+    pub receive: u8 = 0
+    pub show: u8 = 0
+    pub restore: u8 = 0
+    pub accept: u8 = 0
+    pub discard: [u8; 2] = [0u8; 2]
+    pub dirty: [u8; 2] = [0u8; 2]
+    pub before: [u8; 2] = [0u8; 2]
+}
+
+priv const AUTHOR_WAITING: u16 = 9
+priv const AUTHOR_COMPARE: u16 = 10
+
+// A worker can be waiting (1), finished without a proposal (2), or
+// finished with a mesh (3). Pending results are still owned by the task.
+// An edit may invalidate a result that is already in its mailbox.
+@export("ad_author_frame")
+pub fn author_update(frame: AuthorFrame, mut plan: AuthorUpdate) -> u16 {
+    update_author(frame, mut plan)
+}
+
+priv fn update_author(frame: AuthorFrame, mut plan: AuthorUpdate) -> u16 {
+    plan = AuthorUpdate {}
+    if (frame.editing | frame.playing | frame.matching | frame.profile |
+        frame.weighted | frame.posed | frame.proposal | frame.before) > 1 ||
+        frame.inbox > 3 || frame.action > 3 ||
+        (frame.inbox != 0 && frame.proposal != 0) { return 0 }
+    plan.before = [frame.before; 2]
+    let invalidate = frame.editing != 0 || frame.playing != 0
+    if frame.inspection != frame.revision { plan.expire_inspection = 1 }
+    if frame.review != frame.revision { plan.expire_review = 1 }
+    if invalidate || frame.worker != frame.revision { plan.cancel = 1 }
+    let stale = invalidate || frame.preview != frame.revision
+    if stale {
+        plan.discard[0] = 1
+        if frame.proposal != 0 && frame.playing == 0 {
+            plan.restore = 1
+            plan.discard[1] = 1
+            plan.dirty = [1u8; 2]
+        }
+    }
+    if frame.inbox != 0 && plan.cancel == 0 {
+        if frame.inbox == 1 { return AUTHOR_WAITING }
+        plan.receive = 1
+        if frame.inbox == 3 {
+            plan.show = 1
+            plan.before[0] = 0
+            plan.dirty[0] = 1
+            return AUTHOR_COMPARE
+        }
+    }
+    if frame.proposal == 0 || stale { return author_tools(frame) }
+
+    if frame.action == 1 {
+        plan.dirty[0] = 1
+        plan.before[0] = 1 - frame.before
+        if frame.before == 0 {
+            plan.restore = 1
+            plan.dirty[1] = 1
+        } else { plan.show = 1 }
+    } else if frame.action == 2 {
+        plan.accept = 1
+    } else if frame.action == 3 {
+        plan.discard[0] = 1
+        plan.dirty[0] = 1
+        if frame.before == 0 { plan.restore = 1 }
+    }
+    AUTHOR_COMPARE
+}

@@ -1,0 +1,142 @@
+namespace ad_core
+
+// Read once, before a tool handles the event and can change the next frame.
+@repr(C) @derive(Copy)
+pub struct OrbitTools {
+    pub matching: u8 = 0
+    pub brush: u8 = 0
+    pub clip: u8 = 0
+    pub posing: u8 = 0
+    pub playing: u8 = 0
+    pub ready: u8 = 0
+    pub visible: u8 = 0
+    pub placing: u8 = 0
+    pub applied: u8 = 0
+}
+
+// Only projection routes an editor gesture. Upload and orbit updates
+// consume the scene flags without copying any keyboard or pointer input.
+@repr(C) @derive(Copy)
+pub struct FrameInput {
+    pub tools: OrbitTools = OrbitTools {}
+    pub editable: u8 = 0
+    pub stale: u8 = 0
+    pub stroke: u8 = 0
+    pub cancel: u8 = 0
+    pub pointer: u8 = 0
+    pub click: u8 = 0
+    pub started: u8 = 0
+    pub held: u8 = 0
+    pub hover: u8 = 0
+}
+
+priv fn valid_tools(t: OrbitTools) -> bool {
+    (t.matching | t.brush | t.clip | t.posing | t.playing | t.ready |
+        t.visible | t.placing | t.applied) <= 1
+}
+
+priv fn valid_input(event: FrameInput) -> bool {
+    valid_tools(event.tools) && (event.editable | event.stale | event.stroke |
+        event.cancel | event.pointer | event.click | event.started | event.held | event.hover) <= 1
+}
+
+priv fn brush_owns_pointer(t: OrbitTools) -> bool {
+    t.matching == 0 && t.brush == 1 && (t.clip == 0 || (t.posing == 1 && t.playing == 0)) &&
+        t.ready == 1 && t.visible == 1
+}
+
+// The orbit hint and sculpt admission are different. A paused-edit
+// gesture uses its own flag even if the player has not consumed Pause.
+// Losing the pointer rolls back the preview. An explicit cancellation
+// also leaves the brush tool. A click begins and ends in this frame.
+priv fn brush_event(event: FrameInput) -> u8 {
+    let t = event.tools
+    if event.cancel != 0 { return 2 }
+    if event.editable == 0 || event.stale == 1 || t.matching == 1 || t.ready == 0 ||
+        (t.clip == 1 && t.posing == 0) || t.visible == 0 || t.brush == 0 { return 1 }
+    if event.pointer == 0 { return if event.stroke == 1 { 3u8 } else { 0u8 } }
+    if event.click == 1 { return 7 }
+    if event.started == 1 { return if event.held == 0 { 7u8 } else { 5u8 } }
+    if event.hover == 0 && event.stroke == 0 { return 0 }
+    if event.held == 0 { 6 } else { 4 }
+}
+
+// The editor measures bounds only for a frame request. Input to the same
+// camera can also arrive without any scene geometry (pointer and hotkeys).
+// The zoom factor comes from the same binary32 CRT exponential as egui.
+@repr(C) @derive(Copy)
+pub struct OrbitInput {
+    pub angles: [f32; 2] = [0.0, 0.0]
+    pub pan: [f32; 2] = [0.0, 0.0]
+    pub zoom: f32 = 1.0
+    pub factor: f32 = 1.0
+    pub delta: [f32; 2] = [0.0, 0.0]
+    pub ortho: u8 = 0
+    pub keyboard: u8 = 0
+    pub flip: u8 = 0
+    pub front: u8 = 0
+    pub side: u8 = 0
+    pub top: u8 = 0
+    pub toggle: u8 = 0
+    pub gizmo: u8 = 0
+    pub tools: OrbitTools = OrbitTools {}
+    pub alt: u8 = 0
+    pub primary: u8 = 0
+    pub middle: u8 = 0
+    pub over: u8 = 0
+}
+
+priv fn move_camera(mut v: OrbitInput) -> bool {
+    if (v.ortho | v.keyboard | v.flip | v.front | v.side | v.top | v.toggle |
+        v.gizmo | v.alt | v.primary | v.middle | v.over) > 1 || !valid_tools(v.tools) { return false }
+    if v.gizmo == 1 { return true }
+    if v.keyboard == 1 {
+        v.ortho ^= v.toggle
+        if (v.front | v.side | v.top) != 0 {
+            let half = 1.5707963267948966f32
+            let yaw = if v.side == 1 && v.top == 0 { half } else { 0.0f32 }
+            let pitch = if v.top == 1 { half } else { 0.0f32 }
+            v.angles = if v.flip == 1 { [yaw + 3.141592653589793f32, -pitch] } else { [yaw, pitch] }
+        }
+    }
+    if v.primary == 1 && !brush_owns_pointer(v.tools) && (v.tools.placing == 0 || v.alt == 1) {
+        if !v.delta[0].is_finite() || !v.delta[1].is_finite() || !v.angles[1].is_finite() { return false }
+        v.angles[0] -= v.delta[0] * 0.009
+        v.angles[1] = (v.angles[1] + v.delta[1] * 0.009).max(-1.57).min(1.57)
+    }
+    if v.middle == 1 {
+        v.pan[0] += v.delta[0]
+        v.pan[1] += v.delta[1]
+    }
+    if v.over == 1 {
+        // The native exponential can underflow to zero or overflow to infinity.
+        // Clamp the product only after rejecting NaN (including 0 * infinity).
+        let next = v.zoom * v.factor
+        if next.is_nan() || v.factor < 0.0 { return false }
+        v.zoom = next.max(0.1).min(25.0)
+    }
+    v.angles[0].is_finite() && v.angles[1].is_finite() &&
+        v.pan[0].is_finite() && v.pan[1].is_finite() && v.zoom.is_finite()
+}
+
+/// Apply framing and navigation to a single snapshot. Empty bounds leave
+/// the current pivot unchanged. Projection consumes the accepted pose.
+@export("ad_view_frame")
+pub fn orbit_update(
+    points: [Position], extra: [Position], selection: [Triangle], mut frame: [f32],
+    mut controls: [OrbitInput],
+) -> u32 {
+    if controls.len() > 1 { return 0 }
+    let input = OrbitInput {}
+    if controls.len() == 1 {
+        input = controls[0]
+        if !move_camera(mut input) { return 0 }
+    }
+    if frame.len() != 0 {
+        if view_frame(points, extra, selection, mut frame) == 0 { return 0 }
+    } else if controls.len() == 0 || points.len() != 0 || extra.len() != 0 || selection.len() != 0 {
+        return 0
+    }
+    if controls.len() == 1 { controls[0] = input }
+    1
+}

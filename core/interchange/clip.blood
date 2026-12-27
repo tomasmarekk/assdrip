@@ -1,0 +1,147 @@
+namespace ad_core
+
+// ADC1 stores row-major 3x4 binary32 affine transforms. The host keeps
+// column-major 4x4 binary64 matrices for all animation calculations.
+priv const INCOMPLETE_FRAME: u64 = 19
+priv const BAD_GLOBAL_MATRIX: u64 = 20
+
+priv const CLIP_MISMATCH: u64 = 21
+
+priv const CLIP_BLOCK: u64 = 1024
+
+// The cursor counts complete transforms. The next request is in host
+// units: matrices when reading and bytes when writing. Only the initial
+// validation may set a nonzero total. A page may cross a frame boundary.
+@repr(C) @derive(Copy)
+pub struct ClipStream {
+    pub total: u64 = 0
+    pub cursor: u64 = 0
+    pub request: u64 = 0
+    pub bones: u32 = 0
+    pub rate_num: u32 = 0
+    pub rate_den: u32 = 0
+}
+
+priv fn clip_page(stream: ClipStream) -> u64 {
+    if stream.cursor >= stream.total || stream.total > 36000 * 65535u64 ||
+        stream.cursor % CLIP_BLOCK != 0 { return 0 }
+    std.num.min(stream.total - stream.cursor, CLIP_BLOCK)
+}
+
+// Check the slice bounds once per record, outside the transpose.
+priv fn unpack_transform(record: [u8], mut matrix: [f64]) {
+    for c in 0..4u64 {
+        for r in 0..3u64 {
+            matrix[4 * c + r] = scalar(record, 16 * r + 4 * c).to_f64()
+        }
+        matrix[4 * c + 3] = if c == 3 { 1.0 } else { 0.0 }
+    }
+}
+
+/// Check the entire packet before requesting space in the destination.
+/// All binary defects take precedence over a stale motion.json declaration.
+/// Subsequent calls borrow the same packet and only the next initialized page.
+@export("ad_clip_read")
+pub fn read_clip_page(
+    data: [u8], declaration: [u64], mut stream: ClipStream, mut matrices: [f64],
+) -> u64 {
+    if stream.total == 0 {
+        if stream.cursor != 0 || stream.request != 0 || matrices.len() != 0 { return BAD_LENGTH }
+        let status = validate_clip(data)
+        if status != 0 { return status }
+        if declaration.len() != 0 {
+            if declaration.len() != 5 { return BAD_LENGTH }
+            for i in 0..4u64 {
+                if declaration[i] != word(data, 4 + 4 * i) { return CLIP_MISMATCH }
+            }
+            if declaration[4] != declaration[1] { return CLIP_MISMATCH }
+        }
+        stream.total = (data.len() - 24) / 48
+        stream.bones = std.bytes.load_u32_le(data, 8)
+        stream.rate_num = std.bytes.load_u32_le(data, 12)
+        stream.rate_den = std.bytes.load_u32_le(data, 16)
+    } else {
+        let n = clip_page(stream)
+        if n == 0 || stream.request != n || matrices.len() != 16 * n ||
+            data.len() != 24 + 48 * stream.total { return BAD_LENGTH }
+        for i in 0..n {
+            let at = 24 + 48 * (stream.cursor + i)
+            unpack_transform(data[at..at + 48], mut matrices[16 * i..16 * i + 16])
+        }
+        stream.cursor += n
+    }
+    stream.request = clip_page(stream)
+    0
+}
+
+/// Check every global before publishing even the header to a stream.
+priv fn prepare_clip(
+    matrices: [f64], bones: u32, num: u32, den: u32, mut header: [u8],
+) -> u64 {
+    if bones == 0 || bones > 65535 { return BAD_CLIP_SHAPE }
+    let frames = matrices.len() / 16 / bones.to_u64()
+    if frames == 0 || frames > 36000 { return BAD_CLIP_SHAPE }
+    if num == 0 || num > 240000 || den == 0 || den > 10000 { return BAD_RATE }
+    if frames * bones.to_u64() * 16 != matrices.len() { return INCOMPLETE_FRAME }
+    if header.len() != 24 { return BAD_LENGTH }
+    for i in 0..matrices.len() / 16 {
+        let m = matrices[16 * i..16 * (i + 1)]
+        if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 {
+            return BAD_GLOBAL_MATRIX
+        }
+        for x in m {
+            if !x.to_f32().is_finite() { return BAD_GLOBAL_MATRIX }
+        }
+    }
+    header[0] = 'A'
+    header[1] = 'D'
+    header[2] = 'C'
+    header[3] = '1'
+    let fields = [frames.to_u32(), bones, num, den, 0]
+    for i in 0..fields.len() {
+        std.bytes.store_u32_le_slice(mut header, 4 + 4 * i, fields[i])
+    }
+    0
+}
+
+/// Encode a clip in frame order. A nonempty inverse bind table requests
+/// the complete GPU palette. The disk writer has no bind table and pages
+/// ADC1 records. Never switch to a palette midway through an ADC1 stream.
+@export("ad_clip_write")
+pub fn encode_clip(
+    matrices: [f64], inverse: [f64], mut stream: ClipStream, mut bytes: [u8],
+) -> u64 {
+    if inverse.len() == 0 { return write_clip_page(matrices, mut stream, mut bytes) }
+    if stream.total != 0 || stream.cursor != 0 || stream.request != 0 { return BAD_LENGTH }
+    if inverse.len() != stream.bones.to_u64() * 16 || matrices.len() < inverse.len() {
+        return CLIP_MISMATCH
+    }
+    if preview_palette(matrices, inverse, mut bytes) == 1 { 0 } else { BAD_GLOBAL_MATRIX }
+}
+
+/// Write the header only after validating every input transform. Subsequent
+/// requests are always sized to fit the first buffer, including the tail.
+priv fn write_clip_page(matrices: [f64], mut stream: ClipStream, mut bytes: [u8]) -> u64 {
+    if stream.total == 0 {
+        if stream.cursor != 0 || stream.request != 0 { return BAD_LENGTH }
+        let status = prepare_clip(matrices, stream.bones, stream.rate_num, stream.rate_den, mut bytes)
+        if status != 0 { return status }
+        stream.total = matrices.len() / 16
+    } else {
+        let n = clip_page(stream)
+        if n == 0 || stream.request != n * 48 || bytes.len() != stream.request ||
+            matrices.len() != 16 * stream.total { return BAD_LENGTH }
+        for i in 0..n {
+            let at = 16 * (stream.cursor + i)
+            for r in 0..3u64 {
+                for c in 0..4u64 {
+                    let x = matrices[at + 4 * c + r].to_f32()
+                    std.bytes.store_u32_le_slice(mut bytes, 48 * i + 16 * r + 4 * c, x.to_bits())
+                }
+            }
+        }
+        stream.cursor += n
+    }
+    stream.request = 48 * clip_page(stream)
+    0
+}

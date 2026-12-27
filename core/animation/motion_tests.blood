@@ -1,0 +1,223 @@
+namespace ad_core
+
+test "linings share sources, reject duplicate, chained and invalid assignments" {
+    let out = [0u32; 4]
+    assert motion_linings([3, 1, 0, 1], mut out) == 1
+    assert out == [1u32, 0xffffffff, 0xffffffff, 1]
+    assert motion_linings([2, 2], mut out) == 0
+    assert motion_linings([0, 1, 0, 2], mut out) == 0
+    assert motion_linings([0, 1, 1, 2], mut out) == 0
+    assert motion_linings([1, 2, 0, 1], mut out) == 0
+    assert motion_linings([4, 0], mut out) == 0
+    assert motion_linings([0, 4], mut out) == 0
+    assert motion_linings([0], mut out) == 0
+}
+
+priv fn motion_hit(d: f64, open: u64) -> SurfaceHit {
+    SurfaceHit {
+        point: point3(0.25, 0.0, 0.0), normal: point3(0.0, 0.0, 1.0), bary: point3(0.75, 0.25, 0.0),
+        distance: d, face: 0, ambiguous: open,
+    }
+}
+
+test "motion trust and automatic band preserve inclusive distance bounds" {
+    let n = point3(0.0, 0.0, 0.5)
+    let hits = [motion_hit(0.1, 0), motion_hit(0.09, 1), motion_hit(0.09, 0), motion_hit(0.11, 0)]
+    let normals = [n, n, scale3(n, -1.0), n]
+    let ok = [0u8; 4]
+    assert motion_anchors(hits, normals, 0.1, 0, mut ok) == 1
+    assert ok[0] == 1 && ok[1] == 0 && ok[2] == 0 && ok[3] == 0
+    assert motion_anchors(hits, normals, 0.1, 1, mut ok) == 1
+    assert ok[2] == 1 && ok[3] == 0
+    assert motion_anchors(hits, [], 0.1, 0, mut ok) == 0
+    assert motion_anchors(hits, normals[..1], 0.1, 1, mut ok) == 0
+    assert motion_anchors(hits, [], 0.1, 1, mut ok) == 1
+    assert ok == [1u8, 0, 1, 0]
+    assert motion_anchors(hits, normals, 0.1, 2, mut ok) == 0
+    let limit = 0.0
+    let far = [motion_hit(0.1,1), motion_hit(0.30,0), motion_hit(0.285,0), motion_hit(0.301,0)]
+    assert motion_band(far, [0,1,2,3], mut limit) && limit == 0.30
+    limit = 0.0
+    assert motion_band(far, [0,4], mut limit) == false
+    assert motion_band([motion_hit(-1.0,0)], [0], mut limit) == false
+    assert motion_band([motion_hit(std.f64.INFINITY,0)], [0], mut limit) == false
+    assert motion_band([motion_hit(0.01,2)], [0], mut limit) == false
+    limit = 0.31
+    assert motion_band(far, [0,1], mut limit) == false
+}
+
+test "motion patch probes stay within the original radius" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let nodes = [BvhNode { low: a, high: add3(b,c), start: 0, end: 1, left: 0, right: 0 }]
+    let tri = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let p = point3(0.25, 0.0, 0.004)
+    let hits = [motion_hit(0.004, 1)]
+    let accepted = [1u8]
+    assert motion_patch([a,b,c], [tri], [7], [0], nodes, [p], [0], 0.004, mut hits, mut accepted) == 1
+    assert accepted[0] == 0 && hits[0].ambiguous == 1
+    assert motion_patch([a,b,c], [tri], [7], [0], nodes, [p], [0], 0.006, mut hits, mut accepted) == 1
+    assert accepted[0] == 1 && hits[0].ambiguous == 0
+    assert (hits[0].distance - 0.005).abs() < 1e-12
+    assert (hits[0].point.y - 0.003).abs() < 1e-12
+}
+
+test "motion support keeps ambiguous edges for retry and queries trim on its own surface" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let points = [a, b, c]
+    let nodes = [BvhNode { low: a, high: add3(b,c), start: 0, end: 1, left: 0, right: 0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let cloth = [point3(0.25, 0.0, 0.002), point3(0.25, 0.01, 0.002), point3(0.25, 0.02, 0.002)]
+    let down = [point3(0.0,0.0,-1.0); 3]
+    let hits = [motion_hit(0.0, 1), motion_hit(0.0, 1), motion_hit(0.0, 1)]
+    let ok = [1u8; 3]
+    assert motion_contacts(points, faces, [7], [0], nodes, cloth, down, [], 0.01, 0, mut hits, mut ok) == 1
+    assert ok == [0u8, 0, 0]
+    assert motion_contacts(points, faces, [7], [0], nodes, cloth, down, [], 0.01, 1, mut hits, mut ok) == 1
+    assert ok == [0u8, 1, 1] && hits[0].ambiguous == 1
+    assert motion_contacts(points, faces, [7], [0], nodes, cloth, [], [0,1,2], 0.01, 2, mut hits, mut ok) == 1
+    assert ok == [1u8, 0, 0] && hits[0].ambiguous == 0 && hits[0].distance > 0.003
+    let all = [a,b,c,cloth[0],cloth[1],cloth[2]]
+    let ids = [0u64; 3]
+    assert motion_panel_contacts(all, faces, [7], [0], nodes, [3,5,4], 0, mut hits, mut ids) == 4
+    assert ids == [3u64,5,4] && hits[0].ambiguous == 1
+    assert motion_panel_contacts(all, faces, [7], [0], nodes, [3,4,6], 0, mut hits, mut ids) == 0
+    assert motion_panel_contacts(all, faces, [7], [0], nodes, [3,4,5], 0, mut hits, mut ids[..2]) == 0
+}
+
+test "motion support rejects missing directions, invalid probes, pass and batch overflow" {
+    let p = point3(0.25,0.25,0.0)
+    let nodes = [BvhNode { low: p, high: p, start: 0, end: 1, left: 0, right: 0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let hits: Vec<SurfaceHit> = []
+    for _ in 0..257 { hits.push(motion_hit(0.01, 0)) }
+    let ok = [0u8; 257]
+    let cloth = [p; 257]
+    assert motion_contacts(cloth, faces, [7], [0], nodes, cloth, [], [0u64;257], 0.1, 2, mut hits[..], mut ok) == 0
+    let h = [motion_hit(0.01, 2)]
+    let o = [1u8]
+    for mode in [0u32,1,2,4] {
+        assert motion_contacts(cloth, faces, [7], [0], nodes, [p], [], [0], 0.1, mode, mut h, mut o) == 0
+    }
+    assert motion_contacts(cloth, faces, [7], [0], nodes, [p], [p], [], 0.1, 3, mut h, mut o) == 0
+    assert motion_contacts(cloth, faces, [7], [0], nodes, [p], [p], [], 0.1, 1, mut h, mut ok) == 0
+}
+
+test "motion trim requires three contacts and rejects a distant tail atomically" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(0.08, 0.0, 0.0)
+    let hits = [motion_hit(0.003, 0), motion_hit(0.0, 1), motion_hit(0.003, 0), motion_hit(0.018, 0)]
+    let selected = [0u64; 4]
+    let ids = [0u64,2,1,3]
+    assert trim_contacts([a,a,a,b], ids, mut hits, mut selected) == 4
+    assert selected[0] == 0 && selected[1] == 2 && selected[2] == 1
+    assert trim_contacts([a,a,a,scale3(b, 1.001)], ids, mut hits, mut selected) == 1
+    hits[2].distance = 0.00301
+    assert trim_contacts([a,a,a,b], ids, mut hits, mut selected) == 1
+}
+
+test "motion panel projection retains explicit zero terms only on linings" {
+    let hits = [motion_hit(0.003, 0), motion_hit(0.004, 0)]
+    let weights = [Weight { bone: 1, value: 0.75 }, Weight { bone: 1, value: 0.25 },
+        Weight { bone: 2, value: 1.0 }, Weight { bone: 3, value: 1.0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [BoundaryRow { start: 0, end: 1 }, BoundaryRow { start: 1, end: 2 },
+        BoundaryRow { start: 2, end: 3 }]
+    let ends = [0u64; 2]
+    let out = [Weight { bone: 0, value: 0.0 }; 4]
+    assert project_rows(faces, hits, corners, weights, 1, 0.003, mut ends, mut out)
+    assert ends[0] == 2 && ends[1] == 2
+    assert out[0].bone == 1 && out[0].value == 0.625
+    assert out[1].bone == 2 && out[1].value == 0.0
+    assert project_rows(faces, hits, corners, weights, 0, 0.003, mut ends, mut out)
+    assert ends[0] == 1 && ends[1] == 1
+    corners[2].end = 1
+    assert !project_rows(faces, hits, corners, weights, 0, 0.003, mut ends, mut out)
+}
+
+test "motion panel merge handles shared keys, maximum IDs, invalid order and exact capacity" {
+    let hits = [motion_hit(0.0, 0)]
+    hits[0].bary = point3(0.5, 0.25, 0.25)
+    let rows = [Weight { bone: 1, value: 0.125 }, Weight { bone: 3, value: 0.875 },
+        Weight { bone: 2, value: 0.5 }, Weight { bone: 3, value: 0.5 },
+        Weight { bone: 1, value: 0.75 }, Weight { bone: 3, value: 0.125 },
+        Weight { bone: 0xffffffff, value: 0.125 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [BoundaryRow { start: 0, end: 2 }, BoundaryRow { start: 2, end: 4 },
+        BoundaryRow { start: 4, end: 7 }]
+    let out = [Weight { bone: 0, value: 0.0 }; 4]
+    let ends = [0u64]
+    assert project_rows(faces, hits, corners, rows, 0, 0.01, mut ends, mut out)
+    assert ends[0] == 4 && out[0].bone == 1 && out[0].value == 0.25
+    assert out[1].bone == 2 && out[1].value == 0.125
+    assert out[2].bone == 3 && out[2].value == 0.59375
+    assert out[3].bone == 0xffffffff && out[3].value == 0.03125
+    assert project_rows(faces, hits, corners, rows, 0, 0.01, mut ends, mut out[..3]) && ends[0] == 4
+    rows[2].bone = 3
+    assert !project_rows(faces, hits, corners, rows, 0, 0.01, mut ends, mut out)
+    rows[2].bone = 4
+    assert !project_rows(faces, hits, corners, rows, 0, 0.01, mut ends, mut out)
+    rows[2].bone = 2
+    rows[6].value = std.f64.INFINITY
+    assert !project_rows(faces, hits, corners, rows, 0, 0.01, mut ends, mut out)
+}
+
+priv fn motion_spec() -> Inseam {
+    Inseam {
+        mid: point3(0.0,0.0,0.0), width: 0.2, length: 0.4,
+        step: 0.025, limit: 0.1, phases: 8,
+    }
+}
+
+test "motion inseam resolves a bounded support probe and normalized shifted grids" {
+    let seam = motion_spec()
+    let a = point3(-0.1,0.0,0.0)
+    let b = point3(0.1,0.0,0.0)
+    let c = point3(-0.1,-0.4,0.0)
+    let d = point3(0.1,-0.4,0.0)
+    assert motion_inseam([a,a,c,d], 0.1, 1, mut seam) == 2
+    assert motion_inseam([a,b,c,d], 0.1, 0, mut seam) == 1
+    assert seam.phases == 4 && seam.step == 0.11 * 0.2
+    assert motion_inseam([a,b,c,d], 0.1, 1, mut seam) == 1
+    assert seam.phases == 8 && seam.step == 0.025
+    let plans = [SeamPlan { support: 0.0, field: 0.0, end: 0 }; 2]
+    let queries = [SeamQuery { point: a, basis: 0.0, node: 0 }; 65]
+    let p = point3(0.002, -0.088, 0.001)
+    assert motion_plan(seam, [p,a], [0,0], [1,1], mut plans, mut queries) == 1
+    assert plans[0].support == 1.0 && plans[0].field == 1.0 && plans[0].end == 65
+    assert queries[0].point.x > p.x && queries[0].point.y > p.y
+    assert plans[1].support == 0.0 && plans[1].field == 0.0 && plans[1].end == 65
+    let sum = 0.0f64
+    for i in 1..plans[0].end { sum += queries[i].basis }
+    assert (sum - 1.0).abs() < 1e-12
+    assert motion_plan(seam, [p,a], [0,0], [1,1], mut plans, mut queries[0..64]) == 0
+}
+
+test "motion field mixes support first, retries short output and rejects missing cache records" {
+    let seam = motion_spec()
+    let p = point3(0.25,0.0,0.0)
+    let plans = [SeamPlan { support: 0.5, field: 0.5, end: 2 }]
+    let queries = [SeamQuery { point: p, basis: 1.0, node: 0 }; 2]
+    let hits = [motion_hit(0.0, 0)]
+    let cache = [Weight { bone: 1, value: 0.75 }, Weight { bone: 2, value: 0.25 }]
+    let primary = [motion_hit(0.0, 0)]
+    primary[0].bary = point3(1.0,0.0,0.0)
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let offsets = [0u32,1,2,2]
+    let skin = [Influence { bone: 1, weight: 1.0 }, Influence { bone: 2, weight: 1.0 }]
+    let out = [Weight { bone: 0, value: 0.0 }; 2]
+    let ends = [0u64]
+    assert motion_mix(seam, [p], plans, queries, hits, [2], cache, primary, faces, offsets, skin,
+        mut ends, mut out[0..1]) == 2
+    assert ends[0] == 2
+    assert motion_mix(seam, [p], plans, queries, hits, [2], cache, primary, faces, offsets, skin,
+        mut ends, mut out) == 1
+    assert out[0].bone == 1 && out[0].value == 0.8125
+    assert out[1].bone == 2 && out[1].value == 0.1875
+    queries[0].node = 1
+    assert motion_mix(seam, [p], plans, queries, hits, [2], cache, primary, faces, offsets, skin,
+        mut ends, mut out) == 0
+}

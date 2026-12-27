@@ -1,0 +1,334 @@
+namespace ad_core
+
+// A finite signed gap retains both the penetration threshold and depth.
+// Positive infinity is reserved for grazing or ambiguous samples. Reject
+// overflow before storing a gap so it cannot impersonate that sentinel.
+priv fn review_points(points: [Position], hits: [SurfaceHit], mut gaps: [f64]) -> u32 {
+    if points.len() != hits.len() || points.len() != gaps.len() { return 0 }
+    for i in 0..hits.len() {
+        let h = hits[i]
+        if !finite3(points[i]) || !finite3(h.normal) || !finite3(h.point) || !finite3(h.bary) ||
+            h.face > 0xffffffff ||
+            !h.distance.is_finite() || h.distance < 0.0 || h.ambiguous > 1 { return 0 }
+        if opening_gap(h, points[i]) is .Some(d) {
+            if !d.is_finite() || !(-d * 1000.0).is_finite() { return 0 }
+            gaps[i] = d
+        } else { gaps[i] = std.f64.INFINITY }
+    }
+    1
+}
+
+priv fn selection_hits() -> [SurfaceHit; 16] {
+    [
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+    ]
+}
+
+// Perform the nearest search and gap calculation in one cancellation
+// batch. Keep only a small group of exact hits on the stack.
+@export("ad_review_points")
+pub fn review_surface(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    queries: [Position], mut gaps: [f64],
+) -> u32 {
+    if queries.len() != gaps.len() || queries.len() > 256 { return 0 }
+    let hits = selection_hits()
+    let start = 0u64
+    loop {
+        let end = std.num.min(start + hits.len(), queries.len())
+        let n = end - start
+        let batch = queries[start..end]
+        if query_surface(points, faces, flags, order, nodes, batch, 1, mut hits[..n]) != 1 ||
+            review_points(batch, hits[..n], mut gaps[start..end]) != 1 { return 0 }
+        if end == queries.len() { return 1 }
+        start = end
+    }
+}
+
+// Two bits track membership in the selected part (1) and any other part
+// (2), even when their faces land in different cancellation batches.
+priv fn region_part(
+    faces: [Triangle], start: u64, first: u64, end: u64, mut flags: [u8],
+) -> u32 {
+    if first >= end || start > 0xffffffffffffffff - faces.len() { return 0 }
+    for i in 0..faces.len() {
+        let selected = start + i >= first && start + i < end
+        let bits = if selected { 1u8 } else { 2u8 }
+        let f = faces[i]
+        for id in [f.a, f.b, f.c] {
+            let v = id.to_u64()
+            if v >= flags.len() { return 0 }
+            flags[v] |= bits
+        }
+    }
+    1
+}
+
+// The cursor spans first the faces, then the vertices. Resolve only the
+// selected island, without constructing adjacency or lists of every group.
+// A zero end omits the part filter. An empty forest omits the island filter.
+// Return 0 on invalid input, 1 when complete, or the next cursor plus one.
+priv fn region_mask(
+    faces: [Triangle], start: u64, first: u64, end: u64, seed: u64,
+    mut parent: [u64], mut flags: [u8],
+) -> u64 {
+    let island = parent.len() != 0
+    if (!island && end == 0) || (island && (parent.len() != flags.len() || seed >= parent.len())) ||
+        end > faces.len() || (end == 0 && first != 0) || (end != 0 && first >= end) { return 0 }
+    if start < faces.len() {
+        let next = std.num.min(start + 2048, faces.len())
+        let batch = faces[start..next]
+        if end != 0 && region_part(batch, start, first, end, mut flags) != 1 { return 0 }
+        if island {
+            for f in batch {
+                // Island-only selection follows topology, which discards
+                // invalid triangles. A part filter rejects them above.
+                if f.a.to_u64() >= parent.len() || f.b.to_u64() >= parent.len() ||
+                    f.c.to_u64() >= parent.len() { continue }
+                if !join_island(f, mut parent) { return 0 }
+            }
+        }
+        return next + 1
+    }
+    let base = start - faces.len()
+    if base > flags.len() { return 0 }
+    let next = std.num.min(base + 4096, flags.len())
+    if island {
+        let root = opening_root(mut parent, seed)
+        if root >= parent.len() { return 0 }
+        for i in base..next {
+            let other = opening_root(mut parent, i)
+            if other >= parent.len() { return 0 }
+            // Frozen vertices enter with the outside bit already set.
+            let inside = if end == 0 { (flags[i] & 2) == 0 } else { flags[i] == 1 }
+            flags[i] = if inside && root == other { 0 } else { 1 }
+        }
+    } else {
+        for i in base..next { flags[i] = if flags[i] == 1 { 0 } else { 1 } }
+    }
+    if next == flags.len() { 1 } else { faces.len() + next + 1 }
+}
+
+// Each parent precedes its children. The parent array is private scratch
+// and becomes the branch mask in place on the first query.
+priv fn region_bones(mut parents: [u32], root: u64) -> bool {
+    if root >= parents.len() { return false }
+    for i in 0..parents.len() {
+        let p = parents[i].to_u64()
+        if p != 0xffffffff && p >= i { return false }
+        parents[i] = if i == root || (p < i && parents[p] == 1) { 1 } else { 0 }
+    }
+    true
+}
+
+// Hits are compacted to editable vertices. Preserve all prior locks. The
+// barycentric sample must be merged in bone order before thresholding.
+priv fn region_branch(
+    hits: [SurfaceHit], faces: [Triangle], offsets: [u32], skin: [Influence],
+    allowed: [u32], mut locked: [u8], mut weights: Vec<Weight>,
+) -> u32 {
+    let next = 0u64
+    for lock in mut locked {
+        if lock != 0 { continue }
+        if next >= hits.len() { return 0 }
+        let h = hits[next]
+        next += 1
+        if h.face > 0xffffffff || !finite3(h.point) || !finite3(h.bary) ||
+            !finite3(h.normal) || !h.distance.is_finite() || h.ambiguous > 1 { return 0 }
+        if h.ambiguous != 0 {
+            lock = 1
+            continue
+        }
+        if !sparse_sample(h.face, h.bary, faces, offsets, skin, mut weights) { return 0 }
+        let sum = 0.0f64
+        for w in weights {
+            if w.bone.to_u64() >= allowed.len() { return 0 }
+            let include = allowed[w.bone.to_u64()]
+            if include > 1 { return 0 }
+            if include == 1 { sum += w.value }
+        }
+        if sum < 0.5 { lock = 1 }
+    }
+    if next == hits.len() { 1 } else { 0 }
+}
+
+// Gather only free points. Reuse the hit and sparse weight buffers for
+// the whole cancellation batch, never querying frozen or excluded points.
+// Return 0 for invalid input, 1 for completion, 2 for cancellation, or
+// the next vertex plus two when the caller must resample its stop token.
+priv fn region_surface(
+    points: [Position], facets: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    faces: [Triangle], offsets: [u32], skin: [Influence], mut parents: [u32], root: u64,
+    start: u64, cancelled: u8, garment: [Position], mut locked: [u8],
+) -> u64 {
+    if garment.len() != locked.len() || start > garment.len() || start % 256 != 0 ||
+        root >= parents.len() || cancelled > 1 { return 0 }
+    if start == 0 && !region_bones(mut parents, root) { return 0 }
+    // A bad skeleton precedes cancellation. An empty selection has no
+    // pending point batch and retains the original no-editable-points error.
+    if start < garment.len() && cancelled != 0 { return 2 }
+    let end = start + std.num.min(garment.len() - start, 256)
+
+    let weights: Vec<Weight> = []
+    let hits = selection_hits()
+    let queries = [panel_zero(); 16]
+    let next = start
+    while next < end {
+        let first = next
+        let n = 0u64
+        while next < end && n < queries.len() {
+            if locked[next] == 0 {
+                queries[n] = garment[next]
+                n += 1
+            }
+            next += 1
+        }
+        if n == 0 { break }
+        if query_surface(points, facets, flags, order, nodes, queries[..n], 1, mut hits[..n]) != 1 ||
+            region_branch(hits[..n], faces, offsets, skin, parents,
+                mut locked[first..next], mut weights) != 1 { return 0 }
+    }
+    if end == garment.len() { 1 } else { end + 2 }
+}
+
+// One selection spans topology and optional body queries. An explicit
+// presence bit preserves bad empty ranges and every possible vertex ID.
+// No u32 bone can equal the absent root.
+@repr(C) @derive(Copy)
+pub struct RegionFilter {
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub seed: u64 = 0
+    pub root: u64 = 0xffffffffffffffff
+    pub cursor: u64 = 0
+    pub editable: u64 = 0
+    pub part: u8 = 0
+    pub island: u8 = 0
+    pub unknown: u8 = 0
+}
+
+priv fn count_editable(locked: [u8]) -> u64 {
+    let count = 0u64
+    for bit in locked { if bit == 0 { count += 1 } }
+    count
+}
+
+priv fn region_reject(code: u32, message: str, mut text: [u8]) -> u32 {
+    if write_label(mut text, message) { code } else { 0u32 }
+}
+
+priv fn region_finish(q: RegionFilter, name: [u8], mut text: [u8]) -> u32 {
+    let count = q.editable
+    if count == 0 {
+        return region_reject(9, "No editable points here. Check the region, part and frozen areas.", mut text)
+    }
+    let seed = q.seed
+    let selected = if q.island == 1 { "Island at V$seed" } else if q.part == 1 { "Selected part" } else { "" }
+    let label = if q.root == 0xffffffffffffffff { selected } else {
+        let bone = try {
+            std.text.from_utf8_slice(name)?
+        } catch {
+            std.Malformed { .. } => return 0,
+        }
+        if selected.len() == 0 { bone } else { "$selected · $bone" }
+    }
+    if write_label(mut text, "$label · $count editable points\n") { 1u32 } else { 0u32 }
+}
+
+// 1 complete, 2 cancelled, 3..6 identify the offending selection, 9 empty.
+// 7 yields for a new cancellation sample. At 8 the island forest can
+// also be released before body queries. Scratch is private until 1.
+priv fn region_select(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    body: [Triangle], offsets: [u32], skin: [Influence], mut parents: [u32],
+    panels: [Triangle], garment: [Position], mut forest: [u64], mut locked: [u8],
+    mut q: RegionFilter, cancelled: u8, name: [u8], mut text: [u8],
+) -> u32 {
+    if (q.part | q.island | q.unknown | cancelled) > 1 { return 0 }
+    let topology = q.part != 0 || q.island != 0
+    let boundary = if topology { panels.len() + garment.len() } else { 0u64 }
+    if q.part == 1 && (q.first >= q.end || q.end > panels.len()) { return region_reject(3, "Select a garment part first.", mut text) }
+    if q.cursor < boundary && q.part == 1 && cancelled == 1 { return 2 }
+    if q.island == 1 && q.seed >= garment.len() { return region_reject(4, "Pick a vertex on an island.", mut text) }
+    if q.cursor < boundary && cancelled == 1 { return 2 }
+    if garment.len() != locked.len() || q.editable > garment.len() ||
+        (q.part == 0 && (q.first != 0 || q.end != 0)) ||
+        (q.cursor < boundary && (q.island == 1) != (forest.len() != 0)) { return 0 }
+
+    let branch = q.root != 0xffffffffffffffff
+    if q.cursor < boundary {
+        let start = q.cursor
+        let code = region_mask(panels, start, q.first, q.end, q.seed, mut forest, mut locked)
+        if code == 0 { return 0 }
+        q.cursor = if code == 1 { boundary } else { code - 1 }
+        if !branch && start >= panels.len() {
+            q.editable += count_editable(locked[start - panels.len()..q.cursor - panels.len()])
+        }
+        if code != 1 { return 7 }
+        if q.unknown == 1 { return region_reject(5, "Unknown frozen vertex", mut text) }
+        // Resample cancellation after the last topology page, but validate
+        // the requested bone and its parent table before honouring it.
+        return if branch { 8u32 } else { region_finish(q, name, mut text) }
+    }
+    if q.unknown == 1 { return region_reject(5, "Unknown frozen vertex", mut text) }
+    if !branch {
+        if topology || q.cursor != 0 { return 0 }
+        q.editable = count_editable(locked)
+        return region_finish(q, name, mut text)
+    }
+    if q.root >= parents.len() { return region_reject(6, "Unknown body region", mut text) }
+    let start = q.cursor - boundary
+    let code = region_surface(points, faces, flags, order, nodes, body, offsets, skin,
+        mut parents, q.root, start, cancelled, garment, mut locked)
+    if code == 0 || code == 2 { return code.to_u32() }
+    let end = if code == 1 { garment.len() } else { code - 2 }
+    q.editable += count_editable(locked[start..end])
+    q.cursor = boundary + end
+    if code == 1 { region_finish(q, name, mut text) } else { 7u32 }
+}
+
+// Complete the selected part, optional island and optional skeleton branch
+// in that order. The island forest has no owner beyond the topology pass.
+// Preserve the caller's first observed stop even if a later poll clears.
+priv fn inspect_region(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    body: [Triangle], offsets: [u32], skin: [Influence], mut parents: [u32],
+    panels: [Triangle], garment: [Position], mut locked: [u8],
+    mut q: RegionFilter, initial: u8, name: [u8], mut text: [u8], cancelled: u64 -> bool,
+) -> u32 {
+    let n = garment.len()
+    if n > 5_000_000 || panels.len() > 5_000_000 || q.cursor != 0 || q.editable != 0 || initial > 1 { return 0 }
+    let forest: Vec<u64> = []
+    let stopped_now = initial != 0 || cancelled(0)
+    if !stopped_now && q.island == 1 && q.seed < n {
+        forest = Vec.with_capacity(n)
+        for i in 0..n { forest.push(i) }
+    }
+    loop {
+        let start = q.cursor
+        let status = region_select(points, faces, flags, order, nodes, body, offsets, skin,
+            mut parents, panels, garment, mut forest, mut locked, mut q,
+            if stopped_now { 1u8 } else { 0u8 }, name, mut text)
+        if status != 7 && status != 8 { return status }
+        if q.cursor <= start || q.cursor > panels.len() + 2 * n { return 0 }
+        if status == 8 {
+            if q.cursor != panels.len() + n { return 0 }
+            forest = []
+        }
+        stopped_now = cancelled(q.cursor)
+    }
+}
+
+@export("ad_region")
+pub fn select_region(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    body: [Triangle], offsets: [u32], skin: [Influence], mut parents: [u32],
+    panels: [Triangle], garment: [Position], mut locked: [u8],
+    mut q: RegionFilter, initial: u8, name: [u8], mut text: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    inspect_region(points, faces, flags, order, nodes, body, offsets, skin, mut parents,
+        panels, garment, mut locked, mut q, initial, name, mut text, { _ => stopped(stop) })
+}

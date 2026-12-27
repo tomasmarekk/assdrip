@@ -1,0 +1,188 @@
+namespace ad_core
+
+priv fn recovery_document() -> Autosave {
+    Autosave { previous: 0, saved: 0, recovered: 0, failed: 0, first: 0, last: 0,
+        has_saved: 0, has_recovered: 0, has_failed: 0 }
+}
+
+test "recovery waits for the last gesture or thirty seconds of continuous editing" {
+    let state = recovery_document()
+    let second = 1000000000u64
+    assert recovery_tick(mut state, 0, 3 * second - 1, 0, 0, 0) == 2
+    assert recovery_tick(mut state, 0, 3 * second, 0, 0, 1) == 2
+    assert recovery_tick(mut state, 0, 3 * second, 0, 0, 0) == 3
+    assert recovery_tick(mut state, 0, 4 * second, 3, 0, 0) == 1
+    for i in 1..31u64 {
+        assert recovery_tick(mut state, i, (4 + i) * second, 0, 0, 0) == 2
+    }
+    assert state.first == 5 * second && state.last == 34 * second
+    assert recovery_tick(mut state, 31, 35 * second, 0, 0, 1) == 2
+    assert recovery_tick(mut state, 31, 35 * second, 0, 0, 0) == 3
+}
+
+test "only the completed revision becomes safe and failed recovery does not loop" {
+    let state = recovery_document()
+    let second = 1000000000u64
+    assert recovery_tick(mut state, 9, 0, 2, 9, 0) == 1
+    assert recovery_tick(mut state, 10, 4 * second, 0, 0, 0) == 2
+    assert recovery_tick(mut state, 10, 7 * second, 0, 0, 0) == 3
+    assert recovery_tick(mut state, 11, 40 * second, 1, 0, 0) == 2
+    assert state.previous == 10 && state.saved == 9
+    assert recovery_tick(mut state, 11, 41 * second, 3, 10, 0) == 2
+    assert state.first == 41 * second && state.last == state.first
+    assert recovery_tick(mut state, 11, 44 * second, 0, 0, 0) == 3
+    assert recovery_tick(mut state, 11, 45 * second, 4, 11, 0) == 1
+    assert recovery_tick(mut state, 11, 100 * second, 0, 0, 0) == 1
+    assert recovery_tick(mut state, 12, 100 * second, 0, 0, 0) == 3
+    assert recovery_tick(mut state, 12, 101 * second, 2, 12, 0) == 1
+    assert state.has_failed == 0 && state.saved == 12 && state.recovered == 10
+}
+
+test "recovery never overwrites a busy or blocked document or repeats the same revision" {
+    for flags in 0..8u8 {
+        for event in 0..5u8 {
+            for blocked in 0..2u8 {
+                for revision in 0..4u64 {
+                    let state = recovery_document()
+                    state.has_saved = flags & 1
+                    state.has_recovered = (flags >> 1) & 1
+                    state.has_failed = (flags >> 2) & 1
+                    state.previous = revision
+                    state.saved = 0
+                    state.recovered = 1
+                    state.failed = 2
+                    let action = recovery_tick(mut state, revision, 31000000000, event, 3, blocked)
+                    let saved = if event == 2 { revision == 3 } else { flags & 1 != 0 && revision == 0 }
+                    let safe = if event == 3 { revision == 3 } else { flags & 2 != 0 && revision == 1 }
+                    let failed = if event == 4 { revision == 3 } else {
+                        event < 2 && flags & 4 != 0 && revision == 2
+                    }
+                    if saved || safe || failed {
+                        assert action == 1
+                    } else if event == 1 || blocked == 1 {
+                        assert action == 2
+                    } else {
+                        assert action == 3
+                    }
+                }
+            }
+        }
+    }
+}
+
+test "invalid recovery ticks cannot change a recorded save" {
+    let state = recovery_document()
+    state.first = 8
+    state.saved = 3
+    state.has_saved = 1
+    assert recovery_tick(mut state, 4, 7, 2, 4, 0) == 0
+    assert recovery_tick(mut state, 4, 8, 2, 4, 2) == 0
+    assert recovery_tick(mut state, 4, 8, 5, 4, 0) == 0
+    assert state.saved == 3 && state.first == 8 && state.has_recovered == 0
+}
+
+// A single writer captures an immutable revision. Start at revision one so
+// zero means no receipt. Even undo advances the revision, so the latest
+// successful receipt is sufficient to decide whether the document is safe.
+// Use absolute deadlines instead of mirroring the kernel's two timestamps.
+@derive(Copy)
+priv struct RecoveryModel {
+    priv revision: u64 = 1
+    priv observed: u64 = 1
+    priv confirmed: u64
+    priv failed: u64 = 0
+    priv now: u64 = 0
+    priv quiet: u64 = 3000000000
+    priv limit: u64 = 30000000000
+    priv writer: u8 = 0
+    priv target: u8 = 0
+}
+
+// Edit, wait just under three seconds, wait one ns, hold a preview open,
+// edit at the hard deadline, start a manual save, finish, fail. A backup
+// starts only in response to a write request, never as an independent move.
+priv fn recovery_move(mut m: RecoveryModel, op: u64) -> Option<u8> {
+    if (op == 5 && m.writer != 0) || (op >= 6 && m.writer == 0) { return .None }
+    let second = 1000000000u64
+    let elapsed = [second, 3 * second - 1, 1, 30 * second, 30 * second, second, second, second]
+    m.now += elapsed[op]
+    if op == 0 || op == 4 { m.revision += 1 }
+    if op == 5 { m.writer = 2; m.target = m.revision.to_u8() }
+    let event = if m.writer == 0 { 0u8 } else { 1u8 }
+    if op >= 6 {
+        if op == 6 {
+            event = m.writer
+            m.confirmed = m.target.to_u64()
+            m.failed = 0
+            m.limit = m.now + 30 * second
+        } else if m.writer == 3 {
+            event = 4
+            m.failed = m.target.to_u64()
+        } else {
+            // A failed manual save leaves the automatic backup eligible.
+            event = 0
+        }
+        m.writer = 0
+    }
+    if m.writer == 0 && m.observed != m.revision {
+        if m.observed == m.confirmed { m.limit = m.now + 30 * second }
+        m.quiet = m.now + 3 * second
+        m.observed = m.revision
+    }
+    .Some(event)
+}
+
+@tag("native")
+test "recovery schedules every legal five-step writer history for new and saved documents" {
+    let histories = [0u64; 2]
+    for opened in 0..2u8 {
+        for code in 0..32768u64 {
+            let state = recovery_document()
+            state.previous = 1
+            state.saved = 1
+            state.has_saved = opened
+            let m = RecoveryModel { confirmed: opened.to_u64() }
+            let remaining = code
+            let legal = true
+            for _ in 0..5u64 {
+                let op = remaining % 8
+                remaining /= 8
+                let .Some(event) = recovery_move(mut m, op) else { legal = false; break }
+                let before = state
+                let blocked = if op == 3 { 1u8 } else { 0u8 }
+                let target = m.target.to_u64()
+                let action = recovery_tick(mut state, m.revision, m.now, event, target, blocked)
+                if m.writer != 0 {
+                    assert state.first == before.first && state.last == before.last
+                    assert state.failed == before.failed
+                }
+                if event == 2 { assert state.has_saved == 1 && state.saved == target }
+                else { assert state.has_saved == before.has_saved && state.saved == before.saved }
+                if event == 3 { assert state.has_recovered == 1 && state.recovered == target }
+                else { assert state.has_recovered == before.has_recovered && state.recovered == before.recovered }
+                assert state.previous == m.observed
+                assert state.has_failed == if m.failed == 0 { 0u8 } else { 1u8 }
+                if m.failed != 0 { assert state.failed == m.failed }
+                let settled = m.revision == m.confirmed || m.revision == m.failed
+                if settled {
+                    assert action == 1
+                } else if m.writer != 0 || blocked != 0 || m.now < std.num.min(m.quiet, m.limit) {
+                    assert action == 2
+                } else {
+                    assert action == 3
+                    m.writer = 3
+                    m.target = m.revision.to_u8()
+                }
+                // Follow every idle state to its quiet deadline without
+                // advancing the trace. No additional edit should be needed.
+                if m.writer == 0 {
+                    let probe = state
+                    let later = recovery_tick(mut probe, m.revision, m.now + 3000000000, 0, 0, 0)
+                    assert later == if settled { 1u32 } else { 3u32 }
+                }
+            }
+            if legal { histories[opened.to_u64()] += 1 }
+        }
+    }
+    assert histories == [11223u64, 9928]
+}

@@ -1,0 +1,563 @@
+namespace ad_core
+
+// A mask has a solid bridge in front of the wearer and an open back.
+// The four candidate crown directions preserve handedness even if the
+// outer rim points behind the original actor.
+priv fn hood_local(p: Position, center: Position, size: Position) -> Position {
+    let v = sub3(p, center)
+    point3(v.x / size.x, v.y / size.y, v.z / size.z)
+}
+
+priv fn hood_score(
+    points: [Position], center: Position, size: Position, up: Position, front: Position,
+) -> (f64, bool) {
+    let height = dot3(up, size).abs()
+    let depth = dot3(front, size).abs()
+    if height < depth * 0.72 { return (0.0, false) }
+    let crown = 0.0f64
+    let cape = 0.0f64
+    let roof = 1.0f64
+    let neck = 1.0f64
+    let full = [-1.0f64; 6]
+    let mid = [-1.0f64; 6]
+    for p in points {
+        let q = hood_local(p, center, size)
+        let x = q.x.abs()
+        let t = 0.5 - dot3(up, q)
+        let z = dot3(front, q)
+        if t < 0.34 { crown = crown.max(x) }
+        if t > 0.60 { cape = cape.max(x) }
+        if x < 0.14 && z.abs() < 0.28 {
+            roof = roof.min(t)
+            if z.abs() < 0.21 { neck = neck.min(1.0 - t) }
+        }
+        if t >= 0.14 && t < 0.56 {
+            let at = 2 * std.num.min(((t - 0.14) / 0.14).to_u64(), 2u64)
+            full[at] = full[at].max(-z)
+            full[at + 1] = full[at + 1].max(z)
+            if x < 0.1 {
+                mid[at] = mid[at].max(-z)
+                mid[at + 1] = mid[at + 1].max(z)
+            }
+        }
+    }
+    let flare = cape - crown
+    let scarf = up.y == 1.0 && size.y > size.x.max(size.z) * 1.4 && roof < 0.05
+    let rounded = flare > 0.075 && roof < 0.025 && height > depth * 1.1
+    if !scarf && !rounded && (roof > 0.06 || neck < 0.02 || neck >= 0.9 || flare < 0.05) {
+        return (0.0, false)
+    }
+    let gap = [0.0f64; 2]
+    for j in 0..3u64 {
+        for i in 0..2u64 {
+            let k = 2 * j + i
+            if mid[2 * j + 1 - i] > 0.0 { gap[i] += full[k] - mid[k] }
+        }
+    }
+    (flare.max(0.0) + neck.min(0.35) - roof, gap[0] > gap[1] + 0.05)
+}
+
+/// Return 2 for an open face mask and 1 for a hood or an undetermined
+/// orientation. In either case the returned columns form a proper rotation.
+priv fn hood_orient(
+    points: [Position], center: Position, size: Position, shell_only: u32, mut out: [Position],
+) -> u32 {
+    if out.len() != 3 || shell_only > 1 || !finite3(center) || !finite3(size) { return 0 }
+    for i in 0..3u64 { out[i] = head_axis(i.to_u32()) }
+    if size.x.min(size.y).min(size.z) <= 1e-8 { return 1 }
+    let lo = head_splat(1.7976931348623157e308)
+    let hi = scale3(lo, -1.0)
+    for p in points {
+        let q = hood_local(p, center, size)
+        if !finite3(q) { return 0 }
+        if q.x.abs() < 0.1 {
+            lo = low3(lo, q)
+            hi = high3(hi, q)
+        }
+    }
+    if lo.z > 0.0 && lo.y < -0.25 && hi.y > 0.2 && hi.z > 0.35 { return 2 }
+    if shell_only != 0 { return 1 }
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let z = head_axis(2)
+    let best = 0.0f64
+    for up in [y, scale3(y, -1.0), z, scale3(z, -1.0)] {
+        let front = cross3(x, up)
+        let (score, turn) = hood_score(points, center, size, up, front)
+        if score > best {
+            best = score
+            // Keep the exact column multiplication, including signed zeros.
+            out[0] = point3(1.0, up.x, front.x)
+            out[1] = point3(0.0, up.y, front.y)
+            out[2] = point3(0.0, up.z, front.z)
+            if turn {
+                let flip = [point3(-1.0, 0.0, 0.0), y, point3(0.0, 0.0, -1.0)]
+                for col in mut out { col = columns3(flip, col) }
+            }
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct HoodPart {
+    pub first: u64
+    pub end: u64
+    pub label: u64
+}
+
+@derive(Copy)
+priv struct HoodFrame {
+    pub anchor: Position
+    pub target: Position
+    pub scale: f64
+}
+
+priv const HOOD: u8 = 1
+priv const HELMET: u8 = 2
+priv const MASK: u8 = 3
+priv const COLLAR: u8 = 4
+priv const SHOULDER: u8 = 5
+priv const SCARF: u8 = 6
+
+// A part is named by the first nonempty ASCII word, ignoring case.
+// Match the entire word, never a prefix such as "Hood" in "Hoodie".
+priv fn hood_role(label: [u8]) -> u8 {
+    let a = 0u64
+    while a < label.len() && !lower(std.text.ascii_lower(label[a])) { a += 1 }
+    let b = a
+    while b < label.len() && lower(std.text.ascii_lower(label[b])) { b += 1 }
+    let word = label[a..b]
+    if ascii_extension(word, "hood") { return HOOD }
+    if ascii_extension(word, "helm") || ascii_extension(word, "helmet") { return HELMET }
+    if ascii_extension(word, "mask") || ascii_extension(word, "visor") { return MASK }
+    if ascii_extension(word, "chain") || ascii_extension(word, "collar") ||
+        ascii_extension(word, "gorget") { return COLLAR }
+    if ascii_extension(word, "shoulder") || ascii_extension(word, "shoulders") ||
+        ascii_extension(word, "pauldron") || ascii_extension(word, "pauldrons") { return SHOULDER }
+    if ascii_extension(word, "scarf") || ascii_extension(word, "cowl") { return SCARF }
+    0
+}
+
+// A detached collar may be at the original actor's world height.
+// Resolve every label before inspecting any geometry. A shared point
+// between named groups must never be split on reconstruction.
+@export("ad_hood_groups")
+pub fn hood_groups(
+    points: [Position], faces: [Triangle], parts: [HoodPart], names: [u8], mut roles: [u8],
+) -> u32 {
+    if roles.len() != points.len() { return 0 }
+    if parts.len() < 5 || points.len() == 0 { return 2 }
+    let tags: Vec<u8> = Vec.with_capacity(parts.len())
+    let start = 0u64
+    for part in parts {
+        if part.label < start || part.label > names.len() { return 0 }
+        let role = hood_role(names[start..part.label])
+        if role == 0 { return 2 }
+        tags.push(role)
+        start = part.label
+    }
+    if start != names.len() { return 0 }
+    let (low, high) = dress_bounds(points)
+    let span = sub3(high, low)
+    if span.y < 2.0 * span.x.max(span.z) { return 2 }
+    let split = 0.5 * (low.y + high.y)
+    for id in mut roles { id = 0 }
+    for j in 0u64..parts.len() {
+        let part = parts[j]
+        if part.first > part.end || part.end > faces.len() { return 2 }
+        let role = tags[j]
+        if role == HOOD {
+            let a = high
+            let b = low
+            for i in part.first..part.end {
+                let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+                for p in tri {
+                    a = low3(a, p)
+                    b = high3(b, p)
+                }
+            }
+            if b.x - a.x > span.x * 0.60 && b.y - a.y < span.x * 0.42 { role = SCARF }
+        }
+        for i in part.first..part.end {
+            let f = faces[i]
+            for id in [f.a, f.b, f.c] {
+                let v = id.to_u64()
+                if v >= points.len() { return 0 }
+                if (points[v].y > split) != (role == COLLAR) ||
+                    (roles[v] != 0 && roles[v] != role) { return 2 }
+                roles[v] = role
+            }
+        }
+    }
+    let lo = high
+    let hi = low
+    let u = high
+    let v = low
+    let seen = [false; 7]
+    for i in 0..points.len() {
+        let p = points[i]
+        if roles[i] == 0 { return 2 }
+        seen[roles[i].to_u64()] = true
+        if p.y < split {
+            lo = low3(lo, p)
+            hi = high3(hi, p)
+        } else {
+            u = low3(u, p)
+            v = high3(v, p)
+        }
+    }
+    if u.y - hi.y < 0.5 * span.y || v.x - u.x < 0.38 * span.x ||
+        v.x - u.x > 0.8 * span.x || hi.x - lo.x < 0.9 * span.x { return 2 }
+    for i in 1..6u64 {
+        if !seen[i] { return 2 }
+    }
+    1
+}
+
+// A single pass finds each part's extents. All six transforms are relative
+// to the same head and arm span. Missing optional scarves need no frame.
+priv fn hood_frames(
+    points: [Position], roles: [u8], body: [Position], joints: [Position], mut frames: [HoodFrame],
+) -> u32 {
+    if joints.len() != 3 || frames.len() != 6 || roles.len() != points.len() { return 0 }
+    if body.len() == 0 { return 2 }
+    let low = body[0]
+    let top = body[0]
+    for p in body {
+        if !finite3(p) { return 0 }
+        low = low3(low, p)
+        top = high3(top, p)
+    }
+    let height = top.y - low.y
+    let a = top
+    let b = low
+    for p in body {
+        if p.y >= joints[0].y - height * 0.02 {
+            a = low3(a, p)
+            b = high3(b, p)
+        }
+    }
+    let h = b.x - a.x
+    let width = (joints[1].x - joints[2].x).abs()
+    if !(h > 0.0 && height > 0.1) || width < 0.05 * height { return 2 }
+    let arms = scale3(add3(joints[1], joints[2]), 0.5)
+    let center = scale3(add3(a, b), 0.5)
+    let lo = [head_splat(1.7976931348623157e308); 6]
+    let hi = [head_splat(-1.7976931348623157e308); 6]
+    for i in 0..points.len() {
+        let p = points[i]
+        if roles[i] == 0 || roles[i] > 6 || !finite3(p) { return 0 }
+        let j = roles[i].to_u64() - 1
+        lo[j] = low3(lo[j], p)
+        hi[j] = high3(hi[j], p)
+    }
+    for j in 0..6u64 {
+        let role = j.to_u8() + 1
+        if role == SCARF && hi[j].x < lo[j].x { continue }
+        let span = sub3(hi[j], lo[j])
+        if !finite3(span) || span.x <= 1e-8 { return 2 }
+        let anchor = scale3(add3(lo[j], hi[j]), 0.5)
+        let target = center
+        let scale = h / span.x
+        if role == HOOD {
+            scale = 1.48 * h / span.x
+            anchor.y = hi[j].y
+            target.y = top.y + 0.044 * height
+            target.z -= h * 0.05
+        } else if role == HELMET {
+            scale = 1.055 * h / span.x
+            anchor.y = hi[j].y
+            target.y = top.y + 0.027 * height
+            target.z += h * 0.105
+        } else if role == MASK {
+            anchor.y = hi[j].y
+            anchor.z = hi[j].z
+            target.y = top.y - 0.069 * height
+            target.z = b.z + 0.028
+        } else if role == SHOULDER {
+            scale = 1.84 * width / span.x
+            target = add3(arms, point3(0.0, height * 0.028, 0.0))
+        } else if role == COLLAR {
+            scale = 1.25 * width / span.x
+            anchor.y = hi[j].y
+            target = add3(arms, scale3(point3(0.0, 0.079, 0.029), height))
+        } else {
+            scale = 1.62 * width / span.x
+            target = add3(arms, scale3(point3(0.0, 0.040, 0.016), height))
+        }
+        frames[j] = HoodFrame { anchor, target, scale }
+    }
+    1
+}
+
+// Six frames place detached parts. A single frame applies a correction to
+// the complete shell without changing any relative seam assignments.
+priv fn hood_apply(frames: [HoodFrame], roles: [u8], mut points: [Position]) -> u32 {
+    let nudge = frames.len() == 1 && roles.len() == 0
+    if !nudge && (frames.len() != 6 || roles.len() != points.len()) { return 0 }
+    for i in 0..points.len() {
+        let id = 0u64
+        if !nudge {
+            if roles[i] == 0 || roles[i] > 6 { return 0 }
+            id = roles[i].to_u64() - 1
+        }
+        let f = frames[id]
+        let q = add3(f.target, scale3(sub3(points[i], f.anchor), f.scale))
+        let p = if nudge { add3(points[i], q) } else { q }
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    1
+}
+
+// Only private trial positions are writable. Both rigid clearance and
+// six-part assembly use the same cancellable transformation.
+priv fn place_hood(
+    frames: [HoodFrame], roles: [u8], mut points: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    if roles.len() != 0 && roles.len() != points.len() { return 0 }
+    let first = 0u64
+    while first < points.len() {
+        if cancelled(first) { return 3 }
+        let end = std.num.min(first + 2048, points.len())
+        let labels = if roles.len() == 0 { roles } else { roles[first..end] }
+        if hood_apply(frames, labels, mut points[first..end]) != 1 { return 0 }
+        first = end
+    }
+    1
+}
+
+@export("ad_hood_frames")
+pub fn assemble_hood(
+    mut points: [Position], roles: [u8], body: [Position], joints: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let zero = panel_zero()
+    let frames = [HoodFrame { anchor: zero, target: zero, scale: 0.0 }; 6]
+    let status = hood_frames(points, roles, body, joints, mut frames)
+    if status != 1 { return status }
+    place_hood(frames, roles, mut points, { _ => stopped(stop) })
+}
+
+priv fn hood_smooth(x: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+// A pointed closed poncho flares out along the entire hem. An open cape
+// or a short bib stays untouched and returns status 2.
+@export("ad_hood_flare")
+pub fn hood_flare(
+    low: Position, high: Position, height: f64, collar: u32, mut points: [Position],
+) -> u32 {
+    if !finite3(low) || !finite3(high) || !height.is_finite() || collar > 2 { return 0 }
+    let span = sub3(high, low)
+    if span.y <= 0.29 * height || span.x <= 0.22 * height { return 2 }
+    let top_min = high.x
+    let top_max = low.x
+    let hem_min = high
+    let hem_max = low
+    for p in points {
+        if p.y > high.y - span.y * 0.1 {
+            top_min = top_min.min(p.x)
+            top_max = top_max.max(p.x)
+        }
+        if p.y < low.y + span.y * 0.16 {
+            hem_min = low3(hem_min, p)
+            hem_max = high3(hem_max, p)
+        }
+    }
+    let sweep = sub3(hem_max, hem_min)
+    if (top_max - top_min) / span.x > 0.3 || sweep.x < span.x * 0.85 ||
+        sweep.z < span.z * 0.68 { return 2 }
+    let center = scale3(add3(low, high), 0.5)
+    let scale = (0.29 * height / span.x).clamp(1.0, 1.22)
+    let pivot = point3(center.x, high.y, center.z)
+    for p in mut points {
+        let t = (high.y - p.y) / span.y
+        let open = hood_smooth((t - 0.42) / 0.52)
+        let lateral = (p.x - center.x) * 0.33 * open
+        p = add3(pivot, scale3(sub3(p, pivot), scale))
+        p.x += lateral
+        p.z += (p.z - center.z) * open * 0.15 - 0.014 * height
+        let crown = 1.0 - hood_smooth(t / 0.32)
+        p.y += (0.006 + 0.03 * crown) * height + lateral.abs() * 0.43
+        if collar == 0 {
+            p.y -= 0.01 * height * (1.0 - crown)
+            p.x += (p.x - center.x) * 0.15 * open
+        } else if collar == 1 {
+            p.z -= 0.006 * height
+            p.y += 0.01 * height * (1.0 - crown)
+        }
+        if !finite3(p) { return 0 }
+    }
+    1
+}
+
+priv struct HoodSearch {
+    pub best: HoodFrame
+    pub score: f64
+    pub delta: Position
+    pub gain: f64
+    pub step: Position
+    pub grow: f64
+    pub cost: f64
+    pub count: u64
+    pub height: f64
+    pub head: Position
+    pub top: f64
+    pub size: u64 = 0
+    pub round: u64 = 0
+    pub next: u64 = 0
+}
+
+priv const HOOD_ROUNDS: u64 = 6
+priv const HOOD_PROBES: u64 = 1200
+priv const HOOD_PAGE: u64 = 128
+
+priv fn hood_trial(head: Position, top: f64, height: f64, size: u64) -> HoodSearch {
+    let zero = panel_zero()
+    let pivot = point3(head.x, top, head.z)
+    HoodSearch {
+        best: HoodFrame { anchor: pivot, target: zero, scale: 0.0 },
+        score: 1.7976931348623157e308, delta: zero, gain: 0.0, step: zero, grow: 0.0,
+        cost: 0.0, count: 0, height, head, top, size: size, round: 1,
+    }
+}
+
+// A thick lining lodged near the skull needs one global lift before any
+// surface projection. Large ponchos skip this stage entirely.
+priv fn hood_start(points: [Position], mut state: HoodSearch) -> u32 {
+    let head = state.head
+    let top = state.top
+    let height = state.height
+    if points.len() == 0 || !finite3(head) || !top.is_finite() ||
+        !height.is_finite() || height < 0.0 { return 0 }
+    let low = points[0]
+    let high = points[0]
+    for p in points {
+        if !finite3(p) { return 0 }
+        low = low3(low, p)
+        high = high3(high, p)
+    }
+    if high.y - low.y > 0.29 * height && high.x - low.x > 0.22 * height {
+        state.round = HOOD_ROUNDS + 1
+        return 2
+    }
+    state = hood_trial(head, top, height, points.len())
+    let skull = point3(head.x, top - 0.046 * height, (low.z + high.z) * 0.5)
+    let radius = height * 0.014
+    for p in points {
+        if panel_sq(sub3(p, skull)) < radius * radius {
+            state.best.target.y = 0.023 * height
+            state.best.scale = 0.05
+            state.round = HOOD_ROUNDS + 1
+            return 3
+        }
+    }
+    1
+}
+
+// Round zero classifies the shell without building the body surface.
+// Return 1 to request a cancellable page, 2 to skip correction, or 3
+// to apply the selected frame. Keep the ordinal in sampled order.
+priv fn hood_sweep(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], mut state: HoodSearch,
+) -> u32 {
+    if state.round == 0 { return hood_start(points, mut state) }
+    if state.round > HOOD_ROUNDS || state.size != points.len() || points.len() == 0 { return 0 }
+    let stride = 1 + (points.len() - 1) / HOOD_PROBES
+    let samples = 1 + (points.len() - 1) / stride
+    if state.next >= samples || state.next % HOOD_PAGE != 0 || state.count > state.next { return 0 }
+    let end = std.num.min(state.next + HOOD_PAGE, samples)
+    for i in state.next..end {
+        let p = points[i * stride]
+        let r = sub3(p, state.best.anchor)
+        let q = add3(add3(p, state.delta), scale3(r, state.gain))
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, q) else { return 0 }
+        let d = dot3(sub3(q, hit.point), hit.normal)
+        if hit.ambiguous != 0 || d >= 0.004 { continue }
+        let depth = 0.004 - d
+        let shift = depth.min(0.018)
+        state.cost += depth * depth
+        state.step = add3(state.step, scale3(hit.normal, shift))
+        state.grow += dot3(r, hit.normal) * shift
+        state.count += 1
+    }
+    state.next = end
+    if end < samples { return 1 }
+    if state.cost < state.score {
+        state.score = state.cost
+        state.best.target = state.delta
+        state.best.scale = state.gain
+    }
+    if state.count == 0 || state.round == HOOD_ROUNDS {
+        state.round = HOOD_ROUNDS + 1
+        return 3
+    }
+    state.next = 0
+    state.round += 1
+    let weight = state.count.to_f64()
+    let limit = scale3(point3(0.003, 0.015, 0.012), state.height)
+    let proposed = add3(state.delta, divide3(state.step, weight))
+    state.delta = low3(high3(proposed, scale3(limit, -1.0)), limit)
+    state.gain = (state.gain + state.grow / weight / 0.018).clamp(0.0, 0.12)
+    state.step = panel_zero()
+    state.grow = 0.0
+    state.count = 0
+    state.cost = 0.0
+    1
+}
+
+// Only the head and the measured body extent outlive the optional
+// host-side BVH construction. All probes and rounds stay private.
+@repr(C)
+pub struct HoodClearance {
+    pub head: Position
+    pub top: f64
+    pub height: f64
+    pub size: u64 = 0
+}
+
+priv fn clear_hood(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    body: [Position], mut probe: HoodClearance, mut points: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    let initial = body.len() != 0
+    if initial {
+        if probe.size != 0 || skin.len() != 0 || faces.len() != 0 || flags.len() != 0 ||
+            order.len() != 0 || nodes.len() != 0 { return 0 }
+        let (low, top) = dress_bounds(body)
+        probe.top = top.y
+        probe.height = top.y - low.y
+    } else if nodes.len() == 0 || probe.size != points.len() { return 0 }
+    if !finite3(probe.head) || !probe.top.is_finite() || !probe.height.is_finite() ||
+        probe.height < 0.0 || points.len() == 0 { return 0 }
+    let state = hood_trial(probe.head, probe.top, probe.height, points.len())
+    if initial {
+        let code = hood_start(points, mut state)
+        if code == 1 { probe.size = points.len(); return 2 }
+        if code == 2 { return 1 }
+        if code != 3 { return 0 }
+    } else {
+        loop {
+            let round = state.round
+            let cursor = state.next
+            if cancelled(cursor) { return 3 }
+            let code = hood_sweep(skin, faces, flags, order, nodes, points, mut state)
+            if code == 3 { break }
+            if code != 1 || state.round < round || (state.round == round && state.next <= cursor) { return 0 }
+        }
+    }
+    probe.size = 0
+    place_hood([state.best], [], mut points, cancelled)
+}
+
+@export("ad_hood_sweep")
+pub fn hood_clearance(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    body: [Position], mut probe: HoodClearance, mut points: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    clear_hood(skin, faces, flags, order, nodes, body, mut probe, mut points, { _ => stopped(stop) })
+}

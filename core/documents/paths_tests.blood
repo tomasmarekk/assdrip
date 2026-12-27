@@ -1,0 +1,166 @@
+namespace ad_core
+
+test "local sources preserve UTF-8 but reject devices and traversal" {
+    for path in ["kůže/MATERIÁL 01.png", "hidden/.p", "a.b/c", "com12.bin", "a+b.glb"] {
+        assert valid_path(path, 0) == 1
+    }
+    for path in ["", "/", "a/", "a//b", "../x", "a/./b", "a/..", "x\\y",
+        "https://a", "C:x", "a?b", "a#b", "a./b", "a /b", "X/CON.TXT",
+        "x/PrN", "aux.dat", "NUL", "LPT0.a", "x/Com9"] {
+        assert valid_path(path, 0) == 0
+    }
+    assert valid_path(Vec.filled<u8>(1024, 'x'), 0) == 1
+    assert valid_path(Vec.filled<u8>(1025, 'x'), 0) == 0
+}
+
+test "manifest and storage return the safe component prefix in path order" {
+    assert valid_path("body_02-m.admesh", 1) == 1
+    assert valid_path("nul.obj", 1) == 0
+    assert valid_path("sub/com1.x/file", 1) == 1
+    assert valid_path("sub/com1.x/file", 2) == 3
+    for policy in [1u32, 2] {
+        assert valid_path("a/b", policy) == 2
+        assert valid_path("a/b/c-3.bin", policy) == 3
+        for path in ["a//b", "a/", "a/../b", "a/.x", "a/š", "a/B", "a/b\\c"] {
+            assert valid_path(path, policy) == 1
+        }
+        for value in ["", ".", "..", ".env", "/a", "b\\c", "š", "A"] {
+            assert valid_path(value, policy) == 0
+        }
+    }
+    assert valid_path("Vest_01", 3) == 1
+    assert valid_path("1Vest", 3) == 0
+    assert valid_path("vest-one", 3) == 0
+    assert valid_path(Vec.filled<u8>(41, 'a'), 3) == 0
+}
+
+test "percent escapes remain raw bytes until UTF-8 validation" {
+    let output = Vec.filled<u8>(32, 0)
+    let size = decode_uri("%2e%2E%2F+a%2Z%FF%", 0, mut output)
+    assert size == (1u64 << 32) + 10
+    assert output[0..8].eq("../+a%2Z")
+    assert output[8] == 255 && output[9] == '%'
+}
+
+test "strict data URI diagnostics preserve padding and bad symbol offsets" {
+    let output = Vec.filled<u8>(16, 0)
+    assert decode_uri("Zm9vYg==", 1, mut output) == (1u64 << 32) + 4
+    assert output[0..4].eq("foob")
+    assert decode_uri("AB==", 1, mut output) == (5u64 << 32) + 1
+    assert decode_uri("AAA", 1, mut output) == 4u64 << 32
+    assert decode_uri("Zg==!", 1, mut output) == (2u64 << 32) + 4
+    assert decode_uri("A", 1, mut output) == (3u64 << 32) + 1
+    assert decode_uri("AA=!", 1, mut output) == (2u64 << 32) + 2
+    assert decode_uri("AA==", 123, mut output) == 0
+}
+
+test "editor entry points preserve raw basenames and managed suffix rules" {
+    for name in ["file.OBj", "dir.file.ObJ", ".file.obj", "?.obj"] {
+        assert valid_path(name, 4) == 1
+        assert valid_path(name, 5) == 1
+    }
+    for name in [".obj", "obj", "OBJ"] {
+        assert valid_path(name, 4) == 12
+        assert valid_path(name, 5) == 1
+    }
+    for name in ["", "file.jpg", "file.obj.", ".ADWARDROBE", "file.obj.junk", "Profile.json"] {
+        assert valid_path(name, 4) == 12
+    }
+    assert valid_path("A.fBx", 4) == 3
+    assert valid_path("model.gLb", 4) == 4
+    assert valid_path("model.gLtF", 4) == 7
+    assert valid_path("profile.json", 4) == 9
+    assert valid_path("profile.json", 5) == 12
+    assert valid_path("piece.ASSDRIP", 4) == 10
+    assert valid_path("item.AdWardrobe", 4) == 11
+    assert valid_path("game.UPROJECT", 4) == 13
+    assert valid_path("game.UPROJECT", 5) == 12
+    assert valid_path([255u8,'.','G','l','B'], 4) == 4
+    assert valid_path("file.glb", 6) == 0
+}
+
+test "resource header, remaining budget and borrowed payload precede allocation" {
+    let output = Vec.filled<u8>(8, 0)
+    let empty = Vec.filled<u8>(0, 0)
+    let start = 1u64
+    let limit = 512u64 << 20
+    assert resolve_uri("coat.png", limit, mut start, mut empty) == 6u64 << 32
+    assert start == 0
+    assert resolve_uri("a%2fb", limit, mut start, mut empty) == (7u64 << 32) + 5
+    assert resolve_uri("a%2fb", limit, mut start, mut output) == (1u64 << 32) + 3
+    assert output[0..3].eq("a/b") && start == 0
+    let uri = "data:image/png;base64,YQ=="
+    assert resolve_uri(uri, limit - 4, mut start, mut empty) == (7u64 << 32) + 3
+    assert start == 22
+    assert resolve_uri(uri, limit - 4, mut start, mut output) == (1u64 << 32) + 1
+    assert output[0] == 'a' && start == 22
+    assert resolve_uri(uri, limit - 3, mut start, mut output) == 10u64 << 32
+    assert start == 0
+    assert resolve_uri("data:image/png", limit, mut start, mut empty) == 8u64 << 32
+    assert resolve_uri("data:text/html;base64,YQ==", limit, mut start, mut empty) == 9u64 << 32
+    assert resolve_uri(uri, limit + 1, mut start, mut empty) == 0
+    assert resolve_uri("data:image/jpeg;base64,", limit, mut start, mut empty) == 1u64 << 32
+    assert resolve_uri("data:image/jpeg;base64,A", 0, mut start, mut empty) == (3u64 << 32) + 1
+}
+
+test "studio libraries distinguish raw keys, lowercase directories and engine names" {
+    let a = "ABCDEF0123456789ABCDEF0123456789"
+    let b = "abcdef0123456789abcdef0123456789"
+    assert valid_path(a, 6) == 1
+    assert valid_path(b, 6) == 1
+    assert valid_path(a, 7) == 0
+    assert valid_path(b, 7) == 1
+    assert valid_path(b, 8) == 0
+    assert valid_path("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789", 8) == 1
+    assert valid_path("abcdef0123456789abcdef0123456789abcdef0123456789abcdef012345678A", 8) == 0
+    assert valid_path("Studio_ab0123EF4567", 9) == 1
+    assert valid_path("Studio_ab0123EF456/", 9) == 0
+    assert valid_path("studio_ab0123EF4567", 9) == 0
+    assert valid_path("Studio_ab0123EF45678", 9) == 0
+    assert valid_path("5.9.0", 10) == 1
+    assert valid_path("5.", 10) == 1
+    assert valid_path("5../", 10) == 0
+    assert valid_path("6.0", 10) == 0
+    assert valid_path(b, 11) == 0
+    for name in ["bcdef0123456789abcdef0123456789", "abcdef0123456789abcdef012345678.", "abcdef0123456789abcd/f0123456789"] {
+        assert valid_path(name, 6) == 0
+        assert valid_path(name, 7) == 0
+    }
+}
+
+test "a picker never widens the Studio interface or serves as a path validator" {
+    let forms = [empty_picker(), empty_picker()]
+    assert path_request("projectParent", 11, mut forms[..1]) == 3
+    assert path_request("projectParent", 11, mut forms) == 0
+    assert path_request("projectParent", 11, mut forms[..0]) == 0
+    assert path_request("saveMask", 11, mut forms[..1]) == 0
+    assert path_request("browse", 12, mut forms[..1]) == 0
+    assert path_request("report", 13, mut forms[..1]) == 0
+    assert path_request("a.obj", 0, mut forms[..1]) == 0
+    assert path_request([255u8], 11, mut forms[..1]) == 0
+    assert path_request("browse", 11, mut forms[..1]) == 1
+    assert forms[0].title[0] == 0 && forms[0].suggested[0] == 0
+    assert path_request("saveMask", 12, mut forms[..1]) == 2
+    assert forms[0].extensions[..4].eq([112u8, 110, 103, 0])
+}
+
+test "the importer reports invalid symbols against the payload and never truncates a diagnostic" {
+    let start = 0u64
+    let out = [0u8; 3]
+    let note = [0u8; 96]
+    let malformed = "data:image/png;base64,AB=="
+    let text = "Invalid last symbol 0x42 ('B') at offset 1, decoded as 0b00000001."
+    assert import_uri(malformed, 0, mut start, mut out, mut note) == 2u64 << 32
+    assert start == 22 && std.bytes.eq(note[..text.len()], text)
+    assert import_uri(malformed, 0, mut start, mut out, mut note[..text.len() - 1]) == 0
+    assert import_uri(malformed, 0, mut start, mut out, mut note[..text.len()]) == 2u64 << 32
+    assert std.bytes.eq(note[..text.len()], text)
+    assert symbol_detail('/', 123) == "Invalid last symbol 0x2f ('/') at offset 123, decoded as 0b00111111."
+    assert symbol_detail(0xff, 3) == ""
+    assert uri_error(2, 1, "A!") == "Invalid symbol 33, offset 1."
+    assert uri_error(3, 5, "AAAAA") == "Invalid input length: 5"
+    assert uri_error(4, 0, "AA") == "Invalid padding"
+    assert uri_error(5, 1, "A") == ""
+    assert import_uri("a.png", 0, mut start, mut out, mut note[..0]) == 6u64 << 32
+    assert start == 0
+}

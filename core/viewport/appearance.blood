@@ -1,0 +1,115 @@
+namespace ad_core
+
+/// Private display geometry emitted by UAssDripCapture::PreviewBody.
+/// The JSON envelope can leave this payload unaligned. Read little-endian
+/// words directly from the byte slice, widening both counts before sizing.
+priv fn validate_body_preview(data: [u8]) -> u32 {
+    if data.len() < 12 || data.len() > 32 * 1024 * 1024 || word(data, 0) != 2 { return 0 }
+    let points = word(data, 4)
+    let indices = word(data, 8)
+    let start = 12 + points * 12
+    if points == 0 || indices == 0 || indices % 3 != 0 ||
+        start + 4 * indices != data.len() || !finite_fields(data, 12, points * 3, 4) { return 0 }
+    for i in 0..indices {
+        if word(data, start + 4 * i) >= points { return 0 }
+    }
+    1
+}
+
+// ADG1 samples use XYZ in metres. Only the group size is byte-counted.
+// Every strand has its own point count. Neither field may borrow bytes
+// from the next group, even if the outer buffer is long enough.
+priv fn validate_groom(data: [u8]) -> u32 {
+    if data.len() < 5 || data.len() > 10 * 1024 * 1024 ||
+        !std.bytes.eq(data[..4], "ADG1") || data[4] > 7 { return 0 }
+    let seen = [false; 5]
+    let curves = 0u64
+    let at = 5u64
+    while at < data.len() {
+        if data.len() - at < 17 { return 0 }
+        let slot = data[at].to_u64()
+        if slot >= seen.len() || seen[slot] { return 0 }
+        seen[slot] = true
+        for c in 0..3u64 {
+            let channel = scalar(data, at + 5 + c * 4)
+            if !(channel >= 0.0 && channel <= 1.0) { return 0 }
+        }
+        let size = word(data, at + 1)
+        at += 17
+        if size == 0 || size > data.len() - at { return 0 }
+        let end = at + size
+        while at < end {
+            let n = data[at].to_u64()
+            at += 1
+            if n < 2 || n > 20 || curves == 36500 || n * 12 > end - at { return 0 }
+            curves += 1
+            for i in 0..n * 3 {
+                let x = scalar(data, at + i * 4)
+                if !(x >= -20.0 && x <= 20.0) { return 0 }
+            }
+            at += n * 12
+        }
+    }
+    1
+}
+
+/// Locate the end of the last chunk before archiving an engine render
+/// target. The host decoder still validates the signature, CRCs, image
+/// dimensions and payload. Bytes after IEND never reach that decoder.
+priv fn preview_png_end(data: [u8]) -> u64 {
+    let at = 8u64
+    while at < data.len() {
+        let remaining = data.len() - at
+        if remaining < 12 { return 0 }
+        let size = std.bytes.load_u32_be(data, at).to_u64()
+        if size > remaining - 12 { return 0 }
+        let end = at + 12 + size
+        if std.bytes.eq(data[at + 4..at + 8], "IEND") { return end }
+        at = end
+    }
+    0
+}
+
+// A setup packet carries up to 64 KiB of JSON. Live frames instead have
+// a 32 MiB limit on the complete asset, checked by the reader as well.
+// Return the payload offset, distinguishing a missing prefix (1) from
+// an invalid declared length (0). Interpret JSON before the binary tail.
+priv fn preview_header(data: [u8], setup: bool) -> u64 {
+    if data.len() < 4 { return 1 }
+    let n = word(data, 0)
+    if n > data.len() - 4 || (if setup { n > 65536 } else { data.len() > 33554432 }) { return 0 }
+    4 + n
+}
+
+// A scene request either names a shared resource or borrows a garment key.
+// The low byte selects the upload. The upper bytes skip an ASCII namespace.
+// Only the unindexed "groom" is reserved. Animation and paint maps ignore
+// a supplied texture index, including when its value is zero.
+priv fn preview_request(id: [u8], image: bool) -> u64 {
+    if !image && std.bytes.eq(id, "groom") { return 1 }
+    if std.bytes.eq(id, "body") { return if image { 2u64 } else { 3u64 } }
+    if std.bytes.eq(id, "animation") { return 4 }
+    if id.len() >= 5 && std.bytes.eq(id[..5], "mask:") { return (5u64 << 8) | 5 }
+    if id.len() >= 9 && std.bytes.eq(id[..9], "movement:") { return (9u64 << 8) | 6 }
+    if image { 7u64 } else { 8u64 }
+}
+
+/// Studio accepts one bounded display asset at a time. Return the number
+/// of bytes to retain, or zero. Geometry and hair must be complete, but an
+/// exported render target may have padding after its first PNG end chunk.
+/// The file reader limits the entire PNG before calling this framing
+/// operation. The host image decoder still has to accept the result.
+/// Modes 5–6 frame JSON and 7–8 resolve scene requests, as specified above.
+@export("ad_preview_asset")
+pub fn preview_asset(kind: u8, data: [u8]) -> u64 {
+    match kind {
+        1 => if validate_body_preview(data) == 1 { data.len() } else { 0u64 },
+        2 => if validate_groom(data) == 1 { data.len() } else { 0u64 },
+        3 => preview_png_end(data),
+        5 => preview_header(data, false),
+        6 => preview_header(data, true),
+        7 => preview_request(data, false),
+        8 => preview_request(data, true),
+        _ => 0u64,
+    }
+}

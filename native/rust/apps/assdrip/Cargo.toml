@@ -1,0 +1,41 @@
+[package]
+name = "assdrip"
+version = "0.2.83"
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["staticlib"]
+
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+ad-domain.workspace = true
+ad-interchange.workspace = true
+ad-project.workspace = true
+ad-geometry.workspace = true
+ad-motion.workspace = true
+serde_json.workspace = true
+serde.workspace = true
+tauri = { version = "2", features = ["custom-protocol"] }
+getrandom = "0.4"
+ad-import.workspace = true
+glam.workspace = true
+# The viewport and eframe's render callbacks must use the same wgpu types.
+eframe = { version = "0.38", default-features = false, features = ["wgpu_no_default_features", "default_fonts"] }
+wgpu = { version = "30.0", default-features = false, features = ["dx12", "std", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+rfd = "0.18"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+tempfile.workspace = true
+
+[build-dependencies]
+tauri-build = "2"
+serde_json.workspace = true
+
+[dev-dependencies]
+ad-geometry = { workspace = true, features = ["inspection"] }
+ufbx = "0.11.8"

@@ -1,0 +1,405 @@
+namespace ad_core
+
+// The surface index is owned by the host. A batch couples the nearest
+// surface hits to the current positions without retaining either buffer.
+@repr(C) @derive(Copy)
+pub struct SurfaceSample {
+    pub point: Position
+    pub normal: Position
+    pub distance: f64
+    pub ambiguous: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct FitRow {
+    pub displacement: Position
+    pub deficit: f64
+    pub state: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct FitSummary {
+    pub unknown: u64
+    pub unresolved: u64
+    pub locked: u64
+    pub worst_mm: f64
+    pub worst_vertex: u64
+    pub next: u64
+}
+
+priv const UNCERTAIN: u64 = 0
+priv const PINNED: u64 = 1
+priv const FREE: u64 = 2
+priv const CONTACT: u64 = 3
+priv const FIT_GAP_TOLERANCE: f64 = 0.0001
+
+// The maximum deficit and its first point span all batches. Keep them
+// in the same pass as the signed surface search and the locked rows.
+priv fn fit_row(
+    hit: SurfaceSample, original: Position, p: Position, locked: u8, gap: f64,
+    i: u64, mut totals: FitSummary,
+) -> FitRow {
+    let zero = point3(0.0, 0.0, 0.0)
+    let d = dot3(hit.normal, sub3(p, hit.point))
+    // A grazing projection is unreliable. Do not push points more than
+    // 25 mm inside the body or move them through a smoothing neighbour.
+    if hit.ambiguous != 0 || !d.is_finite() || d < -0.025 ||
+        (hit.distance > 1e-8 && d.abs() < hit.distance * 0.5) {
+        totals.unknown += 1
+        return FitRow { displacement: zero, deficit: 0.0, state: UNCERTAIN }
+    }
+    let missing = gap - d
+    if missing > FIT_GAP_TOLERANCE {
+        totals.unresolved += 1
+        if locked != 0 { totals.locked += 1 }
+        let mm = missing * 1000.0
+        if mm > totals.worst_mm {
+            totals.worst_mm = mm
+            totals.worst_vertex = i
+        }
+    }
+    let displacement = zero
+    let state = if locked == 1 { PINNED } else { FREE }
+    if state == FREE && missing > 0.0 {
+        displacement = add3(sub3(p, original), scale3(hit.normal, missing.min(0.005)))
+        state = CONTACT
+    }
+    FitRow { displacement, deficit: missing.max(0.0), state }
+}
+
+/// Resume after at most 256 vertices. The input mesh and the body surface
+/// are fixed until the complete proposal has passed the contact checks.
+pub fn fit_contacts(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], points: [Position], locked: [u8], gap: f64,
+    mut rows: [FitRow], mut totals: FitSummary,
+) -> u32 {
+    let n = points.len()
+    let start = totals.next
+    if start >= n || original.len() != n || locked.len() != n || rows.len() != n ||
+        !gap.is_finite() || gap < 0.0 || gap > 0.1 ||
+        totals.unknown > start || totals.unresolved > start - totals.unknown ||
+        totals.locked > totals.unresolved || !totals.worst_mm.is_finite() ||
+        totals.worst_mm < 0.0 || (totals.unresolved == 0 && totals.worst_mm != 0.0) ||
+        (totals.unresolved != 0 && totals.worst_vertex >= start) { return 0 }
+    let end = start + std.num.min(n - start, 256u64)
+    for i in start..end {
+        let p = points[i]
+        if !finite3(original[i]) || locked[i] > 1 { return 0 }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        if hit.face > 0xffffffffu64 || hit.ambiguous > 1 || !finite3(hit.normal) ||
+            !finite3(hit.point) || !finite3(hit.bary) || !hit.distance.is_finite() { return 0 }
+        let sample = SurfaceSample { point: hit.point, normal: hit.normal,
+            distance: hit.distance, ambiguous: hit.ambiguous }
+        rows[i] = fit_row(sample, original[i], p, locked[i], gap, i, mut totals)
+    }
+    totals.next = end
+    if end == n { 1 } else { 2 }
+}
+
+priv fn component3(p: Position, axis: u32) -> f64 {
+    if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+}
+
+// Rebuild the right hand side from the accepted state for every attempt,
+// including an SSOR retry. A failed Jacobi iterate is never the new guess.
+priv fn fit_axis(
+    rows: [FitRow], offsets: [u64], original: [Position], points: [Position],
+    hold: f64, contact: f64, axis: u32, mut system: [f64], mut x: [f64],
+) -> u32 {
+    let n = rows.len()
+    if offsets.len() != n + 1 || original.len() != n || points.len() != n || axis > 2 ||
+        system.len() != 2 * n || x.len() != n ||
+        !hold.is_finite() || !contact.is_finite() || hold <= 0.0 || contact <= 0.0 { return 0 }
+    for i in 0..n {
+        let row = rows[i]
+        if row.state > CONTACT || offsets[i + 1] < offsets[i] { return 0 }
+        let active = row.state == CONTACT
+        let degree = offsets[i + 1] - offsets[i]
+        system[i] = if row.state < FREE { 0.0 } else {
+            degree.to_f64() + hold + (if active { contact } else { 0.0 })
+        }
+        system[n + i] = if active { contact * component3(row.displacement, axis) } else { 0.0 }
+        x[i] = component3(points[i], axis) - component3(original[i], axis)
+    }
+    1
+}
+
+@derive(Copy)
+pub struct FitIteration {
+    pub pcg: Iteration
+    pub axis: u32
+    pub retries: u32
+}
+
+// Each axis starts from the accepted displacement. Discard a failed Jacobi
+// iterate, then retry with symmetric successive over-relaxation exactly once.
+// Check for interruption after each step and between axes.
+pub fn fit_displacement(
+    mut step: FitIteration, rows: [FitRow], offsets: [u64], cols: [u64],
+    original: [Position], points: [Position], hold: f64, contact: f64,
+    mut system: [f64], mut x: [f64],
+    mut rp: [f64], mut z: [f64], mut delta: [Position],
+) -> u32 {
+    let n = rows.len()
+    if step.axis >= 3 || step.pcg.ssor > 1 || step.retries > step.axis + step.pcg.ssor.to_u32() ||
+        (step.pcg.ssor == 1 && step.retries == 0) ||
+        step.pcg.index > 100 || (step.pcg.index != 0 && step.pcg.limit != 100) ||
+        delta.len() != n || x.len() != n || system.len() != 2 * n || rp.len() != 2 * n || z.len() != n || original.len() != n || points.len() != n {
+        return INVALID_SYSTEM
+    }
+    if step.pcg.index == 0 {
+        step.pcg.limit = 100
+        if fit_axis(rows, offsets, original, points, hold, contact, step.axis,
+            mut system, mut x) != 1 { return INVALID_SYSTEM }
+    }
+    let status = pcg_step(mut step.pcg, offsets, cols, system[..n], system[n..],
+        mut x, mut rp, mut z)
+    if status == NO_CONVERGENCE && step.pcg.ssor == 0 {
+        step.pcg.index = 0
+        step.pcg.ssor = 1
+        step.retries += 1
+        return ADVANCED
+    }
+    if status != CONVERGED { return status }
+    for i in 0..n {
+        if step.axis == 0 { delta[i].x = x[i] }
+        else if step.axis == 1 { delta[i].y = x[i] }
+        else { delta[i].z = x[i] }
+    }
+    step.pcg.index = 0
+    step.pcg.ssor = 0
+    step.axis += 1
+    if step.axis == 3 { CONVERGED } else { ADVANCED }
+}
+
+/// Return 1 when the candidate needs a self-intersection check, 2 when
+/// folded faces already require local backtracking. Both fill the mask.
+pub fn fit_propose(
+    original: [Position], points: [Position], delta: [Position], fraction: [f64],
+    faces: [Triangle], mut candidate: [Position], mut rejected: [u8],
+) -> u32 {
+    let n = original.len()
+    if points.len() != n || delta.len() != n || fraction.len() != n ||
+        candidate.len() != n || rejected.len() != n { return 0 }
+    for i in 0..n {
+        let t = fraction[i]
+        if t < 0.0 || t > 1.0 { return 0 }
+        candidate[i] = add3(scale3(points[i], 1.0 - t), scale3(add3(original[i], delta[i]), t))
+        if !finite3(candidate[i]) { return 0 }
+        rejected[i] = 0
+    }
+    let status = 1u32
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= n || b >= n || c >= n { return 0 }
+        let before = face_cross(original[a], original[b], original[c])
+        let after = face_cross(candidate[a], candidate[b], candidate[c])
+        if dot3(after, before) <= 1e-6 * dot3(before, before) {
+            status = 2
+            rejected[a] = 1
+            rejected[b] = 1
+            rejected[c] = 1
+        }
+    }
+    status
+}
+
+// A trial has no effect on the accepted step count until every point
+// passes local backtracking. The last failed trial leaves the previous
+// solution (including the previous contact report) intact.
+@repr(C) @derive(Copy)
+pub struct FitProgress {
+    pub steps: u32
+    pub stalled: u32
+    pub attempt: u32
+}
+
+priv const FIT_RETRY: u32 = 1
+priv const FIT_DISCARD: u32 = 2
+priv const FIT_CONTINUE: u32 = 3
+priv const FIT_FINISH: u32 = 4
+
+/// Decide both the next local trial and whether another solve is needed.
+/// Keep cancellation before each trial and each solver step.
+pub fn fit_decide(
+    previous: [FitRow], next: [FitRow], rejected: [u8], mut progress: FitProgress, mut fraction: [f64],
+) -> u32 {
+    let n = previous.len()
+    if next.len() != n || rejected.len() != n || fraction.len() != n ||
+        progress.steps >= 20 || progress.stalled >= 3 || progress.stalled > progress.steps ||
+        progress.attempt > 12 { return 0 }
+    let adjusted = false
+    let active = false
+    let best: f64 = 0.0
+    for i in 0..n {
+        let a = previous[i]
+        let b = next[i]
+        if !a.deficit.is_finite() || !b.deficit.is_finite() { return 0 }
+        if rejected[i] != 0 || (a.state != UNCERTAIN && b.state == UNCERTAIN) ||
+            b.deficit > a.deficit + 1e-8 {
+            fraction[i] = if progress.attempt < 6 { fraction[i] * 0.5 } else { 0.0 }
+            adjusted = true
+        }
+        if b.state == CONTACT && b.deficit > FIT_GAP_TOLERANCE { active = true }
+        best = best.max(a.deficit - b.deficit)
+    }
+    if adjusted {
+        if progress.attempt == 12 { return FIT_DISCARD }
+        progress.attempt += 1
+        return FIT_RETRY
+    }
+    progress.steps += 1
+    progress.stalled = if best < 0.00005 { progress.stalled + 1 } else { 0 }
+    if !active || progress.steps == 20 || progress.stalled == 3 { return FIT_FINISH }
+    // Restore full displacement for the next solve only after a retry.
+    if progress.attempt != 0 {
+        for t in mut fraction { t = 1.0 }
+        progress.attempt = 0
+    }
+    FIT_CONTINUE
+}
+
+// Preserve powf rounding at the same UCRT boundary as the Windows host.
+priv extern service FitMath {
+    fn pow(base: f64, exponent: f64) -> f64 = "pow"
+}
+
+// The caller owns the buffers. Stage 1 starts a displacement, stage 2
+// resumes after the self-contact mask and stage 3 closes the proposal.
+@repr(C)
+pub struct FitPlan {
+    pub totals: FitSummary
+    pub progress: FitProgress
+    pub stage: u32
+    pub gap: f64
+    pub hold: f64
+    pub contact: f64
+    pub ssor_axes: u64
+}
+
+priv const FIT_SCAN: u32 = 1
+priv const FIT_CANCELLED: u32 = 5
+priv const FIT_FAILED_AXIS: u32 = 6
+
+priv fn clear_summary() -> FitSummary {
+    FitSummary { unknown: 0, unresolved: 0, locked: 0, worst_mm: 0.0, worst_vertex: 0, next: 0 }
+}
+
+priv fn sample_fit(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], points: [Position], locked: [u8], gap: f64,
+    mut rows: [FitRow], mut totals: FitSummary, cancelled: u64 -> bool,
+) -> u32 {
+    totals = clear_summary()
+    while totals.next < points.len() {
+        if cancelled(totals.next) { return FIT_CANCELLED }
+        let status = fit_contacts(skin, faces, flags, order, nodes, original, points, locked,
+            gap, mut rows, mut totals)
+        if status != 2 { return status }
+    }
+    1
+}
+
+@export("ad_fit_start")
+pub fn fit_start(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], locked: [u8], gap: f64, retention: u32, smoothing: u32,
+    mut rows: [FitRow], mut plan: FitPlan, stop: StopToken,
+) -> u32 needs { FitMath, Cancellation } {
+    if retention > 100 || smoothing > 100 || !gap.is_finite() || gap < 0.0 || gap > 0.1 ||
+        original.len() != locked.len() { return 0 }
+    // Reject invalid controls before requesting any per-vertex allocation.
+    if rows.len() == 0 && original.len() > 0 { return 2 }
+    if rows.len() != original.len() { return 0 }
+    let status = sample_fit(skin, faces, flags, order, nodes, original, original, locked,
+        gap, mut rows, mut plan.totals) { _ => stopped(stop) }
+    if status != 1 { return status }
+    plan.progress = FitProgress { steps: 0, stalled: 0, attempt: 0 }
+    plan.gap = gap
+    plan.ssor_axes = 0
+    if plan.totals.unresolved == plan.totals.locked {
+        plan.stage = 3
+        return FIT_FINISH
+    }
+    let smooth = FitMath.pow(10.0, smoothing.to_f64() * 0.04 - 2.0)
+    plan.hold = 0.01 * FitMath.pow(10.0, retention.to_f64() * 0.04 - 2.0) / smooth
+    plan.contact = 100.0 / smooth
+    plan.stage = 1
+    FIT_CONTINUE
+}
+
+priv fn solve_displacement(
+    rows: [FitRow], offsets: [u64], cols: [u64], original: [Position], points: [Position],
+    hold: f64, contact: f64, mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+    mut delta: [Position], mut ssor_axes: u64, cancelled: u64 -> bool,
+) -> u32 {
+    let step = FitIteration { pcg: fresh_iteration(0,0), axis: 0, retries: 0 }
+    // Each axis can exhaust a Jacobi and an SSOR run, including a final
+    // residual check at the iteration limit for both methods.
+    for poll in 0..606u64 {
+        if cancelled(poll) { return FIT_CANCELLED }
+        let status = fit_displacement(mut step, rows, offsets, cols, original, points,
+            hold, contact, mut system, mut x, mut rp, mut z, mut delta)
+        if status == INVALID_SYSTEM { return 0 }
+        if status == NO_CONVERGENCE { return FIT_FAILED_AXIS + step.axis }
+        if status == CONVERGED {
+            ssor_axes += step.retries.to_u64()
+            return 1
+        }
+    }
+    0
+}
+
+/// Yield only when the mesh owner must refit the self-contact index or
+/// exchange accepted buffers. Folded proposals cannot pass that check and
+/// go straight to local backtracking, after sampling all body contacts.
+@export("ad_fit_run")
+pub fn fit_run(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], garment: [Triangle], locked: [u8], points: [Position], rows: [FitRow],
+    offsets: [u64], cols: [u64], mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+    mut delta: [Position], mut fraction: [f64], mut candidate: [Position], mut trial: [FitRow],
+    mut rejected: [u8], mut plan: FitPlan, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let n = original.len()
+    if points.len() != n || rows.len() != n || locked.len() != n || n == 0 ||
+        delta.len() != n || fraction.len() != n || candidate.len() != n ||
+        trial.len() != n || rejected.len() != n || plan.totals.next != n ||
+        plan.progress.steps >= 20 || plan.progress.attempt > 12 ||
+        plan.ssor_axes > 3 * (plan.progress.steps.to_u64() + 1) { return 0 }
+    let review = plan.stage == 2
+    if !review {
+        if plan.stage != 1 || plan.progress.attempt != 0 ||
+            plan.ssor_axes > 3 * plan.progress.steps.to_u64() { return 0 }
+        let status = solve_displacement(rows, offsets, cols, original, points, plan.hold,
+            plan.contact, mut system, mut x, mut rp, mut z, mut delta,
+            mut plan.ssor_axes) { _ => stopped(stop) }
+        if status != 1 { return status }
+    }
+    loop {
+        if !review {
+            if stopped(stop) { return FIT_CANCELLED }
+            let proposal = fit_propose(original, points, delta, fraction, garment,
+                mut candidate, mut rejected)
+            if proposal == 0 { return 0 }
+            let status = sample_fit(skin, faces, flags, order, nodes, original, candidate,
+                locked, plan.gap, mut trial, mut plan.totals) { _ => stopped(stop) }
+            if status != 1 { return status }
+            if proposal == 1 {
+                plan.stage = 2
+                return FIT_SCAN
+            }
+        }
+        // The owner may have observed a stop while marking the last pair.
+        if stopped(stop) { return FIT_CANCELLED }
+        let decision = fit_decide(rows, trial, rejected, mut plan.progress, mut fraction)
+        if decision != FIT_RETRY {
+            plan.stage = if decision == FIT_CONTINUE { 1u32 } else { 3u32 }
+            return decision
+        }
+        review = false
+    }
+}

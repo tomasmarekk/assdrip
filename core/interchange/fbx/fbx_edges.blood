@@ -1,0 +1,126 @@
+namespace ad_core
+
+// A corner identifies the directed edge to the next corner in its face.
+// The first occurrence supplies the output index. Every later occurrence
+// overwrites its smoothing flag by comparison with that same first use.
+priv const FBX_SMOOTH: u32 = 0x80000000
+priv const FBX_DUPLICATE: u32 = 0xffffffff
+
+@repr(C) @derive(Copy)
+pub struct FbxEdgeScan {
+    pub phase: u32
+    pub cursor: u32
+    pub chain: u32
+    pub written: u32
+}
+
+priv fn fbx_edge_ends(faces: [Triangle], i: u64) -> [u64; 2] {
+    let f = faces[i / 3]
+    let a = f.a.to_u64()
+    let b = f.b.to_u64()
+    let c = f.c.to_u64()
+    if i % 3 == 0 { return [a, b] }
+    if i % 3 == 1 { return [b, c] }
+    [c, a]
+}
+
+priv fn fbx_next_corner(i: u64) -> u64 {
+    if i % 3 == 2 { return i - 2 }
+    i + 1
+}
+
+// Compare the three f32 normal components only. A UV or tangent split
+// can share a smooth edge. An unordered component fails the comparison.
+priv fn fbx_normals_match(corners: [SizeCorner], a: u64, b: u64) -> bool {
+    for k in 0..3u64 {
+        if !((corners[a].frame[k] - corners[b].frame[k]).abs() <= 0.00001f32) { return false }
+    }
+    true
+}
+
+// Visit each lower endpoint in descending order. This frees heads[high]
+// for the first use at that upper endpoint, including a self-loop. A mark
+// from a previously processed row belongs to a different lower endpoint.
+priv fn fbx_edge_use(
+    faces: [Triangle], corners: [SizeCorner], low: u64, i: u64,
+    mut heads: [u32], mut work: [u32],
+) -> bool {
+    let v = fbx_edge_ends(faces, i)
+    if std.num.min(v[0], v[1]) != low { return false }
+    let high = std.num.max(v[0], v[1])
+    if high >= heads.len() { return false }
+    if heads[high] != 0 {
+        let first = heads[high].to_u64() - 1
+        if first >= work.len() { return false }
+        let start = fbx_edge_ends(faces, first)
+        if std.num.min(start[0], start[1]) == low {
+            if first >= i || std.num.max(start[0], start[1]) != high { return false }
+            let smooth = start[0] == v[1] &&
+                fbx_normals_match(corners, first, fbx_next_corner(i)) &&
+                fbx_normals_match(corners, fbx_next_corner(first), i)
+            work[first] = if smooth { first.to_u32() | FBX_SMOOTH } else { first.to_u32() }
+            work[i] = FBX_DUPLICATE
+            return true
+        }
+    }
+    heads[high] = i.to_u32() + 1
+    work[i] = i.to_u32()
+    true
+}
+
+// Each batch performs at most 16,384 triangles' worth of corner visits.
+// Return 0 for invalid data, 1 for completion and 2 for another batch.
+// Start with zeroed scan and heads. A link is a one-based corner ID.
+@export("ad_fbx_edges")
+pub fn fbx_edges(
+    faces: [Triangle], corners: [SizeCorner], mut heads: [u32], mut work: [u32],
+    budget: u32, mut scan: FbxEdgeScan,
+) -> u32 {
+    let n = corners.len()
+    if faces.len() > 5_000_000 || heads.len() > 5_000_000 || n != 3 * faces.len() ||
+        work.len() != n || budget == 0 || budget > 49152 { return 0 }
+    for _ in 0..budget {
+        let cursor = scan.cursor.to_u64()
+        if scan.phase == 0 {
+            // Prepending in reverse order gives the original encounter
+            // order within each row, even across a batch boundary.
+            if cursor > n { return 0 }
+            if cursor == n { scan.phase = 1; scan.cursor = 0; continue }
+            let i = n - cursor - 1
+            let v = fbx_edge_ends(faces, i)
+            if v[0] >= heads.len() || v[1] >= heads.len() { return 0 }
+            let low = std.num.min(v[0], v[1])
+            work[i] = heads[low]
+            heads[low] = i.to_u32() + 1
+        } else if scan.phase == 1 {
+            if cursor > heads.len() { return 0 }
+            if scan.chain != 0 {
+                let i = scan.chain.to_u64() - 1
+                if i >= n || cursor == 0 { return 0 }
+                scan.chain = work[i]
+                if !fbx_edge_use(faces, corners, heads.len() - cursor, i, mut heads, mut work) {
+                    return 0
+                }
+                continue
+            }
+            if cursor == heads.len() { scan.phase = 2; scan.cursor = 0; continue }
+            let low = heads.len() - cursor - 1
+            scan.chain = heads[low]
+            heads[low] = 0
+        } else if scan.phase == 2 {
+            // Compact first uses in place, preserving original face order.
+            if cursor > n || scan.written > scan.cursor { return 0 }
+            if cursor == n { return 1 }
+            let edge = work[cursor]
+            if edge != FBX_DUPLICATE {
+                if (edge & 0x7fffffff) != scan.cursor { return 0 }
+                work[scan.written.to_u64()] = edge
+                scan.written += 1
+            }
+        } else {
+            return 0
+        }
+        scan.cursor += 1
+    }
+    2
+}

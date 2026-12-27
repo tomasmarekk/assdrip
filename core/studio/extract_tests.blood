@@ -1,0 +1,141 @@
+namespace ad_core
+
+test "material selection sees the union of slots across face batches" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let b = Triangle { a: 2, b: 0, c: 1, slot: 31 }
+    let c = Triangle { a: 2, b: 0, c: 1, slot: 0 }
+    let state = ExtractSlots { selected: 0, used: 0, skipped: 0 }
+    let mask = [2u8; 3]
+    assert extract_slots(32, [1, 31], [a], 0, mut state, mut mask[..1]) == 1
+    assert extract_slots(32, [0u64][..0], [b, c], 1, mut state, mut mask[1..]) == 1
+    assert mask[0] == 0 && mask[1] == 0 && mask[2] == 1
+}
+
+test "duplicate, missing, out of range and all visible selections are rejected" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let b = Triangle { a: 2, b: 0, c: 1, slot: 2 }
+    let mask = [0u8; 2]
+    for ids in [[0u64, 1], [1u64, 2], [1u64, 3], [1u64, 1]] {
+        let state = ExtractSlots { selected: 0, used: 0, skipped: 0 }
+        assert extract_slots(3, ids, [a, b], 1, mut state, mut mask) == 0
+    }
+    let state = ExtractSlots { selected: 0, used: 0, skipped: 0 }
+    assert extract_slots(2, [1], [a, b], 1, mut state, mut mask) == 0
+}
+
+test "coincident seam vertices keep distinct preview positions after extraction" {
+    let z = panel_zero()
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let points = [x, y, z, z]
+    let moved = [x, y, head_axis(2), z]
+    let a = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let b = Triangle { a: 0, b: 3, c: 1, slot: 0 }
+    let c = Triangle { a: 0, b: 2, c: 1, slot: 0 }
+    let out = [z; 4]
+    let flags = [0u8; 4]
+    assert extract_retained(points, moved, [a, c, b], [0, 1, 0],
+        points, [a, b], mut out, mut flags) == 1
+    assert out[2] == moved[2] && out[3] == moved[3]
+    assert extract_retained(points, moved, [a, c, b], [0, 1, 0],
+        points[..3], [a, c], mut out[..3], mut flags[..3]) == 0
+    assert extract_retained(points, moved, [a, b], [0, 0],
+        points, [a, c], mut out, mut flags) == 0
+    assert extract_retained(points, moved, [a, b], [0, 0],
+        points[..3], [a, b], mut out[..3], mut flags[..3]) == 0
+    assert extract_retained(points, moved, [a, b], [1, 0],
+        points, [a, b], mut out, mut flags) == 0
+}
+priv fn fresh_extraction(materials: u8) -> Extraction {
+    Extraction {
+        scan: OpeningScan { low: panel_zero(), high: panel_zero(), center: 0.0,
+            centered: 0, axis: 1, positive: 1 },
+        slots: ExtractSlots { selected: 0, used: 0, skipped: 0 },
+        start: 0, stage: 0, materials,
+    }
+}
+
+test "source admission precedes axis and material checks and cannot publish a stale mask" {
+    let q = fresh_extraction(0)
+    q.scan.axis = 0xFFFFFFFF
+    let points = [panel_zero()]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let edges = [0i64; 257]
+    let mask = [2u8; 1]
+    let a = EditAccess { visible: 1, moved: 1, current: 2, requested: 1 }
+    let empty = [0u64][..0]
+    assert extract_step(points, faces, 1, a, empty, mut q, mut edges, mut mask[..0]) == 9
+    a.requested = 2
+    assert extract_step(points, faces, 1, a, empty, mut q, mut edges, mut mask[..0]) == 12
+    a.moved = 0
+    assert extract_step(points, faces, 1, a, empty, mut q, mut edges, mut mask[..0]) == 13
+    q.materials = 1
+    assert extract_step(points, faces, 1, a, [1], mut q, mut edges, mut mask[..0]) == 16
+    assert q.stage == 0 && q.start == 0 && mask[0] == 2
+    q.materials = 2
+    assert extract_step(points, faces, 1, a, [0], mut q, mut edges, mut mask[..0]) == 0
+}
+
+test "a classification without both sides never publishes the mask" {
+    let q = fresh_extraction(0)
+    q.stage = 4
+    q.scan.high = head_axis(1)
+    q.scan.center = 0.5
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let mask = [2u8; 1]
+    let edges = [0i64; 257]
+    let a = EditAccess { visible: 1 }
+    let empty = [0u64][..0]
+    assert extract_step([panel_zero()], faces, 1, a, empty, mut q, mut edges, mut mask) == 15
+}
+
+test "one selection retains material and spatial masks across a page boundary" {
+    let points = [
+        point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0),
+        point3(0.0, 3.0, 0.0), point3(1.0, 3.0, 0.0), point3(0.0, 10.0, 0.0),
+    ]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 2049]
+    faces[2048] = Triangle { a: 3, b: 4, c: 5, slot: 1 }
+    let edges = [0i64; 257]
+    let mask = [2u8; 2049]
+    let a = EditAccess { visible: 1 }
+    let q = fresh_extraction(1)
+    assert extract_step(points, faces, 2, a, [1], mut q, mut edges, mut mask[..0]) == 2
+    assert q.start == 0 && q.stage == 5 && mask[0] == 2
+    assert extract_step(points, faces, 2, a, [1], mut q, mut edges, mut mask) == 2
+    assert q.start == 2048 && mask[0] == 1 && mask[2048] == 2
+    assert extract_step(points, faces, 2, a, [1], mut q, mut edges, mut mask) == 1
+    assert q.start == 2049 && mask[2048] == 0
+    assert extract_step(points, faces, 2, a, [1], mut q, mut edges, mut mask) == 0
+
+    let split = fresh_extraction(0)
+    let empty = [0u64][..0]
+    let spatial = [2u8; 2049]
+    assert extract_step(points, faces, 2, a, [0], mut split, mut edges, mut spatial[..0]) == 0
+    assert extract_step(points, faces, 2, a, empty, mut split, mut edges, mut spatial[..0]) == 2
+    assert split.stage == 1 && split.start == 2048 && spatial[2048] == 2
+    for stage in [2u8, 2, 3, 4, 4] {
+        assert extract_step(points, faces, 2, a, empty, mut split, mut edges, mut spatial) == 2
+        assert split.stage == stage && spatial[2048] == 2
+    }
+    assert extract_step(points, faces, 2, a, empty, mut split, mut edges, mut spatial) == 1
+    assert split.start == 2049 && spatial == mask
+}
+
+
+test "bounded result text and mismatched continuations cannot publish an extraction" {
+    let a = EditAccess { visible: 1 }
+    let points = [panel_zero()]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }, Triangle { a: 0, b: 0, c: 0, slot: 1 }]
+    let q = fresh_extraction(1)
+    let edges = [0i64; 257]
+    let mask = [2u8; 2]
+    let text = [9u8; 8]
+    assert extract_page(points, faces, 2, a, [1], mut q, mut edges, mut mask[..0], mut text) == 2
+    q.materials = 0
+    assert extract_page(points, faces, 2, a, [1], mut q, mut edges, mut mask, mut text) == 0
+    assert mask == [2u8; 2]
+    q.materials = 1
+    assert extract_page(points, faces, 2, a, [1], mut q, mut edges, mut mask, mut text) == 0
+    assert text == [9u8; 8]
+}

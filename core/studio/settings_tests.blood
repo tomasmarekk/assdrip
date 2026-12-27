@@ -1,0 +1,258 @@
+namespace ad_core
+
+priv fn edit_example() -> EditSettings {
+    EditSettings {
+        layer: StackLayer {
+            enabled: 1, thickness: 3, push: 1, tuck: 0,
+            strength: 100, collar: 0, outward: 100, inward: 100,
+        },
+        fabric: [50, 50, 100], gravity: 100, detail: 100,
+    }
+}
+
+test "all revision and brush states gate each property before comparing values" {
+    let v = edit_example()
+    for kind in 1u8..7 {
+        for visible in 0u8..2 {
+            for preview in 0u8..2 {
+                for solved in 0u8..2 {
+                    for rev in 4u64..7 {
+                        let result = edit_settings(kind, 5, rev, visible, preview, solved, v, v)
+                        if visible == 0 || rev != 5 || preview == 1 || (kind == 4 && solved == 0) {
+                            assert result == 1
+                        } else {
+                            assert result == (if kind < 5 { 3u32 } else { 4u32 })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert edit_settings(7, 5, 5, 1, 0, 0, v, v) == 0
+    assert edit_settings(5, 5, 5, 2, 0, 0, v, v) == 0
+}
+
+test "a saved layout and the corresponding property update share the same limits" {
+    let prev = edit_example()
+    for i in 0..256u64 {
+        for kind in 1u8..5 {
+            let v = edit_example()
+            let n = i.to_u8()
+            match kind {
+                1 => { v.gravity = n }
+                2 => { v.detail = n }
+                3 => { v.fabric[1] = n }
+                _ => { v.layer.thickness = n }
+            }
+            let valid = match kind {
+                1 => i <= 200,
+                2 => i >= 1 && i <= 100,
+                3 => i <= 100,
+                _ => i <= 12,
+            }
+            assert (edit_settings(0, 0, 0, 0, 0, 0, prev, v) == 3) == valid
+            assert (edit_settings(kind, 5, 5, 1, 0, 1, prev, v) >= 3) == valid
+        }
+    }
+}
+
+test "material selection preserves canonical slots and zero sign equality" {
+    let row = MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }
+    let slots = [row; 3]
+    slots[0].value[2] = -0.0
+    slots[1].slot = 3
+    slots[1].value[3] = 1.0
+    slots[2].slot = 4
+    slots[2].base[4] = 0.2
+    let a = EditAccess { slots: 5 }
+    slots[0].keep = 2
+    assert material_settings(mut slots, a, false) == 3
+    assert slots[0].keep == 2
+    assert material_settings(mut slots, a, true) == 4
+    assert slots[0].keep == 0 && slots[1].keep == 1 && slots[2].keep == 1
+    assert material_settings(mut slots, EditAccess { slots: 4 }, true) == 2
+    slots[2].slot = 3
+    assert material_settings(mut slots, a, true) == 2
+    slots[2].slot = 1
+    assert material_settings(mut slots, a, true) == 2
+}
+
+test "all five material factors reject nonfinite and out of range values" {
+    let values = [MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }]
+    let a = EditAccess { slots: 1 }
+    for k in 0..5u64 {
+        for bad in [std.f32.NAN, std.f32.INFINITY, -0.001f32, 1.001f32] {
+            values[0].value[k] = bad
+            assert material_settings(mut values, a, true) == 2
+            assert material_settings(mut values, a, false) == 2
+        }
+        values[0].value[k] = 1.0
+    }
+    assert material_settings(mut values, a, true) == 4
+}
+
+test "one material transaction rejects stale revisions before invalid slots and detects removals" {
+    let v = edit_example()
+    let a = EditAccess { visible: 1, current: 8, requested: 7, slots: 2, saved: 1 }
+    let row = MaterialEdit { slot: 2, base: [0.0; 5], value: [1.0; 5], unchanged: 1 }
+    let rows = [row]
+    rows[0].keep = 2
+    assert decide_settings(5, a, v, v, mut rows) == 1
+    assert rows[0].keep == 2
+    a.requested = 8
+    assert decide_settings(5, a, v, v, mut rows) == 2
+    assert decide_settings(2, a, v, v, mut rows) == 0
+    rows[0].slot = 1
+    assert decide_settings(5, a, v, v, mut rows) == 3 && rows[0].keep == 1
+    a.saved = 2
+    assert decide_settings(5, a, v, v, mut rows) == 4
+    a.saved = 1
+    rows[0].unchanged = 0
+    assert decide_settings(5, a, v, v, mut rows) == 4
+    rows[0].value = rows[0].base
+    assert decide_settings(5, a, v, v, mut rows) == 4 && rows[0].keep == 0
+    assert decide_settings(5, a, v, v, mut rows[..0]) == 4
+    a.saved = 0
+    assert decide_settings(5, a, v, v, mut rows) == 3
+    assert decide_settings(5, a, v, v, mut rows[..0]) == 3
+    rows[0].unchanged = 2
+    assert decide_settings(5, a, v, v, mut rows) == 2
+}
+
+test "immediate changes reject stale revisions before invalid values" {
+    let v = edit_example()
+    let next = v
+    next.layer.thickness = 13
+    next.detail = 0
+    next.gravity = 201
+    next.fabric[1] = 101
+    let a = EditAccess { visible: 1, current: 8, requested: 7, solved: 1 }
+    let rows = [MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }]
+    assert decide_settings(4, a, v, next, mut rows[..0]) == 7
+    a.requested = 8
+    assert decide_settings(4, a, v, next, mut rows[..0]) == 8
+    assert decide_settings(3, a, v, next, mut rows[..0]) == 6
+    assert decide_settings(2, a, v, next, mut rows[..0]) == 5
+    assert decide_settings(1, a, v, next, mut rows[..0]) == 5
+    next.detail = 1
+    assert decide_settings(2, a, v, next, mut rows[..0]) == 4
+    a.preview = 1
+    assert decide_settings(4, a, v, v, mut rows[..0]) == 7
+}
+
+test "accepted Studio changes patch only the requested field and preserve the rest" {
+    let a = EditAccess { visible: 1, solved: 1, current: 23, requested: 23 }
+    let base = edit_example()
+    let changes = saved_example(124).settings
+    let rows = [MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }]
+    for kind in 1u8..5 {
+        let v = changes
+        assert update_settings(kind, a, base, mut v, mut rows[..0], "") == 4
+        assert v.gravity == (if kind == 1 { changes.gravity } else { base.gravity })
+        assert v.detail == (if kind == 2 { changes.detail } else { base.detail })
+        assert v.fabric[2] == (if kind == 3 { changes.fabric[2] } else { base.fabric[2] })
+        assert same_layer(v.layer, if kind == 4 { changes.layer } else { base.layer })
+        let again = changes
+        assert update_settings(kind, a, v, mut again, mut rows[..0], "") == 3
+        assert again.gravity == changes.gravity && again.detail == changes.detail
+        assert again.fabric[2] == changes.fabric[2] && same_layer(again.layer, changes.layer)
+    }
+    a.requested = 22
+    let stale = changes
+    assert update_settings(1, a, base, mut stale, mut rows[..0], "") == 5
+    assert same_layer(stale.layer, changes.layer) && stale.detail == changes.detail
+}
+
+test "only current editable layers may start a new attachment" {
+    let v = edit_example()
+    let patch = v
+    let rows = [MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }]
+    for state in 0u8..64 {
+        let a = EditAccess {
+            visible: 1 - (state & 1), preview: (state >> 1) & 1, solved: (state >> 2) & 1,
+            frozen: (state >> 3) & 1, locked: (state >> 4) & 1,
+            current: std.u64.MAX, requested: std.u64.MAX - (state >> 5).to_u64(),
+        }
+        let status = update_settings(7, a, v, mut patch, mut rows[..0], "")
+        assert status == (if state == 0 { 3u32 } else { 9u32 })
+    }
+    let a = EditAccess { visible: 1, locked: 2 }
+    assert update_settings(7, a, v, mut patch, mut rows[..0], "") == 0
+    a.locked = 0
+    assert update_settings(7, a, v, mut patch, mut rows, "") == 0
+}
+
+test "saved overrides do not rebase or mask a bad final slot" {
+    let v = edit_example()
+    let patch = v
+    let a = EditAccess { current: 4, requested: 2, slots: 2 }
+    let rows = [MaterialEdit { slot: 0, value: [0.5; 5], base: [0.0; 5], keep: 2 }; 2]
+    rows[1].slot = 1
+    assert update_settings(8, a, v, mut patch, mut rows, "") == 3
+    assert rows[0].keep == 2 && rows[1].keep == 2
+    rows[1].value[4] = std.f32.NAN
+    assert update_settings(8, a, v, mut patch, mut rows, "") == 2
+    assert update_settings(5, a, v, mut patch, mut rows, "") == 1
+    a.visible = 1
+    a.requested = 4
+    assert update_settings(5, a, v, mut patch, mut rows, "") == 2
+    assert update_settings(9, a, v, mut patch, mut rows, "") == 0
+}
+test "garment openings require a matching preview after static source checks" {
+    let v = edit_example()
+    let patch = v
+    let rows = [MaterialEdit { slot: 0, value: [0.0; 5], base: [0.0; 5] }]
+    let a = EditAccess { visible: 1, cached: 1, preview: 1 }
+    for cut in 0u8..8 {
+        a.shape = cut
+        let expected = if cut != 1 && cut < 6 { 3u32 } else { 10u32 }
+        assert update_settings(10, a, v, mut patch, mut rows[..0], "garment.GLtf") == expected
+        assert edit_source(10, a, ".GlB") == expected
+        assert edit_source(10, a, "GLB") == expected
+    }
+    a.shape = 0
+    a.cached = 0
+    assert edit_source(10, a, "piece.glb") == 13
+    assert edit_source(10, a, "piece.glb.") == 10
+    assert edit_source(10, a, "piece.GLB.obj") == 10
+    a.requested = 1
+    assert edit_source(10, a, "piece.glb") == 10
+    assert update_settings(10, a, v, mut patch, mut rows, "garment.glb") == 0
+    assert update_settings(1, a, v, mut patch, mut rows[..0], "garment.glb") == 0
+}
+
+test "attachment and separation errors precede the specific copy checks" {
+    let a = EditAccess { visible: 1, cached: 1 }
+    for shape in 0u8..12 {
+        a.shape = shape
+        assert edit_source(11, a, "shoes.gLb") == if shape < 4 { 3u32 } else { 11u32 }
+    }
+    a.shape = 3
+    a.turns = 4
+    assert edit_source(11, a, "gloves.glb") == 11
+    a.turns = 0
+    for state in 0u8..16 {
+        a.reversed = state & 1
+        a.posed = (state >> 1) & 1
+        a.lined = (state >> 2) & 1
+        a.preserve = (state >> 3) & 1
+        assert edit_source(11, a, "GLB") == if state == 0 { 3u32 } else { 11u32 }
+        assert edit_source(10, a, "GLB") == if state == 0 { 3u32 } else { 10u32 }
+        assert edit_source(12, a, "") == 3
+    }
+    a.moved = 1
+    assert edit_source(12, a, "") == 12
+    a.preview = 1
+    assert edit_source(12, a, "") == 9
+    assert edit_source(11, a, "wrong.fbx") == 9
+    a.preview = 2
+    assert edit_source(11, a, "gloves.glb") == 0
+}
+
+test "snapshot and material requests cannot authorize a Studio property write" {
+    let v = wardrobe_defaults()
+    let empty: [MaterialEdit; 0] = []
+    let access = EditAccess { visible: 1, solved: 1 }
+    assert check_settings(0, access, v, mut empty, "") == 3
+    for kind in 1u8..5 { assert check_settings(kind, access, v, mut empty, "") == 0 }
+}

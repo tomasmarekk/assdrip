@@ -1,0 +1,305 @@
+namespace ad_core
+
+// The support map proposes small rigid offsets only. A complete triangle
+// crossing test on the original mesh still decides whether one is usable.
+priv fn head_cell(p: Position, head: Position, scale: f64, slide: u32) -> (f64, f64) {
+    let q = scale3(sub3(p, head), scale)
+    ((q.x + 64.0).floor(), (component3(q, slide) + 64.0).floor())
+}
+
+priv fn head_offsets(
+    body: [Position], points: [Position], head: Position, height: f64, visor: u32, mut offsets: [Position],
+) -> u32 {
+    if !finite3(head) || !(height > 0.0) || !height.is_finite() || visor > 1 || offsets.len() != 5 {
+        return 0
+    }
+    let lift = 1u32 + visor
+    let slide = 2u32 - visor
+    let support = Vec.filled<f64>(16384, std.f64.NEG_INFINITY)
+    let factor = 64.0 / height
+    for p in body {
+        if !finite3(p) { return 0 }
+        if p.y < head.y - 0.3 * height { continue }
+        let (x, y) = head_cell(p, head, factor, slide)
+        if !(x >= -1.0 && x <= 128.0 && y >= -1.0 && y <= 128.0) { continue }
+        for u in (x - 1.0).max(0.0).to_u64()..(x + 2.0).min(128.0).to_u64() {
+            for v in (y - 1.0).max(0.0).to_u64()..(y + 2.0).min(128.0).to_u64() {
+                let k = 128 * u + v
+                support[k] = support[k].max(component3(p, lift))
+            }
+        }
+    }
+    let stride = (points.len() + 16383) / 16384
+    let step = height * (if visor == 1 { 0.015 } else { 0.055 })
+    let limit = height * (if visor == 1 { 0.10 } else { 0.29 })
+    let count: u64 = 0
+    for i in [0.0f64, 1.0, -1.0, 2.0, -2.0] {
+        let shift = if visor == 1 { point3(0.0, step * i, 0.0) } else { point3(0.0, 0.0, step * i) }
+        let required = 0.0f64
+        let j: u64 = 0
+        while j < points.len() {
+            let p = points[j]
+            if !finite3(p) { return 0 }
+            let (x, y) = head_cell(add3(p, shift), head, factor, slide)
+            if x >= 0.0 && x < 128.0 && y >= 0.0 && y < 128.0 {
+                let d = support[128 * x.to_u64() + y.to_u64()] - component3(p, lift)
+                // Never pull an earpiece in front of the cheek.
+                if visor == 0 || d < limit * 1.5 { required = required.max(d) }
+            }
+            j += stride
+        }
+        let delta = (required + height * 0.012).min(limit)
+        if visor == 1 { shift.z = delta } else { shift.y = delta }
+        let at = count
+        while at > 0 && panel_sq(offsets[at - 1]) > panel_sq(shift) {
+            offsets[at] = offsets[at - 1]
+            at -= 1
+        }
+        offsets[at] = shift
+        count += 1
+    }
+    1
+}
+
+/// Limits come from the inside surfaces of the strap and lenses. An open
+/// temple cannot provide the rear limit and should use the standard fit.
+@export("ad_head_strap")
+pub fn head_strap(
+    points: [Position], size: Position, a: Position, b: Position, eye: f64, mut pivot: [Position],
+) -> f64 {
+    strap_fit(points, size, a, b, eye, mut pivot)
+}
+
+priv fn strap_fit(
+    points: [Position], size: Position, a: Position, b: Position, eye: f64, mut pivot: [Position],
+) -> f64 {
+    if !finite3(size) || !finite3(a) || !finite3(b) || !eye.is_finite() ||
+        size.x <= 0.0 || b.x < a.x || pivot.len() != 1 { return -1.0 }
+    let front = std.f64.INFINITY
+    let back = std.f64.NEG_INFINITY
+    let bridge = false
+    let strap = false
+    for p in points {
+        if !finite3(p) { return -1.0 }
+        if p.x.abs() >= size.x * 0.17 { continue }
+        if p.z > size.z * 0.11 {
+            front = front.min(p.z)
+            if p.z > size.z * 0.3 { bridge = true }
+        } else if p.z < -size.z * 0.2 {
+            back = back.max(p.z)
+            if p.z < -size.z * 0.35 { strap = true }
+        }
+    }
+    if !bridge || !strap || size.z < size.x * 0.6 { return 0.0 }
+    let width = b.x - a.x
+    let scale = ((b.z - a.z + 0.008) / (front - back)).clamp(width * 0.92 / size.x, width * 1.18 / size.x)
+    pivot[0] = point3((a.x + b.x) * 0.5, eye, b.z + 0.004 - front * scale)
+    if !finite3(pivot[0]) || !scale.is_finite() || scale <= 0.0 { return -1.0 }
+    scale
+}
+
+// Initial fitting and collision recovery use the same narrow eye-line band.
+priv fn visor_temples(body: [Position], top: f64, height: f64) -> (PatternBand, f64) {
+    let eye = top - height * 0.065
+    let temples = empty_band()
+    for p in body {
+        if (p.y - eye).abs() < height * 0.006 { include_point(mut temples, p) }
+    }
+    (temples, eye)
+}
+
+// Sample vertices, centroids and edge midpoints in face order. Keep the
+// first representative of each cell even across host cancellation batches.
+priv fn visor_probes(
+    points: [Position], faces: [Triangle], low: Position, step: f64, filled: u64,
+    mut occupied: [u8], mut probes: [Position],
+) -> u64 {
+    if !finite3(low) || !(step > 0.0) || !step.is_finite() || faces.len() > 4096 ||
+        occupied.len() != 4096 || probes.len() != 4096 || filled > 4096 { return 0 }
+    let count = filled
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        let a = tri[0]
+        let b = tri[1]
+        let c = tri[2]
+        let ab = add3(a, b)
+        for p in [a, b, c, divide3(add3(ab, c), 3.0), scale3(ab, 0.5),
+                  scale3(add3(a, c), 0.5), scale3(add3(b, c), 0.5)] {
+            let q = scale3(sub3(p, low), step)
+            if !finite3(q) || head_extent(q) >= 16.0 { return 0 }
+            let k = q.x.max(0.0).to_u64() + 16 * q.y.max(0.0).to_u64() + 256 * q.z.max(0.0).to_u64()
+            if occupied[k] == 0 {
+                if count >= probes.len() { return 0 }
+                probes[count] = p
+                occupied[k] = 1
+                count += 1
+            }
+        }
+    }
+    count + 1
+}
+
+@repr(C)
+pub struct VisorTrial {
+    pub score: f64
+    pub at: Position
+    pub turn: [Position; 3]
+}
+
+/// One trial per cancellation check. Contact penalties are nonnegative,
+/// so a trial may stop at the current worst score. Retain stable ties.
+priv fn visor_rank(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    probes: [Position], dest: Position, index: u32, mut trials: [VisorTrial],
+) -> u32 needs { DressMath } {
+    if !finite3(dest) || index >= 252 || probes.len() > 4096 || probes.len() == 0 ||
+        trials.len() < 5 || trials.len() > 28 { return 0 }
+    let i = index.to_u64()
+    let scales = [1.0f64, 1.05, 1.10, 1.16, 1.23, 1.30]
+    let angles = [0.0f64, 0.11, 0.20, -0.09, 0.28, -0.23]
+    let gaps = [0.002f64, 0.008, 0.014, 0.02, 0.005, 0.012, 0.005]
+    let lifts = [0.0f64, 0.0, 0.0, 0.0, 0.006, 0.006, -0.006]
+    let scale = scales[i / 42]
+    let angle = angles[(i / 7) % 6]
+    let gap = gaps[i % 7]
+    let at = add3(add3(dest, scale3(head_axis(2), gap)), scale3(head_axis(1), lifts[i % 7]))
+    let score = (scale - 1.0) * 0.03 + angle.abs() * 0.008 + gap * 0.2 +
+        (if angle < -0.15 { 0.005 } else { 0.0 })
+    let cutoff = trials[trials.len() - 1].score
+    let (s, c) = (DressMath.sin(angle), DressMath.cos(angle))
+    let turn = [point3(scale, 0.0, 0.0), point3(0.0, c * scale, s * scale),
+        point3(0.0, -s * scale, c * scale)]
+    for q in probes {
+        if score >= cutoff { return 1 }
+        let p = add3(at, columns3(turn, q))
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        if opening_gap(hit, p) is .Some(d) { score += (0.003 - d).max(0.0) }
+    }
+    if score < cutoff {
+        let k = trials.len() - 1
+        while k > 0 && trials[k - 1].score > score {
+            trials[k] = trials[k - 1]
+            k -= 1
+        }
+        trials[k] = VisorTrial { score, at, turn }
+    }
+    1
+}
+
+@repr(C)
+pub struct VisorSearch {
+    pub low: Position
+    pub high: Position
+    pub dest: Position
+    pub first: u64 = 0
+    pub filled: u64 = 0
+    pub next: u32 = 0
+}
+
+priv fn visor_budget(faces: u64) -> u64 {
+    if faces == 0 { return 0 }
+    std.num.min(28u64, std.num.max(5u64, 1200000u64 / faces))
+}
+
+/// Keep one representative per cell, then score the same probes in the
+/// original trial order. Yield after each 4096 faces or one trial. Return
+/// 1 to continue and the exact ranked prefix (5..28) when complete.
+@export("ad_visor_rank")
+pub fn visor_search(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], frame: [Triangle], mut occupied: [u8], mut probes: [Position],
+    mut trials: [VisorTrial], mut search: VisorSearch,
+) -> u32 {
+    let count = visor_budget(frame.len())
+    let first = search.first
+    if count == 0 || trials.len() < count || trials.len() > 28 || first > frame.len() ||
+        probes.len() != 4096 || occupied.len() != 4096 || search.filled > probes.len() ||
+        search.next >= 252 { return 0 }
+    if first < frame.len() {
+        if first % 4096 != 0 || search.next != 0 || (first == 0) != (search.filled == 0) { return 0 }
+        let step = 15.99 / head_extent(sub3(search.high, search.low))
+        let end = first + std.num.min(4096u64, frame.len() - first)
+        let n = visor_probes(points, frame[first..end], search.low, step, search.filled,
+            mut occupied, mut probes)
+        if n <= 1 { return 0 }
+        search.first = end
+        search.filled = n - 1
+        if end == frame.len() {
+            for i in 0..count { trials[i].score = std.f64.INFINITY }
+        }
+        return 1
+    }
+    let status = provide { DressMath } {
+        visor_rank(skin, faces, flags, order, nodes, probes[..search.filled], search.dest,
+            search.next, mut trials[..count])
+    }
+    if status == 0 { return 0 }
+    search.next += 1
+    if search.next == 252 { count.to_u32() } else { 1 }
+}
+
+// Preserve the two rounding steps of centering the frame before scaling.
+// A ranked pose already carries the scale in its matrix. The final three
+// fallbacks expand around the skull rather than the bridge of the glasses.
+// A final bend uses the entire local frame in place. The complete rear
+// band must be checked for a strap before either temple can move.
+@export("ad_visor_pose")
+pub fn visor_pose(
+    mode: u32, turn: PatternBasis, center: Position, scale: f64,
+    points: [Position], mut output: [Position],
+) -> u32 {
+    if mode == 5 && points.len() == 0 { return visor_flex(mut output, scale) }
+    if mode > 4 || points.len() != output.len() || points.len() > 4096 ||
+        !finite3(center) || !scale.is_finite() || scale <= 0.0 { return 0 }
+    if mode == 0 {
+        for i in 0..points.len() {
+            output[i] = scale3(sub3(pattern_rotate(turn, points[i]), center), scale)
+        }
+    } else if mode == 1 {
+        for i in 0..points.len() {
+            output[i] = add3(center, pattern_rotate(turn, points[i]))
+        }
+    } else {
+        let factor = if mode == 2 { 1.01f64 } else if mode == 3 { 1.04f64 } else { 1.08f64 }
+        let slide = scale3(head_axis(2), if mode == 2 { -0.003f64 } else { 0.0f64 })
+        for i in 0..points.len() {
+            let delta = scale3(sub3(points[i], center), factor)
+            output[i] = add3(add3(center, delta), slide)
+        }
+    }
+    for p in output { if !finite3(p) { return 0 } }
+    1
+}
+
+/// Count only unambiguous contacts deeper than 0.1 mm. Add one to leave
+/// zero for a rejected query. The host checks cancellation every 128 rows.
+@export("ad_visor_inside")
+pub fn visor_inside(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position],
+) -> u32 {
+    if points.len() > 128 { return 0 }
+    // Reuse a small stack buffer across the page, as in quality_measure.
+    let hits = [
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+    ]
+    let count = 0u32
+    let start = 0u64
+    while start < points.len() {
+        let n = std.num.min(hits.len(), points.len() - start)
+        let batch = points[start..start + n]
+        if query_surface(skin, faces, flags, order, nodes, batch, 1, mut hits[..n]) != 1 { return 0 }
+        for i in 0..n {
+            let hit = hits[i]
+            // Match nearest_batch validation before classifying a hit.
+            if hit.face > 0xffffffffu64 || hit.ambiguous > 1 || !finite3(hit.point) ||
+                !finite3(hit.normal) || !finite3(hit.bary) || !hit.distance.is_finite() { return 0 }
+            if opening_gap(hit, batch[i]) is .Some(d) && d < -0.0001 { count += 1 }
+        }
+        start += n
+    }
+    count + 1
+}

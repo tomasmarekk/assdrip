@@ -6,7 +6,7 @@ on:
       verify_only:
         description: Build and verify the EXE installer and portable ZIP without publishing (allows an existing tag)
         type: boolean
-        default: false
+        default: true
 
 permissions:
   contents: read
@@ -33,7 +33,7 @@ jobs:
           set -euo pipefail
           [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::Select main to release."; exit 1; }
           repo="repos/$GITHUB_REPOSITORY"
-          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/apps/assdrip/tauri.conf.json?ref=$GITHUB_SHA" | jq -er .version)
+          version=$(gh api -H 'Accept: application/vnd.github.raw+json' "$repo/contents/native/rust/apps/assdrip/tauri.conf.json?ref=$GITHUB_SHA" | jq -er .version)
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           refs=$(gh api "$repo/git/matching-refs/tags/v$version")
           if [[ "$VERIFY_ONLY" != true ]] && jq -e --arg ref "refs/tags/v$version" 'any(.[]; .ref == $ref)' <<< "$refs"; then

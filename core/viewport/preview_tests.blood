@@ -1,0 +1,166 @@
+namespace ad_core
+
+test "Studio palette packs column-major transforms after multiplying inverse binds" {
+    let identity = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let bind = identity
+    bind[12] = -0.5
+    let frame = identity
+    frame[0] = 2.0
+    frame[12] = 3.0
+    let out = Vec.filled<u8>(64, 255)
+    assert preview_palette(frame, bind, mut out) == 1
+    assert scalar(out, 0) == 2.0 && scalar(out, 48) == 2.0 && scalar(out, 60) == 1.0
+    frame[12] = 1e100
+    assert preview_palette(frame, bind, mut out) == 0
+    assert preview_palette(frame, [], mut out) == 0
+}
+
+test "Studio surface v3 preserves UV splits, source IDs, locks and the sculpt mapping" {
+    let pts = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 1 }]
+    let corners = [0u8; 180]
+    put_float(mut corners, 148, 1.0)
+    put_float(mut corners, 152, 0.5)
+    let out = Vec.filled<u8>(92, 0)
+    let render = [2u32, 0, 0]
+    let indices = [0u32; 3]
+    let counts = [0u32, 3]
+    assert preview_surface(pts, faces, corners, [], [], 1, mut counts, mut indices, mut render,
+        [0, 1, 2], [0, 0, 1], [0, 1, 1], mut out) == 92
+    assert word(out, 0) == 3 && word(out, 16) == 2 && word(out, 24) == 3
+    assert scalar(out, 32) == 1.0 && scalar(out, 48) == 1.0
+    assert scalar(out, 52) == 1.0 && scalar(out, 56) == 0.5
+    assert scalar(out, 68) == 2.0 && scalar(out, 72) == 1.0
+    assert word(out, 88) == 1
+    indices[2] = 1
+    assert preview_surface(pts, faces, corners, [], [], 1, mut counts, mut indices, mut render,
+        [0, 1, 2], [0, 0, 1], [0, 1, 1], mut out) == 0
+}
+
+test "lighting joins coincident points while the topology stays separate" {
+    let o = point3(0.0, 0.0, 0.0)
+    let pts = [o, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), o, point3(0.0, 0.0, 1.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 2, c: 4, slot: 0 }]
+    let .Some(n) = lighting(pts, faces, [0, 1, 2, 0, 4]) else {
+        assert false
+        return
+    }
+    assert n[3].z == n[0].z && n[3].x == n[0].x
+    assert n[0].z > 0.7 && n[0].x > 0.7
+    assert n[4].z == 0.0 && n[4].x == 1.0
+}
+
+test "Studio sorts slots stably and shares render IDs across materials" {
+    let a = Triangle { a: 0, b: 1, c: 2, slot: 2 }
+    let b = Triangle { a: 2, b: 0, c: 1, slot: 0 }
+    let corners = [0u8; 540]
+    put_float(mut corners, 28, -0.0)
+    put_float(mut corners, 24 + 60, 1.0)
+    put_float(mut corners, 36 + 120, 0.5)
+    let counts = [0u32; 4]
+    let ids = [0u32; 9]
+    let render = [0u32; 9]
+    let points = [point3(0.0, 0.0, 0.0); 3]
+    let query: [u8; 0] = []
+    assert preview_surface(points, [a,b,a], corners, [], [], 0, mut counts, mut ids, mut render,
+        [], [], [], mut query) == 264
+    assert counts == [3u32,0,6,0]
+    assert ids == [0u32,1,2,3,2,0,1,2,0]
+    assert render[0] == 3 && render[1] == 4 && render[2] == 5 && render[3] == 0
+    assert preview_surface(points[..2], [a,b,a], corners, [], [], 0, mut counts, mut ids, mut render,
+        [], [], [], mut query) == 0
+    assert preview_surface(points, [a,b,a], corners, [], [], 0, mut counts[..2], mut ids, mut render,
+        [], [], [], mut query) == 0
+    assert preview_surface(points, [a,b,a], corners[..539], [], [], 0, mut counts, mut ids, mut render,
+        [], [], [], mut query) == 0
+    assert preview_surface(points, [a,b,a], corners, [], [], 0, mut counts, mut ids, mut render[..8],
+        [], [], [], mut query) == 0
+    assert preview_surface([], [], [], [], [], 0, mut counts, mut ids[..0], mut render[..0],
+        [], [], [], mut query) == 36
+    assert counts == [0u32; 4]
+}
+
+test "the upload plan includes exactly the used vertices and permits an empty mesh" {
+    let p = point3(0.0, 0.0, 0.0)
+    let pts = [p, p, p]
+    let faces = [Triangle { a: 0, b: 1, c: 1, slot: 1 }]
+    let corners = [0u8; 180]
+    let counts = [0u32; 2]
+    let ids = [0u32; 3]
+    let render = [0u32; 3]
+    let out = [0u8; 196]
+    assert preview_surface(pts, faces, corners, [], [], 0, mut counts, mut ids, mut render,
+        [], [], [], mut out[..0]) == 136
+    assert counts == [0u32, 3] && ids == [0u32, 1, 1]
+    assert preview_surface(pts, faces, corners, [], [], 0, mut counts, mut ids, mut render,
+        [0,0,0], [], [], mut out[..136]) == 136
+    assert word(out, 0) == 2 && word(out, 4) == 2
+    for size in [1u64, 39, 88, 135, 137, 184] {
+        assert preview_surface(pts, faces, corners, [], [], 0, mut counts, mut ids, mut render,
+            [0,0,0], [], [], mut out[..size]) == 0
+    }
+    assert preview_surface(pts, faces, corners, [], [], 1, mut counts, mut ids, mut render,
+        [], [], [], mut out[..0]) == 144
+    assert preview_surface(pts, faces, corners, [], [], 1, mut counts, mut ids, mut render,
+        [0,0,0], [], [], mut out[..144]) == 0
+    assert preview_surface(pts, faces, corners, [], [], 1, mut counts, mut ids, mut render,
+        [0,0,0], [], [0,1,2], mut out[..144]) == 144
+    assert preview_surface(pts, faces, corners, [], [], 2, mut counts, mut ids, mut render,
+        [], [], [], mut out[..0]) == 0
+    assert preview_surface([], [], [], [], [], 0, mut counts, mut ids[..0], mut render[..0],
+        [], [], [], mut out[..0]) == 28
+    assert preview_surface([], [], [], [], [], 0, mut counts, mut ids[..0], mut render[..0],
+        [], [], [], mut out[..28]) == 28
+    assert word(out, 0) == 2 && word(out, 4) == 0 && word(out, 16) == 2
+}
+
+test "a rig selects the palette without advancing the clip file cursor" {
+    let identity = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    let stream = ClipStream { bones: 2, rate_num: 30, rate_den: 1 }
+    let bytes = [255u8; 64]
+    assert encode_clip(identity, identity, mut stream, mut bytes) == CLIP_MISMATCH
+    stream.bones = 1
+    assert encode_clip([], identity, mut stream, mut bytes) == CLIP_MISMATCH
+    assert encode_clip(identity, identity[..15], mut stream, mut bytes) == CLIP_MISMATCH
+    assert bytes[0] == 255
+    assert encode_clip(identity, identity, mut stream, mut bytes) == 0
+    assert scalar(bytes, 0) == 1.0 && scalar(bytes, 60) == 1.0
+    assert stream.cursor == 0 && stream.total == 0 && stream.request == 0
+    assert encode_clip(identity, identity, mut stream, mut bytes[..63]) == BAD_GLOBAL_MATRIX
+    let bad = identity
+    bad[15] = std.f64.NAN
+    assert encode_clip(bad, identity, mut stream, mut bytes) == BAD_GLOBAL_MATRIX
+    assert encode_clip(identity, [], mut stream, mut bytes[..24]) == 0
+    assert stream.total == 1 && stream.request == 48
+    assert encode_clip(identity, identity, mut stream, mut bytes) == BAD_LENGTH
+    assert encode_clip(identity, [], mut stream, mut bytes[..48]) == 0
+    assert stream.cursor == 1 && stream.request == 0
+}
+
+test "upload builds distinct seam and sculpt maps without a host pass" {
+    let o = point3(0.0, 0.0, 0.0)
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let pts = [o, x, y, y, x, point3(1.0, 1.0, 0.0), o]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 }]
+    let corners = [0u8; 360]
+    let counts = [0u32; 1]
+    let ids = [0u32; 6]
+    let render = [0u32; 6]
+    let pins = [0u8, 1, 0, 0, 0, 0, 1]
+    for edit in [0u8, 1] {
+        let expected = [0u8; 360]
+        let actual = [99u8; 360]
+        let n = upload_surface(pts, faces, corners, [], [], edit, mut counts, mut ids, mut render,
+            [], mut expected[..0])
+        assert n == 336 + 24 * edit.to_u32()
+        let k = n.to_u64()
+        let roots = [0u64, 1, 2, 2, 1, 5, 6]
+        let end = edit.to_u64() * 7
+        assert preview_surface(pts, faces, corners, [], [], edit, mut counts, mut ids, mut render,
+            [0, 1, 2, 2, 1, 5, 0], pins[..end], roots[..end], mut expected[..k]) == n
+        assert upload_surface(pts, faces, corners, [], [], edit, mut counts, mut ids, mut render,
+            pins[..end], mut actual[..k]) == n
+        assert expected[..k].eq(actual[..k])
+    }
+}

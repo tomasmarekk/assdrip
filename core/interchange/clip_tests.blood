@@ -1,0 +1,175 @@
+namespace ad_core
+
+test "ADC1 retains NTSC rate and the translation column across a streaming round trip" {
+    let source = clip_packet()
+    let info = ClipStream {}
+    let empty: Vec<f64> = Vec.new()
+    assert read_clip_page(source, [], mut info, mut empty) == 0
+    assert info.total == 4 && info.bones == 2 && info.rate_num == 30000 && info.rate_den == 1001
+    assert info.cursor == 0 && info.request == 4
+    let values = Vec.filled<f64>(64, -123.0)
+    assert read_clip_page(source, [], mut info, mut values) == 0
+    assert info.cursor == 4 && info.request == 0
+    assert values[15] == 1.0 && values[3] == 0.0 && values[7] == 0.0 && values[11] == 0.0
+    assert values[28] == 0.0 && values[29] == 1.0
+    assert values[44] == 1.0 && values[45] == 0.0
+    let out = Vec.filled<u8>(216, 255)
+    let writer = ClipStream { bones: 2, rate_num: 30000, rate_den: 1001 }
+    assert write_clip_page(values, mut writer, mut out[0..24]) == 0
+    assert writer.total == 4 && writer.request == 192
+    assert write_clip_page(values, mut writer, mut out[24..]) == 0
+    assert writer.cursor == 4 && writer.request == 0
+    assert out[0..].eq(source)
+}
+
+test "ADC1 validates the last matrix before exposing a header" {
+    let values = Vec.filled<f64>(32, 0.0)
+    let header = Vec.filled<u8>(24, 42)
+    values[15] = 1.0
+    assert prepare_clip(values, 1, 24, 1, mut header) == BAD_GLOBAL_MATRIX
+    values[31] = 1.0
+    values[30] = 1e99
+    assert prepare_clip(values, 1, 24, 1, mut header) == BAD_GLOBAL_MATRIX
+    for b in header { assert b == 42 }
+    assert prepare_clip(values, 1, 0, 1, mut header) == BAD_RATE
+    assert prepare_clip(values, 0, 1, 1, mut header) == BAD_CLIP_SHAPE
+    assert prepare_clip(values[0..31], 1, 1, 1, mut header) == INCOMPLETE_FRAME
+    let reader = ClipStream {}
+    assert read_clip_page([0], [], mut reader, mut values) == BAD_LENGTH
+    let writer = ClipStream { bones: 1, rate_num: 24, rate_den: 1 }
+    assert write_clip_page(values, mut writer, mut header) == BAD_GLOBAL_MATRIX
+    assert writer.total == 0 && writer.request == 0
+    for b in header { assert b == 42 }
+}
+
+test "ADC1 transposes every channel and preserves finite bit patterns" {
+    let bytes = clip_packet()
+    let bits = [
+        0x7f7fffffu32, 0xff7fffff, 0x00000001, 0x80000001,
+        0x00800000, 0x80800000, 0x007fffff, 0x807fffff,
+        0, 0x80000000, 0x7f000000, 0x3f800000,
+    ]
+    for i in 0..bits.len() { bytes.put_u32_le(168 + 4 * i, bits[i]) }
+    let stream = ClipStream {}
+    let values = Vec.filled<f64>(64, -123.0)
+    assert read_clip_page(bytes, [], mut stream, mut values[..0]) == 0
+    assert read_clip_page(bytes, [], mut stream, mut values) == 0
+    let last = values[48..64]
+    for r in 0..3u64 {
+        for c in 0..4u64 {
+            assert last[4 * c + r].to_f32().to_bits() == bits[4 * r + c]
+        }
+    }
+    assert last[3] == 0.0 && last[7] == 0.0 && last[11] == 0.0 && last[15] == 1.0
+}
+
+test "linked clips require exact frames, both bone counts and an unreduced sample rate" {
+    let source = clip_packet()
+    let header = ClipStream { bones: 9, rate_num: 9, rate_den: 9 }
+    let empty: Vec<f64> = Vec.new()
+    let declared = [2u64, 2, 30000, 1001, 2]
+    for i in 0..declared.len() {
+        declared[i] += 1
+        assert read_clip_page(source, declared, mut header, mut empty) == CLIP_MISMATCH
+        declared[i] -= 1
+    }
+    assert read_clip_page(source, [2,2,60000,2002,2], mut header, mut empty) == CLIP_MISMATCH
+    assert read_clip_page(source, declared[..4], mut header, mut empty) == BAD_LENGTH
+    assert header.total == 0 && header.bones == 9 && header.rate_num == 9 && header.rate_den == 9
+    assert read_clip_page(source, declared, mut header, mut empty) == 0
+    assert header.total == 4 && header.bones == 2 && header.rate_num == 30000 && header.rate_den == 1001
+    header = ClipStream {}
+    declared[0] = 0
+    source.put_u32_le(212, 0x7f800000)
+    assert read_clip_page(source, declared, mut header, mut empty) == NONFINITE_F32
+    source.put_u32_le(20, 1)
+    assert read_clip_page(source, declared, mut header, mut empty) == NONZERO_RESERVED
+}
+
+test "ADC1 rejects out-of-order, short and repeated pages without advancing" {
+    let source = clip_packet()
+    let values = Vec.filled<f64>(64, -123.0)
+    let bytes = Vec.filled<u8>(216, 255)
+    let reader = ClipStream {}
+    assert read_clip_page(source, [], mut reader, mut values[..0]) == 0
+    assert read_clip_page(source, [], mut reader, mut values[..63]) == BAD_LENGTH
+    assert read_clip_page("ADC1", [], mut reader, mut values) == BAD_LENGTH
+    assert write_clip_page(values, mut reader, mut bytes[..192]) == BAD_LENGTH
+    assert reader.cursor == 0 && reader.request == 4
+    for x in values { assert x == -123.0 }
+    for b in bytes { assert b == 255 }
+    assert read_clip_page(source, [], mut reader, mut values) == 0
+    assert read_clip_page(source, [], mut reader, mut values) == BAD_LENGTH
+    let writer = ClipStream { bones: 2, rate_num: 30000, rate_den: 1001 }
+    assert write_clip_page(values, mut writer, mut bytes[..23]) == BAD_LENGTH
+    assert write_clip_page(values, mut writer, mut bytes[..24]) == 0
+    assert write_clip_page(values[..63], mut writer, mut bytes[24..]) == BAD_LENGTH
+    assert write_clip_page(values, mut writer, mut bytes[25..]) == BAD_LENGTH
+    assert read_clip_page(source, [], mut writer, mut values) == BAD_LENGTH
+    assert writer.cursor == 0 && writer.request == 192
+    for b in bytes[24..] { assert b == 255 }
+    assert write_clip_page(values, mut writer, mut bytes[24..]) == 0
+    assert write_clip_page(values, mut writer, mut bytes[24..]) == BAD_LENGTH
+    assert bytes[0..].eq(source)
+
+    for broken in [
+        ClipStream { cursor: 1 },
+        ClipStream { total: std.u64.MAX, request: 4 },
+        ClipStream { total: 4, cursor: 1, request: 3 },
+        ClipStream { total: 4, cursor: 5, request: 4 },
+    ] {
+        let state = broken
+        assert read_clip_page(source, [], mut state, mut values) == BAD_LENGTH
+        assert write_clip_page(values, mut state, mut bytes[24..]) == BAD_LENGTH
+    }
+}
+
+test "ADC1 plans a partial frame across pages and rejects late damage before output" {
+    let count = 1026u64
+    let values = Vec.filled<f64>(count * 16, 0.0)
+    for i in 0..count {
+        values[i * 16 + 12] = i.to_f64()
+        values[i * 16 + 15] = 1.0
+    }
+    let bytes = Vec.filled<u8>(24 + count * 48, 77)
+    let writer = ClipStream { bones: 3, rate_num: 30, rate_den: 1 }
+    values[count * 16 - 2] = 1e99
+    assert write_clip_page(values, mut writer, mut bytes[..24]) == BAD_GLOBAL_MATRIX
+    assert writer.total == 0 && writer.cursor == 0 && writer.request == 0
+    for b in bytes[..24] { assert b == 77 }
+    values[count * 16 - 2] = 0.0
+    assert write_clip_page(values, mut writer, mut bytes[..24]) == 0
+    assert writer.request == 49152 && writer.total == count
+    assert write_clip_page(values, mut writer, mut bytes[24..49176]) == 0
+    assert writer.cursor == 1024 && writer.request == 96
+    assert write_clip_page(values, mut writer, mut bytes[49176..]) == 0
+    assert writer.cursor == count && writer.request == 0
+    let reader = ClipStream {}
+    let out = Vec.filled<f64>(values.len(), -99.0)
+    assert read_clip_page(bytes, [], mut reader, mut out[..0]) == 0
+    assert reader.request == 1024 && reader.total == count && reader.bones == 3
+    assert read_clip_page(bytes, [], mut reader, mut out[..16384]) == 0
+    assert reader.request == 2 && reader.cursor == 1024
+    assert read_clip_page(bytes, [], mut reader, mut out[16384..]) == 0
+    assert reader.request == 0 && reader.cursor == count
+    assert std.slice.eq(values, out)
+}
+
+@tag("native")
+test "ADC1 page transfers use only the caller's initialized buffers" {
+    let source = clip_packet()
+    let values = Vec.filled<f64>(64, 0.0)
+    let packet = Vec.filled<u8>(source.len(), 255)
+    let reader = ClipStream {}
+    let writer = ClipStream { bones: 2, rate_num: 30000, rate_den: 1001 }
+    let allocations = std.perf.heap_allocs()
+    let copies = std.perf.buffer_copies()
+    let status = read_clip_page(source, [], mut reader, mut values[..0])
+    status |= read_clip_page(source, [], mut reader, mut values)
+    status |= write_clip_page(values, mut writer, mut packet[..24])
+    status |= write_clip_page(values, mut writer, mut packet[24..])
+    let after_allocations = std.perf.heap_allocs()
+    let after_copies = std.perf.buffer_copies()
+    assert status == 0 && packet[0..].eq(source)
+    assert after_allocations == allocations && after_copies == copies
+}

@@ -1,0 +1,154 @@
+namespace ad_core
+
+priv fn plausible_registration(edges: [f64], scale: f64) -> bool {
+    if !(scale > 0.0) { return false }
+    let stretched = 0u64
+    for edge in edges {
+        if edge > 2.0 * scale { stretched += 1 }
+    }
+    stretched * 100 < edges.len()
+}
+
+priv fn panel_scale(mut edges: [f64]) -> f64 {
+    let n = edges.len()
+    if n == 0 { return 0.0 }
+    let middle = n / 2
+    let lo = 0u64
+    let hi = n
+    // Interleaved seam and bevel edges bias a fixed pivot. Use a short
+    // sample and partition by always exchanging the next value with the
+    // first one outside the prefix. Stop after three full scans of work.
+    let budget = 3 * n
+    while hi - lo >= 128 && hi - lo <= budget {
+        let span = hi - lo
+        budget -= span
+        let sample = [0.0f64; 17]
+        for i in 0..17u64 { sample[i] = edges[lo + span * i / 17] }
+        let pivot = ratio_at(mut sample, 8)
+        let low = lo
+        let ties = 0u64
+        for i in lo..hi {
+            let v = edges[i]
+            if v.is_nan() { return ordered_sample(edges[lo..hi], middle - lo) }
+            edges[i] = edges[low]
+            edges[low] = v
+            low += if v < pivot { 1u64 } else { 0u64 }
+            ties += if v == pivot { 1u64 } else { 0u64 }
+        }
+        if low > middle { hi = low }
+        else if middle < low + ties { return pivot }
+        else if low == lo { break }
+        else { lo = low }
+    }
+    ratio_at(mut edges[lo..hi], middle - lo)
+}
+
+// A side present only in isolated points or collapsed faces cannot support
+// the finger binding. A genuinely absent side needs no evidence.
+priv fn panel_digits(edges: [f64], scale: f64, sides: [u8], side: u8) -> bool {
+    if edges.len() != 0 { return plausible_registration(edges, scale) }
+    for label in sides {
+        if label == side { return false }
+    }
+    true
+}
+
+/// Derive both material scales as one operation. Even when all ratios
+/// have been written the final median selection is still cancellable.
+@export("ad_panel_material")
+pub fn panel_registration(
+    source: [Position], points: [Position], faces: [Triangle], sides: [u8],
+    digits: u32, mut ratios: [f64], mut state: PanelPlan, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    panel_scales(source, points, faces, sides, digits, mut ratios, mut state) { _ => stopped(stop) }
+}
+
+@derive(Copy)
+priv struct PanelMaterial {
+    support: u32
+    face: u64 = 0
+    right: u64 = 0
+    left: u64 = 0
+    scales: [f64; 2] = [0.0, 0.0]
+    pitch: f64 = 0.0
+}
+
+priv fn panel_scales(
+    source: [Position], points: [Position], faces: [Triangle], sides: [u8],
+    digits: u32, mut ratios: [f64], mut state: PanelPlan, cancelled: u64 -> bool,
+) -> u32 {
+    if state.face != 0 { return 0 }
+    let work = PanelMaterial { support: state.support }
+    loop {
+        let first = work.face
+        if cancelled(first) { return 4 }
+        let result = panel_material(source, points, faces, sides, digits, mut ratios, mut work)
+        if result == 1 {
+            state.face = work.face
+            state.scales = work.scales
+            state.pitch = work.pitch
+        }
+        if result != 2 { return result }
+        if work.face <= first || work.face > faces.len() { return 0 }
+    }
+}
+
+/// The two pieces can be authored with independent units. Both use an upper
+/// median, counting shared edges once per incident triangle. Opposite ends of
+/// the same scratch buffer grow toward one another, even for interleaved hands.
+/// Return 2 after each face batch. 1 provides both scales, 3 declines a
+/// mixed panel or an implausible glove registration and 0 rejects bad input.
+priv fn panel_material(
+    source: [Position], points: [Position], faces: [Triangle], sides: [u8],
+    digits: u32, mut ratios: [f64], mut state: PanelMaterial,
+) -> u32 {
+    let .Some(preset) = panel_preset(state.support) else { return 0 }
+    if source.len() != points.len() || faces.len() > 0xffffffff || digits > 1 ||
+        ((digits == 1 || sides.len() != 0) && sides.len() != points.len()) ||
+        ratios.len() != faces.len() * 3 || state.face > faces.len() ||
+        state.right > state.face * 3 || state.left > state.face * 3 - state.right { return 0 }
+    let right = state.right
+    let tail = ratios.len() - state.left
+    if state.face == faces.len() {
+        let a = panel_scale(mut ratios[..right])
+        let b = panel_scale(mut ratios[tail..])
+        if digits == 1 && (!panel_digits(ratios[..right], a, sides, 0) ||
+            !panel_digits(ratios[tail..], b, sides, 1)) { return 3 }
+        state.pitch = preset.pitch
+        state.scales = [a, b]
+        return 1
+    }
+    let end = std.num.min(state.face + 2048, faces.len())
+    let batch = faces[state.face..end]
+    for f in batch {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= source.len() || b >= source.len() || c >= source.len() { return 0 }
+        let side = 0u8
+        if sides.len() != 0 {
+            side = sides[a]
+            if side > 1 || sides[b] > 1 || sides[c] > 1 { return 0 }
+            if side != sides[b] || side != sides[c] { return 3 }
+        }
+        let ids = [a, b, c, a]
+        for i in 0..3u64 {
+            let u = ids[i]
+            let v = ids[i + 1]
+            let rest = panel_norm(sub3(source[u], source[v]))
+            if !(rest > 1e-10) { continue }
+            let scale = panel_norm(sub3(points[u], points[v])) / rest
+            if side == 0 {
+                ratios[right] = scale
+                right += 1
+            } else {
+                tail -= 1
+                ratios[tail] = scale
+            }
+        }
+    }
+    state.face = end
+    state.right = right
+    state.left = ratios.len() - tail
+    2
+}

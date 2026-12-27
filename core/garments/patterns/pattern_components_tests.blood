@@ -1,0 +1,55 @@
+namespace ad_core
+
+priv fn component_start() -> ComponentPass {
+    ComponentPass { phase: 0, next: 0, head: 0, tail: 0 }
+}
+
+test "component order follows incoming edges, duplicate faces and isolated points" {
+    let a = Triangle { a: 2, b: 0, c: 4, slot: 0 }
+    let b = Triangle { a: 4, b: 1, c: 2, slot: 0 }
+    let c = Triangle { a: 1, b: 3, c: 3, slot: 0 }
+    let bad = Triangle { a: 5, b: 1, c: 6, slot: 0 }
+    let faces = [a,a,b,c,bad]
+    let marks = [0u8; 6]
+    let storage = [0u32; 36]
+    let offsets = [0u32; 7]
+    let pass = component_start()
+    for _ in 0..3 {
+        assert ground_components(faces, [], mut offsets, mut storage, mut marks, mut pass) == 2
+    }
+    assert ground_components(faces, [], mut offsets, mut storage, mut marks, mut pass) == 1
+    assert storage[30] == 0 && storage[31] == 2 && storage[32] == 4 && storage[33] == 1
+    assert storage[34] == 0x80000003 && storage[35] == 0x80000005
+}
+
+test "component queue resumes without reseeding a chain of seam pairs" {
+    let pairs = [2u32,0, 3,2, 4,0, 5,4, 5,2, 5,2]
+    let marks = [0u8; 6]
+    let storage = [0u32; 18]
+    let offsets = [0u32; 7]
+    let pass = component_start()
+    for _ in 0..3 {
+        assert ground_components([], pairs, mut offsets, mut storage, mut marks, mut pass) == 2
+    }
+    let labels = [0u32]
+    assert ordered_components(offsets, mut storage, mut marks, mut pass, 1, mut labels[..0]) == 2
+    assert pass.head < pass.tail && pass.next == 1
+    assert ground_components([], pairs, mut offsets, mut storage, mut marks, mut pass) == 1
+    assert storage[12] == 0 && storage[13] == 2 && storage[14] == 4 && storage[15] == 3
+    assert storage[16] == 0x80000005 && storage[17] == 0x80000001
+}
+
+test "component graph rejects bad pairs, scratch bounds and stale phases" {
+    let marks = [0u8; 2]
+    let storage = [0u32; 4]
+    let offsets = [0u32; 3]
+    let pass = component_start()
+    assert ground_components([], [0,2], mut offsets, mut storage, mut marks, mut pass) == 0
+    assert ground_components([], [0], mut offsets, mut storage[..3], mut marks, mut pass) == 0
+    assert ground_components([], [0,1], mut offsets[..2], mut storage, mut marks, mut pass) == 0
+    assert ground_components([], [0,1], mut offsets, mut storage[..3], mut marks, mut pass) == 0
+    pass.phase = 4
+    assert ground_components([], [0,1], mut offsets, mut storage, mut marks, mut pass) == 0
+    pass.phase = 3
+    assert ground_components([], [0,1], mut offsets, mut storage, mut marks, mut pass) == 0
+}

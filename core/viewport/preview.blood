@@ -1,0 +1,216 @@
+namespace ad_core
+
+// Studio's transfer protocol uses packed binary32 fields in little endian.
+// Geometry and animation are uploaded only when their revision changes.
+// The same source point and UV can be reused across material groups.
+// Input lengths and the three scratch capacities were checked on entry.
+// Keep the original corner ID instead of copying source, UV and flags.
+priv fn preview_index(
+    faces: [Triangle], corners: [u8], points: u64,
+    mut counts: [u32], mut indices: [u32], mut render: [u32],
+) -> Option<u64> {
+    let order = Vec.filled(faces.len(), 0u32)
+    if !material_order(faces, mut counts, mut order) { return .None }
+    if faces.len() == 0 { return .Some(0) }
+    let heads = Vec.filled(points, 0xffffffffu32)
+    let count = index_draw(.Preview, faces, corners, order, 0, indices.len(),
+        mut heads, mut indices, mut render)
+    if count == 0 { return .None }
+    for i in 0..count.to_u64() {
+        render[i] = draw_corner(order, render[i].to_u64()).to_u32()
+    }
+    .Some(count.to_u64())
+}
+
+@derive(Copy)
+priv struct LightNormal {
+    priv x: f32
+    priv y: f32
+    priv z: f32
+}
+
+priv fn put_float(mut out: [u8], at: u64, x: f32) {
+    std.bytes.store_u32_le_slice(mut out, at, x.to_bits())
+}
+
+priv fn add_light(mut n: LightNormal, a: LightNormal) {
+    n.x += a.x
+    n.y += a.y
+    n.z += a.z
+}
+
+priv fn unit_light(n: LightNormal) -> Option<LightNormal> {
+    let length = (n.x * n.x + n.y * n.y + n.z * n.z).sqrt()
+    if length <= 0.0 || !length.is_finite() { return .None }
+    let factor = 1.0f32 / length
+    if !factor.is_finite() { return .None }
+    .Some(LightNormal { x: n.x * factor, y: n.y * factor, z: n.z * factor })
+}
+
+// First accumulate in face order, then weld in point order. A seam affects
+// only lighting. UVs, sculpt handles and skin tables retain distinct IDs.
+priv fn lighting(points: [Position], faces: [Triangle], seam: [u64]) -> Option<Vec<LightNormal>> {
+    let n = points.len()
+    if seam.len() != n { return .None }
+    let zero = LightNormal { x: 0.0, y: 0.0, z: 0.0 }
+    let local = Vec.filled<LightNormal>(n, zero)
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= n || b >= n || c >= n { return .None }
+        let cross = face_cross(points[a], points[b], points[c])
+        let v = LightNormal { x: cross.x.to_f32(), y: cross.y.to_f32(), z: cross.z.to_f32() }
+        add_light(mut local[a], v)
+        add_light(mut local[b], v)
+        add_light(mut local[c], v)
+    }
+    let shared = Vec.filled<LightNormal>(n, zero)
+    for i in 0..n {
+        let j = seam[i]
+        if j > i { return .None }
+        add_light(mut shared[j], local[i])
+    }
+    for i in 0..n {
+        if unit_light(shared[seam[i]]) is .Some(welded) {
+            local[i] = welded
+        } else if unit_light(local[i]) is .Some(own) {
+            local[i] = own
+        } else {
+            local[i] = zero
+        }
+    }
+    .Some(move local)
+}
+
+/// Size the exact upload before computing seams and allocating the byte
+/// buffer. Retain the checked draw index in caller-owned storage for the
+/// second pass. Even an empty mesh has a nonempty header. Only publish
+/// the packet when the number of bytes written matches the first result.
+pub fn preview_surface(
+    points: [Position], faces: [Triangle], corners: [u8],
+    offsets: [u32], weights: [Influence], editable: u8,
+    mut counts: [u32], mut indices: [u32], mut render: [u32],
+    seam: [u64], frozen: [u8], sculpt: [u64], mut out: [u8],
+) -> u32 {
+    let n = points.len()
+    if editable > 1 || n > 5_000_000 || faces.len() > 5_000_000 || indices.len() != 3 * faces.len() ||
+        corners.len() != indices.len() * CORNER_BYTES || render.len() != indices.len() ||
+        counts.len() > 32 || weights.len() > 16777216 ||
+        (offsets.len() != 0 && offsets.len() != n + 1) { return 0 }
+    // V3 adds a sculpt group after the skin table for each render vertex.
+    // These limits keep both versions below 1 GiB even without UV sharing.
+    let stride = if editable == 1 { 52u64 } else { 48u64 }
+    let start = 20 + 4 * counts.len()
+    let fixed = start + 4 * indices.len() + 8 * weights.len()
+    if out.len() == 0 {
+        if seam.len() != 0 || frozen.len() != 0 || sculpt.len() != 0 { return 0 }
+        let .Some(count) = preview_index(faces, corners, n, mut counts, mut indices, mut render)
+            else { return 0 }
+        return (fixed + stride * count).to_u32()
+    }
+    if out.len() < fixed || (out.len() - fixed) % stride != 0 ||
+        (frozen.len() != 0 && frozen.len() != n) ||
+        (editable == 1 && sculpt.len() != n) || (editable == 0 && sculpt.len() != 0) { return 0 }
+    let vertices = (out.len() - fixed) / stride
+    if vertices > render.len() { return 0 }
+    let triangles = start + 48 * vertices
+    let skin = triangles + 4 * indices.len()
+    let groups = skin + 8 * weights.len()
+    let .Some(normals) = lighting(points, faces, seam) else { return 0 }
+    let header = [2u32 + editable.to_u32(), vertices.to_u32(), indices.len().to_u32(),
+        weights.len().to_u32(), counts.len().to_u32()]
+    for i in 0..5u64 { std.bytes.store_u32_le_slice(mut out, 4 * i, header[i]) }
+    let total: u64 = 0
+    for i in 0..counts.len() {
+        total += counts[i].to_u64()
+        std.bytes.store_u32_le_slice(mut out, 20 + 4 * i, counts[i])
+    }
+    if total != indices.len() { return 0 }
+    for k in 0..vertices {
+        let c = render[k].to_u64()
+        if c >= indices.len() { return 0 }
+        let source = drawn_point(faces, c)
+        let i = source.to_u64()
+        if i >= n { return 0 }
+        let pin = if frozen.len() == 0 { 0u8 } else { frozen[i] }
+        if pin > 1 { return 0 }
+        let uv = seam_key(corners, c, .Preview)
+        let p = points[i]
+        let a = normals[i]
+        let first: u32 = 0
+        let count: u32 = 0
+        if offsets.len() != 0 {
+            first = offsets[i]
+            let end = offsets[i + 1]
+            if end < first || end.to_u64() > weights.len() { return 0 }
+            count = end - first
+        }
+        let row = [p.x.to_f32(), p.y.to_f32(), p.z.to_f32(), a.x, a.y, a.z,
+            scalar(uv, 0), scalar(uv, 4), first.to_f32(), count.to_f32(), source.to_f32(), pin.to_f32()]
+        for j in 0..12u64 { put_float(mut out, start + k * 48 + j * 4, row[j]) }
+        if editable == 1 {
+            if sculpt[i] >= n { return 0 }
+            std.bytes.store_u32_le_slice(mut out, groups + k * 4, sculpt[i].to_u32())
+        }
+    }
+    // IDs are consecutive in order of first use. Check the exact extent
+    // even if the destination had room for an additional complete row.
+    let used = 0u32
+    for i in 0..indices.len() {
+        if indices[i] > used { return 0 }
+        if indices[i] == used { used += 1 }
+        std.bytes.store_u32_le_slice(mut out, triangles + i * 4, indices[i])
+    }
+    if used.to_u64() != vertices { return 0 }
+    for i in 0..weights.len() {
+        put_float(mut out, skin + 8 * i, weights[i].bone.to_f32())
+        put_float(mut out, skin + 8 * i + 4, weights[i].weight)
+    }
+    out.len().to_u32()
+}
+
+/// Compose each sampled global matrix with the corresponding inverse bind.
+/// The GPU expects column-major binary32 matrices in frame and bone order.
+priv fn preview_palette(globals: [f64], inverse: [f64], mut out: [u8]) -> u32 {
+    if inverse.len() == 0 || inverse.len() % 16 != 0 || globals.len() < inverse.len() ||
+        globals.len() % 16 != 0 || out.len() % 4 != 0 || out.len() / 4 != globals.len() { return 0 }
+    for i in 0..globals.len() / 16 {
+        let base = i * 16
+        let j = base % inverse.len()
+        let m = multiply_pose(globals[base..base + 16], inverse[j..j + 16])
+        for k in 0..16u64 {
+            let x = m[k].to_f32()
+            if !x.is_finite() { return 0 }
+            put_float(mut out, (base + k) * 4, x)
+        }
+    }
+    1
+}
+
+/// Measure the draw table before allocating maps. The write pass owns
+/// both indices, including recovery from a clustered probe table.
+@export("ad_preview_surface")
+pub fn upload_surface(
+    points: [Position], faces: [Triangle], corners: [u8],
+    offsets: [u32], weights: [Influence], editable: u8,
+    mut counts: [u32], mut indices: [u32], mut render: [u32],
+    frozen: [u8], mut out: [u8],
+) -> u32 {
+    if out.len() == 0 || points.len() == 0 {
+        return preview_surface(points, faces, corners, offsets, weights, editable,
+            mut counts, mut indices, mut render, [], frozen, [], mut out)
+    }
+    let n = points.len()
+    if editable > 1 || n > 5_000_000 || faces.len() > 5_000_000 { return 0 }
+    let ids = Vec.filled(n, 0u64)
+    let roots = Vec.filled(if editable == 1 { n } else { 0u64 }, 0u64)
+    let status = if editable == 1 {
+        panel_groups(points, faces, mut ids, mut roots)
+    } else {
+        index_panel(points, mut ids)
+    }
+    if status != 1 { return status }
+    preview_surface(points, faces, corners, offsets, weights, editable, mut counts, mut indices,
+        mut render, ids, frozen, roots, mut out)
+}

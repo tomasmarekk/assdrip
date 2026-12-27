@@ -1,0 +1,275 @@
+namespace ad_core
+
+// The document is inspected progressively. The host can only supply a
+// verified record after reading its file, a fingerprint after serializing it,
+// and the bone count after validating the exact referenced mesh.
+@repr(C)
+pub struct ProjectRecord {
+    pub items: u64
+    pub profiles: u64
+    pub clips: u64
+    pub edits: u64
+    pub revision: u64
+    pub inputs: u64
+    pub names: u64
+    pub rig: u64
+    pub bones: u64
+    pub gap: f64
+    pub layout_gap: f64
+    pub unlocked: u8
+    pub owner: u8
+    pub profile: u8
+    pub original: u8
+    pub fingerprint: u8
+    pub layout: u8
+    pub matrix: u8
+    pub working: u8
+    pub same: u8
+    pub loaded: u8
+    pub opening: u8
+    pub duplicate: u8 = 0
+    // Index in the checked manifest, never a path or a handle.
+    pub row: u32 = 0
+    pub global: Placement
+    pub seq: u64
+    pub blobs: u64
+    pub world: [f64; 16]
+    pub title_bytes: u64 = 0
+    // Bind the writer at source admission. Neither a staged manifest nor
+    // an occupied slot may replace this identity during publication.
+    pub writer: [u8; 32] = [0u8; 32]
+}
+
+// Compare each identity with the original manifest. The probe for an
+// optional profile must distinguish an absent value from an empty string.
+priv fn project_identity(text: [u8], offsets: [u32], index: u64, width: u64) -> bool {
+    let claim = offset_field(text, offsets, index)
+    claim.len() == width && std.bytes.eq(claim, offset_field(text, offsets, index + 1))
+}
+
+// An accepted edit binds one placement before the host hashes the settings.
+priv fn project_header(mut v: ProjectRecord, text: [u8], offsets: [u32]) -> u32 needs { DressMath } {
+    if offsets.len() != 10 || !proof_table(text, offsets) { return 0 }
+    let format = offset_field(text, offsets, 0)
+    let edit = offset_field(text, offsets, 1)
+    let role = offset_field(text, offsets, 2)
+    if v.revision != v.seq || !std.bytes.eq(format, "assdrip.edit/1") ||
+        !project_identity(text, offsets, 3, 32) ||
+        !project_identity(text, offsets, 5, 64) ||
+        v.profile.to_u64() != v.profiles ||
+        !project_identity(text, offsets, 7, v.profiles * 64) { return 6 }
+    let world = [0.0f64; 16]
+    let kind = project_edit(v.global, v.seq, v.blobs, mut world)
+    if kind == 1 {
+        if !std.bytes.eq(edit, "import_settings") { return 6 }
+    } else if kind == 2 {
+        if !std.bytes.eq(edit, "checkpoint") { return 6 }
+    } else { return 6 }
+
+    // Defer both mismatches. A stale digest wins over a mismatched world
+    // transform, which in turn wins over a wrong checkpoint role.
+    v.matrix = 1
+    for i in 0..16u64 {
+        if v.world[i] != world[i] { v.matrix = 0 }
+    }
+    v.working = if kind == 1 { 0u8 } else if std.bytes.eq(role, "working_mesh") { 1u8 } else { 2u8 }
+    v.owner = 1
+    v.original = 1
+    v.profile = 1
+    v.opening = 3
+    // The edit alone never authorizes reading a payload.
+    v.row = u32.MAX
+    kind
+}
+
+// First admit the proofs, then, if present, the skeleton read from exactly
+// the last dependency. No file names are needed to grant that single read.
+priv fn read_project(v: ProjectRecord) -> u32 {
+    if v.fingerprint != 1 || v.blobs > 1 { return 6 }
+    if v.layout != 1 || v.gap != v.layout_gap || v.matrix != 1 { return 7 }
+    if v.blobs == 1 {
+        if v.inputs == 0 { return 8 }
+        if v.working != 1 || v.same != 1 { return 9 }
+        if v.inputs > 8192 { return 11 }
+        if v.loaded == 0 { return 13 }
+        if v.loaded != 1 || (v.bones != 0 && (v.profiles == 0 || v.bones != v.rig)) { return 10 }
+    } else if v.loaded != 0 || v.working != 0 { return 0 }
+    if v.names >= 256 || v.names != v.inputs - v.blobs { return 11 }
+    14
+}
+
+// Projects may contain many items even though the single-garment editor
+// only accepts one. Resolve the graph before that editor-specific check.
+// IDs precede input paths, then each item's source and edits. The host
+// applies the first duplicate only after finishing all preceding file I/O.
+// Bit 7 requests a nested profile. A 160-byte path can have at most 80
+// nonempty components, leaving the low seven bits for the accepted prefix.
+priv fn project_manifest(
+    items: u64, inputs: u64, names: [u8], offsets: [u32], mut tags: [u8],
+) -> Option<u8> {
+    if items > 128 || inputs > 8192 || tags.len() < inputs + items ||
+        tags.len() > inputs + items * 4097 || names.len() > 16u64 << 20 ||
+        offsets.len() != items + tags.len() + 1 || !proof_table(names, offsets) { return .None }
+    let duplicate = items
+    for i in 0..items {
+        let id = offset_field(names, offsets, i)
+        if id.len() != 32 { return .None }
+        if i >= duplicate { continue }
+        for j in 0..i {
+            if std.bytes.eq(offset_field(names, offsets, j), id) {
+                duplicate = i
+                break
+            }
+        }
+    }
+    for i in 0..tags.len() {
+        let name = offset_field(names, offsets, items + i)
+        let n = name.len()
+        if n == 0 || n > 160 { return .None }
+        let profile = false
+        if i < inputs {
+            let start = if std.bytes.rfind_byte(name, '/') is .Some(k) { k + 1 } else { 0u64 }
+            profile = input_kind(name[start..], false) == 9
+        }
+        tags[i] = valid_path(name, 1).to_u8() | (if profile { 128u8 } else { 0u8 })
+    }
+    .Some(duplicate.to_u8())
+}
+
+// Three bounded labels follow the ordered manifest, outside the path
+// budget. Preserve path decisions even when this particular editor must
+// reject the document after checking all dependencies and clips.
+priv fn editor_manifest(
+    mut v: ProjectRecord, names: [u8], offsets: [u32], mut tags: [u8],
+) -> u32 {
+    if offsets.len() < 4 { return 0 }
+    let end = offsets.len() - 4
+    let first = offsets[end]
+    if first > offsets[end + 1] || offsets[end + 1] > offsets[end + 2] ||
+        offsets[end + 2] > offsets[end + 3] || offsets[end + 3].to_u64() != names.len() { return 0 }
+    let .Some(duplicate) = project_manifest(v.items, v.inputs,
+        names[..first.to_u64()], offsets[..end + 1], mut tags) else { return 0 }
+    v.duplicate = duplicate
+    if v.items != 1 || v.profiles > 1 { return 4 }
+    for tag in tags[..v.inputs] {
+        if tag & 128 != 0 { v.profiles += 1 }
+    }
+    if v.profiles > 1 || v.clips > 1 ||
+        !std.bytes.eq(offset_field(names, offsets, end), "00000000000000000000000000000000") { return 4 }
+    v.edits = tags.len() - v.inputs - 1
+    if v.edits != 1 || v.unlocked != 1 ||
+        !std.bytes.eq(offset_field(names, offsets, end + 1), "Garment") ||
+        !std.bytes.eq(offset_field(names, offsets, end + 2), "other") { return 5 }
+    // The manifest visits dependencies, primary, then the sole edit.
+    v.row = (v.inputs + 1).to_u32()
+    v.opening = 2
+    12
+}
+
+priv fn verified_project_write(v: ProjectRecord) -> bool {
+    v.layout == 1 && v.blobs <= 1 && v.seq <= 0x7fffffff &&
+        v.inputs >= 1 && v.inputs <= 256 && v.revision == v.seq && library_id(v.writer, 7)
+}
+
+// Publish only an admitted, verified write. Manual saves have no ring.
+// Recovery slots carry Windows write times. A missing slot sorts before
+// any existing file and ties retain directory order. Only the chosen
+// document may be opened for the ownership check.
+priv fn project_publication(mut v: ProjectRecord, staged: [u8], times: [u64]) -> u32 {
+    if !verified_project_write(v) || v.row.to_u64() >= v.inputs ||
+        !std.bytes.eq(staged, v.writer) { return 0 }
+    let slot = 0u32
+    if times.len() != 0 {
+        if times.len() != 3 { return 0 }
+        let oldest = 0u64
+        for i in 1..times.len() {
+            if times[i] < times[oldest] { oldest = i }
+        }
+        slot = (oldest + 1).to_u32()
+    }
+    v.row = slot
+    v.owner = 1
+    v.opening = 6
+    18
+}
+
+// Save admission starts with all managed files. Reopening verifies the
+// owner, then the edit, fingerprint and optional checkpoint before examining
+// that same table. Only the writer needs suffixes. No payload crosses here.
+@export("ad_project_edit")
+pub fn project_admission(
+    mut record: ProjectRecord, main: [u8], names: [u8], offsets: [u32],
+    sizes: [u64], mut tags: [u8],
+) -> u32 {
+    if record.opening == 5 {
+        if names.len() != 0 || offsets.len() != 0 || tags.len() != 0 { return 0 }
+        return project_publication(mut record, main, sizes)
+    }
+    if record.opening == 6 {
+        if record.row > 3 || record.owner != 1 || !verified_project_write(record) ||
+            offsets.len() != 0 || sizes.len() != 0 || tags.len() != 0 || names.len() != 0 { return 0 }
+        // This step always describes an existing document. An empty
+        // items array has no owner and must never authorize replacement.
+        return if std.bytes.eq(main, record.writer) { 20u32 } else { 21u32 }
+    }
+    if record.opening == 4 {
+        if main.len() != 0 || sizes.len() != 0 { return 0 }
+        return editor_manifest(mut record, names, offsets, mut tags)
+    }
+    // A continuation must still describe the document admitted at the
+    // preceding step. The decoder owns the storage between calls.
+    if record.opening == 2 || record.opening == 3 || record.opening == 7 {
+        if record.items != 1 || record.profiles > 1 || record.clips > 1 { return 4 }
+        if record.edits != 1 || record.unlocked != 1 { return 5 }
+    }
+    if record.opening == 2 {
+        if main.len() != 0 || sizes.len() != 0 || tags.len() != 0 { return 0 }
+        return provide { DressMath } { project_header(mut record, names, offsets) }
+    }
+    if record.opening != 0 {
+        if record.opening != 3 && record.opening != 7 { return 0 }
+        if record.owner != 1 || record.revision != record.seq ||
+            record.profile != 1 || record.original != 1 { return 6 }
+        let step = read_project(record)
+        if step != 13 && step != 14 { return step }
+        // Bind the dependency prefix before the host may load the mesh.
+        // On import-only edits the prefix already covers all dependencies.
+        let prefix = record.inputs - record.blobs
+        if record.opening == 3 {
+            if record.row != u32.MAX || record.loaded != 0 || main.len() != 0 ||
+                names.len() != 0 || offsets.len() != 0 || sizes.len() != 0 || tags.len() != 0 { return 0 }
+            record.row = prefix.to_u32()
+            record.opening = 7
+            return step
+        }
+        if step != 14 || record.row.to_u64() != prefix { return 0 }
+        if sizes.len() != record.names + 1 { return 11 }
+    }
+    let writing = record.opening == 0
+    if writing && tags.len() != sizes.len() && sizes.len() <= 256 { return 0 }
+    let primary = 0u32
+    let source = managed_sources(main, names, offsets, sizes, mut tags, mut primary)
+    if source != 1 { return if source == 0 { 0u32 } else { 13u32 + source } }
+    if !writing {
+        // The editor reads the primary first, then the named prefix of
+        // dependencies. Never include a trailing checkpoint in that prefix.
+        if primary != 0 { return 15 }
+        record.row = record.inputs.to_u32()
+        record.opening = 8
+        return 14
+    }
+    // Keep source, revision and transform failures ahead of layout errors.
+    // The host may not create payloads for an edit it cannot reopen.
+    let kind = provide { DressMath } { project_edit(record.global, record.seq, record.blobs, mut record.world) }
+    if kind == 1 || kind == 2 {
+        if record.layout != 1 { return 7 }
+        record.row = primary
+        record.title_bytes = project_title(main)
+        // The schema still checks the identifier after the payload writes.
+        // Preflight selects the next step but grants no overwrite yet.
+        record.inputs = sizes.len()
+        record.owner = 0
+        record.opening = 5
+    }
+    kind
+}

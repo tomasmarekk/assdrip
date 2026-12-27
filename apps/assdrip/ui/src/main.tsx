@@ -67,7 +67,7 @@ import {
   cancel,
   pick,
   progress,
-  send,
+  send as dispatch,
   type Action,
   type Piece,
   type Session,
@@ -170,6 +170,7 @@ function App() {
     [panel, show] = useState<Panel>(null);
   const [error, warn] = useState(""),
     [note, notify] = useState(""),
+    [libraryWarning, listWarning] = useState(""),
     [busy, setBusy] = useState(""),
     [task, setTask] = useState({ stage: "", count: 0 });
   const [source, setSource] = useState<Project>(),
@@ -366,6 +367,19 @@ function App() {
     panel,
     fitting: fitting || mask,
   };
+  const send = (command: Action) =>
+    dispatch(command, (warning, reply) => {
+      // Some dialogs consume only the action result. Update recovered lists
+      // before dismissing the warning, even when they skip setData(reply).
+      if (libraryWarning || warning) {
+        setData((previous) =>
+          previous && previous.profile?.hash === reply.profile?.hash
+            ? { ...previous, cards: reply.cards, clips: reply.clips }
+            : previous,
+        );
+      }
+      listWarning(warning);
+    });
   async function run(action: Action, viewport = view) {
     if (running.current) return;
     warn("");
@@ -964,7 +978,7 @@ function App() {
   const notice = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (notice.current) notice.current.scrollTop = 0;
-  }, [note, details, error]);
+  }, [note, details, error, libraryWarning]);
   useEffect(() => expand(false), [note]);
   const status = (
     <>
@@ -1011,7 +1025,7 @@ function App() {
             )}
           </div>
         )}
-      {(error || note) && (
+      {(error || note || libraryWarning) && (
         <div
           ref={notice}
           className={"notice row " + (error ? "error" : "")}
@@ -1028,12 +1042,19 @@ function App() {
                 {details ? "Hide details" : "Details"}
               </Button>
             )}
+            {libraryWarning && (
+              <>
+                {(error || note) && <br />}
+                {libraryWarning}
+              </>
+            )}
           </span>
           <Tool
             label="Dismiss"
             onPress={() => {
               warn("");
               notify("");
+              listWarning("");
             }}
           >
             <X />

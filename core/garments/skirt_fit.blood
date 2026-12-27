@@ -1,0 +1,255 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct SkirtHole {
+    pub low: DressAxis
+    pub high: DressAxis
+    pub pivot: DressAxis
+    pub radius: f64
+    pub sectors: u64
+}
+
+priv fn skirt_point(pivot: DressAxis, span: DressAxis, i: u64) -> DressAxis {
+    dress_axis(pivot.x + ((i / 5).to_f64() - 2.0) * span.x * 0.5,
+        pivot.z + ((i % 5).to_f64() - 2.0) * span.z * 0.5)
+}
+
+// Three successive 5 by 5 searches follow the passage rather than the
+// outermost pleat. Preserve tie ordering even when a row spans many batches.
+priv fn skirt_centre(
+    points: [DressAxis], target: DressAxis, start: u64, count: u64, pass: u32,
+    mut state: SkirtHole, mut distances: [f64],
+) -> u32 needs { DressMath } {
+    if pass > 4 || distances.len() != 25 || start > count || points.len() > count - start { return 0 }
+    if count < 15 { return 2 }
+    let final = points.len() == count - start
+    if pass == 0 {
+        if start == 0 {
+            state.low = dress_axis(std.f64.INFINITY, std.f64.INFINITY)
+            state.high = dress_axis(std.f64.NEG_INFINITY, std.f64.NEG_INFINITY)
+            state.sectors = 0
+            state.radius = 0.0
+        }
+        for p in points {
+            if !p.x.is_finite() || !p.z.is_finite() { return 0 }
+            state.low = dress_axis(state.low.x.min(p.x), state.low.z.min(p.z))
+            state.high = dress_axis(state.high.x.max(p.x), state.high.z.max(p.z))
+        }
+        if final {
+            state.pivot = dress_axis((state.high.x + state.low.x) * 0.5, (state.high.z + state.low.z) * 0.5)
+        }
+        return 1
+    }
+    if pass == 4 {
+        for p in points {
+            let x = (p.x - state.pivot.x) * 0.7
+            let z = p.z - state.pivot.z
+            let angle = DressMath.atan2(z, x)
+            state.sectors |= skirt_sector(angle * 16.0 / DRESS_TAU)
+        }
+        if final && (skirt_coverage(state.sectors) < 14 || state.radius <= 0.035) { return 2 }
+        return 1
+    }
+    let rx = (state.high.x - state.low.x) * 0.5
+    let rz = (state.high.z - state.low.z) * 0.5
+    if rx.min(rz) < 0.04 { return 2 }
+    let span = dress_axis(rx * 0.52, rz * 0.52)
+    for _ in 1..pass { span.x *= 0.36; span.z *= 0.36 }
+    let center = state.pivot
+    let merit = std.f64.NEG_INFINITY
+    for i in 0..25u64 {
+        let p = skirt_point(center, span, i)
+        let x = (rx - (p.x - (state.high.x + state.low.x) * 0.5).abs()) * 0.7
+        let z = rz - (p.z - (state.high.z + state.low.z) * 0.5).abs()
+        let bound = x.min(z)
+        if bound <= 0.0 { continue }
+        let d = if start == 0 { bound * bound } else { distances[i] }
+        for v in points {
+            let u = (v.x - p.x) * 0.7
+            let w = v.z - p.z
+            d = d.min(u * u + w * w)
+        }
+        distances[i] = d
+        if final {
+            let dx = p.x - target.x
+            let dz = p.z - target.z
+            let score = d.sqrt() - 0.15 * (dx * dx + dz * dz).sqrt()
+            if score > merit {
+                state.pivot = p
+                state.radius = d.sqrt()
+                merit = score
+            }
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct PatternOval {
+    pub mid: DressAxis
+    pub radius: DressAxis
+}
+
+priv fn skirt_mix(a: DressAxis, b: DressAxis, f: f64) -> DressAxis {
+    dress_axis(dress_mix(a.x, b.x, f), dress_mix(a.z, b.z, f))
+}
+
+priv fn pattern_oval(table: [PatternOval], t: f64) -> PatternOval {
+    let f = (t * 120.0).clamp(0.0, 120.0)
+    let i = f.to_u64()
+    let a = table[i]
+    let b = table[std.num.min(i + 1, 120)]
+    let mix = f - i.to_f64()
+    PatternOval { mid: skirt_mix(a.mid, b.mid, mix), radius: skirt_mix(a.radius, b.radius, mix) }
+}
+
+@repr(C)
+pub struct SkirtRange {
+    pub source: DressBody
+    pub body: DressBody
+    pub low: f64
+    pub high: f64
+}
+
+// Keep the workspace private to one registration. Scan up to one page per
+// call, sharing the budget across all passes and all rows.
+@repr(C)
+pub struct SkirtPlan {
+    pub hole: SkirtHole
+    pub grid: [f64; 25]
+    pub line: [DressAxis; 15]
+    pub previous: DressAxis
+    pub waist: f64
+    pub low: f64
+    pub high: f64
+    pub cursor: u64
+    pub row: u32
+    pub pass: u32
+}
+
+// A crop top needs a ground origin, a narrow waist and an actual gap
+// between substantial parts. Face sections cannot miss a sparse panel
+// spanning the gap. A split is decided before fitting the wearer's trunk.
+priv fn skirt_parts(
+    source: DressBody, points: [DressAxis], offsets: [u64], mut plan: SkirtPlan,
+) -> u32 {
+    if plan.row >= 3 || plan.pass != 0 { return 0 }
+    let above = source.origin.y / source.height
+    if above < 0.78 || above >= 1.12 ||
+        source.origin.x.abs().max(source.origin.z.abs()) > source.height * 0.10 { return 2 }
+    let gap = for i in (120u64 * 48 / 100)..(120u64 * 57 / 100 + 1) {
+        if offsets[i] == offsets[i + 1] { break true }
+    } else { false }
+    if !gap { return 2 }
+    let heights = [0.47f64, 0.74, 0.11]
+    let budget = 2048u64
+    while plan.row < 3 {
+        let i = (heights[plan.row.to_u64()] * 120.0).round().to_u64()
+        let count = offsets[i + 1] - offsets[i]
+        if plan.cursor > count { return 0 }
+        let box = if plan.cursor == 0 { section_bounds() } else {
+            SectionBounds { low: plan.hole.low, high: plan.hole.high }
+        }
+        let n = std.num.min(budget, count - plan.cursor)
+        let start = offsets[i] + plan.cursor
+        for p in points[start..start + n] {
+            if !p.x.is_finite() || !p.z.is_finite() { return 0 }
+            include_section(mut box, p.x, p.z)
+        }
+        budget -= n
+        plan.cursor += n
+        if plan.cursor < count {
+            plan.hole.low = box.low
+            plan.hole.high = box.high
+            return 3
+        }
+        let radius = measured_oval(box).radius.x
+        if plan.row == 0 {
+            if radius < 0.12 || radius >= 0.2 { return 2 }
+            plan.waist = radius
+        } else if plan.row == 1 {
+            if radius <= 0.145 { return 2 }
+        } else if radius <= plan.waist * 1.35 { return 2 }
+        plan.cursor = 0
+        plan.row += 1
+    }
+    let ratio = source.origin.y / (source.origin.y + source.height)
+    plan.low = (0.868 * ratio).min(0.396)
+    plan.high = 0.868
+    1
+}
+
+// 1 complete, 2 no matching fit, 3 resume after a cancellation check.
+// Each opening starts at the preceding center to resolve asymmetric pleats.
+@export("ad_skirt_plan")
+pub fn skirt_plan(
+    source: DressBody, points: [DressAxis], offsets: [u64], split: u32, mut plan: SkirtPlan,
+) -> u32 {
+    if !valid_dress(source) || !section_layout(offsets, points.len()) { return 0 }
+    if split == 1 { return skirt_parts(source, points, offsets, mut plan) }
+    if split != 0 || plan.row >= 15 || plan.pass >= 5 { return 0 }
+    let budget = 2048u64
+    while plan.row < 15 {
+        if budget == 0 { return 3 }
+        let i = 14u64 - plan.row.to_u64()
+        let row = ((0.04 + 0.065 * i.to_f64()) * 120.0).round().to_u64()
+        let count = offsets[row + 1] - offsets[row]
+        if plan.cursor > count { return 0 }
+        let n = std.num.min(budget, count - plan.cursor)
+        let start = offsets[row] + plan.cursor
+        let code = provide { DressMath } {
+            skirt_centre(points[start..start + n], plan.previous, plan.cursor, count,
+                plan.pass, mut plan.hole, mut plan.grid)
+        }
+        if code != 1 { return code }
+        budget -= n
+        plan.cursor += n
+        if plan.cursor < count { return 3 }
+        plan.cursor = 0
+        plan.pass += 1
+        if plan.pass == 5 {
+            if i == 14 { plan.waist = plan.hole.radius }
+            plan.line[i] = plan.hole.pivot
+            plan.previous = plan.hole.pivot
+            plan.row += 1
+            plan.pass = 0
+        }
+    }
+    // Smooth only once, before projecting any page of the garment.
+    for _ in 0..3 {
+        let previous = plan.line
+        for i in 1..14u64 {
+            let a = previous[i - 1]
+            let b = previous[i]
+            let c = previous[i + 1]
+            plan.line[i] = dress_axis((a.x + 2.0 * b.x + c.x) * 0.25, (a.z + 2.0 * b.z + c.z) * 0.25)
+        }
+    }
+    1
+}
+
+@export("ad_skirt_map")
+pub fn skirt_map(
+    range: SkirtRange, line: [DressAxis], waist: f64, trunk: [PatternOval], mut points: [Position],
+) -> u32 {
+    if !valid_dress(range.source) || !valid_dress(range.body) || line.len() != 15 ||
+        !(waist > 0.0) || trunk.len() != 121 { return 0 }
+    let scale = (0.051 / waist).clamp(0.1, 1.05)
+    let floor = range.source.origin.y / range.source.height
+    let low = if floor >= 0.01 && floor < 0.6 {
+        (range.high * floor / (1.0 + floor)).max(0.044)
+    } else if scale < 0.24 { (range.high - scale).min(0.43) } else { range.low }
+    for p in mut points {
+        let q = divide3(sub3(p, range.source.origin), range.source.height)
+        let y = low + (range.high - low) * q.y
+        if !finite3(q) || !y.is_finite() { return 0 }
+        let u = ((q.y - 0.04) / 0.065).clamp(0.0, 14.0)
+        let i = std.num.min(u.to_u64(), 13)
+        let origin = skirt_mix(line[i], line[i + 1], u - i.to_f64())
+        let mid = pattern_oval(trunk, y).mid
+        let fitted = point3(mid.x + (q.x - origin.x) * scale, y, mid.z + (q.z - origin.z) * scale)
+        p = add3(range.body.origin, scale3(fitted, range.body.height))
+        if !finite3(p) { return 0 }
+    }
+    1
+}

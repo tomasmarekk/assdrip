@@ -1,0 +1,145 @@
+namespace ad_core
+
+priv fn example_shell(mode: u32) -> GloveShell {
+    GloveShell {
+        root: panel_zero(), length: 0.15,
+        frame: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        forearm: point3(0.0, -1.0, 0.0),
+        fingers: [-0.35, -0.15, 0.05, 0.25],
+        joints: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], mode,
+    }
+}
+
+priv fn shell_row(g: GloveShell, p: Position) -> [f64; 13] needs { DressMath } {
+    let v = [0.0f64; 13]
+    let row = [Weight { bone: 0, value: 0.0 }; 13]
+    let n = shell_weights(g, p, mut row)
+    for i in 0..n { v[row[i].bone.to_u64()] = row[i].value }
+    v
+}
+
+@tag("native")
+test "glove shell separates thumb and finger weights and merges absent twists" {
+    let hand = example_shell(1)
+    let cuff = provide { DressMath } { shell_row(hand, point3(0.0, 0.08, 0.0)) }
+    assert cuff[1] > 0.9 && cuff[0] == 0.0
+    let hinge = provide { DressMath } { shell_row(hand, panel_zero()) }
+    assert hinge[0] == 0.5 && hinge[1] == 0.5
+    let thumb = provide { DressMath } { shell_row(hand, point3(0.06, -0.07, 0.05)) }
+    assert thumb[3] + thumb[4] > 0.5
+    let index = provide { DressMath } { shell_row(hand, point3(0.04, -0.155, 0.0)) }
+    assert index[11] > 0.5 && index[12] > 0.1 && index[5] == 0.0
+    let pinky = provide { DressMath } { shell_row(hand, point3(-0.055, -0.14, 0.0)) }
+    assert pinky[5] > 0.5 && pinky[11] == 0.0
+    hand.joints[2] = hand.joints[1]
+    let plain = provide { DressMath } { shell_row(hand, point3(0.0, 0.12, 0.0)) }
+    assert plain[1] == 1.0
+}
+
+@tag("native")
+test "glove shell registered palm bends earlier without losing forearm twist" {
+    let basic = example_shell(1)
+    let matched = example_shell(2)
+    let palm = point3(0.0, -0.01, 0.0)
+    let a = provide { DressMath } { shell_row(basic, palm) }
+    let b = provide { DressMath } { shell_row(matched, palm) }
+    assert b[0] > a[0] + 0.1
+    for y in [0.08f64, 0.12] {
+        let p = point3(0.0, y, 0.0)
+        let ordinary = provide { DressMath } { shell_row(basic, p) }
+        let held = provide { DressMath } { shell_row(matched, p) }
+        for i in 0..13u64 { assert ordinary[i] == held[i] }
+        assert ordinary[1] > 0.0 && ordinary[2] > 0.0
+    }
+}
+
+@tag("native")
+test "glove shell only a registered finger row gets the full knuckle hinge" {
+    let p = point3(0.04, -0.162, 0.0)
+    let a = provide { DressMath } { shell_row(example_shell(1), p) }
+    let b = provide { DressMath } { shell_row(example_shell(2), p) }
+    assert b[12] > a[12] * 1.8 && b[0] == 0.0
+}
+
+@tag("native")
+test "glove shell registered thumb follows its tip without dragging the index" {
+    let g = example_shell(2)
+    let tip = provide { DressMath } { shell_row(g, point3(0.056, -0.115, 0.042)) }
+    assert tip[4] > 0.85
+    let index = provide { DressMath } { shell_row(g, point3(0.03, -0.115, -0.01)) }
+    assert index[4] == 0.0 && index[11] + index[12] > 0.7
+}
+
+test "glove shell rejects collapsed rows and invalid rig references" {
+    let g = example_shell(1)
+    assert shell_check(g, 13) == 2 && shell_check(g, 12) == 0
+    g.fingers[2] = g.fingers[1] + 0.07
+    assert shell_check(g, 13) == 1
+    g.mode = 0
+    assert shell_check(g, 0) == 1
+}
+
+test "glove shell strain clamps displacements and checks every seam index" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let seams = [0u64, 1, 2]
+    let shift = [panel_zero(), head_axis(0), panel_zero()]
+    let updates = 0u64
+    let changed = [8u8; 3]
+    assert glove_strain(points, faces, seams, 9, mut shift, mut changed, mut updates) > 2.0
+    assert shift[1].x == 1.0
+    assert glove_strain(points, faces, seams, 1, mut shift, mut changed, mut updates) > 2.0
+    assert shift[1].x < 0.75
+    assert glove_strain(points, faces, [0u64, 3, 1], 1, mut shift, mut changed, mut updates) < 0.0
+}
+
+test "glove correction tracks every pass and resolves seams from the tail" {
+    let points = [panel_zero(), head_axis(0), head_axis(1), panel_zero()]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let seams = [0u64, 1, 2, 0]
+    let trial = [panel_zero(), scale3(head_axis(0), 2.0), head_axis(1), head_axis(2)]
+    let shift = [panel_zero(); 4]
+    let changed = [0u8; 4]
+    let state = GloveStrain { pass: 0, cursor: 0, peak: 0.0, updates: 0 }
+    assert glove_limit(points, faces, seams, trial, mut shift, mut changed, mut state) == 2
+    assert state.pass == 1 && shift[1].x == 1.0
+    for _ in 0..9u64 {
+        assert glove_limit(points, faces, seams, trial, mut shift, mut changed, mut state) == 2
+        if state.pass == 10 { break }
+    }
+    assert state.pass == 10
+    assert glove_limit(points, faces, seams, trial, mut shift, mut changed, mut state) == 1
+    assert shift[0] == shift[3] && shift[0].x > 0.0
+    assert shift[1].x - shift[0].x <= 1.60
+    state.cursor = 0
+    assert glove_limit(points, faces, [0u64, 2, 2, 0], trial, mut shift, mut changed, mut state) == 0
+    state.pass = 1
+    state.cursor = 2
+    assert glove_limit(points, faces, seams, trial, mut shift, mut changed, mut state) == 0
+}
+
+test "glove strain rejects a nonfinite change even on an isolated point" {
+    let points = [point3(std.f64.MAX, 0.0, 0.0)]
+    let trial = [point3(-std.f64.MAX, 0.0, 0.0)]
+    let shift = [panel_zero()]
+    let changed = [0u8]
+    let state = GloveStrain { pass: 0, cursor: 0, peak: 0.0, updates: 0 }
+    assert glove_limit(points, [], [0u64], trial, mut shift, mut changed, mut state) == 0
+    state.pass = 10
+    shift[0] = points[0]
+    assert glove_limit(points, [], [0u64], trial, mut shift, mut changed, mut state) == 0
+}
+
+test "glove strain visits a seam activated earlier in the current pass" {
+    let points = [panel_zero(), head_axis(0), scale3(head_axis(0), 2.0)]
+    let faces = [
+        Triangle { a: 0, b: 1, c: 1, slot: 0 },
+        Triangle { a: 1, b: 2, c: 2, slot: 0 },
+    ]
+    let seams = [0u64, 1, 2]
+    let shift = [scale3(head_axis(0), 4.0), panel_zero(), panel_zero()]
+    let updates = 0u64
+    let changed = [2u8, 0, 0]
+    assert glove_strain(points, faces, seams, 3, mut shift, mut changed, mut updates) > 2.0
+    assert changed == [3u8, 3, 3] && shift[2].x > 0.0
+}

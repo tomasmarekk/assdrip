@@ -1,0 +1,366 @@
+namespace ad_core
+
+// Triangle ranges stay in source order. Names share one byte array with
+// exclusive end offsets, including empty or repeated labels.
+@repr(C) @derive(Copy)
+pub struct PairPart {
+    pub start: u64
+    pub end: u64
+    pub name_end: u64
+}
+
+priv fn pair_axis(points: [Position], faces: [Triangle]) -> Option<(u32, f64)> {
+    let (a, b) = foot_bounds(points)
+    let axes = if b.z - a.z > b.x - a.x { [2u32, 0] } else { [0u32, 2] }
+    for k in axes {
+        let mid = (component3(a, k) + component3(b, k)) * 0.5
+        let gap = (component3(b, k) - component3(a, k)) * 0.01
+        if gap <= 0.0 { continue }
+        let clear = for p in points {
+            if (component3(p, k) - mid).abs() <= gap { break false }
+        } else { true }
+        if !clear { continue }
+        let positive = 0u64
+        let separate = for f in faces {
+            let side = component3(points[f.a.to_u64()], k) > mid
+            if (component3(points[f.b.to_u64()], k) > mid) != side ||
+                (component3(points[f.c.to_u64()], k) > mid) != side {
+                break false
+            }
+            if side { positive += 1 }
+        } else { true }
+        if separate && std.num.min(positive, faces.len() - positive) * 6 >= faces.len() {
+            return .Some((k, mid))
+        }
+    }
+    .None
+}
+
+priv fn pair_heading(points: [Position]) -> Option<[Position; 3]> needs { DressMath, FootMath } {
+    if points.len() == 0 { return .None }
+    let turn = [panel_zero(); 3]
+    if shoe_direction(points, mut turn) == 0 { return .None }
+    let det = dot3(turn[2], cross3(turn[0], turn[1]))
+    if (det - 1.0).abs() <= 1e-8 { .Some(turn) } else { .None }
+}
+
+// A clear lateral gap takes priority over a rotated or off-centre gap.
+// Availability queries do not allocate a side mask or run the shoe solver.
+priv fn pair_plane(
+    points: [Position], faces: [Triangle], mode: u32, mut labels: [u8],
+) -> u32 needs { DressMath, FootMath } {
+    let axis = [panel_zero()]
+    let mid = [0.0f64]
+    let status = 2u32
+    if pair_axis(points, faces) is .Some(pair) {
+        axis[0] = head_axis(pair.0)
+        mid[0] = pair.1
+        status = if pair.0 == 0 { 3u32 } else { 4u32 }
+    } else {
+        let result = shoe_gap(points, faces, mut axis, mut mid)
+        if result != 2 { return result }
+    }
+    if mode == 0 { return status }
+    let half: Vec<Position> = []
+    for i in 0..points.len() {
+        let positive = dot3(points[i], axis[0]) > mid[0]
+        labels[i] = if positive { 2u8 } else { 1u8 }
+        if mode == 2 && positive { half.push(points[i]) }
+    }
+    if mode == 2 {
+        let .Some(turn) = pair_heading(half) else { return 0 }
+        if columns3(turn, axis[0]).x < 0.0 {
+            for side in mut labels { side = 3 - side }
+        }
+    }
+    status
+}
+
+priv fn pair_shape(span: Position) -> Position {
+    let axes = [span.x, span.y, span.z]
+    std.slice.sort_unstable_by(mut axes) { a, b => a.cmp(b) }
+    layer_div(point3(axes[0], axes[1], axes[2]), axes[2])
+}
+
+// Labels are authoritative only when the two complete hands have compatible
+// proportions. Compare shape after normalization to accommodate mixed units.
+priv fn pair_named(
+    points: [Position], faces: [Triangle], parts: [PairPart], names: [u8], mut labels: [u8],
+) -> u32 {
+    if parts.len() < 2 { return 1 }
+    let count = [0u64; 2]
+    let lo = [head_splat(std.f64.INFINITY); 2]
+    let hi = [head_splat(std.f64.NEG_INFINITY); 2]
+    let start = 0u64
+    for part in parts {
+        let side = glove_name(names[start..part.name_end])
+        start = part.name_end
+        if side == 0 { return 1 }
+        let k = side - 1
+        count[k] += part.end - part.start
+        for f in faces[part.start..part.end] {
+            for v in [f.a, f.b, f.c] {
+                let i = v.to_u64()
+                if labels[i] != 0 && labels[i] != side.to_u8() { return 1 }
+                labels[i] = side.to_u8()
+                lo[k] = low3(lo[k], points[i])
+                hi[k] = high3(hi[k], points[i])
+            }
+        }
+    }
+    if std.num.min(count[0], count[1]) * 3 < faces.len() { return 1 }
+    let a = pair_shape(sub3(hi[0], lo[0]))
+    let b = pair_shape(sub3(hi[1], lo[1]))
+    if a.x.min(b.x) < 0.13 || panel_norm(sub3(a, b)) > 0.23 { return 1 }
+    2
+}
+
+priv fn pair_moments(piece: [Position]) -> Option<(Position, f64, f64)> {
+    if piece.len() < 8 { return .None }
+    let (lo, hi) = foot_bounds(piece)
+    let d = sub3(hi, lo)
+    if d.x.min(d.y).min(d.z) < d.x.max(d.y).max(d.z) * 0.13 { return .None }
+    let n = piece.len().to_f64()
+    let sum = panel_zero()
+    for p in piece { sum = add3(sum, p) }
+    let centre = layer_div(sum, n)
+    let spread = 0.0f64
+    let tail = 0.0f64
+    for p in piece {
+        let squared = panel_sq(sub3(p, centre))
+        spread += squared / n
+        tail += squared * squared / n
+    }
+    .Some((centre, spread, tail))
+}
+
+priv fn toe_offset(piece: [Position], turn: [Position; 3], centre: Position) -> f64 {
+    let lo = head_splat(std.f64.INFINITY)
+    let hi = head_splat(std.f64.NEG_INFINITY)
+    for p in piece {
+        let v = columns3(turn, sub3(p, centre))
+        lo = low3(lo, v)
+        hi = high3(hi, v)
+    }
+    let length = hi.z - lo.z
+    let a = std.f64.INFINITY
+    let b = std.f64.NEG_INFINITY
+    for p in piece {
+        let v = columns3(turn, sub3(p, centre))
+        if v.z > lo.z + length * 0.86 {
+            a = a.min(v.x)
+            b = b.max(v.x)
+        }
+    }
+    if length > 0.0 && a.is_finite() { (a + b - lo.x - hi.x) / length } else { 0.0 }
+}
+
+// A repeated series of parts can describe two coincident objects. Compare
+// radial moments in each object's own frame, in first-corner order.
+priv fn pair_sequence(
+    points: [Position], faces: [Triangle], parts: [PairPart], shoes: bool, mut labels: [u8],
+) -> u32 needs { DressMath, FootMath } {
+    let half = parts.len() / 2
+    if half == 0 || parts.len() != half * 2 || faces.len() < 16 { return 1 }
+    for i in 0..half {
+        let a = parts[i].end - parts[i].start
+        let b = parts[i + half].end - parts[i + half].start
+        let larger = std.num.max(a, b)
+        if (larger - std.num.min(a, b)) * 100 > larger { return 1 }
+    }
+    let first: Vec<Position> = []
+    let second: Vec<Position> = []
+    for i in 0..faces.len() {
+        let side = if i < parts[half].start { 2u8 } else { 1u8 }
+        let f = faces[i]
+        for vertex in [f.a, f.b, f.c] {
+            let j = vertex.to_u64()
+            if labels[j] == side { continue }
+            if labels[j] != 0 { return 1 }
+            labels[j] = side
+            if side == 2 { first.push(points[j]) } else { second.push(points[j]) }
+        }
+    }
+    let .Some(a) = pair_moments(first) else { return 1 }
+    let .Some(b) = pair_moments(second) else { return 1 }
+    let spread = a.1 / b.1
+    let tail = a.2 / b.2
+    if !(spread >= 0.91 && spread <= 1.10 && tail >= 0.83 && tail <= 1.20) { return 1 }
+    if shoes {
+        let .Some(l) = pair_heading(first) else { return 0 }
+        let .Some(r) = pair_heading(second) else { return 0 }
+        let delta = toe_offset(second, r, b.0) - toe_offset(first, l, a.0)
+        let reverse = if delta.abs() > 0.03 { delta < 0.0 } else { columns3(l, sub3(b.0, a.0)).x >= 0.0 }
+        if reverse { for side in mut labels { if side != 0 { side = 3 - side } } }
+    }
+    2
+}
+
+// A named glove must have a complete side token as well as a glove
+// token. Digits are word characters, non-ASCII bytes are separators.
+priv fn glove_name(name: [u8]) -> u64 {
+    let glove = false
+    let right = false
+    let left = false
+    let start = 0u64
+    for end in 0..name.len() + 1 {
+        if end < name.len() {
+            let b = std.text.ascii_lower(name[end])
+            if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { continue }
+        }
+        let word = name[start..end]
+        if ascii_extension(word, "left") { left = true }
+        else if ascii_extension(word, "right") { right = true }
+        else if ascii_extension(word, "glove") || ascii_extension(word, "gloves") { glove = true }
+        start = end + 1
+    }
+    if !glove || left == right { 0 } else if left { 2 } else { 1 }
+}
+
+priv fn accessory_ranges(parts: [PairPart], count: u64) -> bool {
+    let next = 0u64
+    for p in parts {
+        if p.start != next || p.start >= p.end || p.end > count { return false }
+        next = p.end
+    }
+    next == count
+}
+
+// A partially classified side must never influence a subsequent strategy.
+priv fn complete_pair(status: u32, labels: [u8]) -> u32 {
+    if status == 2 { for v in labels { if v == 0 { return 1 } } }
+    status
+}
+
+priv fn recognize_pair(
+    points: [Position], faces: [Triangle], parts: [PairPart], names: [u8],
+    mode: u32, mut labels: [u8],
+) -> u32 needs { DressMath, FootMath } {
+    let hint = mode == 8
+    let names_only = mode == 11
+    let shoes = mode == 10
+    let ranges = accessory_ranges(parts, faces.len())
+    if !shoes && ranges && parts.len() >= 2 {
+        let named = pair_named(points, faces, parts, names, mut labels)
+        if complete_pair(named, labels) == 2 { return 2 }
+        for v in mut labels { v = 0 }
+    }
+    // A single, unsided primitive may contain two coincident hands.
+    // Ask for seam identities only after a clear gap has been ruled out.
+    let islands = !shoes && parts.len() == 1 && parts[0].start == 0 &&
+        parts[0].end == faces.len() && points.len() >= 512 && points.len() <= 32768 &&
+        faces.len() <= 65536 && glove_name(names) == 0
+    if names_only && !islands { return 1 }
+    let kind = if hint || names_only { 0u32 } else if shoes { 2u32 } else { 1u32 }
+    let gap = pair_plane(points, faces, kind, mut labels)
+    if gap != 1 { return if names_only && gap >= 2 { 1 } else { gap } }
+    if islands {
+        // A single, unsided primitive may contain two coincident hands.
+        // Only this bounded path needs an exact seam index. A gap probe
+        // does not otherwise require a labels buffer for availability.
+        let seam = Vec.filled(points.len(), 0u64)
+        if index_panel(points, mut seam) != 1 { return 6 }
+        if hint {
+            let sides = Vec.filled(points.len(), 0u8)
+            let status = island_pair(points, faces, seam, mut sides)
+            return if status == 0 { 6 } else { status }
+        }
+        let status = island_pair(points, faces, seam, mut labels)
+        return if status == 0 { 6 } else { status }
+    }
+    if !ranges || parts.len() < 2 { return 1 }
+    for v in mut labels { v = 0 }
+    complete_pair(pair_sequence(points, faces, parts, shoes, mut labels), labels)
+}
+
+// These facts describe the document at the point of insertion. A layer
+// can bring in the first profile and the first motion independently.
+// Every pre-existing layer shares those resources after publication.
+@repr(C) @derive(Copy)
+pub struct DraftLayer {
+    pub body: u8 = 0
+    pub source: u8 = 0
+    pub same: u8 = 0
+    pub motion: u8 = 0
+    pub linked: u8 = 0
+    pub adopt_body: u8 = 0
+    pub adopt_motion: u8 = 0
+    pub neckline: u8 = 0
+    pub pair: u8 = 0
+}
+
+priv fn admit_layer(mut layer: DraftLayer) -> u32 {
+    if (layer.body | layer.source | layer.same | layer.motion | layer.linked) > 1 { return 0 }
+    if layer.body != 0 && layer.source != 0 && layer.same == 0 { return 7 }
+    layer.adopt_body = layer_flag(layer.body == 0 && layer.source != 0)
+    layer.adopt_motion = layer_flag(layer.motion == 0 && layer.linked != 0)
+    1
+}
+
+// Only insertion may propose a change of document ownership. Direction
+// and labeling requests cannot change the active character or motion.
+@export("ad_draft_features")
+pub fn draft_features(
+    points: [Position], faces: [Triangle], parts: [PairPart], names: [u8],
+    mode: u32, mut labels: [u8], mut axis: [Position], mut mid: [f64], mut draft: [DraftLayer],
+) -> u32 {
+    if mode != 8 {
+        if draft.len() != 0 { return 0 }
+        return provide { DressMath, FootMath } { accessory_pair(points, faces, parts, names, mode, mut labels, mut axis, mut mid) }
+    }
+    if draft.len() != 1 || labels.len() != 0 || axis.len() != 0 || mid.len() != 0 { return 0 }
+    let status = admit_layer(mut draft[0])
+    if status != 1 { return status }
+    // Recognition is advisory. Failure of one geometric probe cannot
+    // grant its edit or clear the unrelated indicator.
+    let pair = provide { DressMath, FootMath } { accessory_pair(points, faces, parts, names, mode, mut labels, mut axis, mut mid) }
+    draft[0].pair = layer_flag(pair is 2 | 3 | 4)
+    draft[0].neckline = layer_flag(neck_available(points, faces))
+    1
+}
+
+/// Low-level probes 0..5 retain independent geometry checks. A whole
+/// draft requests availability (8), gloves (9), shoes (10) or names
+/// and connected hands alone (11). Mode 12 returns the oriented plane.
+/// Status 6 identifies an invalid island scan.
+priv fn accessory_pair(
+    points: [Position], faces: [Triangle], parts: [PairPart], names: [u8],
+    mode: u32, mut labels: [u8], mut axis: [Position], mut mid: [f64],
+) -> u32 needs { DressMath, FootMath } {
+    if mode == 12 {
+        if labels.len() != 0 || parts.len() != 0 || names.len() != 0 { return 0 }
+        return foot_split(points, faces, mut axis, mut mid)
+    }
+    let probe = mode == 0 || mode == 8
+    if mode > 11 || (mode is 6 | 7) || points.len() > 5_000_000 || faces.len() > 5_000_000 ||
+        axis.len() != 0 || mid.len() != 0 ||
+        labels.len() != (if probe { 0u64 } else { points.len() }) { return 0 }
+    let next = 0u64
+    for part in parts {
+        if part.name_end < next || part.name_end > names.len() { return 0 }
+        next = part.name_end
+    }
+    if next != names.len() { return 0 }
+    if mode >= 3 && mode <= 5 && !accessory_ranges(parts, faces.len()) { return 1 }
+    for p in points { if !finite3(p) { return 0 } }
+    for face in faces {
+        if face.a.to_u64() >= points.len() || face.b.to_u64() >= points.len() ||
+            face.c.to_u64() >= points.len() { return 0 }
+    }
+    if mode < 3 { return pair_plane(points, faces, mode, mut labels) }
+    for v in mut labels { v = 0 }
+    if mode == 8 {
+        // A single-part hint needs no side mask unless island analysis is requested.
+        let temp = Vec.filled<u8>(if parts.len() < 2 { 0u64 } else { points.len() }, 0)
+        return recognize_pair(points, faces, parts, names, mode, mut temp)
+    }
+    if mode > 8 {
+        return recognize_pair(points, faces, parts, names, mode, mut labels)
+    }
+    let result = if mode == 5 {
+        pair_named(points, faces, parts, names, mut labels)
+    } else {
+        pair_sequence(points, faces, parts, mode == 4, mut labels)
+    }
+    complete_pair(result, labels)
+}

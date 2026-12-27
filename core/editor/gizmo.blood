@@ -1,0 +1,287 @@
+namespace ad_core
+
+// Screen distances for egui use the C runtime's f32 hypot. Rounding them
+// through a different norm can switch the winning handle at a crossing.
+priv extern service HandleMath {
+    fn hypotf(x: f32, y: f32) -> f32 = "_hypotf"
+}
+
+@repr(C)
+pub struct HandleView {
+    pub matrix: [f32; 16]
+    pub mid: [f32; 2]
+    pub size: [f32; 2]
+    pub cursor: [f32; 2]
+    pub mode: u32
+    pub position: [f32; 2] = [0.0, 0.0]
+    pub local: u8 = 0
+    pub hover: u8 = 0
+    pub preview: u8 = 0
+    pub alt: u8 = 0
+    pub started: u8 = 0
+    pub down: u8 = 0
+    pub present: u8 = 0
+    pub blocked: u8 = 0
+    pub escape: u8 = 0
+    pub unfocused: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct HandlePoint {
+    pub x: f32
+    pub y: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct HandlePick {
+    pub origin: HandlePoint
+    pub rate: HandlePoint
+    pub distance: f32
+    pub axis: u32
+    pub visible: u32
+}
+
+priv const HANDLE_MOVE: u32 = 1
+priv const HANDLE_ROTATE: u32 = 2
+priv const HANDLE_SCALE: u32 = 3
+priv const HANDLE_CENTER: u32 = 3
+priv const HANDLE_MISS: u32 = 4
+
+priv fn pixel(x: f32, y: f32) -> HandlePoint { HandlePoint { x, y } }
+
+// Preserve the column-major projection and f32 perspective divide used
+// by the viewport. Both use the same f32 matrix inverse.
+priv fn handle_clip(m: [f32; 16], p: [f32; 3]) -> [f32; 4] {
+    let v = [0.0f32; 4]
+    for i in 0..4u64 {
+        v[i] = m[i] * p[0] + m[4 + i] * p[1] + m[8 + i] * p[2] + m[12 + i]
+    }
+    v
+}
+
+priv fn clip_pixel(mid: [f32; 2], size: [f32; 2], v: [f32; 4]) -> HandlePoint {
+    pixel(mid[0] + 0.5 * (size[0] * (v[0] / v[3])),
+          mid[1] + 0.5 * (-size[1] * (v[1] / v[3])))
+}
+
+priv fn handle_screen(view: HandleView, v: [f32; 4]) -> HandlePoint {
+    clip_pixel(view.mid, view.size, v)
+}
+
+priv fn handle_end(view: HandleView, center: [f32; 3], a: Position, radius: f32) -> HandlePoint {
+    let p = [
+        center[0] + a.x.to_f32() * radius,
+        center[1] + a.y.to_f32() * radius,
+        center[2] + a.z.to_f32() * radius,
+    ]
+    handle_screen(view, handle_clip(view.matrix, p))
+}
+
+priv fn handle_radius(view: HandleView, center: [f32; 3], clip: [f32; 4]) -> f32 {
+    let .Some(inverse) = view_inverse(view.matrix) else { return 0.0 }
+    let q = handle_clip(inverse, [
+        clip[0] / clip[3] + 152.0 / view.size[0],
+        clip[1] / clip[3],
+        clip[2] / clip[3],
+    ])
+    let x = q[0] / q[3] - center[0]
+    let y = q[1] / q[3] - center[1]
+    let z = q[2] / q[3] - center[2]
+    (x * x + y * y + z * z).sqrt()
+}
+
+priv fn handle_test(cursor: [f32; 2], axis: u32, a: HandlePoint, b: HandlePoint,
+                    rate: HandlePoint, mut hit: HandlePick) needs { HandleMath } {
+    let x = b.x - a.x
+    let y = b.y - a.y
+    let dot = (cursor[0] - a.x) * x + (cursor[1] - a.y) * y
+    let t = (dot / (x * x + y * y).max(1e-8)).clamp(0.0, 1.0)
+    let d = HandleMath.hypotf(cursor[0] - (a.x + x * t), cursor[1] - (a.y + y * t))
+    // Strict comparison keeps the earliest axis and segment at equal distance.
+    if d < hit.distance {
+        hit.distance = d
+        hit.axis = axis
+        hit.rate = rate
+    }
+}
+
+priv fn handle_arrow(view: HandleView, axis: u32, end: HandlePoint, radius: f32,
+                     mut path: [HandlePoint], mut hit: HandlePick) needs { HandleMath } {
+    let x = end.x - hit.origin.x
+    let y = end.y - hit.origin.y
+    let length = HandleMath.hypotf(x, y)
+    if length < 14.0 { return }
+    let nx = x / length
+    let ny = y / length
+    let start = pixel(hit.origin.x + nx * 7.0, hit.origin.y + ny * 7.0)
+    path[0] = start
+    path[1] = end
+    path[2] = pixel(end.x + nx * 13.0, end.y + ny * 13.0)
+    let scale = radius / (x * x + y * y)
+    let rate = if view.mode == HANDLE_SCALE { pixel(nx / 100.0, ny / 100.0) }
+               else { pixel(x * scale, y * scale) }
+    hit.visible |= 1u32 << axis
+    handle_test(view.cursor, axis, start, end, rate, mut hit)
+}
+
+/// Return 2 for a clipped centre or empty viewport. Each axis uses 81
+/// samples for an 80-segment ring, or three points for a labelled arrow.
+/// Compute the sine and cosine only once per step across all three rings.
+priv fn handle_paths(view: HandleView, center: [f32; 3], axes: [Position], mut paths: [HandlePoint], mut hit: HandlePick)
+        -> u32 needs { HandleMath, DressMath } {
+    if view.mode < HANDLE_MOVE || view.mode > HANDLE_SCALE || axes.len() != 3 { return 0 }
+    let ring = view.mode == HANDLE_ROTATE
+    if paths.len() != (if ring { 243u64 } else { 9u64 }) { return 0 }
+    if !(view.size[0] > 0.0 && view.size[1] > 0.0) { return 2 }
+    let clip = handle_clip(view.matrix, center)
+    if !(clip[3] > 0.0 && clip[2] >= 0.0 && clip[2] < clip[3]) { return 2 }
+    let radius = handle_radius(view, center, clip)
+    if !radius.is_finite() || radius <= 0.0 { return 2 }
+    let origin = handle_screen(view, clip)
+    if !origin.x.is_finite() || !origin.y.is_finite() { return 2 }
+    hit = HandlePick { origin, rate: pixel(0.0, 0.0), distance: 9.0, axis: HANDLE_MISS, visible: 0 }
+    if ring {
+        for k in 0..81u64 {
+            let angle = k.to_f64() * DRESS_TAU / 80.0
+            let (s, c) = (DressMath.sin(angle), DressMath.cos(angle))
+            for i in 0..3u64 {
+                let v = add3(scale3(axes[(i + 1) % 3], c), scale3(axes[(i + 2) % 3], s))
+                paths[81 * i + k] = handle_end(view, center, v, radius)
+            }
+        }
+        hit.visible = 7
+    }
+    for i in 0..3u64 {
+        if ring {
+            for j in 81 * i..81 * i + 80 {
+                let a = paths[j]
+                let b = paths[j + 1]
+                if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() { return 2 }
+                let x = b.x - a.x
+                let y = b.y - a.y
+                if x * x + y * y > 1.0 {
+                    let len = HandleMath.hypotf(x, y)
+                    handle_test(view.cursor, i.to_u32(), a, b, pixel(x / len / 76.0, y / len / 76.0), mut hit)
+                }
+            }
+        } else {
+            let end = handle_end(view, center, axes[i], radius)
+            if !end.x.is_finite() || !end.y.is_finite() { return 2 }
+            handle_arrow(view, i.to_u32(), end, radius, mut paths[i * 3..i * 3 + 3], mut hit)
+        }
+    }
+    if view.mode == HANDLE_SCALE && HandleMath.hypotf(view.cursor[0] - origin.x, view.cursor[1] - origin.y) < 10.0 {
+        hit.rate = pixel(0.01, -0.01)
+        hit.distance = 0.0
+        hit.axis = HANDLE_CENTER
+    }
+    1
+}
+
+// The visible pivot follows the preview. Axis, rate, mode and placement
+// stay frozen at the original press, even across a clipped frame.
+@repr(C)
+pub struct HandleGesture {
+    pub target: HandleDrag
+    pub axis: Position
+    pub start: [f32; 2]
+    pub rate: HandlePoint
+    pub mode: u32
+}
+
+@repr(C)
+pub struct HandleResult {
+    pub next: Placement
+    pub amount: f64
+    pub position: [f32; 2]
+    pub origin: HandlePoint
+    pub visible: u32
+    pub draw: u8
+    pub begin: u8
+}
+
+priv const HANDLE_IDLE: u32 = 1
+priv const HANDLE_HOVER: u32 = 2
+priv const HANDLE_RESTART: u32 = 3
+priv const HANDLE_RESTORE: u32 = 4
+priv const HANDLE_STAGE: u32 = 5
+priv const HANDLE_COMMIT: u32 = 6
+priv const HANDLE_FAILED: u32 = 7
+priv const HANDLE_CANCEL: u32 = 8
+priv const HANDLE_SELECT: u32 = 9
+
+priv fn valid_handle_controls(view: HandleView, press: HandleGesture) -> bool {
+    (view.local | view.hover | view.preview | view.alt | view.started | view.down | view.present |
+        view.blocked | view.escape | view.unfocused) <= 1 &&
+        press.mode <= HANDLE_SCALE
+}
+
+/// Project, accept a press and advance its preview in one operation.
+/// A clipped or missed handle cannot start a drag, but it does not
+/// interrupt an existing one. Alt and another preview block only a press.
+@export("ad_gizmo_handles")
+pub fn handle_frame(
+    view: HandleView, global: [Placement], panel: [Placement], points: [Position],
+    faces: [Triangle], mut target: HandleDrag, mut press: HandleGesture,
+    mut paths: [HandlePoint], mut result: HandleResult,
+) -> u32 {
+    if !valid_handle_controls(view, press) { return 0 }
+    result.draw = 0
+    result.begin = 0
+    result.visible = 0
+    result.amount = 0.0
+    // A captured handle must roll back before dereferencing a stale
+    // target. Escape on an idle handle returns to the selection tool.
+    if press.mode != 0 && (view.blocked != 0 || view.escape != 0 ||
+        view.unfocused != 0 || view.present == 0) { return HANDLE_CANCEL }
+    if view.escape != 0 { return HANDLE_SELECT }
+    if view.blocked != 0 { return HANDLE_IDLE }
+    // A projected frame can be replayed with its frozen basis alone.
+    // Live interaction always derives the pivot from this frame's mesh.
+    if global.len() == 0 {
+        if panel.len() != 0 || points.len() != 0 || faces.len() != 0 ||
+            target.part > 1 || !valid_placement(target.original) ||
+            !finite3(target.center) || !finite3(target.anchor) { return 0 }
+        for axis in target.axes { if !finite3(axis) { return 0 } }
+        for x in target.inverse { if !x.is_finite() { return 0 } }
+        for x in target.parent { if !x.is_finite() { return 0 } }
+    } else if global.len() != 1 || (provide { DressMath } { gizmo_target(global[0], panel, points, faces, mut target) }) != 1 {
+        return 0
+    }
+    provide { HandleMath, DressMath } { handle_gesture(view, target, mut press, mut paths, mut result) }
+}
+
+priv fn handle_gesture(
+    view: HandleView, target: HandleDrag, mut press: HandleGesture,
+    mut paths: [HandlePoint], mut result: HandleResult,
+) -> u32 needs { HandleMath, DressMath } {
+    let center = [target.center.x.to_f32(), target.center.y.to_f32(), target.center.z.to_f32()]
+    let axes = if view.local != 0 { target.axes } else { [head_axis(0), head_axis(1), head_axis(2)] }
+    let hit = HandlePick { origin: pixel(0.0, 0.0), rate: pixel(0.0, 0.0), distance: 0.0, axis: HANDLE_MISS, visible: 0 }
+    let visible = handle_paths(view, center, axes, mut paths, mut hit)
+    if visible == 0 { return 0 }
+    result.draw = layer_flag(visible == 1)
+    result.visible = hit.visible
+    result.origin = hit.origin
+    result.begin = 0
+    if press.mode == 0 {
+        if visible != 1 || hit.axis == HANDLE_MISS || view.preview != 0 || view.alt != 0 { return HANDLE_IDLE }
+        if view.started == 0 { return if view.hover == 1 { HANDLE_HOVER } else { HANDLE_IDLE } }
+        // The centre always scales uniformly, even with a local basis.
+        let axis = if hit.axis == HANDLE_CENTER { head_axis(0) } else { axes[hit.axis.to_u64()] }
+        press = HandleGesture { target: target.clone(), axis, start: view.cursor, rate: hit.rate, mode: view.mode }
+        result.begin = 1
+    }
+    let pos = if view.present != 0 { view.position } else { press.start }
+    // Preserve egui's f32 vector dot product before widening travel.
+    let travel = (pos[0] - press.start[0]) * press.rate.x + (pos[1] - press.start[1]) * press.rate.y
+    let edit = press.target.original.clone()
+    let amount = 0.0f64
+    let change = gizmo_drag(press.target, press.axis, press.mode, travel.to_f64(), mut edit, mut amount)
+    if change == 0 { return HANDLE_FAILED }
+    result.next = edit
+    result.amount = amount
+    result.position = pos
+    if change == 2 { return if view.down == 1 { HANDLE_RESTART } else { HANDLE_RESTORE } }
+    if view.down == 1 { HANDLE_STAGE } else { HANDLE_COMMIT }
+}

@@ -1,0 +1,146 @@
+namespace ad_core
+
+// Relax in face order. Keep an independent gain even when stitches in a
+// different fold have to be restored after a collision. The host owns the
+// obstacle caches and can cancel between batches without changing the mesh.
+priv const TENSION_SWEEP: u32 = 0
+priv const TENSION_STITCH: u32 = 1
+priv const TENSION_SCORE: u32 = 2
+priv const TENSION_CONTACTS: u32 = 3
+
+@repr(C) @derive(Copy)
+pub struct TensionPass {
+    pub cursor: u64 = 0
+    pub gain: f64 = 0.0
+    pub phase: u32 = 0
+    pub round: u32 = 0
+    pub changed: u32 = 0
+    pub blocked: u32 = 0
+    pub obstacle: u64 = 0
+    pub surfaces: u64 = 0
+    pub hits: u64 = 0
+}
+
+/// A trial may reach scoring only after every obstacle has supplied its
+/// own scan, including those with no crossings. Keep page boundaries here
+/// so the host can cancel without scheduling the next sweep prematurely.
+/// A request without an obstacle uses MAX. Status 5 resumes the same scan.
+@export("ad_tension_step")
+pub fn tension_panel(
+    rest: [Position], start: [Position], seam: [u64], faces: [Triangle],
+    outward: u8, obstacles: u64, obstacle: u64, existing: [u8], crossings: [u32],
+    mut locked: [u8], mut trial: [Position], mut pass: TensionPass,
+) -> u32 {
+    if obstacles == 0 || outward > 100 || pass.round >= 12 { return 0 }
+    if pass.surfaces == 0 { pass.surfaces = obstacles }
+    if pass.surfaces != obstacles { return 0 }
+    if pass.phase == TENSION_CONTACTS {
+        if obstacle != pass.obstacle || obstacle >= obstacles || pass.cursor > crossings.len() ||
+            crossings.len() > faces.len() || existing.len() != faces.len() { return 0 }
+        if pass.cursor == 0 { pass.hits = crossings.len() }
+        else if pass.hits != crossings.len() || pass.cursor == pass.hits { return 0 }
+        let end = pass.cursor + std.num.min(2048, crossings.len() - pass.cursor)
+        let batch = crossings[pass.cursor..end]
+        if tension_contacts(seam, faces, existing, batch, mut locked, mut pass) != 1 { return 0 }
+        if end < crossings.len() {
+            pass.cursor = end
+            return 5
+        }
+        pass.cursor = 0
+        pass.obstacle += 1
+        if pass.obstacle < obstacles { return 4 }
+        pass.phase = TENSION_SCORE
+        return 3
+    }
+    if obstacle != std.u64.MAX || existing.len() != 0 || crossings.len() != 0 ||
+        (pass.phase == TENSION_SCORE && pass.obstacle != obstacles) { return 0 }
+    let status = tension_step(rest, start, seam, faces, outward.to_f64() * 0.00018,
+        mut locked, mut trial, mut pass)
+    if status == 4 {
+        pass.obstacle = 0
+        pass.phase = TENSION_CONTACTS
+    }
+    status
+}
+
+/// Return 0 for invalid input, 1 to discard, 2 to accept, 3 to continue,
+/// or 4 to check this entire trial against each obstacle before scoring.
+priv fn tension_step(
+    rest: [Position], start: [Position], seam: [u64], faces: [Triangle], limit: f64,
+    mut locked: [u8], mut trial: [Position], mut pass: TensionPass,
+) -> u32 {
+    let n = rest.len()
+    if start.len() != n || seam.len() != n || locked.len() != n || trial.len() != n ||
+        !limit.is_finite() || limit < 0.0 || pass.round >= 12 { return 0 }
+    let first = pass.cursor
+    if pass.phase == TENSION_STITCH {
+        if first > n { return 0 }
+        let end = first + std.num.min(4096, n - first)
+        for i in first..end {
+            let root = seam[i]
+            if root > i || seam[root] != root { return 0 }
+            if pass.round == 0 && trial[i] != start[i] { pass.changed = 1 }
+            trial[i] = if locked[root] != 0 { start[i] } else { trial[root] }
+        }
+        pass.cursor = end
+        if end < n { return 3 }
+        if pass.round == 0 && pass.changed == 0 { return 1 }
+        pass.cursor = 0
+        pass.phase = TENSION_SCORE
+        pass.gain = 0.0
+        pass.blocked = 0
+        return 4
+    }
+    if first > faces.len() { return 0 }
+    let end = first + std.num.min(2048, faces.len() - first)
+    let batch = faces[first..end]
+    pass.cursor = end
+    if pass.phase == TENSION_SWEEP {
+        if pass.round >= 10 { return 0 }
+        let state = tension_sweep(rest, start, seam, batch, locked, limit, mut trial)
+        if state == 0 { return 0 }
+        if state == 2 { pass.changed = 1 }
+        if end < faces.len() { return 3 }
+        pass.cursor = 0
+        pass.round += 1
+        if pass.changed == 0 || pass.round == 10 {
+            pass.phase = TENSION_STITCH
+            pass.round = 0
+        }
+        pass.changed = 0
+        return 3
+    }
+    if pass.phase != TENSION_SCORE { return 0 }
+    let gain = [pass.gain]
+    let state = tension_score(rest, start, seam, batch, trial, mut locked, mut gain)
+    if state == 0 { return 0 }
+    if state == 2 { pass.blocked = 1 }
+    pass.gain = gain[0]
+    if end < faces.len() { return 3 }
+    if pass.blocked == 0 { return if pass.gain > 0.0 { 2 } else { 1 } }
+    pass.round += 1
+    if pass.round == 12 { return 1 }
+    pass.phase = TENSION_STITCH
+    pass.cursor = 0
+    3
+}
+
+/// Existing intersections are compared separately for each obstacle.
+/// Only newly intersecting triangles freeze their entire stitches.
+priv fn tension_contacts(
+    seam: [u64], faces: [Triangle], existing: [u8], crossings: [u32],
+    mut locked: [u8], mut pass: TensionPass,
+) -> u32 {
+    if pass.phase != TENSION_CONTACTS ||
+        existing.len() != faces.len() || locked.len() != seam.len() { return 0 }
+    for id in crossings {
+        let i = id.to_u64()
+        if i >= faces.len() { return 0 }
+        if existing[i] > 1 { return 0 }
+        if existing[i] != 0 { continue }
+        let .Some(ids) = tension_ids(faces[i], seam) else { return 0 }
+        for v in ids { locked[seam[v]] = 1 }
+        pass.blocked = 1
+    }
+    1
+}

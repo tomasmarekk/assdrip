@@ -1,0 +1,417 @@
+namespace ad_core
+
+// Each sample references dense lattice site IDs shared across seams.
+// No array reference is retained between iterations.
+@repr(C)
+pub struct ContourSample {
+    pub index: u64
+    pub strength: f64
+    pub nodes: [LatticeNode; 8]
+}
+
+@repr(C) @derive(Copy)
+pub struct Clearance {
+    pub normal: Position
+    pub gap: f64
+}
+
+priv fn ease_curve(x: f64) -> f64 {
+    let k = x.max(0.0).min(1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+priv fn divide_field(p: Position, w: f64) -> Position {
+    point3(p.x / w, p.y / w, p.z / w)
+}
+
+priv fn scatter_sample(s: ContourSample, d: Position, mut field: [Position]) -> bool {
+    for node in s.nodes {
+        if node.id >= field.len() { return false }
+        field[node.id] = add3(field[node.id], scale3(d, node.weight))
+    }
+    true
+}
+
+priv fn outer_direction(p: Position, h: SurfaceHit) -> Clearance {
+    let delta = sub3(p, h.point)
+    let dir = h.normal
+    if unit3(delta) is .Some(d) { dir = d }
+    let hit = support_at(p, h)
+    if hit.state == 1 && hit.gap < 0.0 {
+        return Clearance { normal: scale3(dir, -1.0), gap: -h.distance }
+    }
+    Clearance { normal: dir, gap: h.distance }
+}
+
+/// The closest body surface prevents clipping. A filtered torso, when
+/// supplied, controls the attraction without pulling fabric towards a hand.
+priv fn contour_attract(
+    samples: [ContourSample], points: [Position], contacts: [SurfaceHit], torso: [SurfaceHit],
+    height: f64, desired: f64, pull: f64, mut limits: [Clearance], mut field: [Position],
+) -> u32 {
+    let n = samples.len()
+    if points.len() != n || contacts.len() != n || (torso.len() != 0 && torso.len() != n) ||
+        limits.len() != n || !(height > 0.0) || !desired.is_finite() || !pull.is_finite() { return 0 }
+    for i in 0..n {
+        let support = outer_direction(points[i], contacts[i])
+        limits[i] = Clearance { normal: support.normal, gap: (desired - support.gap).min(0.025) }
+        let target = if torso.len() == 0 { support } else { outer_direction(points[i], torso[i]) }
+        let fade = if torso.len() == 0 { ease_curve((height * 0.085 - target.gap) / (height * 0.04)) } else { 1.0 }
+        let amount = (target.gap - desired).max(-0.005).min(0.035)
+        let d = scale3(scale3(scale3(target.normal, -amount), samples[i].strength), 0.52)
+        if !scatter_sample(samples[i], scale3(scale3(d, pull), fade), mut field) { return 0 }
+    }
+    1
+}
+
+/// Project clearance onto the same nodes as the attraction. Full garments
+/// receive three diffusion passes before moving any source vertex.
+priv fn contour_solve(
+    samples: [ContourSample], limits: [Clearance], weights: [f64], scale: f64,
+    mut field: [Position], mut scratch: [Position], mut points: [Position],
+) -> u32 {
+    if limits.len() != samples.len() || weights.len() != field.len() ||
+        (scratch.len() != 0 && scratch.len() != field.len()) || !(scale > 0.0) { return 0 }
+    for i in 0..field.len() { field[i] = divide_field(field[i], weights[i].max(0.001)) }
+    for _ in 0..2 {
+        for i in 0..samples.len() {
+            let .Some(delta) = lattice_value(samples[i].nodes, field) else { return 0 }
+            let need = limits[i].gap - dot3(delta, limits[i].normal)
+            if need > 0.0 {
+                let sq = 0.0f64
+                for node in samples[i].nodes { sq += node.weight * node.weight }
+                if !(sq > 0.0) || !scatter_sample(samples[i], scale3(limits[i].normal, need / sq), mut field) {
+                    return 0
+                }
+            }
+        }
+    }
+    if scratch.len() != 0 {
+        for _ in 0..3 {
+            for p in mut scratch { p = panel_zero() }
+            for s in samples {
+                let .Some(change) = lattice_value(s.nodes, field) else { return 0 }
+                if !scatter_sample(s, change, mut scratch) { return 0 }
+            }
+            for i in 0..field.len() {
+                field[i] = panel_mix(field[i], divide_field(scratch[i], weights[i].max(0.001)), 0.8)
+            }
+        }
+        for d in mut field { d = panel_clamp(d, 0.0, scale * 0.36) }
+    }
+    for s in samples {
+        if s.index >= points.len() { return 0 }
+        let .Some(d) = lattice_value(s.nodes, field) else { return 0 }
+        let next = add3(points[s.index], scale3(d, s.strength))
+        if !finite3(next) { return 0 }
+        points[s.index] = next
+    }
+    for p in field {
+        if panel_sq(p) >= 0.0001 * 0.0001 { return 1 }
+    }
+    2
+}
+
+@repr(C) @derive(Copy)
+pub struct ContourPlan {
+    pub floor: f64 = 0.0
+    pub height: f64 = 0.0
+    pub center: f64 = 0.0
+    pub pitch: f64 = 0.0
+    pub desired: f64 = 0.0
+    pub pull: f64 = 0.0
+    pub pass: u32 = 0
+    pub count: u8 = 0
+    pub placed: u8 = 0
+    pub torso: u8 = 0
+}
+
+/// Determine body proportions before requesting either BVH. As in the
+/// source min/max scan, an unordered component never replaces an extremum.
+@export("ad_contour_plan")
+pub fn contour_plan(
+    body: [Position], gap: f64, pull: f64, placed: u8, upper: u8, torso: u8, mut plan: ContourPlan,
+) -> u32 {
+    if placed > 1 || upper > 1 || torso > 1 || placed + upper > 1 { return 0 }
+    let floor = std.f64.INFINITY
+    let top = -floor
+    let left = floor
+    let right = top
+    for p in body {
+        if p.y < floor { floor = p.y }
+        if p.y > top { top = p.y }
+        if p.x < left { left = p.x }
+        if p.x > right { right = p.x }
+    }
+    let h = top - floor
+    if !h.is_finite() || h < 1e-8 { return 0 }
+    let minimum = if torso == 1 { 0.0033 } else { 0.0045 }
+    plan = ContourPlan {
+        floor, height: h, center: (left + right) * 0.5,
+        pitch: h * if placed == 1 && pull < 0.5 { 0.022 } else { 0.016 },
+        desired: if gap > minimum { gap } else { minimum }, pull,
+        count: if torso == 1 { 5 } else if upper == 1 { 24 } else { 13 },
+        placed, torso,
+    }
+    1
+}
+
+priv fn contour_hits_ok(hits: [SurfaceHit]) -> bool {
+    for h in hits {
+        if h.face > 0xffffffff || h.ambiguous > 1 || !finite3(h.normal) ||
+            !finite3(h.point) || !finite3(h.bary) || !h.distance.is_finite() { return false }
+    }
+    true
+}
+
+/// Complete all projections over this lattice. Only an unconstrained
+/// garment needs fresh stencils between passes. 0 invalid, 1 complete,
+/// 2 resample, 3 cancelled before the next 512 queries.
+@export("ad_contour_solve")
+pub fn fit_contour(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    mask: [u8], selected: [u64], trunk: [BvhNode], samples: [ContourSample], weights: [f64],
+    mut limits: [Clearance], mut field: [Position], mut scratch: [Position],
+    mut points: [Position], mut plan: ContourPlan, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    contour_pass(body, faces, flags, order, nodes, mask, selected, trunk, samples, weights,
+        mut limits, mut field, mut scratch, mut points, mut plan) { _ => stopped(stop) }
+}
+
+priv fn contour_pass(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    mask: [u8], selected: [u64], trunk: [BvhNode], samples: [ContourSample], weights: [f64],
+    mut limits: [Clearance], mut field: [Position], mut scratch: [Position],
+    mut points: [Position], mut plan: ContourPlan, cancelled: u64 -> bool,
+) -> u32 {
+    let n = samples.len()
+    let torso = plan.torso == 1
+    if cancelled(0) { return 3 }
+    if plan.torso > 1 || plan.placed > 1 || n == 0 || plan.pass >= plan.count.to_u32() ||
+        plan.count > 24 || n != limits.len() || field.len() != weights.len() ||
+        scratch.len() != (if torso { 0u64 } else { field.len() }) ||
+        (!torso && (mask.len() != 0 || selected.len() != 0 || trunk.len() != 0)) { return 0 }
+    let probes = [panel_zero(); 16]
+    let hits = selection_hits()
+    let targets = selection_hits()
+    loop {
+        for v in mut field { v = panel_zero() }
+        let start = 0u64
+        while start < n {
+            if start != 0 && start % 512 == 0 && cancelled(start) { return 3 }
+            let size = std.num.min(hits.len(), n - start)
+            let batch = samples[start..start + size]
+            for j in 0..size {
+                let at = batch[j].index
+                if at >= points.len() { return 0 }
+                probes[j] = points[at]
+            }
+            let q = probes[..size]
+            if query_surface(body, faces, flags, order, nodes, q, 1, mut hits[..size]) != 1 ||
+                !contour_hits_ok(hits[..size]) { return 0 }
+            if torso && (query_surface(body, faces, mask, selected, trunk, q, 1, mut targets[..size]) != 1 ||
+                !contour_hits_ok(targets[..size])) { return 0 }
+            let extra = if torso { size } else { 0u64 }
+            if contour_attract(batch, q, hits[..size], targets[..extra], plan.height,
+                plan.desired, plan.pull, mut limits[start..start + size], mut field) != 1 { return 0 }
+            start += size
+        }
+        let result = contour_solve(samples, limits, weights, plan.pitch, mut field, mut scratch, mut points)
+        if result == 0 { return 0 }
+        plan.pass += 1
+        if plan.pass == plan.count.to_u32() || (plan.pass >= 13 && result == 2) { return 1 }
+        if !torso && plan.placed == 0 { return 2 }
+        if cancelled(0) { return 3 }
+    }
+}
+
+// Only the target depends on the evolving surface. Keep the original step
+// alongside it so parallel workers can borrow disjoint contiguous batches.
+@repr(C) @derive(Copy)
+pub struct SlideStep {
+    pub delta: Position
+    pub correction: Position
+}
+
+// Use one distance limit for the full garment so the seams advance together.
+// Always derive the deltas from the initial pose, before any projection.
+priv fn slide_steps(global: Placement, points: [Position], mut steps: [SlideStep]) -> u32 needs { DressMath } {
+    if points.len() != steps.len() { return 0 }
+    let axes = placement_axes(global)
+    let shift = placement_shift(global)
+    let longest = 0.0f64
+    for i in 0..points.len() {
+        let p = points[i]
+        let delta = sub3(add3(columns3(axes, p), shift), p)
+        let sq = dot3(delta, delta)
+        if !sq.is_finite() { return 0 }
+        longest = longest.max(sq)
+        steps[i].delta = delta
+    }
+    let count = (longest.sqrt() / 0.009).ceil().clamp(1.0, 12.0)
+    if count > 1.0 {
+        for s in mut steps { s.delta = divide_field(s.delta, count) }
+    }
+    count.to_u32()
+}
+
+// Fully attached within 21 mm, independent beyond 64 mm. Clearance changes
+// and tangential movement always refer to the untransformed registration.
+priv fn slide_pull(gap: f64) -> f64 { ease_curve((0.064 - gap) / 0.043) }
+
+/// Query the original surface to bind an anchor, or the advanced point
+/// to calculate a correction against that anchor. Batches are independent.
+@export("ad_slide_targets")
+pub fn slide_targets(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], first: u64, anchors: [Clearance], mut bind: [Clearance], mut steps: [SlideStep],
+) -> u32 {
+    let binding = anchors.len() == 0
+    let count = if binding { bind.len() } else { steps.len() }
+    if count > 128 || first > points.len() || count > points.len() - first ||
+        (binding && steps.len() != 0) ||
+        (!binding && (bind.len() != 0 || anchors.len() != points.len())) { return 0 }
+    let z = panel_zero()
+    let hits = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for i in 0..count {
+        let pull = 1.0f64
+        let q = points[first + i]
+        if !binding {
+            pull = slide_pull(anchors[first + i].gap)
+            if pull <= 0.0 {
+                steps[i].correction = z
+                continue
+            }
+            q = add3(q, steps[i].delta)
+        }
+        if query_surface(skin, faces, flags, order, nodes, [q], 1, mut hits) != 1 { return 0 }
+        let h = hits[0]
+        if binding {
+            if h.face >= faces.len() || !contour_hits_ok(hits) { return 0 }
+            bind[i] = Clearance { normal: h.normal, gap: h.distance }
+            continue
+        }
+        let anchor = anchors[first + i]
+        let step = steps[i].delta
+        let v = sub3(q, h.point)
+        let n = h.normal
+        if unit3(v) is .Some(dir) { n = dir }
+        if dot3(n, h.normal) < 0.0 { n = scale3(n, -1.0) }
+        let around = ease_curve((dot3(anchor.normal, n) - 0.25) / 0.65)
+        let lift = scale3(n, (anchor.gap - dot3(n, v)).max(-0.012).min(0.014))
+        let moved = panel_mix(step, scale3(add3(step, lift), around), pull)
+        steps[i].correction = sub3(moved, step)
+    }
+    1
+}
+
+/// Surface-relative motion with ordered projection over the same weighted
+/// lattice for clearance and placement. Return 0 on failure, 1 when complete,
+/// or the remaining number of parallel target passes plus one.
+@export("ad_slide_move")
+pub fn slide_move(
+    samples: [ContourSample], weights: [f64], anchors: [Clearance], distance: f64,
+    placement: [Placement], remaining: u32, mut steps: [SlideStep],
+    mut field: [Position], mut points: [Position],
+) -> u32 {
+    let n = points.len()
+    let moving = placement.len() == 1
+    if n != samples.len() || weights.len() != field.len() || n != anchors.len() ||
+        !distance.is_finite() || remaining > 12 || placement.len() > 1 ||
+        (moving && (steps.len() != n || distance != 0.0)) ||
+        (!moving && (steps.len() != 0 || remaining != 0)) { return 0 }
+    if moving && remaining == 0 {
+        let count = provide { DressMath } { slide_steps(placement[0], points, mut steps) }
+        if count == 0 { return 0 }
+        return count + 1
+    }
+    slide_project(samples, weights, anchors, distance, remaining, steps, mut field, mut points)
+}
+
+priv fn slide_project(
+    samples: [ContourSample], weights: [f64], anchors: [Clearance], distance: f64,
+    remaining: u32, steps: [SlideStep], mut field: [Position], mut points: [Position],
+) -> u32 {
+    let n = points.len()
+    let moving = remaining != 0
+    for d in mut field { d = panel_zero() }
+    for i in 0..n {
+        if samples[i].index != i { return 0 }
+        let d = if moving {
+            steps[i].correction
+        } else {
+            let anchor = anchors[i]
+            let amount = distance.max(-(anchor.gap - 0.0005).max(0.0))
+            scale3(anchor.normal, amount * slide_pull(anchor.gap))
+        }
+        if !scatter_sample(samples[i], d, mut field) { return 0 }
+    }
+    for i in 0..field.len() { field[i] = divide_field(field[i], weights[i].max(1e-6)) }
+    for i in 0..n {
+        let .Some(delta) = lattice_value(samples[i].nodes, field) else { return 0 }
+        let p = add3(points[i], if moving { add3(steps[i].delta, delta) } else { delta })
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    if moving && remaining == 1 {
+        // Span protection reuses this field immediately after placement.
+        for d in mut field { d = panel_zero() }
+    }
+    if moving { remaining } else { 1 }
+}
+
+// Pose distances include twists but exclude common root travel.
+priv fn pose_score(a: [f64], b: [f64]) -> f64 {
+    let root = [0.0f64; 4]
+    for i in 0..4u64 { root[i] = a[12 + i] - b[12 + i] }
+    let distance = 0.0f64
+    for j in 0..a.len() / 16 {
+        let axes = 0.0f64
+        let travel = 0.0f64
+        for col in 0..4u64 {
+            let at = j * 16 + col * 4
+            let sum = 0.0f64
+            for k in 0..4u64 {
+                let d = a[at + k] - b[at + k]
+                if col == 3 { d -= root[k] }
+                sum += d * d
+            }
+            if col == 3 { travel = sum } else { axes += sum }
+        }
+        distance += travel + (0.05 * 0.05) * axes
+    }
+    distance
+}
+
+/// Greedy farthest-pose sampling, keeping the earliest index on ties.
+@export("ad_contour_poses")
+pub fn contour_poses(globals: [f64], bones: u64, mut output: [u64]) -> u32 {
+    if bones == 0 || bones > 65535 || globals.len() % (16 * bones) != 0 { return 0 }
+    let stride = 16 * bones
+    let frames = globals.len() / stride
+    let count = std.num.min(frames, 256)
+    if count == 0 || output.len() == 0 { return 1 }
+    let denom = std.num.max(1u64, count - 1)
+    let distances = [std.f64.INFINITY; 256]
+    let next: u64 = 0
+    let size: u32 = 1
+    for i in 0..std.num.min(count, output.len()) {
+        let frame = next * (frames - 1) / denom
+        output[i] = frame
+        size += 1
+        let reference = globals[frame * stride..frame * stride + stride]
+        let largest = 0.0f64
+        for j in 0..count {
+            let base = (j * (frames - 1) / denom) * stride
+            let score = pose_score(globals[base..base + stride], reference)
+            if !score.is_finite() { return 0 }
+            distances[j] = distances[j].min(score)
+            if distances[j] > largest {
+                largest = distances[j]
+                next = j
+            }
+        }
+        if largest < 1e-10 { break }
+    }
+    size
+}

@@ -1,0 +1,204 @@
+namespace ad_core
+
+// All three axes use the scale of this hand. A missing landmark only
+// disqualifies a proposal that actually needs the corresponding side.
+@repr(C)
+pub struct PalmRoom {
+    pub frame: [Position; 3]
+    pub root: Position
+    pub arm: Position
+    pub middle: Position
+    pub length: f64
+}
+
+priv fn room_pad(q: Position, middle: Position) -> Position {
+    let t = -q.y
+    let arch = middle.z * 0.62 * (1.0 - glove_ease((t - 0.65) / 0.41))
+    point3(0.0, -0.032 * glove_ease((t - 0.51) / 0.62),
+        0.12 * glove_ease((t - 0.31) / 0.42) * (q.z - arch))
+}
+
+priv fn room_shell(q: Position, hand: PalmRoom) -> Position {
+    let arm = scale3(hand.arm, (q.y / hand.arm.y).clamp(0.0, 1.0))
+    let palm = scale3(hand.middle, (q.y / hand.middle.y).clamp(0.0, 1.0))
+    let z = q.z - arm.z - palm.z * 0.65 * (1.0 - glove_ease((-q.y - 0.7) / 0.38))
+    let grip = glove_ease((-q.y - 0.38) / 0.4)
+    let wrist = glove_ease((q.y + 0.12) / 0.37)
+    let ease = 1.0 - glove_ease((q.y - 0.35) / 0.62)
+    scale3(point3((q.x - arm.x) * (0.07 + 0.05 * wrist), -0.02 * grip, z * (0.2 - 0.08 * wrist)), ease)
+}
+
+priv fn palm_room(p: Position, hand: PalmRoom, spread: bool) -> Position {
+    let q = layer_div(columns3(foot_transpose(hand.frame), sub3(p, hand.root)), hand.length)
+    let shift = if spread { room_pad(q, hand.middle) } else { room_shell(q, hand) }
+    add3(p, scale3(columns3(hand.frame, glove_clamp(shift, 0.06)), hand.length))
+}
+
+/// Spread fingers already follow their individual joint chains. Limit the
+/// padding to depth and distal reach. A continuous shell also needs room
+/// over the knuckles and the forearm. The cuff must stay fixed.
+@export("ad_glove_room")
+pub fn glove_room(
+    palms: [PalmRoom], sides: [u8], points: [Position], faces: [Triangle], spread: u32,
+    cursor: u64, mut trial: [Position],
+) -> u32 {
+    if spread > 1 || palms.len() != 2 || sides.len() != points.len() || trial.len() != points.len() { return 0 }
+    if spread == 0 && faces.len() != 0 { return 0 }
+    let count = points.len() + faces.len()
+    if cursor > count { return 0 }
+    let end = std.num.min(cursor + 2048, count)
+    for i in cursor..end {
+        // The strain check follows the last point so both endpoints are ready.
+        if i >= points.len() {
+            let f = faces[i - points.len()]
+            let ids = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+            for k in 0..3 {
+                let u = ids[k]
+                let v = ids[(k + 1) % 3]
+                if u >= points.len() || v >= points.len() { return 0 }
+                let prev = sub3(points[v], points[u])
+                let diff = sub3(sub3(trial[v], trial[u]), prev)
+                if dot3(diff, diff) > dot3(prev, prev) * (0.32 * 0.32) { return 2 }
+            }
+            continue
+        }
+        let side = sides[i].to_u64()
+        if side > 1 { return 0 }
+        if palms[side].length == 0.0 { return 2 }
+        if palms[side].length < 0.0 || !palms[side].length.is_finite() ||
+            palms[side].arm.y <= 0.5 || palms[side].middle.y >= -0.10 { return 0 }
+        let q = palm_room(points[i], palms[side], spread == 1)
+        if !finite3(q) { return 0 }
+        trial[i] = q
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct RoomPass {
+    pub step: u64
+    pub cursor: u64
+    pub gain: f64
+    pub count: u64
+    pub right: u64
+    pub left: u64
+    pub scales: [f64; 2]
+}
+
+// Use the current fit's seam parents even for the source measurements.
+// Keep all usable edges for projection. Only the hand-specific scale
+// estimates are sampled, by original face index across batch boundaries.
+priv fn room_material(
+    source: [Position], faces: [Triangle], sides: [u8], seams: [u64], trial: [Position],
+    mut edges: [GloveEdge], mut ratios: [f64], mut pass: RoomPass,
+) -> u32 {
+    if faces.len() > 0xffffffff || pass.cursor > faces.len() || pass.count > pass.cursor * 3 ||
+        pass.right > pass.count || pass.left > pass.count - pass.right ||
+        pass.right > ratios.len() || pass.left > ratios.len() - pass.right { return 0 }
+    let stride = std.num.max(1u64, (faces.len() + 8191) / 8192)
+    let end = std.num.min(pass.cursor + 4096, faces.len())
+    let tail = ratios.len() - pass.left
+    for i in pass.cursor..end {
+        let f = faces[i]
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= seams.len() || b >= seams.len() || c >= seams.len() { return 0 }
+        let ids = [seams[a], seams[b], seams[c], seams[a]]
+        for k in 0..3u64 {
+            let u = ids[k]
+            let v = ids[k + 1]
+            if u >= source.len() || v >= source.len() || sides[u] > 1 { return 0 }
+            let rest = glove_length(source[u], source[v])
+            let now = glove_length(trial[u], trial[v])
+            if rest < 1e-12 || now < 1e-8 { continue }
+            if i % stride == 0 {
+                if pass.right >= tail { return 0 }
+                if sides[u] == 0 {
+                    ratios[pass.right] = now / rest
+                    pass.right += 1
+                } else {
+                    tail -= 1
+                    ratios[tail] = now / rest
+                }
+            }
+            if pass.count >= edges.len() { return 0 }
+            edges[pass.count] = GloveEdge { a: u, b: v, rest }
+            pass.count += 1
+        }
+    }
+    pass.left = ratios.len() - tail
+    pass.cursor = end
+    if end < faces.len() { return 2 }
+    // One measurement is not a usable scale. An isolated point still
+    // needs support from its own hand, even if the other hand is fitted.
+    if pass.right < 2 || pass.left < 2 {
+        for side in sides {
+            if side > 1 { return 0 }
+            if (side == 0 && pass.right < 2) || (side == 1 && pass.left < 2) { return 4 }
+        }
+    }
+    pass.scales[0] = panel_scale(mut ratios[..pass.right])
+    pass.scales[1] = panel_scale(mut ratios[tail..])
+    pass.step = 1
+    pass.cursor = 0
+    3
+}
+
+// Return 3 for the host's unstable sort, 4 to discard an unsupported fit,
+// 2 to resume, 1 for completion and 0 for invalid data. After twelve ordered
+// sweeps bound the strain on every edge, then absolute motion, then weld.
+@export("ad_glove_restore")
+pub fn glove_restore(
+    source: [Position], faces: [Triangle], current: [Position], sides: [u8], seams: [u64],
+    mut trial: [Position], mut edges: [GloveEdge], mut ratios: [f64], mut pass: RoomPass,
+) -> u32 {
+    let n = current.len()
+    if source.len() != n || trial.len() != n || sides.len() != n || seams.len() != n ||
+        pass.count > edges.len() || pass.step > 15 ||
+        !pass.gain.is_finite() || pass.gain < 0.0 || pass.gain > 1.0 { return 0 }
+    if pass.step == 0 {
+        return room_material(source, faces, sides, seams, trial, mut edges, mut ratios, mut pass)
+    }
+    let count = if pass.step <= 13 { pass.count } else { n }
+    if pass.cursor > count { return 0 }
+    let end = std.num.min(pass.cursor + 8192, count)
+    if pass.step <= 13 {
+        for i in pass.cursor..end {
+            let e = edges[i]
+            if e.a >= n || e.b >= n || sides[e.a] > 1 { return 0 }
+            let prev = sub3(current[e.b], current[e.a])
+            let d = sub3(trial[e.b], trial[e.a])
+            if pass.step == 13 {
+                pass.gain = pass.gain.min(panel_norm(prev) * 0.32 / panel_norm(sub3(d, prev)).max(1e-14))
+                continue
+            }
+            let length = e.rest * pass.scales[sides[e.a].to_u64()]
+            if !length.is_finite() || length <= 0.0 { return 0 }
+            let m = panel_norm(d)
+            if m < 1e-12 { continue }
+            let target = m.clamp(length * 0.68, length * 1.40)
+            let goal = add3(prev, glove_clamp(sub3(scale3(d, target / m), prev), panel_norm(prev) * 0.16))
+            let correction = scale3(sub3(d, goal), 0.5)
+            trial[e.a] = add3(trial[e.a], correction)
+            trial[e.b] = sub3(trial[e.b], correction)
+        }
+    } else if pass.step == 14 {
+        for i in pass.cursor..end {
+            pass.gain = pass.gain.min(0.012 / panel_norm(sub3(current[i], trial[i])).max(1e-14))
+        }
+    } else {
+        for i in pass.cursor..end {
+            let j = seams[i]
+            if j > i || seams[j] != j { return 0 }
+            trial[i] = if i == j { panel_mix(current[i], trial[i], pass.gain) } else { trial[j] }
+            if !finite3(trial[i]) { return 0 }
+        }
+    }
+    pass.cursor = end
+    if end == count {
+        pass.step += 1
+        pass.cursor = 0
+    }
+    if pass.step == 16 { 1 } else { 2 }
+}

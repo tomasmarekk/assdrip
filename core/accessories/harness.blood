@@ -1,0 +1,272 @@
+namespace ad_core
+
+// Search all four source directions in one pass. Each panel lies below the
+// upper shoulder loops. Preserve the first direction for identical scores.
+priv fn pack_panels(points: [Position], mid: Position, extent: Position, mut planes: [f64]) -> u32 {
+    if !finite3(mid) || !finite3(extent) || extent.y < 1e-8 ||
+        planes.len() != 4 || points.len() > 2048 { return 0 }
+    for p in points {
+        if !finite3(p) { return 0 }
+        let q = sub3(p, mid)
+        let y = q.y / extent.y
+        if y >= -0.27 && y < 0.1 {
+            if q.x.abs() < 0.1 * extent.y {
+                planes[0] = planes[0].max(q.z)
+                planes[2] = planes[2].max(-q.z)
+            }
+            if q.z.abs() < 0.1 * extent.y {
+                planes[1] = planes[1].max(-q.x)
+                planes[3] = planes[3].max(q.x)
+            }
+        }
+    }
+    let choice: u32 = 0
+    let best = std.f64.NEG_INFINITY
+    for i in 0..4u64 {
+        let span = if i % 2 == 0 { extent.z } else { extent.x }
+        let gap = if planes[i].is_finite() { span * 0.5 - planes[i] } else { 0.0 }
+        let score = gap / span.max(1e-8)
+        if score > best {
+            best = score
+            choice = i.to_u32()
+        }
+    }
+    choice + 1
+}
+
+@repr(C)
+pub struct PackFrame {
+    pub turn: PatternBasis
+    pub mid: Position
+    pub offset: Position
+    pub origin: Position
+    pub height: f64
+    pub depth: f64
+    pub scale: f64
+    pub mode: u64
+}
+
+priv const PACK_RIGID: u64 = 1
+priv const PACK_EXPAND: u64 = 2
+priv const PACK_FOLDED: u64 = 3
+
+priv fn pack_frame(
+    body: [Position], neck: Position, spine: Position, height: f64, mid: Position, extent: Position,
+    planes: [f64], turn: u32, keep: u32, automatic: u32, mut frame: PackFrame,
+) -> u32 needs { DressMath } {
+    if !finite3(neck) || !finite3(spine) || !finite3(mid) || !finite3(extent) ||
+        !height.is_finite() || height < 0.1 || extent.y < 1e-8 ||
+        turn > 3 || keep > 1 || automatic > 1 || planes.len() != 4 { return 0 }
+    let span = if turn % 2 == 0 { extent.z } else { extent.x }
+    let p = planes[turn.to_u64()]
+    let plane = if p.is_finite() { p } else { span * 0.5 }
+    let depth = (span * 0.5 - plane) / extent.y
+    let back = std.f64.INFINITY
+    let shoulder = std.f64.NEG_INFINITY
+    for v in body {
+        if !finite3(v) { return 0 }
+        let q = divide3(sub3(v, neck), height)
+        if q.x.abs() < 0.074 && q.y >= -0.165 && q.y < 0.0 { back = back.min(v.z) }
+        if q.x.abs() >= 0.05 && q.x.abs() < 0.075 && q.y < 0.02 { shoulder = shoulder.max(v.y) }
+    }
+    if !back.is_finite() { back = spine.z - 0.05 * height }
+    if !shoulder.is_finite() { shoulder = neck.y }
+    let scale = if keep == 1 { extent.y } else { height * 0.292 }
+    let folded = depth < 0.265
+    let columns = foot_yaw(turn.to_f64() * 1.5707963267948966)
+    frame.turn = PatternBasis { x: columns[0], y: columns[1], z: columns[2] }
+    frame.mid = mid
+    frame.offset = point3(0.0, -extent.y * 0.5, plane)
+    frame.origin = point3(spine.x, shoulder - scale + (if folded { 0.005 } else { 0.041 }) * scale,
+        back - height * 0.008)
+    frame.scale = scale
+    frame.height = extent.y
+    frame.depth = depth
+    frame.mode = PACK_RIGID
+    if keep == 0 && automatic == 1 && depth > 0.04 {
+        frame.mode = if folded { PACK_FOLDED } else { PACK_EXPAND }
+    }
+    1
+}
+
+priv fn pack_local(frame: PackFrame, p: Position) -> Position {
+    divide3(sub3(pattern_rotate(frame.turn, sub3(p, frame.mid)), frame.offset), frame.height)
+}
+
+@repr(C) @derive(Copy)
+pub struct StrapSpan {
+    pub lo: Position
+    pub hi: Position
+}
+
+priv fn strap_eligible(s: StrapSpan) -> bool {
+    let size = sub3(s.hi, s.lo)
+    s.lo.x * s.hi.x > 0.0 && size.y > 0.54 && size.x < 0.44 && size.z > 0.14 &&
+        s.hi.z > 0.075 && s.lo.y < 0.24 && s.hi.y > 0.65
+}
+
+// Only long, narrow islands running from the shoulder to the lower
+// attachment can bend. Merge both sides of each UV seam before bending.
+priv fn pack_loops(
+    frame: PackFrame, ids: [u64], mut spans: [StrapSpan], mut sides: [StrapSpan],
+    mut points: [Position], first: u64,
+) -> u64 {
+    let end = strap_end(first, points.len())
+    for i in first..end {
+        let id = ids[i]
+        if id >= spans.len() { return 0 }
+        let p = pack_local(frame, points[i])
+        if !finite3(p) { return 0 }
+        points[i] = p
+        spans[id].lo = low3(spans[id].lo, p)
+        spans[id].hi = high3(spans[id].hi, p)
+    }
+    if end == points.len() {
+        for s in spans {
+            if !strap_eligible(s) { continue }
+            let side = if s.lo.x > 0.0 { 1u64 } else { 0u64 }
+            sides[side].lo = low3(sides[side].lo, s.lo)
+            sides[side].hi = high3(sides[side].hi, s.hi)
+        }
+    }
+    end
+}
+
+priv fn strap_offset(t: f64, values: [f64; 6]) -> f64 {
+    let knots = [0.0f64, 0.17, 0.39, 0.54, 0.77, 1.0]
+    let i: u64 = 1
+    while i < 5 && knots[i] < t { i += 1 }
+    let s = (t - knots[i - 1]) / (knots[i] - knots[i - 1])
+    values[i - 1] * (1.0 - s) + values[i] * s
+}
+
+// Displacement follows progress along the loop even where a folded scan
+// has unreliable local normals. Leave the two attachment points in place.
+priv fn open_strap(p: Position, lo: Position, hi: Position) -> Position {
+    let gap = (hi.y - lo.y).max(0.001)
+    let t = ((hi.y - p.y) / gap).clamp(0.0, 1.0)
+    let leg = hood_smooth((t - 0.72) / 0.18)
+    let back = hood_smooth((hi.z - p.z) / (0.8 * (hi.z - lo.z)))
+    let corner = hood_smooth((p.x.abs() - 0.215) / 0.15)
+    let free = 1.0 - leg * (1.0 - (1.0 - back) * (1.0 - 0.68 * corner))
+    point3(p.x + p.x.signum() * free * strap_offset(t, [0.0, 0.03, 0.052, 0.042, 0.04, 0.052]),
+        p.y + free * strap_offset(t, [0.0, 0.346, 0.393, 0.4, 0.387, 0.368]),
+        p.z + free * strap_offset(t, [0.0, 0.129, 0.28, 0.35, 0.335, 0.25]))
+}
+
+// Folded straps first collect the entire island map, then fit each
+// point against both completed sides. A page never straddles the seam
+// between these passes, preserving cancellation before the first bend.
+priv fn pack_apply(
+    frame: PackFrame, ids: [u64], mut spans: [StrapSpan], mut sides: [StrapSpan],
+    mut points: [Position], first: u64,
+) -> u64 {
+    let n = points.len()
+    if frame.mode < PACK_RIGID || frame.mode > PACK_FOLDED || !(frame.height > 0.0) ||
+        !(frame.scale > 0.0) || n > std.u64.MAX / 2 { return 0 }
+    let start = first
+    if frame.mode == PACK_FOLDED {
+        if ids.len() != n || spans.len() != n || sides.len() != 2 { return 0 }
+        if first < n {
+            return pack_loops(frame, ids, mut spans, mut sides, mut points, first)
+        }
+        start -= n
+    }
+    if start >= n { return 0 }
+    let end = strap_end(start, n)
+    for i in start..end {
+        let p = points[i]
+        if frame.mode == PACK_FOLDED {
+            let id = ids[i]
+            if id >= spans.len() { return 0 }
+            if strap_eligible(spans[id]) {
+                let s = sides[if p.x > 0.0 { 1u64 } else { 0u64 }]
+                if !finite3(s.lo) || !finite3(s.hi) || s.hi.z <= s.lo.z { return 0 }
+                p = open_strap(p, s.lo, s.hi)
+            }
+        } else {
+            p = pack_local(frame, p)
+            if frame.mode == PACK_EXPAND {
+                let front = hood_smooth(p.z / (frame.depth * 0.72))
+                let side = (1.0 - ((p.z - 0.18) / 0.24).abs()).max(0.0)
+                let under_arm = (1.0 - ((p.y - 0.35) / 0.145).abs()).max(0.0)
+                let chest = (1.0 - ((p.y - 0.56) / 0.28).abs()).max(0.0)
+                p.x += p.x.signum() * side * (0.024 + 0.097 * under_arm)
+                p.z += front * (0.064 + 0.054 * chest)
+            }
+        }
+        let fitted = add3(frame.origin, scale3(p, frame.scale))
+        if !finite3(fitted) { return 0 }
+        points[i] = fitted
+    }
+    first + (end - start)
+}
+
+// The panel search precedes the requested yaw and both named joints.
+// A folded pack alone requires the caller to supply connected islands.
+priv fn measure_harness(
+    plan: AccessoryPlan, names: [u8], ends: [u32], origins: [Position],
+    body: [Position], mut points: [Position], mut frame: PackFrame, mut issue: [u8], stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    if points.len() > 5_000_000 || body.len() > 5_000_000 { return 6 }
+    let (a, b) = foot_bounds(points)
+    let (floor, top) = foot_bounds(body)
+    let height = top.y - floor.y
+    let extent = sub3(b, a)
+    if extent.y < 1e-8 || height < 0.1 { return 11 }
+    let mid = scale3(add3(a, b), 0.5)
+    let planes = [std.f64.NEG_INFINITY;4]
+    let choice = 0u32
+    let first = 0u64
+    while first < points.len() {
+        if stopped(stop) { return 12 }
+        let end = strap_end(first, points.len())
+        choice = pack_panels(points[first..end], mid, extent, mut planes)
+        if choice == 0 || choice > 4 { return 6 }
+        first = end
+    }
+    if choice == 0 { return 6 }
+    if plan.turns > 7 { return 2 }
+    let turn = accessory_turns(plan.turns, choice.to_u8() - 1)
+    let spine = prop_anchor(names, ends, origins, "spine_05")
+    if spine.id == ACCESSORY_ABSENT { return missing_landmark("spine_05", mut issue) }
+    let neck = prop_anchor(names, ends, origins, "neck_01")
+    if neck.id == ACCESSORY_ABSENT { return missing_landmark("neck_01", mut issue) }
+    let auto = if plan.turns == 0 { 1u32 } else { 0u32 }
+    let ok = pack_frame(body, neck.position, spine.position, height, mid, extent, planes,
+        turn.to_u32(), plan.keep.to_u32(), auto, mut frame)
+    if ok != 1 { return 6 }
+    if frame.mode != PACK_FOLDED {
+        let unused = [StrapSpan { lo: panel_zero(), hi: panel_zero() }]
+        let done = project_straps(frame, [], mut unused[..0], mut points, { _ => stopped(stop) })
+        if done == std.u64.MAX { return 12 }
+        if done != points.len() { return 6 }
+    }
+    1
+}
+
+// Complete both passes on the same draft. A cancellation is distinct from
+// invalid input and cannot equal a legal number of completed slots.
+@export("ad_pack_apply")
+pub fn project_harness(
+    frame: PackFrame, ids: [u64], mut spans: [StrapSpan], mut points: [Position], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    if frame.mode != PACK_FOLDED || spans.len() != points.len() || ids.len() != points.len() { return 0 }
+    project_straps(frame, ids, mut spans, mut points, { _ => stopped(stop) })
+}
+
+priv fn project_straps(
+    frame: PackFrame, ids: [u64], mut spans: [StrapSpan], mut points: [Position], cancelled: u64 -> bool,
+) -> u64 {
+    if points.len() > 5_000_000 || spans.len() > points.len() { return 0 }
+    let sides = [StrapSpan { lo: head_splat(std.f64.INFINITY), hi: head_splat(std.f64.NEG_INFINITY) };2]
+    let end = points.len() + spans.len()
+    let first = 0u64
+    while first < end {
+        if cancelled(first) { return std.u64.MAX }
+        let next = pack_apply(frame, ids, mut spans, mut sides, mut points, first)
+        if next <= first || next > end || next - first > 2048 { return 0 }
+        first = next
+    }
+    first
+}

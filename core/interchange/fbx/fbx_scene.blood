@@ -1,0 +1,162 @@
+namespace ad_core
+
+@derive(Copy)
+priv struct FbxMesh {
+    priv points: u32
+    priv faces: u32
+    priv edges: u32
+    priv uv_sets: u32
+    priv weights: u32
+}
+
+// The host supplies the original bind pair. Skin preparation fills
+// the local transform, converts the pair, and sets the cluster end.
+@repr(C)
+pub struct FbxJoint {
+    pub parent: u32
+    pub end: u32
+    pub position: [f64; 3]
+    pub degrees: [f64; 3]
+    pub scale: [f64; 3]
+    pub inverse: [f64; 16]
+    pub bind: [f64; 16]
+}
+
+@repr(C) @derive(Copy)
+pub struct FbxMaterial {
+    pub color: [f32; 3]
+    pub roughness: f32
+    pub metallic: f32
+    pub maps: u32
+}
+
+priv fn fbx_header(mut b: Fbx, bones: u32, slots: u32, maps: u32) {
+    b.meta.push_str("Kaydara FBX Binary  ")
+    b.meta.push_bytes([0u8, 26, 0])
+    b.meta.push_u32_le(7400)
+    let header = fbx_begin(mut b, "FBXHeaderExtension", 0)
+    fbx_number(mut b, "FBXHeaderVersion", 1003)
+    fbx_number(mut b, "FBXVersion", 7400)
+    fbx_label(mut b, "Creator", "AssDrip")
+    fbx_end(mut b, header)
+    let file = fbx_begin(mut b, "FileId", 1)
+    b.meta.push_byte('R')
+    b.meta.push_u32_le(16)
+    b.meta.push_bytes([0x28u8, 0xb3, 0x2a, 0xeb, 0xb6, 0x24, 0xcc, 0xc2,
+                       0xbf, 0xc8, 0xb0, 0x2a, 0xa9, 0x2b, 0xfc, 0xf1])
+    fbx_leaf(mut b, file)
+    fbx_label(mut b, "CreationTime", "1970-01-01 10:00:00:000")
+    fbx_label(mut b, "Creator", "AssDrip")
+    let global = fbx_begin(mut b, "GlobalSettings", 0)
+    fbx_number(mut b, "Version", 1000)
+    let properties = fbx_begin(mut b, "Properties70", 0)
+    let axes = ["UpAxis", "UpAxisSign", "FrontAxis", "FrontAxisSign", "CoordAxis", "CoordAxisSign",
+                "OriginalUpAxis", "OriginalUpAxisSign"]
+    let values = [2u32, 1, 1, 0xffffffff, 0, 1, 2, 1]
+    for i in 0..axes.len() {
+        let p = fbx_property(mut b, axes[i], "int", ["Integer", ""], 1)
+        fbx_int(mut b, values[i])
+        fbx_leaf(mut b, p)
+    }
+    for key in ["UnitScaleFactor", "OriginalUnitScaleFactor"] {
+        let p = fbx_property(mut b, key, "double", ["Number", ""], 1)
+        fbx_double(mut b, 1.0)
+        fbx_leaf(mut b, p)
+    }
+    fbx_end(mut b, properties)
+    fbx_end(mut b, global)
+    let docs = fbx_begin(mut b, "Documents", 0)
+    fbx_number(mut b, "Count", 1)
+    let scene = fbx_begin(mut b, "Document", 3)
+    fbx_long(mut b, 10)
+    fbx_text(mut b, "Scene")
+    fbx_text(mut b, "Scene")
+    fbx_fields(mut b, scene)
+    fbx_id(mut b, "RootNode", 0)
+    fbx_end(mut b, scene)
+    fbx_end(mut b, docs)
+    let groups = ["GlobalSettings", "Geometry", "Model", "NodeAttribute", "Deformer",
+                  "Pose", "Material", "Texture", "Video"]
+    let counts = [1u32, 1, bones + 1, bones, bones + 1, 1, slots, maps, maps]
+    let total = 0u32
+    for n in counts { total += n }
+    let definitions = fbx_begin(mut b, "Definitions", 0)
+    fbx_number(mut b, "Version", 100)
+    fbx_number(mut b, "Count", total)
+    for i in 0..groups.len() {
+        if counts[i] == 0 { continue }
+        let ty = fbx_begin(mut b, "ObjectType", 1)
+        fbx_text(mut b, groups[i])
+        fbx_fields(mut b, ty)
+        fbx_number(mut b, "Count", counts[i])
+        fbx_end(mut b, ty)
+    }
+    fbx_end(mut b, definitions)
+}
+
+priv fn fbx_model(mut b: Fbx, id: u64, name: str, kind: str) -> (FbxBlock, FbxBlock) {
+    let model = fbx_object(mut b, "Model", id, name, kind)
+    fbx_number(mut b, "Version", 232)
+    let props = fbx_begin(mut b, "Properties70", 0)
+    // Unreal's legacy importer requires an explicit default attribute.
+    let p = fbx_property(mut b, "DefaultAttributeIndex", "int", ["Integer", ""], 1)
+    fbx_int(mut b, 0)
+    fbx_leaf(mut b, p)
+    (model, props)
+}
+
+priv fn fbx_layer(mut b: Fbx, kind: str, index: u32, name: str, mapping: str, direct: bool) -> FbxBlock {
+    let h = fbx_begin(mut b, kind, 1)
+    fbx_int(mut b, index)
+    fbx_fields(mut b, h)
+    fbx_number(mut b, "Version", 101)
+    fbx_label(mut b, "Name", name)
+    fbx_label(mut b, "MappingInformationType", mapping)
+    fbx_label(mut b, "ReferenceInformationType", if direct { "Direct" } else { "IndexToDirect" })
+    h
+}
+
+priv fn fbx_geometry(mut b: Fbx, name: str, mesh: FbxMesh) {
+    let (model, props) = fbx_model(mut b, 2, name, "Mesh")
+    fbx_end(mut b, props)
+    fbx_end(mut b, model)
+    let geometry = fbx_object(mut b, "Geometry", 1, name, "Mesh")
+    fbx_number(mut b, "GeometryVersion", 124)
+    fbx_span(mut b, "Vertices", 1, 0, mesh.points * 3)
+    fbx_span(mut b, "PolygonVertexIndex", 2, 0, mesh.faces * 3)
+    fbx_span(mut b, "Edges", 3, 0, mesh.edges)
+    let smoothing = fbx_layer(mut b, "LayerElementSmoothing", 0, "", "ByEdge", true)
+    fbx_span(mut b, "Smoothing", 4, 0, mesh.edges)
+    fbx_end(mut b, smoothing)
+    let normal = fbx_layer(mut b, "LayerElementNormal", 0, "", "ByPolygonVertex", true)
+    fbx_span(mut b, "Normals", 5, 0, mesh.faces * 9)
+    fbx_end(mut b, normal)
+    let material = fbx_layer(mut b, "LayerElementMaterial", 0, "", "ByPolygon", false)
+    fbx_span(mut b, "Materials", 6, 0, mesh.faces)
+    fbx_end(mut b, material)
+    let names = ["UV0", "UV1", "UV2", "UV3"]
+    for i in 0..mesh.uv_sets {
+        let uv = fbx_layer(mut b, "LayerElementUV", i, names[i.to_u64()], "ByPolygonVertex", false)
+        fbx_span(mut b, "UV", 7 + i, 0, mesh.faces * 6)
+        fbx_span(mut b, "UVIndex", 11, 0, mesh.faces * 3)
+        fbx_end(mut b, uv)
+    }
+    let count = if mesh.uv_sets == 0 { 1u32 } else { mesh.uv_sets }
+    for i in 0..count {
+        let layer = fbx_begin(mut b, "Layer", 1)
+        fbx_int(mut b, i)
+        fbx_fields(mut b, layer)
+        fbx_number(mut b, "Version", 100)
+        for ty in ["LayerElementNormal", "LayerElementSmoothing", "LayerElementMaterial", "LayerElementUV"] {
+            if (ty == "LayerElementUV" && mesh.uv_sets == 0) || (ty != "LayerElementUV" && i != 0) {
+                continue
+            }
+            let item = fbx_begin(mut b, "LayerElement", 0)
+            fbx_label(mut b, "Type", ty)
+            fbx_number(mut b, "TypedIndex", i)
+            fbx_end(mut b, item)
+        }
+        fbx_end(mut b, layer)
+    }
+    fbx_end(mut b, geometry)
+}

@@ -1,0 +1,224 @@
+namespace ad_core
+
+// The parser validates all referenced accessors before describing a mesh.
+// Keep attribute mismatches with their primitive. They are reported later,
+// in document order, after the previous primitive's geometry was decoded.
+@repr(C) @derive(Copy)
+pub struct GltfPrimitive {
+    pub positions: u32
+    pub count: u32
+    pub colors: u32
+    pub max_uv: u32
+    pub mode: u8
+    pub rigged: u8
+    pub mismatch: u8
+    pub faces: u32
+}
+
+@repr(C)
+pub struct GltfPlan {
+    pub faces: u64
+    pub positions: u64
+    pub colors: u64
+    pub pixels: u64 = 0
+    pub zero: u64 = 0
+    pub tiny: u64 = 0
+    pub images: u16 = 0
+    pub recover: u8 = 0
+    pub variants: u8 = 0
+    pub texture_max: u32 = 0
+    pub written: u32 = 0
+    pub panels: u32 = 0
+    pub lines: u8
+    pub strips: u8
+    pub uv: u8
+    pub rigged: u8
+    pub shared: u8
+    pub dense: u8 = 0
+    pub geometry: u8 = 0
+    pub measured: u8 = 0
+}
+
+/// Visit one mesh at a time in scene traversal order. Geometry costs are
+/// per instance, but repairs count the attributes of a shared mesh once.
+/// A failed visit invalidates the plan and all its primitive outputs.
+priv fn gltf_plan(mut plan: GltfPlan, mut parts: [GltfPrimitive], repeated: u8, recover: u8) -> u32 {
+    if repeated > 1 || recover > 1 || repeated + recover > 1 ||
+        plan.faces > 8000000 || plan.positions > 8000000 || plan.colors > 0xffffffff ||
+        plan.shared > 1 || plan.lines > 1 || plan.strips > 1 || plan.uv > 1 || plan.rigged > 1 {
+        return 0
+    }
+    if repeated != 0 { plan.shared = 1 }
+    for p in mut parts {
+        if p.positions == 0 { return 2 }
+        if p.mode > 6 || p.rigged > 1 || p.mismatch > 1 { return 0 }
+        let faces = 0u32
+        if p.mode == 4 {
+            if p.count < 3 || p.count % 3 != 0 { return 3 }
+            faces = p.count / 3
+        } else if p.mode == 5 || p.mode == 6 {
+            if p.count < 3 { return 4 }
+            faces = p.count - 2
+        }
+        p.faces = faces
+        if faces == 0 {
+            plan.lines = 1
+        } else {
+            plan.faces += faces.to_u64()
+            plan.positions += p.positions.to_u64()
+            if repeated == 0 {
+                if plan.panels > 8000000 { return 0 }
+                plan.panels += 1
+                plan.colors += p.colors.to_u64()
+                if plan.colors > 0xffffffff { return 0 }
+                if p.mode != 4 { plan.strips = 1 }
+                if p.max_uv >= 4 { plan.uv = 1 }
+                if p.rigged != 0 { plan.rigged = 1 }
+            }
+        }
+        // Simplification decodes at most two million faces or points at a
+        // time. Only independent referenced panels may exceed that in total.
+        let total = std.num.max(plan.faces, plan.positions)
+        if recover != 0 && total > 2000000 { return 5 }
+        if total > 8000000 || (faces != 0 && std.num.max(faces, p.positions) > 2000000) ||
+            (total > 2000000 && plan.shared != 0) { return 6 }
+    }
+    1
+}
+
+// A fresh import may offer an original only when it needs *no* repair.
+// Reopening a chosen original bypasses repair scans unless the hard geometry
+// or texture ceiling prevents decoding it. An explicit opening cut must keep
+// the source dimensions, indexing and texture resolution.
+priv const GLTF_PREVIEW: u8 = 2
+priv const GLTF_ORIGINAL: u8 = 3
+priv const GLTF_COPY: u8 = 4
+priv const GLTF_OPENING: u8 = 5
+priv const GLTF_MEASURE: u32 = 7
+priv const GLTF_OFFER: u32 = 256
+priv const GLTF_KEEP: u32 = 1
+priv const GLTF_REDUCE: u32 = 2
+priv const GLTF_SHRINK: u32 = 4
+priv const GLTF_REPAIR: u32 = 8
+
+priv fn gltf_reason(mut text: std.bytes.Bytes, sentence: str) {
+    if text.len() != 0 { text.push_byte(' ') }
+    text.push_str(sentence)
+}
+
+priv fn gltf_offer(mut p: GltfPlan, recover: bool, repair: bool, textures: bool, mut detail: [u8]) -> u32 {
+    let text = std.bytes.Bytes.with_capacity(1024)
+    if recover {
+        gltf_reason(mut text, "The scene is empty. Load unreferenced meshes in their local coordinates.")
+    }
+    let zero = p.zero
+    let tiny = p.tiny
+    if zero > 0 {
+        gltf_reason(mut text, "Remove $zero zero-area triangles and unused points.")
+    }
+    if tiny > 0 {
+        let noun = if tiny == 1 { "triangle" } else { "triangles" }
+        gltf_reason(mut text, "Remove $tiny near-zero-area $noun below the fitting tolerance after scene transforms, and any unused points.")
+    }
+    if p.lines != 0 { gltf_reason(mut text, "Skip line and point primitives.") }
+    if p.strips != 0 { gltf_reason(mut text, "Convert triangle fans and strips to triangles.") }
+    if p.uv != 0 { gltf_reason(mut text, "Keep UV0 through UV3 and omit higher UV sets.") }
+    let colors = p.colors
+    if colors > 0 {
+        gltf_reason(mut text, "Omit $colors vertex color sets. The appearance may change.")
+    }
+    if p.rigged != 0 {
+        gltf_reason(mut text, "Use the static base mesh without skin weights, morphs or animation. Check the pose before fitting.")
+    }
+    if p.geometry == 1 {
+        let faces = p.faces
+        let points = p.positions
+        gltf_reason(mut text, "This mesh has $faces triangles and $points points.")
+    }
+    if textures {
+        let mib = (p.pixels + 262143) / 262144
+        gltf_reason(mut text, "Textures need $mib MiB when decoded. Studio will reduce large images to at most 2,048 px per side.")
+    }
+    if text.len() > detail.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut detail[..text.len()], text.view_of())
+    p.written = text.len().to_u32()
+    let action = if textures {
+        if p.geometry == 1 { GLTF_SHRINK | GLTF_REDUCE } else { GLTF_SHRINK }
+    } else if p.dense == 1 || (repair && p.geometry == 1) {
+        GLTF_REDUCE
+    } else if repair { GLTF_REPAIR } else { GLTF_REDUCE | GLTF_KEEP }
+    GLTF_OFFER | action
+}
+
+// Reuse the mesh plan after decoding all image headers. Only request surface
+// measurements if the outcome still depends on them. One measured pass may
+// cover several primitives and instances, in document order.
+priv fn gltf_decide(mut p: GltfPlan, recover: bool, request: u8, mut detail: [u8]) -> u32 {
+    if request < GLTF_PREVIEW || request > GLTF_OPENING || p.measured > 1 ||
+        p.images > 128 || p.pixels > p.images.to_u64() * 8192 * 8192 ||
+        p.zero > p.faces || p.tiny > p.faces - p.zero { return 0 }
+    if p.faces == 0 { return 8 }
+    let dense = p.faces > 2000000 || p.positions > 2000000
+    let geometry = p.faces > 250000 || p.positions > 1000000
+    let textures = p.pixels > 134217728
+    p.dense = if dense { 1 } else { 0 }
+    p.geometry = if geometry { 1 } else { 0 }
+    // Only writers retain split decisions. The initial repair scan can
+    // determine them without decoding the same primitive a second time.
+    p.variants = if request == GLTF_COPY || request == GLTF_OPENING { 1u8 } else { 0u8 }
+    p.texture_max = std.u32.MAX
+    p.written = 0
+    if request == GLTF_OPENING {
+        p.geometry = 0
+        return 1
+    }
+    if request == GLTF_ORIGINAL && !dense && !textures { return 1 }
+    if request == GLTF_COPY && (geometry || textures) {
+        if textures {
+            let side = 2048u64
+            while side * side * p.images.to_u64() * 4 > 402653184 { side /= 2 }
+            p.texture_max = side.to_u32()
+        }
+        return 1
+    }
+    if p.measured == 0 { return GLTF_MEASURE }
+    if p.zero + p.tiny == p.faces { return 9 }
+    let repairs = recover || p.zero > 0 || p.tiny > 0 || p.colors > 0 ||
+        p.lines != 0 || p.strips != 0 || p.uv != 0 || p.rigged != 0
+    if request == GLTF_COPY { return if repairs { 1 } else { 10 } }
+    if !geometry && !textures && !repairs { return 1 }
+    gltf_offer(mut p, recover, repairs, textures, mut detail)
+}
+
+@export("ad_gltf_plan")
+pub fn gltf_inspect(
+    mut plan: GltfPlan, mut parts: [GltfPrimitive], request: u8, mut detail: [u8],
+) -> u32 {
+    plan.written = 0
+    let recover = plan.recover
+    // A mesh visit is either the first use (0) or an additional instance (1).
+    let code = if request < GLTF_PREVIEW {
+        gltf_plan(mut plan, mut parts, request, recover)
+    } else {
+        if parts.len() != 0 || recover > 1 ||
+            plan.faces > 8000000 || plan.positions > 8000000 || plan.colors > 0xffffffff ||
+            (plan.shared | plan.lines | plan.strips | plan.uv | plan.rigged) > 1 { return 0 }
+        gltf_decide(mut plan, recover == 1, request, mut detail)
+    }
+    // Only the final decision can request measurement or an explicit offer.
+    // Malformed calls carry no user-facing diagnostic.
+    let text = match code {
+        2 => "Missing positions"
+        3 => "Invalid triangle count"
+        4 => "Incomplete triangle strip or fan"
+        5 => "Too much unreferenced geometry"
+        6 => "Too many triangles or positions to reduce safely. Split the mesh into smaller pieces."
+        9 => "No triangles large enough for fitting."
+        10 => "The source changed. Add the garment again."
+        _ => return code
+    }
+    if detail.len() < text.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut detail[..text.len()], text)
+    plan.written = text.len().to_u32()
+    code
+}

@@ -1,0 +1,264 @@
+namespace ad_core
+
+priv fn open_example() -> WardrobeLayer {
+    WardrobeLayer {
+        settings: edit_example(), response: 1, tuning: 1, layering: 1, finishes: 1, movement: 1,
+    }
+}
+
+test "wardrobe open keeps the first per-layer issue in manifest order" {
+    let r = WardrobeRecord {}
+    let rows = [open_example(); 7]
+    rows[1].settings.fabric[1] = 101
+    rows[1].settings.gravity = 201
+    rows[2].settings.detail = 0
+    rows[2].settings.layer.strength = 101
+    rows[3].settings.layer.thickness = 13
+    rows[4].movement = 2
+    rows[5].settings.gravity = 200
+    rows[5].settings.detail = 1
+    rows[6].response = 0
+    rows[6].settings.fabric[0] = 255
+    assert plan_layer_reads([1u8; 5], mut rows, mut r, edit_example()) == 1
+    let expected = [1u8, 2, 3, 4, 6, 1, 1]
+    for i in 0..rows.len() { assert rows[i].issue == expected[i] }
+}
+
+test "wardrobe open preserves legacy tuck and optional asset versions" {
+    let r = WardrobeRecord {}
+    let rows = [open_example(); 5]
+    for i in 0..rows.len() {
+        if i >= 1 { rows[i].response = 0 }
+        if i >= 2 { rows[i].tuning = 0 }
+        if i >= 3 { rows[i].layering = 0 }
+        if i >= 4 { rows[i].finishes = 0 }
+    }
+    assert plan_layer_reads([0u8; 5], mut rows, mut r, edit_example()) == 1
+    for i in 0..rows.len() { assert rows[i].issue == i.to_u8() + 2 }
+    let v6 = [0u8, 0, 1, 1, 1]
+    assert plan_layer_reads(v6, mut rows, mut r, edit_example()) == 1
+    assert rows[2].issue == 1
+    rows[2].settings.layer.strength = 99
+    assert plan_layer_reads(v6, mut rows, mut r, edit_example()) == 1
+    assert rows[2].issue == 4
+    assert plan_layer_reads([0u8, 1, 1, 1, 1], mut rows, mut r, edit_example()) == 1
+    assert rows[2].issue == 1
+}
+
+test "wardrobe open rejects malformed records and shapes" {
+    let r = WardrobeRecord {}
+    let rows = [open_example()]
+    assert plan_layer_reads([1u8; 4], mut rows, mut r, edit_example()) == 0
+    assert plan_layer_reads([2u8; 5], mut rows, mut r, edit_example()) == 0
+    rows[0].movement = 3
+    assert plan_layer_reads([1u8; 5], mut rows, mut r, edit_example()) == 0
+    rows[0].movement = 1
+    rows[0].response = 2
+    assert plan_layer_reads([1u8; 5], mut rows, mut r, edit_example()) == 0
+    assert plan_layer_reads([1u8; 5], mut rows[..0], mut r, edit_example()) == 1
+}
+
+test "wardrobe headers decide standalone captures and defer card errors" {
+    let rev = "0123456789abcdef0123456789ABCDEF"
+    let format = "assdrip.wardrobe/8"
+    let r = WardrobeRecord { profile: 1, motion: 1 }
+    assert wardrobe_read(format, rev, 0, mut r) == 253 && r.capture == 1 && r.reuse == 0
+    r.portable = 1
+    assert wardrobe_read(format, rev, 0, mut r) == 253 && r.capture == 3
+    r.motion = 0
+    assert wardrobe_read(format, rev, 0, mut r) == 253 && r.capture == 2
+    r.card = 2
+    assert wardrobe_read(format, rev, 2, mut r) == 253 && r.capture == 0 && r.reuse == 4
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 4
+    r.matches = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 1
+    r.fitted = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 6
+    r.source = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 1
+    r.source = 0
+    r.target = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 3
+    r.same = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 2
+    r.card = 1
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 2
+    r.profile = 0
+    assert wardrobe_read(format, rev, 1, mut r) == 253 && r.reuse == 5
+    r.matches = 2
+    assert wardrobe_read(format, rev, 1, mut r) == 0
+}
+
+test "a manifest controls the decoded prefix without an independent layer feature list" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let r = WardrobeRecord { profile: 1, outfits: 1 }
+    let rows = [open_example(); 2]
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows, edit_example()) == 129
+    assert rows[0].issue == 1 && rows[1].issue == 1
+    assert open_wardrobe("assdrip.wardrobe/7", rev, 2, mut r, mut rows, edit_example()) == 129
+    assert rows[0].issue == 2 && rows[1].issue == 2
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 1, mut r, mut rows, edit_example()) == 0
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 3, mut r, mut rows, edit_example()) == 0
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows[..0], edit_example()) == 0
+    rows[0].syntax = 1
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows, edit_example()) == 0
+    rows[0].syntax = 0
+    rows[1].syntax = 1
+    rows[1].movement = 2
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 3, mut r, mut rows, edit_example()) == 129
+    assert rows[1].issue == 7
+    rows[1].settings.detail = 0
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 3, mut r, mut rows, edit_example()) == 129
+    assert rows[1].issue == 3
+    r.preview = 1
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows, edit_example()) == 0
+    r.portable = 1
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows, edit_example()) == 131
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 10001, mut r, mut rows, edit_example()) == 0
+    rows[1].syntax = 3
+    assert open_wardrobe("assdrip.wardrobe/8", rev, 2, mut r, mut rows, edit_example()) == 0
+}
+
+test "wardrobe fields inherit the deserialized project unless explicitly replaced" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let baseline = edit_example()
+    let patch = saved_example(124).settings
+    for flags in 0u8..8 {
+        let r = WardrobeRecord { outfits: 1 }
+        let rows = [WardrobeLayer {
+            settings: patch, tuning: flags & 1, response: (flags >> 1) & 1,
+            layering: (flags >> 2) & 1, movement: 0, finishes: 0,
+        }]
+        assert wardrobe_document("assdrip.wardrobe/8", rev, 1, mut r, mut rows, baseline) != 0
+        assert rows[0].issue == 1
+        let actual = rows[0].settings
+        assert actual.gravity == (if flags & 1 == 1 { patch.gravity } else { baseline.gravity })
+        assert actual.detail == (if flags & 1 == 1 { patch.detail } else { baseline.detail })
+        assert actual.fabric[2] == (if flags & 2 == 2 { patch.fabric[2] } else { baseline.fabric[2] })
+        assert same_layer(actual.layer, if flags & 4 == 4 { patch.layer } else { baseline.layer })
+        r.operation = 1
+        assert wardrobe_document("", rev, 1, mut r, mut rows, baseline) == 1
+        assert rows[0].tuning == flags & 1
+        assert rows[0].response == (flags >> 1) & 1
+        assert rows[0].layering == (flags >> 2) & 1
+    }
+    let r = WardrobeRecord { outfits: 1 }
+    let rows = [open_example()]
+    baseline.detail = 0
+    assert wardrobe_document("assdrip.wardrobe/8", rev, 1, mut r, mut rows, baseline) == 0
+}
+
+test "a saved layer may read only the files preceding its first issue" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let r = WardrobeRecord { outfits: 1 }
+    let baseline = edit_example()
+    let entries = [open_example(); 8]
+    entries[1].finishes = 0
+    entries[2].movement = 0
+    entries[3].movement = 2
+    entries[4].settings.gravity = 201
+    entries[5].settings.fabric[0] = 101
+    entries[6].settings.layer.strength = 101
+    entries[7].syntax = 1
+    for row in mut entries { row.reads = 255 }
+    assert wardrobe_document("assdrip.wardrobe/8", rev, 9, mut r, mut entries, baseline) == 129
+    let reads = [3u8, 2, 1, 1, 0, 0, 0, 0]
+    let issues = [1u8, 1, 1, 6, 3, 2, 4, 7]
+    for i in 0..entries.len() {
+        assert entries[i].reads == reads[i] && entries[i].issue == issues[i]
+    }
+    let legacy = [WardrobeLayer { settings: baseline, finishes: 1, movement: 1 }]
+    assert wardrobe_document("assdrip.wardrobe/4", rev, 1, mut r, mut legacy, baseline) != 0
+    assert legacy[0].issue == 5 && legacy[0].reads == 0
+    legacy[0].finishes = 0
+    assert wardrobe_document("assdrip.wardrobe/4", rev, 1, mut r, mut legacy, baseline) != 0
+    assert legacy[0].issue == 1 && legacy[0].reads == 2
+}
+
+
+test "document faults stop at the first unreadable layer before the card" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let format = "assdrip.wardrobe/8"
+    let r = WardrobeRecord { outfits: 1, card: 2, profile: 1, matches: 0 }
+    let rows = [open_example(); 3]
+    let detail = [0u8; 64]
+    rows[1].movement = 2
+    rows[2].settings.fabric[0] = 255
+    let invalid = "Invalid fabric preview version."
+    assert plan_wardrobe(format, rev, 3, mut r, mut rows, [], mut detail) == 1 + invalid.len().to_u32()
+    assert std.slice.eq(detail[..invalid.len()], invalid)
+    assert r.partial == 1 && r.admitted == 2 && rows[1].reads == 1
+    assert plan_wardrobe(format, rev, 3, mut r, mut rows, [], mut detail[..invalid.len()-1]) == 0
+    rows[1].movement = 1
+    rows[2].syntax = 1
+    let response = "Invalid fabric response."
+    assert plan_wardrobe(format, rev, 4, mut r, mut rows, [], mut detail) == 1 + response.len().to_u32()
+    assert std.slice.eq(detail[..response.len()], response)
+    assert r.partial == 1 && r.admitted == 3 && rows[2].reads == 0
+    rows[2] = open_example()
+    rows[2].syntax = 1
+    assert plan_wardrobe(format, rev, 4, mut r, mut rows, [], mut detail) == 1
+    assert r.partial == 1 && r.admitted == 3
+    rows[2].syntax = 0
+    assert plan_wardrobe(format, rev, 3, mut r, mut rows, [], mut detail) > 1
+    assert r.partial == 0 && r.admitted == 3 && r.reuse == 4
+    r.matches = 1
+    assert plan_wardrobe(format, rev, 1, mut r, mut rows[..1], [], mut detail) == 1
+    assert r.partial == 0 && r.admitted == 1 && rows[0].reads == 7 && r.reuse == 1
+    r.fitted = 1
+    assert plan_wardrobe(format, rev, 1, mut r, mut rows[..1], [], mut detail) > 1
+    assert r.partial == 0 && r.admitted == 1 && rows[0].reads == 3 && r.reuse == 6
+    r.target = 1
+    assert plan_wardrobe(format, rev, 1, mut r, mut rows[..1], [], mut detail) == 1
+    assert r.partial == 0 && r.admitted == 1 && rows[0].reads == 3 && r.reuse == 3
+    assert plan_wardrobe(format, rev, 1, mut r, mut rows[..1], [1], mut detail) == 0
+}
+
+test "name validation follows identity and both external assets, ahead of the card" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let format = "assdrip.wardrobe/8"
+    let r = WardrobeRecord { outfits: 1, portable: 1, preview: 1, card: 2, profile: 1 }
+    let rows = [open_example(); 2]
+    let detail = [0u8; 64]
+    rows[1].syntax = 2
+    let bad_name = "Invalid item name"
+    assert plan_wardrobe(format, rev, 4, mut r, mut rows, [], mut detail) == 1 + bad_name.len().to_u32()
+    assert std.slice.eq(detail[..bad_name.len()], bad_name)
+    assert r.admitted == 2 && r.partial == 1 && rows[0].reads == 11 && rows[1].reads == 11
+    rows[1].movement = 2
+    assert plan_wardrobe(format, rev, 4, mut r, mut rows, [], mut detail) > 1
+    assert rows[1].issue == 6 && rows[1].reads == 9
+    rows[0].settings.gravity = 201
+    assert plan_wardrobe(format, rev, 4, mut r, mut rows, [], mut detail) > 1
+    assert r.admitted == 1 && r.partial == 1 && rows[0].issue == 3 && rows[0].reads == 8
+    rows[0] = open_example()
+    rows[1] = open_example()
+    assert plan_wardrobe(format, rev, 2, mut r, mut rows, [], mut detail) > 1
+    assert r.admitted == 2 && r.partial == 0 && r.reuse == 4
+    rows[0].syntax = 2
+    assert plan_wardrobe(format, rev, 2, mut r, mut rows, [], mut detail) == 0
+    r.card = 0
+    rows[0].syntax = 0
+    assert plan_wardrobe(format, rev, 2, mut r, mut rows, [], mut detail) == 1
+    assert r.admitted == 2 && r.partial == 0 && r.reuse == 0
+}
+
+test "a rejected layer revokes even valid reads in the unused suffix" {
+    let rev = "0123456789abcdef0123456789abcdef"
+    let r = WardrobeRecord { outfits: 1, portable: 1, preview: 1 }
+    let detail = [0u8; 64]
+    for i in 0..4 {
+        let rows = [open_example(); 4]
+        for row in mut rows { row.reads = 255 }
+        rows[i].movement = 2
+        assert plan_wardrobe("assdrip.wardrobe/8", rev, 4, mut r, mut rows, [], mut detail) > 1
+        assert r.admitted.to_u64() == i + 1 && r.partial == 1
+        for j in 0..4 {
+            assert rows[j].reads == (if j < i { 11u8 } else if j == i { 9u8 } else { 0u8 })
+        }
+        rows[i].movement = 1
+        assert plan_wardrobe("assdrip.wardrobe/8", rev, 4, mut r, mut rows, [], mut detail) == 1
+        assert r.admitted == 4 && r.partial == 0
+        for row in rows { assert row.reads == 11 }
+    }
+}

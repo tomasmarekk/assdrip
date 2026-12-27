@@ -1,0 +1,404 @@
+namespace ad_core
+
+// Fold and stretch measurements accumulate over every frame of the clip.
+// The seed bitmap survives the scan, including frames without any findings.
+@repr(C) @derive(Copy)
+pub struct SmoothAudit {
+    pub folds: u64
+    pub crossings: u64
+    pub unknown: u64
+    pub depth: f64
+    pub stretch: f64
+}
+
+// Gather editable seeds only while scanning the source. A proposal
+// supplies measurements without a seed map. Its last sample carries the
+// accepted totals, so an incomplete clip never yields an approval.
+@export("ad_smooth_audit")
+pub fn smooth_audit(
+    mut total: SmoothAudit, frame: SmoothAudit, alert: f64, mut seeds: [u8],
+    folded: [u8], stretched: [u8], before: [SmoothAudit],
+) -> u32 {
+    if before.len() > 1 || (before.len() == 1 && seeds.len() != 0) { return 0 }
+    if smooth_frame(mut total, frame, alert, mut seeds, folded, stretched) != 1 { return 0 }
+    if before.len() == 0 { return 1 }
+    if smooth_improves(before[0], total) == 1 { 2 } else { 3 }
+}
+
+priv fn smooth_frame(
+    mut total: SmoothAudit, frame: SmoothAudit, alert: f64, mut seeds: [u8],
+    folded: [u8], stretched: [u8],
+) -> u32 {
+    if folded.len() != seeds.len() || stretched.len() != seeds.len() ||
+        !alert.is_finite() || !frame.depth.is_finite() || !frame.stretch.is_finite() ||
+        frame.folds > 0xffffffffffffffff - total.folds ||
+        frame.crossings > 0xffffffffffffffff - total.crossings ||
+        frame.unknown > 0xffffffffffffffff - total.unknown { return 0 }
+    total.folds += frame.folds
+    total.crossings += frame.crossings
+    total.unknown += frame.unknown
+    total.depth = total.depth.max(frame.depth)
+    total.stretch = total.stretch.max(frame.stretch)
+    if frame.folds > 0 {
+        for i in 0..seeds.len() { seeds[i] |= folded[i] }
+    }
+    if frame.stretch > alert {
+        for i in 0..seeds.len() { seeds[i] |= stretched[i] }
+    }
+    1
+}
+
+priv fn smooth_improves(before: SmoothAudit, after: SmoothAudit) -> u32 {
+    if (after.folds < before.folds || after.stretch + 1e-6 < before.stretch) &&
+        after.folds <= before.folds && after.crossings <= before.crossings &&
+        after.depth <= before.depth + 1e-6 && after.unknown <= before.unknown &&
+        after.stretch <= before.stretch + 1e-6 { 1 } else { 0 }
+}
+
+priv const BLOCKED: u8 = 255
+priv const UNVISITED: u8 = 254
+
+// Build the selected panel's vertex stars. Each face has six directed
+// incidences. Preserve shared and frozen neighbors in the averaging stencil,
+// but never propagate a fold through them or include them as editable rows.
+priv fn add_pair(mut offsets: [u64], mut links: [u64], i: u64, j: u64, k: u64) {
+    offsets[i] -= 2
+    links[offsets[i]] = j
+    links[offsets[i] + 1] = k
+}
+
+priv fn fold_rings(offsets: [u64], links: [u64], seeds: [u8], mut distance: [u8]) {
+    let queue: Vec<u64> = []
+    for i in 0..distance.len() {
+        if distance[i] != BLOCKED && seeds[i] != 0 {
+            distance[i] = 0
+            queue.push(i)
+        }
+    }
+    let next: u64 = 0
+    while next < queue.len() {
+        let i = queue[next]
+        next += 1
+        if distance[i] >= 6 { continue }
+        for edge in offsets[i]..offsets[i + 1] {
+            let j = links[edge]
+            if distance[j] == UNVISITED {
+                distance[j] = distance[i] + 1
+                queue.push(j)
+            }
+        }
+    }
+}
+
+/// Return one plus the number of ordered editable vertices, or zero on
+/// rejection. Reuse the compact neighbor table for every smoothing pass.
+@export("ad_smooth_select")
+pub fn smooth_select(
+    faces: [Triangle], first: u64, end: u64, frozen: [u64], seeds: [u8], strength: f64,
+    mut strokes: [Stroke], mut links: [u64],
+) -> u64 {
+    let n = strokes.len()
+    if first >= end || end > faces.len() || end - first > links.len() / 6 ||
+        n > 5_000_000 || faces.len() > 5_000_000 || (seeds.len() != 0 && seeds.len() != n) ||
+        !(strength >= 0.0 && strength <= 1.0) { return 0 }
+    let distance = Vec.filled<u8>(n, UNVISITED)
+    let offsets = Vec.filled<u64>(n + 1, 0)
+    for i in frozen {
+        if i >= n { return 0 }
+        distance[i] = BLOCKED
+    }
+    for i in 0..faces.len() {
+        let f = faces[i]
+        for vertex in [f.a, f.b, f.c] {
+            let j = vertex.to_u64()
+            if j >= n { return 0 }
+            if i < first || i >= end { distance[j] = BLOCKED } else { offsets[j] += 2 }
+        }
+    }
+    let size: u64 = 0
+    for i in 0..n {
+        size += offsets[i]
+        offsets[i] = size
+    }
+    offsets[n] = size
+    for i in first..end {
+        let f = faces[i]
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        add_pair(mut offsets, mut links, a, b, c)
+        add_pair(mut offsets, mut links, b, c, a)
+        add_pair(mut offsets, mut links, c, a, b)
+    }
+    if seeds.len() > 0 { fold_rings(offsets, links, seeds, mut distance) }
+    let count: u64 = 0
+    let written: u64 = 0
+    for i in 0..n {
+        let start = offsets[i]
+        let stop = offsets[i + 1]
+        if start == stop || distance[i] == BLOCKED { continue }
+        let alpha = strength
+        if seeds.len() > 0 {
+            if distance[i] > 6 { continue }
+            alpha *= std.num.min(7 - distance[i], 4).to_f64() / 4.0
+        }
+        std.slice.sort_unstable_by(mut links[start..stop]) { a, b => a.cmp(b) }
+        for j in start..stop {
+            if j == start || links[j] != links[j - 1] {
+                links[written] = links[j]
+                written += 1
+            }
+        }
+        strokes[count] = Stroke { vertex: i, end: written.to_u32(), alpha }
+        count += 1
+    }
+    count + 1
+}
+
+@repr(C) @derive(Copy)
+pub struct SmoothDelta {
+    pub changed: u64
+    pub worst: u64
+    pub peak: f32
+    pub remaining: u32 = 1
+}
+
+priv fn bone_value(row: [Influence], bone: u32) -> f32 {
+    for w in row {
+        if w.bone == bone { return w.weight }
+    }
+    0.0
+}
+
+// Canonical rows are sparse and sorted. Merge them in one pass. For a
+// noncanonical in-memory row retain the first occurrence of each bone.
+priv fn sorted_influences(row: [Influence]) -> bool {
+    for i in 1..row.len() {
+        if row[i - 1].bone >= row[i].bone { return false }
+    }
+    true
+}
+
+priv fn largest_delta(old: [Influence], next: [Influence]) -> f32 {
+    let peak = 0.0f32
+    if !sorted_influences(old) || !sorted_influences(next) {
+        for w in old {
+            peak = peak.max((bone_value(old, w.bone) - bone_value(next, w.bone)).abs())
+        }
+        for w in next {
+            peak = peak.max((bone_value(old, w.bone) - bone_value(next, w.bone)).abs())
+        }
+        return peak
+    }
+    let a: u64 = 0
+    let b: u64 = 0
+    while a < old.len() || b < next.len() {
+        if b == next.len() || (a < old.len() && old[a].bone < next[b].bone) {
+            peak = peak.max(old[a].weight.abs())
+            a += 1
+        } else if a == old.len() || next[b].bone < old[a].bone {
+            peak = peak.max(next[b].weight.abs())
+            b += 1
+        } else {
+            peak = peak.max((old[a].weight - next[b].weight).abs())
+            a += 1
+            b += 1
+        }
+    }
+    peak
+}
+
+priv fn same_influences(a: [Influence], b: [Influence]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].bone != b[i].bone || a[i].weight != b[i].weight { return false }
+    }
+    true
+}
+
+/// Visit selected rows in ascending vertex order. A tie keeps the first
+/// maximum. A changed ordering alone does not invent a worst vertex.
+priv fn smooth_delta(
+    strokes: [Stroke], offsets: [u32], skin: [Influence], result: [u32],
+    output: [Influence], mut report: SmoothDelta,
+) -> u32 {
+    if offsets.len() == 0 || offsets.len() != result.len() { return 0 }
+    report = SmoothDelta { changed: 0, worst: 0xffffffffffffffff, peak: 0.0, remaining: 0 }
+    for j in 0..strokes.len() {
+        let i = strokes[j].vertex
+        if j > 0 && i <= strokes[j - 1].vertex { return 0 }
+        if strokes[j].frozen == 1 { continue }
+        if i >= offsets.len() - 1 || strokes[j].frozen != 0 { return 0 }
+        let a = offsets[i].to_u64()
+        let b = offsets[i + 1].to_u64()
+        let c = result[i].to_u64()
+        let d = result[i + 1].to_u64()
+        if b < a || b > skin.len() || d < c || d > output.len() { return 0 }
+        if !same_influences(skin[a..b], output[c..d]) {
+            report.changed += 1
+            let peak = largest_delta(skin[a..b], output[c..d])
+            if peak > report.peak {
+                report.peak = peak
+                report.worst = i
+            }
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct WeightBrush {
+    pub mode: u32
+    pub bone: u32
+    pub amount: f64
+}
+
+priv fn locked_bone(pins: [Weight], bone: u32) -> bool {
+    for w in pins {
+        if w.bone == bone { return true }
+    }
+    false
+}
+
+// The last pass always writes to the published pair. Only a multi-pass
+// stroke needs the second initialized buffer. The original skin remains
+// immutable throughout, even if a point returns to its starting weights.
+@export("ad_weight_edit")
+pub fn apply_weights(
+    brush: [WeightBrush], bones: u32, limit: u64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], strokes: [Stroke], links: [u64], graph: [u64],
+    changes: [EditRow], edits: [Weight], stop: StopToken,
+    mut spare: [u32], mut work: [Influence], mut result: [u32], mut output: [Influence],
+    mut report: SmoothDelta,
+) -> u32 needs { Cancellation } {
+    edit_passes(brush, bones, limit, offsets, skin, locks, pins, strokes, links, graph,
+        changes, edits, mut spare, mut work, mut result, mut output, mut report) { _ => stopped(stop) }
+}
+
+priv fn edit_passes(
+    brush: [WeightBrush], bones: u32, limit: u64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], strokes: [Stroke], links: [u64], graph: [u64],
+    changes: [EditRow], edits: [Weight], mut spare: [u32], mut work: [Influence],
+    mut result: [u32], mut output: [Influence], mut report: SmoothDelta,
+    cancelled: u32 -> bool,
+) -> u32 {
+    if cancelled(0) { return 2 }
+    let passes = report.remaining
+    if offsets.len() == 0 || passes == 0 || passes > 16 || result.len() != offsets.len() { return 0 }
+    if passes == 1 {
+        if spare.len() != 0 || work.len() != 0 { return 0 }
+        if weight_edit(brush, bones, limit, offsets, skin, locks, pins, strokes, links, graph,
+            changes, edits, mut result, mut output, mut report) != 1 { return 0 }
+        return if cancelled(1) { 2u32 } else { 1u32 }
+    }
+    if brush.len() != 1 || brush[0].mode != 3 || changes.len() != 0 || edits.len() != 0 ||
+        spare.len() != offsets.len() || work.len() != output.len() { return 0 }
+    let end = offsets.len() - 1
+    let used = skin.len()
+    for i in 0..passes {
+        let remaining = passes - i
+        let publish = remaining % 2 == 1
+        let code = if publish {
+            let from = if i == 0 { offsets } else { spare[..] }
+            let values = if i == 0 { skin } else { work[..used] }
+            weight_brush(brush[0], bones, limit, from, values, locks, pins, strokes, links, graph,
+                offsets, skin, mut result, mut output, mut report)
+        } else {
+            let from = if i == 0 { offsets } else { result[..] }
+            let values = if i == 0 { skin } else { output[..used] }
+            weight_brush(brush[0], bones, limit, from, values, locks, pins, strokes, links, graph,
+                offsets, skin, mut spare, mut work, mut report)
+        }
+        if code != 1 || report.remaining != remaining - 1 { return 0 }
+        used = if publish { result[end].to_u64() } else { spare[end].to_u64() }
+        if used > output.len() { return 0 }
+        if cancelled(i + 1) { return 2 }
+    }
+    1
+}
+
+/// A correction and a brush share the same private skin and locks. An
+/// explicit correction supplies its sparse rows, including a zero-row
+/// request to reapply locks after a transfer. A stroke derives its own
+/// rows from falloff or the smoothing stencil, never both.
+priv fn weight_edit(
+    brush: [WeightBrush], bones: u32, limit: u64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], strokes: [Stroke], links: [u64], graph: [u64],
+    changes: [EditRow], edits: [Weight],
+    mut result: [u32], mut output: [Influence], mut report: SmoothDelta,
+) -> u32 {
+    if brush.len() == 0 {
+        if strokes.len() != 0 || links.len() != 0 || graph.len() != 0 || report.remaining != 1 { return 0 }
+        if weight_paint(bones, limit, offsets, skin, locks, pins, changes, edits,
+            mut result, mut output) != 1 { return 0 }
+        report = SmoothDelta { changed: 0, worst: std.u64.MAX, peak: 0.0, remaining: 0 }
+        return 1
+    }
+    if brush.len() != 1 || changes.len() != 0 || edits.len() != 0 { return 0 }
+    weight_brush(brush[0], bones, limit, offsets, skin, locks, pins, strokes, links, graph,
+        offsets, skin, mut result, mut output, mut report)
+}
+
+/// Advance an ordered edit by one cancellable pass. Smoothing always
+/// reads the previous pass. Report the final change against the untouched
+/// source skin, even if a point moves back to its original weight.
+/// A paint request without effective edits leaves pending locks untouched.
+priv fn weight_brush(
+    brush: WeightBrush, bones: u32, limit: u64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], strokes: [Stroke], links: [u64], graph: [u64],
+    original: [u32], initial: [Influence], mut result: [u32], mut output: [Influence],
+    mut report: SmoothDelta,
+) -> u32 {
+    if offsets.len() == 0 || brush.mode > 3 || !(brush.amount >= 0.0 && brush.amount <= 1.0) ||
+        report.remaining == 0 || report.remaining > 16 || original.len() != offsets.len() { return 0 }
+    if brush.mode == 3 {
+        if weight_smooth(bones, limit, brush.amount, offsets, skin, locks, pins, strokes, links, graph,
+            mut result, mut output) != 1 { return 0 }
+        if report.remaining == 1 {
+            return smooth_delta(strokes, original, initial, result, output, mut report)
+        }
+        report.remaining -= 1
+        return 1
+    }
+    if graph.len() != 0 || report.remaining != 1 || !edit_shape(locks, offsets.len() - 1, pins.len()) { return 0 }
+    report = SmoothDelta { changed: 0, worst: 0xffffffffffffffff, peak: 0.0, remaining: 0 }
+    let rows: Vec<EditRow> = []
+    let edits: Vec<Weight> = []
+    let pin: u64 = 0
+    for k in 0..strokes.len() {
+        let i = strokes[k].vertex
+        let falloff = strokes[k].alpha
+        if k > 0 && i <= strokes[k - 1].vertex { return 0 }
+        if strokes[k].frozen == 1 { continue }
+        if i >= offsets.len() - 1 || strokes[k].frozen != 0 ||
+            !(falloff >= 0.0 && falloff <= 1.0) { return 0 }
+        while pin < locks.len() && locks[pin].vertex < i { pin += 1 }
+        if pin < locks.len() && locks[pin].vertex == i {
+            let first = if pin == 0 { 0u64 } else { locks[pin - 1].end }
+            if locked_bone(pins[first..locks[pin].end], brush.bone) { continue }
+        }
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > skin.len() { return 0 }
+        let old = bone_value(skin[start..end], brush.bone).to_f64()
+        let value = if brush.mode == 0 {
+            old + (brush.amount - old) * falloff
+        } else if brush.mode == 1 {
+            (old + brush.amount * falloff).min(1.0)
+        } else {
+            (old - brush.amount * falloff).max(0.0)
+        }
+        if (value - old).abs() > 1e-8 {
+            edits.push(Weight { bone: brush.bone, value })
+            rows.push(EditRow { vertex: i, end: edits.len() })
+        }
+    }
+    if rows.len() == 0 { return 1 }
+    if weight_paint(bones, limit, offsets, skin, locks, pins, rows, edits,
+        mut result, mut output) != 1 { return 0 }
+    let written = result[result.len() - 1].to_u64()
+    if !std.slice.eq(offsets, result) || !same_influences(skin, output[..written]) {
+        report.changed = rows.len()
+    }
+    1
+}

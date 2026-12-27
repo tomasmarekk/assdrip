@@ -1,0 +1,70 @@
+namespace ad_core
+
+test "motion cache resumes in order and never shares the saddle with the grid" {
+    let plus = SeamQuery { point: panel_zero(), basis: 0.125, node: 99 }
+    let minus = SeamQuery { point: point3(-0.0, 0.0, 0.0), basis: 0.125, node: 99 }
+    let support = SeamQuery { point: panel_zero(), basis: 1.0, node: 99 }
+    let queries = [support, plus, minus, support, plus, minus]
+    let pending = [point3(2.0, 0.0, 0.0); 6]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 4]
+    let heads = [0u32]
+    let page = MotionPage { used: 0, next: 0, pending: 0 }
+    assert motion_cache(mut queries, mut sites[..1], mut heads, mut pending, mut page) == 2
+    assert page.used == 1 && page.next == 2 && page.pending == 1
+    assert motion_cache(mut queries, mut sites, mut heads, mut pending, mut page) == 1
+    assert page.used == 2 && page.pending == 4 && page.next == queries.len()
+    assert queries[0].node == 2 && queries[3].node == 3
+    assert queries[1].node == 0 && queries[4].node == 0
+    assert queries[2].node == 1 && queries[5].node == 1
+    assert pending[0].x.to_bits() == 0 && pending[1].x.to_bits() == 0x8000000000000000
+    assert pending[2] == support.point && pending[3] == support.point
+    let later = [minus, support, plus]
+    page = MotionPage { used: 2, next: 0, pending: 0 }
+    assert motion_cache(mut later, mut sites[..2], mut heads, mut pending, mut page) == 1
+    assert page.used == 2 && page.pending == 1
+    assert later[0].node == 1 && later[1].node == 2 && later[2].node == 0
+}
+
+test "support only motion batches need no sites and reject malformed continuations" {
+    let queries = [SeamQuery { point: point3(0.5, 0.25, 0.0), basis: 1.0, node: 9 }; 2]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let heads = [0u32]
+    let pending = [panel_zero(); 2]
+    let page = MotionPage { used: 0, next: 0, pending: 0 }
+    assert motion_cache(mut queries, mut sites[..0], mut heads, mut pending, mut page) == 1
+    assert page.used == 0 && page.pending == 2 && heads[0] == 0
+    assert queries[0].node == 0 && queries[1].node == 1
+    page = MotionPage { used: 0, next: 3, pending: 0 }
+    assert motion_cache(mut queries, mut sites, mut heads, mut pending, mut page) == 0
+    page.next = 0
+    assert motion_cache(mut queries, mut sites, mut heads, mut pending[..1], mut page) == 0
+    queries[0].basis = 0.0
+    assert motion_cache(mut queries, mut sites, mut heads, mut pending, mut page) == 0
+}
+
+test "motion cache keeps empty ambiguous rows and retries sparse binary64 writes" {
+    let faces = [tri(0, 1, 2)]
+    let offsets = [0u32, 1, 2, 2]
+    let skin = [Influence { bone: 27, weight: 1.0 }, Influence { bone: 0, weight: 1.0 }]
+    let hits = [motion_hit(0.0, 1), motion_hit(0.0, 0), motion_hit(0.0, 1)]
+    hits[0].face = 55
+    let ends = [0u64; 3]
+    let weights = [Weight { bone: 8, value: 0.125 }; 3]
+    assert weight_sample(faces, offsets, skin, hits, 1, 1, mut ends, mut weights[..2]) == 2
+    assert ends == [1u64, 3, 3]
+    assert weight_sample(faces, offsets, skin, hits, 1, 1, mut ends, mut weights) == 1
+    assert ends == [1u64, 3, 3] && weights[0].bone == 8 && weights[0].value == 0.125
+    assert weights[1].bone == 0 && weights[1].value == 0.25
+    assert weights[2].bone == 27 && weights[2].value == 0.75
+    // The unsigned sleeve pass must sample a valid hit even when its
+    // orientation is unknown. A missing face is no longer ignored.
+    assert weight_sample(faces, offsets, skin, hits, 0, 1, mut ends, mut weights) == 0
+    assert weight_sample(faces, offsets, skin, hits[2..], 0, 1, mut ends[2..], mut weights) == 1
+    assert ends[2] == 3 && weights[2].bone == 27 && weights[2].value == 0.75
+    assert weight_sample(faces, offsets, skin, hits[2..], 2, 1, mut ends[2..], mut weights) == 0
+    hits[2].ambiguous = 2
+    assert weight_sample(faces, offsets, skin, hits[2..], 0, 1, mut ends[2..], mut weights) == 0
+    hits[0].ambiguous = 0
+    assert weight_sample(faces, offsets, skin, hits, 1, 1, mut ends, mut weights) == 0
+    assert weight_sample(faces, offsets, skin, hits, 1, 1, mut ends[..2], mut weights) == 0
+}

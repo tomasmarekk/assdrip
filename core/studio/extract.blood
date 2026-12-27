@@ -1,0 +1,174 @@
+namespace ad_core
+
+// The importer permits at most 32 source material slots. The state fits
+// in two bit sets plus a flag for whether a second garment remains.
+@repr(C) @derive(Copy)
+pub struct ExtractSlots {
+    pub selected: u32
+    pub used: u32
+    pub skipped: u32
+}
+
+// Start with an empty workspace. The first call authorizes the source
+// before choosing any geometry or allocating a full-size output mask.
+// Stages 1..4 scan space, stage 5 uses original material slot IDs.
+@repr(C)
+pub struct Extraction {
+    pub scan: OpeningScan
+    pub slots: ExtractSlots
+    pub stage: u8
+    pub materials: u8
+    pub start: u64
+}
+
+/// Only a complete mask returns a label (1). Resume on 2. Source errors
+/// use the shared settings codes. They and invalid axes (3) precede
+/// cancellation, which in turn precedes geometric rejection (4).
+@export("ad_extract")
+pub fn extract_page(
+    points: [Position], faces: [Triangle], count: u32, access: EditAccess, chosen: [u64],
+    mut q: Extraction, mut edges: [i64], mut mask: [u8], mut text: [u8],
+) -> u32 {
+    let code = extract_step(points, faces, count, access, chosen, mut q, mut edges, mut mask)
+    let (result, label) = match code {
+        1 => (1u32, extraction_label(q)),
+        13 => (3u32, "Choose X, Y or Z."),
+        14 => (4u32, "These parts are connected or too close to separate."),
+        15 => (4u32, "Choose two separate items."),
+        16 => (4u32, "Choose some of the materials in the current garment."),
+        _ => return code,
+    }
+    if write_label(mut text, label) { result } else { 0 }
+}
+
+priv fn extraction_label(q: Extraction) -> str {
+    if q.materials != 0 { return "Selection" }
+    let right = q.scan.positive != 0
+    match q.scan.axis {
+        0 => if right { "Right" } else { "Left" },
+        1 => if right { "Upper" } else { "Lower" },
+        _ => if right { "Front" } else { "Back" },
+    }
+}
+
+priv fn extract_step(
+    points: [Position], faces: [Triangle], count: u32, access: EditAccess, chosen: [u64],
+    mut q: Extraction, mut edges: [i64], mut mask: [u8],
+) -> u32 {
+    let n = faces.len()
+    let start = q.start
+    if q.stage == 0 {
+        let permit = edit_source(12, access, "")
+        if permit != 3 { return permit }
+        if start != 0 || q.materials > 1 || mask.len() != 0 { return 0 }
+        if q.materials != 0 {
+            q.slots = ExtractSlots { selected: 0, used: 0, skipped: 0 }
+            if n == 0 || extract_slots(count, chosen, faces[..0], 0, mut q.slots, mut mask) != 1 {
+                return 16
+            }
+            q.stage = 5
+            return 2
+        }
+        if q.scan.axis > 2 { return 13 }
+        if chosen.len() != 0 || q.scan.positive > 1 { return 0 }
+        let inf = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+        q.scan.low = inf
+        q.scan.high = scale3(inf, -1.0)
+        q.scan.centered = 1
+        q.scan.sides = 0
+        q.stage = 1
+    } else if mask.len() != n || q.stage > 5 || q.materials != layer_flag(q.stage == 5) ||
+        (q.stage != 5 && chosen.len() != 0) { return 0 }
+    if start >= n { return if n == 0 { 14 } else { 0 } }
+    let end = start + std.num.min(n - start, 2048)
+    if q.stage == 5 {
+        if extract_slots(count, chosen[..0], faces[start..end], layer_flag(end == n),
+            mut q.slots, mut mask[start..end]) != 1 { return 16 }
+        q.start = end
+        return if end == n { 1 } else { 2 }
+    }
+    let stage = q.stage.to_u32() - 1
+    if stage == 2 {
+        if start != 0 ||
+            opening_split(points, faces[..0], stage, mut q.scan, mut edges, mut mask[..0]) != 1 { return 14 }
+        q.stage = 4
+        return 2
+    }
+    let limit = std.num.min(mask.len(), end)
+    if opening_split(points, faces[start..end], stage, mut q.scan, mut edges, mut mask[start..limit]) != 1 {
+        return 14
+    }
+    if end == n && stage < 2 {
+        q.start = 0
+        q.stage += 1
+        return 2
+    }
+    q.start = end
+    if end < n { return 2 }
+    if q.scan.sides != 3 { return 15 }
+    1
+}
+
+priv fn extract_slots(
+    count: u32, chosen: [u64], faces: [Triangle], last: u8,
+    mut state: ExtractSlots, mut mask: [u8],
+) -> u32 {
+    if count > 32 || chosen.len() > count.to_u64() || last > 1 || mask.len() != faces.len() {
+        return 0
+    }
+    for raw in chosen {
+        if raw >= count.to_u64() { return 0 }
+        let bit = 1u32 << raw.to_u32()
+        if (state.selected & bit) != 0 { return 0 }
+        state.selected |= bit
+    }
+    for i in 0..faces.len() {
+        let slot = faces[i].slot
+        if slot >= count { return 0 }
+        let bit = 1u32 << slot
+        state.used |= bit
+        let remove = (state.selected & bit) == 0
+        mask[i] = if remove { 1 } else { 0 }
+        if remove { state.skipped = 1 }
+    }
+    if last == 1 && (state.selected == 0 || state.skipped == 0 ||
+        (state.used & state.selected) != state.selected) { return 0 }
+    1
+}
+
+/// Walk retained corners in source order. Two seam vertices can have the
+/// same original position but distinct fitted positions. Keep their IDs
+/// separate and reject a copy which merged such a pair.
+@export("ad_extract_retained")
+pub fn extract_retained(
+    original: [Position], preview: [Position], faces: [Triangle], skip: [u8],
+    copy: [Position], kept: [Triangle], mut placed: [Position], mut assigned: [u8],
+) -> u32 {
+    if original.len() != preview.len() || faces.len() != skip.len() ||
+        copy.len() != placed.len() || copy.len() != assigned.len() { return 0 }
+    for flag in mut assigned { flag = 0 }
+    let next = 0u64
+    for i in 0..faces.len() {
+        if skip[i] > 1 { return 0 }
+        if skip[i] == 1 { continue }
+        if next == kept.len() { return 0 }
+        let f = faces[i]
+        let g = kept[next]
+        let from = [f.a, f.b, f.c]
+        let to = [g.a, g.b, g.c]
+        for j in 0..3u64 {
+            let a = from[j].to_u64()
+            let b = to[j].to_u64()
+            if a >= original.len() || b >= copy.len() || original[a] != copy[b] ||
+                (assigned[b] != 0 && placed[b] != preview[a]) { return 0 }
+            assigned[b] = 1
+            placed[b] = preview[a]
+        }
+        next += 1
+    }
+    if next != kept.len() { return 0 }
+    for flag in assigned {
+        if flag == 0 { return 0 }
+    }
+    1
+}

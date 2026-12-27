@@ -1,0 +1,111 @@
+namespace ad_core
+
+priv fn pose_frames() -> [f64; 32] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+
+        0.0, 3.0, 0.0, 0.0,
+        -5.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 7.0, 0.0,
+        2.0, -4.0, 6.0, 1.0,
+    ]
+}
+
+test "pose preserves exact sample bits without decomposing or repairing" {
+    let frames = pose_frames()
+    let result = pose_frames()
+    frames[17] = -3.0
+    frames[18] = -0.0
+    frames[20] = std.f64.from_bits(0x7ff8000000000037)
+    assert pose(frames, [NO_PARENT], 24, 2, 1.0 / 12.0, mut result[0..16]) == 1
+    for i in 0..16u64 {
+        assert frames[i + 16].to_bits() == result[i].to_bits()
+    }
+    assert pose(frames, [NO_PARENT], 1, 1, 1e-12, mut result[0..16]) == 1
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+}
+
+test "pose rejects a zero denominator before it can produce a NaN pose" {
+    let frames = pose_frames()
+    let result = pose_frames()
+    assert pose(frames, [NO_PARENT], 1, 0, 0.0, mut result[0..16]) == 0
+    // The sample API also supports a stationary sequence at frame zero.
+    assert pose(frames, [NO_PARENT], 0, 1, 2.0, mut result[0..16]) == 1
+    for i in 0..16u64 {
+        assert frames[i] == result[i]
+    }
+}
+
+test "pose interpolates local scale rotation and translation" (seed: u64) {
+    let t = (1 + seed % 255).to_f64() / 256.0
+    let frames = pose_frames()
+    let result = pose_frames()
+    assert pose(frames, [NO_PARENT], 1, 1, t, mut result[0..16]) == 1
+    let angle = t * 1.5707963267948966
+    assert (result[0] - angle.cos() * (1.0 + 2.0 * t)).abs() < 1e-12
+    assert (result[1] - angle.sin() * (1.0 + 2.0 * t)).abs() < 1e-12
+    assert (result[4] + angle.sin() * (1.0 + 4.0 * t)).abs() < 1e-12
+    assert (result[5] - angle.cos() * (1.0 + 4.0 * t)).abs() < 1e-12
+    assert result[10] == 1.0 + 6.0 * t
+    assert result[12] == 2.0 * t
+    assert result[13] == -4.0 * t
+    assert result[14] == 6.0 * t
+    assert result[15] == 1.0
+}
+
+test "pose rebuilds the child from its local offset and interpolated parent" {
+    let frames = pose_frames()
+    let sequence: Vec<f64> = []
+    for frame in 0..2u64 {
+        for bone in 0..2u64 {
+            for j in 0..16u64 {
+                let x = frames[16 * frame + j]
+                if bone == 1 && j >= 12 {
+                    sequence.push(x + frames[16 * frame + j - 12])
+                } else {
+                    sequence.push(x)
+                }
+            }
+        }
+    }
+    let result = pose_frames()
+    assert pose(sequence, [NO_PARENT, 0], 1, 1, 0.5, mut result) == 1
+    assert (result[28] - 1.0 - 2.0f64.sqrt()).abs() < 1e-12
+    assert (result[29] + 2.0 - 2.0f64.sqrt()).abs() < 1e-12
+    assert (result[30] - 3.0).abs() < 1e-12
+    assert pose(sequence, [NO_PARENT, 1], 1, 1, 0.5, mut result) == 0
+    assert pose(sequence, [NO_PARENT, 0xffffffff], 1, 1, 0.5, mut result) == 0
+}
+
+test "pose rejects invalid time incomplete intervals and bad shapes" {
+    let frames = pose_frames()
+    let result = pose_frames()
+    let nan = std.f64.from_bits(0x7ff8000000000000)
+    assert pose(frames, [NO_PARENT], 1, 1, nan, mut result[0..16]) == 0
+    assert pose(frames, [NO_PARENT], 1, 1, -0.5, mut result[0..16]) == 0
+    assert pose(frames, [NO_PARENT], 1, 1, 1.1, mut result[0..16]) == 0
+    assert pose(frames, [NO_PARENT], 1, 1, 2.0, mut result[0..16]) == 0
+    assert pose(frames, [NO_PARENT], 1, 0, 0.5, mut result[0..16]) == 0
+    assert pose(frames[0..31], [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..15]) == 0
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result) == 0
+}
+
+test "pose rejects shear singular and nonfinite transforms between samples" {
+    let frames = pose_frames()
+    let result = pose_frames()
+    frames[4] = 0.02
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+    frames[4] = 0.0
+    frames[0] = 1e-12
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+    frames[0] = 0.0
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+    frames[0] = -1.0
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+    frames[0] = std.f64.from_bits(0x7ff0000000000000)
+    assert pose(frames, [NO_PARENT], 1, 1, 0.5, mut result[0..16]) == 0
+}

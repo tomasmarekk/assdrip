@@ -1,0 +1,225 @@
+namespace ad_core
+
+test "span selection keeps long edges and excludes locked corners" {
+    let a = panel_zero()
+    let b = point3(0.01, 0.0, 0.0)
+    let c = point3(0.0, 0.005, 0.0)
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let spans = [0u64; 3]
+    assert span_plan([a, b, c], faces, [1, 2, 3], 4, mut spans) == 1
+    assert span_plan([a, b, c], faces, [1, 2, 3], 28, mut spans) == 2
+    assert span_plan([a, scale3(b, 2.0), c], faces, [2, 3, 1], 4, mut spans) == 2
+    assert spans[0] == 1 && spans[1] == 2 && spans[2] == 0
+    assert span_plan([a, b, c], faces, [1, 0, 2], 28, mut spans) == 1
+    assert span_plan([a, b], faces, [1, 2], 4, mut spans) == 0
+}
+
+priv fn single_node(id: u64) -> ContourSample {
+    let nodes = [LatticeNode { id, weight: 0.0 }; 8]
+    nodes[0].weight = 1.0
+    ContourSample { index: id, strength: 1.0, nodes }
+}
+
+test "dense span projects only the deepest sample and caps its lift" {
+    let n = point3(0.0, 0.0, 1.0)
+    let z = panel_zero()
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let probes = [SpanProbe { offset: z, normal: n }; 28]
+    probes[27].offset = point3(0.0, 0.0, -0.02)
+    let field = [z; 3]
+    assert span_project(samples, [0,1,2], 28, probes, mut field) == 1
+    assert field[0].z == 0.012 && field[1] == z && field[2] == z
+    assert span_project(samples, [0,1,3], 28, probes, mut field) == 0
+    let points = [z; 3]
+    field[2] = n
+    assert span_apply(samples, field, 28, mut points) == 1
+    assert points[0].z == 0.012 && points[2].z == 0.018
+}
+
+test "coarse span follows the closest surface, rejecting malformed batches" {
+    let z = panel_zero()
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let root = BvhNode { low: z, high: add3(b, c), start: 0, end: 1, left: 0, right: 0 }
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let probes = [SpanProbe { offset: z, normal: z }; 4]
+    assert span_probe([z,b,c], faces, [0], [0], [root], [z,b,c], samples, [0,1,2], 4, mut probes) == 1
+    let field = [z; 3]
+    assert span_project(samples, [0,1,2], 4, probes, mut field) == 1
+    for p in field { assert p.z > 0.0 }
+    assert span_project(samples, [0,1,2], 28, probes, mut field) == 0
+}
+
+test "ordered crossings preserve shared nodes, repeated faces and hidden vertices" {
+    let z = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let skin = [z, x, y]
+    let body = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let root = [BvhNode { low: z, high: add3(x, y), start: 0, end: 1, left: 0, right: 0 }]
+    let points = [
+        point3(0.1, 0.1, -0.02), point3(0.5, 0.1, -0.003),
+        point3(0.1, 0.5, 0.001), point3(0.6, 0.3, 0.005), point3(0.2, 0.2, -0.04),
+    ]
+    let garment = [
+        body[0], Triangle { a: 1, b: 2, c: 3, slot: 1 }, Triangle { a: 1, b: 3, c: 4, slot: 2 },
+    ]
+    let samples = [single_node(2), single_node(0), single_node(1), single_node(3)]
+    samples[3].nodes[0].id = 0
+    let lookup = [2u64, 3, 1, 4, 0]
+    let field = [z; 4]
+    let expected = [z; 4]
+    let selected = [garment[1], garment[2], garment[0], garment[0]]
+    let spans = [0u64; 12]
+    assert span_plan(points, selected, lookup, 28, mut spans) == 4
+    let probes = [SpanProbe { offset: z, normal: z }; 84]
+    assert span_probe(skin, body, [0], [0], root, points, samples, spans[..9], 28, mut probes) == 1
+    assert span_project(samples, spans[..9], 28, probes, mut expected) == 1
+    assert span_clear(skin, body, [0], [0], root, points, garment, [1,2,0,0], samples, lookup, mut field) == 1
+    assert field == expected && field[0].z > 0.0
+}
+
+test "dense span guards selected face IDs and lookup bounds before projection" {
+    let z = panel_zero()
+    let points = [z, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let root = [BvhNode { low: z, high: add3(points[1], points[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let field = [z; 3]
+    let ids = [0u32; 129]
+    let lookup = [1u64, 2, 3]
+    assert span_clear(points, faces, [0], [0], root, points, faces, ids, samples, lookup, mut field) == 0
+    assert span_clear(points, faces, [0], [0], root, points, faces, [0,1], samples, lookup, mut field) == 0
+    assert span_clear(points, faces, [0], [0], root, points, faces, [0], samples, [1,2,4], mut field) == 0
+    assert span_clear(points, faces, [0], [0], root, points, faces, [0], samples, [1,3,2], mut field) == 0
+    assert span_clear(points, faces, [0], [0], root, points, faces, [0], samples, lookup, mut field[..2]) == 0
+    assert span_clear(points, faces, [0], [0], [], points, faces, [0], samples, lookup, mut field) == 0
+    assert field == [z; 3]
+    assert span_clear(points, faces, [0], [0], root, points, faces, ids[..128], samples, lookup, mut field) == 1
+    for v in field { assert v.z > 0.0 }
+}
+
+test "dense span paging keeps the first pose on ties, saves improvements and checks cancellation" {
+    let source = [panel_zero(), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let root = [BvhNode { low: source[0], high: add3(source[1], source[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let field = [source[1]; 3]
+    let points = source
+    let best = source
+    let state = SpanRounds { cursor: 0, best: 0, round: 0 }
+    let ids = [0u32; 129]
+    assert clear_crossings(source, faces, [0], [0], root, faces, ids, samples, [], 1,
+        mut field, mut points, mut best, mut state) == 2
+    assert points == source && state.cursor == 128 && state.best == 129
+    assert clear_crossings(source, faces, [0], [0], root, faces, ids, samples, [], 0,
+        mut field, mut points, mut best, mut state) == 4
+    assert state.cursor == 128 && points == source && best == source
+    assert clear_crossings(source, faces, [0], [0], root, faces, ids, samples, [], 1,
+        mut field, mut points, mut best, mut state) == 3
+    assert state.round == 1 && state.cursor == 0 && points[0].z > 0.0
+    let improved = points
+    assert clear_crossings(source, faces, [0], [0], root, faces, [0], samples, [], 1,
+        mut field, mut points, mut best, mut state) == 3
+    assert best == improved && state.best == 1
+    state.round = 4
+    points[0].z = -1.0
+    assert clear_crossings(source, faces, [0], [0], root, faces, [0], samples, [], 0,
+        mut field, mut points, mut best, mut state) == 1
+    assert points == improved
+    state.best = 2
+    points[0].z = 0.01
+    assert clear_crossings(source, faces, [0], [0], root, faces, [0], samples, [], 0,
+        mut field, mut points, mut best, mut state) == 1
+    assert points[0].z == 0.01
+    assert clear_crossings(source, faces, [0], [0], root, faces, [], samples, [], 0,
+        mut field, mut points, mut best, mut state) == 1
+    state.cursor = 128
+    assert clear_crossings(source, faces, [0], [0], root, faces, [0], samples, [], 1,
+        mut field, mut points, mut best, mut state) == 0
+}
+
+test "coarse span identity lookup and empty final page apply the accumulated corrections" {
+    let z = panel_zero()
+    let x = point3(0.1, 0.0, 0.0)
+    let y = point3(0.0, 0.1, 0.0)
+    let points = [z,x,y]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let spans = [0u64; 3]
+    let field = [z; 3]
+    let probes = [SpanProbe { offset: z, normal: point3(0.0,0.0,1.0) }; 4]
+    assert project_coarse(samples, faces, [], [], 0, mut spans, mut field, mut points) == 0xffffffffffffffff
+    assert project_coarse(samples, faces, [], [], 1, mut spans, mut field, mut points) == 2
+    assert spans == [0,1,2]
+    assert project_coarse(samples, [], [], probes[..3], 1, mut spans, mut field, mut points) == 0
+    assert project_coarse(samples, [], [], probes, 1, mut spans[..2], mut field, mut points) == 0
+    let short = [Triangle { a: 2, b: 2, c: 2, slot: 0 }]
+    assert project_coarse(samples, short, [], probes, 1, mut spans, mut field, mut points) == 1
+    assert points[0] == z && field[0].z > 0.0
+    assert project_coarse(samples, [], [], [], 0, mut spans, mut field, mut points) == 1
+    assert points[0] == field[0] && points[1] == add3(x, field[1])
+}
+
+test "accessories require a strict improvement after limiting their displacement" {
+    let source = [panel_zero(), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let root = [BvhNode { low: source[0], high: add3(source[1], source[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let field = [panel_zero(); 3]
+    let points = source
+    let best = source
+    let original = source
+    let state = SpanRounds { cursor: 0, best: 0, round: 0 }
+    assert refine_spans(source, faces, [0], [0], root, faces, [0], samples, [], 1, [], 0.001,
+        mut original[..2], mut field, mut points, mut best, mut state) == 0
+    assert refine_spans(source, faces, [0], [0], root, faces, [0], samples, [], 0, [], 0.001,
+        mut original, mut field, mut points, mut best, mut state) == 4
+    assert original == source && points == source
+    assert refine_spans(source, faces, [0], [0], root, faces, [0], samples, [], 1, [], 0.001,
+        mut original, mut field, mut points, mut best, mut state) == 3
+    assert state.initial == 1 && state.round == 1 && original == source
+    points[0].z = 0.02
+    assert refine_spans(source, faces, [0], [0], root, faces, [], samples, [], 1, [], 0.001,
+        mut original, mut field, mut points, mut best, mut state) == 3
+    assert state.phase == SPAN_VERIFY && original == source && points[0].z == 0.001 * 0.68
+    assert refine_spans(source, faces, [0], [0], root, faces, [0], samples, [], 1, [], 0.001,
+        mut original, mut field, mut points, mut best, mut state) == 1
+    assert original == source
+    assert refine_spans(source, faces, [0], [0], root, faces, [], samples, [], 1, [], 0.001,
+        mut original, mut field, mut points, mut best, mut state) == 1
+    assert original == points
+}
+
+test "placed corrections rebase the cap and saved pose before clearing a second time" {
+    let source = [panel_zero(), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let samples = [single_node(0), single_node(1), single_node(2)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let points = source
+    let field = [panel_zero(); 3]
+    let best = source
+    let anchor = source
+    let state = SpanRounds { cursor: 0, best: 0, round: 0 }
+    points[0].z = 0.02
+    assert refine_spans([], [], [], [], [], faces, [], samples, [], 1, source, 0.0,
+        mut anchor, mut field, mut points, mut best, mut state) == 5
+    assert state.phase == SPAN_CLIP
+    assert refine_spans([], [], [], [], [], faces, [], samples, [], 0, source, 0.0,
+        mut anchor, mut field, mut points, mut best, mut state) == 4
+    assert points[0].z == 0.02 && anchor == source
+    for i in 0..6u64 {
+        let status = refine_spans([], [], [], [], [], faces, [], samples, [], 1, source, 0.0,
+            mut anchor, mut field, mut points, mut best, mut state)
+        assert status == (if i == 5 { 3u32 } else { 5u32 })
+    }
+    assert state.phase == SPAN_RECLEAR && state.cursor == 0 && state.round == 0
+    assert points[0].z == 0.008 && anchor == points && best == points
+    points[0].z = 0.03
+    assert refine_spans([], [], [], [], [], faces, [], samples, [], 1, source, 0.0,
+        mut anchor, mut field, mut points, mut best, mut state) == 5
+    assert state.phase == SPAN_FINAL
+    assert refine_spans([], [], [], [], [], faces, [], samples, [], 1, source, 0.0,
+        mut anchor, mut field, mut points, mut best, mut state) == 1
+    assert points[0].z == 0.008 + 0.005
+}

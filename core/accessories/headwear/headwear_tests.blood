@@ -1,0 +1,299 @@
+namespace ad_core
+
+test "headwear upper median preserves signed zeros and negative values" (seed: u64) {
+    let n = (seed % 1024 + 1).to_f64()
+    assert head_middle([-n, 2.0 * n, 0.0, -0.0]).to_bits() == 0
+    assert head_middle([-n, -0.0, n]).to_bits() == 0x8000000000000000
+    assert head_middle([n, -n, -3.0 * n, -2.0 * n, -n, 2.0 * n, 3.0 * n]) == -n
+}
+
+test "headwear visor scan joins sparse edges across batches on all axes" {
+    let axes = [head_axis(0), head_axis(1), head_axis(2)]
+    let zero = panel_zero()
+    let a = Triangle { a: 0, b: 1, c: 1, slot: 0 }
+    let b = Triangle { a: 1, b: 2, c: 2, slot: 0 }
+    let c = Triangle { a: 2, b: 3, c: 3, slot: 0 }
+    let d = Triangle { a: 3, b: 0, c: 0, slot: 0 }
+    for up in 0..3u32 {
+        let grid = HeadScan { low: zero, extent: 68.0, height: 0.0, axis: up }
+        let result = [HeadOpening { center: zero, span: zero, score: 0.0 }]
+        let cells = Vec.filled<f64>(5184, std.f64.INFINITY)
+        let points = [
+            head_plane(point3(10.0, 0.0, 10.0), 2 - up), head_plane(point3(58.0, 0.0, 10.0), 2 - up),
+            head_plane(point3(58.0, 0.0, 58.0), 2 - up), head_plane(point3(10.0, 0.0, 58.0), 2 - up),
+        ]
+        assert head_scan(points, [a, b, c], axes, grid, 1, mut cells, mut result) == 1
+        assert result[0].score == 0.0
+        assert head_scan(points, [d], axes, grid, 1, mut cells, mut result) == 1
+        assert result[0].score == 47.0 * 47.0
+        assert head_plane(result[0].span, up) == point3(47.0, 1.0, 47.0)
+        assert head_plane(result[0].center, up) == point3(34.5, -0.5, 34.5)
+        assert head_scan(points[..3], [d], axes, grid, 0, mut cells, mut result) == 0
+        assert head_scan(points, [a], axes, grid, 0, mut cells[..96], mut result) == 0
+    }
+}
+
+// A 20 by 20 opening exercises both sides of the roof threshold under
+// the interpreter's byte budget. The native case below uses all 96 rows.
+test "headwear crown rejects 199 roof cells but keeps 200 of 400" {
+    let zero = panel_zero()
+    let grid = HeadScan { low: zero, extent: 24.0, height: 20.0, axis: 3 }
+    let cells = Vec.filled<f64>(576, std.f64.INFINITY)
+    let result = HeadOpening { center: zero, span: zero, score: 0.0 }
+    for z in 1..23u64 {
+        for x in 1..23u64 {
+            if x == 1 || z == 1 || x == 22 || z == 22 { cells[24 * z + x] = 0.0 }
+            else if z < 12 { cells[24 * z + x] = 20.0 }
+        }
+    }
+    cells[50] = std.f64.INFINITY
+    head_regions(cells, grid, 24, zero, 1.0, mut result)
+    assert result.score == 0.0
+    cells[50] = 20.0
+    head_regions(cells, grid, 24, zero, 1.0, mut result)
+    assert result.span == point3(20.0, 1.0, 20.0)
+    assert result.center == point3(11.5, 0.8, 11.5)
+}
+
+@tag("native")
+test "headwear crown requires a roof over half of the opening" {
+    let zero = panel_zero()
+    let grid = HeadScan { low: zero, extent: 91.0, height: 20.0, axis: 3 }
+    let cells = Vec.filled<f64>(9216, std.f64.INFINITY)
+    let result = HeadOpening { center: zero, span: zero, score: 0.0 }
+    for z in 20..75u64 {
+        for x in 20..75u64 {
+            if x == 20 || z == 20 || x == 74 || z == 74 { cells[96 * z + x] = 0.0 }
+        }
+    }
+    head_regions(cells, grid, 96, zero, 1.0, mut result)
+    assert result.score == 0.0
+    for z in 21..74u64 {
+        for x in 21..74u64 { cells[96 * z + x] = 20.0 }
+    }
+    head_regions(cells, grid, 96, zero, 1.0, mut result)
+    assert result.span == point3(53.0, 1.0, 53.0)
+    assert result.center == point3(47.0, 0.8, 47.0)
+}
+
+@tag("native")
+test "headwear orientation levels both signs of each crown axis" {
+    let up = head_axis(1)
+    let turn = PatternBasis { x: head_axis(2), y: up, z: head_axis(0) }
+    let size = head_splat(1.0)
+    let zero = panel_zero()
+    assert head_orient([up], zero, size, 1, mut turn) == 1.0
+    assert turn.x == head_axis(2) && turn.y == up && turn.z == head_axis(0)
+    assert head_orient([up], zero, size, 5, mut turn) == -1.0
+    assert head_orient([], zero, size, 1, mut turn) == -1.0
+    for axis in 0..3u32 {
+        for sign in [-1.0f64, 1.0] {
+            turn = PatternBasis { x: head_axis(0), y: up, z: head_axis(2) }
+            let crown = scale3(head_axis(axis), sign)
+            assert head_orient([crown], zero, size, 1, mut turn) == 1.0
+            let diff = sub3(pattern_rotate(turn, crown), up)
+            assert dot3(diff, diff) < 1e-24
+        }
+    }
+}
+
+test "headwear support distinguishes an open temple from a closed strap" {
+    let points = [point3(0.0, 0.0, 0.4), point3(0.4, 0.0, -0.8),
+        point3(-0.4, 0.0, -0.8), point3(0.0, 0.0, -0.6)]
+    let pivot = [panel_zero()]
+    let size = head_splat(1.0)
+    let a = head_splat(-0.08)
+    let b = head_splat(0.08)
+    assert head_strap(points[..3], size, a, b, 0.1, mut pivot) == 0.0
+    assert head_strap(points, size, a, b, 0.1, mut pivot) > 0.0
+    assert pivot[0].y == 0.1
+    let turn = PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) }
+    let local = [points[0], points[1], points[2], points[3]]
+    assert visor_pose(5, turn, panel_zero(), 1.0, [], mut local) == 1
+    assert local[1] == points[1] && local[2] == points[2]
+    assert visor_pose(5, turn, panel_zero(), 1.0, [], mut local[..3]) == 2
+    assert visor_flex(mut points, 1.0) == 1
+    assert points[1].x == 0.4
+    assert visor_flex(mut points[..3], 1.0) == 2
+    assert points[1].x > 0.4 && points[1].x == -points[2].x
+    assert local[1] == points[1] && local[2] == points[2]
+    assert visor_flex(mut points, std.f64.INFINITY) == 0
+}
+
+test "headwear probe grid de-duplicates across batches" {
+    let z = panel_zero()
+    let a = head_axis(0)
+    let b = head_axis(1)
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let occupied = Vec.filled<u8>(4096, 0)
+    let probes = Vec.filled<Position>(4096, z)
+    assert visor_probes([z, a, b], [face], z, 15.99, 0, mut occupied, mut probes) == 8
+    assert visor_probes([z, a, b], [face], z, 15.99, 7, mut occupied, mut probes) == 8
+    assert visor_probes([z, a], [face], z, 15.99, 7, mut occupied, mut probes) == 0
+}
+
+@tag("native")
+test "headwear trial ties preserve input order" {
+    let z = panel_zero()
+    let a = head_axis(0)
+    let b = head_axis(1)
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let nodes = [BvhNode { low: z, high: add3(a, b), start: 0, end: 1, left: 0, right: 0 }]
+    let trials: Vec<VisorTrial> = []
+    for _ in 0..5u64 { trials.push(VisorTrial { score: std.f64.INFINITY, at: z, turn: [z; 3] }) }
+    // Trials 4 and 6 have the same gap and opposite lifts.
+    for i in [4u32, 6u32] {
+        let status = provide { DressMath } {
+            visor_rank([z, a, b], [face], [0], [0], nodes, [z], head_splat(0.2), i, mut trials)
+        }
+        assert status == 1
+    }
+    assert trials[0].score == trials[1].score
+    assert trials[0].at.y > trials[1].at.y
+    let invalid = provide { DressMath } {
+        visor_rank([z, a, b], [face], [0], [1], nodes, [z], z, 0, mut trials)
+    }
+    assert invalid == 0
+    let stale = provide { DressMath } {
+        visor_rank([z, a, b], [face], [0], [0], nodes, [z], z, 252, mut trials)
+    }
+    assert stale == 0
+}
+
+test "headwear support offsets use the minimum rigid shift with stable signs" {
+    let zero = panel_zero()
+    let shifts = [zero; 5]
+    let body = [point3(0.0, 0.15, 0.0)]
+    let hat = [point3(0.0, 0.147, 0.0)]
+    assert head_offsets(body, hat, zero, 0.15, 0, mut shifts) == 1
+    assert shifts[0].z == 0.0 && shifts[0].y > 0.003 && shifts[0].y < 0.006
+    assert shifts[1].z > 0.0 && shifts[2].z == -shifts[1].z
+    assert head_offsets(body, hat, zero, 0.0, 0, mut shifts) == 0
+    assert head_offsets(body, hat, zero, 0.15, 0, mut shifts[..4]) == 0
+}
+
+test "visor centering, ranked trial and skull expansion stay separate" {
+    let center = point3(0.25, 0.5, 0.75)
+    let turn = PatternBasis { x: head_axis(1), y: head_axis(2), z: head_axis(0) }
+    let p = [point3(0.75, 0.5, 0.25)]
+    let out = [panel_zero()]
+    assert visor_pose(0, turn, center, 2.0, p, mut out) == 1
+    assert out[0] == point3(0.0, 0.5, -0.5)
+    assert visor_pose(1, turn, center, 1.0, p, mut out) == 1
+    assert out[0] == point3(0.5, 1.25, 1.25)
+    for mode in 2u32..5 {
+        let factor = [1.01f64, 1.04, 1.08][mode.to_u64() - 2]
+        let slide = if mode == 2 { -0.003f64 } else { 0.0f64 }
+        assert visor_pose(mode, turn, center, 1.0, p, mut out) == 1
+        assert out[0] == point3(0.25 + 0.5 * factor, 0.5, 0.75 - 0.5 * factor + slide)
+    }
+    assert visor_pose(5, turn, center, 1.0, p, mut out) == 0
+    assert visor_pose(0, turn, center, 1.0, p, mut out[..0]) == 0
+    assert visor_pose(1, turn, center, 1.0, [head_splat(std.f64.INFINITY)], mut out) == 0
+}
+
+test "visor penetration excludes exact tolerance, ambiguous and glancing hits" {
+    let z = panel_zero()
+    let skin = [z, head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: z, high: point3(1.0, 1.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let p = point3(0.25, 0.25, -0.00010000001)
+    let queries = [p, point3(0.25, 0.25, -0.0001), point3(0.25, 0.25, 0.002),
+        point3(-2.0, -2.0, -0.1)]
+    assert visor_inside(skin, faces, [0], [0], nodes, queries) == 2
+    assert visor_inside(skin, faces, [8], [0], nodes, queries) == 2
+    assert visor_inside(skin, faces, [16], [0], nodes, queries) == 1
+    assert visor_inside(skin, faces, [0], [1], nodes, queries) == 0
+    assert visor_inside(skin, faces, [0], [0], nodes, [p; 128]) == 129
+    assert visor_inside(skin, faces, [0], [0], nodes, [p; 129]) == 0
+}
+
+test "headwear scan respects the upright threshold and the tilted view budget" {
+    assert crown_more(CROWN_START, 0.699999, 100000)
+    assert !crown_more(CROWN_START, 0.70, 1)
+    assert crown_more(CROWN_START + 4, 1.0, 100000)
+    assert !crown_more(CROWN_START + 5, 0.1, 1)
+    assert crown_more(CROWN_START + 5, 0.0, 65536)
+    assert !crown_more(CROWN_START + 5, 0.0, 65537)
+    assert !crown_more(CROWN_START + 21, 0.0, 2)
+    assert !crown_more(CROWN_FIXED, 0.0, 2)
+}
+
+@tag("native")
+test "headwear scan pauses before a bad tail and rejects invalid state" {
+    let z = panel_zero()
+    let survey = HeadSurvey {
+        turn: [head_axis(0), head_axis(1), head_axis(2)], center: z, span: z,
+        score: 0.0, low: z, high: z, first: 0, view: 0, up: 0,
+    }
+    let points = [z, head_splat(68.0), head_splat(10.0), head_splat(58.0),
+        point3(58.0,10.0,10.0), point3(10.0,58.0,58.0)]
+    let cells = Vec.filled<f64>(5184, 42.0)
+    let empty = HeadFrame { turn: [z; 3], bridge: z, scale: 0.0 }
+    let frame = [empty]
+    let faces = Vec.filled<Triangle>(4097, tri(0,0,0))
+    faces[4096] = tri(2,3,8)
+    assert head_survey(points, faces, [], 0, mut survey, mut cells, mut frame[..0]) == 3
+    assert survey.first == 4096 && survey.view == 0
+    assert head_survey(points, faces, [], 1, mut survey, mut cells, mut frame[..0]) == 4
+    assert survey.first == 4096 && survey.view == 0
+    assert head_survey(points, faces, [], 0, mut survey, mut cells, mut frame[..0]) == 0
+    survey.first = 0
+    survey.view = 25
+    assert head_survey(points, faces, [], 0, mut survey, mut cells, mut frame[..0]) == 0
+    survey.view = 0
+    assert head_survey(points, faces, [], 0, mut survey, mut cells[..5183], mut frame[..0]) == 0
+
+    // The tilted square has equal projected area in planes 1 and 2.
+    let edges = [tri(2,4,4), tri(4,3,3), tri(3,5,5), tri(5,2,2)]
+    assert head_survey(points, edges, [], 0, mut survey, mut cells, mut frame[..0]) == 3
+    assert survey.view == 1 && survey.score == 0.0
+    assert head_survey(points, edges, [], 0, mut survey, mut cells, mut frame[..0]) == 3
+    assert survey.view == 2 && survey.up == 1 && survey.score == 47.0 * 47.0
+    assert head_survey(points, edges, [], 0, mut survey, mut cells, mut frame[..0]) == 1
+    assert survey.up == 1 && survey.center == point3(34.5,-0.5,34.5)
+}
+
+test "visor trial budget clamps both ends at exact face thresholds" {
+    assert visor_budget(0) == 0
+    assert visor_budget(1) == 28
+    assert visor_budget(42857) == 28 && visor_budget(42858) == 27
+    assert visor_budget(200000) == 6 && visor_budget(200001) == 5
+    assert visor_budget(std.u64.MAX) == 5
+}
+
+@tag("native")
+test "visor ranking yields before the first score and after every proposal" {
+    let z = panel_zero()
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let frame = Vec.filled<Triangle>(4097, tri(0, 1, 2))
+    let occupied = Vec.filled<u8>(4096, 0)
+    let probes = Vec.filled<Position>(4096, z)
+    let nodes = [BvhNode { low: z, high: add3(x, y), start: 0, end: 1, left: 0, right: 0 }]
+    let trials: Vec<VisorTrial> = []
+    for _ in 0..28u64 { trials.push(VisorTrial { score: 0.0, at: z, turn: [z; 3] }) }
+    let search = VisorSearch { low: z, high: add3(x, y), dest: head_splat(0.2) }
+    assert visor_search([], [], [], [], [], [z, x, y], frame, mut occupied, mut probes,
+        mut trials[..27], mut search) == 0
+    for end in [4096u64, 4097] {
+        assert visor_search([], [], [], [], [], [z, x, y], frame, mut occupied, mut probes,
+            mut trials, mut search) == 1
+        assert search.first == end && search.next == 0 && search.filled == 7
+    }
+    assert trials[27].score == std.f64.INFINITY
+    for i in 0..252u32 {
+        assert search.next == i
+        let status = visor_search([z, x, y], frame[..1], [0], [0], nodes, [z, x, y], frame,
+            mut occupied, mut probes, mut trials, mut search)
+        if i < 251 { assert status == 1 } else { assert status == 28 }
+    }
+    assert trials[27].score.is_finite()
+    for i in 1..28u64 { assert trials[i - 1].score <= trials[i].score }
+    assert visor_search([z, x, y], frame[..1], [0], [0], nodes, [z, x, y], frame,
+        mut occupied, mut probes, mut trials, mut search) == 0
+    search.next = 0
+    search.filled = 4097
+    assert visor_search([z, x, y], frame[..1], [0], [0], nodes, [z, x, y], frame,
+        mut occupied, mut probes, mut trials, mut search) == 0
+}

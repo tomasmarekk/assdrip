@@ -20,6 +20,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
+  BLOOD_CPU: generic
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_DEV_DEBUG: "0"
@@ -30,7 +31,8 @@ jobs:
   native:
     name: Windows x64 / ${{ matrix.task }}
     runs-on: windows-2025
-    timeout-minutes: 60
+    # The full interpreter suite alone can take half an hour on Windows.
+    timeout-minutes: ${{ matrix.task == 'tests' && 120 || 60 }}
     strategy:
       fail-fast: false
       matrix:
@@ -49,30 +51,63 @@ jobs:
           rustup toolchain install 1.97.0 --profile minimal --component rustfmt,clippy
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           rustup override set 1.97.0
+      - name: Install pinned Windows Blood toolchain
+        run: |
+          $bin = ./.github/scripts/Install-Blood.ps1 -Destination "$env:RUNNER_TEMP/blood"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $bin
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          workspaces: native/rust
           key: ${{ matrix.task }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Test the Blood kernel
+        if: matrix.task == 'tests'
+        working-directory: core
+        run: |
+          blood check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ../tests/Test-BloodNative.ps1 -Mode release
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test --engine native --guard --skip-tag vm
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test --engine vm --skip-tag native
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          foreach ($case in 'interchange/binary_tests.blood', 'viewport/appearance_tests.blood') {
+            blood test $case --engine vm --tag vm --fuzz 1024
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
       - name: Check formatting
         if: matrix.task == 'tests'
+        working-directory: native/rust
         run: cargo fmt --all -- --check
       - name: Check all workspace targets
         if: matrix.task == 'tests'
+        working-directory: native/rust
         run: cargo check --workspace --all-targets --locked
       - name: Deny Clippy warnings
         if: matrix.task == 'tests'
+        working-directory: native/rust
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test the workspace including interchange and mesh fixtures
         if: matrix.task == 'tests'
+        working-directory: native/rust
         run: cargo test --workspace --locked
       - name: Build the release executable
         if: matrix.task == 'release'
         run: |
-          $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$HOME=Build",
-            "--remap-path-prefix=$env:GITHUB_WORKSPACE=AssDrip",
-            "--remap-path-prefix=$($HOME.Replace('\','/'))=Build") -join [char]31
-          $env:_CL_ = "/experimental:deterministic `"/pathmap:$HOME=Build`""
-          cargo build --release --locked --target x86_64-pc-windows-msvc
+          ./packaging/Build-Desktop.ps1
+          ./tests/Test-KernelABI.ps1 -Header target/x86_64-pc-windows-msvc/release/ad_core.h
+          ./tests/Test-DesktopPair.ps1
+          ./tests/Test-DesktopNotices.ps1
+          blood check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood lint
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          blood test
       - name: Inspect a garment in all four formats with the built executable
         if: matrix.task == 'release'
         run: |
@@ -127,6 +162,9 @@ jobs:
       - name: Type check and build the UI
         working-directory: apps/assdrip/ui
         run: npm run build
+      - name: Check client-only resolution and emitted UI modules
+        working-directory: apps/assdrip/ui
+        run: node test/client-only.mjs
       - name: Exercise the built workspace and window controls in Chrome
         working-directory: apps/assdrip/ui
         run: npm run test:studio
@@ -156,6 +194,7 @@ jobs:
       - name: Scan the commit history for secrets
         run: gitleaks git --log-opts="HEAD" --redact --no-banner .
       - name: Check Cargo.lock against RustSec
+        working-directory: native/rust
         run: cargo audit
       - name: Check UI dependencies for high and critical vulnerabilities
         working-directory: apps/assdrip/ui

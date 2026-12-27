@@ -1,0 +1,83 @@
+namespace ad_core
+
+priv fn cloud_fixture() -> GloveSampling {
+    let identity = [head_axis(0), head_axis(1), head_axis(2)]
+    let zero = panel_zero()
+    GloveSampling {
+        root: zero, frame: identity, length: 1.0, middle: zero, scale: 0.0, lo: zero, hi: zero,
+        turn: identity, shift: zero, cursor: 0, count: 0, skin: 0, phase: 0,
+    }
+}
+
+test "glove clouds retain the first source index before the stride changes at 481" {
+    let points: Vec<Position> = []
+    let current: Vec<Position> = []
+    for i in 0..481u64 {
+        points.push(point3((i % 18).to_f64(), (i / 18 % 18).to_f64(), (i / 324).to_f64()))
+        current.push(head_splat(i.to_f64()))
+    }
+    points.push(point3(0.01, 0.0, 0.0))
+    current.push(head_splat(-1.0))
+    let words = Vec.filled<u32>(GLOVE_WORDS + 481, 123)
+    let out = Vec.filled<Position>(960, panel_zero())
+    for k in [63u64, 64, 480, 481, 482] {
+        let s = cloud_fixture()
+        assert glove_cloud_bounds(points[..k], mut s) == 3
+        let code = glove_coarse(points[..k], current[..k], mut words, mut out, mut s)
+        if k == 63 { assert code == 1; continue }
+        let stride = if k > 480 { 2u64 } else { 1 }
+        let count = if k > 480 { 241u64 } else { k }
+        assert code == 3 && s.phase == 2 && s.count == count
+        for i in 0..count {
+            assert out[i] == glove_relative(s, points[stride * i])
+            assert out[count + i] == current[stride * i]
+        }
+    }
+}
+
+test "a flat prefix postpones cancellation until the extent is known" {
+    let s = cloud_fixture()
+    let points = Vec.filled<Position>(4097, panel_zero())
+    assert glove_cloud_bounds(points, mut s) == 4 && s.cursor == 4096
+    assert glove_cloud_bounds(points, mut s) == 1
+    s = cloud_fixture()
+    points[4096] = head_axis(0)
+    assert glove_cloud_bounds(points, mut s) == 4
+    assert glove_cloud_bounds(points, mut s) == 3 && s.phase == 1
+}
+
+@tag("native")
+test "glove skin uses a half open cuff, a strict radius and the first point per cell" {
+    let s = cloud_fixture()
+    s.phase = 2
+    s.count = 64
+    s.scale = 1.0
+    let words = Vec.filled<u32>(GLOVE_WORDS, 0)
+    let out = Vec.filled<Position>(160, panel_zero())
+    let body = [point3(0.0, -1.35, 0.0), point3(0.0, -1.34, 0.0), point3(0.0, 0.1, 0.0),
+                point3(0.6, 0.0, 0.0), point3(0.599, 0.0, 0.0), point3(-0.599, 0.0, 0.0)]
+    assert glove_clouds([], [], body, mut words, mut out, mut s) == 1
+    assert s.skin == 3
+    assert out[128] == body[0] && out[129] == body[4] && out[130] == body[5]
+}
+
+@tag("native")
+test "glove clouds reject short scratch, malformed cursors, invalid data and unmatched batches" {
+    let s = cloud_fixture()
+    let words = Vec.filled<u32>(GLOVE_WORDS, 0)
+    let out = [panel_zero()]
+    let p = [panel_zero(), head_axis(0)]
+    assert glove_clouds(p, [], [], mut words, mut out, mut s) == 0
+    assert glove_clouds(p, p, [], mut words[..214], mut out, mut s) == 0
+    s.cursor = 3
+    assert glove_clouds(p, p, [], mut words, mut out, mut s) == 0
+    s.cursor = 0
+    assert glove_clouds(p, p, [], mut words, mut out, mut s) == 3
+    assert glove_clouds(p, p, [], mut words, mut out, mut s) == 0
+    s.phase = 3
+    assert glove_clouds(p, [], [], mut words, mut out, mut s) == 0
+    assert glove_clouds(p[..1], [], [], mut words, mut out, mut s) == 2
+    assert out[0] == point3(-0.5, 0.0, 0.0)
+    p[0].x = std.f64.INFINITY
+    assert glove_clouds(p[..1], [], [], mut words, mut out, mut s) == 0
+}

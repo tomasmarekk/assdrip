@@ -1,0 +1,251 @@
+namespace ad_core
+
+// The frame can be reflected on the right hand. Fingers are ordered
+// from pinky to index. Joint IDs are hand, two twists, two thumb joints,
+// then the two knuckles of each finger. A missing twist uses the forearm.
+@repr(C)
+pub struct GloveShell {
+    pub root: Position
+    pub frame: PatternBasis
+    pub length: f64
+    pub forearm: Position
+    pub fingers: [f64; 4]
+    pub joints: [u32; 13]
+    pub mode: u32
+}
+
+priv fn shell_check(hand: GloveShell, bones: u32) -> u32 {
+    if hand.mode == 0 { return 1 }
+    if hand.mode > 2 || !finite3(hand.root) || !finite3(hand.forearm) || !finite3(hand.frame.x) ||
+        !finite3(hand.frame.y) || !finite3(hand.frame.z) || !hand.length.is_finite() || hand.length <= 0.0 { return 0 }
+    for id in hand.joints { if id >= bones { return 0 } }
+    for i in 0..4u64 {
+        if !hand.fingers[i].is_finite() { return 0 }
+        if i > 0 && hand.fingers[i] - hand.fingers[i - 1] < 0.08 { return 1 }
+    }
+    2
+}
+
+// Accumulate the two twist shares on the same joint when the rig lacks
+// twist helpers. Bone order is also the tie-break for the shared reducer.
+priv fn shell_add(mut row: [Weight], n: u64, bone: u32, amount: f64) -> u64 {
+    let i: u64 = 0
+    while i < n && row[i].bone < bone { i += 1 }
+    if i < n && row[i].bone == bone {
+        row[i].value += amount
+        return n
+    }
+    let j = n
+    while j > i {
+        row[j] = row[j - 1]
+        j -= 1
+    }
+    row[i] = Weight { bone, value: amount }
+    n + 1
+}
+
+priv fn shell_pair(
+    hand: GloveShell, mut row: [Weight], n: u64, i: u64, amount: f64, mix: f64,
+) -> u64 {
+    if amount <= 0.0 { return n }
+    let count = shell_add(mut row, n, hand.joints[i], amount * (1.0 - mix))
+    shell_add(mut row, count, hand.joints[i + 1], amount * mix)
+}
+
+priv fn shell_weights(hand: GloveShell, point: Position, mut row: [Weight]) -> u64 needs { DressMath } {
+    let v = divide3(sub3(point, hand.root), hand.length)
+    let x = dot3(hand.frame.x, v)
+    let t = -dot3(hand.frame.y, v)
+    let z = dot3(hand.frame.z, v)
+    let radius = DressMath.hypot(x, z)
+    let s = dot3(v, hand.forearm)
+    if row.len() < 13 || !finite3(v) || !radius.is_finite() || !s.is_finite() || !t.is_finite() { return 0 }
+    let matched = hand.mode == 2
+
+    // A wide cuff spreads the wrist bend over a longer axial interval.
+    let width: f64 = if matched { 0.70 } else { 0.65 }
+    let bias: f64 = if matched { 0.07 } else { 0.0 }
+    let arm = dress_ease(0.5 - (s + bias) / (width * (radius * 2.7).max(1.0)))
+    let upper = dress_ease((-s - 0.42) / 0.70) * dress_ease(-t / 0.30)
+    let n = shell_pair(hand, mut row, 0, 1, arm, upper)
+
+    // The thumb lies diagonally toward the palm on both hands. A known
+    // finger row permits a narrower band and a stronger knuckle hinge.
+    let diagonal = (x + z) * 0.7
+    let reach = if matched {
+        dress_ease((diagonal - 0.11) / 0.32) * dress_ease((1.16 - t) / 0.45)
+    } else {
+        0.60 * dress_ease((diagonal - 0.06) / 0.42) * dress_ease((1.07 - t) / 0.54)
+    }
+    let bend = if matched { dress_ease((t - 0.27) / 0.54) } else { dress_ease((t - 0.23) / 0.44) }
+    let thumb = (1.0 - arm) * reach * dress_ease((t - 0.07) / 0.40) * (0.60 / radius.max(0.60))
+    n = shell_pair(hand, mut row, n, 3, thumb, bend)
+    let palm = 1.0 - arm - thumb
+    let curl = palm * if matched {
+        dress_ease((t - 0.28) / 0.45) * (0.37 / radius.max(0.37))
+    } else {
+        0.75 * dress_ease((t - 0.28) / 0.55) * (0.40 / radius.max(0.40))
+    }
+    let flex = if matched { 0.48 * dress_ease((t - 0.55) / 0.52) } else { 0.20 * dress_ease((t - 0.55) / 0.55) }
+    let across = if matched { x * 0.98 + 0.11 * (t - 0.65) } else { x }
+    let remaining = 1.0f64
+    for i in 0..4u64 {
+        let next = 0.0f64
+        if i < 3 {
+            let at = hand.fingers[i]
+            next = ((across - at) / (hand.fingers[i + 1] - at)).clamp(0.0, 1.0)
+            if matched { next += 0.22 * (dress_ease(next) - next) }
+        }
+        n = shell_pair(hand, mut row, n, 5 + i * 2, (remaining - next) * curl, flex)
+        remaining = next
+    }
+    shell_add(mut row, n, hand.joints[0], palm - curl)
+}
+
+// A batch writes directly into the pending CSR skin. Preserve the running
+// influence count in the first offset. A rejected row discards the batch.
+@export("ad_glove_shell")
+pub fn glove_shell(
+    hands: [GloveShell], bones: u32, points: [Position], sides: [u8],
+    mut offsets: [u32], mut output: [Influence],
+) -> u32 {
+    if hands.len() != 2 || points.len() != sides.len() || offsets.len() != points.len() + 1 { return 0 }
+    let status = [shell_check(hands[0], bones), shell_check(hands[1], bones)]
+    let row = [Weight { bone: 0, value: 0.0 }; 13]
+    let base = offsets[0].to_u64()
+    let written: u64 = 0
+    let capacity = output.len()
+    for i in 0..points.len() {
+        let side = sides[i].to_u64()
+        if side > 1 { return 0 }
+        if status[side] != 2 { return status[side] }
+        let count = provide { DressMath } { shell_weights(hands[side], points[i], mut row) }
+        if count == 0 { return 0 }
+        let (size, _) = budget(mut row[0..count], [], 8, false, mut output[written..capacity])
+        if size == 0 || base + written + size > 0xffffffff { return 0 }
+        written += size
+        offsets[i + 1] = (base + written).to_u32()
+    }
+    2
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveStrain {
+    pub pass: u64
+    pub cursor: u64
+    pub peak: f64
+    pub updates: u64
+}
+
+// No edge of a settled triangle can start violating the bound until
+// one of its seam representatives moves. Keep a pass number for each
+// representative, including changes earlier in the current sweep.
+@inline(always)
+priv fn glove_strain(
+    seated: [Position], faces: [Triangle], seams: [u64], pass: u8,
+    mut shift: [Position], mut changed: [u8], mut updates: u64,
+) -> f64 {
+    let peak = 0.0f64
+    let previous = pass - 1
+    for f in faces {
+        let id = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        for i in 0..3u64 {
+            if id[i] >= seams.len() || seams[id[i]] >= seated.len() { return -1.0 }
+            id[i] = seams[id[i]]
+        }
+        if changed.len() != 0 && changed[id[0]] < previous && changed[id[1]] < previous &&
+            changed[id[2]] < previous {
+            continue
+        }
+        for i in 0..3u64 {
+            let a = id[i]
+            let b = id[(i + 1) % 3]
+            let delta = sub3(shift[b], shift[a])
+            let limit = panel_sq(sub3(seated[a], seated[b])) * (0.45 * 0.45)
+            let sq = panel_sq(delta)
+            if !limit.is_finite() || !sq.is_finite() { return -1.0 }
+            if limit > 0.0 && sq > limit {
+                let ratio = (sq / limit).sqrt()
+                if ratio > peak { peak = ratio }
+                // The ninth sweep measures the residual without moving anything.
+                if pass < 9 {
+                    let relax = scale3(delta, 0.5 - 0.5 / ratio)
+                    shift[a] = add3(shift[a], relax)
+                    shift[b] = sub3(shift[b], relax)
+                    if changed.len() != 0 {
+                        changed[a] = pass
+                        changed[b] = pass
+                        updates += 1
+                    }
+                }
+            }
+        }
+    }
+    peak
+}
+
+/// Return 2 for another cancellable batch, 1 once shift holds the result.
+/// A seam always points back to its first occurrence, so the final pass
+/// can replace shifts with positions in reverse order without a second buffer.
+@export("ad_glove_limit")
+pub fn glove_limit(
+    seated: [Position], faces: [Triangle], seams: [u64], points: [Position],
+    mut shift: [Position], mut changed: [u8], mut state: GloveStrain,
+) -> u32 {
+    let n = seated.len()
+    let start = state.cursor
+    if points.len() != n || seams.len() != n || shift.len() != n || changed.len() != n ||
+        state.pass > 10 || !state.peak.is_finite() || state.peak < 0.0 { return 0 }
+    if state.pass == 0 || state.pass == 10 {
+        if start > n { return 0 }
+        let end = if n - start > 12288 { start + 12288 } else { n }
+        if state.pass == 0 {
+            for i in start..end {
+                shift[i] = sub3(points[i], seated[i])
+                if !finite3(shift[i]) { return 0 }
+            }
+        } else {
+            // Keep the relative change below 60% even on a short bevel
+            // that did not converge with the rest of the shell.
+            let gain = 1.0 / (state.peak * 0.75).max(1.0)
+            for i in start..end {
+                let j = n - i - 1
+                if seams[j] > j { return 0 }
+                shift[j] = add3(seated[j], scale3(shift[seams[j]], gain))
+                if !finite3(shift[j]) { return 0 }
+            }
+        }
+        state.cursor = end
+        if end == n {
+            if state.pass == 10 { return 1 }
+            state.pass = 1
+            state.cursor = 0
+        }
+        return 2
+    }
+    if start > faces.len() { return 0 }
+    let end = if faces.len() - start > 4096 { start + 4096 } else { faces.len() }
+    // On a densely displaced glove it is cheaper to visit every triangle.
+    // Once tracking stops, finish this proposal with full ordered sweeps.
+    let updates = state.updates
+    let pass = state.pass.to_u8()
+    let ratio = if updates > n / 8 {
+        glove_strain(seated, faces[start..end], seams, pass, mut shift, mut changed[..0], mut updates)
+    } else {
+        glove_strain(seated, faces[start..end], seams, pass, mut shift, mut changed, mut updates)
+    }
+    state.updates = updates
+    if ratio < 0.0 || !ratio.is_finite() { return 0 }
+    state.peak = state.peak.max(ratio)
+    state.cursor = end
+    if end == faces.len() {
+        state.cursor = 0
+        if state.peak == 0.0 || state.pass == 9 {
+            state.pass = 10
+        } else {
+            state.peak = 0.0
+            state.pass += 1
+        }
+    }
+    2
+}

@@ -1,0 +1,139 @@
+namespace ad_core
+
+// Run the same bounded traversal for triangle incidences and seam pairs.
+// Flatten panel ranges during the second walk. All scratch is local, so
+// the second graph never retains the first graph's neighbour storage.
+priv fn island_walk(
+    n: u64, faces: [Triangle], pairs: [u32], source: [u64], bounds: [u64],
+    mut ids: [u64], mut ends: [u64], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    if n > 0x80000000 || faces.len() > 0xffffffffu64 / 6 || pairs.len() > 0xffffffff ||
+        ends.len() < n || (pairs.len() == 0 && ids.len() != n) ||
+        (pairs.len() != 0 && (bounds.len() != n || ids.len() != source.len())) { return 0 }
+    if stopped(stop) { return 1 }
+    let base = 6 * faces.len() + pairs.len()
+    let offsets = Vec.filled(n + 1, 0u32)
+    let storage = Vec.filled(base + n, 0u32)
+    let marks = Vec.filled(n, 0u8)
+    let pass = ComponentPass { phase: 0, next: 0, head: 0, tail: 0 }
+    loop {
+        if stopped(stop) { return 1 }
+        let status = ground_components(faces, pairs, mut offsets, mut storage, mut marks, mut pass)
+        if status == 1 { break }
+        if status != 2 { return 0 }
+    }
+
+    let written = 0u64
+    let groups = 0u64
+    for i in 0..n {
+        if i % 4096 == 0 && stopped(stop) { return 1 }
+        let word = storage[base + i]
+        let id = (word & 0x7fffffff).to_u64()
+        if id >= n || marks[id] != 1 { return 0 }
+        marks[id] = 0
+        if pairs.len() == 0 {
+            ids[i] = id
+            written += 1
+        } else {
+            let from = if id == 0 { 0u64 } else { bounds[id - 1] }
+            let end = bounds[id]
+            if end < from || end > source.len() || end - from > ids.len() - written { return 0 }
+            for j in from..end {
+                if written % 4096 == 0 && stopped(stop) { return 1 }
+                ids[written] = source[j]
+                written += 1
+            }
+        }
+        if (word & INCOMING) != 0 {
+            ends[groups] = written
+            groups += 1
+        }
+    }
+    if written != ids.len() || (n != 0 && (storage[base + n - 1] & INCOMING) == 0) { return 0 }
+    3 + groups
+}
+
+// Keep just the seam incidences across the graph construction boundary.
+// Extend the exact-key index only as far as the history plus the next page.
+priv fn chart_links(
+    points: [Position], ids: [u64], ends: [u64], mut pairs: Vec<u32>, stop: StopToken,
+) -> u64 needs { Cancellation } {
+    let n = std.num.min(points.len(), ids.len())
+    if n > 0xffffffff || ends.len() > 0x80000000 ||
+        (if ends.len() == 0 { 0u64 } else { ends[ends.len() - 1] }) != ids.len() { return 0 }
+    if stopped(stop) { return 1 }
+    let size = 1u64
+    while size < n { size *= 2 }
+    let buckets = Vec.filled(size, 0u32)
+    let sites: Vec<ExactSite> = Vec.with_capacity(n)
+    let latest: Vec<u32> = Vec.with_capacity(n)
+    let page = Vec.filled(2 * std.num.min(ids.len(), 4096), 0u32)
+    let cursor = ChartCursor {}
+    while cursor.panel < ends.len() {
+        if stopped(stop) { return 1 }
+        let limit = std.num.min(n, cursor.used + 4096)
+        while sites.len() < limit {
+            sites.push(ExactSite { key: [0; 3], child: [0; 2] })
+            latest.push(0)
+        }
+        let first = cursor.next
+        let chart = cursor.panel
+        let result = ground_seams(points, ids, ends, mut sites, mut buckets, mut latest,
+            mut page, mut cursor)
+        if result == 0 || (first == cursor.next && chart == cursor.panel) ||
+            pairs.len() + result - 1 > 0xffffffff { return 0 }
+        for word in page[..result - 1] { pairs.push(word) }
+    }
+    if cursor.next != ids.len() { return 0 }
+    if pairs.len() == 0 { 2 } else { 3 }
+}
+
+// No links means callers can keep the unmodified source without a copy.
+priv fn stitch_charts(
+    points: [Position], source: [u64], bounds: [u64], mut ids: Vec<u64>, mut ends: Vec<u64>,
+    stop: StopToken,
+) -> u64 needs { Cancellation } {
+    let pairs: Vec<u32> = Vec.with_capacity(0)
+    let status = chart_links(points, source, bounds, mut pairs, stop)
+    if status != 3 { return status }
+    if stopped(stop) { return 1 }
+    ids = Vec.filled(source.len(), 0u64)
+    if stopped(stop) { return 1 }
+    ends = Vec.filled(bounds.len(), 0u64)
+    let result = island_walk(bounds.len(), [], pairs, source, bounds, mut ids, mut ends, stop)
+    if result >= 3 { ends.truncate(result - 3) }
+    result
+}
+
+// 0 rejects malformed input, 1 means stopped, 2 reuses supplied rows.
+// Otherwise return the number of complete output rows plus three.
+@export("ad_ground_islands")
+pub fn ground_islands(
+    points: [Position], faces: [Triangle], source: [u64], bounds: [u64], mode: u8,
+    mut ids: [u64], mut ends: [u64], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    if mode == 2 {
+        if faces.len() != 0 || ids.len() != source.len() || ends.len() != bounds.len() { return 0 }
+        let pairs: Vec<u32> = Vec.with_capacity(0)
+        let status = chart_links(points, source, bounds, mut pairs, stop)
+        if status != 3 { return status }
+        return island_walk(bounds.len(), [], pairs, source, bounds, mut ids, mut ends, stop)
+    }
+    if mode > 1 || source.len() != 0 || bounds.len() != 0 { return 0 }
+    let status = island_walk(points.len(), faces, [], [], [], mut ids, mut ends, stop)
+    if status < 3 || mode == 0 { return status }
+    let merged: Vec<u64> = Vec.with_capacity(0)
+    let groups: Vec<u64> = Vec.with_capacity(0)
+    let result = stitch_charts(points, ids, ends[..status - 3], mut merged, mut groups, stop)
+    if result == 2 { return status }
+    if result < 3 { return result }
+    for i in 0..merged.len() {
+        if i % 4096 == 0 && stopped(stop) { return 1 }
+        ids[i] = merged[i]
+    }
+    for i in 0..groups.len() {
+        if i % 4096 == 0 && stopped(stop) { return 1 }
+        ends[i] = groups[i]
+    }
+    result
+}

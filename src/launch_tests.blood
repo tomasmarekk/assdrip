@@ -1,0 +1,145 @@
+namespace assdrip
+
+test "native windows, drive letters and hidden names" {
+    assert parse([])?.command == .Studio
+    assert parse(["--home"])?.command == .Editor
+    assert parse(["D:\\Žluťoučký\\šaty.adwardrobe", "--clip", "Walk"])?.command == .Studio
+    assert parse([".json"])?.command == .Studio
+    assert parse(["X:/d/body.JsOn"])?.command == .Editor
+    assert parse(["a.json", "--clip", "test"])?.command == .Editor
+    assert parse(["a", "--clip"])?.command == .Editor
+    assert parse(["a", "--clip", "b", "c"])?.command == .Editor
+}
+
+test "all desktop commands keep their arity and ABI" {
+    assert command_id(parse(["--share-wardrobe", "e", "p", "s", "out"])?.command) == 2
+    assert parse(["--share-wardrobe", "e", "p", "s", "out", "wear"])?.command == .ShareWardrobe
+    assert parse(["--share-wardrobe", "e", "p", "s"])?.command == .Editor
+    assert command_id(parse(["--export-fbx", "a", "b"])?.command) == 3
+    assert command_id(parse(["--import-project", "a", "b", "c"])?.command) == 4
+    assert command_id(parse(["--connect-wardrobe", "a", "b", "c", "d"])?.command) == 5
+    assert command_id(parse(["--create-character", "a", "b", "c"])?.command) == 7
+    assert parse(["--create-character", "a", "b", "c", "p"])?.command == .CreateCharacter
+    assert command_id(parse(["--import-captures"])?.command) == 8
+    assert command_id(parse(["--inspect-mesh"])?.command) == 9
+    assert command_id(parse(["--refine-motion"])?.command) == 10
+    assert parse(["--adapt-weights"])?.flags == 1
+    assert command_id(parse(["--scan-motion"])?.command) == 11
+    assert command_id(parse(["--check-bundle"])?.command) == 12
+    assert parse(["--new-ue-project"])?.command == .Bundle
+    assert command_id(parse(["--read-result"])?.command) == 13
+    assert command_id(parse(["--fit-sizes"])?.command) == 14
+    assert command_id(parse(["--stage-test"])?.command) == 15
+}
+
+test "ordered export options preserve all eight combinations" (seed: u64) {
+    let args: Vec<str> = ["--export-team", "a", "b"]
+    if seed & 1 != 0 { args.push("--opaque") }
+    if seed & 2 != 0 { args.push("--visible-only") }
+    if seed & 4 != 0 {
+        args.push("--sizes")
+        args.push("small")
+        args.push("large")
+    } else {
+        args.push("--visible")
+    }
+    let request = parse(args)?
+    assert command_id(request.command) == 6
+    assert request.flags.to_u64() == seed + 8 + (if seed & 4 == 0 { 16u64 } else { 0u64 })
+}
+
+test "invalid size requests fail before opening files" {
+    let missing = try { parse(["--export-wardrobe", "x", "y", "--sizes"])? }
+    let conflict = try { parse(["--export-team", "x", "y", "--visible-only", "--opaque", "p"])? }
+    assert missing is .Err(.MissingSize)
+    assert conflict is .Err(.ConflictingTargets)
+}
+
+test "headless Studio executes the same actions in order with and without optional operands" {
+    let share: [str; 6] = ["--share-wardrobe", "engine", "project", "source", "out", "/Game/WI"]
+    let workflow = desktop_plan(share, parse(share)?)
+    assert workflow.command == 2
+    assert workflow.actions == [1u8, 2, 3, 4]
+    let plain = desktop_plan(share[..5], parse(share[..5])?)
+    assert plain.actions == workflow.actions
+    let create = ["--create-character", "engine", "name", "destination", "project"]
+    let preset = desktop_plan(create[..4], parse(create[..4])?)
+    assert preset.command == 7
+    assert preset.actions == [5u8, 6, 8, 0]
+    let asset = desktop_plan(create, parse(create)?)
+    assert asset.command == 7
+    assert asset.actions == [1u8, 2, 6, 8]
+    let import_args = ["--import-project", "engine", "project", "destination"]
+    let imported = desktop_plan(import_args, parse(import_args)?)
+    assert imported.command == 4
+    assert imported.actions == [1u8, 2, 7, 8]
+    let connect = ["--connect-wardrobe", "engine", "file", "project", "destination"]
+    let linked = desktop_plan(connect, parse(connect)?)
+    assert linked.command == 5
+    assert linked.actions == [9u8, 10, 8, 0]
+}
+
+test "team exports distinguish wearer switches from filenames" {
+    for name in ["--visible", "--all-imported", "Ada"] {
+        let single = ["--export-team", "base", "out", "--opaque", "--visible-only", name.clone()]
+        let flags = desktop_plan(single, parse(single)?).flags
+        assert flags == (if name == "--visible" { 27u8 } else if name == "--all-imported" { 43u8 } else { 11u8 })
+        let many = ["--export-team", "base", "out", "--sizes", name.clone()]
+        assert desktop_plan(many, parse(many)?).flags == 12
+    }
+}
+
+test "headless operands distinguish exact counts, prefixes and deferred bundle checks" {
+    let capture = parse(["--import-captures"])?
+    assert operand_error(capture, 2) == ""
+    assert operand_error(capture, 1) == "AD_CAPTURE  Expected --import-captures project.uproject"
+    assert operand_error(capture, 3) == operand_error(capture, 1)
+    for option in ["--inspect-mesh", "--scan-motion", "--read-result"] {
+        let request = parse([option.clone()])?
+        assert operand_error(request, 1).len() > 0
+        assert operand_error(request, 2) == "" && operand_error(request, 5) == ""
+    }
+    for option in ["--refine-motion", "--adapt-weights"] {
+        let request = parse([option.clone()])?
+        assert operand_error(request, 3) == ""
+        assert operand_error(request, 4) == operand_error(request, 2)
+        assert operand_error(request, 2).len() > 0
+    }
+    for option in ["--fit-sizes", "--stage-test"] {
+        let request = parse([option.clone()])?
+        assert operand_error(request, 3).len() > 0
+        assert operand_error(request, 4) == "" && operand_error(request, 9) == ""
+    }
+    assert operand_error(parse(["--new-ue-project"])?, 1) == ""
+    assert operand_error(parse(["--check-bundle"])?, 4) == ""
+}
+
+test "export operands keep the original Windows word boundary under every option prefix" {
+    for mode in ["--export-team", "--export-wardrobe"] {
+        for prefix in 0..4u64 {
+            let args: Vec<str> = [mode.clone(), "file", "folder"]
+            if prefix & 1 != 0 { args.push("--opaque") }
+            if prefix & 2 != 0 { args.push("--visible-only") }
+            let at = args.len() - 3
+            let simple = desktop_plan(args, parse(args)?)
+            assert simple.first_value.to_u64() == at
+            assert simple.flags.to_u64() == prefix + (if mode == "--export-team" { 8u64 } else { 0u64 })
+            for tail in ["--visible", "--all-imported", "Ada", "", "--other"] {
+                let single = args.clone()
+                single.push(tail.clone())
+                let named = desktop_plan(single, parse(single)?)
+                let option = tail == "--visible" || tail == "--all-imported"
+                assert named.first_value.to_u64() == at + (if option { 1u64 } else { 0u64 })
+                let sizes = args.clone()
+                sizes.push("--sizes")
+                sizes.push(tail.clone())
+                sizes.push("--sizes")
+                let many = desktop_plan(sizes, parse(sizes)?)
+                assert many.first_value.to_u64() == at + 1 && many.flags == (simple.flags | 4)
+            }
+        }
+    }
+    let reversed = ["--export-team", "a", "b", "--visible-only", "--opaque"]
+    let plan = desktop_plan(reversed, parse(reversed)?)
+    assert plan.flags == 10 && plan.first_value == 1
+}

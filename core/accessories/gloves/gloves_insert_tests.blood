@@ -1,0 +1,198 @@
+namespace ad_core
+
+priv fn insert_fixture() -> FingerPass {
+    FingerPass {
+        sweep: GloveSweep { steps: 2, travel: 0.024, slope: 0.21, motion: 0.0015, contact: 0.0008 },
+        wave: GloveWave { head: 0, tail: 0, slack: 0.0, slope: 0.0, limit: 0.0 },
+        phase: 0, cursor: 0, step: 0, finish: 0,
+    }
+}
+
+test "a fingertip can catch the middle of a triangle with all corners clear" {
+    let a = point3(-0.02, -0.01, 0.004)
+    let b = point3(0.02, -0.01, 0.004)
+    let c = point3(0.0, 0.02, 0.004)
+    let o = panel_zero()
+    let probe = GloveProbe { centre: o, radius: 0.009 }
+    let tri = [a, b, c]
+    for p in tri { assert glove_length(p, o) > probe.radius }
+    let hit = glove_contact(probe, tri)
+    assert hit is .Some(_)
+    if hit is .Some(h) { assert h.bary.x.min(h.bary.y).min(h.bary.z) > 0.3 }
+    let face = GloveTri { a: 0, b: 1, c: 2 }
+    let trial = tri
+    let shift = [o; 3]
+    let push = [o; 3]
+    let active = [0u8; 3]
+    let s = insert_fixture()
+    assert glove_insert([], [], [], [], [], [face], [0, 1, 2], [probe], [1], [],
+        tri, mut trial, mut shift, mut push, mut active, mut s) == 3
+    for p in push {
+        assert glove_length(p, point3(0.0, 0.0, 0.005)) < 1e-12
+        // Recorded from the original scalar barycentric projection.
+        assert p.x.to_bits() == 0 && p.y.to_bits() == 0 && p.z.to_bits() == 0x3f747ae147ae147a
+    }
+    let once = push
+    if hit is .Some(h) { glove_apply(face, h, shift, mut push, 0.024) }
+    for i in 0..3u64 { assert glove_length(push[i], once[i]) < 1e-12 }
+    let z = point3(0.0, 0.0, 0.006)
+    assert glove_contact(probe, [add3(a, z), add3(b, z), add3(c, z)]) is .None
+    assert glove_contact(probe, [o; 3]) is .None
+}
+
+test "finger graph preserves repeated corners in triangles and unique sorted links" {
+    let o = panel_zero()
+    let p = [o, head_axis(0), head_axis(1), o]
+    let f = [Triangle { a: 1, b: 0, c: 3, slot: 0 }, Triangle { a: 2, b: 3, c: 1, slot: 0 }]
+    let t = [GloveTri { a: 0, b: 0, c: 0 }; 2]
+    let links = [GloveLink { vertex: 0, length: 0.0 }; 12]
+    let rows = [0u64; 5]
+    let s = glove_material()
+    let seam = [0u64, 1, 2, 0]
+    for i in 0..4u64 {
+        assert s.stage == i
+        let code = glove_graph(p, f, seam, mut t, mut rows, mut links, mut s)
+        assert code == (if i == 3 { 1u32 } else { 2u32 })
+    }
+    assert rows == [0u64, 2, 4, 6, 6]
+    assert t[0].a == 1 && t[0].b == 0 && t[0].c == 0
+    assert t[1].a == 2 && t[1].b == 0 && t[1].c == 1
+    for i in 0..6u64 {
+        assert links[i].vertex == [1u64, 2, 0, 2, 0, 1][i]
+        assert links[i].length == glove_length(p[i / 2], p[links[i].vertex])
+    }
+    let a = s.sweeps[0]
+    let b = s.sweeps[1]
+    let c = s.sweeps[2]
+    assert a.steps == 33 && a.travel == 0.024 && a.slope == 0.21 && a.motion == 0.0015 && a.contact == 0.0008
+    assert b.steps == 48 && b.travel == 0.033 && b.slope == 0.185 && b.motion == 0.0014 && b.contact == 0.0006
+    assert c.steps == 0 && c.travel == 0.014 && c.slope == 0.18 && c.motion == 0.0 && c.contact == 0.0002
+    s = glove_material()
+    assert glove_graph(p, f, seam, mut t, mut rows, mut links[..11], mut s) == 0
+    assert glove_graph(p, f, [4, 1, 2, 0], mut t, mut rows, mut links, mut s) == 0
+}
+
+test "glove material projects each hand at its own median and checks conflicting bevels" {
+    let o = panel_zero()
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let rest = [o, x, y, o, x, y]
+    let points = [o, scale3(x, 2.0), scale3(y, 2.0), o, scale3(x, 0.5), scale3(y, 0.5)]
+    let t = [GloveTri { a: 0, b: 1, c: 2 }, GloveTri { a: 3, b: 4, c: 5 }]
+    let sides = [0u8, 0, 0, 1, 1, 1]
+    let seam = [0u64, 1, 2, 3, 4, 5]
+    let edges = [GloveEdge { a: 0, b: 0, rest: 0.0 }; 6]
+    let ratios = [0.0f64; 6]
+    let s = glove_material()
+    assert glove_settle(rest, sides, seam, t, mut points, mut edges, mut ratios, mut s) == 3
+    assert s.count == 6 && s.left == 3 && edges[0].rest == 2.0 && edges[3].rest == 0.5
+    s.stage = 3
+    points[1] = scale3(x, 4.0)
+    assert glove_settle(rest, sides, seam, t, mut points, mut edges, mut ratios, mut s) == 4
+    s = glove_material()
+    assert glove_settle(rest, sides, seam, t, mut points, mut edges, mut ratios[..5], mut s) == 0
+    assert glove_settle(rest, [0, 0, 0, 1, 1, 2], seam, t, mut points, mut edges, mut ratios, mut s) == 0
+}
+
+test "finger insertion validates tracks, crossing IDs, phases and nearest query failure" {
+    let z = panel_zero()
+    let p = [z]
+    let shift = [z]
+    let push = [z]
+    let active = [0u8]
+    let tri = [GloveTri { a: 0, b: 0, c: 0 }]
+    let s = insert_fixture()
+    assert glove_insert([], [], [], [], [], tri, [0], [], [0], [],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 0
+    s.sweep.steps = 1
+    assert glove_insert([], [], [], [], [], tri, [0], [], [], [],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 0
+    s.sweep.steps = 0
+    assert glove_insert([], [], [], [], [], tri, [0], [], [], [],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 4
+    assert glove_insert([], [], [], [], [], tri, [0], [], [], [0],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 6
+    s.phase = 2
+    assert glove_insert([], [], [], [], [], tri, [0], [], [], [1],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 0
+    s.phase = 3
+    assert glove_insert([], [], [], [], [], tri, [1], [], [], [],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 0
+    s.phase = 4
+    assert glove_insert([], [], [], [], [], tri, [0], [], [], [],
+        [z], mut p, mut shift, mut push, mut active, mut s) == 0
+}
+
+test "finger sweep propagates all pushes before a crossing and stops at every prior boundary" {
+    let o = panel_zero()
+    let target = [point3(-0.02, -0.01, 0.004), point3(0.02, -0.01, 0.004), point3(0.0, 0.02, 0.004)]
+    let t = [GloveTri { a: 0, b: 1, c: 2 }]
+    let probes = [GloveProbe { centre: o, radius: 0.009 }]
+    let sweep = insert_fixture().sweep
+    for at in 0..8u64 {
+        let polls = 0u64
+        let trial = target
+        let shift = [o; 3]
+        let push = [o; 3]
+        let active = [0u8; 3]
+        let bounds = [GloveEnvelope { low: o, high: o, queued: 0 }; 3]
+        let queue = [0u32; 3]
+        let pass = GloveInsertion { sweep, phase: 0, step: 0, finish: 0 }
+        let status = insert_until_crossing([], [], [], [], [], t, [0, 1, 2], [0, 0, 0, 0], [],
+            probes, [1], [], target, mut trial, mut shift, mut push, mut active, mut bounds, mut queue,
+            mut pass) { _ =>
+            polls += 1
+            polls == at
+        }
+        if at == 0 {
+            assert status == 4 && pass.phase == 1 && pass.step == 2 && polls == 7
+            assert trial[0].z > target[0].z
+            assert insert_until_crossing([], [], [], [], [], t, [0, 1, 2], [0, 0, 0, 0], [],
+                probes, [1], [], target, mut trial, mut shift, mut push, mut active, mut bounds, mut queue,
+                mut pass, { _ => false }) == 5
+            assert pass.finish == 1 && pass.phase == 0
+        } else {
+            assert status == 7 && polls == at && pass.phase == 0 && pass.step == 0
+        }
+    }
+}
+
+test "finger sweep rejects inconsistent pressure buffers and internal phases" {
+    let o = panel_zero()
+    let shift = [o]
+    let target = [head_axis(2)]
+    let bounds = [GloveEnvelope { low: o, high: o, queued: 0 }]
+    let queue = [0u32]
+    let sweep = GloveSweep { steps: 0, travel: 1.0, slope: 0.1, motion: 0.0, contact: 0.002 }
+    let pass = GloveInsertion { sweep, phase: 3, step: 0, finish: 0 }
+    let empty: Vec<Position> = []
+    let active: Vec<u8> = []
+    let push: Vec<Position> = []
+    assert insert_until_crossing([], [], [], [], [], [], [], [0, 0], [], [], [], [], target,
+        mut empty, mut shift, mut push, mut active, mut bounds, mut queue[..0], mut pass, { _ => false }) == 0
+    assert insert_until_crossing([], [], [], [], [], [], [], [0, 1], [], [], [], [], target,
+        mut empty, mut shift, mut push, mut active, mut bounds, mut queue, mut pass, { _ => false }) == 0
+    pass.phase = 2
+    assert insert_until_crossing([], [], [], [], [], [], [], [0, 0], [], [], [], [], target,
+        mut empty, mut shift, mut push, mut active, mut bounds, mut queue, mut pass, { _ => false }) == 0
+    assert shift[0] == o
+    pass.phase = 3
+    assert insert_until_crossing([], [], [], [], [], [], [], [0, 0], [], [], [], [], target,
+        mut empty, mut shift, mut push, mut active, mut bounds, mut queue, mut pass, { _ => false }) == 1
+    assert shift[0] == target[0]
+}
+
+@tag("native")
+test "finger wave cancels after 4096 visits before publishing displacement" {
+    let o = panel_zero()
+    let rows = Vec.filled(4098, 0u64)
+    let push = Vec.filled(4097, head_axis(2))
+    let shift = Vec.filled(4097, o)
+    let bounds = Vec.filled(4097, GloveEnvelope { low: o, high: o, queued: 0 })
+    let queue = Vec.filled(4097, 0u32)
+    let wave = GloveWave { head: 0, tail: 0, slack: 0.0, slope: 0.1, limit: 1.0 }
+    assert glove_pressure_wave(rows, [], push, mut shift, mut wave, mut bounds, mut queue,
+        { head => head == 4096 }) == 7
+    assert wave.head == 4096 && wave.tail == 4097
+    for p in shift { assert p == o }
+}

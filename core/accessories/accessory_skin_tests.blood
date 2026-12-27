@@ -1,0 +1,157 @@
+namespace ad_core
+
+priv fn example_attachment() -> AccessoryRig {
+    let absent = AccessoryJoint { id: ACCESSORY_ABSENT, position: panel_zero() }
+    AccessoryRig {
+        root: AccessoryJoint { id: 2, position: panel_zero() }, ball: absent, twist: absent,
+        calf: absent, thigh: absent, spine: [absent; 5],
+    }
+}
+
+priv fn example_shoe() -> AccessoryRig {
+    let rig = example_attachment()
+    rig.ball = AccessoryJoint { id: 3, position: point3(0.0, -0.07, 0.125) }
+    rig.calf = AccessoryJoint { id: 1, position: point3(0.0, 0.4, 0.0) }
+    rig.thigh = AccessoryJoint { id: 0, position: point3(0.0, 0.8, 0.0) }
+    rig
+}
+
+test "accessory skin shifts tall shafts only above the knee" {
+    let p = [point3(0.0, -0.08, 0.0), point3(0.0, 0.0, 0.18), point3(0.0, 0.15, 0.18),
+        point3(0.0, 0.4, 0.0), point3(0.0, 0.53, 0.0)]
+    let offsets = [0u32; 6]
+    let out = [inf(0, 0.0); 6]
+    let rig = example_shoe()
+    rig.twist = AccessoryJoint { id: 4, position: point3(0.0, 0.25, 0.0) }
+    assert accessory_skin([rig], 5, p, [], mut offsets, mut out) == 1
+    assert offsets[3] == 3 && offsets[4] == 5 && offsets[5] == 6
+    let ids = [2u32, 3, 4, 0, 4, 0]
+    for i in 0..6u64 {
+        assert out[i].bone == ids[i]
+        assert out[i].weight == (if i == 3 || i == 4 { 0.5f32 } else { 1.0f32 })
+    }
+}
+
+test "accessory skin selects each shoe before writing the row and keeps the initial offset" {
+    let left = example_shoe()
+    let right = example_shoe()
+    right.ball.id = 4
+    right.calf.id = ACCESSORY_ABSENT
+    let p = [point3(0.0, 0.25, 0.17); 2]
+    let offsets = [77u32, 0, 0]
+    let out = [inf(0, 0.0); 2]
+    assert accessory_skin([left, right], 5, p, [0u8, 1], mut offsets, mut out) == 1
+    assert out[0].bone == 4 && out[1].bone == 1
+    assert offsets[0] == 77 && offsets[1] == 78 && offsets[2] == 79
+}
+
+test "accessory skin interpolates the nearest spine anchors and clamps coincident heights" {
+    let rig = example_attachment()
+    rig.spine[0] = AccessoryJoint { id: 3, position: head_axis(1) }
+    rig.spine[3] = AccessoryJoint { id: 0, position: panel_zero() }
+    rig.spine[4] = AccessoryJoint { id: 1, position: head_axis(1) }
+    let offsets = [0u32; 4]
+    let out = [inf(0, 0.0); 4]
+    let p = [point3(0.0, 0.5, 0.0), head_axis(1), point3(0.0, 1.2, 0.0)]
+    assert accessory_skin([rig], 4, p, [], mut offsets, mut out) == 1
+    assert offsets[1] == 2 && offsets[2] == 3 && offsets[3] == 4
+    assert out[0].bone == 0 && out[1].bone == 3 && out[0].weight == 0.5 && out[1].weight == 0.5
+    assert out[2].bone == 3 && out[3].bone == 1
+}
+
+test "accessory skin uses the rigid root when only one spine anchor is known" {
+    let rig = example_attachment()
+    rig.spine[1] = AccessoryJoint { id: 1, position: head_axis(1) }
+    let offsets = [0u32; 2]
+    let out = [inf(0, 0.0)]
+    assert accessory_skin([rig], 3, [head_axis(1)], [], mut offsets, mut out) == 1
+    assert out[0].bone == 2 && out[0].weight == 1.0
+}
+
+test "accessory skin rejects invalid metadata and incomplete CSR buffers" {
+    let p = [point3(0.0, 0.4, 0.0)]
+    let offsets = [0u32; 2]
+    let out = [inf(0, 0.0)]
+    assert accessory_skin([example_shoe()], 4, p, [], mut offsets, mut out) == 0
+    assert accessory_skin([example_shoe()], 3, p, [], mut offsets, mut out) == 0
+    assert accessory_skin([example_shoe(), example_shoe()], 4, p, [2u8], mut offsets, mut out) == 0
+    offsets[0] = 0xffffffff
+    assert accessory_skin([example_attachment()], 4, p, [], mut offsets, mut out) == 0
+}
+
+test "paired rigid attachments fill an exact page with absolute offsets" {
+    let a = example_attachment()
+    let b = example_attachment()
+    b.root.id = 0
+    let anchors = [a,b]
+    let points = [panel_zero();3]
+    let offsets = [4096u32,0,0,0]
+    let out = [inf(1,0.0);3]
+    assert accessory_skin(anchors, 3, points, [1,0,1], mut offsets[..0], mut out[..0]) == 1
+    assert accessory_skin(anchors, 3, points, [1], mut offsets[..0], mut out[..0]) == 0
+    assert accessory_skin([example_shoe()], 5, points, [], mut offsets[..0], mut out[..0]) == 4
+    assert accessory_skin(anchors, 3, points, [1,0,1], mut offsets, mut out) == 1
+    assert offsets == [4096,4097,4098,4099]
+    assert out[0].bone == 2 && out[1].bone == 0 && out[2].bone == 2
+    for v in out { assert v.weight == 1.0 }
+    assert accessory_skin(anchors, 3, points, [1,0,2], mut offsets, mut out) == 0
+    assert accessory_skin(anchors[..1], 3, points, [], mut offsets, mut out[..2]) == 0
+    offsets[0] = 0xfffffffd
+    assert accessory_skin(anchors[..1], 3, points, [], mut offsets, mut out) == 0
+}
+
+test "atomic mounts reject conflicting inputs without taking over mesh validation" {
+    let offsets = [0u32;4]
+    let out = [inf(0,0.0);3]
+    assert bind_accessory([],3,[],[1,0,1],[0,2],mut offsets,mut out) == 1
+    assert offsets == [0,1,2,3] && out[0].bone == 0 && out[1].bone == 2 && out[2].bone == 0
+    assert bind_accessory([],3,[],[],[2],mut offsets,mut out) == 1
+    for v in out { assert v.bone == 2 && v.weight == 1.0 }
+    assert bind_accessory([],3,[],[],[3],mut offsets,mut out) == 0
+    assert bind_accessory([],3,[],[1,2,0],[0,1],mut offsets,mut out) == 0
+    assert bind_accessory([],3,[],[0],[0,1],mut offsets,mut out) == 0
+    assert bind_accessory([],3,[panel_zero();3],[],[0],mut offsets,mut out) == 0
+    assert bind_accessory([example_attachment()],3,[],[],[0],mut offsets,mut out) == 0
+}
+
+test "accessory palette resolves case, first duplicates, missing optional anchors and left errors first" {
+    let labels = "FOOT_lball_lfoot_lfOoT_rball_r"
+    let ends = [0u32, 6, 12, 18, 24, 30]
+    let positions = [panel_zero(); 5]
+    let pair = [example_attachment(), example_attachment()]
+    let issue = [0u8; 96]
+    assert attachment_pair(PROP_PAIR, 1, labels, ends, positions, mut pair, mut issue) == 2
+    assert pair[0].root.id == 0 && pair[0].ball.id == 1 && pair[1].root.id == 3 && pair[1].ball.id == 4
+    assert pair[0].twist.id == ACCESSORY_ABSENT && pair[0].calf.id == ACCESSORY_ABSENT
+    assert attachment_pair(PROP_PAIR, 0, labels, ends, positions, mut pair, mut issue) == 0
+    let choice: [u8] = "Choose a foot for each shoe."
+    assert issue[..choice.len()] == choice && issue[choice.len()] == 0
+    assert attachment_pair(PROP_PAIR, 1, labels[..6], ends[..2], positions[..1], mut pair, mut issue) == 0
+    let missing: [u8] = "This rig has no ball_l joint. Choose manual fitting."
+    assert issue[..missing.len()] == missing && issue[missing.len()] == 0
+    assert attachment_pair(PROP_GLOVES, 1, "HAND_lhand_r", ends[..3], positions[..2], mut pair, mut issue) == 3
+    assert pair[0].root.id == 0 && pair[1].root.id == 1 && pair[0].ball.id == ACCESSORY_ABSENT
+    assert attachment_pair(PROP_GLOVE_RIGHT, 0, "HAND_lhand_r", ends[..3], positions[..2], mut pair, mut issue) == 1
+    assert pair[0].root.id == 1
+    assert attachment_pair(PROP_TIE, 0, "spine_05neck_01", [0u32, 8, 15], positions[..2], mut pair, mut issue) == 1
+    assert pair[0].spine[0].id == ACCESSORY_ABSENT && pair[0].spine[3].id == 0 && pair[0].spine[4].id == 1
+    assert attachment_pair(PROP_PAIR, 1, labels, ends, positions, mut pair[..1], mut issue) == 0
+    ends[1] = 16
+    assert attachment_pair(PROP_PAIR, 1, labels, ends, positions, mut pair, mut issue) == 0
+}
+
+
+test "accessory skin reports the first uncommitted row on sparse buffer exhaustion" {
+    let a = [example_shoe()]
+    let p = [point3(0.0, 0.055, 0.12); 3]
+    let offsets = [12u32, 0, 0, 0]
+    let out = [inf(0, 0.0); 9]
+    assert accessory_page(a, 4, p, [], mut offsets, mut out[..5]) == 3
+    assert offsets == [12, 15, 0, 0] && out[3].weight == 0.0
+    assert accessory_page(a, 4, p[1..], [], mut offsets[1..], mut out[3..]) == 1
+    assert offsets == [12, 15, 18, 21]
+    for i in 0..3u64 {
+        assert out[i].bone == out[3 + i].bone && out[i].weight == out[3 + i].weight
+        assert out[i].bone == out[6 + i].bone && out[i].weight == out[6 + i].weight
+    }
+}

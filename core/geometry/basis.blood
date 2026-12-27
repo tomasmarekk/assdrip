@@ -1,0 +1,212 @@
+namespace ad_core
+
+// FBX references vote on the winding before normalizing incoming binary32
+// normals. Preserve that sum's precision and operation order.
+priv fn basis_vote(corners: [SizeCorner], j: u64) -> Position {
+    let a = corners[j].frame
+    let b = corners[j + 1].frame
+    let c = corners[j + 2].frame
+    point3((a[0] + b[0] + c[0]).to_f64(), (a[1] + b[1] + c[1]).to_f64(), (a[2] + b[2] + c[2]).to_f64())
+}
+
+// The tangent generator consumes positions and UV0 in binary32, even
+// though the authoring surface itself is stored in binary64.
+priv fn drawable_triangle(tri: [Position; 3]) -> bool {
+    for p in tri {
+        if !p.x.to_f32().is_finite() || !p.y.to_f32().is_finite() || !p.z.to_f32().is_finite() {
+            return false
+        }
+    }
+    true
+}
+
+priv fn drawable_uv(corner: SizeCorner) -> bool {
+    corner.uv[0].is_finite() && corner.uv[1].is_finite()
+}
+
+// Finalize a private batch after the parser has attached all corner data.
+// Low word 1 is success, 2+i identifies the first degenerate polygon.
+// The high word counts reversed faces for the optional FBX reference pass.
+@export("ad_basis_triangles")
+pub fn basis_triangles(
+    points: [Position], faces: [Triangle], mut corners: [SizeCorner], reference: u32,
+) -> u64 {
+    if reference > 1 || faces.len() > 4096 || corners.len() != 3 * faces.len() { return 0 }
+    let reversed = 0u64
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        let cross = face_cross(tri[0], tri[1], tri[2])
+        let .Some(face) = unit3(cross) else { return i + 2 }
+        if !drawable_triangle(tri) { return 0 }
+        if reference == 1 && dot3(cross, basis_vote(corners, 3 * i)) < 0.0 { reversed += 1 }
+        for j in 3 * i..3 * i + 3 {
+            if !drawable_uv(corners[j]) { return 0 }
+            let frame = corners[j].frame
+            let n = LightNormal { x: frame[0], y: frame[1], z: frame[2] }
+            let normal = match unit_light(n) {
+                .Some(v) => v,
+                .None => LightNormal { x: face.x.to_f32(), y: face.y.to_f32(), z: face.z.to_f32() },
+            }
+            corners[j].frame[0] = normal.x
+            corners[j].frame[1] = normal.y
+            corners[j].frame[2] = normal.z
+        }
+    }
+    (reversed << 32) + 1
+}
+
+// Validate every requested face before the first swap. A winding repair
+// affects only the selected facets. A reference FBX with a reversed majority
+// swaps all corners but keeps every supplied normal and handedness intact.
+@export("ad_basis_winding")
+pub fn basis_winding(
+    points: [Position], mut faces: [Triangle], mut corners: [SizeCorner], ids: [u32], votes: u32,
+) -> u32 {
+    if votes.to_u64() > faces.len() || (votes != 0 && ids.len() != 0) ||
+        ids.len() > faces.len() || corners.len() != 3 * faces.len() { return 0 }
+    let reference = votes.to_u64() > faces.len() / 2
+    if !reference && ids.len() == 0 { return 1 }
+    let count = if reference { faces.len() } else { ids.len() }
+    // One byte per selected triangle lets the commit pass avoid all
+    // geometric reads and all floating-point decisions.
+    let flips = Vec.filled<u8>(ids.len(), 0)
+    for k in 0..count {
+        if !reference && k > 0 && ids[k] <= ids[k - 1] { return 0 }
+        let i = if reference { k } else { ids[k].to_u64() }
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        let face = face_cross(tri[0], tri[2], tri[1])
+        if !finite3(face) { return 0 }
+        if reference { continue }
+        let mask = 0u8
+        for t in 0..3u64 {
+            let n = preview_normal(corners[3 * i + t])
+            let side = dot3(face, n)
+            if !side.is_finite() || !(dot3(n, n) > 0.0) { return 0 }
+            if side < 0.0 { mask |= 1u8 << t.to_u8() }
+        }
+        flips[k] = mask
+    }
+    for k in 0..count {
+        let i = if reference { k } else { ids[k].to_u64() }
+        let f = faces[i]
+        faces[i] = Triangle { a: f.a, b: f.c, c: f.b, slot: f.slot }
+        let j = 3 * i
+        if !reference {
+            let mask = flips[k]
+            for t in 0..3u64 {
+                if (mask & (1u8 << t.to_u8())) == 0 { continue }
+                for axis in [0u64, 1, 2, 6] { corners[j + t].frame[axis] = -corners[j + t].frame[axis] }
+            }
+        }
+        let saved = corners[j + 1]
+        corners[j + 1] = corners[j + 2]
+        corners[j + 2] = saved
+    }
+    1
+}
+
+priv fn basis_frame(
+    points: [Position], faces: [Triangle], i: u64, fitted: bool, mut axes: [Position; 3],
+) -> u32 {
+    let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+    let .Some(x) = unit3(sub3(tri[1], tri[0])) else { return 2 }
+    let .Some(z) = unit3(cross3(x, sub3(tri[2], tri[0]))) else { return 3 }
+    if fitted && !drawable_triangle(tri) { return 6 }
+    axes = [x, cross3(z, x), z]
+    1
+}
+
+// Build the fitted frame first so its edge and triangle diagnostics have
+// the same precedence as the editor. Stage only xyz, never overwrite a
+// previously accepted basis if a later triangle is malformed.
+@export("ad_basis_refresh")
+pub fn basis_refresh(
+    source: [Position], fitted: [Position], faces: [Triangle], corners: [SizeCorner],
+    target: [SizeCorner], mut xyz: [f32],
+) -> u32 {
+    if corners.len() != 3 * faces.len() || target.len() != corners.len() ||
+        xyz.len() != corners.len() * 3 { return 0 }
+    for i in 0..faces.len() {
+        let before = [panel_zero(); 3]
+        let after = [panel_zero(); 3]
+        let moved = basis_frame(fitted, faces, i, true, mut after)
+        if moved != 1 { return moved }
+        let original = basis_frame(source, faces, i, false, mut before)
+        if original != 1 { return original }
+        // Form the rotation first. Multiplying the normal by two consecutive
+        // bases would round differently along split seams.
+        let rotation = foot_compose(after, foot_transpose(before))
+        for j in 3 * i..3 * i + 3 {
+            let .Some(n) = unit3(columns3(rotation, preview_normal(corners[j]))) else { return 4 }
+            if !drawable_uv(target[j]) { return 5 }
+            xyz[j * 3] = n.x.to_f32()
+            xyz[j * 3 + 1] = n.y.to_f32()
+            xyz[j * 3 + 2] = n.z.to_f32()
+        }
+    }
+    1
+}
+
+// The parser interns a name once per active "s" directive. Each triple
+// contains the corner, name ID and first face of its part. Explicit normals
+// have no entry. Chain by vertex backwards for source-order binary32 sums.
+@export("ad_basis_smooth")
+pub fn basis_smooth(
+    vertices: u64, labels: u64, faces: [Triangle], marks: [u32], mut corners: [SizeCorner],
+) -> u32 {
+    let count = marks.len() / 3
+    if vertices > 1_000_000 || faces.len() > 250_000 || labels > count ||
+        corners.len() != 3 * faces.len() || count > corners.len() || marks.len() != 3 * count { return 0 }
+    let none = count.to_u32()
+    let heads = Vec.filled<u32>(vertices, none)
+    let links = Vec.filled<u32>(count, none)
+    for k in 0..count {
+        let i = count - 1 - k
+        let j = marks[3 * i].to_u64()
+        let part = marks[3 * i + 2]
+        if j >= corners.len() || marks[3 * i + 1].to_u64() >= labels || part.to_u64() > j / 3 ||
+            (i > 0 && (marks[3 * i - 3].to_u64() >= j || marks[3 * i - 1] > part)) { return 0 }
+        let v = drawn_point(faces, j).to_u64()
+        if v >= vertices { return 0 }
+        links[i] = heads[v]
+        heads[v] = i.to_u32()
+    }
+    let zero = LightNormal { x: 0.0, y: 0.0, z: 0.0 }
+    let sums = Vec.filled<LightNormal>(labels, zero)
+    let ready = Vec.filled<u8>(labels, 1)
+    for head in heads {
+        let first = head.to_u64()
+        while first < count {
+            let part = marks[3 * first + 2]
+            let end = first
+            while end < count && marks[3 * end + 2] == part {
+                let v = corners[marks[3 * end].to_u64()].frame
+                let id = marks[3 * end + 1].to_u64()
+                if ready[id] != 0 {
+                    sums[id] = zero
+                    ready[id] = 0
+                }
+                add_light(mut sums[id], LightNormal { x: v[0], y: v[1], z: v[2] })
+                end = links[end].to_u64()
+            }
+            // Normalize once per touched label. When opposite faces cancel,
+            // each keeps its own normal instead of receiving a zero vector.
+            while first != end {
+                let id = marks[3 * first + 1].to_u64()
+                if ready[id] == 0 {
+                    sums[id] = match unit_light(sums[id]) { .Some(n) => n, .None => zero }
+                    ready[id] = 1
+                }
+                let n = sums[id]
+                let j = marks[3 * first].to_u64()
+                if n.x != 0.0 || n.y != 0.0 || n.z != 0.0 {
+                    corners[j].frame[0] = n.x
+                    corners[j].frame[1] = n.y
+                    corners[j].frame[2] = n.z
+                }
+                first = links[first].to_u64()
+            }
+        }
+    }
+    1
+}

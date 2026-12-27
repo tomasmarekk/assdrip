@@ -1,0 +1,187 @@
+namespace ad_core
+
+// A bone passing through a face is only a seed. Require a contact inside
+// the body and follow submerged chords to find the whole cap, never a
+// connected but exposed sleeve. The host checks cancellation between paths.
+priv fn opening_pierces(t: [Position; 3], a: Position, b: Position) -> Option<Position> {
+    let ray = sub3(b, a)
+    let .Some(n) = unit3(face_cross(t[0], t[1], t[2])) else { return .None }
+    let .Some(direction) = unit3(ray) else { return .None }
+    if dot3(n, direction).abs() < 0.6 { return .None }
+    let p = add3(a, scale3(ray, dot3(n, sub3(t[0], a)) / dot3(n, ray)))
+    if dot3(sub3(p, a), sub3(p, b)) > 0.0 { return .None }
+    let weights = closest_bary(t, p)
+    let nearest = add3(add3(scale3(t[0], weights.x), scale3(t[1], weights.y)), scale3(t[2], weights.z))
+    if panel_sq(sub3(nearest, p)) < 1e-14 { .Some(p) } else { .None }
+}
+
+priv fn opening_hit(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    p: Position,
+) -> Option<SurfaceHit> {
+    let z = panel_zero()
+    let h = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    if query_surface(skin, faces, flags, order, nodes, [p], 1, mut h) != 1 { return .None }
+    .Some(h[0])
+}
+
+priv fn opening_gap(hit: SurfaceHit, p: Position) -> Option<f64> {
+    let d = dot3(hit.normal, sub3(p, hit.point))
+    if hit.ambiguous != 0 || (hit.distance > 1e-8 && d.abs() < hit.distance * 0.5) {
+        return .None
+    }
+    .Some(d)
+}
+
+// The sign can be ambiguous near an open neck seam. In that case all
+// corners must be clear and a deeply buried chord must lie within reach.
+priv fn opening_inside(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    tri: [Position; 3], p: Position, neck: bool, hit: SurfaceHit,
+) -> Option<bool> {
+    if opening_gap(hit, p) is .Some(d) { return .Some(d < -0.012) }
+    if !neck || hit.distance <= 0.012 { return .Some(false) }
+    for q in tri {
+        let .Some(h) = opening_hit(skin, faces, flags, order, nodes, q) else { return .None }
+        let .Some(d) = opening_gap(h, q) else { return .Some(false) }
+        if d < 0.0 { return .Some(false) }
+    }
+    for i in 0..3u64 {
+        let mid = scale3(add3(tri[i], tri[(i + 1) % 3]), 0.5)
+        if panel_norm(sub3(p, mid)) >= hit.distance { continue }
+        let .Some(h) = opening_hit(skin, faces, flags, order, nodes, mid) else { return .None }
+        if opening_gap(h, mid) is .Some(d) {
+            if d < -0.012 { return .Some(true) }
+        }
+    }
+    .Some(false)
+}
+
+priv fn opening_has(t: [Position; 3], q: Position) -> bool {
+    t[0] == q || t[1] == q || t[2] == q
+}
+
+priv fn opening_contains(panel: [u32], id: u32) -> bool {
+    for member in panel {
+        if member == id { return true }
+    }
+    false
+}
+
+priv fn opening_normal(t: [Position; 3]) -> Position {
+    let .Some(n) = unit3(face_cross(t[0], t[1], t[2])) else { return panel_zero() }
+    n
+}
+
+// Work stays bounded by the fixed 64-face panel and 1024 crossed faces.
+// Keep the original depth-first traversal and exact position comparison.
+priv fn opening_fan(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    trial: [Position], cloth: [Triangle], crossed: [u32], seed: u32, mut panel: [u32],
+) -> u64 {
+    let .Some(first) = load_triangle(trial, cloth, seed.to_u64()) else { return 0 }
+    let axis = opening_normal(first)
+    let stack: Vec<u32> = [seed]
+    let n: u64 = 0
+    while stack.len() > 0 {
+        let id = stack.pop() ?? seed
+        if opening_contains(panel[..n], id) { continue }
+        let .Some(t) = load_triangle(trial, cloth, id.to_u64()) else { return 0 }
+        if dot3(opening_normal(t), axis) < 0.70 { continue }
+        let clear = for p in t {
+            let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+            if opening_gap(hit, p) is .Some(d) {
+                if d < -0.001 {
+                    break false
+                }
+            }
+        } else { true }
+        if !clear { continue }
+        if n == panel.len() { return 1 }
+        panel[n] = id
+        n += 1
+        for i in 0..3u64 {
+            let a = t[i]
+            let b = t[(i + 1) % 3]
+            let submerged = for fraction in [0.5f64, 0.25, 0.75] {
+                let p = panel_mix(a, b, fraction)
+                let .Some(h) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+                if opening_gap(h, p) is .Some(d) {
+                    if d < -0.002 {
+                        break true
+                    }
+                }
+            } else { false }
+            if !submerged { continue }
+            for other in crossed {
+                if other == id || opening_contains(panel[..n], other) { continue }
+                let .Some(q) = load_triangle(trial, cloth, other.to_u64()) else { return 0 }
+                if opening_has(q, a) && opening_has(q, b) { stack.push(other) }
+            }
+        }
+    }
+    n + 1
+}
+
+priv fn opening_span(t: [Position; 3]) -> f64 {
+    panel_norm(sub3(t[0], t[1])).max(panel_norm(sub3(t[1], t[2]))).max(panel_norm(sub3(t[2], t[0])))
+}
+
+priv fn opening_rest(source: [Position; 3], trial: [Position; 3], p: Position) -> Position {
+    let w = closest_bary(trial, p)
+    add3(add3(scale3(source[0], w.x), scale3(source[1], w.y)), scale3(source[2], w.z))
+}
+
+/// Return one plus the panel size. Zero rejects malformed data. Only a
+/// nearby opposing lining may produce a second distinct bone intersection.
+priv fn opening_cap(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    source: [Position], trial: [Position], cloth: [Triangle], crossed: [u32],
+    start: Position, end: Position, neck: u32, mut panel: [u32],
+) -> u64 {
+    if crossed.len() > 1024 || panel.len() != 64 || source.len() != trial.len() ||
+        neck > 1 || !finite3(start) || !finite3(end) { return 0 }
+    let n: u64 = 0
+    let lining = false
+    let first = panel_zero()
+    let distance = 0.0f64
+    for id in crossed {
+        if opening_contains(panel[..n], id) { continue }
+        let .Some(t) = load_triangle(trial, cloth, id.to_u64()) else { return 0 }
+        let .Some(p) = opening_pierces(t, start, end) else { continue }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        let .Some(inside) = opening_inside(skin, faces, flags, order, nodes, t, p, neck != 0, hit)
+            else { return 0 }
+        if !inside { continue }
+        if lining { return 1 }
+        if n == 0 {
+            first = p
+            distance = hit.distance
+        } else {
+            let first_id = panel[0].to_u64()
+            let .Some(first_tri) = load_triangle(trial, cloth, first_id) else { return 0 }
+            let .Some(a) = load_triangle(source, cloth, first_id) else { return 0 }
+            let .Some(b) = load_triangle(source, cloth, id.to_u64()) else { return 0 }
+            let pa = opening_rest(a, first_tri, first)
+            let pb = opening_rest(b, t, p)
+            if panel_norm(sub3(first, p)) > (2.0 * distance.min(hit.distance)).min(0.06) ||
+                panel_norm(sub3(pa, pb)) > opening_span(a).max(opening_span(b)) ||
+                dot3(opening_normal(a), opening_normal(b)) > -0.90 ||
+                dot3(opening_normal(first_tri), opening_normal(t)) > -0.70 { return 1 }
+            lining = true
+        }
+        let count = opening_fan(skin, faces, flags, order, nodes, trial, cloth, crossed, id, mut panel[n..])
+        if count <= 1 { return count }
+        n += count - 1
+        if lining && n < 3 { return 1 }
+    }
+    // Shared UV corners are normal. Reject entire repeated source faces.
+    for i in 0..n {
+        let .Some(a) = load_triangle(source, cloth, panel[i].to_u64()) else { return 0 }
+        for j in 0..i {
+            let .Some(b) = load_triangle(source, cloth, panel[j].to_u64()) else { return 0 }
+            if opening_has(a, b[0]) && opening_has(a, b[1]) && opening_has(a, b[2]) { return 1 }
+        }
+    }
+    n + 1
+}

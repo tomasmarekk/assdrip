@@ -1,0 +1,510 @@
+namespace ad_core
+
+priv fn project_evidence() -> ProjectRecord {
+    ProjectRecord {
+        items: 1, profiles: 1, clips: 0, edits: 1, revision: 3, inputs: 3, names: 2, rig: 40, bones: 40,
+        unlocked: 1, owner: 1, profile: 1, layout_gap: 1.0,
+        original: 1, fingerprint: 0, layout: 1, gap: 1.0, matrix: 0, working: 0, same: 1, loaded: 0,
+        global: Placement { mm: panel_zero(), angles: panel_zero(), scale: 1.0, factors: point3(1.0,1.0,1.0) },
+        seq: 3, blobs: 1, opening: 1,
+        world: [1.0f64,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0],
+    }
+}
+
+priv const EXAMPLE_PROJECT: str = "0123456789abcdef0123456789abcdefabcde00000000000000000000000000000000Garmentother"
+
+priv fn example_open(mut v: ProjectRecord) -> u32 {
+    let tags = [0u8; 5]
+    v.opening = 4
+    if v.inputs == 0 {
+        return editor_manifest(mut v, EXAMPLE_PROJECT,
+            [0,32,36,37,69,76,81], mut tags[..2])
+    }
+    editor_manifest(mut v, EXAMPLE_PROJECT,
+        [0,32,33,34,35,36,37,69,76,81], mut tags)
+}
+
+priv const EXAMPLE_EDIT: str = "assdrip.edit/1checkpointworking_mesh"
+
+// Exercise the real edit packet with all three compared identities. The
+// preceding labels may be malformed even though the pairs still agree.
+priv fn edit_fields(edit: [u8]) -> [u8; 356] {
+    let text = [97u8; 356]
+    let _ = std.slice.copy_bytes(mut text[..edit.len()], edit)
+    text
+}
+
+@tag("native")
+test "project opening refuses multiple owners before consulting edit settings" {
+    let v = project_evidence()
+    assert example_open(mut v) == 12 && v.opening == 2 && v.row == 4
+    v.unlocked = 0
+    assert example_open(mut v) == 5
+    v.items = 2
+    v.opening = 4
+    let tags = [0u8; 2]
+    v.inputs = 0
+    let text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdefab"
+    assert project_admission(mut v, "", text, [0,32,64,65,66,66,66,66], [], mut tags) == 4
+    assert v.duplicate == 1 && tags == [1u8, 1]
+    v.items = 1
+    v.profiles = 2
+    assert example_open(mut v) == 4
+}
+
+@tag("native")
+test "only verified edits select their bound trailing checkpoint" {
+    let offsets = [0u32,14,24,36,68,100,164,228,292,356]
+    let text = edit_fields(EXAMPLE_EDIT)
+    let tags = [0u8; 1]
+    for i in 0..7u64 {
+        let v = project_evidence()
+        assert example_open(mut v) == 12
+        if i == 1 { v.world[5] = 2.0 }
+        if i == 2 { v.gap = 4.0 }
+        if i == 3 { v.same = 0 }
+        if i == 4 { v.inputs = 0 }
+        if i == 5 { v.inputs = 8193 }
+        if i == 6 { v.inputs = 8192 }
+        assert project_admission(mut v, "", text, offsets, [], mut tags[..0]) == 2
+        assert v.row == u32.MAX
+        assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 6
+        v.fingerprint = 1
+        v.layout = 0
+        assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 7
+        assert v.row == u32.MAX && v.opening == 3
+        v.layout = 1
+        let expected = [13u32,7,7,9,8,11,13]
+        assert project_admission(mut v, "", "", [], [], mut tags[..0]) == expected[i]
+        if i == 0 { assert v.row == 2 && v.opening == 7 }
+        else if i == 6 { assert v.row == 8191 && v.opening == 7 }
+        else { assert v.row == u32.MAX && v.opening == 3 }
+    }
+}
+
+@tag("native")
+test "project opening binds the edit before fingerprint, placement, checkpoint and skeleton" {
+    let v = project_evidence()
+    let tags = [0u8; 3]
+    assert example_open(mut v) == 12
+    v.seq = 4
+    assert project_admission(mut v, "", edit_fields(EXAMPLE_EDIT),
+        [0,14,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 6
+    v.seq = 3
+    v.blobs = 0
+    assert project_admission(mut v, "", edit_fields(EXAMPLE_EDIT),
+        [0,14,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 6
+    v.blobs = 1
+    assert project_admission(mut v, "", edit_fields(EXAMPLE_EDIT),
+        [0,14,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 2 && v.opening == 3 && v.matrix == 1
+    v.matrix = 0
+    v.inputs = 0
+    v.fingerprint = 2
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 6
+    v.fingerprint = 1
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 7
+    v.matrix = 1
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 8
+    v.inputs = 2
+    v.same = 0
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 9
+    v.same = 1
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 13 && v.row == 1
+    v.loaded = 1
+    v.bones = 30
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 10
+    v.bones = 0
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 11
+    v.inputs = 3
+    // A changed prefix cannot reuse the checkpoint grant.
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 0
+    v.row = 2
+    v.names = 256
+    v.inputs = 257
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 11
+    v.names = 2
+    v.inputs = 3
+    assert project_admission(mut v, "b", "abc", [0,1,2,3], [1,2,3], mut tags) == 15
+    for bones in [0u64, 40] {
+        let ready = v.clone()
+        ready.bones = bones
+        assert project_admission(mut ready, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 14
+        assert ready.row == 3 && ready.opening == 8
+        assert project_admission(mut ready, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 0
+    }
+}
+
+test "recovery leases follow the completed writer and never overwrite a primary on copy" {
+    let frame = open_project_frame()
+    frame.poll = 1
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 8, now: 5, completed: 7, writer: 2, primary: 0, backup: 1, copy: 0, recovery: 1 }
+    let result = project_update(frame, tick, mut state)
+    assert (result >> 12) & 3 == 2 && result >> 14 == PROJECT_BACKUP
+    assert state[0].recovered == 7 && state[0].has_saved == 0
+    tick.primary = 1
+    assert project_update(frame, tick, mut state) >> 12 == PROJECT_RECOVER_PRIMARY << 2
+    tick.writer = 2
+    tick.copy = 1
+    tick.recovery = 0
+    let manual = project_update(frame, tick, mut state)
+    assert (manual >> 12) & 3 == 1 && manual >> 14 == PROJECT_CHOOSE
+    assert state[0].saved == 7
+    tick.writer = 0
+    tick.primary = 0
+    tick.backup = 0
+    tick.recovery = 1
+    assert project_update(frame, tick, mut state[..0]) == 0
+    frame.poll = 0
+    assert project_update(frame, tick, mut state[..0]) == 0
+    frame.editing = 0
+    assert project_update(frame, tick, mut state[..0]) >> 14 == PROJECT_NEW_BACKUP
+    tick.recovery = 2
+    assert project_update(frame, tick, mut state) == 0
+}
+
+test "an explicit save and an autosave never share a file in the leased folder" {
+    assert write_target(true, false, false, false) == PROJECT_PRIMARY
+    assert write_target(true, false, false, true) == PROJECT_RECOVER_PRIMARY
+    assert write_target(true, true, true, false) == PROJECT_CHOOSE
+    assert write_target(true, true, true, true) == PROJECT_NEW_BACKUP
+    assert write_target(false, true, false, false) == PROJECT_CHOOSE
+    assert write_target(false, true, false, true) == PROJECT_BACKUP
+}
+
+test "a backup receipt cannot turn the close prompt into another recovery write" {
+    let frame = open_project_frame()
+    frame.poll = 1
+    frame.incoming = 0
+    for primary in 0..2u8 {
+        for backup in 0..2u8 {
+            for copy in 0..2u8 {
+                let state = [recovery_document()]
+                let tick = ProjectTick { revision: 8, now: 5, completed: 7, writer: 2,
+                    primary: primary, backup: backup, copy: copy, recovery: 1 }
+                let result = project_arrival(frame, tick, mut state)
+                assert result & 384 == 128 && result & 8 != 0
+                assert state[0].recovered == 7 && state[0].has_saved == 0
+                assert (result >> 12) & 3 == (if primary == 0 { 2u64 } else { 0u64 })
+                let manual = if primary != 0 && copy == 0 { PROJECT_PRIMARY } else { PROJECT_CHOOSE }
+                assert result >> 14 == manual.to_u64()
+            }
+        }
+    }
+}
+
+test "recovery consumes the completed lease before selecting a destination" {
+    let frame = open_project_frame()
+    frame.poll = 1
+    let tick = ProjectTick { revision: 2, now: 3000000000, completed: 1, writer: 2, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    let state = [recovery_document()]
+    state[0].previous = 2
+    let manual = project_update(frame, tick, mut state)
+    assert (manual >> 10) & 3 == 3 && (manual >> 12) & 3 == 1 && manual >> 14 == PROJECT_RECOVER_PRIMARY
+    tick.recovery = 1
+    let backup = project_update(frame, tick, mut state)
+    assert (backup >> 10) & 3 == 3 && (backup >> 12) & 3 == 2 && backup >> 14 == PROJECT_BACKUP
+    tick.writer = 3
+    tick.recovery = 0
+    tick.completed = 2
+    let failed = project_update(frame, tick, mut state)
+    assert (failed >> 10) & 3 == 3 && failed >> 14 == PROJECT_NEW_BACKUP
+    assert state[0].has_failed == 0
+    tick.recovery = 1
+    assert (project_update(frame, tick, mut state) >> 10) & 3 == 1
+    assert state[0].has_failed == 1 && state[0].failed == 2
+}
+
+test "only a settled writer wakes held imports and unknown states cannot commit" {
+    let frame = open_project_frame()
+    frame.poll = 1
+    frame.saving = 1
+    frame.loading = 1
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 9, now: 3000000000, completed: 9, writer: 0, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    for i in 0..4u8 {
+        tick.writer = i
+        let result = project_update(frame, tick, mut state)
+        assert result != 0 && ((result & 512) != 0) == (i >= 2)
+    }
+    tick.writer = 4
+    tick.completed = 10
+    assert project_update(frame, tick, mut state) == 0
+    assert state[0].saved == 9 && state[0].has_failed == 0
+}
+
+@tag("native")
+test "project admission keeps the first file error and only builds the matrix once" {
+    let v = project_evidence()
+    let tags = [0u8; 3]
+    assert example_open(mut v) == 12
+    assert project_admission(mut v, "", edit_fields(EXAMPLE_EDIT),
+        [0,14,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 2
+    assert v.world[0] == 1.0
+    v.fingerprint = 1
+    v.global.scale = 7.0
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 13
+    assert v.world[0] == 1.0
+    v.loaded = 1
+    v.bones = 41
+    assert project_admission(mut v, "a", "aac", [0,1,2,3], [1,2,3], mut tags) == 10
+    v.bones = 40
+    assert project_admission(mut v, "a", "aac", [0,1,2,3], [1,2,3], mut tags) == 17
+    assert project_admission(mut v, "a", "ab", [0,1,2], [1,2], mut tags[..2]) == 11
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 14 && v.row == 3
+    v.opening = 2
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 0
+    v.opening = 0
+    v.layout = 0
+    v.seq = 0x80000000
+    assert project_admission(mut v, "x", "abc", [0,1,2,3], [1,2,3], mut tags) == 15
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 3
+    v.seq = 3
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 7
+    v.blobs = 0
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 7
+    v.blobs = 1
+    v.layout = 1
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 2
+    assert tags == [128u8, 0, 0]
+}
+
+@tag("native")
+test "untrusted labels cannot bypass the document and edit stages" {
+    let v = project_evidence()
+    let tags = [0u8; 1]
+    let text = EXAMPLE_PROJECT
+    let files = [0u8; 5]
+    v.opening = 4
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,69,76], [], mut files) == 0
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,69,68,81], [], mut files) == 0
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,69,76,82], [], mut files) == 0
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,69,76,81], [1], mut files) == 0
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,68,76,81], [], mut files) == 4
+    v.opening = 4
+    assert project_admission(mut v, "", text, [0,32,33,34,35,36,37,69,75,81], [], mut files) == 5
+    assert example_open(mut v) == 12
+    let edit = "assdrip.edit/1checkpointworking_mesh"
+    assert project_admission(mut v, "", edit_fields(edit),
+        [0,13,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 6
+    assert project_admission(mut v, "", edit_fields(edit),
+        [0,14,25,36,68,100,164,228,292,356], [], mut tags[..0]) == 6
+    assert v.opening == 2
+    v.world[1] = -0.0
+    assert project_admission(mut v, "", edit_fields(edit[..35])[..355],
+        [0,14,24,35,67,99,163,227,291,355], [], mut tags[..0]) == 2
+    assert v.working == 2 && v.matrix == 1 && v.row == u32.MAX
+    v.layout_gap = 2.0
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 6
+    v.fingerprint = 1
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 7
+    v.layout_gap = v.gap
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 9
+}
+
+@tag("native")
+test "the method accepts a plain import only with its original transform" {
+    let tags = [0u8; 1]
+    for i in 0..16u64 {
+        let v = project_evidence()
+        v.blobs = 0
+        v.names = 0
+        v.inputs = 0
+        v.world[i] += 0.5
+        assert example_open(mut v) == 12
+        assert project_admission(mut v, "", edit_fields("assdrip.edit/1import_settings")[..349],
+        [0,14,29,29,61,93,157,221,285,349], [], mut tags[..0]) == 1
+        assert v.matrix == 0
+        v.fingerprint = 1
+        assert project_admission(mut v, "a", "a", [0,1], [1], mut tags) == 7
+    }
+}
+
+// Admission also reaches the placement transform backed by DressMath.
+@tag("native")
+test "a ready source table cannot mask a changed document or stale edit" {
+    let v = project_evidence()
+    let tags = [0u8; 1]
+    v.opening = 3
+    v.fingerprint = 1
+    v.matrix = 1
+    v.blobs = 0
+    v.inputs = 0
+    v.names = 0
+    v.items = 0
+    v.unlocked = 0
+    assert project_admission(mut v, "a", "a", [0,1], [1], mut tags) == 4
+    v.items = 1
+    assert project_admission(mut v, "a", "a", [0,1], [1], mut tags) == 5
+    v.unlocked = 1
+    v.revision += 1
+    assert project_admission(mut v, "a", "a", [0,1], [1], mut tags) == 6
+}
+
+test "a plain edit needs a matching fingerprint, layout and source table before any file checks" {
+    let v = project_evidence()
+    v.opening = 3
+    v.blobs = 0
+    v.names = 3
+    assert read_project(v) == 6
+    v.fingerprint = 1
+    assert read_project(v) == 7
+    v.matrix = 1
+    v.names = 4
+    assert read_project(v) == 11
+    v.names = 3
+    assert read_project(v) == 14
+}
+
+test "project graphs preserve filesystem prefixes, input roles and the first repeated item" {
+    let a = "0123456789abcdef0123456789abcdef"
+    let b = "0123456789abcdef0123456789abcdee"
+    let tags = [0u8; 7]
+    let text = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeeprofile.jsonx/profile.jsonxprofile.jsonx/nul/a.objprofile.jsonn/ad.jsonx.adedit"
+    assert std.bytes.eq(text[..32], a) && std.bytes.eq(text[64..96], b)
+    assert project_manifest(3, 4, text, [0,32,64,96,108,122,135,146,158,167,175], mut tags) is .Some(1)
+    assert tags == [129u8,130,1,1,1,2,1]
+    assert project_manifest(0, 0, "", [0], mut tags[..0]) is .Some(0)
+    assert project_manifest(0, 1, "x", [0,1], mut tags[..1]) is .Some(0) && tags[0] == 1
+}
+
+test "project graphs reject malformed and oversize tables before reading fields" {
+    let tags = [0u8; 2]
+    assert project_manifest(129, 1, "", [], mut tags) is .None
+    assert project_manifest(0, 8193, "", [], mut tags) is .None
+    assert project_manifest(0, 1, "ab", [0,1,2], mut tags) is .None
+    assert project_manifest(0, 2, "ab", [0,3,2], mut tags) is .None
+    assert project_manifest(0, 2, "ab", [0,0,2], mut tags) is .None
+    assert project_manifest(1, 0, "abi", [0,1,2,3], mut tags) is .None
+    let path: [u8; 161] = ['a'; 161]
+    assert project_manifest(0, 1, path, [0,161], mut tags[..1]) is .None
+    assert project_manifest(0, 1, path[..160], [0,160], mut tags[..1]) is .Some(0)
+}
+
+@tag("native")
+test "a nested profile changes eligibility but never drops an earlier path decision" {
+    let v = project_evidence()
+    let text = "0123456789abcdef0123456789abcdefprofile.jsonx/a.binb00000000000000000000000000000000Garmentother"
+    v.opening = 4
+    v.inputs = 1
+    let tags = [0u8; 3]
+    assert project_admission(mut v, "", text, [0,32,44,51,52,84,91,96], [], mut tags) == 4
+    assert tags == [129u8, 2, 1] && v.profiles == 2
+    v.profiles = 0
+    v.opening = 4
+    assert project_admission(mut v, "", text, [0,32,44,51,52,84,91,96], [], mut tags) == 12
+    assert v.profiles == 1 && v.row == 2 && v.edits == 1
+}
+
+@tag("native")
+test "project write selects the primary in source order without sorting the inputs" {
+    let v = project_evidence()
+    let tags = [0u8; 3]
+    v.opening = 0
+    assert project_admission(mut v, "b", "abc", [0,1,2,3], [3,2,1], mut tags) == 2
+    assert v.row == 1 && tags == [0u8,128,0] && v.title_bytes == 1
+    assert v.opening == 5 && v.inputs == 3 && v.owner == 0
+    v.opening = 0
+    assert project_admission(mut v, "b", "abc", [0,1,2,3], [3,2,1], mut tags[..0]) == 0
+    assert v.opening == 0
+}
+
+@tag("native")
+test "project publication separates manual saves and rotates only verified recoveries" {
+    let id = "0123456789abcdef0123456789abcdef"
+    let other = "0123456789abcdef0123456789abcdee"
+    let out = [0u8; 1]
+    let v = project_evidence()
+    let _ = std.slice.copy_bytes(mut v.writer, id)
+    v.opening = 0
+    assert project_admission(mut v, "x", "x", [0,1], [1], mut out) == 2
+    assert project_admission(mut v, id, "", [], [], mut out[..0]) == 18
+    assert v.opening == 6 && v.row == 0
+    // A schema-valid empty project is still someone else's document.
+    assert project_admission(mut v, "", "", [], [], mut out[..0]) == 21
+    assert project_admission(mut v, id, "", [], [], mut out[..0]) == 20
+    assert project_admission(mut v, other, "", [], [], mut out[..0]) == 21
+    assert project_admission(mut v, id, id, [], [], mut out[..0]) == 0
+    v.layout = 0
+    assert project_admission(mut v, id, "", [], [], mut out[..0]) == 0
+    v.layout = 1
+    v.row = 4
+    assert project_admission(mut v, id, "", [], [], mut out[..0]) == 0
+    v.row = 0
+    v.owner = 0
+    assert project_admission(mut v, id, "", [], [], mut out[..0]) == 0
+    v.opening = 5
+    assert project_admission(mut v, id, "", [], [5,2], mut out[..0]) == 0
+    assert v.row == 0 && v.opening == 5
+    assert project_admission(mut v, other, "", [], [5,2,3], mut out[..0]) == 0
+    v.inputs = 0
+    assert project_admission(mut v, id, "", [], [5,2,3], mut out[..0]) == 0
+    v.inputs = 257
+    assert project_admission(mut v, id, "", [], [5,2,3], mut out[..0]) == 0
+    v.inputs = 1
+    v.row = 1
+    assert project_admission(mut v, id, "", [], [5,2,3], mut out[..0]) == 0
+    v.row = 0
+    v.writer[0] = 'Z'
+    assert project_admission(mut v, "Z123456789abcdef0123456789abcdef", "", [], [5,2,3], mut out[..0]) == 0
+    v.writer[0] = '0'
+    v.revision += 1
+    assert project_admission(mut v, id, "", [], [5,2,3], mut out[..0]) == 0
+    v.revision = v.seq
+    for a in 0..4u64 {
+        for b in 0..4u64 {
+            for c in 0..4u64 {
+                v.opening = 0
+                assert project_admission(mut v, "x", "x", [0,1], [1], mut out) == 2
+                assert project_admission(mut v, id, "", [], [a,b,c], mut out[..0]) == 18
+                assert v.row == if a <= b && a <= c { 1u32 } else if b <= c { 2u32 } else { 3u32 }
+                assert v.opening == 6
+                assert project_admission(mut v, other, "", [], [], mut out[..0]) == 21
+            }
+        }
+    }
+}
+
+@tag("native")
+test "project identity admission checks every byte and an explicit empty profile" {
+    let v = project_evidence()
+    assert example_open(mut v) == 12
+    let fields = [0u32,14,24,36,68,100,164,228,292,356]
+    let text = [97u8; 356]
+    let _ = std.slice.copy_bytes(mut text[..36], EXAMPLE_EDIT)
+    let tags = [0u8; 1]
+    for i in 36..356u64 {
+        text[i] = 98
+        assert project_admission(mut v, "", text, fields, [], mut tags[..0]) == 6
+        assert v.opening == 2
+        text[i] = 97
+    }
+    assert project_admission(mut v, "", text, fields[..9], [], mut tags[..0]) == 0
+    fields[8] = 228
+    fields[9] = 228
+    v.profiles = 0
+    assert project_admission(mut v, "", text[..228], fields, [], mut tags[..0]) == 6
+    v.profile = 0
+    assert project_admission(mut v, "", text[..228], fields, [], mut tags[..0]) == 2
+    assert v.opening == 3 && v.owner == 1 && v.original == 1 && v.profile == 1
+}
+
+@tag("native")
+test "project proof grant cannot be bypassed by sending a table or preloading a mesh" {
+    let v = project_evidence()
+    let tags = [0u8; 3]
+    assert example_open(mut v) == 12
+    assert project_admission(mut v, "", edit_fields(EXAMPLE_EDIT),
+        [0,14,24,36,68,100,164,228,292,356], [], mut tags[..0]) == 2
+    v.fingerprint = 1
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 0
+    v.loaded = 1
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 0
+    v.loaded = 0
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 13
+    assert project_admission(mut v, "", "", [], [], mut tags[..0]) == 0
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 0
+    v.loaded = 1
+    v.fingerprint = 2
+    assert project_admission(mut v, "a", "abc", [0,1,2,3], [1,2,3], mut tags) == 6
+}

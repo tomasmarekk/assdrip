@@ -1,0 +1,143 @@
+{
+  "repositories": [
+    {
+      "repository": "AccessKit/accesskit",
+      "revision": "f3026222559c7f5f46d8f25cb7404de68eb149f0",
+      "crates": [
+        "accesskit 0.25.2"
+      ],
+      "files": {
+        "HEADERS.txt": "857973be13b796b413c5f7a53d86bb971b5ce1fe8ecc5c9e6d40d802c9978a1e",
+        "LICENSE-APACHE": "62c7a1e35f56406896d7aa7ca52d0cc0d272ac022b5d2796e7d6905db8a3636a",
+        "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+        "LICENSE.chromium": "845022e0c1db1abb41a6ba4cd3c4b674ec290f3359d9d3c78ae558d4c0ed9308"
+      }
+    },
+    {
+      "repository": "dropbox/rust-alloc-no-stdlib",
+      "revision": "0a81fd6928ea3b33c8cd484aa4575d50ffb98012",
+      "crates": [
+        "alloc-stdlib 0.3.0"
+      ],
+      "files": {
+        "LICENSE": "c0c56f26d9c051cac4d200c34c84e7ae9aaa853e01a982a1df08b09931e518ae"
+      }
+    },
+    {
+      "repository": "emilk/egui",
+      "revision": "4c9460b644b27168d16fdadf646f4390aab2250f",
+      "crates": [
+        "ecolor 0.38.1",
+        "eframe 0.38.1",
+        "egui 0.38.1",
+        "egui-wgpu 0.38.1",
+        "egui-winit 0.38.1",
+        "emath 0.38.1",
+        "epaint 0.38.1",
+        "epaint_default_fonts 0.38.1"
+      ],
+      "files": {
+        "LICENSE-APACHE": "8173d5c29b4f956d532781d2b86e4e30f83e6b7878dce18c919451d6ba707c90",
+        "LICENSE-MIT": "95ca92f5f8ea5231f1580b3a2a799e8260af3114b900e1def5355a7f44bcf60c"
+      }
+    },
+    {
+      "repository": "Stranger6667/jsonschema",
+      "revision": "0399b89fe0145d6be90492f513d6319b44d479bf",
+      "crates": [
+        "jsonschema-graph 0.66.1",
+        "jsonschema-regex 0.66.1",
+        "jsonschema-value 0.66.1"
+      ],
+      "files": {
+        "LICENSE": "117829c3ca21efb132d81a44b55363d395ab8eea18526873bc828da4c0e5f038"
+      }
+    },
+    {
+      "repository": "aclysma/profiling",
+      "revision": "8271551172eb6fa4cba47369aedd93790c623df9",
+      "crates": [
+        "profiling 1.0.18"
+      ],
+      "files": {
+        "LICENSE-APACHE": "10d30a673cd5e9349bdc02aeb48f14b3386d27d0da32df8f0a555d4aa16aa551",
+        "LICENSE-MIT": "c8167fdeeed46d3f244d3f85c5bf998ce889343691c32be2c61a8bc4b5c08333"
+      }
+    },
+    {
+      "repository": "ufbx/ufbx-rust",
+      "revision": "acacf90d12837e64d8a5aee605d770a35ac9ed95",
+      "crates": [
+        "ufbx 0.11.8"
+      ],
+      "files": {
+        "LICENSE": "0dd48ebadf52273c736256325c8f078c03c8bb4facee22a4122de0ad3f615391"
+      }
+    },
+    {
+      "repository": "Nugine/simd",
+      "revision": "d74c030d9dc4f3cae02146d1f497ff62726ef09a",
+      "crates": [
+        "uuid-simd 0.8.0",
+        "vsimd 0.8.0"
+      ],
+      "files": {
+        "LICENSE": "71674605ec4c087fe9eb534e3e4f9e26eb2e4aabcd76a29fd156c6a844d44b3d"
+      }
+    },
+    {
+      "repository": "wravery/webview2-rs",
+      "revision": "edc2caf886175ccaebe86078c9cfe1ae2a187328",
+      "crates": [
+        "webview2-com 0.39.1",
+        "webview2-com-sys 0.39.1"
+      ],
+      "files": {
+        "LICENSE": "0dcf41516e608bbcb6cdc5229feb7b86fe4a643b85e7df251133c93408fdac73"
+      }
+    }
+  ],
+  "rust": {
+    "version": "1.97.0",
+    "files": {
+      "COPYRIGHT-library.html": "0a65bb747c49c7bb816cbc7188319bd6e4e8d08091c1190b8a3c0971c47968ed",
+      "Apache-2.0.txt": "074e6e32c86a4c0ef8b3ed25b721ca23aca83df277cd88106ef7177c354615ff",
+      "BSD-2-Clause.txt": "f32fb3b417a194167cfad068223fc975ba96c5960513a10f66a3c28720aec1df",
+      "LLVM-exception.txt": "e34c58338bd89d43e709e226610d8f32b3e3c47f4ad9a99a8dc1d4ac7842488e",
+      "MIT.txt": "b85dcd3e453d05982552c52b5fc9e0bdd6d23c6f8e844b984a88af32570b0cc0",
+      "Unicode-3.0.txt": "f5062c9a188d81dfe66b56db4182dcf9e4b17c0d9b0d311a8e20b3a1b075c443"
+    }
+  },
+  "helpers": {
+    "rolldown": {
+      "version": "1.5.1",
+      "file": "LICENSE",
+      "sha256": "23ecfff35a5a2e80d92142f75228912c3b1abc4b5a8337a821ff4397e2f9f734"
+    },
+    "vite": {
+      "version": "8.4.5",
+      "file": "LICENSE.md",
+      "sha256": "32176de26c02f99a2f1b3e0a7f4c2bdc48b267ca54d08c3c4f95ab8a1376d56d"
+    }
+  },
+  "embedded": {
+    "regex-syntax 0.8.12": {
+      "path": "src/unicode_tables/LICENSE-UNICODE",
+      "sha256": "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+    },
+    "tracing-core 0.1.37": {
+      "path": "src/spin/LICENSE",
+      "sha256": "58545fed1565e42d687aecec6897d35c6d37ccb71479a137c0deb2203e125c79"
+    }
+  },
+  "webview2": {
+    "crate": "webview2-com-sys 0.39.1",
+    "version": "1.0.3800.47",
+    "nupkgSha256": "56c9f26bdd07916a2d1949fb58a5c7e434dfa1173577dca879206050c4e718db",
+    "loaderSha256": "89c6b872783b8f6c3cedbff618adb42082d455c615453ae10cfc753f1e8f25d8",
+    "files": {
+      "LICENSE.txt": "0af8f1b807512aae39c2ac1aa4d0cae65cabecb6fd554b8439a5162a0d6eca55",
+      "NOTICE.txt": "106423785c5b7eba0a8e61d1837f2132e9c828e20ad530f565d981c1df60dd90"
+    }
+  }
+}

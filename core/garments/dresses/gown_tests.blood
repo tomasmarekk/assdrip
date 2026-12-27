@@ -1,0 +1,55 @@
+namespace ad_core
+
+priv fn blank_gown() -> GownSource {
+    let z = panel_zero()
+    GownSource { lo: z, hi: z, axis: [z,z,z], low: 0.0, upright: 0.0,
+        high: 0.0, cuff: 0.0, cursor: 0, sections: 0, rotated: 0 }
+}
+
+test "gown hem follows the source ground and retains strict thresholds" {
+    assert gown_hem(0.0, 1.0) == 0.052
+    assert gown_hem(-0.02, 0.98) == 0.052
+    assert gown_hem(0.125, 1.125) == 0.879 * 0.125 / 1.125
+    assert gown_hem(0.17, 1.17) == 0.226
+    assert gown_hem(0.8, 1.0) == 0.226
+    let fit = blank_gown()
+    assert gown_source([], mut fit) == 1
+    assert fit.low == 0.226 && fit.high == 0.879 && fit.cuff == 0.58 && fit.rotated == 0
+    assert gown_source([point3(0.0,std.f64.INFINITY,1.0)], mut fit) == 0
+    fit.cursor = 3
+    assert gown_source([panel_zero()], mut fit) == 0
+}
+
+test "gown channel needs three complete levels on one elevated axis" {
+    for sign in [-1.0f64, 1.0] {
+        let points: Vec<Position> = []
+        for z in [0.125f64, 0.5, 1.125] {
+            for x in [-0.1f64,0.1] {
+                for y in [-0.08f64,0.08] { points.push(point3(x,y,z * sign)) }
+            }
+        }
+        let full = blank_gown()
+        assert gown_source(points, mut full) == 1
+        assert full.rotated == 1 && full.low == 0.226 && full.upright == 0.879 * 0.125 / 1.125
+        assert columns3(full.axis, point3(0.0,0.0,sign)) == head_axis(1)
+        let short = blank_gown()
+        assert gown_source(points[..11], mut short) == 1 && short.rotated == 0
+        points[0].x = -0.01
+        let margin = blank_gown()
+        assert gown_source(points, mut margin) == 1 && margin.rotated == 0
+    }
+}
+
+test "gown coverage must overlap in at least two bands across front and back batches" {
+    let body = DressBody { origin: panel_zero(), height: 1.0 }
+    let bands = 0u32
+    let a = point3(0.0,0.58,0.05)
+    let b = point3(0.0,0.65,-0.05)
+    assert gown_cover(body,[a,b],mut bands) == 2
+    assert gown_cover(body,[point3(0.0,0.69,0.1), point3(0.0,0.58,-0.02),
+        point3(0.05,0.65,0.10)], mut bands) == 2
+    assert gown_cover(body,[point3(0.0,0.58,-0.1)],mut bands) == 2
+    assert gown_cover(body,[point3(0.0,0.65,0.051)],mut bands) == 1
+    bands = 64
+    assert gown_cover(body,[],mut bands) == 0
+}

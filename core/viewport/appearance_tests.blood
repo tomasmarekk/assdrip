@@ -1,0 +1,173 @@
+namespace ad_core
+
+priv fn body_triangle() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(62)
+    b.push_byte(0)
+    for v in [2u32, 3u32, 3u32] { b.push_u32_le(v) }
+    for v in [0.0f32, 0.0f32, -0.0f32, 1.0f32, 0.0f32, 0.0f32, 0.0f32, 1.0f32, 0.0f32] {
+        b.push_u32_le(v.to_bits())
+    }
+    for id in [0u32, 1u32, 2u32] { b.push_u32_le(id) }
+    b
+}
+
+test "body previews require one exact unaligned version two mesh" {
+    let b = body_triangle()
+    for i in 1..b.len() { assert validate_body_preview(b.view_range(1, i)) == 0 }
+    assert validate_body_preview(b.view_range(1, b.len())) == 1
+    b.push_byte(0)
+    assert validate_body_preview(b.view_range(1, b.len())) == 0
+    for at in [1u64, 5u64, 9u64, 49u64, 53u64, 57u64] {
+        let bad = body_triangle()
+        bad.put_u32_le(at, 0xffffffff)
+        assert validate_body_preview(bad.view_range(1, bad.len())) == 0
+    }
+}
+
+@tag("vm")
+test "body preview fuzz uses finite coordinates and vertex indices" (seed: u64, mut t: std.Tape) {
+    let b = body_triangle()
+    let raw = (t.pick_any() & 0xffffffff).to_u32()
+    let vertex = t.pick(6).to_u32()
+    b.put_u32_le(13 + t.pick(9) * 4, raw)
+    b.put_u32_le(49 + t.pick(3) * 4, vertex)
+    let valid = (raw & 0x7f800000) != 0x7f800000 && vertex < 3
+    assert (validate_body_preview(b.view_range(1, b.len())) == 1) == valid
+}
+
+priv fn sample_hair(groups: u64, strands: u64) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(5 + groups * (17 + strands * 25))
+    b.push_str("ADG1")
+    b.push_byte(7)
+    for slot in 0..groups {
+        b.push_byte(slot.to_u8())
+        b.push_u32_le((strands * 25).to_u32())
+        for channel in [0.0f32, 0.5f32, 1.0f32] { b.push_u32_le(channel.to_bits()) }
+        for i in 0..strands {
+            b.push_byte(2)
+            for x in [-20.0f32, 0.0f32, 1.0f32, 2.0f32, 3.0f32, 20.0f32] { b.push_u32_le(x.to_bits()) }
+        }
+    }
+    b
+}
+
+test "hair preview accepts empty and complete groups but never a partial strand" {
+    let b = sample_hair(5, 1)
+    for i in 0..b.len() + 1 {
+        let boundary = i >= 5 && (i - 5) % 42 == 0
+        assert (validate_groom(b.view_range(0, i)) == 1) == boundary
+    }
+    assert validate_groom(sample_hair(1, 0)) == 0
+    assert validate_groom(sample_hair(6, 1)) == 0
+    b.put_u32_le(6, 26)
+    assert validate_groom(b) == 0
+    b.put_u32_le(6, 25)
+    b.put_u32_le(10, std.f32.NAN.to_bits())
+    assert validate_groom(b) == 0
+}
+
+@tag("native")
+test "the hair curve budget applies across groups including the last slot" {
+    assert validate_groom(sample_hair(5, 7300)) == 1
+    assert validate_groom(sample_hair(5, 7301)) == 0
+}
+
+test "render target padding begins after the IEND checksum" {
+    let b = std.bytes.Bytes.with_capacity(48)
+    b.push_u64_le(0)
+    b.push_u32_be(4)
+    b.push_str("IDATIEND")
+    b.push_u32_le(0)
+    b.push_u32_be(0)
+    b.push_str("IEND")
+    b.push_u32_le(0)
+    b.push_u32_le(0)
+    for i in 0..36u64 { assert preview_png_end(b.view_range(0, i)) == 0 }
+    assert preview_png_end(b) == 36
+    assert preview_asset(3, b) == 36
+    assert preview_asset(2, b) == 0
+    b.put_u32_le(8, 0xffffffff)
+    assert preview_png_end(b) == 0
+}
+
+@tag("native")
+test "PNG framing counts chunk overhead independently of the file reader budget" {
+    let size = 32 * 1024 * 1024u64
+    let end = size + 32
+    let bytes = Vec.filled<u8>(end + 257, 0)
+    bytes[8] = 2
+    bytes[12] = 'I'
+    bytes[13] = 'D'
+    bytes[14] = 'A'
+    bytes[15] = 'T'
+    bytes[end - 8] = 'I'
+    bytes[end - 7] = 'E'
+    bytes[end - 6] = 'N'
+    bytes[end - 5] = 'D'
+    assert preview_asset(3, bytes[..end - 1]) == 0
+    assert preview_asset(3, bytes[..end]) == end
+    assert preview_asset(3, bytes) == end
+    assert preview_asset(1, bytes) == 0
+    assert preview_asset(2, bytes) == 0
+}
+
+@tag("vm")
+test "ADG1 fuzz curve lengths and coordinate bits" (seed: u64, mut t: std.Tape) {
+    let b = sample_hair(1, 1)
+    let size = if t.bool() { 25u32 } else { (t.pick_any() & 0xffffffff).to_u32() }
+    let raw = (t.pick_any() & 0xffffffff).to_u32()
+    b.put_u32_le(6, size)
+    b.put_u32_le(23 + t.pick(6) * 4, raw)
+    let inside = (raw & 0x7fffffff) <= 20.0f32.to_bits()
+    assert (validate_groom(b) == 1) == (inside && size == 25)
+}
+
+test "appearance gate keeps only a complete asset of the declared kind" {
+    let b = body_triangle()
+    let mesh = b.view_range(1, b.len())
+    let hair = sample_hair(2, 1)
+    assert preview_asset(1, mesh) == mesh.len()
+    assert preview_asset(2, hair) == hair.len()
+    assert preview_asset(2, mesh) == 0 && preview_asset(1, hair) == 0
+    assert preview_asset(0, mesh) == 0 && preview_asset(4, hair) == 0
+    for kind in [1u8, 2u8, 3u8] { assert preview_asset(kind, []) == 0 }
+}
+
+test "setup and live frames keep JSON separate from the binary payload" {
+    let packet = [3u8, 0, 0, 0, 97, 98, 99, 128]
+    for kind in [5u8, 6u8] {
+        assert preview_asset(kind, packet[..3]) == 1
+        assert preview_asset(kind, packet[..4]) == 0
+        assert preview_asset(kind, packet[..6]) == 0
+        assert preview_asset(kind, packet[..7]) == 7
+        assert preview_asset(kind, packet) == 7
+        assert preview_asset(kind, [255u8; 4]) == 0
+        assert preview_asset(kind, [0u8; 4]) == 4
+    }
+    let long = Vec.with_capacity(65541)
+    for _ in 0..65541 { long.push(0u8) }
+    long[2] = 1
+    assert preview_asset(6, long.view_range(0, long.len())) == 65540
+    long[0] = 1
+    assert preview_asset(6, long.view_range(0, long.len())) == 0
+    assert preview_asset(5, long.view_range(0, long.len())) == 65541
+}
+
+test "scene resources preserve namespace and image precedence" {
+    assert preview_asset(7, "groom") == 1 && preview_asset(8, "groom") == 7
+    assert preview_asset(7, "body") == 3 && preview_asset(8, "body") == 2
+    assert preview_asset(7, "shirt") == 8 && preview_asset(8, "shirt") == 7
+    for kind in [7u8, 8u8] {
+        assert preview_asset(kind, "animation") == 4
+        assert preview_asset(kind, "mask:") == 1285
+        assert preview_asset(kind, "mask:movement:skirt") == 1285
+        assert preview_asset(kind, "movement:body") == 2310
+        assert preview_asset(kind, "movement:") == 2310
+    }
+    assert preview_asset(7, "") == 8
+    assert preview_asset(7, "mask") == 8
+    assert preview_asset(7, "Mask:body") == 8
+    assert preview_asset(7, "body:") == 8
+    assert preview_asset(8, "movement") == 7
+    assert preview_asset(9, "body") == 0
+}

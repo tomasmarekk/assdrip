@@ -1,0 +1,376 @@
+namespace ad_core
+
+// Per material, indexed in the order used for the Studio draw stream.
+// Count and target are counts of triangle corners, never position IDs.
+@repr(C) @derive(Copy)
+pub struct DetailGroup {
+    pub count: u32
+    pub target: u32
+    pub vertices: u32
+    pub regularize: u32
+    pub weights: [f32; 5]
+    pub start: u32
+}
+
+priv fn draw_corner(order: [u32], id: u64) -> u64 {
+    order[id / 3].to_u64() * 3 + id % 3
+}
+
+priv fn drawn_point(faces: [Triangle], corner: u64) -> u32 {
+    let f = faces[corner / 3]
+    match corner % 3 {
+        0 => f.a,
+        1 => f.b,
+        _ => f.c,
+    }
+}
+
+// Stable counting sort shared by static reduction and Studio uploads.
+// Counts are in triangle corners. Empty material slots are significant.
+priv fn material_order(faces: [Triangle], mut counts: [u32], mut order: [u32]) -> bool {
+    if counts.len() > 32 || order.len() != faces.len() || faces.len() > 5000000 { return false }
+    let offsets = [0u32; 32]
+    for f in faces {
+        let slot = f.slot.to_u64()
+        if slot >= counts.len() { return false }
+        offsets[slot] += 1
+    }
+    let start = 0u32
+    for i in 0..counts.len() {
+        let count = offsets[i]
+        counts[i] = 3 * count
+        offsets[i] = start
+        start += count
+    }
+    for i in 0..faces.len() {
+        let slot = faces[i].slot.to_u64()
+        order[offsets[slot].to_u64()] = i.to_u32()
+        offsets[slot] += 1
+    }
+    true
+}
+
+@derive(Copy)
+priv enum DrawKey { Preview, Detail }
+
+// Studio compares the exact UV0 bits. Reduction also distinguishes
+// tangent sign and secondary UV sets. Both distinguish signed UV zeros.
+@inline(always)
+priv fn seam_key(corners: [u8], corner: u64, mode: DrawKey) -> [u8] {
+    let offset = corner * CORNER_BYTES
+    match mode {
+        .Preview => corners[offset + 28..offset + 36],
+        .Detail => corners[offset + 24..offset + CORNER_BYTES],
+    }
+}
+
+// Most points have very few UV islands. Use the still-unused draw buffer
+// to chain up to four representatives per point, oldest pointing to itself.
+// Keep those four fixed and sort all further islands together so even a
+// high-valence point with unique UVs cannot cause a quadratic scan.
+priv fn index_draw(
+    mode: DrawKey, faces: [Triangle], corners: [u8], order: [u32], start: u64, end: u64,
+    mut heads: [u32], mut ids: [u32], mut draw: [u32],
+) -> u32 {
+    let seams: Vec<u32> = Vec.new()
+    for i in start..end {
+        let c = draw_corner(order, i)
+        let point = drawn_point(faces, c).to_u64()
+        if point >= heads.len() { return 0 }
+        let head = heads[point].to_u64()
+        if head < start || head >= i {
+            heads[point] = i.to_u32()
+            ids[i] = i.to_u32()
+            draw[i] = i.to_u32()
+            continue
+        }
+        let key = seam_key(corners, c, mode)
+        let prior = head
+        for depth in 1..5u64 {
+            if std.slice.eq(key, seam_key(corners, draw_corner(order, prior), mode)) {
+                ids[i] = prior.to_u32()
+                break
+            }
+            if depth == 4 {
+                seams.push(i.to_u32())
+                break
+            }
+            let next = draw[prior].to_u64()
+            if next == prior {
+                heads[point] = i.to_u32()
+                ids[i] = i.to_u32()
+                draw[i] = head.to_u32()
+                break
+            }
+            prior = next
+        }
+    }
+    if seams.len() != 0 {
+        seams.sort_unstable_by { a, b =>
+            let x = draw_corner(order, a.to_u64())
+            let y = draw_corner(order, b.to_u64())
+            drawn_point(faces, x).cmp(drawn_point(faces, y))
+                .then(std.slice.cmp(seam_key(corners, x, mode), seam_key(corners, y, mode))).then(a.cmp(b))
+        }
+        let leader = seams[0].to_u64()
+        for index in seams {
+            let at = index.to_u64()
+            let x = draw_corner(order, leader)
+            let y = draw_corner(order, at)
+            if drawn_point(faces, x) != drawn_point(faces, y) ||
+                !std.slice.eq(seam_key(corners, x, mode), seam_key(corners, y, mode)) { leader = at }
+            ids[at] = leader.to_u32()
+        }
+    }
+    // Assign draw IDs in first-use order independently of sorting.
+    let count = 0u32
+    for i in start..end {
+        let representative = ids[i].to_u64()
+        if representative == i {
+            draw[start + count.to_u64()] = i.to_u32()
+            ids[i] = count
+            count += 1
+        } else {
+            ids[i] = ids[representative]
+        }
+    }
+    count
+}
+
+/// Output is private scratch until all groups pass. Status 2 is an
+/// unknown material, 3 a missing source position.
+priv fn detail_plan(
+    faces: [Triangle], corners: [u8], points: u64, percent: u8,
+    mut groups: [DetailGroup], mut order: [u32], mut ids: [u32], mut draw: [u32],
+) -> u32 {
+    if groups.len() == 0 || groups.len() > 32 || points > 5000000 || percent == 0 || percent >= 100 ||
+        faces.len() > 5000000 || order.len() != faces.len() || ids.len() != faces.len() * 3 ||
+        corners.len() != ids.len() * CORNER_BYTES || draw.len() != ids.len() { return 0 }
+    let counts = [0u32; 32]
+    if !material_order(faces, mut counts[..groups.len()], mut order) { return 2 }
+    let simplify = false
+    let start = 0u32
+    for i in 0..groups.len() {
+        let count = counts[i] / 3
+        let fraction = count * percent.to_u32() / 100
+        let target = if fraction < 16 { 16u32 } else { fraction }
+        // Keep short chords on dense garments crossing a bent joint.
+        let regularize = if percent <= 25 && count >= 16384 { 1u32 } else { 0u32 }
+        let normal = if regularize == 1 { 0.1f32 } else { 0.04f32 }
+        groups[i] = DetailGroup {
+            count: counts[i], target: 3 * target, vertices: 0, regularize,
+            weights: [normal, normal, normal, 0.4, 0.4], start,
+        }
+        if count > target { simplify = true }
+        start += counts[i]
+    }
+    // A material with no reduction contributes original corners only.
+    // Avoid a point-sized table when every slot is small or empty.
+    if !simplify { return 1 }
+    let heads = Vec.filled(points, 0xffffffffu32)
+    for group in mut groups {
+        let begin = group.start.to_u64()
+        let end = begin + group.count.to_u64()
+        // Imports and exports validate meshes. As in the original Rust
+        // planner, unreduced groups defer the position check to compact.
+        if group.count > group.target {
+            let count = index_draw(.Detail, faces, corners, order, begin, end, mut heads, mut ids, mut draw)
+            if count == 0 { return 3 }
+            group.vertices = count
+        }
+    }
+    1
+}
+
+// Position and attribute streams have the exact strides and f32
+// conversions expected by meshoptimizer. Read only the first UV set.
+priv fn detail_attributes(
+    faces: [Triangle], corners: [u8], positions: [Position], order: [u32],
+    draw: [u32], mut values: [f32],
+) -> bool {
+    if values.len() < 8 * draw.len() { return false }
+    for i in 0..draw.len() {
+        let offset = draw[i].to_u64()
+        if offset >= 3 * faces.len() { return false }
+        let k = draw_corner(order, offset)
+        if k >= 3 * faces.len() { return false }
+        let id = drawn_point(faces, k).to_u64()
+        if id >= positions.len() { return false }
+        let point = positions[id]
+        values[3 * i] = point.x.to_f32()
+        values[3 * i + 1] = point.y.to_f32()
+        values[3 * i + 2] = point.z.to_f32()
+        let at = 3 * draw.len() + 5 * i
+        let p = k * CORNER_BYTES
+        values[at] = scalar(corners, p)
+        values[at + 1] = scalar(corners, p + 4)
+        values[at + 2] = scalar(corners, p + 8)
+        values[at + 3] = scalar(corners, p + 28)
+        values[at + 4] = scalar(corners, p + 32)
+    }
+    true
+}
+
+/// Cursor 0 marks the groups requiring a codec with their vertex counts.
+/// Reply 1 completes the plan, 2 and 3 reject the source, 4 rejects a
+/// codec result. A reply of 5+i requests material i. When resuming with
+/// 1 (first stream) or 5+i (selected indices for material i), the caller
+/// lends only the prefix through the next request, or all remaining slots
+/// for the final commit. Draw IDs are material-local, while the source
+/// order may point to a later face, even when processing the first group.
+@export("ad_detail_plan")
+pub fn plan_reduction(
+    faces: [Triangle], corners: [u8], positions: [Position], percent: u8,
+    mut groups: [DetailGroup], mut order: [u32], mut ids: [u32], mut draw: [u32],
+    cursor: u32, selected: [u32], mut values: [f32],
+) -> u32 {
+    if cursor == 0 {
+        let code = detail_plan(faces, corners, positions.len(), percent, mut groups, mut order, mut ids, mut draw)
+        if code != 1 { return code }
+        for i in 0..groups.len() {
+            if groups[i].vertices != 0 { return 5 + i.to_u32() }
+        }
+        for i in 0..ids.len() {
+            ids[i] = i.to_u32()
+            draw[i] = draw_corner(order, i).to_u32()
+        }
+        return 1
+    }
+    if positions.len() > 5000000 || percent == 0 || percent >= 100 ||
+        groups.len() == 0 || groups.len() > 32 || order.len() != faces.len() || faces.len() > 5000000 ||
+        ids.len() > 3 * faces.len() || draw.len() != ids.len() || corners.len() != 3 * faces.len() * CORNER_BYTES ||
+        (cursor != 1 && (cursor < 5 || cursor.to_u64() >= groups.len() + 5)) ||
+        (cursor == 1 && selected.len() != 0) { return 0 }
+    let last = groups[groups.len() - 1]
+    if last.start.to_u64() + last.count.to_u64() != ids.len() { return 0 }
+    let first = if cursor == 1 { 0u64 } else { cursor.to_u64() - 5 }
+    let used = 0u64
+    for i in 0..first {
+        if groups[i].target != 0 { return 0 }
+        used += groups[i].count.to_u64()
+    }
+    for i in first..groups.len() {
+        let g = groups[i]
+        let start = g.start.to_u64()
+        let end = start + g.count.to_u64()
+        if used > start || end > ids.len() || g.vertices > g.count || g.count % 3 != 0 ||
+            g.target == 0 || (g.vertices == 0) != (g.count <= g.target) { return 0 }
+        if cursor != 1 && i == first {
+            if g.vertices == 0 || selected.len() == 0 || selected.len() > g.count.to_u64() ||
+                selected.len() % 3 != 0 { return 4 }
+            for j in 0..selected.len() {
+                let id = selected[j]
+                if id >= g.vertices { return 4 }
+                let index = draw[start + id.to_u64()]
+                if index.to_u64() < start || index.to_u64() >= end { return 0 }
+                ids[used + j] = index
+            }
+            groups[i].count = selected.len().to_u32()
+        } else if g.vertices == 0 {
+            for j in 0..g.count.to_u64() { ids[used + j] = g.start + j.to_u32() }
+        } else {
+            let table = draw[start..start + g.vertices.to_u64()]
+            if !detail_attributes(faces, corners, positions, order, table, mut values) { return 0 }
+            return 5 + i.to_u32()
+        }
+        // Every input from this material is now consumed. Its selected
+        // offsets and original corners fit the two expired prefixes.
+        let next = used + groups[i].count.to_u64()
+        for j in used..next {
+            let k = draw_corner(order, ids[j].to_u64())
+            if k >= 3 * faces.len() { return 0 }
+            draw[j] = k.to_u32()
+        }
+        groups[i].target = 0 // consumed, including unchanged and empty slots
+        used = next
+    }
+    1
+}
+
+priv fn detail_weights(point: u64, offsets: [u32], available: u64) -> Option<u64> {
+    if point + 1 >= offsets.len() { return .None }
+    let a = offsets[point].to_u64()
+    let b = offsets[point + 1].to_u64()
+    if b < a || b > available { return .None }
+    .Some(b - a)
+}
+
+// No output is possible for a stale source above the point limit. Visit
+// its selected corners without allocating a dense map: an earlier missing
+// weight row takes precedence over a later missing point.
+priv fn oversized_detail(
+    faces: [Triangle], picks: [u32], points: u64, bones: u32, influences: u64, offsets: [u32],
+) -> u64 {
+    if bones == 0 { return 0 }
+    for k in picks {
+        let corner = k.to_u64()
+        if corner / 3 >= faces.len() { return 0 }
+        let point = drawn_point(faces, corner).to_u64()
+        if point >= points { return 0 }
+        let .Some(_) = detail_weights(point, offsets, influences) else { return 1 }
+    }
+    0
+}
+
+/// Restore topological identity and skin rows in first-use order. A bad
+/// position or weight span takes priority over lost pins and ADM1 errors.
+/// The host lends the selected corners and the maximum output sizes.
+/// Success returns 6 plus the retained point count. Status 0 rejects a
+/// point, 1 rejects its weights and 2 means all pins or loose points vanished.
+@export("ad_detail_compact")
+pub fn detail_compact(
+    faces: [Triangle], picks: [u32], points: u64, sets: u32, slots: u32, bones: u32,
+    influences: u64, offsets: [u32], movement: [u8],
+    mut output: [Triangle], mut source: [u32], mut rows: [u32], mut paint: [u8],
+) -> u64 {
+    let masked = movement.len() != 0
+    if faces.len() > 5000000 || picks.len() > 3 * faces.len() { return 0 }
+    // Preserve native lengths until the selected point and weight checks
+    // finish. A stale edited mesh need not fit a 32-bit ADM1 declaration.
+    if points > 5000000 { return oversized_detail(faces, picks, points, bones, influences, offsets) }
+    if picks.len() % 3 != 0 || output.len() != picks.len() / 3 ||
+        (source.len() < points && source.len() < picks.len()) || rows.len() <= source.len() ||
+        (masked && (movement.len() != points || paint.len() < source.len())) { return 0 }
+    let ids = Vec.filled(points, 0xffffffffu32)
+    let count = 0u64
+    let weights = 0u64
+    let pinned = false
+    let loose = false
+    rows[0] = 0
+    for i in 0..output.len() {
+        let tri = [0u32; 3]
+        for j in 0..3u64 {
+            let k = picks[i * 3 + j].to_u64()
+            if k / 3 >= faces.len() { return 0 }
+            let point = drawn_point(faces, k).to_u64()
+            if point >= points { return 0 }
+            if ids[point] == 0xffffffff {
+                if bones != 0 {
+                    let .Some(width) = detail_weights(point, offsets, influences) else { return 1 }
+                    weights += width
+                }
+                if masked {
+                    let value = movement[point]
+                    paint[count] = value
+                    if value == 0 { pinned = true } else { loose = true }
+                }
+                ids[point] = count.to_u32()
+                source[count] = point.to_u32()
+                count += 1
+                // Invalid overlapping source ranges can exceed u32. Finish
+                // the ordered checks before rejecting the total below.
+                if weights <= 0xffffffff { rows[count] = weights.to_u32() }
+            }
+            tri[j] = ids[point]
+        }
+        let slot = faces[picks[i * 3].to_u64() / 3].slot
+        output[i] = Triangle { a: tri[0], b: tri[1], c: tri[2], slot }
+    }
+    if masked && !(pinned && loose) { return 2 }
+    // A valid 5M-point mesh has at most 320M influences. Reject stale
+    // ranges before sizing the host allocation, using the ADM1 checks.
+    let bad = mesh_shape(count, output.len(), sets.to_u64(), slots.to_u64(),
+        bones.to_u64(), weights)
+    if bad != 0 { return bad }
+    count + 6
+}

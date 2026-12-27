@@ -1,0 +1,588 @@
+namespace ad_core
+
+test "layer commands validate selection and names before changing the wardrobe" {
+    let absent = StudioTransaction { count: 2, index: 2 }
+    let empty: [u8; 0] = []
+    for name in ["Show", "Solo", "Rename", "Remove", "MoveLayer", "Brush", "Tailor", "Fabric"] {
+        assert layer_transaction(name, "Dress", mut absent, mut empty) == 14
+        assert absent.effect == 0 && absent.dirty == 0
+    }
+    assert studio_dispatch("Rename", "", "", [], mut absent, mut empty) == 1042
+    absent.session = 2
+    assert studio_dispatch("Rename", "", "", [], mut absent, mut empty) == 10
+    assert absent.effect == 0 && absent.dirty == 0
+    let edit = StudioTransaction { count: 3, index: 1, target: 3 }
+    assert layer_transaction("Reorder", "", mut edit, mut empty) == 15
+    assert layer_transaction("Rename", "   a\u{7f}", mut edit, mut empty) == 18
+    assert layer_transaction("Rename", "", mut edit, mut empty) == 18
+    assert layer_transaction("Rename", "Příze", mut edit, mut empty) == 1
+    assert edit.effect == 5 && edit.dirty == 1
+    assert layer_transaction("Show", "", mut edit, mut empty) == 1
+    assert edit.effect == 3 && edit.dirty == 1
+    assert layer_transaction("Remove", "", mut edit, mut empty) == 1
+    assert edit.effect == 2 && edit.dirty == 1
+}
+
+test "solo keeps hidden layers and compares every old flag before marking the document dirty" {
+    let edit = StudioTransaction { count: 3, index: 1 }
+    let flags = [1u8, 0, 1]
+    assert layer_transaction("Solo", "", mut edit, mut flags) == 1
+    assert edit.effect == 4 && edit.dirty == 1
+    assert flags[0] == 0 && flags[1] == 1 && flags[2] == 0
+    assert layer_transaction("Solo", "", mut edit, mut flags) == 1
+    assert edit.dirty == 0
+    let bad = [1u8, 1, 2]
+    assert layer_transaction("Solo", "", mut edit, mut bad) == 0
+    assert bad[0] == 1
+    assert layer_transaction("Solo", "", mut edit, mut bad[..2]) == 0
+}
+
+test "move and reorder work at either end without losing a saved outfit on no-op" {
+    let empty: [u8; 0] = []
+    for count in 1u64..16 {
+        for index in 0..count {
+            for down in [0u8, 1] {
+                let edit = StudioTransaction { count: count, index: index, option: down }
+                assert layer_transaction("MoveLayer", "", mut edit, mut empty) == 1
+                if (down == 1 && index + 1 == count) || (down == 0 && index == 0) {
+                    assert edit.effect == 0 && edit.dirty == 0
+                } else {
+                    assert edit.effect == 1 && edit.dirty == 1
+                    assert if down == 1 { edit.target == index + 1 } else { edit.target + 1 == index }
+                }
+            }
+            for target in 0..count {
+                let edit = StudioTransaction { count: count, index: index, target: target }
+                assert layer_transaction("Reorder", "", mut edit, mut empty) == 1
+                assert edit.effect == layer_flag(index != target) && edit.dirty == edit.effect
+            }
+        }
+    }
+}
+
+test "reader recovery and the deferred source edit belong only to an admitted read" {
+    let stage = [0u8; 64]
+    let text = [0u8; 112]
+    let empty: [u8; 0] = []
+    for option in 0u8..2 {
+        for reference in 0u8..2 {
+            let request = StudioTransaction { asset: reference, option: option }
+            assert plan_studio_action("ImportProject", "", "", [], mut request, mut empty, mut stage, mut text) == 257
+            assert request.loading == 9 * option
+            assert (stage[0] != 0) == (option == 1) && (text[0] != 0) == (option == 1)
+            request.missing = 2
+            assert studio_dispatch("ImportProject", "", "", [], mut request, mut empty) == 280
+            assert request.loading == 0
+        }
+        for quality in 0u8..3 {
+            let add = StudioTransaction { copy: option, quality: quality }
+            assert studio_dispatch("Add", "", "panel.glb", [], mut add, mut empty) == 257
+            assert (add.loading >= 16) == (option == 0 && quality == 0)
+            assert studio_dispatch("Open", "", "panel.glb", [], mut add, mut empty) == 257
+            assert add.loading >= 16
+        }
+    }
+    let bad = StudioTransaction { asset: 255, missing: 1 }
+    assert studio_source("ImportProject", "", mut bad) == 23
+    bad.missing = 2
+    assert studio_source("ImportProject", "", mut bad) == 24
+    bad.missing = 0
+    assert studio_source("ImportProject", "", mut bad) == 0
+    assert bad.loading == 0
+    for action in ["ExtractItem", "OpenCopy"] {
+        let layer = StudioTransaction { count: 2, index: 1, shown: 1, option: 1 }
+        assert studio_dispatch(action, "", "", [], mut layer, mut empty) & 255 == 1
+        assert layer.effect == 3 && layer.option == 0 && layer.dirty == 0
+        layer.index = 2
+        assert studio_dispatch(action, "", "", [], mut layer, mut empty) & 255 == 14
+        assert layer.effect == 0 && layer.dirty == 0
+    }
+}
+
+test "session rejection wins over visibility and an invalid solver cannot dirty the document" {
+    let edits = StudioTransaction { count: 1 }
+    let empty: [u8; 0] = []
+    edits.session = 2
+    assert studio_dispatch("Brush", "", "", [], mut edits, mut empty) == 10
+    edits.session = 1
+    assert studio_dispatch("Brush", "", "", [], mut edits, mut empty) == 16
+    assert studio_dispatch("Fabric", "", "", [], mut edits, mut empty) == 17
+    edits.session = 0
+    edits.passes = 1
+    assert studio_dispatch("Solve", "fit", "", [], mut edits, mut empty) == 11
+    assert edits.dirty == 0
+    edits.distance = 1.0
+    assert studio_dispatch("Solve", "fit", "", [], mut edits, mut empty) == 2
+    assert edits.dirty == 1
+}
+
+test "active gestures precede missing selections and cancellation leaves no previous effect" {
+    let state = StudioTransaction { count: 4, outfits: 2, selected: 1 }
+    let flags = [1u8, 1, 0, 0]
+    assert studio_dispatch("ForgetOutfit", "", "", [], mut state, mut flags) == 1025
+    assert state.effect == 6 && state.dirty == 1 && state.selected == 1
+    state.selected = 2
+    state.session = 2
+    for cmd in ["Wear", "ForgetOutfit"] {
+        assert studio_dispatch(cmd, "", "", [], mut state, mut flags) == 10
+        assert state.effect == 0 && state.dirty == 0
+    }
+    state.session = 0
+    for cmd in ["Wear", "ForgetOutfit"] {
+        assert studio_dispatch(cmd, "", "", [], mut state, mut flags) == 1043
+    }
+    state.selected = 0
+    flags[3] = 2
+    assert studio_dispatch("Wear", "", "", [1, 2], mut state, mut flags) == 0
+    assert flags == [1u8, 1, 0, 2]
+    assert state.effect == 0 && state.dirty == 0
+}
+
+test "studio submission keeps independent previews and never closes a preset on a busy edit" {
+    let queue = StudioTransaction { queue: 1 }
+    let empty: [u8; 0] = []
+    for phase in [1u8, 2u8] {
+        queue.queue = phase
+        assert studio_dispatch("dress_preview", "", "", [], mut queue, mut empty) == 1538
+        assert studio_dispatch("fit_contacts", "", "", [], mut queue, mut empty) == 1027
+        assert studio_dispatch("body_distances", "", "", [], mut queue, mut empty) == 2052
+        for edit in ["Show", "Reorder", "MoveLayer"] {
+            let code = if phase == 1 { 1u32 } else { 5u32 }
+            assert studio_dispatch(edit, "", "", [], mut queue, mut empty) == code
+        }
+        for edit in ["Capture", "ImportProject", "Presets"] {
+            let code = if phase == 1 { 4609u32 } else { 517u32 }
+            assert studio_dispatch(edit, "", "", [], mut queue, mut empty) == code
+        }
+        for edit in ["Solve", "Tailor", "History", "Add"] {
+            let code = if phase == 1 { 513u32 } else { 517u32 }
+            assert studio_dispatch(edit, "", "", [], mut queue, mut empty) == code
+        }
+        assert queue.effect == 0 && queue.dirty == 0
+    }
+    let flags = [1u8, 0]
+    assert studio_dispatch("Gone", "", "", [], mut queue, mut empty) == 0
+    assert studio_dispatch("Wear", "", "", [0,1], mut queue, mut flags) == 0
+    assert flags == [1u8, 0]
+    queue.queue = 3
+    assert studio_dispatch("Show", "", "", [], mut queue, mut empty) == 0
+    queue.queue = 0
+    assert studio_dispatch("dress_preview", "", "", [], mut queue, mut empty) == 0
+}
+
+test "studio routes startup, explicit quality, legacy copy and capture after admission" {
+    let empty = Vec.filled<u8>(0, 0)
+    for count in [0u64, 3] {
+        for a in [0u8, 1] {
+            for b in [0u8, 1] {
+                let start = StudioTransaction { count: count, initial: a, profile: b }
+                assert studio_dispatch("Start", "", "body.assdrip", [], mut start, mut empty) == 257
+                assert start.loading == (if a == 1 { 26u8 } else if b == 1 || count > 0 { 0u8 } else { 2u8 })
+                let capture = StudioTransaction { count: count, asset: a, refit: b }
+                assert studio_dispatch("Capture", "", "", [], mut capture, mut empty) == 257
+                assert capture.loading == 7 + a
+                assert capture.refit == (if count == 0 { 0u8 } else { b })
+            }
+            for quality in [0u8, 1, 2] {
+                let load = StudioTransaction { count: count, quality: quality, copy: a }
+                assert studio_dispatch("Add", "", "coat.glb", [], mut load, mut empty) == 257
+                assert load.loading == (if quality > 0 { 4u8 + quality } else if a == 0 { 20u8 } else { 4u8 })
+                load.session = 1
+                assert studio_dispatch("Add", "", "coat.glb", [], mut load, mut empty) == 266
+                assert load.loading == 0
+            }
+        }
+    }
+    let bad = StudioTransaction { quality: 3 }
+    assert studio_dispatch("Add", "", "", [], mut bad, mut empty) == 0
+}
+
+test "weight transfers resolve the full visible scope before publication" {
+    let edit = StudioTransaction { count: 4, option: 1, distance: 300.0 }
+    let state = [0u8,1,2,3]
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 257
+    assert edit.dirty == 1 && std.slice.eq(state, [0u8,1,0,0])
+    state = [0u8,1,2,3]
+    edit.option = 0
+    edit.distance = 1.0
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 257
+    assert std.slice.eq(state, [1u8,1,0,0])
+    state = [2u8,3,2,3]
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 278
+    assert edit.dirty == 0 && std.slice.eq(state, [2u8,3,2,3])
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 278
+    edit.distance = 0.999
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 277
+    edit.session = 2
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 266
+    edit.session = 0
+    edit.distance = 3.0
+    state = [1u8,3,1,4]
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state) == 0
+    assert std.slice.eq(state, [1u8,3,1,4]) && edit.dirty == 0
+    assert studio_dispatch("TransferMissing", "", "", [], mut edit, mut state[..3]) == 0
+}
+
+test "project command prerequisites run after stroke admission and before changing the document" {
+    let empty: [u8; 0] = []
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    for mask in 0u8..32 {
+        let request = StudioTransaction { missing: mask }
+        for action in ["Garments", "ImportProject", "Index", "BrowseWardrobe", "ImportCaptures",
+            "Motion", "LoadMotions", "Capture"] {
+            let code = match action {
+                "Index" => if mask & 1 != 0 { 23u32 } else { 1u32 },
+                "BrowseWardrobe" => if mask & 2 != 0 { 25u32 } else { 1u32 },
+                "ImportCaptures" => if mask & 4 != 0 { 26u32 } else { 1u32 },
+                "Capture" => if mask & 8 != 0 { 27u32 } else { 1u32 },
+                "Motion" => if mask & 16 != 0 { 28u32 } else { 1u32 },
+                "LoadMotions" => if mask & 16 != 0 { 29u32 } else { 1u32 },
+                _ => if mask & 1 != 0 { 23u32 } else if mask & 2 != 0 { 24u32 } else { 1u32 },
+            }
+            request.session = 0
+            let status = plan_studio_action(action, "", "", [], mut request, mut empty, mut stage, mut text)
+            assert status == (256 | code)
+            assert (text[0] != 0) == (code != 1)
+            assert (stage[0] != 0) == (action == "LoadMotions")
+            if code != 1 { assert request.dirty == 0 && request.loading == 0 }
+            request.session = 1
+            assert plan_studio_action(action, "", "", [], mut request, mut empty, mut stage, mut text) == 266
+            assert stage[0] == 0 && request.dirty == 0 && request.loading == 0
+        }
+        request.asset = 1
+        request.session = 0
+        let result = studio_dispatch("Capture", "", "", [], mut request, mut empty)
+        assert result == (if mask & 2 != 0 { 283u32 } else { 257u32 })
+    }
+}
+
+test "malformed output storage never commits a visibility edit" {
+    let layer = StudioTransaction { count: 2, index: 1 }
+    let visibility = [1u8, 0]
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    assert plan_studio_action("Solo", "", "", [], mut layer, mut visibility, mut stage[..63], mut text) == 0
+    assert plan_studio_action("Solo", "", "", [], mut layer, mut visibility, mut stage, mut text[..111]) == 0
+    assert visibility[0] == 1 && visibility[1] == 0
+    assert layer.dirty == 0 && layer.effect == 0
+    assert plan_studio_action("Solo", "", "", [], mut layer, mut visibility, mut stage, mut text) == 1025
+    assert visibility[0] == 0 && visibility[1] == 1
+    assert layer.dirty == 1 && layer.effect == 4 && stage[0] == 0 && text[0] == 0
+}
+
+// Match the exact strings consumed by the desktop and keep AD_FIT distinct
+// from AD_STUDIO even when both commands request the ordinary edit tool.
+test "the command response replaces stale progress and preserves the error domain" {
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    let layer = StudioTransaction { count: 1, missing: 16, distance: 0.0 }
+    let state = [3u8]
+    for choice in 0u8..2 {
+        layer.option = choice
+        let expected = if choice == 1 { "Reading MetaHuman movements in Unreal" }
+            else { "Reading project animations in Unreal" }
+        assert plan_studio_action("LoadMotions", "", "", [], mut layer, mut state, mut stage, mut text) == 285
+        assert stage[..expected.len()].eq(expected) && stage[expected.len()] == 0
+        assert text[..19].eq("Choose a character.") && text[19] == 0
+        let try_on = if choice == 1 { "Opening the original garment" } else { "Dressing your character" }
+        assert plan_studio_action("TryOn", "", "", [], mut layer, mut state, mut stage, mut text) == 1
+        assert stage[..try_on.len()].eq(try_on) && stage[try_on.len()] == 0 && text[0] == 0
+    }
+    let ready = "Authoring project ready. Open its .uproject file to use Tools > AssDrip in Unreal Editor."
+    assert plan_studio_action("CreateProject", "", "", [], mut layer, mut state, mut stage, mut text) == 257
+    assert text[..ready.len()].eq(ready) && text[ready.len()] == 0 && stage[0] == 0
+    for code in [21u32, 22] {
+        let detail = if code == 21 { "Choose a transfer range from 1 to 300 mm." }
+            else { "All garments already have weights." }
+        assert plan_studio_action("TransferMissing", "", "", [], mut layer, mut state, mut stage, mut text) ==
+            (2048 | 256 | code)
+        assert text[..detail.len()].eq(detail) && text[detail.len()] == 0
+        assert state[0] == 3 && stage[0] == 0 && layer.dirty == 0
+        layer.distance = 100.0
+    }
+}
+
+test "fit acceptance separates deferred labels, layer identity and motion protection" {
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    let state: [u8; 0] = []
+    for action in ["AdjustFit", "Tailor"] {
+        let slide = action == "AdjustFit"
+        for mask in 0u8..32 {
+            let missing = mask & 1 != 0
+            let hidden = mask & 2 != 0
+            let busy = mask & 4 != 0
+            let option = mask & 8 != 0
+            let clip = mask & 16 != 0
+            let layer = StudioTransaction {
+                count: 3, index: if missing { 3u64 } else { 2 }, shown: layer_flag(!hidden),
+                session: layer_flag(busy), option: layer_flag(option), clip: layer_flag(clip),
+            }
+            let status = plan_studio_action(action, "", "", [], mut layer, mut state, mut stage, mut text)
+            let result = if busy { 10u32 } else if missing { 14u32 }
+                else if hidden && !slide { 17u32 } else { 1u32 }
+            assert status == (if slide { result | 256 } else { result })
+            if result != 1 {
+                assert stage[0] == 0 && layer.effect == 0 && layer.dirty == 0
+                continue
+            }
+            assert layer.index == 2 && layer.effect == 7 && layer.dirty == 1
+            assert layer.option == layer_flag(slide && option && clip)
+            assert stage[0] == 0 && text[0] == 0
+        }
+    }
+}
+
+test "scene edits retain the admitted slot and distinguish replay from unconditional writes" {
+    let empty: [u8; 0] = []
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    for action in ["BeginBrush", "EndBrush", "Fabric", "Brush", "History", "Gravity",
+        "SetFabricResponse", "Detail", "SetLayering", "Place", "Solve", "Neckline", "Scan"] {
+        let stroke = edit_scope(action) == .Stroke
+        let solve = action == "Solve"
+        let property = action is "Gravity" | "Detail" | "SetFabricResponse" | "SetLayering"
+        let change = if solve || action == "Neckline" { 1u8 }
+            else if action is "Brush" | "Fabric" | "History" {
+                2u8
+            } else { 0u8 }
+        for state in 0u8..24 {
+            let session = state % 3
+            let missing = state / 3 & 1 != 0
+            let hidden = state / 6 & 1 != 0
+            let discard = state >= 12
+            let edit = StudioTransaction {
+                count: 4, index: if missing { 4u64 } else { 3u64 }, session,
+                update: layer_flag(property), solved: 1,
+                shown: layer_flag(!hidden), option: layer_flag(discard), distance: 45.0, passes: 2,
+            }
+            let status = plan_studio_action(action, "fit", "", [], mut edit, mut empty, mut stage, mut text)
+            let expected = if session == 2 || (session == 1 && !stroke) { 10u32 }
+                else if missing { 14u32 }
+                else if hidden && (action == "BeginBrush" || action == "Brush") { 16u32 }
+                else if hidden && action == "Fabric" { 17u32 }
+                else if hidden && property {
+                    if action == "SetLayering" { 35u32 }
+                    else if action == "SetFabricResponse" { 34u32 } else { 33u32 }
+                }
+                else if action == "EndBrush" && session == 0 { 30u32 }
+                else if solve { 2u32 } else { 1u32 }
+            if action == "Neckline" {
+                let label = "Fitting the collar and shoulder straps"
+                if session == 0 { assert stage[..label.len()].eq(label) && stage[label.len()] == 0 }
+                else { assert stage[0] == 0 }
+            }
+            assert status == (if action == "Scan" && expected != 10 { 1024 | expected } else { expected })
+            if expected >= 10 {
+                assert edit.effect == 0 && edit.dirty == 0
+                let error = command_error(expected)
+                assert text[..error.len()].eq(error) && text[error.len()] == 0
+            } else {
+                assert edit.index == 3 && edit.dirty == change
+                assert edit.effect == if action == "EndBrush" && discard { 9u8 } else { 8u8 }
+            }
+        }
+    }
+}
+
+test "solver guards precede a missing scene even when the previous command succeeded" {
+    let empty: [u8; 0] = []
+    let edit = StudioTransaction { count: 1, index: 0, distance: 30.0, passes: 1 }
+    assert studio_dispatch("Solve", "fit", "", [], mut edit, mut empty) == 2
+    edit.index = 1
+    assert studio_dispatch("Solve", "refine", "", [], mut edit, mut empty) == 13
+    assert edit.effect == 0 && edit.dirty == 0
+    assert studio_dispatch("Solve", "wrong", "", [], mut edit, mut empty) == 12
+    assert studio_dispatch("Solve", "fit", "", [], mut edit, mut empty) == 14
+    edit.passes = 0
+    assert studio_dispatch("Solve", "fit", "", [], mut edit, mut empty) == 11
+}
+
+test "material and visibility decisions resolve a single layer before any edit" {
+    let v: Vec<u8> = []
+    let layer = StudioTransaction { count: 2, index: 2, missing: 16 }
+    for name in ["SetMaterials", "ApplyMask", "ReviewMask", "Stage"] {
+        layer.index = 2
+        layer.session = 1
+        assert (studio_dispatch(name, "", "", [], mut layer, mut v) & 255) == 10
+        layer.session = 0
+        assert (studio_dispatch(name, "", "", [], mut layer, mut v) & 255) == 14
+        assert layer.effect == 0 && layer.dirty == 0
+        layer.index = 1
+        layer.shown = 0
+        if name == "ReviewMask" {
+            assert (studio_dispatch(name, "", "", [], mut layer, mut v) & 255) == 31
+            layer.shown = 1
+            assert (studio_dispatch(name, "", "", [], mut layer, mut v) & 255) == 32
+            layer.missing = 0
+        }
+        assert (studio_dispatch(name, "", "", [], mut layer, mut v) & 255) == 1
+        let edit = name == "SetMaterials" || name == "ApplyMask"
+        assert layer.index == 1 && layer.effect == 8
+        assert layer.dirty == (if edit { 2u8 } else { 0u8 })
+    }
+}
+
+test "studio document reader is selected only after admission and respects the destination" {
+    let empty: [u8; 0] = []
+    let layer = StudioTransaction { initial: 1 }
+    for action in ["Start", "Open", "Add"] {
+        assert studio_dispatch(action, "", "Lab.UPROJECT", [], mut layer, mut empty) == 257
+        assert layer.loading == (if action == "Start" { 29u8 } else { 28u8 })
+        assert studio_dispatch(action, "", "Fit.AdWardrobe", [], mut layer, mut empty) == 257
+        assert layer.loading == (if action == "Add" { 28u8 } else { 27u8 })
+        assert studio_dispatch(action, "", "profile.json", [], mut layer, mut empty) == 257
+        assert layer.loading == 25
+        assert studio_dispatch(action, "", [255u8,'.','F','b','X'], [], mut layer, mut empty) == 257
+        assert layer.loading == 19
+        layer.session = 1
+        assert studio_dispatch(action, "", "Lab.uproject", [], mut layer, mut empty) == 266
+        assert layer.loading == 0
+        layer.session = 0
+    }
+}
+
+test "studio document reader and initial edits belong to a single admitted request" {
+    let empty: [u8; 0] = []
+    let form = [empty_picker()]
+    let layer = StudioTransaction { initial: 1 }
+    for action in ["Start", "Open", "Add"] {
+        for name in ["coat.OBJ", "coat.fbX", "hat.GLB", "outfit.gltf",
+            "profile.json", "x.assdrip", "x.adwardrobe", "manifest.json", "game.uproject"] {
+            let code = studio_dispatch(action, "", name, [], mut layer, mut empty)
+            assert code & 255 == 1
+            let policy = if action == "Add" { 13u32 } else { 14u32 }
+            if action == "Start" && name == "game.uproject" { policy = 15 }
+            let reader = path_request(name, policy, mut form[..0])
+            assert layer.loading.to_u32() == 16 + reader
+            let editable = name == "coat.OBJ" || name == "coat.fbX" || name == "hat.GLB" || name == "outfit.gltf"
+            assert (layer.dirty == 1) == (editable && action != "Add")
+        }
+        layer.session = 1
+        assert studio_dispatch(action, "", "coat.OBJ", [], mut layer, mut empty) & 255 == 10
+        assert layer.dirty == 0 && layer.loading == 0
+        layer.session = 0
+    }
+}
+
+test "only an idle startup requires both lists to finish the command" {
+    let empty: [u8; 0] = []
+    let stage = [0u8; 64]
+    let notice = [0u8; 112]
+    for initial in 0..2u8 {
+        for profile in 0..2u8 {
+            let tx = StudioTransaction { initial: initial, profile: profile }
+            let status = plan_studio_action("Start", "", "sample.assdrip", [], mut tx,
+                mut empty, mut stage, mut notice)
+            assert status & 255 == 1
+            assert (status & 4096 != 0) == (initial == 0 && profile == 1)
+        }
+    }
+    for action in ["Open", "Add", "Save", "SaveCopy", "Share", "Publish", "Exchange",
+        "RefreshAppearance", "CreateProject", "BeginBrush"] {
+        let tx = StudioTransaction { count: 1, shown: 1, profile: 1 }
+        let status = plan_studio_action(action, "", "sample.assdrip", [], mut tx,
+            mut empty, mut stage, mut notice)
+        assert status & 255 == 1 && status & 4096 == 0
+    }
+}
+
+
+test "source admission keeps project prerequisites ahead of malformed optional fields" {
+    let empty: [u8; 0] = []
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    for asset in 0..2u8 {
+        let tx = StudioTransaction { asset: asset, missing: 10, refit: 2, loading: 7 }
+        assert plan_studio_action("Capture", "", "", [], mut tx, mut empty, mut stage, mut text) == 283
+        assert tx.loading == 0 && tx.refit == 2
+        tx.missing = 0
+        assert plan_studio_action("Capture", "", "", [], mut tx, mut empty, mut stage, mut text) == 0
+        assert tx.loading == 0 && tx.refit == 2
+        tx.refit = 1
+        assert plan_studio_action("Capture", "", "", [], mut tx, mut empty, mut stage, mut text) == 257
+        assert tx.loading == 7 + asset && tx.refit == 0
+    }
+}
+
+test "live settings share admission, preserve errors and stage only the selected property" {
+    let empty: [u8; 0] = []
+    let stage = [1u8; 64]
+    let text = [1u8; 112]
+    for action in ["Gravity", "Detail", "SetFabricResponse", "SetLayering"] {
+        for state in 0..8u64 {
+            let edit = StudioTransaction {
+                count: 2, index: if state == 6 { 2u64 } else { 1u64 },
+                current: 13, requested: if state == 2 { 12u64 } else { 13u64 },
+                shown: layer_flag(state != 3), solved: 1, pending: layer_flag(state == 4),
+                update: 1, session: if state == 7 { 2u8 } else { 0u8 },
+            }
+            if state != 0 {
+                let v = if state == 1 { 9u8 } else { 255u8 }
+                edit.patch.detail = v
+                edit.patch.gravity = v
+                edit.patch.fabric[1] = v
+                edit.patch.layer.thickness = v
+            }
+            let status = plan_studio_action(action, "", "", [], mut edit, mut empty, mut stage, mut text)
+            if state <= 1 {
+                assert status == 1 && edit.effect == 8 && edit.dirty == layer_flag(state == 1)
+                assert edit.update == if state == 0 { 3u8 } else { 4u8 }
+                let a = edit.patch
+                assert a.detail == if state == 1 && action == "Detail" { 9u8 } else { 100u8 }
+                assert a.gravity == if state == 1 && action == "Gravity" { 9u8 } else { 100u8 }
+                assert a.fabric[1] == if state == 1 && action == "SetFabricResponse" { 9u8 } else { 50u8 }
+                assert a.layer.thickness == if state == 1 && action == "SetLayering" { 9u8 } else { 3u8 }
+            } else {
+                let code = if state == 7 { 10u32 } else if state == 6 { 14u32 }
+                    else if action == "SetLayering" { if state == 5 { 36u32 } else { 35u32 } }
+                    else if action == "SetFabricResponse" { 34u32 } else { 33u32 }
+                assert status == code && edit.update == 1 && edit.effect == 0 && edit.dirty == 0
+                let error = command_error(code)
+                assert error.len() != 0 && text[..error.len()].eq(error) && text[error.len()] == 0
+            }
+        }
+    }
+}
+
+test "new documents and accepted edits alone mark a wardrobe changed" {
+    let empty: [u8; 0] = []
+    let edit = StudioTransaction { count: 1, shown: 1, solved: 1 }
+    for action in ["New", "Motion", "RefreshAppearance"] {
+        assert studio_dispatch(action, "", "", [], mut edit, mut empty) & 255 == 1
+        assert edit.dirty == 1
+        edit.session = 2
+        assert studio_dispatch(action, "", "", [], mut edit, mut empty) & 255 == 10
+        assert edit.dirty == 0
+        edit.session = 0
+    }
+    for action in ["Gravity", "SetFabricResponse", "Detail", "SetLayering"] {
+        edit.update = 1
+        edit.patch = edit.previous
+        assert studio_dispatch(action, "", "", [], mut edit, mut empty) == 1
+        assert edit.update == 3 && edit.dirty == 0
+    }
+}
+
+test "a command finishes on current document facts and cannot reuse a rejected plan" {
+    for mode in 0..3u8 {
+        for facts in 0..16 {
+            let unsaved = facts & 1 != 0 || mode == 1 || (mode == 2 && facts & 2 != 0)
+            let keep = document_completion(mode, false, facts)
+            assert (keep & 1 != 0) == unsaved
+            assert (keep & 2 != 0) == (facts & 4 != 0)
+            assert (keep & 4 != 0) == (facts & 8 != 0)
+            assert document_completion(mode, true, facts) == layer_flag(unsaved)
+        }
+    }
+    let stage = [0u8; 64]
+    let text = [0u8; 112]
+    let layer = StudioTransaction { count: 2, index: 1 }
+    let flags = [1u8, 0]
+    let stroke: [StrokeRequest; 0] = []
+    assert studio_action("Solo", "", "", [], mut layer, mut flags, mut stage, mut text, mut stroke) == 1025
+    assert layer.completion[0] == 1 && layer.completion[15] == 7
+    assert studio_action("Solo", "", "", [], mut layer, mut flags, mut stage[..63], mut text, mut stroke) == 0
+    for facts in 0..16 { assert layer.completion[facts] == 0 }
+}

@@ -1,0 +1,270 @@
+namespace ad_core
+
+// The two X intervals check the common centre of the boots and thighs.
+// The three Z intervals require front and back cloth at the midline.
+// Keep the extrema across batches, including evidence against a short hem.
+@repr(C)
+pub struct OutfitFrame {
+    pub legs: [[f64; 2]; 2]
+    pub hem: [[f64; 2]; 3]
+    pub floor: f64
+    pub grounded: u32
+    pub off_center: u32
+    pub narrow: u32
+    pub flat: u32
+    pub skirt: u32
+    pub blocked: u32
+    pub pair: u32
+    pub trim: u32
+}
+
+priv fn outfit_turn(p: Position, quarter: u32) -> Position {
+    match quarter {
+        1 => point3(p.x, -p.z, p.y),
+        2 => point3(p.x, -p.y, -p.z),
+        3 => point3(p.x, p.z, -p.y),
+        _ => p,
+    }
+}
+
+priv fn outfit_interval(mut row: [f64; 2], value: f64) {
+    row[0] = row[0].min(value)
+    row[1] = row[1].max(value)
+}
+
+// Work in units of garment height with Y=0 at the neck. Quarter turns
+// preserve the equality of raw seam points and do not require a mesh copy.
+// A second pass over X is only needed for a corroborated asymmetric sleeve.
+@export("ad_outfit_prepare")
+pub fn outfit_prepare(
+    bounds: Bounds, quarter: u32, automatic: u32, first: u32, correct: u32,
+    raw: [Position], mut points: [Position], mut frame: OutfitFrame,
+) -> u32 {
+    if !finite3(bounds.low) || !finite3(bounds.high) || quarter > 3 || automatic > 1 ||
+        raw.len() != points.len() || raw.len() == 0 || first > 1 || correct > 1 { return 0 }
+    let a = outfit_turn(bounds.low, quarter)
+    let b = outfit_turn(bounds.high, quarter)
+    let lo = low3(a, b)
+    let hi = high3(a, b)
+    let size = sub3(hi, lo)
+    let unit = size.y
+    if !finite3(size) { return 0 }
+    if unit < 1e-8 { return 2 }
+    if correct != 0 {
+        if frame.off_center == 0 { return 0 }
+        for i in 0..raw.len() { points[i].x = raw[i].x / unit }
+        return 1
+    }
+    let origin = scale3(add3(lo, hi), 0.5)
+    origin.y = hi.y
+    let boots = automatic == 1 && lo.y.abs() < 0.05 * unit && origin.x.abs() > 0.035 * unit
+    let width = size.x / unit
+    let depth = size.z / unit
+    let hem = automatic == 1 && width >= 1.0 && width < 1.35 && depth >= 0.18 && depth < 0.4
+    if first != 0 {
+        let blank = [std.f64.INFINITY, -std.f64.INFINITY]
+        frame.legs = [blank; 2]
+        frame.hem = [blank; 3]
+        frame.floor = lo.y / unit
+        frame.flat = if unit * 1.32 < size.z && size.z > size.x * 0.62 { 1 } else { 0 }
+        frame.grounded = if automatic == 1 && lo.y.abs() < unit * 0.075 { 1 } else { 0 }
+        frame.narrow = if size.x < unit * 0.68 { 1 } else { 0 }
+        frame.blocked = 0
+    }
+    for i in 0..raw.len() {
+        let p = outfit_turn(raw[i], quarter)
+        let q = divide3(sub3(p, origin), unit)
+        if !finite3(q) { return 0 }
+        points[i] = q
+        if !boots && !hem { continue }
+        let y = (p.y - lo.y) / unit
+        if boots {
+            if (y - 0.09).abs() < 0.05 { outfit_interval(mut frame.legs[0], p.x) }
+            if (y - 0.34).abs() < 0.05 { outfit_interval(mut frame.legs[1], p.x) }
+        }
+        if hem && y >= 0.0 && y / 0.09 < 3.0 {
+            if q.x.abs() > 0.26 { frame.blocked = 1 }
+            if q.x.abs() < 0.01 { outfit_interval(mut frame.hem[(y / 0.09).to_u64()], q.z) }
+        }
+    }
+    let centered = boots
+    for leg in frame.legs {
+        let span = (leg[1] - leg[0]) / unit
+        if !((leg[0] + leg[1]).abs() < 0.025 * unit && span >= 0.12 && span < 0.31) {
+            centered = false
+        }
+    }
+    let skirt = hem && frame.blocked == 0
+    for band in frame.hem {
+        if !(band[1] - band[0] > 0.13) { skirt = false }
+    }
+    frame.skirt = if skirt { 1 } else { 0 }
+    frame.off_center = if centered { 1 } else { 0 }
+    1
+}
+
+// Only an outfit aligned to the ground can use connectivity as evidence
+// of a detached accessory. The hand frames use the same measured landmarks.
+@export("ad_outfit_source")
+pub fn outfit_source(
+    points: [Position], ids: [u64], ends: [u64], low: f64, high: f64, cuff: f64,
+    raised: [f64], ground: f64, height: f64, mut frame: OutfitFrame,
+    mut scan: GroundScan, mut source: CostumeSource,
+) -> u32 {
+    let status = if frame.grounded == 1 {
+        ground_scan(points, ids, ends, mut scan)
+    } else if frame.grounded == 0 {
+        ground_scan(points, [], [], mut scan)
+    } else { return 0 }
+    if status != 1 { return 0 }
+    measured_outfit(scan, low, high, cuff, raised, ground, height, mut frame, mut source)
+}
+
+// A detached hem without a pair of solid boots must stay above the ground.
+// A covered head moves the top of the range, without moving the shoulders.
+priv fn measured_outfit(
+    scan: GroundScan, low: f64, high: f64, cuff: f64, raised: [f64],
+    ground: f64, height: f64, mut frame: OutfitFrame, mut source: CostumeSource,
+) -> u32 {
+    if raised.len() > 1 || !low.is_finite() || !high.is_finite() || !cuff.is_finite() ||
+        !ground.is_finite() || !height.is_finite() || !scan.ankles.is_finite() { return 0 }
+    let base = if raised.len() == 1 { high * raised[0] } else { low }
+    if !base.is_finite() { return 0 }
+    let brim = frame.grounded != 0 && scan.brim != 0
+    let head = frame.grounded != 0 && (brim || scan.crown != 0)
+    let pair = frame.grounded != 0 && scan.detached != 0 && scan.paired != 0
+    let trim = frame.grounded != 0 && scan.ankles > 0.0
+    let boots = base < 0.08 && scan.boots != 0
+    let top = if brim { 1.03f64 } else if head { 1.01 } else { high }
+    let bottom = if scan.detached != 0 && base < 0.2 && !pair {
+        0.31f64
+    } else if boots || head || pair { -0.004 } else { base }
+    let scale = (top - bottom) * height / (if trim { scan.ankles } else { 1.0 })
+    if !scale.is_finite() { return 0 }
+    frame.pair = if pair { 1 } else { 0 }
+    frame.trim = if trim { 1 } else { 0 }
+    source = CostumeSource {
+        scale, high: top, ground, height, cuff,
+        head: if head { 1 } else { 0 }, brim: if brim { 1 } else { 0 },
+        narrow: if raised.len() == 1 { frame.narrow } else { 0 },
+        grounded: frame.grounded, off_center: frame.off_center,
+    }
+    1
+}
+
+// Only the current trial needs the individual limb counters. Keep the two
+// reference costs separate: every trial must improve on the original fit.
+@repr(C)
+pub struct OutfitSearch {
+    pub initial_cost: f64
+    pub best_cost: f64
+    pub cost: f64
+    pub torso_cost: f64
+    pub initial_far: u32
+    pub best_far: u32
+    pub far: u32
+    pub left: u32
+    pub right: u32
+    pub torso: u32
+    pub flat: u32
+    pub shorter: u32
+    pub winner: u32
+    pub next: u32
+    pub keep: u32
+    pub quarter: u32
+    pub low: f64
+    pub high: f64
+    pub automatic: u32
+}
+
+priv fn outfit_extended(search: OutfitSearch) -> bool {
+    search.left >= 3 && search.right >= 3 && (search.left + search.right) * 2 >= search.far
+}
+
+priv fn outfit_resolves(search: OutfitSearch) -> bool {
+    search.far == 0 && search.cost < 0.6 * search.best_cost &&
+        search.torso >= 16 && search.torso_cost < 0.065 * 0.065 * search.torso.to_f64()
+}
+
+priv fn outfit_choose(frame: OutfitFrame, mut search: OutfitSearch) {
+    let candidate = search.next
+    search.keep = 0
+    if candidate == 4 {
+        if outfit_resolves(search) { search.keep = 1 }
+        search.next = 0
+        return
+    }
+    if candidate == 0 {
+        search.initial_cost = search.cost
+        search.initial_far = search.far
+        search.flat = frame.flat
+    }
+    let better = search.far < search.best_far ||
+        (search.far == search.best_far && search.cost < search.best_cost)
+    if candidate == 0 || (search.far < search.initial_far &&
+        search.cost < 0.85 * search.initial_cost && better) {
+        search.keep = 1
+        search.best_cost = search.cost
+        search.best_far = search.far
+        search.winner = candidate
+        search.shorter = if frame.skirt != 0 && outfit_extended(search) { 1 } else { 0 }
+    }
+    // Always try inverted Y before treating the original depth as height.
+    search.next = if candidate == 0 {
+        if search.far == 0 { 0u32 } else { 2 }
+    } else if candidate == 2 && search.flat != 0 { 1 }
+    else if candidate == 1 { 3 }
+    else if search.shorter != 0 { 4 }
+    else { 0 }
+    // The short trial reuses the winning orientation. It must not infer
+    // a ground frame or try the draped preset over the explicit new hem.
+    if search.next == 4 {
+        search.quarter = search.winner
+        search.low = 0.29
+        search.high = 0.85
+        search.automatic = 0
+    } else { search.quarter = search.next }
+    search.cost = 0.0
+    search.torso_cost = 0.0
+    search.far = 0
+    search.left = 0
+    search.right = 0
+    search.torso = 0
+}
+
+// Sample in source order. The host checks cancellation every 256 samples
+// and keeps the accepted vertices outside the call until the last batch.
+@export("ad_outfit_score")
+pub fn outfit_score(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    vertices: [Position], step: u64, last: u32, ground: f64, height: f64,
+    frame: OutfitFrame, mut search: OutfitSearch,
+) -> u32 {
+    if vertices.len() == 0 || step == 0 || last > 1 || search.next > 4 ||
+        !(ground.is_finite() && height.is_finite() && height >= 0.0) { return 0 }
+    let z = panel_zero()
+    let hits = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    let i = 0u64
+    while i < vertices.len() {
+        let p = vertices[i]
+        if query_surface(skin, faces, flags, order, nodes, [p], 1, mut hits) != 1 { return 0 }
+        let d = hits[0].distance
+        // A planar reference has no cuff or torso band. The original IEEE
+        // division produced NaN or infinity, both outside the two bands.
+        let y = if height == 0.0 { 0.0f64 } else { (p.y - ground) / height }
+        let cost = d.min(0.5)
+        search.cost += cost * cost
+        if d > 0.25 { search.far += 1 }
+        if d > 0.30 && p.x.abs() > 0.32 * height && y >= 0.30 && y < 0.65 {
+            if p.x > 0.0 { search.right += 1 } else { search.left += 1 }
+        }
+        if p.x.abs() < 0.10 * height && y >= 0.56 && y < 0.78 {
+            search.torso_cost += d * d
+            search.torso += 1
+        }
+        if step >= vertices.len() - i { break }
+        i += step
+    }
+    if last == 1 { outfit_choose(frame, mut search) }
+    1
+}

@@ -1,0 +1,116 @@
+namespace ad_core
+
+// Project signed area in the plane of the unstrained panel. Checking edge
+// lengths alone misses long, thin triangles that have reversed orientation.
+priv fn tension_area(n: Position, a: Position, b: Position, c: Position) -> Option<[Position;3]> {
+    let deficit = 0.45 * dot3(n,n) - dot3(n,face_cross(a,b,c))
+    if deficit <= 0.0 { return .None }
+    let u = cross3(sub3(b,c),n)
+    let v = cross3(sub3(c,a),n)
+    let w = cross3(sub3(a,b),n)
+    let length = dot3(u,u) + dot3(v,v) + dot3(w,w)
+    if !(length > 1e-32) { return .None }
+    let k = deficit / length
+    .Some([scale3(u,k),scale3(v,k),scale3(w,k)])
+}
+
+// Do not reclaim more than 2 mm in the direction of the previous lift.
+priv fn tension_project(rest: Position, start: Position, p: Position, limit: f64) -> Position {
+    let d = sub3(p,start)
+    let outward = layer_unit(sub3(start,rest))
+    let shift = sub3(d,scale3(outward,(dot3(d,outward) + 0.002).min(0.0)))
+    add3(start,pattern_clamp(shift,limit))
+}
+
+priv fn tension_ids(f: Triangle, seam: [u64]) -> Option<[u64;3]> {
+    let ids = [f.a.to_u64(),f.b.to_u64(),f.c.to_u64()]
+    for id in ids {
+        if id >= seam.len() || seam[id] >= seam.len() { return .None }
+    }
+    .Some(ids)
+}
+
+/// Use unique seam representatives for each update, in source face order.
+/// The caller may abandon this scratch buffer after any batch of faces.
+priv fn tension_sweep(
+    rest: [Position], start: [Position], seam: [u64], faces: [Triangle], locked: [u8],
+    limit: f64, mut trial: [Position],
+) -> u32 {
+    let count = rest.len()
+    if start.len() != count || seam.len() != count || trial.len() != count ||
+        locked.len() != count || !limit.is_finite() || limit < 0.0 { return 0 }
+    let state: u32 = 1
+    for face in faces {
+        let .Some(ids) = tension_ids(face,seam) else { return 0 }
+        let roots = [seam[ids[0]],seam[ids[1]],seam[ids[2]]]
+        for j in 0..3u64 {
+            let a = roots[j]
+            let b = roots[(j + 1) % 3]
+            if locked[a] != 0 && locked[b] != 0 { continue }
+            let edge = sub3(rest[b],rest[a])
+            let shift = sub3(sub3(trial[b],trial[a]),edge)
+            let bound = 0.32 * panel_norm(edge) + 0.0001
+            let sq = dot3(shift,shift)
+            if sq <= bound * bound { continue }
+            let step = scale3(shift,0.46 * (1.0 - bound / sq.sqrt()))
+            if locked[a] == 0 {
+                trial[a] = tension_project(rest[a],start[a],add3(trial[a],step),limit)
+            }
+            if locked[b] == 0 {
+                trial[b] = tension_project(rest[b],start[b],sub3(trial[b],step),limit)
+            }
+            state = 2
+        }
+        let n = face_cross(rest[ids[0]],rest[ids[1]],rest[ids[2]])
+        if tension_area(n,trial[roots[0]],trial[roots[1]],trial[roots[2]]) is .Some(steps) {
+            for j in 0..3u64 {
+                let v = roots[j]
+                if locked[v] == 0 {
+                    trial[v] = tension_project(rest[v],start[v],add3(trial[v],steps[j]),limit)
+                }
+            }
+            state = 2
+        }
+        for v in roots { if !finite3(trial[v]) { return 0 } }
+    }
+    state
+}
+
+priv fn tension_cost(points: [Position], a: u64, b: u64, rest: f64) -> f64 {
+    let difference = (panel_norm(sub3(points[b],points[a])) - rest) / (rest + 0.0002)
+    difference * difference
+}
+
+/// Lock all stitches of a flipped triangle. Carry the running gain across
+/// batches without regrouping additions at the cancellation boundaries.
+priv fn tension_score(
+    rest: [Position], start: [Position], seam: [u64], faces: [Triangle], trial: [Position],
+    mut locked: [u8], mut gain: [f64],
+) -> u32 {
+    let count = rest.len()
+    if start.len() != count || seam.len() != count || trial.len() != count ||
+        locked.len() != count || gain.len() != 1 { return 0 }
+    let state: u32 = 1
+    let total = gain[0]
+    for face in faces {
+        let .Some(ids) = tension_ids(face,seam) else { return 0 }
+        let a = ids[0]
+        let b = ids[1]
+        let c = ids[2]
+        let n = face_cross(rest[a],rest[b],rest[c])
+        let threshold = dot3(n,face_cross(start[a],start[b],start[c])).min(0.20 * dot3(n,n))
+        if dot3(n,face_cross(trial[a],trial[b],trial[c])) < threshold {
+            state = 2
+            for v in ids { locked[seam[v]] = 1 }
+        }
+        for j in 0..3u64 {
+            let u = ids[j]
+            let v = ids[(j + 1) % 3]
+            let length = panel_norm(sub3(rest[v],rest[u]))
+            total += tension_cost(start,u,v,length) - tension_cost(trial,u,v,length)
+        }
+    }
+    if !total.is_finite() { return 0 }
+    gain[0] = total
+    state
+}

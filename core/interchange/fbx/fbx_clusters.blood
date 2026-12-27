@@ -1,0 +1,156 @@
+namespace ad_core
+
+// The skin is point-major, but each FBX cluster must list one bone's
+// vertices in input order. Reuse the histogram as the scatter cursors.
+@repr(C) @derive(Copy)
+pub struct ClusterPass {
+    pub cursor: u64
+    pub scatter: u64
+}
+
+// FBX uses right-handed Z-up centimetres. Keep both basis products,
+// including signed zeros, and scale only the translation.
+priv fn fbx_bind(m: [f64; 16]) -> [f64; 16] {
+    let r = [1.0f64,0.0,0.0,0.0, 0.0,0.0,1.0,0.0, -0.0,-1.0,-0.0,-0.0, 0.0,0.0,0.0,1.0]
+    let t = [1.0f64,0.0,-0.0,0.0, 0.0,0.0,-1.0,0.0, 0.0,1.0,-0.0,0.0, 0.0,0.0,-0.0,1.0]
+    let m2 = multiply_pose(multiply_pose(r, m), t)
+    m2[12] = m[12] * 100.0
+    m2[13] = -m[14] * 100.0
+    m2[14] = m[13] * 100.0
+    m2[15] = 1.0
+    m2
+}
+
+// An FBX joint can carry a reflection on X but cannot represent shear.
+// Check the reconstructed basis before extracting ZYX angles.
+// At gimbal lock leave X zero and put the remaining rotation on Z.
+priv fn fbx_local(m: [f64; 16], mut row: FbxJoint) -> bool needs { DressMath } {
+    if !fbx_finite(m) { return false }
+    let det = dot3(joint_column(m, 0), cross3(joint_column(m, 4), joint_column(m, 8)))
+    if det.is_nan() { return false }
+    let sign = if det.to_bits() >> 63 == 0 { 1.0f64 } else { -1.0 }
+    let scale = [axis_length(m, 0) * sign, axis_length(m, 4), axis_length(m, 8)]
+    for s in scale { if s == 0.0 || !s.is_finite() { return false } }
+    let axes = rotation_axes(rotation_quat(m, scale))
+    for j in 0..3u64 {
+        let v = sub3(scale3(axes[j], scale[j]), joint_column(m, j * 4))
+        if !finite3(v) || v.x.abs() > 1e-5 || v.y.abs() > 1e-5 ||
+            v.z.abs() > 1e-5 || m[j * 4 + 3].abs() > 1e-5 { return false }
+    }
+    let cy = (axes[2].z * axes[2].z + axes[1].z * axes[1].z).sqrt()
+    let regular = cy > 16.0 * std.f64.EPSILON
+    let x = if regular { DressMath.atan2(axes[1].z, axes[2].z) } else { 0.0 }
+    let y = DressMath.atan2(-axes[0].z, cy)
+    let z = if regular { DressMath.atan2(axes[0].y, axes[0].x) }
+        else { DressMath.atan2(-axes[1].x, axes[1].y) }
+    row.position = [m[12], m[13], m[14]]
+    row.degrees = [joint_degrees(x), joint_degrees(y), joint_degrees(z)]
+    row.scale = scale
+    true
+}
+
+// On entry cursors hold each UTF-8 name length excluding the terminator.
+// Preserve the original inverse binds until all children have used them.
+// An invalid name or pose is reported at its own row, in skeleton order.
+priv fn fbx_reference_pose(
+    names: [u8], mut joints: [FbxJoint], mut cursors: [u32],
+) -> u32 needs { DressMath } {
+    if joints.len() == 0 || joints.len() > 65535 || cursors.len() != joints.len() { return 0 }
+    let start = 0u64
+    for i in 0..joints.len() {
+        let end = start + cursors[i].to_u64()
+        if end >= names.len() || names[end] != 0 { return 0 }
+        let parent = joints[i].parent.to_u64()
+        let local = if parent == 0xffffffff {
+            joints[i].bind
+        } else {
+            if parent >= joints.len() { return 0 }
+            multiply_pose(joints[parent].inverse, joints[i].bind)
+        }
+        if std.bytes.rfind_byte(names[start..end], 0) is .Some(_) ||
+            !fbx_local(fbx_bind(local), mut joints[i]) { return 4 + i.to_u32() }
+        start = end + 1
+        cursors[i] = 0
+    }
+    if start != names.len() { return 0 }
+    for row in mut joints {
+        row.bind = fbx_bind(row.bind)
+        row.inverse = fbx_bind(row.inverse)
+    }
+    1
+}
+
+/// Prepare the rig once, then advance one bounded weight batch.
+/// 0 invalid, 1 complete, 2 resume, 3 missing bone, 4 + row invalid pose.
+/// All mutable storage belongs to a private, uncommitted export.
+@export("ad_fbx_clusters")
+pub fn fbx_skin(
+    names: [u8], offsets: [u32], influences: [Influence], mut joints: [FbxJoint],
+    mut cursors: [u32], mut weights: [FbxWeight], mut pass: ClusterPass,
+) -> u32 {
+    if pass.scatter == 0 && pass.cursor == 0 {
+        let code = provide { DressMath } { fbx_reference_pose(names, mut joints, mut cursors) }
+        if code != 1 { return code }
+    }
+    fbx_clusters(offsets, influences, mut joints, mut cursors, mut weights, mut pass)
+}
+
+priv fn fbx_clusters(
+    offsets: [u32], influences: [Influence], mut joints: [FbxJoint],
+    mut cursors: [u32], mut weights: [FbxWeight], mut pass: ClusterPass,
+) -> u32 {
+    let n = influences.len()
+    let bones = joints.len()
+    if bones == 0 || bones > 65535 || cursors.len() != bones || offsets.len() < 2 ||
+        offsets.len() > 5000001 || n < offsets.len() - 1 || n > 64 * (offsets.len() - 1) ||
+        offsets[0] != 0 || offsets[offsets.len() - 1] != n ||
+        (weights.len() != n && (pass.scatter != 0 || weights.len() != 0)) { return 0 }
+    if pass.scatter == 0 {
+        if pass.cursor >= n { return 0 }
+        let end = std.num.min(pass.cursor + 16384, n)
+        for i in pass.cursor..end {
+            let bone = influences[i].bone.to_u64()
+            if bone >= bones { return 3 }
+            if cursors[bone] >= n { return 0 }
+            cursors[bone] += 1
+        }
+        pass.cursor = end
+        if end == n {
+            let start = 0u64
+            for i in 0..bones {
+                let next = start + cursors[i].to_u64()
+                if next > n { return 0 }
+                cursors[i] = start.to_u32()
+                joints[i].end = next.to_u32()
+                start = next
+            }
+            if start != n { return 0 }
+            pass.cursor = 0
+            pass.scatter = 1
+        }
+        return 2
+    }
+    let count = offsets.len() - 1
+    if pass.scatter != 1 || pass.cursor >= count { return 0 }
+    let end = std.num.min(pass.cursor + 16384, count)
+    for i in pass.cursor..end {
+        let start = offsets[i].to_u64()
+        let stop = offsets[i + 1].to_u64()
+        if start >= stop || stop > n || stop - start > 64 { return 0 }
+        for j in start..stop {
+            let w = influences[j]
+            let bone = w.bone.to_u64()
+            if bone >= bones { return 3 }
+            let at = cursors[bone].to_u64()
+            if at >= joints[bone].end || at >= n || !w.weight.is_finite() || w.weight <= 0.0 { return 0 }
+            weights[at] = FbxWeight { point: i.to_u32(), weight: w.weight }
+            cursors[bone] += 1
+        }
+    }
+    pass.cursor = end
+    if end < count { return 2 }
+    for i in 0..bones {
+        if cursors[i] != joints[i].end { return 0 }
+    }
+    1
+}

@@ -1,0 +1,132 @@
+namespace ad_core
+
+priv fn camera_fixture() -> OrbitView {
+    OrbitView {
+        rotation: [0.0, 0.0, 0.0, 1.0], center: [0.0, 0.0, 0.0],
+        pan: [0.0, 0.0], span: 1.0, zoom: 1.0,
+        mid: [300.0, 300.0], size: [600.0, 600.0], ortho: 1,
+    }
+}
+
+priv fn camera_output() -> ViewFrame {
+    let m = [0.0f32; 16]
+    let zero = pixel(0.0, 0.0)
+    ViewFrame {
+        projection: m, view: m, clip: m,
+        lines: [GridLine { start: zero, end: zero, axis: 0 }; 50], count: 0, labels: [0; 3],
+    }
+}
+
+test "orbit projects floor axes in draw order and clears the disabled grid" {
+    let camera = camera_fixture()
+    let frame = camera_output()
+    let points = [point3(0.0, 0.5, 0.0), point3(0.0, 0.0, 0.0)]
+    camera.pan = [40.0, 10.0]
+    assert view_camera(camera, points, FrameInput {}, mut frame) == 1
+    assert frame.count == 50 && frame.view[14] == -(1.52f32 * 2.0)
+    assert frame.clip[15] == 1.0 && frame.clip[11] == 0.0
+    for i in 0..50u64 {
+        assert (frame.lines[i].axis != 0) == (i == 24 || i == 25)
+    }
+    assert frame.lines[24].start.x == 340.0 && frame.lines[24].start.y == 310.0
+    assert frame.lines[25].start.x < 340.0 && frame.lines[25].end.x > 340.0
+    camera.ortho = 0
+    assert view_camera(camera, points[..0], FrameInput {}, mut frame) == 1
+    assert frame.count == 0 && frame.projection[5] == 3.2f32
+    assert frame.clip[11] == -1.0 && frame.clip[15] == 1.52f32 * 1.6
+    camera.zoom = 2.0
+    assert view_camera(camera, points, FrameInput {}, mut frame) == 1
+    assert frame.count > 0 && frame.count < 25
+}
+
+test "orbit rejects unusable screen, lens and nonfinite pose" {
+    let camera = camera_fixture()
+    let frame = camera_output()
+    let points = [point3(0.0, 0.0, 0.0)]
+    assert view_inverse(frame.clip).is_none()
+    for x in [0.0f32, -1.0, std.f32.INFINITY, std.f32.NAN] {
+        camera.zoom = x
+        assert view_camera(camera, points, FrameInput {}, mut frame) == 0
+        camera.zoom = 1.0
+        camera.size[0] = x
+        assert view_camera(camera, points, FrameInput {}, mut frame) == 0
+        camera.size[0] = 600.0
+    }
+    camera.span = 1.0e37
+    assert view_camera(camera, points, FrameInput {}, mut frame) == 0
+    camera.span = 1.0
+    camera.rotation[2] = std.f32.NAN
+    assert view_camera(camera, points, FrameInput {}, mut frame) == 0
+}
+
+test "a projected grid cannot send infinite pixel coordinates to the painter" {
+    let camera = camera_fixture()
+    let frame = camera_output()
+    let floor = [point3(0.0, 1.0e37, 0.0)]
+    for ortho in [0u32, 1] {
+        camera.ortho = ortho
+        assert view_camera(camera, floor, FrameInput {}, mut frame) == 1
+        assert frame.count == 0
+        assert view_camera(camera, [point3(0.0, 0.0, 0.0)], FrameInput {}, mut frame) == 1
+        assert frame.count > 0
+    }
+}
+
+test "camera labels follow the tool before a drag and the lens after navigation" {
+    let camera = camera_fixture()
+    let frame = camera_output()
+    let tools = OrbitTools { brush: 1, visible: 1, ready: 1, applied: 1 }
+    assert view_camera(camera, [], FrameInput { tools: tools }, mut frame) == 1 && frame.labels == [1u8, 1, 1]
+    tools.clip = 1
+    assert view_camera(camera, [], FrameInput { tools: tools }, mut frame) == 1 && frame.labels == [2u8, 1, 0]
+    tools.posing = 1
+    camera.ortho = 0
+    assert view_camera(camera, [], FrameInput { tools: tools }, mut frame) == 1 && frame.labels == [2u8, 0, 1]
+    tools.placing = 1
+    assert view_camera(camera, [], FrameInput { tools: tools }, mut frame) == 1 && frame.labels == [2u8, 0, 2]
+    tools.clip = 2
+    assert view_camera(camera, [], FrameInput { tools: tools }, mut frame) == 0
+}
+
+test "a projected frame chooses exactly one gesture for the accepted document" {
+    let event = FrameInput {
+        tools: OrbitTools { visible: 1, ready: 1, brush: 1 }, editable: 1, pointer: 1,
+    }
+    assert brush_event(event) == 0
+    event.hover = 1
+    event.held = 1
+    assert brush_event(event) == 4
+    event.started = 1
+    assert brush_event(event) == 5
+    event.held = 0
+    assert brush_event(event) == 7
+    event.started = 0
+    event.click = 1
+    assert brush_event(event) == 7
+    event.stroke = 1
+    event.hover = 0
+    event.click = 0
+    assert brush_event(event) == 6
+    event.pointer = 0
+    assert brush_event(event) == 3
+    event.stale = 1
+    assert brush_event(event) == 1
+    event.cancel = 1
+    assert brush_event(event) == 2
+    event.cancel = 0
+    event.stale = 0
+    event.pointer = 1
+    event.tools.clip = 1
+    assert brush_event(event) == 1
+    event.tools.posing = 1
+    event.tools.playing = 1
+    assert brush_event(event) == 6
+    assert !brush_owns_pointer(event.tools)
+    event.editable = 0
+    assert brush_event(event) == 1
+    event.editable = 1
+    event.held = 2
+    assert !valid_input(event)
+    let frame = camera_output()
+    assert view_camera(camera_fixture(), [], event, mut frame) == 0
+}

@@ -1,0 +1,582 @@
+namespace ad_core
+
+// Host maps are flattened in ascending bone order. Keep all calculations in
+// binary64 and round once, when writing a row of the native Skin.
+@repr(C) @derive(Copy)
+pub struct Weight {
+    pub bone: u32
+    pub value: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct Influence {
+    pub bone: u32
+    pub weight: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct Lock {
+    pub vertex: u64
+    pub bone: u32
+    pub weight: f32
+}
+
+// A reopened document can also have frozen vertices and a saved mesh.
+// The final key of the ordered set bounds every frozen vertex.
+@repr(C) @derive(Copy)
+pub struct LockTarget {
+    pub vertices: u64
+    pub bones: u32
+    pub frozen: u8 = 0
+    pub saved: u8 = 0
+    pub last: u64 = 0
+    pub working: u64 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct EditRow {
+    pub vertex: u64
+    pub end: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct Stroke {
+    pub vertex: u64
+    // Prepared stencils have at most six entries per face (30M).
+    // A direct stroke borrows the complete graph instead.
+    pub end: u32
+    pub frozen: u8 = 0
+    pub alpha: f64
+}
+
+// Sort a private copy. Checking each sum in bone order is independent of
+// stroke recording order, including for locks imported from a saved project.
+priv fn weight_locks(mut records: [Lock], vertices: u64, bones: u32) -> u32 {
+    records.sort_unstable_by { a, b =>
+        a.vertex.cmp(b.vertex).then(a.bone.cmp(b.bone))
+    }
+    let sum: f64 = 0.0
+    for i in 0..records.len() {
+        let r = records[i]
+        if r.vertex >= vertices || r.bone >= bones || !(r.weight > 0.0 && r.weight <= 1.0) {
+            return 0
+        }
+        if i == 0 || records[i - 1].vertex != r.vertex {
+            sum = 0.0
+        } else if records[i - 1].bone == r.bone {
+            return 0
+        }
+        sum += r.weight.to_f64()
+        if sum > 1.0 + 1e-6 { return 0 }
+    }
+    1
+}
+
+/// Validate all document locks before the editor visits a patch or a clip.
+/// Callers that need a native map borrow just the sorted records. For direct
+/// paint and smoothing, also prepare the two compact slices used on every pass.
+/// Check the lock records first, then the original vertex and triangle
+/// identities of a saved fit. Zero rejects the records, MAX reports a
+/// stale source, otherwise return one plus the number of prepared rows.
+@export("ad_weight_locks")
+pub fn prepare_locks(
+    mut records: [Lock], target: LockTarget, faces: [Triangle], working: [Triangle],
+    mut rows: [EditRow], mut pins: [Weight],
+) -> u64 {
+    if weight_locks(mut records, target.vertices, target.bones) != 1 { return 0 }
+    if (target.frozen | target.saved) > 1 { return 0 }
+    if target.frozen != 0 && target.last >= target.vertices { return std.u64.MAX }
+    if target.saved != 0 {
+        if target.working != target.vertices || !same_faces(faces, working) { return std.u64.MAX }
+    } else if target.working != 0 || working.len() != 0 { return 0 }
+    if rows.len() == 0 && pins.len() == 0 { return 1 }
+    if pins.len() != records.len() { return 0 }
+    let count = 0u64
+    for i in 0..records.len() {
+        let r = records[i]
+        pins[i] = Weight { bone: r.bone, value: r.weight.to_f64() }
+        if i + 1 == records.len() || records[i + 1].vertex != r.vertex {
+            if count >= rows.len() { return 0 }
+            rows[count] = EditRow { vertex: r.vertex, end: i + 1 }
+            count += 1
+        }
+    }
+    count + 1
+}
+
+priv fn fixed_sum(locked: [Weight]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..locked.len() {
+        let w = locked[i]
+        if !(w.value > 0.0 && w.value <= 1.0) || (i > 0 && locked[i - 1].bone >= w.bone) {
+            return -1.0
+        }
+        sum += w.value
+    }
+    sum
+}
+
+priv fn write_fixed(locked: [Weight], mut out: [Influence]) {
+    for i in 0..locked.len() {
+        out[i] = Influence { bone: locked[i].bone, weight: locked[i].value.to_f32() }
+    }
+}
+
+// A successful reduction always yields at least one influence. Return the
+// discarded mass relative to the free budget before fading nearly tied bones.
+priv fn budget(
+    mut free: [Weight], locked: [Weight], limit: u64, taper: bool, mut out: [Influence],
+) -> (u64, f64) {
+    if limit == 0 || limit > 64 || locked.len() > limit { return (0, 0.0) }
+    let fixed = fixed_sum(locked)
+    if fixed < 0.0 || fixed > 1.0 { return (0, 0.0) }
+    let available = 1.0 - fixed
+    let count: u64 = 0
+    let pin: u64 = 0
+    for i in 0..free.len() {
+        let w = free[i]
+        if !w.value.is_finite() || w.value < -1e-8 ||
+            (i > 0 && free[i - 1].bone >= w.bone) { return (0, 0.0) }
+        while pin < locked.len() && locked[pin].bone < w.bone { pin += 1 }
+        if w.value > 1e-12 && (pin == locked.len() || locked[pin].bone != w.bone) {
+            free[count] = w
+            count += 1
+        }
+    }
+    // Tiny rows start in bone order. A stable insertion pass therefore
+    // preserves the ID tie-break without any secondary comparisons.
+    if count <= 16 {
+        for i in 1..count {
+            let item = free[i]
+            let j = i
+            while j > 0 && free[j - 1].value < item.value {
+                free[j] = free[j - 1]
+                j -= 1
+            }
+            free[j] = item
+        }
+    } else {
+        std.slice.sort_unstable_by(mut free[0..count]) { a, b =>
+            b.value.cmp(a.value).then(a.bone.cmp(b.bone))
+        }
+    }
+    let keep = std.num.min(limit - locked.len(), count)
+    let full: f64 = 0.0
+    for i in 0..keep { full += free[i].value }
+    let kept = full
+    for i in keep..count { full += free[i].value }
+    if !full.is_finite() || (available > 0.0 && kept == 0.0) { return (0, 0.0) }
+    let norm = kept
+    if taper && limit >= 4 && count > limit && keep > 0 {
+        let edge = free[limit].value
+        if free[0].value >= 2.0 * edge {
+            norm = 0.0
+            for i in 0..keep {
+                let value = free[i].value
+                let faded = value * std.num.clamp((value - edge) / edge, 0.0, 1.0)
+                free[i].value = faded
+                if faded > 1e-12 { norm += faded }
+            }
+        }
+    }
+    if locked.len() > out.len() { return (0, 0.0) }
+    write_fixed(locked, mut out)
+    let written = locked.len()
+    if available > 0.0 {
+        for i in 0..keep {
+            let w = free[i]
+            if w.value <= 1e-12 { continue }
+            if written >= out.len() { return (0, 0.0) }
+            let j = written
+            while j > 0 && out[j - 1].bone > w.bone {
+                out[j] = out[j - 1]
+                j -= 1
+            }
+            out[j] = Influence { bone: w.bone, weight: (available * w.value / norm).to_f32() }
+            written += 1
+        }
+    }
+    let loss = if full > 0.0 { available * (1.0 - kept / full) } else { 0.0 }
+    (written, loss)
+}
+
+priv const TRANSFER_PINNED: u8 = 2
+priv const TRANSFER_LOSS: u8 = 4
+
+/// Consume a page in vertex order. Repairs can move a row anywhere in
+/// the private term buffer. Only the listed disjoint spans may be sorted.
+/// The input status comes straight from transfer (direct, indirect, pinned).
+/// Only a complete page can mark reportable losses in those same bytes.
+/// Preserve all exact losses, including those below the review threshold.
+@export("ad_weight_reduce")
+pub fn weight_reduce(
+    rows: [BoundaryRow], mut flags: [u8], terms: u32, mut source: [Weight], fixed: [Weight],
+    limit: u64, taper: u8, mut output: [Influence], mut offsets: [u32], mut losses: [f64],
+) -> u32 {
+    if rows.len() + 1 != offsets.len() || rows.len() != losses.len() || rows.len() != flags.len() ||
+        limit == 0 || limit > 64 || taper > 1 || terms.to_u64() > source.len() { return 0 }
+    let base = offsets[0]
+    let remaining = terms.to_u64()
+    let written: u64 = 0
+    let capacity = output.len()
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.end < row.start || row.end > source.len() || row.end - row.start > remaining ||
+            flags[i] > TRANSFER_PINNED { return 0 }
+        remaining -= row.end - row.start
+        let fade = taper == 1 && flags[i] != TRANSFER_PINNED
+        let (n, loss) = budget(mut source[row.start..row.end], fixed, limit, fade, mut output[written..capacity])
+        written += n
+        if n == 0 || written > 0xffffffff - base.to_u64() { return 0 }
+        offsets[i + 1] = base + written.to_u32()
+        losses[i] = loss
+    }
+    if remaining != 0 { return 0 }
+    for i in 0..rows.len() {
+        if losses[i] > 1e-12 { flags[i] |= TRANSFER_LOSS }
+    }
+    1
+}
+
+priv fn edit_shape(rows: [EditRow], vertices: u64, values: u64) -> bool {
+    let end: u64 = 0
+    for i in 0..rows.len() {
+        let r = rows[i]
+        if r.vertex >= vertices || r.end < end || r.end > values ||
+            (i > 0 && rows[i - 1].vertex >= r.vertex) { return false }
+        end = r.end
+    }
+    end == values
+}
+
+// Each brush value is absolute after falloff. Clamp it to the original
+// unlocked fraction, never to a running budget dependent on bone order.
+priv fn paint_row(
+    row: [Influence], pins: [Weight], edits: [Weight], bones: u32, limit: u64,
+    mut fixed: Vec<Weight>, mut free: Vec<Weight>, mut out: [Influence],
+) -> u64 {
+    let reserved = fixed_sum(pins)
+    if reserved < 0.0 || (pins.len() > 0 && pins[pins.len() - 1].bone >= bones) { return 0 }
+    let available = std.num.max(0.0, 1.0 - reserved)
+    fixed.clear()
+    let p: u64 = 0
+    for i in 0..edits.len() {
+        let edit = edits[i]
+        if edit.bone >= bones || !(edit.value >= 0.0 && edit.value <= 1.0) ||
+            (i > 0 && edits[i - 1].bone >= edit.bone) { return 0 }
+        while p < pins.len() && pins[p].bone < edit.bone {
+            fixed.push(pins[p])
+            p += 1
+        }
+        if p < pins.len() && pins[p].bone == edit.bone { continue }
+        let value = std.num.min(available, edit.value)
+        if value > 0.0 { fixed.push(Weight { bone: edit.bone, value }) }
+    }
+    while p < pins.len() {
+        fixed.push(pins[p])
+        p += 1
+    }
+    // Complete rows can include the last few rounding bits of f32 locks.
+    if fixed.len() <= limit && (fixed_sum(fixed) - 1.0).abs() <= 1e-7 {
+        if fixed.len() > out.len() { return 0 }
+        write_fixed(fixed, mut out)
+        return fixed.len()
+    }
+
+    free.clear()
+    let sorted = true
+    for i in 0..row.len() {
+        if i > 0 && row[i - 1].bone >= row[i].bone { sorted = false }
+        free.push(Weight { bone: row[i].bone, value: row[i].weight.to_f64() })
+    }
+    // Skin rows normally arrive sorted. Preserve the last value for duplicate
+    // source IDs, as when collecting an unsorted row into the original map.
+    if !sorted { free.sort_by { a, b => a.bone.cmp(b.bone) } }
+    let used: u64 = 0
+    let e: u64 = 0
+    p = 0
+    for i in 0..free.len() {
+        let w = free[i]
+        if i + 1 < free.len() && free[i + 1].bone == w.bone { continue }
+        while e < edits.len() && edits[e].bone < w.bone { e += 1 }
+        while p < pins.len() && pins[p].bone < w.bone { p += 1 }
+        // A zero stroke explicitly deletes a free influence. A locked one
+        // remains fixed even if the brush requests zero.
+        if e < edits.len() && edits[e].bone == w.bone && (p == pins.len() || pins[p].bone != w.bone) {
+            continue
+        }
+        free[used] = w
+        used += 1
+    }
+    free.truncate(used)
+    let (n, _) = budget(mut free, fixed, limit, false, mut out)
+    n
+}
+
+/// Mutations and locks are independent sparse vertex maps. A stroke touches
+/// only its own rows. An empty stroke reapplies every lock after transfer.
+pub fn weight_paint(
+    bones: u32, limit: u64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], changes: [EditRow], edits: [Weight],
+    mut result: [u32], mut output: [Influence],
+) -> u32 {
+    if bones == 0 || offsets.len() == 0 || result.len() != offsets.len() { return 0 }
+    let vertices = offsets.len() - 1
+    if !edit_shape(locks, vertices, pins.len()) || !edit_shape(changes, vertices, edits.len()) {
+        return 0
+    }
+    let fixed: Vec<Weight> = []
+    let free: Vec<Weight> = []
+    let l: u64 = 0
+    let c: u64 = 0
+    let pin_start: u64 = 0
+    let edit_start: u64 = 0
+    let written: u64 = 0
+    let capacity = output.len()
+    result[0] = 0
+    for i in 0..vertices {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if end < start || end > skin.len() { return 0 }
+        let locked = l < locks.len() && locks[l].vertex == i
+        let changed = c < changes.len() && changes[c].vertex == i
+        let pin_end = if locked { locks[l].end } else { pin_start }
+        let edit_end = if changed { changes[c].end } else { edit_start }
+        if changed || (changes.len() == 0 && locked) {
+            let n = paint_row(skin[start..end], pins[pin_start..pin_end], edits[edit_start..edit_end],
+                bones, limit, mut fixed, mut free, mut output[written..capacity])
+            if n == 0 { return 0 }
+            written += n
+        } else {
+            let count = end - start
+            if count > capacity - written { return 0 }
+            for j in 0..count { output[written + j] = skin[start + j] }
+            written += count
+        }
+        if locked {
+            pin_start = pin_end
+            l += 1
+        }
+        if changed {
+            edit_start = edit_end
+            c += 1
+        }
+        if written > 0xffffffff { return 0 }
+        result[i + 1] = written.to_u32()
+    }
+    1
+}
+
+// Keep small mixtures in bone order. Each source row usually arrives sorted,
+// so the search cursor rarely needs to move back. Above 32 distinct bones
+// append the remaining terms and finish with one stable sort.
+priv fn add_weights(
+    mut terms: Vec<Weight>, offsets: [u32], skin: [Influence], vertex: u64, scale: f64,
+) -> bool {
+    if vertex >= offsets.len() || vertex + 1 >= offsets.len() { return false }
+    let start = offsets[vertex].to_u64()
+    let end = offsets[vertex + 1].to_u64()
+    if start > end || end > skin.len() { return false }
+    let at: u64 = 0
+    for i in start..end {
+        let w = skin[i]
+        let v = scale * w.weight.to_f64()
+        if terms.len() > 32 {
+            terms.push(Weight { bone: w.bone, value: v })
+            continue
+        }
+        if at > 0 && terms[at - 1].bone >= w.bone { at = 0 }
+        while at < terms.len() && terms[at].bone < w.bone { at += 1 }
+        if at < terms.len() && terms[at].bone == w.bone {
+            terms[at].value += v
+        } else {
+            let j = terms.len()
+            terms.push(Weight { bone: w.bone, value: v })
+            while j > at {
+                terms[j] = terms[j - 1]
+                j -= 1
+            }
+            terms[at] = Weight { bone: w.bone, value: v }
+        }
+        at += 1
+    }
+    true
+}
+
+priv fn merge_weights(mut terms: Vec<Weight>) {
+    if terms.len() <= 32 { return }
+    terms.sort_by { a, b => a.bone.cmp(b.bone) }
+    let count: u64 = 0
+    for i in 0..terms.len() {
+        let w = terms[i]
+        if count > 0 && terms[count - 1].bone == w.bone {
+            terms[count - 1].value += w.value
+        } else {
+            terms[count] = w
+            count += 1
+        }
+    }
+    terms.truncate(count)
+}
+
+priv fn free_mass(terms: [Weight], pins: [Weight]) -> bool {
+    let p: u64 = 0
+    for i in 0..terms.len() {
+        let w = terms[i]
+        while p < pins.len() && pins[p].bone < w.bone { p += 1 }
+        if w.value > 1e-12 && (p == pins.len() || pins[p].bone != w.bone) { return true }
+    }
+    false
+}
+
+/// Read the entire stroke from one immutable snapshot. Preserve the current
+/// row if the neighborhood supplies no evidence for its unlocked fraction.
+priv fn weight_smooth(
+    bones: u32, limit: u64, strength: f64, offsets: [u32], skin: [Influence],
+    locks: [EditRow], pins: [Weight], strokes: [Stroke], links: [u64], graph: [u64],
+    mut result: [u32], mut output: [Influence],
+) -> u32 {
+    if bones == 0 || limit == 0 || limit > 64 || offsets.len() == 0 ||
+        result.len() != offsets.len() { return 0 }
+    let vertices = offsets.len() - 1
+    let shared = graph.len() != 0
+    if shared && (graph.len() < offsets.len() || graph[0] != 0 || graph[graph.len() - 1] != links.len()) {
+        return 0
+    }
+    if !edit_shape(locks, vertices, pins.len()) { return 0 }
+    let terms: Vec<Weight> = []
+    let l: u64 = 0
+    let s: u64 = 0
+    // Advance the sparse cursor only when a mark is consumed.
+    while s < strokes.len() && strokes[s].frozen == 1 { s += 1 }
+    let pin_start: u64 = 0
+    let link_start: u64 = 0
+    let written: u64 = 0
+    let capacity = output.len()
+    result[0] = 0
+    for i in 0..vertices {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if end < start || end > skin.len() { return 0 }
+        let locked = l < locks.len() && locks[l].vertex == i
+        let pin_end = if locked { locks[l].end } else { pin_start }
+        let row_pins = pins[pin_start..pin_end]
+        let fixed = fixed_sum(row_pins)
+        if fixed < 0.0 || fixed > 1.0 + 1e-6 || row_pins.len() > limit ||
+            (pin_end > pin_start && pins[pin_end - 1].bone >= bones) { return 0 }
+        let count: u64 = 0
+        if s < strokes.len() && strokes[s].vertex == i {
+            let stroke = strokes[s]
+            if stroke.frozen != 0 || (shared && stroke.end != 0) { return 0 }
+            if shared { link_start = graph[i] }
+            let link_end = if shared { graph[i + 1] } else { stroke.end.to_u64() }
+            let alpha = stroke.alpha * strength
+            if !(alpha >= 0.0 && alpha <= 1.0) ||
+                link_end < link_start || link_end > links.len() { return 0 }
+            if alpha > 0.0 && link_end > link_start && fixed < 1.0 - 1e-7 {
+                terms.clear()
+                if !add_weights(mut terms, offsets, skin, i, 1.0 - alpha) { return 0 }
+                let scale = alpha / (link_end - link_start).to_f64()
+                for j in link_start..link_end {
+                    if !add_weights(mut terms, offsets, skin, links[j], scale) { return 0 }
+                }
+                merge_weights(mut terms)
+                if free_mass(terms, row_pins) {
+                    let (n, _) = budget(mut terms, row_pins, limit, false, mut output[written..capacity])
+                    if n == 0 { return 0 }
+                    count = n
+                }
+            }
+            link_start = link_end
+            s += 1
+            while s < strokes.len() && strokes[s].frozen == 1 { s += 1 }
+        }
+        if count == 0 {
+            count = end - start
+            if count > capacity - written { return 0 }
+            for j in 0..count { output[written + j] = skin[start + j] }
+        }
+        if locked {
+            pin_start = pin_end
+            l += 1
+        }
+        written += count
+        if written > 0xffffffff { return 0 }
+        result[i + 1] = written.to_u32()
+    }
+    if s == strokes.len() && (shared || link_start == links.len()) { 1 } else { 0 }
+}
+
+priv fn sparse_sample(
+    face: u64, b: Position, faces: [Triangle], offsets: [u32], skin: [Influence], mut terms: Vec<Weight>,
+) -> bool {
+    if face >= faces.len() || !finite3(b) || (b.x + b.y + b.z - 1.0).abs() > 1e-8 ||
+        b.x < -1e-10 || b.y < -1e-10 || b.z < -1e-10 { return false }
+    let f = faces[face]
+    terms.clear()
+    if b.x > 0.0 && !add_weights(mut terms, offsets, skin, f.a.to_u64(), b.x) { return false }
+    if b.y > 0.0 && !add_weights(mut terms, offsets, skin, f.b.to_u64(), b.y) { return false }
+    if b.z > 0.0 && !add_weights(mut terms, offsets, skin, f.c.to_u64(), b.z) { return false }
+    merge_weights(mut terms)
+    true
+}
+
+priv fn sparse_insert(mut terms: Vec<Weight>, bone: u32, value: f64, start: u64) -> u64 {
+    let at = start
+    while at < terms.len() && terms[at].bone < bone { at += 1 }
+    if at < terms.len() && terms[at].bone == bone {
+        terms[at].value += value
+        return at + 1
+    }
+    let j = terms.len()
+    let w = Weight { bone, value }
+    terms.push(w)
+    while j > at {
+        terms[j] = terms[j - 1]
+        j -= 1
+    }
+    terms[at] = w
+    at + 1
+}
+
+priv fn sparse_add(mut terms: Vec<Weight>, bone: u32, value: f64) {
+    if value != 0.0 { let _ = sparse_insert(mut terms, bone, value, 0) }
+}
+
+// Each cached row is in ascending bone order. Reuse the insertion position
+// within that row while preserving the original summation order across rows.
+priv fn sparse_mix(mut terms: Vec<Weight>, row: [Weight], amount: f64, keep_zero: bool) {
+    let at = 0u64
+    for w in row {
+        let value = amount * w.value
+        if !keep_zero && value == 0.0 { continue }
+        if at > 0 && terms[at - 1].bone >= w.bone { at = 0 }
+        at = sparse_insert(mut terms, w.bone, value, at)
+    }
+}
+
+/// Sample in face order, retaining binary64 until final reduction. Oriented
+/// queries omit ambiguous rows. The unsigned path uses their barycentrics.
+/// Short writes return 2 with the exact total for a retry on the same hits.
+@export("ad_weight_sample")
+pub fn weight_sample(
+    faces: [Triangle], offsets: [u32], skin: [Influence], hits: [SurfaceHit], oriented: u32, base: u64,
+    mut ends: [u64], mut weights: [Weight],
+) -> u32 {
+    if oriented > 1 || hits.len() > 256 * 64 || hits.len() != ends.len() || base > weights.len() { return 0 }
+    let row: Vec<Weight> = []
+    let written = base
+    for i in 0..hits.len() {
+        let hit = hits[i]
+        if hit.ambiguous > 1 { return 0 }
+        if hit.ambiguous == 0 || oriented == 0 {
+            if !sparse_sample(hit.face, hit.bary, faces, offsets, skin, mut row) { return 0 }
+            if written <= weights.len() && row.len() <= weights.len() - written {
+                for j in 0..row.len() { weights[written + j] = row[j] }
+            }
+            written += row.len()
+        }
+        ends[i] = written
+    }
+    if written > weights.len() { 2 } else { 1 }
+}

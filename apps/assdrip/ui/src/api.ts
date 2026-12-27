@@ -150,7 +150,18 @@ export type Report = {
   peak: number;
 };
 export type Action = { type: string; [k: string]: unknown };
-export const send = (action: Action) => invoke<Session>("dispatch", { action });
+// Some commands (save, publish, brush, review) consume the reply without
+// showing its general-purpose message. Always deliver the library status
+// before handing the result to the command-specific UI.
+export async function send(action: Action, listing: (warning: string, reply: Session) => void) {
+  const reply = await invoke<Session & {
+    libraryWarning?: string;
+    actionMessage?: string;
+  }>("dispatch", { action });
+  reply.message = reply.actionMessage ?? reply.message;
+  listing(reply.libraryWarning ?? "", reply);
+  return reply;
+}
 export const buffer = (id: string, image: number | null = null) =>
   invoke<ArrayBuffer>("scene_data", { id, image });
 export const pick = (kind: string) => invoke<string | null>("pick", { kind });

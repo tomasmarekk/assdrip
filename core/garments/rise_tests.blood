@@ -1,0 +1,101 @@
+namespace ad_core
+
+test "rise joins legs at the first connected edge, not the first overlapping row" {
+    let v = [point3(-0.1,0.2,0.0),point3(0.1,0.2,0.0),point3(0.0,0.7,0.0)]
+    let space = DressBody { origin: panel_zero(),height: 1.0 }
+    let parents = [0u64,1,2]
+    let sides = [99u8;3]
+    let heights = [0u64;3]
+    let edges = [0u64;6]
+    let faces = [Triangle {a: 0,b: 2,c: 0,slot: 0},Triangle {a: 1,b: 2,c: 1,slot: 0}]
+    let s = RiseScan {}
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges[..0]) == 1
+    assert s.phase == 1
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges[..0]) == 1
+    assert sides == [1u8, 2, 0] && s.need == 4
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges[..3]) == 0
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 1
+    assert s.used == 2 && s.phase == 3
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 1
+    assert s.phase == 4
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 1
+    assert s.phase == 5
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 3
+    assert s.height == 0.7
+    assert rise_sweep(space, 0, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 0
+    s = RiseScan {}
+    for step in 0..3u64 {
+        assert rise_sweep(space, 1, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 1
+    }
+    assert s.used == 0
+    assert rise_sweep(space, 1, v, faces, mut s, mut parents, mut heights, mut sides, mut edges) == 2
+    assert rise_sweep(space, 1, v, faces, mut s, mut parents, mut heights[..2], mut sides, mut edges) == 0
+}
+
+test "rise rejects an early junction and invalid seam ids" {
+    let parents = [0u64,1]
+    let sides = [1u8,2]
+    let levels = [0u64;2]
+    let positions = [point3(-0.2,0.42,0.0),point3(0.2,0.42,0.0)]
+    let edges = [0u64;6]
+    let faces = [tri(0,1,0), tri(0,1,2)]
+    let s = RiseScan {}
+    assert rise_edges(faces[..1], positions, mut levels, mut parents, mut sides, mut edges, mut s)
+    assert s.early == 1 && s.used == 0 && s.height == 0.0
+    assert !rise_edges(faces[1..], positions, mut levels, mut parents, mut sides, mut edges, mut s)
+    assert rise_union(0, 2, mut parents, mut sides) == 0
+    let points = [point3(-0.1,0.2,0.0),point3(0.1,0.2,0.0)]
+    let space = DressBody { origin: panel_zero(),height: 1.0 }
+    parents[1] = 2
+    assert !rise_labels(space, points, 0, parents, 0.435, 0.493, mut sides, mut levels)
+}
+
+test "rise distinguishes exact low and high levels and sorts before choosing a junction" {
+    let v = [point3(-0.1,0.2,0.0), point3(0.1,0.2,0.0), panel_zero(), panel_zero()]
+    let space = DressBody { origin: panel_zero(), height: 1.0 }
+    let roots = [99u64; 4]
+    let sides = [99u8; 4]
+    let levels = [99u64; 4]
+    let edges = [0u64; 12]
+    let faces = [tri(0,2,0), tri(1,2,1), tri(0,3,0), tri(1,3,1)]
+    for body in 0..2u32 {
+        let low = if body == 1 { 0.435f64 } else { 0.53f64 }
+        let high = if body == 1 { 0.493f64 } else { 0.88f64 }
+        for y in [low, high, std.f64.from_bits(low.to_bits() - 1), std.f64.from_bits(high.to_bits() - 1), std.f64.from_bits(high.to_bits() + 1)] {
+            v[2].y = high
+            v[3].y = y
+            let s = RiseScan {}
+            let status = 1u32
+            for i in 0..6u64 {
+                status = rise_sweep(space, body, v, faces, mut s, mut roots, mut levels, mut sides, mut edges)
+                if status != 1 { break }
+            }
+            if y < low { assert status == 2 }
+            else { assert status == 3 && s.height == y.min(high) }
+        }
+    }
+}
+
+test "rise rejects malformed links, labels and terminal replay" {
+    let v = [point3(-0.1,0.2,0.0), point3(0.1,0.7,0.0)]
+    let space = DressBody { origin: panel_zero(), height: 1.0 }
+    let roots = [0u64, 1]
+    let sides = [1u8, 2]
+    let levels = [(1u64 << 32) | 1, 0]
+    let links = [1u64]
+    let faces = [tri(0,1,0)]
+    let s = RiseScan { phase: 5, pending: 1, used: 1 }
+    // A chain cannot point to itself or to a vertex outside the mesh.
+    assert rise_sweep(space, 0, v, faces, mut s, mut roots, mut levels, mut sides, mut links) == 0
+    links[0] = 2u64 << 32
+    assert rise_sweep(space, 0, v, faces, mut s, mut roots, mut levels, mut sides, mut links) == 0
+    assert roots == [0u64, 1]
+    s = RiseScan {}
+    assert rise_sweep(space, 0, [], [], mut s, mut roots[..0], mut levels[..0], mut sides[..0], mut links) == 2
+    assert s.phase == 6
+    assert rise_sweep(space, 0, [], [], mut s, mut roots[..0], mut levels[..0], mut sides[..0], mut links) == 0
+    s = RiseScan {}
+    assert rise_sweep(space, 0, v, faces, mut s, mut roots, mut levels, mut sides, mut links) == 1
+    v[1].y = std.f64.from_bits(0x7ff0000000000000)
+    assert rise_sweep(space, 0, v, faces, mut s, mut roots, mut levels, mut sides, mut links) == 0
+}

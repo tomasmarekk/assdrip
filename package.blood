@@ -1,0 +1,19 @@
+Package {
+    name: "assdrip"
+    version: "0.2.83"
+    toolchain: "0.0.23"
+    src: "src"
+    entry: "assdrip.main"
+    caps: [.Env, .Stdio]
+    ffi: Ffi {
+        symbols: ["ad_run"]
+        windows: Link {
+            lib_dirs: ["target/link"]
+            libs: [
+                "assdrip", "ad_core", "advapi32", "windows.0.52.0",
+                "kernel32", "ntdll", "userenv", "ws2_32", "dbghelp"
+            ]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

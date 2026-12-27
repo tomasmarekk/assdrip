@@ -1,0 +1,91 @@
+namespace ad_core
+
+test "unchanged panels skip the obstacle scans even across face batches" {
+    let points = test_points()
+    let faces = Vec.filled(2049, tri(0, 1, 2))
+    let pass = TensionPass {}
+    let locked = [0u8; 5]
+    let trial = test_points()
+    for _ in 0..2u64 {
+        assert tension_step(points, points, [0,1,2,3,4], faces, 0.01,
+            mut locked, mut trial, mut pass) == 3
+    }
+    assert tension_step(points, points, [0,1,2,3,4], faces, 0.01,
+        mut locked, mut trial, mut pass) == 1
+    assert tension_contacts([0,1,2,3,4], faces, [], [0], mut locked, mut pass) == 0
+}
+
+test "only new obstacle hits roll back a seam and a remote correction survives" {
+    let faces = [tri(0,1,2), tri(3,4,5)]
+    let seam = [0u64,1,2,3,4,5,2]
+    let rest = [panel_zero(),point3(0.01,0.0,0.0),point3(0.0,0.01,0.0),
+                panel_zero(),point3(0.01,0.0,0.0),point3(0.0,0.01,0.0),
+                point3(0.0,0.01,0.0)]
+    let raised = point3(0.0,0.01,0.02)
+    let start = [rest[0],rest[1],raised,rest[3],rest[4],raised,raised]
+    let trial = [rest[0],rest[1],raised,rest[3],rest[4],raised,raised]
+    let locked = [1u8,1,0,1,1,0,0]
+    let pass = TensionPass {}
+    let scans = 0u64
+    for _ in 0..20u64 {
+        let step = tension_panel(rest, start, seam, faces, 56, 2, std.u64.MAX, [], [], mut locked, mut trial, mut pass)
+        if step == 3 { continue }
+        if step == 4 {
+            scans += 1
+            assert trial[6] == trial[2]
+            assert tension_panel(rest,start,seam,faces,56,2,0,[1,1],[0,1],mut locked,mut trial,mut pass) == 4
+            assert pass.blocked == 0
+            if scans == 1 {
+                assert trial[2].z < raised.z && trial[5].z < raised.z
+                assert tension_panel(rest,start,seam,faces,56,2,1,[0,1],[0,1],mut locked,mut trial,mut pass) == 3
+                assert pass.blocked == 1 && locked[2] == 1 && locked[5] == 0
+            } else {
+                assert tension_panel(rest,start,seam,faces,56,2,1,[0,1],[],mut locked,mut trial,mut pass) == 3
+            }
+            continue
+        }
+        assert scans == 2 && step == 2
+        assert trial[2] == raised && trial[6] == raised && trial[5].z < raised.z
+        return
+    }
+    assert false
+}
+
+test "the twelfth failed validation discards the trial" {
+    let start = test_points()
+    let faces = [tri(0,1,2)]
+    let locked = [0u8; 5]
+    let trial = test_points()
+    let pass = TensionPass { phase: TENSION_CONTACTS, round: 11 }
+    assert tension_panel(start,start,[0,1,2,3,4],faces,10,1,0,[0],[1],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,[0,1,2,3,4],faces,10,1,0,[0],[0],mut locked,mut trial,mut pass) == 3
+    assert tension_panel(start, start, [0,1,2,3,4], faces, 10, 1, std.u64.MAX, [], [],
+        mut locked, mut trial, mut pass) == 1
+    assert pass.round == 12
+}
+
+test "a pending panel cannot skip, reorder or replay an obstacle, even with no hits" {
+    let start = test_points()
+    let faces = Vec.filled(2049, tri(0,1,2))
+    let ids = Vec.filled(2049, 0u32)
+    let existing = Vec.filled(2049, 1u8)
+    let seam = [0u64,1,2,3,4]
+    let locked = [0u8; 5]
+    let trial = test_points()
+    let pass = TensionPass { phase: TENSION_CONTACTS }
+    assert tension_panel(start,start,seam,faces,50,2,std.u64.MAX,[],[],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,1,existing,[],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,0,existing,ids,mut locked,mut trial,mut pass) == 5
+    assert pass.cursor == 2048 && pass.obstacle == 0
+    assert tension_panel(start,start,seam,faces,50,2,0,existing,ids[..2048],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,0,existing,[],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,0,existing,ids,mut locked,mut trial,mut pass) == 4
+    assert pass.cursor == 0 && pass.obstacle == 1
+    assert tension_panel(start,start,seam,faces,50,3,1,existing,[],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,0,existing,ids,mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,1,existing,[],mut locked,mut trial,mut pass) == 3
+    assert pass.phase == TENSION_SCORE && pass.blocked == 0
+    assert tension_panel(start,start,seam,faces,50,2,1,existing,[],mut locked,mut trial,mut pass) == 0
+    assert tension_panel(start,start,seam,faces,50,2,std.u64.MAX,[],[],mut locked,mut trial,mut pass) == 3
+    assert tension_panel(start,start,seam,faces,50,2,std.u64.MAX,[],[],mut locked,mut trial,mut pass) == 1
+}

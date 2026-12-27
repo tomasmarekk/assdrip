@@ -1,0 +1,419 @@
+namespace ad_core
+
+priv fn blank_score() -> RefineScore {
+    RefineScore {
+        crossings: 0, affected: 0, cloth_pairs: 0, unknown: 0,
+        depth: 0.0, stretch: 0.0, bind_crossings: 0, bind_depth: 0.0, peak_sample: 0,
+    }
+}
+
+test "refine score distinguishes bind, pose, tie and worker reductions" {
+    let report = blank_score()
+    report.unknown = 3
+    report.depth = 1.5
+    report.stretch = 1.02
+    report.cloth_pairs = 2
+    report.crossings = 4
+    let total = blank_score()
+    let first = [0u16; 3]
+    assert refine_score(mut total,report,[0],mut first) == 1
+    assert first == [0u16;3] && total.unknown == 3 && total.bind_depth == 1.5 && total.bind_crossings == 4
+    assert total.depth == 0.0 && total.cloth_pairs == 0 && total.stretch == 0.0
+    report.peak_sample = 1
+    let empty = [point3(0.0,0.0,0.0);1]
+    let none = [MotionContact { gradient: empty[0], deficit: 0.0 };1]
+    let depths = [0.0f64;1]
+    assert refine_merge(1,[1,1],report,[],[],[],[],mut total,mut first,
+        mut depths,mut empty,mut none) == 1
+    assert refine_merge(1,[],report,[2],[],[],[],mut total,mut first,
+        mut depths,mut empty,mut none) == 0
+    assert refine_merge(0,[0],report,[],[],[],[],mut total,mut first,
+        mut depths,mut empty,mut none) == 0
+    assert refine_merge(2,[],report,[],[],[],[],mut total,mut first,
+        mut depths,mut empty,mut none) == 0
+    report.peak_sample = 4
+    assert refine_score(mut total,report,[1,2],mut first) == 1
+    assert first == [0u16,1,4] && total.peak_sample == 1
+    report.affected = 5
+    let peak = [0.0f64;1]
+    let edits = [point3(0.0,0.0,0.0);1]
+    let full = [MotionContact { gradient: edits[0], deficit: 0.0 };1]
+    assert refine_merge(0,[],report,[6,7,0],[],[],[],mut total,mut first,
+        mut peak[..0],mut edits[..0],mut full[..0]) == 1
+    assert total.peak_sample == 1 && first == [6u16,1,4]
+    assert total.affected == 7 && total.cloth_pairs == 6 && total.crossings == 12 && total.unknown == 12
+    let trial = total.clone()
+    trial.depth = 1.498
+    assert refine_improves(trial,total)
+    trial.unknown += 1
+    assert !refine_improves(trial,total)
+    report.peak_sample = 65536
+    assert refine_score(mut total,report,[0],mut first) == 0
+    report.peak_sample = 65535
+    first[0] = 0
+    assert refine_score(mut total,report,[0],mut first) == 1 && first[0] == 65535
+    assert refine_score(mut total,report,[3],mut first) == 0
+    assert refine_merge(0,[],report,[1,2],[],[],[],mut total,mut first,
+        mut peak[..0],mut edits[..0],mut full[..0]) == 0
+}
+
+test "refine scan follows strictly larger deficits and respects frozen points" {
+    let z = point3(0.0,0.0,0.0)
+    let request = [point3(0.03,0.0,0.0),point3(0.0,0.02,0.0),point3(0.0,0.0,0.01)]
+    let peak = [0.0f64,0.0,0.01]
+    let after = [z;3]
+    let ids = [9u64;3]
+    assert refine_scan(request,[0,1,0],mut peak,mut after,mut ids) == 2
+    assert ids[0] == 0 && peak[0] == 0.03 && after[0].x == 0.005
+    assert peak[1] == 0.0 && after[1] == z && after[2] == z
+    assert refine_scan(request,[0,1,0],mut peak,mut after,mut ids) == 1
+    let contacts = [MotionContact { gradient: z,deficit: 0.0 };3]
+    let edits = [z;3]
+    assert refine_records([],[],[],[0],request,after,[z,z,z],mut edits,mut contacts) == 1
+    assert edits[0].x == 0.005 && contacts[0].deficit == 0.0
+    assert refine_records([],[],[],[3],request,after,[z,z,z],mut edits,mut contacts) == 0
+    let full = [MotionContact { gradient: z,deficit: 0.0 };3]
+    let total = blank_score()
+    let first = [0u16; 1]
+    assert refine_merge(0,[],blank_score(),[],[0.03,0.005,0.0],request,contacts,
+        mut total,mut first,mut peak,mut edits,mut full) == 1
+    assert edits[0].x == 0.005 && edits[1] == request[1]
+}
+
+test "clip contacts distinguish bind edits, moved joints, singular joints and replay failures" {
+    let z = point3(0.0, 0.0, 0.0)
+    let request = [point3(0.006,0.0,0.0),point3(0.0,0.009,0.0)]
+    let skin = [Influence { bone: 0, weight: 1.0 }, Influence { bone: 1, weight: 1.0 }]
+    let offsets: [u32;3] = [0,1,2]
+    let palette = pose_frames()
+    let peak = [0.0f64;2]
+    let edits = [z;2]
+    let contacts = [MotionContact { gradient: z, deficit: 0.0 };2]
+    let marks = [1u8;2]
+    assert record_contacts([z,z], [z,z], [], [], [], request, [1,0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 1
+    assert edits[0] == z && edits[1].y == 0.005 && contacts[1].gradient == z && marks == [0,0]
+    assert record_contacts([z,z], [z,z], offsets, skin, palette, request, [0,0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 1
+    assert edits[0].x == 0.005 && contacts[0].gradient.x == 1.0 && contacts[1].gradient == z
+    for k in 0..16u64 { palette[k] = 0.0 }
+    peak[0] = 0.0
+    assert record_contacts([z,z], [z,z], offsets, skin, palette, request, [0,0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 1
+    assert marks == [1,0]
+    peak[1] = 0.0
+    assert record_contacts([z,z], [z,point3(9.0,9.0,9.0)], offsets, skin, palette, request, [0,0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 4
+    peak[1] = 0.0
+    assert record_contacts([z,z], [z,z], offsets, skin[..1], palette, request, [0,0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 2
+    assert record_contacts([z,z], [z,z], offsets, skin, palette, request, [0],
+        mut peak, mut edits, mut contacts, mut marks, test_joint_cosines) == 0
+}
+
+test "refine decisions constrain both accepted scores and allow a single smaller correction" {
+    let old = blank_score()
+    old.depth = 2.0
+    old.crossings = 4
+    old.stretch = 1.1
+    let next = old.clone()
+    next.crossings = 3
+    next.stretch += 0.000002
+    assert refine_decision(next,old,old,REFINE_LOCAL) == 2
+    assert refine_decision(next,old,old,REFINE_WEIGHTS) == 1
+    next.stretch = old.stretch + 1e-6
+    assert refine_decision(next,old,old,REFINE_WEIGHTS) == 2
+    next.depth = old.depth + 1e-6
+    assert refine_decision(next,old,old,REFINE_LOCAL) == 2
+    let initial = old.clone()
+    initial.depth -= 0.0000005
+    assert refine_decision(next,old,initial,REFINE_FINAL) == 1
+    next.depth = old.depth + 1.1e-6
+    assert refine_decision(next,old,old,REFINE_LOCAL) == 3
+    assert refine_decision(next,old,old,REFINE_SMOOTH) == 4
+    assert refine_decision(next,old,old,REFINE_FINAL) == 1
+    next.crossings = old.crossings
+    assert refine_decision(next,old,old,REFINE_LOCAL) == 1
+    assert refine_decision(next,old,old,4) == 0
+}
+
+test "refine local retry changes only the candidate and never consumes two passes" {
+    let a = point3(0.0,0.0,0.0)
+    let b = point3(1.0,0.0,0.0)
+    let points = [b,b]
+    let old = blank_score()
+    old.affected = 1
+    old.depth = 2.0
+    old.crossings = 4
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_START, steps: 0, retried: 0, contacts: 1,
+        initial: old.clone(), accepted: old.clone() }
+    assert refine_review(mut plan,old,old,old,[],[],mut points[..0]) == 5
+    assert plan.phase == REFINE_PATCH
+    let next = old.clone()
+    next.crossings = 3
+    next.depth = 2.01
+    let peak = [0.005f64,0.0052]
+    assert refine_review(mut plan,next,old,old,[a,a],peak[..1],mut points) == 0
+    assert points == [b,b] && plan.phase == REFINE_PATCH
+    assert refine_review(mut plan,next,old,old,[a,a],peak,mut points) == 3
+    assert points == [b,a] && plan.phase == REFINE_SMALLER && plan.steps == 0
+    let retry = plan.clone()
+    assert refine_review(mut retry,next,old,old,[a,a],peak,mut points) == 1
+    assert retry.phase == REFINE_RELAX && retry.steps == 0
+    next.depth = 1.99
+    assert refine_review(mut plan,next,old,old,[a,a],peak,mut points) == 2
+    assert plan.phase == REFINE_PATCH && plan.steps == 1
+    let stopped = plan.clone()
+    assert refine_review(mut stopped,next,next,old,[],peak,mut points[..0]) == 1
+    assert stopped.phase == REFINE_DONE && stopped.steps == 1
+    let last = next.clone()
+    last.crossings = 2
+    assert refine_review(mut plan,last,next,old,[a,a],peak,mut points) == 2
+    assert plan.phase == REFINE_DONE && plan.steps == 2
+    assert refine_review(mut plan,last,next,old,[a,a],peak,mut points) == 0
+}
+
+test "refine protects once across three smooth passes and a final slide" {
+    let a = point3(0.0,0.0,0.0)
+    let points = [point3(0.01,0.0,0.0)]
+    let old = blank_score()
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_START, steps: 0, retried: 0, contacts: 1,
+        initial: old.clone(), accepted: old.clone() }
+    let clean = plan.clone()
+    assert refine_review(mut clean,old,old,old,[],[],mut points[..0]) == 5
+    assert clean.phase == REFINE_DONE
+    old.affected = 1
+    old.bind_crossings = 1
+    old.crossings = 4
+    assert refine_review(mut plan,old,old,old,[],[],mut points[..0]) == 5
+    assert plan.phase == REFINE_RELAX
+    assert refine_review(mut plan,old,old,old,[a],[0.001],mut points) == 4
+    assert plan.steps == 0 && plan.retried == 1
+    let prior = old.clone()
+    for _ in 0..3 {
+        let next = prior.clone()
+        next.crossings -= 1
+        assert plan.phase == REFINE_RELAX
+        assert refine_review(mut plan,next,prior,old,[a],[0.001],mut points) == 2
+        prior = next
+    }
+    assert plan.phase == REFINE_SLIDE && plan.steps == 3 && plan.retried == 1
+    let blocked = plan.clone()
+    assert refine_review(mut blocked,prior,prior,old,[a],[0.001],mut points) == 1
+    assert blocked.phase == REFINE_DONE && blocked.steps == 3
+    let final_score = prior.clone()
+    final_score.crossings = 0
+    assert refine_review(mut plan,final_score,prior,old,[a],[0.001],mut points) == 2
+    assert plan.phase == REFINE_DONE && plan.steps == 4
+}
+
+test "refine retry locks only bind faces and one hop around deeper points" {
+    let faces = [
+        Triangle { a: 0,b: 1,c: 2,slot: 0 },
+        Triangle { a: 1,b: 2,c: 3,slot: 0 },
+        Triangle { a: 3,b: 4,c: 5,slot: 0 },
+    ]
+    let fixed = [0u8; 7]
+    let peak = [0.00500002f64,0.0,0.0,0.00500001,0.0,0.0,0.006]
+    assert refine_preserve(faces,[],peak,0.003,2.0,mut fixed) == 2
+    assert fixed == [1,1,1,0,0,0,1]
+    assert refine_preserve(faces,[],peak,0.003,2.0,mut fixed) == 1
+    assert refine_preserve(faces,[2],[],0.003,2.0,mut fixed) == 2
+    assert fixed == [1,1,1,1,1,1,1]
+    assert refine_preserve(faces,[3],[],0.003,2.0,mut fixed) == 0
+    assert refine_preserve(faces,[],peak[..6],0.003,2.0,mut fixed) == 0
+    assert refine_preserve(faces,[2],[],0.003,2.0,mut fixed[..5]) == 0
+}
+
+test "refine gradients omit translations and retain each influence in order" {
+    let z = point3(0.0,0.0,0.0)
+    let dir = point3(1.0,0.0,0.0)
+    let palette = pose_frames()
+    let skin = [Influence { bone: 0,weight: 0.25 },Influence { bone: 1,weight: 0.75 }]
+    let rows = [MotionPlane { index: 0, normal: dir, need: 0.5 }]
+    assert refine_planes([0,2],skin,palette,mut rows) == 1
+    assert rows[0].normal == point3(0.25,-3.75,0.0)
+    assert rows[0].index == 0 && rows[0].need == 0.5
+    let contacts = [MotionContact { gradient: z, deficit: 0.0 }]
+    let edits = [z]
+    assert refine_records([0,2],skin,palette,[0],[scale3(dir,0.5)],[dir],[z],mut edits,mut contacts) == 1
+    assert contacts[0].deficit == 0.5 && contacts[0].gradient == rows[0].normal
+    assert edits[0] == point3(0.005,0.0,0.0)
+    assert refine_planes([0,2],skin,palette[0..16],mut rows) == 0
+    rows[0].index = 1
+    assert refine_planes([0,2],skin,palette,mut rows) == 0
+}
+
+test "refine constrained slide limits a nearly parallel tangent even for a zero starting edit" {
+    let z = point3(0.0,0.0,0.0)
+    let c = MotionContact { gradient: point3(-1.0,0.01,0.0), deficit: 0.004 }
+    let edit = contact_slide(c,z,point3(1.0,0.0,0.0),0.0)
+    assert (edit.y - 0.0025).abs() < 1e-14
+    let offsets = [edit,edit]
+    let score = blank_score()
+    assert refine_offsets([0,1],[c,c],0.003,1,score,mut offsets) == 1
+    score.depth = 1.0
+    assert refine_offsets([0,1],[c,c],0.003,1,score,mut offsets) == 2
+    assert offsets[0] == edit && offsets[1] == z
+    assert refine_offsets([0,0],[c,c],0.004,1,score,mut offsets) == 1
+}
+
+test "refine backtracking halves seven times and restores an unsettled point" {
+    let a = point3(0.0,0.0,0.0)
+    let b = point3(1.0,0.0,0.0)
+    let c = point3(0.0,1.0,0.0)
+    let original = [a,b,c]
+    let candidate = [a,b,scale3(c,-1.0)]
+    let flags = [0u8;3]
+    let face = Triangle { a: 0,b: 1,c: 2,slot: 0 }
+    assert refine_fold([face],original,original,candidate,mut flags) == 1
+    assert flags[0] == 1 && flags[1] == 1 && flags[2] == 1
+    assert refine_revert(original,flags,6,mut candidate) == 1
+    assert candidate[2] == a
+    assert refine_revert(original,flags,7,mut candidate) == 1
+    assert candidate[2] == c
+    let retry = [c,c,c]
+    assert refine_reduce(original,[0.005,0.0052,0.0035],0.003,2.0,mut retry) == 2
+    assert retry[0] == c && retry[1] == b && retry[2] == c
+}
+
+test "refine backtracking yields between checks and restores a proposal after the last pass" {
+    let a = point3(0.0,0.0,0.0)
+    let b = point3(1.0,0.0,0.0)
+    let c = point3(0.0,1.0,0.0)
+    let original = [a,b,c]
+    let candidate = [a,b,scale3(c,-1.0)]
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 }]
+    let bound = [0.0f64;3]
+    let bad = [0u8;3]
+    let cursor = BacktrackCursor { at: 3, pass: 64 }
+    assert refine_backtrack([],[],[],[],[],original,faces,original,0.003,
+        mut candidate,mut bound,mut bad,mut cursor) == 1
+    assert cursor.at == 4 && bad == [1,1,1]
+    assert refine_backtrack([],[],[],[],[],original,faces,original,0.003,
+        mut candidate,mut bound,mut bad,mut cursor) == 3
+    assert candidate == original
+    bad = [0u8;3]
+    cursor.at = 3
+    assert refine_backtrack([],[],[],[],[],original,faces,original,0.003,
+        mut candidate,mut bound,mut bad,mut cursor) == 2
+    cursor.at = 5
+    assert refine_backtrack([],[],[],[],[],original,faces,original,0.003,
+        mut candidate,mut bound,mut bad,mut cursor) == 0
+    cursor.at = 0
+    assert refine_backtrack([],[],[],[],[],original,faces,original,0.003,
+        mut candidate,mut bound[..2],mut bad,mut cursor) == 0
+}
+
+test "refine defers the protection mask until a crossing can affect a pass" {
+    let a = point3(0.0,0.0,0.0)
+    let points = [a;3]
+    let fixed = [0u8,1,0]
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 }]
+    let old = blank_score()
+    old.affected = 1
+    old.crossings = 4
+    old.bind_crossings = 1
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_START, steps: 0, retried: 0, contacts: 1,
+        initial: old.clone(), accepted: old.clone() }
+    assert refine_pass(mut plan,old,[],[],mut points[..0],faces,[0],mut fixed[..0]) == REFINE_LOCKS
+    assert plan.phase == REFINE_START && fixed == [0,1,0]
+    assert refine_pass(mut plan,old,[],[],mut points[..0],faces,[0],mut fixed) == 5
+    assert plan.phase == REFINE_RELAX && fixed == [1,1,1]
+    let peak = [0.001f64;3]
+    assert refine_pass(mut plan,old,[a;3],peak,mut points,faces,[0],mut fixed[..0]) == REFINE_LOCKS
+    assert plan.retried == 0 && plan.phase == REFINE_RELAX && points == [a;3]
+    assert refine_pass(mut plan,old,[a;3],peak,mut points,faces,[0],mut fixed) == 4
+    assert plan.phase == REFINE_DONE && plan.retried == 1
+}
+
+test "refine retries exactly once when new neighbors need protection" {
+    let a = point3(0.0,0.0,0.0)
+    let points = [a;3]
+    let fixed = [0u8,1,0]
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 }]
+    let old = blank_score()
+    old.affected = 1
+    let peak = [0.001f64,0.008,0.001]
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_RELAX, steps: 0, retried: 0, contacts: 0,
+        initial: old.clone(), accepted: old.clone() }
+    assert refine_pass(mut plan,old,[a;3],peak,mut points,faces,[],mut fixed) == 4
+    assert plan.phase == REFINE_RELAX && plan.retried == 1 && fixed == [1,1,1]
+    assert refine_pass(mut plan,old,[a;3],peak,mut points,faces,[],mut fixed[..0]) == 1
+    assert plan.phase == REFINE_DONE
+}
+
+test "weight preparation needs moving cuts and preserves the bind pose" {
+    let points = [point3(0.0,0.0,0.0);3]
+    let fixed = [0u8,1,0]
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 }]
+    let old = blank_score()
+    old.bind_crossings = 1
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_WEIGHT_START, steps: 0, retried: 0, contacts: 0,
+        initial: old.clone(), accepted: old.clone() }
+    assert refine_pass(mut plan,old,[],[],mut points[..0],faces,[0],mut fixed[..0]) == 5
+    assert plan.phase == REFINE_DONE && fixed == [0,1,0]
+    plan.phase = REFINE_WEIGHT_START
+    plan.contacts = 1
+    assert refine_pass(mut plan,old,[],[],mut points[..0],faces,[1],mut fixed) == 0
+    assert plan.phase == REFINE_WEIGHT_START
+    assert refine_pass(mut plan,old,[],[],mut points[..0],faces,[0],mut fixed) == 5
+    assert plan.phase == REFINE_REWEIGHT && fixed == [1,1,1]
+}
+
+test "refine keeps the baseline across acceptance, rejection and blocked passes" {
+    let a = point3(0.0,0.0,0.0)
+    let points = [a;1]
+    let fixed = [0u8;1]
+    let old = blank_score()
+    old.affected = 3
+    old.crossings = 4
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_START, steps: 0, retried: 0, contacts: 0,
+        initial: blank_score(), accepted: blank_score() }
+    assert refine_pass(mut plan,old,[],[],mut points[..0],[],[],mut fixed[..0]) == 5
+    let better = old.clone()
+    better.crossings = 2
+    assert refine_pass(mut plan,better,[a],[0.001],mut points,[],[],mut fixed[..0]) == 2
+    assert plan.accepted.crossings == 2 && plan.initial.crossings == 4
+    let blocked = plan.clone()
+    assert refine_pass(mut blocked,better,[],[],mut points[..0],[],[],mut fixed[..0]) == REFINE_BLOCKED
+    assert blocked.phase == REFINE_DONE && blocked.steps == 1
+    assert refine_pass(mut plan,old,[a],[0.001],mut points,[],[],mut fixed) == 4
+    assert plan.phase == REFINE_DONE && plan.accepted.crossings == 2 && plan.initial.crossings == 4
+}
+
+test "refine projects a partial last page and rejects a nonempty buffer at preparation" {
+    let n = 257u64
+    let a = point3(0.0,0.0,0.0)
+    let change = point3(0.003,0.0,0.0)
+    let old = blank_score()
+    old.crossings = 1
+    let plan = RefinePlan { gap: 0.003, phase: REFINE_RELAX, steps: 0, retried: 0, contacts: 0,
+        initial: old.clone(), accepted: old.clone() }
+    let offsets = [change;257]
+    let fixed = [1u8;257]
+    let contacts = [MotionContact { gradient: a, deficit: 0.0 };257]
+    let positions = [a;257]
+    let candidate = [a;257]
+    let at = 0u64
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate,mut at) == 0
+    assert at == 0 && offsets[0] == change
+    fixed[0] = 0
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate[..0],mut at) == 2
+    assert at == 1 && offsets[0] == change && offsets[n-1] == a
+    // Empty reference data is safe here because all points are fixed.
+    fixed[0] = 1
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate,mut at) == 4
+    assert at == n
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate[..256],mut at) == 0
+    assert at == n
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate,mut at) == 5
+    at = n + 1
+    assert refine_projection([],[],[],[],[],plan,positions,contacts,fixed,
+        mut offsets,mut candidate,mut at) == 0
+}

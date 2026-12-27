@@ -1,0 +1,806 @@
+namespace ad_core
+
+// The sparse, keyed lattice lives only for one projection. All probes refer to
+// the same immutable surface and use the same signed-gap rule as the cuff.
+@derive(Copy)
+priv struct GloveStep {
+    priv first: u64 = 0
+    priv used: u64 = 0
+    priv selected: u64 = 0
+    priv written: u64 = 0
+    priv kind: u32
+    priv round: u32 = 0
+    priv pass: u32 = 0
+    priv gate: u8 = 0
+    priv stage: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveRead {
+    pub inside: u64
+    pub squared: f64
+    pub first: u64 = 0
+    pub prior_inside: u64 = 0
+    pub prior_squared: f64 = 0.0
+    pub rule: u8 = 0
+    pub compare: u8 = 0
+}
+
+@derive(Copy)
+priv struct ProjectionRule {
+    radius: f64
+    clearance: f64
+    gradient: f64
+    rounds: u32
+    push: u32
+    passes: u32
+}
+
+// Seat, lift and follow operate at the same clearance. During the final
+// lift a tighter field can reach the web without damaging the first lift.
+priv fn projection_rule(kind: u32, round: u32) -> ProjectionRule {
+    let gradient = if round == 0 { 0.32f64 } else { 0.28f64 }
+    if kind == 3 {
+        return ProjectionRule {
+            radius: 0.005, clearance: 0.0015, gradient: 0.15, rounds: 4, push: 20, passes: 48,
+        }
+    }
+    ProjectionRule {
+        radius: if kind == 2 { 0.003 } else { 0.012 },
+        clearance: 0.0025, gradient: if kind == 2 { 0.17 } else { gradient },
+        rounds: if kind == 1 { 5 } else { 1 }, push: 14, passes: 24,
+    }
+}
+
+// Build every corner in vertex order, including cells whose surface
+// probe is a duplicate. Only retain the first probe in each finer cell.
+// Borrow the pending forces as row scratch until the site cap is checked.
+priv fn glove_grid(
+    base: [Position], ids: [u64], field: [Position],
+    mut sites: [ExactSite], mut buckets: [u32], mut cells: [ExactSite], mut heads: [u32],
+    mut picked: [u64], mut pressure: [GloveForce], mut shifted: [Position], mut read: GloveStep,
+) -> u32 {
+    let build = field.len() == 0
+    let shift = read.stage == GLOVE_SHIFT
+    let available = if build || shift { base.len() } else { ids.len() }
+    if read.first >= available || sites.len() > 0xffffffff || !grid_capacity(buckets.len()) ||
+        read.used > sites.len() { return 0 }
+    let n = std.num.min(512u64, available - read.first)
+    if build {
+        if shift || ids.len() != 0 || picked.len() != n || read.selected > read.first ||
+            read.selected > cells.len() || n > cells.len() - read.selected ||
+            !grid_capacity(heads.len()) || n > (sites.len() - read.used) / 8 { return 0 }
+    } else if sites.len() != read.used || field.len() != read.used || picked.len() != 0 ||
+        cells.len() != 0 || heads.len() != 0 { return 0 }
+    if shift {
+        if shifted.len() != base.len() || ids.len() != 0 || pressure.len() != 0 { return 0 }
+    } else if shifted.len() != 0 || pressure.len() < n || pressure.len() > 512 { return 0 }
+    let width = if read.kind == 3 { 0.001f64 } else { 0.0015f64 }
+    let last = [0xffffffffffffffffu64; 3]
+    let corners = [0u64; 8]
+    let used = read.used
+    let count = 0u64
+    for i in 0..n {
+        let id = if build || shift { read.first + i } else { ids[read.first + i] }
+        if id >= base.len() { return 0 }
+        let p = base[id]
+        let .Some(f) = contour_fraction(p, 0.006, mut sites, mut buckets, mut last,
+            mut corners, mut used) else { return 3 }
+        if shift {
+            let d = panel_zero()
+            for k in 0..8u64 { d = add3(d, scale3(field[corners[k]], layer_weight(f, k))) }
+            let q = add3(p, d)
+            if !finite3(q) { return 0 }
+            shifted[id] = q
+            continue
+        }
+        if build {
+            let q = divide3(p, width)
+            let key = [panel_cell(q.x), panel_cell(q.y), panel_cell(q.z)]
+            let .Some(cell) = exact_insert(key, mut cells, mut heads, read.selected) else { return 0 }
+            if cell < read.selected { continue }
+            read.selected += 1
+            picked[count] = id
+        }
+        for k in 0..8u64 {
+            pressure[count].weights[k] = LatticeNode { id: corners[k], weight: layer_weight(f, k) }
+        }
+        count += 1
+    }
+    if build && used > 200000 { return 2 }
+    read.first += n
+    read.used = used
+    read.written = count
+    1
+}
+
+// All pressure comparisons visit the same material points in order.
+// Selected probes retain their exact order and duplicates. The other
+// three paths visit implicit point indices, with no identity list.
+priv fn glove_depth_stride(rule: u8, n: u64) -> u64 {
+    let budget = if rule == 2 { 48000u64 } else if rule == 3 { 8192u64 } else { return 1 }
+    if n > 0 { 1 + (n - 1) / budget } else { 1 }
+}
+
+priv fn glove_accept(read: GloveRead) -> bool {
+    if read.compare == 0 { return true }
+    if read.squared > read.prior_squared { return false }
+    // A pressure lift must decrease the energy by more than 20% if
+    // crossings tie. Neither lift checks the number of buried samples.
+    if read.rule == 5 { return read.squared < read.prior_squared * 0.8 }
+    read.rule == 4 || read.rule == 3 || read.inside <= read.prior_inside
+}
+
+/// Signed depth uses the same material ordering but needs no grid or force storage.
+priv fn glove_depth(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], ids: [u64], mut read: GloveRead,
+) -> u32 {
+    if read.rule > 5 || read.compare > 1 || !read.squared.is_finite() || read.squared < 0.0 ||
+        !read.prior_squared.is_finite() || read.prior_squared < 0.0 { return 0 }
+    let explicit = read.rule == 0 || read.rule >= 4
+    if !explicit && ids.len() != 0 { return 0 }
+    let stride = glove_depth_stride(read.rule, base.len())
+    let count = if explicit { ids.len() } else if base.len() == 0 { 0 } else { 1 + (base.len() - 1) / stride }
+    if read.first > count || read.inside > read.first { return 0 }
+    let end = if count - read.first > 512 { read.first + 512 } else { count }
+    for i in read.first..end {
+        let id = if explicit { ids[i] } else { i * stride }
+        if id >= base.len() { return 0 }
+        let p = base[id]
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        let .Some(gap) = opening_gap(hit, p) else { continue }
+        if gap < -0.0001 { read.inside += 1 }
+        let d = gap.min(0.0)
+        read.squared += d * d
+    }
+    if !read.squared.is_finite() { return 0 }
+    read.first = end
+    if end < count { 3 } else if glove_accept(read) { 1 } else { 2 }
+}
+
+// A clear shell requires at least one force strictly over the clearance.
+// Otherwise either a force or a panel can activate the projection. Once
+// activated, later pages and relaxation rounds cannot revoke the decision.
+priv const GLOVE_ACTIVE: u8 = 2
+
+priv fn glove_gate(gate: u8, target: f64, clearance: f64) -> u8 {
+    if gate == 0 || target > clearance { GLOVE_ACTIVE } else { gate }
+}
+
+// Evaluate a page either on the rest mesh or on the previous displacement.
+priv fn glove_samples(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], ids: [u64], field: [Position],
+    mut sites: [ExactSite], mut buckets: [u32], mut cells: [ExactSite], mut heads: [u32],
+    mut picked: [u64], mut pressure: [GloveForce], mut shifted: [Position], mut read: GloveStep,
+) -> u32 {
+    if read.kind > 3 || read.gate > GLOVE_ACTIVE { return 0 }
+    let first = read.first
+    let status = glove_grid(base, ids, field, mut sites, mut buckets, mut cells,
+        mut heads, mut picked, mut pressure, mut shifted, mut read)
+    if status != 1 || read.stage == GLOVE_SHIFT { return status }
+    let count = read.written
+    let clearance = projection_rule(read.kind, 0).clearance
+    read.written = 0
+    for i in 0..count {
+        let id = if field.len() == 0 { picked[i] } else { ids[first + i] }
+        if id >= base.len() { return 0 }
+        let p = base[id]
+        let delta = panel_zero()
+        if field.len() != 0 {
+            let .Some(d) = lattice_value(pressure[i].weights, field) else { return 0 }
+            delta = d
+            p = add3(p, d)
+        }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return 0 }
+        let .Some(gap) = opening_gap(hit, p) else { continue }
+        if gap >= 0.004 { continue }
+        let k = read.written
+        let target = clearance - gap
+        if field.len() != 0 { target += dot3(delta, hit.normal) }
+        if field.len() == 0 { read.gate = glove_gate(read.gate, target, clearance) }
+        pressure[k].target = target
+        pressure[k].normal = hit.normal
+        if k != i { pressure[k].weights = pressure[i].weights }
+        read.written += 1
+    }
+    1
+}
+
+/// Run one interruption-bounded pass. 1 accepts, 2 asks for another pass,
+/// 3 requests new surface probes. The initial gate has already been
+/// evaluated while visiting the original material samples and panels.
+priv fn glove_projection(
+    panels: [GlovePanel], pressure: [GloveForce], limits: [GloveLimit], links: [u64],
+    mut step: GloveStep, mut field: [Position],
+) -> u32 {
+    if step.kind > 3 || field.len() == 0 { return 0 }
+    let rule = projection_rule(step.kind, step.round)
+    if step.round >= rule.rounds || step.pass >= rule.passes { return 0 }
+    if step.round == 0 && step.pass == 0 && panels.len() == 0 && pressure.len() == 0 { return 0 }
+    let active = step.pass < rule.push
+    let m = if active { panels.len() } else { 0 }
+    let n = if active { pressure.len() } else { 0 }
+    if glove_project(panels[..m], pressure[..n], limits, links, rule.radius, rule.gradient, mut field) != 1 {
+        return 0
+    }
+    step.pass += 1
+    if step.pass < rule.passes { return 2 }
+    step.round += 1
+    step.pass = 0
+    if step.round == rule.rounds { 1 } else { 3 }
+}
+
+priv const GLOVE_GRID: u8 = 0
+priv const GLOVE_RESAMPLE: u8 = 1
+priv const GLOVE_PROJECT: u8 = 2
+priv const GLOVE_SHIFT: u8 = 3
+priv const GLOVE_DONE: u8 = 4
+
+/// One cancellation interval on the same material lattice. The first
+/// traversal fixes the grid for links and optional panel constraints.
+/// Afterwards only the solver decides when to reuse the probe IDs and
+/// when force storage can be retired in favour of the output frame.
+priv fn glove_pressure(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], ids: [u64], panels: [GlovePanel], limits: [GloveLimit], links: [u64],
+    mut sites: [ExactSite], mut buckets: [u32], mut cells: [ExactSite], mut heads: [u32],
+    mut picked: [u64], mut pressure: [GloveForce], mut field: [Position],
+    mut shifted: [Position], mut step: GloveStep,
+) -> u32 {
+    if step.kind > 3 || step.gate > GLOVE_ACTIVE || step.stage >= GLOVE_DONE { return 0 }
+    let initial = step.stage == GLOVE_GRID
+    if initial {
+        if step.round != 0 || step.pass != 0 || field.len() != 0 || panels.len() != 0 ||
+            limits.len() != 0 || links.len() != 0 { return 0 }
+    } else if step.gate != GLOVE_ACTIVE || step.used == 0 || step.used > 200000 ||
+        field.len() != step.used || sites.len() != step.used || ids.len() != step.selected ||
+        ids.len() == 0 || ids.len() > base.len() || cells.len() != 0 || heads.len() != 0 ||
+        picked.len() != 0 { return 0 }
+    if step.stage == GLOVE_PROJECT {
+        let expected = if step.round == 0 { base.len() } else { ids.len() }
+        if step.first != expected || pressure.len() > ids.len() || shifted.len() != 0 { return 0 }
+        let status = glove_projection(panels, pressure, limits, links, mut step, mut field)
+        if status == 0 { return 0 }
+        if status != 2 {
+            step.stage = if status == 1 { GLOVE_SHIFT } else { GLOVE_RESAMPLE }
+            step.first = 0
+        }
+        return 1
+    }
+    let shift = step.stage == GLOVE_SHIFT
+    let rounds = projection_rule(step.kind, step.round).rounds
+    if step.pass != 0 || (shift && step.round != rounds) ||
+        (step.stage == GLOVE_RESAMPLE && (step.round == 0 || step.round >= rounds)) { return 0 }
+    let n = if shift { 0u64 } else { ids.len() }
+    let status = glove_samples(skin, faces, flags, order, nodes, base, ids[..n], field,
+        mut sites, mut buckets, mut cells, mut heads, mut picked, mut pressure, mut shifted, mut step)
+    let count = if shift || initial { base.len() } else { n }
+    if status == 1 && step.first == count {
+        step.stage = if shift { GLOVE_DONE } else { GLOVE_PROJECT }
+    }
+    status
+}
+
+// The local bound applies even to zero-weight corners.
+@inline(always)
+priv fn glove_cell_limit(
+    rest: Position, current: Position, slope: f64, ids: [u64; 8], mut limits: [GloveLimit],
+) -> bool {
+    let d = panel_norm(sub3(current, rest))
+    if !d.is_finite() || !slope.is_finite() || slope < 0.0 { return false }
+    let room = (0.012 - d).max(0.0)
+    for id in ids {
+        if id >= limits.len() { return false }
+        limits[id].radius = limits[id].radius.min(room)
+        limits[id].gradient = limits[id].gradient.min(slope)
+    }
+    true
+}
+
+/// Probe the centroid and edge midpoints. A fingertip can pierce a
+/// broad panel without any of its three vertices touching the body.
+/// Only the deepest contact contributes, and ties keep the earlier probe.
+/// A zero vector indicates that the panel is already clear.
+priv fn glove_panel(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    vertices: [Position; 3], mut panel: GlovePanel,
+) -> Option<Position> {
+    let a = vertices[0]
+    let b = vertices[1]
+    let c = vertices[2]
+    let longest = panel_sq(sub3(a, b)).max(panel_sq(sub3(a, c))).max(panel_sq(sub3(b, c)))
+    if longest < 0.003 * 0.003 { return .Some(panel_zero()) }
+    let bary = [
+        head_splat(1.0 / 3.0), point3(0.5, 0.5, 0.0), point3(0.5, 0.0, 0.5), point3(0.0, 0.5, 0.5),
+    ]
+    let deepest = 0.0f64
+    let winner = panel_zero()
+    for w in bary {
+        let p = glove_mix(vertices, w)
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return .None }
+        let .Some(gap) = opening_gap(hit, p) else { continue }
+        if gap < deepest {
+            deepest = gap
+            winner = w
+            panel.normal = hit.normal
+        }
+    }
+    panel.target = 0.0015 - deepest
+    .Some(winner)
+}
+
+@derive(Copy)
+priv struct GloveBudget {
+    priv stage: u32
+    priv capacity: u16 = 0
+    priv gate: u8 = 0
+    priv next: u64
+    priv initial: GloveLimit
+}
+
+priv fn glove_panels(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    current: [Position], cloth: [Triangle], crossed: [u32],
+    mut sites: [ExactSite], mut buckets: [u32], mut panels: [GlovePanel], mut pass: GloveBudget,
+) -> u64 {
+    let used = sites.len()
+    let last = [std.u64.MAX; 3]
+    let ids = [0u64; 8]
+    let stride = if crossed.len() == 0 { 1u64 } else { 1 + (crossed.len() - 1) / 8192 }
+    let n = if crossed.len() == 0 { 0u64 } else { 1 + (crossed.len() - 1) / stride }
+    if pass.next > n { return 0 }
+    let end = std.num.min(n, pass.next + 256)
+    if panels.len() < end - pass.next { return 0 }
+    let written = 0u64
+    for i in pass.next..end {
+        let face = crossed[i * stride].to_u64()
+        let .Some(tri) = load_triangle(current, cloth, face) else { return 0 }
+        let .Some(w) = glove_panel(skin, faces, flags, order, nodes, tri,
+            mut panels[written]) else { return 0 }
+        if w == panel_zero() { continue }
+        let scale = [w.x, w.y, w.z]
+        for j in 0..3u64 {
+            let .Some(f) = contour_fraction(tri[j], 0.006, mut sites, mut buckets,
+                mut last, mut ids, mut used) else { return std.u64.MAX }
+            for k in 0..8u64 {
+                panels[written].weights[8 * j + k] = LatticeNode {
+                    id: ids[k], weight: layer_weight(f, k) * scale[j],
+                }
+            }
+        }
+        written += 1
+    }
+    pass.next = end
+    // Reserve only the final partial page, including for strided input.
+    pass.capacity = std.num.min(256u64, n - end).to_u16()
+    if written != 0 && pass.gate == 0 { pass.gate = GLOVE_ACTIVE }
+    if end == n {
+        let rule = projection_rule(3, 0)
+        pass.initial = GloveLimit { radius: rule.radius, gradient: rule.gradient }
+        pass.stage = 1
+        pass.next = 0
+    }
+    written + 1
+}
+
+/// Prepare the final projection on the original probe grid. Resolve only
+/// active panels. A full site slice makes every lookup read-only in effect.
+/// Return 1 + the panel count, MAX for a missing grid key, zero on failure.
+priv fn glove_limits(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    seated: [Position], current: [Position], cloth: [Triangle], crossed: [u32],
+    mut sites: [ExactSite], mut buckets: [u32], mut panels: [GlovePanel],
+    mut slopes: [f64], mut limits: [GloveLimit], mut pass: GloveBudget,
+) -> u64 {
+    let used = sites.len()
+    if used > 200000 || !grid_capacity(buckets.len()) || pass.gate > GLOVE_ACTIVE { return 0 }
+    if pass.stage == 0 {
+        if slopes.len() != 0 || limits.len() != 0 { return 0 }
+        return glove_panels(skin, faces, flags, order, nodes, current, cloth, crossed,
+            mut sites, mut buckets, mut panels, mut pass)
+    }
+    if seated.len() != current.len() || slopes.len() != current.len() || panels.len() != 0 { return 0 }
+    if pass.stage == 1 {
+        if pass.next > cloth.len() || limits.len() != 0 { return 0 }
+        let end = pass.next + std.num.min(4096u64, cloth.len() - pass.next)
+        if glove_slopes(seated, current, cloth[pass.next..end], mut slopes) != 1 { return 0 }
+        pass.next = end
+        if end == cloth.len() {
+            pass.stage = 2
+            pass.next = 0
+        }
+        return 1
+    }
+    if pass.stage != 2 || pass.next > current.len() || limits.len() != used { return 0 }
+    let last = [std.u64.MAX; 3]
+    let ids = [0u64; 8]
+    let end = pass.next + std.num.min(1024u64, current.len() - pass.next)
+    for i in pass.next..end {
+        if contour_fraction(current[i], 0.006, mut sites, mut buckets,
+            mut last, mut ids, mut used) is .None { return std.u64.MAX }
+        if !glove_cell_limit(seated[i], current[i], slopes[i], ids, mut limits) { return 0 }
+    }
+    pass.next = end
+    if end == current.len() { pass.stage = 3 }
+    1
+}
+
+@derive(Copy)
+priv struct ReleasePass {
+    priv stage: u64
+    priv next: u64
+    priv changed: u64
+    priv gain: f64
+}
+
+/// Clamp absolute motion, correct ordered faces up to four times, then
+/// apply the accepted gain to seam parents before their duplicates.
+priv fn glove_rebalance(
+    seated: [Position], current: [Position], faces: [Triangle], seams: [u64],
+    mut trial: [Position], mut pass: ReleasePass,
+) -> u32 {
+    let n = current.len()
+    if seated.len() != n || trial.len() != n || seams.len() != n || pass.stage > 5 ||
+        pass.changed > 1 || !(pass.gain >= 0.0 && pass.gain <= 1.0) { return 0 }
+    let count = if pass.stage == 0 || pass.stage == 5 { n } else { faces.len() }
+    if pass.next > count { return 0 }
+    let end = std.num.min(pass.next + 4096, count)
+    if pass.stage == 0 {
+        for i in pass.next..end {
+            trial[i] = add3(seated[i], glove_clamp(sub3(trial[i], seated[i]), 0.012))
+            if !finite3(trial[i]) { return 0 }
+        }
+    } else if pass.stage == 5 {
+        for i in pass.next..end {
+            let j = seams[i]
+            if j > i || seams[j] != j { return 0 }
+            trial[i] = if i == j { panel_mix(current[i], trial[i], pass.gain) } else { trial[j] }
+            if !finite3(trial[i]) { return 0 }
+        }
+    } else {
+        let status = glove_release(seated, current, faces[pass.next..end], seams,
+            (pass.stage - 1).to_u32(), mut trial, mut pass.gain)
+        if status == 0 { return 0 }
+        if status == 2 { pass.changed = 1 }
+    }
+    pass.next = end
+    if end == count {
+        pass.next = 0
+        if pass.stage == 5 { pass.stage = 6; return 1 }
+        if pass.stage != 0 && (pass.changed == 0 || pass.stage == 4) {
+            pass.stage = 5
+        } else {
+            pass.stage += 1
+            pass.gain = 1.0
+            pass.changed = 0
+        }
+    }
+    2
+}
+
+// The caller owns only the two output buffers. Preserve the active operation
+// in case a failed allocation or another native trap interrupts the fit.
+@repr(C) @derive(Copy)
+pub struct GloveTrial {
+    pub kind: u32
+    pub clear: u8
+    pub issue: u8 = 0
+    pub selected: u64 = 0
+}
+
+priv const PROBE_CANCEL: u8 = 1
+priv const PROBE_CONTOUR: u8 = 2
+priv const PROBE_PANEL: u8 = 3
+priv const PROBE_COUNT: u8 = 4
+priv const PROBE_SLOPE: u8 = 5
+priv const PROBE_LIMIT: u8 = 6
+priv const PROBE_SAMPLE: u8 = 7
+priv const PROBE_SHIFT: u8 = 8
+priv const PROBE_PROJECT: u8 = 9
+
+priv struct GloveWork {
+    priv step: GloveStep
+    priv ready: bool
+    priv sites: Vec<ExactSite>
+    priv buckets: Vec<u32>
+    priv pressure: Vec<GloveForce>
+    priv scratch: Vec<GloveForce>
+}
+
+priv fn glove_work(n: u64, kind: u32, clear: u8) -> GloveWork {
+    let count = 16u64
+    while count < std.num.min(n, 65536u64) * 4 { count *= 2 }
+    let blank = GloveForce {
+        weights: [LatticeNode { id: 0, weight: 0.0 }; 8], normal: panel_zero(), target: 0.0,
+    }
+    GloveWork {
+        step: GloveStep { kind, gate: clear }, ready: false, sites: [], buckets: Vec.filled<u32>(count, 0),
+        pressure: [], scratch: Vec.filled(std.num.min(n,512u64), blank),
+    }
+}
+
+// One reusable scratch page. A duplicate on the final page must not grow
+// the list of forces or retain another 512 rows for the following round.
+priv fn keep_forces(mut work: GloveWork, count: u64) -> bool {
+    let n = work.step.written
+    if n > count || n > work.scratch.len() { return false }
+    work.pressure.reserve(n)
+    for i in 0..n {
+        work.pressure.push(GloveForce {
+            weights: work.scratch[i].weights, normal: work.scratch[i].normal, target: work.scratch[i].target,
+        })
+    }
+    true
+}
+
+priv fn glove_sites(mut sites: Vec<ExactSite>, n: u64) -> bool {
+    if n > 0xffffffff { return false }
+    if n > sites.len() {
+        sites.reserve(n - sites.len())
+        while sites.len() < n { sites.push(ExactSite { key: [0; 3], child: [0; 2] }) }
+    }
+    true
+}
+
+// The temporary fine-cell index dies before panel fitting. Keep the
+// coarser displacement lattice immutable once the initial pass ends.
+priv fn collect_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], mut samples: [u64], mut work: GloveWork, cancelled: u8 -> bool,
+) -> u8 {
+    if work.ready || samples.len() > base.len() || work.step.stage != GLOVE_GRID || work.step.first != 0 ||
+        work.step.selected != 0 || work.step.used != 0 || !work.sites.is_empty() ||
+        !work.pressure.is_empty() { return PROBE_SAMPLE }
+    let cells: Vec<ExactSite> = []
+    let heads = Vec.filled<u32>(work.buckets.len(), 0)
+    let picked = [0u64; 512]
+    let empty: [Position; 0] = []
+    let none: [Position; 0] = []
+    while work.step.first < base.len() {
+        if cancelled(PROBE_SAMPLE) { return PROBE_CANCEL }
+        let first = work.step.first
+        let n = std.num.min(512u64, base.len() - first)
+        let selected = work.step.selected
+        if selected > first || !glove_sites(mut work.sites, work.step.used + n * 8) ||
+            !glove_sites(mut cells, selected + n) { return PROBE_SAMPLE }
+        let code = glove_pressure(skin, faces, flags, order, nodes, base, [], [], [], [],
+            mut work.sites[..work.step.used + n * 8], mut work.buckets, mut cells[..selected + n],
+            mut heads, mut picked[..n], mut work.scratch, mut empty, mut none, mut work.step)
+        if code == 2 { return 0 }
+        if code == 3 { return PROBE_CONTOUR }
+        if code != 1 || work.step.first != first + n || work.step.selected < selected + work.step.written ||
+            work.step.selected > selected + n { return PROBE_SAMPLE }
+        // A size query needs the complete gate and all the same validations
+        // but no retained forces or output rows.
+        if samples.len() != 0 {
+            if work.step.selected > samples.len() || !keep_forces(mut work, n) { return PROBE_SAMPLE }
+            let _ = std.slice.copy_from(mut samples[selected..work.step.selected], picked[..work.step.selected - selected])
+        }
+    }
+    if !base.is_empty() && work.step.stage != GLOVE_PROJECT { return PROBE_SAMPLE }
+    work.sites.truncate(work.step.used)
+    work.ready = true
+    0
+}
+
+priv fn glove_constraints(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    seated: [Position], base: [Position], cloth: [Triangle], crossed: [u32],
+    mut work: GloveWork, mut panels: Vec<GlovePanel>, mut limits: Vec<GloveLimit>,
+    mut trial: GloveTrial, cancelled: u8 -> bool,
+) -> u8 {
+    if !work.ready || work.step.kind != 3 || work.step.first != base.len() ||
+        (!base.is_empty() && work.step.stage != GLOVE_PROJECT) { return PROBE_SAMPLE }
+    let pass = GloveBudget { stage: 0, next: 0, gate: work.step.gate,
+        capacity: std.num.min(256u64, crossed.len()).to_u16(), initial: GloveLimit { radius: 0.0, gradient: 0.0 } }
+    let slopes: Vec<f64> = []
+    trial.issue = PROBE_PANEL
+    while pass.stage < 3 {
+        let stage = pass.stage
+        let next = pass.next
+        let count = if stage == 0 { crossed.len() } else if stage == 1 { cloth.len() } else { base.len() }
+        if count > 0 && cancelled(trial.issue) { return PROBE_CANCEL }
+        let start = panels.len()
+        let capacity = pass.capacity.to_u64()
+        if capacity > 256 { return PROBE_PANEL }
+        if capacity != 0 {
+            panels.reserve(capacity)
+            for _ in 0..capacity {
+                panels.push(GlovePanel {
+                    weights: [LatticeNode { id: 0, weight: 0.0 }; 24], normal: panel_zero(), target: 0.0,
+                })
+            }
+        }
+        let result = glove_limits(skin, faces, flags, order, nodes, seated, base, cloth, crossed,
+            mut work.sites, mut work.buckets, mut panels[start..], mut slopes, mut limits, mut pass)
+        if result == std.u64.MAX { return PROBE_CONTOUR }
+        if result == 0 || result > capacity + 1 { return trial.issue }
+        panels.truncate(start + result - 1)
+        if pass.stage == stage {
+            if pass.next <= next || pass.next > count { return trial.issue }
+            continue
+        }
+        if pass.stage != stage + 1 { return trial.issue }
+        if stage == 0 {
+            if seated.len() != base.len() { return PROBE_COUNT }
+            trial.issue = PROBE_SLOPE
+            slopes = Vec.filled(base.len(), pass.initial.gradient)
+        } else if stage == 1 {
+            trial.issue = PROBE_LIMIT
+            limits = Vec.filled(work.sites.len(), pass.initial)
+        }
+    }
+    work.step.gate = pass.gate
+    0
+}
+
+priv fn link_glove(
+    sites: [ExactSite], buckets: [u32], mut links: Vec<u64>, cancelled: u8 -> bool,
+) -> u8 {
+    let first = 0u64
+    while first < sites.len() {
+        if cancelled(PROBE_CONTOUR) { return PROBE_CANCEL }
+        let n = std.num.min(1024u64, sites.len() - first)
+        let start = links.len()
+        links.reserve(n * 6)
+        for _ in 0..n * 6 { links.push(0) }
+        let count = contour_pairs(sites, buckets, first, n, mut links[start..])
+        if count == 0 || count > n * 3 + 1 { return PROBE_CONTOUR }
+        links.truncate(start + (count - 1) * 2)
+        first += n
+    }
+    0
+}
+
+// After the initial samples, only a fully built field can be resumed.
+// A failed trial is never published. Retire both force buffers before
+// applying the final displacement to the output.
+priv fn settle_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], ids: [u64], panels: [GlovePanel], limits: [GloveLimit], links: [u64],
+    mut work: GloveWork, mut field: [Position], mut shifted: [Position],
+    mut trial: GloveTrial, cancelled: u8 -> bool,
+) -> u8 {
+    let cells: [ExactSite; 0] = []
+    let heads: [u32; 0] = []
+    let empty: [u64; 0] = []
+    let ready = work.ready
+    work.ready = false
+    if !ready || field.len() != work.sites.len() {
+        return if work.step.stage == GLOVE_SHIFT { PROBE_SHIFT } else { PROBE_SAMPLE }
+    }
+    if work.step.stage == GLOVE_DONE || shifted.len() != base.len() { return PROBE_SHIFT }
+    while work.step.stage != GLOVE_DONE {
+        let stage = work.step.stage
+        let first = work.step.first
+        let pass = work.step.pass
+        let round = work.step.round
+        let project = stage == GLOVE_PROJECT
+        let shift = stage == GLOVE_SHIFT
+        if stage == GLOVE_GRID || stage > GLOVE_SHIFT { return PROBE_SAMPLE }
+        if stage == GLOVE_RESAMPLE && first == 0 { work.pressure.clear() }
+        if shift && first == 0 {
+            work.pressure = []
+            work.scratch = []
+        }
+        trial.issue = if project { PROBE_PROJECT } else if shift { PROBE_SHIFT } else { PROBE_SAMPLE }
+        if cancelled(trial.issue) { return PROBE_CANCEL }
+        let len = if shift { shifted.len() } else { 0 }
+        let code = if project {
+            glove_pressure(skin, faces, flags, order, nodes, base, ids, panels, limits, links,
+                mut work.sites, mut work.buckets, mut cells, mut heads, mut empty, mut work.pressure,
+                mut field, mut shifted[..0], mut work.step)
+        } else {
+            glove_pressure(skin, faces, flags, order, nodes, base, ids, panels, limits, links,
+                mut work.sites, mut work.buckets, mut cells, mut heads, mut empty, mut work.scratch,
+                mut field, mut shifted[..len], mut work.step)
+        }
+        if code == 3 && !shift { return PROBE_CONTOUR }
+        if code != 1 { return trial.issue }
+        if project {
+            if work.step.round == round && work.step.stage == stage && work.step.pass <= pass { return PROBE_PROJECT }
+        } else {
+            let count = if shift { base.len() } else { ids.len() }
+            if first >= count { return trial.issue }
+            let n = std.num.min(512u64, count - first)
+            if work.step.first != first + n || work.step.written > n { return trial.issue }
+            if shift {
+                if work.step.written != 0 { return PROBE_SHIFT }
+            } else if !keep_forces(mut work, n) { return PROBE_SAMPLE }
+        }
+    }
+    if work.step.first == base.len() { 0 } else { PROBE_SHIFT }
+}
+
+priv fn solve_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], seated: [Position], cloth: [Triangle], crossed: [u32],
+    mut samples: [u64], mut shifted: [Position], mut trial: GloveTrial, cancelled: u8 -> bool,
+) -> u8 {
+    trial.selected = 0
+    trial.issue = PROBE_SAMPLE
+    let measure = base.len() > 0 && shifted.len() == 0 && samples.len() == 0
+    if trial.kind > 3 || trial.clear > 1 || (!measure && shifted.len() != base.len()) ||
+        (!measure && base.len() > 0 && samples.len() == 0) ||
+        (trial.kind != 3 && (seated.len() != 0 || cloth.len() != 0 || crossed.len() != 0)) { return PROBE_SAMPLE }
+    let work = glove_work(base.len(), trial.kind, trial.clear)
+    let grid = collect_glove(skin, faces, flags, order, nodes, base, mut samples, mut work, cancelled)
+    if grid != 0 { return grid }
+    if !work.ready { return 0 }
+    let panels: Vec<GlovePanel> = []
+    let limits: Vec<GloveLimit> = []
+    if trial.kind == 3 {
+        let issue = glove_constraints(skin, faces, flags, order, nodes, seated, base, cloth, crossed,
+            mut work, mut panels, mut limits, mut trial, cancelled)
+        if issue != 0 { return issue }
+    }
+    if work.step.gate != GLOVE_ACTIVE { return 0 }
+    if measure {
+        trial.selected = work.step.selected
+        return 0
+    }
+    trial.issue = PROBE_CONTOUR
+    let links: Vec<u64> = []
+    let issue = link_glove(work.sites, work.buckets, mut links, cancelled)
+    if cancelled(PROBE_CONTOUR) { return PROBE_CANCEL }
+    if issue != 0 { return issue }
+    trial.issue = PROBE_PROJECT
+    let field = Vec.filled(work.sites.len(), panel_zero())
+    let result = settle_glove(skin, faces, flags, order, nodes, base, samples[..work.step.selected],
+        panels, limits, links, mut work, mut field, mut shifted, mut trial, cancelled)
+    if result == 0 { trial.selected = work.step.selected }
+    result
+}
+
+/// With both output slices empty, a nonempty input can request a size
+/// check first. Only an active field returns 2, along with the exact ID
+/// count. A subsequent fit borrows the same immutable input from scratch.
+@export("ad_glove_project")
+pub fn project_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], seated: [Position], cloth: [Triangle], crossed: [u32], stop: StopToken,
+    mut samples: [u64], mut shifted: [Position], mut trial: GloveTrial,
+) -> u32 needs { Cancellation } {
+    let issue = solve_glove(skin, faces, flags, order, nodes, base, seated, cloth, crossed,
+        mut samples, mut shifted, mut trial) { _ => stopped(stop) }
+    trial.issue = issue
+    if issue != 0 { return 0 }
+    if trial.selected != 0 && shifted.len() == 0 { 2 } else { 1 }
+}
+
+@export("ad_glove_samples")
+pub fn measure_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], ids: [u64], stop: StopToken, mut read: GloveRead,
+) -> u32 needs { Cancellation } {
+    let explicit = read.rule == 0 || read.rule >= 4
+    let count = if explicit { ids.len() } else { base.len() }
+    loop {
+        if count != 0 && stopped(stop) { return 3 }
+        let first = read.first
+        let status = glove_depth(skin, faces, flags, order, nodes, base, ids, mut read)
+        if status != 3 { return status }
+        if read.first <= first || read.first >= count { return 0 }
+    }
+}
+
+@export("ad_glove_release")
+pub fn release_glove(
+    seated: [Position], current: [Position], faces: [Triangle], seams: [u64],
+    mut trial: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let pass = ReleasePass { stage: 0, next: 0, changed: 0, gain: 1.0 }
+    loop {
+        // A cancelled proposal still gets the absolute bound. The first
+        // cancellation point in the original limiter was face zero.
+        if pass.stage != 0 && faces.len() != 0 && stopped(stop) { return 3 }
+        let stage = pass.stage
+        let next = pass.next
+        let code = glove_rebalance(seated, current, faces, seams, mut trial, mut pass)
+        if code == 1 && pass.stage == 6 { return 1 }
+        if code != 2 || pass.stage > 5 || pass.stage < stage ||
+            (pass.stage == stage && pass.next <= next) { return 0 }
+    }
+}

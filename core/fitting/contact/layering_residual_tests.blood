@@ -1,0 +1,284 @@
+namespace ad_core
+
+test "layer residual projects transverse contacts in order and ignores coplanar sheets" {
+    let o = point3(0.0, 0.0, 0.0)
+    let up = point3(0.0, 0.0, 1.0)
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let lower = [point3(-1.0, -1.0, 0.0), point3(1.0, -1.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let upper = [point3(0.0, 0.0, -0.004), point3(0.2, 0.0, 0.003), point3(0.0, 0.2, 0.003)]
+    let push = [o; 3]
+    assert project_sheet(lower, tri, 0, up, lower, tri, [0], mut push)
+    assert push[0] == o && push[1] == o && push[2] == o
+    assert project_sheet(upper, tri, 0, up, lower, tri, [0,0], mut push)
+    assert (push[0].z - 0.0055).abs() < 1e-14 && push[1] == o && push[2] == o
+    assert project_sheet(upper, tri, 0, scale3(up, -1.0), lower, tri, [0], mut push)
+    for i in 0..3u64 { assert (push[i].z + upper[i].z + 0.0015).abs() < 1e-14 }
+    assert !project_sheet(upper, tri, 0, up, lower, [], [0], mut push)
+    assert !project_sheet(upper, tri, 0, up, lower, tri, [0], mut push[..2])
+}
+
+test "layer projection respects the shared budget and the surface orientation" {
+    let o = point3(0.0, 0.0, 0.0)
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let lower = [point3(-1.0, -1.0, 0.0), point3(1.0, -1.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let upper = [point3(0.0, 0.0, -0.004), point3(0.2, 0.0, 0.003), point3(0.0, 0.2, 0.003)]
+    let nodes = [BvhNode { low: lower[0], high: point3(1.0,1.0,0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let push = [o; 3]
+    let task = LayerProjection { next: 0, pending: 0, budget: 1, pass: 6, marked: 0, row: 2 }
+    let stack = [0u64; 64]
+    let tags = [0u8; 3]
+    let lowest = [0u64; 3]
+    assert layer_project(upper, tri, [0,0], lower, tri, [0], nodes,
+        lower, tri, [0], [0], nodes, [], mut task, mut stack, mut push, mut tags, [0,2], mut lowest, []) == 1
+    assert (push[0].z - 0.0055).abs() < 1e-14 && push[1] == o && push[2] == o
+    assert task.next == 1 && task.budget == 0 && task.pending == 0
+    task.budget = 1
+    assert layer_project(upper, tri, [0,0], lower, tri, [0], nodes,
+        lower, tri, [8], [0], nodes, [], mut task, mut stack, mut push, mut tags, [0,2], mut lowest, []) == 1
+    for i in 0..3u64 { assert (push[i].z + upper[i].z + 0.0015).abs() < 1e-14 }
+    assert task.next == 2 && task.budget == 0
+    task.next = 0
+    task.marked = 0
+    task.budget = 1
+    assert layer_project(upper, tri, [1], lower, tri, [0], nodes,
+        lower, tri, [0], [0], nodes, [], mut task, mut stack, mut push, mut tags, [0,1], mut lowest, []) == 0
+}
+
+test "layer residual caps movement and preserves the collar outside the knot and blade" (seed: u64) {
+    let power = (seed % 129).to_f64() / 128.0
+    let neck = point3(0.0, 0.0, 0.0)
+    let collar = point3(0.05, 0.0, 0.0)
+    let blade = point3(0.05, -0.1, 0.0)
+    let knot = point3(0.0, 0.0, 0.07)
+    let before = [collar, blade, knot]
+    let motion = point3(0.0, 0.0, 0.036)
+    let next = [add3(collar, motion), add3(blade, motion), add3(knot, motion)]
+    assert layer_limit(before, neck, 2, 1.0, mut next) == 1
+    assert next[0] == collar && next[1] == add3(blade, motion) && next[2] == add3(knot, motion)
+    next[0] = add3(collar, motion)
+    assert layer_limit(before, neck, 1, power, mut next) == 1
+    assert next[0] == collar && (next[1].z - 0.018 * power).abs() < 1e-14
+    assert (next[2].z - knot.z - 0.018 * power).abs() < 1e-14
+    next[0] = add3(collar, motion)
+    assert layer_limit(before, neck, 0, power, mut next) == 1
+    assert (next[0].z - 0.018 * power).abs() < 1e-14
+    assert layer_limit(before, neck, 3, power, mut next) == 0
+    assert layer_limit(before, neck, 2, power, mut next[..2]) == 0
+    assert layer_limit(before, neck, 0, std.f64.INFINITY, mut next) == 0
+}
+
+test "layer residual rejects a flipped or stretched stitch at its shared seam parent" {
+    let a = point3(-0.15, -0.15, 0.0)
+    let b = point3(0.15, -0.15, 0.0)
+    let c = point3(0.0, 0.15, 0.0)
+    let original = [a, b, c, c]
+    let face = [Triangle { a: 0, b: 1, c: 3, slot: 0 }]
+    let seam: [u64; 4] = [0, 1, 2, 2]
+    let rejected = [0u8; 4]
+    assert layer_protect(face, original, original, seam, mut rejected) == 1
+    for y in [-0.20f64, 0.90] {
+        let q = point3(0.0, y, 0.0)
+        assert layer_protect(face, original, [a, b, c, q], seam, mut rejected) == 2
+        assert rejected[0] == 1 && rejected[1] == 1 && rejected[2] == 1 && rejected[3] == 0
+    }
+    assert layer_protect(face, original, [a, b, c, a], [0, 1, 2, 4], mut rejected) == 0
+    assert layer_protect(face, original, original, seam[..3], mut rejected) == 0
+}
+
+test "a reversed or stretched face rejects the local correction and its UV twin" {
+    let a = point3(-0.15, -0.15, 0.0)
+    let b = point3(0.15, -0.15, 0.0)
+    let c = point3(0.0, 0.15, 0.0)
+    let original = [a, b, c, c]
+    let face = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let seam: [u64; 4] = [0, 1, 2, 2]
+    for y in [-0.20f64, 0.90] {
+        let q = point3(0.0, y, 0.0)
+        let next = [a, b, q, q]
+        let rejected = [0u8; 4]
+        let task = LayerShape { next: 0, stage: 1, retries: 0, unsafe_face: 0 }
+        for expected in [2u32, 2, 1] {
+            assert layer_shape(original, face, seam, a, 0, 1.0, [], [], mut next, mut rejected, mut task) == expected
+        }
+        assert next == original && task.retries == 1
+    }
+}
+
+test "residual motion resumes at stitch 1024 and restores the entire panel on the last retry" {
+    let o = point3(0.0, 0.0, 0.0)
+    let points = [o; 1025]
+    let next = [point3(0.1, 0.0, 0.0); 1025]
+    let seam = [0u64; 1025]
+    let flags = [7u8; 1025]
+    let task = LayerShape { next: 0, stage: 0, retries: 0, unsafe_face: 0 }
+    assert layer_shape(points, [], seam, o, 0, 0.5, [], [], mut next, mut flags, mut task) == 2
+    assert task.next == 1024 && flags[1024] == 7 && flags[1023] == 0 && next[1024].x == 0.1
+    assert layer_shape(points, [], seam, o, 0, 0.5, [], [], mut next, mut flags, mut task) == 2
+    assert (next[1024].x - 0.009).abs() < 1e-14 && flags[1024] == 0
+    task.stage = 2
+    task.retries = 5
+    assert layer_shape(points, [], seam, o, 0, 0.5, [], [], mut next, mut flags, mut task) == 2
+    assert layer_shape(points, [], seam, o, 0, 0.5, [], [], mut next, mut flags, mut task) == 1
+    assert next[0] == o && next[1024] == o
+    assert layer_shape(points, [], seam, o, 0, 0.5, [], [], mut next, mut flags, mut task) == 0
+}
+
+test "candidate selection preserves every cleared obstacle and restarts only a changed pose" {
+    let point = [point3(0.0, 0.0, 0.0)]
+    let moved = [point3(0.0, 0.0, 0.0001)]
+    let lowest = [0u64; 3]
+    assert layer_candidate(0, [4,2,0], mut lowest, point, []) == 3
+    assert lowest[..].eq([4,2,0])
+    // Fewer crossings overall would still reopen the previously clear seam.
+    assert layer_candidate(1, [1,1,1], mut lowest, moved, point) == 1
+    assert layer_candidate(2, [4,2,0], mut lowest, moved, point) == 1
+    assert layer_candidate(6, [1,1,1], mut lowest, moved, point) == 6
+    assert layer_candidate(6, [4,2,0], mut lowest, point, point) == 1
+    assert lowest[..].eq([4,2,0])
+    assert layer_candidate(6, [2,2,0], mut lowest, moved, point) == 3
+    assert lowest[..].eq([2,2,0])
+    assert layer_candidate(12, [2,2,0], mut lowest, moved, point) == 5
+    assert layer_candidate(12, [2,0,0], mut lowest, moved, point) == 4
+    assert layer_candidate(13, [1,0,0], mut lowest, moved, point) == 0
+    assert layer_candidate(8, [2], mut lowest[..1], moved, point) == 5
+    assert layer_candidate(8, [1], mut lowest[..1], moved, point) == 4
+    assert layer_candidate(9, [1], mut lowest[..1], moved, point) == 0
+    assert layer_candidate(1, [0], mut lowest[..1], moved, point) == 4
+    assert layer_candidate(1, [0], mut lowest[..1], moved, []) == 0
+}
+
+test "layer masks resume after 2048 crossings and merge the wearer's skin with other sheets" {
+    let upper = [point3(0.0, 0.0, 0.0); 4]
+    let faces = [tri(0,1,2), tri(1,2,3)]
+    let tags = [0u8; 4]
+    let impulses = [panel_zero(); 4]
+    let task = LayerProjection { next: 0, pending: 0, budget: 0, pass: 0, marked: 0 }
+    let lowest = [0u64; 2]
+    let stack = [0u64; 64]
+    let many = Vec.filled(2049, 0u32)
+    assert layer_project(upper, faces, many, [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049], mut lowest, []) == 2
+    assert task.marked == 2048 && tags[..].eq([1,1,1,0])
+    assert layer_project(upper, faces, [], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049,0], mut lowest, []) == 0
+    assert layer_project(upper, faces, many[..2048], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2048], mut lowest, []) == 0
+    assert layer_project(upper, faces, many, [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049], mut lowest, []) == 1
+    assert task.marked == 2049 && lowest[..].eq([0,0])
+    assert task.pass == 0 && task.row == 1 && task.budget == 100000
+    assert layer_project(upper, faces, [1], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049,1], mut lowest, []) == 3
+    assert tags[..].eq([1,3,3,2]) && lowest[..].eq([2049,1])
+    assert task.pass == 1 && task.row == 0
+    task.pass = 6
+    task.row = 2
+    task.budget = 0
+    task.marked = 0
+    assert layer_project(upper, faces, [1], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049,1], mut lowest, upper) == 1
+    assert task.pass == 7 && task.row == 0
+    task.marked = 0
+    task.row = 2
+    assert layer_project(upper, faces, [2], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [2049,1], mut lowest, upper) == 0
+    assert layer_project(upper, faces, [1], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags[..3], [2049,1], mut lowest, upper) == 0
+}
+
+test "a tuck keeps prior crossings, restores only new faces and rejects the fourth failed scan" {
+    let a = panel_zero()
+    let b = head_axis(0)
+    let original = [a;6]
+    let next = [b;6]
+    let faces = [tri(0,1,2),tri(2,3,4),tri(3,4,5)]
+    let flags: [u8;0] = []
+    let task = LayerShape { next: 0, stage: 0, retries: 0, unsafe_face: 0 }
+    assert layer_shape(original,faces,[],a,3,0.0,[0,2],[0,1],mut next,mut flags,mut task) == 3
+    assert next == [b,b,a,a,a,b]
+    task = LayerShape { next: 0, stage: 0, retries: 1, unsafe_face: 0 }
+    assert layer_shape(original,faces,[],a,3,0.0,[0,2],[2],mut next,mut flags,mut task) == 1
+    assert next == [b,b,a,a,a,b]
+    task = LayerShape { next: 0, stage: 0, retries: 3, unsafe_face: 0 }
+    assert layer_shape(original,faces,[],a,3,0.0,[0,2],[1,2],mut next,mut flags,mut task) == 4
+    task = LayerShape { next: 0, stage: 0, retries: 4, unsafe_face: 0 }
+    assert layer_shape(original,faces,[],a,3,0.0,[],[],mut next,mut flags,mut task) == 0
+}
+
+test "tuck review resumes both sorted scans and rejects malformed geometry" {
+    let a = panel_zero()
+    let b = head_axis(0)
+    let original = [a;3]
+    let next = [b;3]
+    let faces = [tri(0,1,2);1025]
+    let flags: [u8;0] = []
+    let ids = [0u32;1025]
+    for i in 0..1025u64 { ids[i] = i.to_u32() }
+    let blank = LayerShape { next: 0, stage: 0, retries: 0, unsafe_face: 0 }
+    let task = blank
+    assert layer_shape(original,faces,[],a,3,0.0,ids[..1024],ids,mut next,mut flags,mut task) == 2
+    assert task.next == 1024 && task.stage == 1024 && next == [b;3]
+    assert layer_shape(original,faces,[],a,3,0.0,ids[..1024],ids,mut next,mut flags,mut task) == 3
+    assert next == original
+    task = blank
+    assert layer_shape(original,faces,[],a,3,0.0,[1,1],[1],mut next,mut flags,mut task) == 0
+    task = blank
+    assert layer_shape(original,faces,[],a,3,0.0,[],[1,0],mut next,mut flags,mut task) == 0
+    task = blank
+    assert layer_shape(original,faces,[],a,3,0.0,[],[1025],mut next,mut flags,mut task) == 0
+    task = blank
+    assert layer_shape(original,[tri(0,1,3)],[],a,3,0.0,[],[0],mut next,mut flags,mut task) == 0
+}
+
+test "an empty projection may skip only clear surfaces and ends the trial exactly once" {
+    let points = [panel_zero()]
+    let task = LayerProjection { next: 0, pending: 0, budget: 0, pass: 0, marked: 0 }
+    let lowest = [0u64; 3]
+    let stack = [0u64; 64]
+    let impulses = [panel_zero()]
+    let tags = [0u8; 1]
+    assert layer_project(points, [], [], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [0,1,0], mut lowest, []) == 0
+    assert layer_project(points, [], [], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [0,0,0], mut lowest, []) == 4
+    assert task.pass > 12
+    assert layer_project(points, [], [], [], [], [], [], [], [], [], [], [], [],
+        mut task, mut stack, mut impulses, mut tags, [0,0,0], mut lowest, []) == 0
+}
+
+test "a tuck cannot rewind, skip a scan or retry after the last pass" {
+    let first = LayerShape { next: 0, stage: 0, retries: 3, unsafe_face: 0 }
+    let task = LayerShape { next: 1, stage: 1, retries: 3, unsafe_face: 1 }
+    assert valid_tuck(2, 3, first, task, 2, 1)
+    let later = task
+    later.next = 0
+    later.stage = 2
+    for status in 1..5u32 {
+        assert !valid_tuck(status, 3, task, task, 2, 1)
+        assert !valid_tuck(status, 3, later, task, 2, 1)
+    }
+    let prior = task
+    task.stage = 2
+    assert !valid_tuck(3, 3, prior, task, 2, 1)
+    assert valid_tuck(4, 3, prior, task, 2, 1)
+    assert !valid_tuck(4, 2, prior, task, 2, 1)
+    assert !valid_tuck(1, 3, prior, task, 2, 1)
+    task.unsafe_face = 0
+    assert valid_tuck(1, 3, prior, task, 2, 1)
+}
+
+test "layer correction spans complete pages and stops between pages" {
+    let origin = panel_zero()
+    let points = Vec.filled(1025, origin)
+    let next = Vec.filled(1025, head_axis(0))
+    let seam = Vec.filled(1025, 0u64)
+    let flags = Vec.filled(1025, 1u8)
+    assert review_layer(points, [], seam, origin, 0, 0.5, [], [], mut next, mut flags,
+        0, { start => start == 1024 }) == 0
+    assert next[1024] == head_axis(0) && flags[1024] == 1
+    assert review_layer(points, [], seam, origin, 0, 0.5, [], [], mut next, mut flags,
+        0, { _ => false }) == 1
+    assert (next[1024].x - 0.009).abs() < 1e-14 && flags[1024] == 0
+    assert review_layer(points, [], seam, origin, 0, 0.5, [], [], mut next, mut flags,
+        1, { _ => false }) == 0
+}

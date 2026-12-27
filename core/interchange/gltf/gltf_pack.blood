@@ -1,0 +1,92 @@
+namespace ad_core
+
+/// Write an unsigned SCALAR accessor directly into the working copy.
+/// A repair preserves the source ordering of referenced vertices. A cut
+/// or a simplified primitive follows first use in the new triangle list.
+/// Return the shared attribute row count, or zero on malformed geometry.
+@export("ad_gltf_indices")
+pub fn gltf_indices(
+    ids: [u32], source: u32, mut remap: [u32], mut used: [u32], mut bytes: [u8],
+) -> u64 {
+    let n = remap.len()
+    if n == 0 || n > GLTF_MAX_INDICES / 3 || source > 1 || ids.len() % 3 != 0 ||
+        ids.len() > GLTF_MAX_INDICES || bytes.len() != ids.len() * 4 ||
+        used.len() != std.num.min(n, ids.len()) { return 0 }
+    let count = 0u64
+    let absent = 0xffffffffu32
+    for i in 0..n { remap[i] = absent }
+    if source == 1 {
+        for id in ids {
+            let i = id.to_u64()
+            if i >= n { return 0 }
+            remap[i] = 0
+        }
+        for i in 0..n {
+            if remap[i] == absent { continue }
+            remap[i] = count.to_u32()
+            used[count] = i.to_u32()
+            count += 1
+        }
+    }
+    for k in 0..ids.len() {
+        let i = ids[k].to_u64()
+        if i >= n { return 0 }
+        if remap[i] == absent {
+            remap[i] = count.to_u32()
+            used[count] = ids[k]
+            count += 1
+        }
+        std.bytes.store_u32_le_slice(mut bytes, k * 4, remap[i])
+    }
+    count
+}
+
+/// Gather every attribute with the same vertex permutation. Collect
+/// position bounds in this pass, retaining the last zero's sign on ties.
+@export("ad_gltf_attribute")
+pub fn gltf_attribute(
+    data: [f32], width: u32, used: [u32], mut bounds: [f32], mut bytes: [u8],
+) -> u32 {
+    let w = width.to_u64()
+    let positions = bounds.len() != 0
+    if w < 2 || w > 4 || data.len() % w != 0 || data.len() / w > GLTF_MAX_INDICES / 3 ||
+        used.len() == 0 || used.len() > data.len() / w || bytes.len() != used.len() * w * 4 ||
+        (positions && (bounds.len() != 6 || w != 3)) { return 0 }
+    if positions { return gather_attribute(data, 3, used, mut bounds, mut bytes, true) }
+    if w == 2 { return gather_attribute(data, 2, used, mut bounds, mut bytes, false) }
+    if w == 3 { return gather_attribute(data, 3, used, mut bounds, mut bytes, false) }
+    gather_attribute(data, 4, used, mut bounds, mut bytes, false)
+}
+
+// Resolve width and the optional position bounds once per accessor.
+// Batch scattered reads before checking float values. The stack buffer
+// holds 64 rows of up to four components.
+@inline(always)
+priv fn gather_attribute(
+    data: [f32], w: u64, used: [u32], mut bounds: [f32], mut bytes: [u8], positions: bool,
+) -> u32 {
+    let block = [0.0f32; 256]
+    let base = 0u64
+    while base < used.len() {
+        let count = std.num.min(used.len() - base, 64u64)
+        for j in 0..count {
+            let start = used[base + j].to_u64() * w
+            if start + w > data.len() { return 0 }
+            for k in 0..w { block[j * w + k] = data[start + k] }
+        }
+        for j in 0..count {
+            let i = base + j
+            for k in 0..w {
+                let value = block[j * w + k]
+                if !value.is_finite() { return 0 }
+                if positions {
+                    if i == 0 || value <= bounds[k] { bounds[k] = value }
+                    if i == 0 || value >= bounds[k + 3] { bounds[k + 3] = value }
+                }
+                std.bytes.store_u32_le_slice(mut bytes, (i * w + k) * 4, value.to_bits())
+            }
+        }
+        base += count
+    }
+    1
+}

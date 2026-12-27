@@ -1,0 +1,274 @@
+namespace ad_core
+
+priv fn pattern_test_arm() -> PatternArm {
+    let o = point3(0.0, 0.0, 0.0)
+    PatternArm {
+        shoulder: o, direction: o, length: 0.0, root: o, span: o,
+        rotation: PatternBasis { x: o, y: o, z: o }, curve: o, tip: 0.0, horizontal: 0,
+    }
+}
+
+test "a low wide neckline needs a short panel and set-back sleeves" {
+    let points: Vec<Position> = []
+    for x in [-0.12f64, 0.12] {
+        for z in [-0.3f64, 0.3] {
+            for y in [-0.52f64, -0.05] { points.push(point3(x, y, z)) }
+        }
+    }
+    let .Some(drop) = neckline_drop(points, -0.16, 0.6, 0.7) else { assert false; return }
+    assert drop == 0.05
+    assert neckline_drop(points, 0.0, 0.6, 0.7) is .None
+    assert neckline_drop(points, -0.16, 0.6, 1.3) is .None
+    assert neckline_drop(points[0..4], -0.16, 0.6, 0.7) is .None
+    points.push(point3(0.0, 0.06, 0.11))
+    assert neckline_drop(points, -0.16, 0.6, 0.7) is .None
+}
+
+test "broad shoulders do not drag a short sleeved hem below the hip" {
+    assert (limit_hem(0.368, 0.205, 0.90, 2.35, 0.68) * 2.35 - 0.68).abs() < 1e-10
+    assert limit_hem(0.368, 0.165, 0.90, 2.35, 0.68) == 0.368
+    assert limit_hem(0.368, 0.205, 0.0, 2.35, 0.68) == 0.368
+    assert limit_hem(0.368, 0.205, 0.90, 1.3, 0.68) == 0.368
+    let scale = limit_hem(0.368, 0.19, 0.90, 2.35, 0.68)
+    assert scale >= 0.29 && scale < 0.368
+}
+
+test "shirt shoulder cap uses total order, trims a high seam and excludes the outer edge" {
+    let points = [point3(0.36, -0.15, 0.0); 102]
+    points[99].y = -0.0
+    points[100].y = 0.0
+    points[101] = point3(-0.47, 0.90, 0.0)
+    let lo = point3(-1.0, -1.35, -0.10)
+    let hi = point3(1.0, 0.90, 0.10)
+    let .Some(cap) = shirt_origin(points, lo, hi, 1.0) else { assert false; return }
+    assert cap.y.to_bits() == 0x8000000000000000u64
+    assert shirt_origin(points[..7], lo, hi, 1.0) is .None
+    assert shirt_origin(points[..8], lo, hi, 1.0) is .Some(_)
+}
+
+test "shirt grade and hood determine whether cancellation precedes a missing rig" {
+    let page = PatternPage {}
+    let source = ShirtSource {
+        lo: point3(-1.0, -1.2, 0.0), hi: point3(1.0, 0.0, 0.52),
+        high: 0.852, low: 0.44, cuff: 0.58, slope: 0.0, grade: 0, low_neck: 1,
+    }
+    let points = [point3(0.4, 0.0, 0.0); 8]
+    let fit = ShirtFit {
+        pivot: panel_zero(), scale: 0.0, pull: 0.0, extend: 0.0, hem: 0.0, bottom: 0.0, height: 0.0,
+    }
+    let arms = [pattern_test_arm(), pattern_test_arm()]
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 2
+    source.grade = 1
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 3
+    source.hi.z = 0.70
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 2
+    source.grade = 2
+    source.hi.y = 0.42
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 3
+    source.hi.y = 0.421
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 2
+    source.grade = 3
+    assert shirt_plan(source, mut points, [], [], mut arms, mut fit, mut page) == 0
+}
+
+test "both cuffs share their local seam motion and require two valid arm chains" {
+    let page = PatternPage {}
+    let o = point3(0.0, 0.0, 0.0)
+    let root = point3(0.15, 1.40, 0.0)
+    let elbow = point3(0.37, 1.12, -0.03)
+    let hand = point3(0.50, 0.95, 0.01)
+    let joints = [root, elbow, hand, root, elbow, hand]
+    let source = ShirtSource {
+        lo: point3(-1.0, -1.4, -0.225), hi: point3(1.0, 0.0, 0.225),
+        high: 0.852, low: 0.44, cuff: 0.58, slope: 0.0, grade: 0, low_neck: 1,
+    }
+    let fit = ShirtFit {
+        pivot: o, scale: 0.0, pull: 0.0, extend: 0.0, hem: 0.0, bottom: 0.0, height: 0.0,
+    }
+    let body = [o, point3(0.0, 1.75, 0.0)]
+    let arms = [pattern_test_arm(), pattern_test_arm()]
+    let points = [
+        point3(-0.38, -0.18, 0.0), point3(-0.69, -0.18, 0.02), point3(-1.0, -0.18, 0.0),
+        point3(0.38, -0.18, 0.0), point3(0.69, -0.18, 0.02), point3(1.0, -0.18, 0.0),
+        point3(1.0, -0.18, 0.0),
+        point3(-0.38, 0.0, 0.0), point3(0.38, 0.0, 0.0),
+        point3(-0.38, 0.0, 0.0), point3(0.38, 0.0, 0.0),
+        point3(-0.38, 0.0, 0.0), point3(0.38, 0.0, 0.0),
+        point3(0.0, -1.4, -0.225), point3(0.0, -1.4, 0.225),
+    ]
+    assert shirt_plan(source, mut points, body, joints[..5], mut arms, mut fit, mut page) == 0
+    assert shirt_plan(source, mut points[..3], body, joints, mut arms, mut fit, mut page) == 2
+    assert shirt_plan(source, mut points, body, joints, mut arms, mut fit, mut page) == 4
+    assert fit.pull == 0.21
+    assert page.next == 0 && page.end == points.len()
+    assert shirt_plan(source, mut points, body, joints, mut arms, mut fit, mut page) == 1
+    assert page.next == points.len()
+    assert shirt_plan(source, mut points, body, joints, mut arms, mut fit, mut page) == 0
+    assert points[5] == points[6]
+    assert points[5] == mirrored(points[2])
+    assert points[5].y < elbow.y
+}
+
+test "an outfit without both arms follows the torso and protects detached gloves" {
+    let o = point3(0.0, 0.0, 0.0)
+    let source = CostumeSource {
+        scale: 1.0, high: 0.80, ground: 0.0, height: 1.75, cuff: 0.58, head: 0, brim: 0,
+        narrow: 0, grounded: 1, off_center: 0,
+    }
+    let fit = CostumeFit { shoulder: o, pivot: o, collar: 0.0, pair: 0, hanging: 0, panels: 0 }
+    let arms = [pattern_test_arm(), pattern_test_arm()]
+    let offsets = [o; 13]
+    let points = [point3(-0.02, -0.71, 0.0), point3(0.35, -0.21, 0.08)]
+    assert costume_plan(source, points, [], [], mut arms, mut offsets, mut fit) == 1
+    assert fit.pair == 0 && fit.panels == 0
+    let glove = point3(0.5, 0.9, 0.12)
+    let hands = [
+        CostumeHand { origin: o, rotation: PatternBasis { x: o, y: o, z: o }, target: o },
+        CostumeHand { origin: points[1], rotation: PatternBasis { x: o, y: o, z: o }, target: glove },
+    ]
+    assert costume_map(source, fit, arms, offsets, hands, [1], mut points) == 0
+    assert costume_map(source, fit, arms, offsets, hands, [], mut points) == 1
+    assert points[1] == glove
+    assert (points[0].y - 0.69).abs() < 1e-12
+}
+
+@tag("native")
+test "connectivity keeps a skirt fold beside a hanging cuff away from the hand" {
+    let page = PatternPage {}
+    let o = point3(0.0, 0.0, 0.0)
+    let root = point3(0.15, 1.4, 0.0)
+    let elbow = point3(0.37, 1.12, -0.03)
+    let wrist = point3(0.50, 0.95, 0.01)
+    let joints = [root, elbow, wrist, root, elbow, wrist]
+    let fit = DrapedFit { pivot: o, floor: 0.0, scale: 0.0 }
+    let arms = [pattern_test_arm(), pattern_test_arm()]
+    let lower = [o; 16]
+    let local = [o; 8]
+    let labels = [0u64, 1, 0, 1, 4, 0, 1, 4]
+    let cuff = point3(0.15, -0.46, 0.0)
+    let raw = [point3(-0.15, -0.27, 0.0), point3(0.15, -0.27, 0.0),
+        point3(-0.15, -0.46, 0.0), cuff, cuff, point3(-0.15, -0.20, 0.045),
+        point3(0.15, -0.20, 0.045), point3(0.15, -0.98, 0.0)]
+    assert draped_plan(raw, mut labels[..7], [], joints, 0.1, 0.0, 1.75,
+        mut local, mut arms, mut lower, mut fit, mut page) == 0
+    assert draped_plan(raw, mut labels, [], joints, 0.1, 0.0, 1.75,
+        mut local, mut arms, mut lower, mut fit, mut page) == 4
+    assert std.slice.eq(labels, [1u64, 1, 1, 1, 0, 1, 1, 0])
+    assert page.next == 0 && page.end == 8
+    assert draped_plan(raw, mut labels, [], joints, 0.1, 0.0, 1.75,
+        mut local, mut arms, mut lower, mut fit, mut page) == 1
+    assert page.next == 8
+    assert pattern_norm(sub3(local[3], wrist)) < 1e-12
+    assert local[4].x < 0.25
+}
+
+test "draped folds at the same width as the cuffs stay below the waist" {
+    let points: Vec<Position> = []
+    let faces: Vec<Triangle> = []
+    for sign in [-1.0f64, 1.0] {
+        for hem in [-0.46f64, -0.98] {
+            let index = points.len()
+            let offset = if hem < -0.5 { 0.01f64 } else { 0.0 }
+            for y in [-0.20f64, -0.29, hem] {
+                points.push(point3(0.132 * sign, y, -0.032 + offset))
+                points.push(point3(0.185 * sign, y, 0.038 + offset))
+            }
+            for i in index..index + 4 {
+                let a = i.to_u32()
+                faces.push(Triangle { a, b: a + 1, c: a + 2, slot: 0 })
+            }
+        }
+    }
+    for count in [16u64, 8] {
+        let labels = [0u64; 24]
+        for i in 0..24u64 { labels[i] = i }
+        assert contour_panels(points, faces[..count], 0.195, 1, mut labels) == 1
+        let status = draped_panels(points, mut labels)
+        if count == 16 {
+            assert status == 1
+            for i in 0..24u64 { assert (labels[i] != 0) == (i % 12 < 6) }
+        } else { assert status == 2 }
+    }
+}
+
+test "draped sleeve membership includes all seam copies and rejects stale labels" {
+    let points = [
+        point3(-0.13, -0.195, -0.019), point3(-0.13, -0.27, 0.020),
+        point3(0.13, -0.195, -0.019), point3(0.13, -0.27, 0.020),
+        point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0),
+    ]
+    let labels = [0u64, 0, 2, 2, 0, 5]
+    assert draped_panels(points, mut labels) == 1
+    assert std.slice.eq(labels, [1u64, 1, 1, 1, 1, 0])
+    labels = [0u64, 0, 2, 2, 0, 5]
+    points[5].x = 0.176
+    assert draped_panels(points, mut labels) == 2
+    labels = [0u64, 0, 2, 2, 0, 6]
+    assert draped_panels(points, mut labels) == 0
+}
+
+test "costume registration borrows a complete mask or rejects the page" {
+    let o = panel_zero()
+    let source = CostumeSource {
+        scale: 1.0, high: 0.80, ground: 0.0, height: 1.75, cuff: 0.58, head: 0, brim: 0,
+        narrow: 0, grounded: 1, off_center: 0,
+    }
+    let state = CostumeState {
+        fit: CostumeFit { shoulder: o, pivot: o, collar: 0.0, pair: 0, hanging: 0, panels: 0 },
+        offsets: [o;13], arms: [pattern_test_arm(),pattern_test_arm()],
+    }
+    let points = Vec.filled<Position>(1025,o)
+    let fixed = Vec.filled<u8>(1025,1)
+    assert costume_fit(source,[],[],[],[],mut points,mut state) == 4
+    assert state.next == 1 && points[0] == o
+    assert costume_fit(source,[],[],[],fixed,mut points,mut state) == 0
+    state.fit.panels = 1
+    assert costume_fit(source,[],[],[],fixed[..1024],mut points,mut state) == 0
+    assert costume_fit(source,[],[],[],fixed,mut points,mut state) == 4
+    assert state.next == 1025 && points[1023] != o && points[1024] == o
+    assert costume_fit(source,[],[],[],fixed,mut points,mut state) == 2
+    assert state.next == 1026 && points[1023] == points[1024]
+    assert costume_fit(source,[],[],[],fixed,mut points,mut state) == 0
+}
+
+test "costume rows retain both overlapping samples and the strict edges" {
+    for centre in 0..13u64 {
+        let t = 0.52 + centre.to_f64() * 0.04
+        for delta in [-0.025000000000001f64, -0.025, -0.024999999999999, -0.02, 0.0,
+                      0.02, 0.024999999999999, 0.025, 0.025000000000001] {
+            let p = point3(-0.15, -t + delta, 0.05)
+            let rows = [empty_band(); 13]
+            costume_rows(p, mut rows)
+            for i in 0..13u64 {
+                let d = 0.52 + i.to_f64() * 0.04
+                if (p.y + d).abs() < 0.025 {
+                    assert rows[i].lo == mirrored(p) && rows[i].hi == mirrored(p)
+                } else {
+                    assert rows[i].lo.x > rows[i].hi.x
+                }
+            }
+        }
+    }
+}
+
+test "sleeve projection rejects gaps and cannot replay a final page" {
+    let count = 2049u64
+    let width = 1024u64
+    let page = PatternPage {}
+    assert pattern_window(page, count, width)
+    assert pattern_progress(mut page, count, width, 1) == 4
+    assert page.next == 0 && page.end == 1024
+    assert pattern_progress(mut page, count, width, 0) == 0
+    assert page.next == 0 && page.end == 1024
+    assert !pattern_window(PatternPage { next: 1, end: 1025 }, count, width)
+    assert !pattern_window(PatternPage { next: 1024, end: 2047 }, count, width)
+    assert !pattern_window(PatternPage { next: 2048, end: 2050 }, count, width)
+    assert !pattern_window(PatternPage { next: std.u64.MAX, end: 0 }, count, width)
+    assert pattern_progress(mut page, count, width, 1) == 4
+    assert page.next == 1024 && page.end == 2048
+    assert pattern_progress(mut page, count, width, 1) == 4
+    assert page.next == 2048 && page.end == count
+    assert pattern_window(page, count, width)
+    assert pattern_progress(mut page, count, width, 1) == 1
+    assert page.next == count && !pattern_window(page, count, width)
+}

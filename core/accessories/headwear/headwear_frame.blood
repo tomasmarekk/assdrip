@@ -1,0 +1,233 @@
+namespace ad_core
+
+@repr(C)
+pub struct HeadFrame {
+    pub turn: [Position; 3]
+    pub bridge: Position
+    pub scale: f64
+    pub width: f64 = 0.0
+    pub depth: f64 = 0.0
+    pub dest: Position = Position { x: 0.0, y: 0.0, z: 0.0 }
+    pub pivot: Position = Position { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+priv fn head_columns(basis: HeadBasis) -> [Position; 3] {
+    transpose_joint([cross3(basis.y, basis.z), basis.y, basis.z])
+}
+
+priv fn head_mean(points: [Position]) -> Position {
+    let sum = panel_zero()
+    for p in points { sum = add3(sum, p) }
+    divide3(sum, points.len().to_f64())
+}
+
+priv fn head_middle(values: [f64]) -> f64 {
+    ordered_sample(values, values.len() / 2)
+}
+
+// Select a zero-based rank under f64 total order, including signed zeros.
+// One byte at a time keeps the work linear for dense scans.
+priv fn ordered_sample(values: [f64], rank: u64) -> f64 {
+    let sign = 0x8000000000000000u64
+    let mask: u64 = 0
+    let prefix: u64 = 0
+    let index = rank
+    for byte in 0..8u64 {
+        let bins = [0u64; 256]
+        let shift = 56 - byte * 8
+        for v in values {
+            let b = v.to_bits()
+            let key = if (b & sign) == 0 { b ^ sign } else { b ^ 0xffffffffffffffff }
+            if (key & mask) == prefix { bins[(key >> shift) & 255] += 1 }
+        }
+        let k: u64 = 0
+        while k < 255 && index >= bins[k] {
+            index -= bins[k]
+            k += 1
+        }
+        prefix |= k << shift
+        mask |= 255u64 << shift
+    }
+    std.f64.from_bits(if (prefix & sign) == 0 { prefix ^ 0xffffffffffffffff } else { prefix ^ sign })
+}
+
+priv fn head_closed(
+    points: [Position], sample: [Position], mid: Position, up: u32,
+    hole: HeadOpening, width: f64, depth: f64, mut frame: HeadFrame,
+) -> bool {
+    let i = (up + 1) % 3
+    let j = (up + 2) % 3
+    let avg = sub3(head_mean(sample), hole.center)
+    let (w, d) = if component3(avg, i).abs() > component3(avg, j).abs() { (j, i) } else { (i, j) }
+    let sign = component3(avg, d).signum()
+    let turn = HeadBasis { y: head_axis(up), z: scale3(head_axis(d), sign) }
+    let bridge = head_turn(turn, hole.center)
+    let span_w = component3(hole.span, w)
+    let span_d = component3(hole.span, d)
+    let scale = (width * 0.96 / span_w).max((depth + 0.006) / span_d)
+    if scale * span_w >= width * 1.35 { return false }
+    let sides: Vec<f64> = []
+    for p in points {
+        let q = sub3(p, hole.center)
+        if component3(q, d) * sign < -0.32 * span_d && (component3(q, w) / span_w).abs() < 0.62 {
+            sides.push(component3(p, up))
+        }
+    }
+    bridge.y = if sides.len() > 4 { head_middle(sides) } else { component3(mid, up) }
+    let upper: Vec<f64> = []
+    for p in sample { upper.push(component3(p, up)) }
+    let lens = head_middle(upper)
+    if (lens - bridge.y).abs() > span_w * 0.1 { bridge.y = 0.5 * (bridge.y + lens) }
+    bridge.z += span_d * 0.5
+    frame.turn = head_columns(turn)
+    frame.bridge = bridge
+    frame.scale = scale
+    true
+}
+
+// A display floor consists of two large triangles. Exclude them from the
+// size estimate only. They still participate in every crossing test.
+priv fn head_backdrop(
+    points: [Position], ids: [u32; 6], up: u32, extent: f64, width: f64, mut frame: HeadFrame,
+) -> bool {
+    let plane = component3(points[ids[0].to_u64()], up)
+    for id in ids {
+        if (component3(points[id.to_u64()], up) - plane).abs() > extent * 1e-5 { return false }
+    }
+    let a = head_splat(std.f64.INFINITY)
+    let b = head_splat(std.f64.NEG_INFINITY)
+    for k in 0..points.len() {
+        let floor = false
+        for id in ids { if k == id.to_u64() { floor = true } }
+        if !floor {
+            a = low3(a, points[k])
+            b = high3(b, points[k])
+        }
+    }
+    let size = sub3(b, a)
+    let i = (up + 1) % 3
+    let j = (up + 2) % 3
+    let (w, d) = if component3(size, i) < component3(size, j) { (i, j) } else { (j, i) }
+    let wide = component3(size, w)
+    if !finite3(size) || wide < 0.1 * extent || wide > 0.65 * extent { return false }
+    let mid = scale3(add3(a, b), 0.5)
+    let avg = sub3(head_mean(points), mid)
+    let turn = HeadBasis {
+        y: scale3(head_axis(up), -(plane - component3(mid, up)).signum()),
+        z: scale3(head_axis(d), -component3(avg, d).signum()),
+    }
+    let bridge = head_turn(turn, mid)
+    bridge.z += component3(size, d) * 0.22
+    bridge.y += component3(size, up) * 0.06
+    frame.turn = head_columns(turn)
+    frame.bridge = bridge
+    frame.scale = width / wide
+    true
+}
+
+priv fn head_lens(
+    points: [Position], turn: HeadBasis, flat: bool, extent: f64, width: f64,
+    mut frame: HeadFrame,
+) -> bool {
+    let (a, b) = head_bounds(points, turn)
+    let span = sub3(b, a)
+    if span.x < extent * 0.4 { return false }
+    let low = std.f64.INFINITY
+    let high = std.f64.NEG_INFINITY
+    for p in points {
+        let q = head_turn(turn, p)
+        if q.z < a.z + span.z * 0.18 {
+            low = low.min(q.y)
+            high = high.max(q.y)
+        }
+    }
+    // Sideways exports can have hooked temple tips pointing upward.
+    let flip = high > b.y - span.y * 0.18 && low > a.y + span.y * 0.22 &&
+        span.z > span.x * 0.65 && turn.y.z.abs() > 0.9
+    let basis = HeadBasis { y: scale3(turn.y, if flip { -1.0 } else { 1.0 }), z: turn.z }
+    let (lo, hi) = head_bounds(points, basis)
+    let bridge = scale3(add3(lo, hi), 0.5)
+    let front = hi.z
+    let bottom = std.f64.INFINITY
+    let top = std.f64.NEG_INFINITY
+    for p in points {
+        let q = head_turn(basis, p)
+        if (q.x - bridge.x).abs() < span.x * 0.16 && q.z > bridge.z {
+            front = front.min(q.z)
+        }
+        if q.z < bridge.z {
+            bottom = bottom.min(q.y)
+            top = top.max(q.y)
+        }
+    }
+    if flat && span.z > 1e-10 { bridge.y = (bottom + top) * 0.5 }
+    if span.z < span.x * 0.54 { front = (bridge.z - span.z * 0.20).min(front) }
+    bridge.z = front
+    frame.turn = head_columns(basis)
+    frame.bridge = bridge
+    frame.scale = width * 0.875 / span.x
+    true
+}
+
+/// Resolve the aperture, backdrop and broad planar lens in that order.
+/// Without those cues, use oblique symmetry or the principal bridge axis.
+priv fn head_frame(
+    points: [Position], faces: [Triangle], survey: HeadSurvey, mut frame: HeadFrame,
+) -> u32 needs { DressMath } {
+    let width = frame.width
+    let depth = frame.depth
+    let (low, high) = (survey.low, survey.high)
+    if !finite3(low) || !finite3(high) || !width.is_finite() || !depth.is_finite() ||
+        points.len() == 0 { return 0 }
+    let size = sub3(high, low)
+    let extent = head_extent(size)
+    if extent < 1e-8 || faces.len() == 0 { return 1 }
+    let mid = scale3(add3(low, high), 0.5)
+    let stride = (points.len() + 4095) / 4096
+    let sample: Vec<Position> = []
+    for k in 0..points.len() {
+        if !finite3(points[k]) { return 0 }
+        if k % stride == 0 { sample.push(points[k]) }
+    }
+    if survey.score > 0.0 {
+        let span = survey.span
+        if !finite3(survey.center) || !finite3(span) ||
+            span.x <= 0.0 || span.y <= 0.0 || span.z <= 0.0 { return 0 }
+        let hole = HeadOpening { center: survey.center, span, score: survey.score }
+        if head_closed(points, sample, mid, survey.up, hole, width, depth, mut frame) { return 2 }
+    }
+    let up = if size.x <= size.y && size.x <= size.z { 0u32 } else if size.y <= size.z { 1 } else { 2 }
+    let ids = [0u32; 6]
+    let count: u64 = 0
+    let normal = panel_zero()
+    let center = panel_zero()
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return 0 }
+        let n = face_cross(t[0], t[1], t[2])
+        if panel_sq(n) >= panel_sq(normal) {
+            normal = n
+            center = divide3(add3(add3(t[0], t[1]), t[2]), 3.0)
+        }
+        if points.len() >= 1024 && panel_norm(n) > extent * extent * 0.83 {
+            if count < 6 {
+                ids[count] = faces[i].a
+                ids[count + 1] = faces[i].b
+                ids[count + 2] = faces[i].c
+            }
+            count += 3
+        }
+    }
+    if count == 6 && head_backdrop(points, ids, up, extent, width, mut frame) { return 2 }
+    let n = layer_unit(normal)
+    let flat = n.y.abs() > 0.93 && size.x > size.z && size.y < size.z * 0.6
+    let turn = if panel_norm(normal) > extent * extent * 0.08 && n.y.abs() < 0.85 {
+        let z = scale3(n, dot3(n, sub3(center, mid)).signum())
+        HeadBasis { y: layer_unit(sub3(head_axis(1), scale3(z, z.y))), z }
+    } else if flat {
+        HeadBasis { y: head_axis(2), z: scale3(head_axis(1), -1.0) }
+    } else {
+        let (score, basis) = head_symmetric(sample, up)
+        if score > 0.48 { basis } else { head_principal(points, mid, size, false) }
+    }
+    if head_lens(points, turn, flat, extent, width, mut frame) { 2 } else { 1 }
+}

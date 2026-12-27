@@ -1,0 +1,62 @@
+namespace ad_core
+
+priv fn test_crown() -> CrownPlan {
+    let identity = [head_axis(0), head_axis(1), head_axis(2)]
+    CrownPlan {
+        turn: identity, center: panel_zero(), span: point3(0.20, 0.12, 0.20), top: 0.20,
+        height: 0.20, yaw: identity, goal: panel_zero(), scale: 0.0, extent: 0.0, trial: 0,
+    }
+}
+
+@tag("native")
+test "crown proposals use only the scalp and preserve trial order until exhaustion" {
+    let body = [point3(-0.098, 0.15, -0.098), point3(0.098, 0.2, 0.098), head_axis(0)]
+    let points = [point3(-0.11, 0.0, -0.11), point3(0.11, 0.0, 0.11), point3(0.0, 0.1, 0.0)]
+    let candidate = [panel_zero(); 3]
+    let plan = test_crown()
+    for i in 0..10 {
+        assert head_crown(body, points, mut plan, mut candidate) == 2
+        let up = [0.0f64, 0.0, 0.015, 0.06, 0.09, 0.13, 0.15, 0.08, 0.14, 0.20][i]
+        assert (candidate[0].y - (0.12 + up * 0.20)).abs() < 1e-14
+        assert plan.scale == 1.0 && plan.trial == i + 1
+    }
+    assert head_crown(body, points, mut plan, mut candidate) == 1
+    assert (candidate[1].x - 0.1485).abs() < 1e-14
+}
+
+@tag("native")
+test "low visor blocks a trial while malformed requests fail separately" {
+    let body = [point3(-0.098, 0.15, -0.098), point3(0.098, 0.2, 0.098)]
+    let points = [point3(-0.11, 0.0, -0.11), point3(0.11, 0.0, 0.11),
+        point3(0.0, 0.1, 0.0), point3(0.0, -0.08, 0.1)]
+    let candidate = [panel_zero(); 4]
+    let plan = test_crown()
+    assert head_crown(body, points, mut plan, mut candidate[..3]) == 0
+    assert plan.trial == 0
+    assert head_crown(body, points, mut plan, mut candidate) == 3
+    assert plan.trial == 1
+    plan.trial = 11
+    assert head_crown(body, points, mut plan, mut candidate) == 0
+}
+
+test "crown uses only the top of the head and rejects a missing scalp" {
+    let plan = test_crown()
+    let body = [point3(-0.25, 0.15, -0.25), point3(0.25, 0.2, 0.25), head_axis(0)]
+    let .Some(skull) = crown_scalp(body, mut plan) else { assert false; return }
+    assert skull.x == 0.5 && skull.z == 0.5
+    assert (plan.goal.y - 0.12).abs() < 1e-14
+    assert crown_scalp(body[2..], mut plan).is_none()
+}
+
+@tag("native")
+test "crown rejects impossible fits, exhausted searches and invalid heights" {
+    let body = [point3(-0.25, 0.15, -0.25), point3(0.25, 0.2, 0.25)]
+    let points = [panel_zero()]
+    let candidate = [panel_zero()]
+    let plan = test_crown()
+    assert head_crown(body, points, mut plan, mut candidate) == 1
+    plan.trial = 10
+    assert head_crown(body, points, mut plan, mut candidate) == 1
+    plan.height = 0.40
+    assert head_crown(body, points, mut plan, mut candidate) == 0
+}

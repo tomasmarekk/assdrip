@@ -1,0 +1,242 @@
+namespace ad_core
+
+// Exact UV seam identities. Preserve every bit except the sign of zero,
+// including subnormals and distinct NaN payloads in the inspection API.
+@inline(always)
+priv fn seam_bits(value: f64) -> u64 {
+    let bits = value.to_bits()
+    if bits == 0x8000000000000000 { 0 } else { bits }
+}
+
+@inline(always)
+priv fn seam_position(p: Position) -> [u64; 3] {
+    [seam_bits(p.x), seam_bits(p.y), seam_bits(p.z)]
+}
+
+// Choose a starting bucket only. A matching bucket never proves identity.
+// Mixing both halves matters for f32 positions expanded to f64 on import.
+@inline(always)
+priv fn seam_bucket(key: [u64; 3], side: u64) -> u64 {
+    let x = std.u64.wrapping_mul(key[0], 0x9e3779b97f4a7c15)
+    let y = std.u64.wrapping_mul(key[1], 0xc2b2ae3d27d4eb4f)
+    let z = std.u64.wrapping_mul(key[2], 0x165667b19e3779f9)
+    let v = std.u64.rotate_left(x, 21) ^ std.u64.rotate_left(y, 43) ^ z ^ side
+    let m = std.u64.wrapping_mul(v ^ (v >> 31), 0x9e3779b97f4a7c15)
+    m ^ (m >> 32)
+}
+
+/// Scatter the first source ID of each position. For a two-hand graph,
+/// chain each point to the previous copy on its own side instead. A first
+/// occurrence always points to itself. The caller supplies a zeroed table
+/// and processes consecutive batches. Entries store source IDs plus one.
+///
+/// Status 2 requests a new bounded tree pass for deliberately clustered
+/// input. Discard the partial links and start again at the first page.
+pub fn seam_index(
+    points: [Position], sides: [u8], first: u64, mut table: [u32], mut links: [u64],
+) -> u32 {
+    let n = points.len()
+    let chain = sides.len() != 0
+    if n > 0xffffffff || first > n || links.len() > n - first ||
+        (chain && sides.len() != n) || table.len() == 0 ||
+        (table.len() & (table.len() - 1)) != 0 { return 0 }
+    let mask = table.len() - 1
+    for j in 0..links.len() {
+        let i = first + j
+        let key = seam_position(points[i])
+        let side = if chain { sides[i].to_u64() } else { 0 }
+        if side > 1 { return 0 }
+        let slot = seam_bucket(key, side) & mask
+        let step = 0u64
+        loop {
+            let entry = table[slot].to_u64()
+            if entry == 0 {
+                table[slot] = (i + 1).to_u32()
+                links[j] = i
+                break
+            }
+            let old = entry - 1
+            if old >= i { return 0 }
+            if (!chain || sides[old] == sides[i]) && seam_position(points[old]) == key {
+                if chain { table[slot] = (i + 1).to_u32() }
+                links[j] = old
+                break
+            }
+            step += 1
+            if step >= 64 || step > mask { return 2 }
+            slot = (slot + step) & mask
+        }
+    }
+    1
+}
+
+// The failed probe table has room for two one-based child links per
+// source point. Start with empty roots and initialize children on insertion,
+// so a restart never reads an abandoned hash slot or clears the entire table.
+// Each hand has disjoint roots. As in exact_slot, a miss descends at most
+// 192 times, even when every key maps to the same bucket.
+priv fn seam_tree(
+    points: [Position], sides: [u8], first: u64, mut children: [u32],
+    mut links: [u64], mut roots: [u32],
+) -> u32 {
+    let n = points.len()
+    let chain = sides.len() != 0
+    if n > 0xffffffff || first > n || links.len() > n - first ||
+        (chain && sides.len() != n) || children.len() < 2 * n ||
+        roots.len() < 2 || (roots.len() & (roots.len() - 1)) != 0 { return 0 }
+    for j in 0..links.len() {
+        let i = first + j
+        let key = seam_position(points[i])
+        let side = if chain { sides[i].to_u64() } else { 0 }
+        if side > 1 { return 0 }
+        // Select roots from the upper half, independent of the exhausted low buckets.
+        let root = ((seam_bucket(key, 0) >> 32) & (roots.len() - 2)) | side
+        let entry = roots[root].to_u64()
+        let branch = NO_PARENT
+        for depth in 0..193u64 {
+            if entry == 0 {
+                links[j] = i
+                children[2*i] = 0
+                children[2*i+1] = 0
+                break
+            }
+            let old = entry - 1
+            if old >= i || (chain && sides[old] != sides[i]) { return 0 }
+            if seam_position(points[old]) == key {
+                links[j] = old
+                // The latest copy becomes the representative of its hand.
+                // Keep both subtrees reachable even across page boundaries.
+                if chain {
+                    children[2*i] = children[2*old]
+                    children[2*i+1] = children[2*old+1]
+                }
+                break
+            }
+            if depth == 192 { return 0 }
+            // Start at bit 32 so imported f32 values can diverge immediately.
+            branch = 2 * old + ((key[depth % 3] >> ((depth / 3 + 32) & 63)) & 1)
+            entry = children[branch].to_u64()
+        }
+        if chain || links[j] == i {
+            if branch == NO_PARENT { roots[root] = (i + 1).to_u32() }
+            else { children[branch] = (i + 1).to_u32() }
+        }
+    }
+    1
+}
+
+// Batches for interruptible tasks use the caller's table. A complete
+// editor request also builds the traversal groups, releasing the hash
+// table before the edge buckets. A pre-indexed request reuses an exact
+// position map supplied by the caller.
+/// Index one complete source in encounter order. Poll at the same boundaries
+/// on the initial pass and on a tree restart. The only possible suspension
+/// is a request for fresh, bounded tree roots after a probe budget overrun.
+@export("ad_seam_index")
+pub fn collect_seams(
+    points: [Position], sides: [u8], stop: StopToken, mut table: [u32], mut links: [u64],
+    faces: [Triangle], supplied: [u64], mut parents: [u64], mut roots: [u32],
+) -> u32 needs { Cancellation } {
+    if stopped(stop) { return 4 }
+    if table.len() == 0 {
+        return group_seams(points, sides, 0, mut table, mut links, faces, supplied, mut parents, mut roots)
+    }
+    let n = points.len()
+    if links.len() != n || n > 0xffffffff || (sides.len() != 0 && sides.len() != n) ||
+        faces.len() != 0 || supplied.len() != 0 || parents.len() != 0 { return 0 }
+    let first = 0u64
+    while first < n {
+        if first != 0 && stopped(stop) { return 4 }
+        let end = std.num.min(first + 1024, n)
+        let code = group_seams(points, sides, first, mut table, mut links[first..end],
+            faces, supplied, mut parents, mut roots)
+        if code != 1 { return code }
+        first = end
+    }
+    1
+}
+
+priv fn group_seams(
+    points: [Position], sides: [u8], first: u64, mut table: [u32], mut links: [u64],
+    faces: [Triangle], supplied: [u64], mut parents: [u64], mut roots: [u32],
+) -> u32 {
+    if table.len() != 0 {
+        if faces.len() != 0 || supplied.len() != 0 || parents.len() != 0 { return 0 }
+        if roots.len() != 0 {
+            return seam_tree(points, sides, first, mut table, mut links, mut roots)
+        }
+        return seam_index(points, sides, first, mut table, mut links)
+    }
+    if sides.len() != 0 || first != 0 || roots.len() != 0 { return 0 }
+    if points.len() == 0 && links.len() == 0 {
+        return brush_seams(faces, supplied, mut parents)
+    }
+    if supplied.len() != 0 { return 0 }
+    let empty: [u64; 0] = []
+    panel_index(points, faces, mut links, mut parents, mut empty, true)
+}
+
+priv fn panel_groups(
+    points: [Position], faces: [Triangle], mut links: [u64], mut parents: [u64],
+) -> u32 {
+    let empty: [u64; 0] = []
+    panel_seams(points, faces, mut links, mut parents, mut empty)
+}
+
+priv fn panel_seams(
+    points: [Position], faces: [Triangle], mut links: [u64], mut parents: [u64], mut scratch: [u64],
+) -> u32 {
+    panel_index(points, faces, mut links, mut parents, mut scratch, false)
+}
+
+priv fn panel_index(
+    points: [Position], faces: [Triangle], mut links: [u64], mut parents: [u64],
+    mut scratch: [u64], inspection: bool,
+) -> u32 {
+    let n = points.len()
+    if links.len() != n || parents.len() != n ||
+        n > 5_000_000 || faces.len() > 5_000_000 { return 0 }
+    let status = index_panel(points, mut links)
+    if status != 1 { return status }
+    // A continuous surface needs neither triangle buckets nor a second
+    // vertex map lookup. Identity still requires in-range face indices.
+    let split = for i in 0..n { if links[i] != i { break true } } else { false }
+    if !split {
+        for i in 0..n { parents[i] = i }
+        for f in faces {
+            if f.a.to_u64() >= n || f.b.to_u64() >= n || f.c.to_u64() >= n {
+                return if inspection { 3u32 } else { 0u32 }
+            }
+        }
+        return 1
+    }
+    seam_buckets(faces, links, mut parents, mut scratch, inspection)
+}
+
+priv fn index_panel(points: [Position], mut links: [u64]) -> u32 {
+    let count = 1u64
+    while count < 2 * points.len() { count *= 2 }
+    let slots = Vec.filled(count, 0u32)
+    let status = seam_index(points, [], 0, mut slots, mut links)
+    if status != 2 { return status }
+    // A whole panel can reuse the probe table as a permutation. Sort by
+    // exact bit pattern and source ID. This has a bounded O(n log n)
+    // worst case even for deliberately clustered or non-finite input.
+    ordered_seams(points, mut slots[..points.len()], mut links)
+    1
+}
+
+priv fn ordered_seams(points: [Position], mut order: [u32], mut links: [u64]) {
+    for i in 0..points.len() { order[i] = i.to_u32() }
+    std.slice.sort_unstable_by(mut order) { a, b =>
+        let l = seam_position(points[a.to_u64()])
+        let r = seam_position(points[b.to_u64()])
+        l[0].cmp(r[0]).then(l[1].cmp(r[1])).then(l[2].cmp(r[2])).then(a.cmp(b))
+    }
+    let first = 0u64
+    for j in 0..order.len() {
+        let i = order[j].to_u64()
+        if j == 0 || seam_position(points[i]) != seam_position(points[first]) { first = i }
+        links[i] = first
+    }
+}

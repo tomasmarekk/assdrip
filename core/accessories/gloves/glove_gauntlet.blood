@@ -1,0 +1,212 @@
+namespace ad_core
+
+@repr(C)
+pub struct GauntletPlan {
+    pub root: Position
+    pub hand: PatternBasis
+    pub length: f64
+    pub centre: Position
+    pub frame: PatternBasis
+    pub scale: f64
+    pub rotation: [f64; 4]
+    pub tips: Position
+    pub arch: f64
+    pub active: u64
+    pub mid: Position
+    pub size: Position
+    pub stage: u64 = 0
+    pub next: u64 = 0
+}
+
+priv fn gauntlet_rim(p: Position) -> bool { (p.y - 0.94).abs() < 0.035 }
+
+priv fn gauntlet_local(g: GauntletPlan, p: Position) -> Position {
+    let v = sub3(p, g.root)
+    divide3(point3(dot3(g.hand.x, v), dot3(g.hand.y, v), dot3(g.hand.z, v)), g.length)
+}
+
+priv fn gauntlet_pose(g: GauntletPlan, p: Position) -> Position {
+    scale3(pattern_rotate(g.frame, sub3(p, g.centre)), g.scale)
+}
+
+priv fn gauntlet_world(g: GauntletPlan, p: Position) -> Position {
+    add3(g.root, scale3(pattern_rotate(g.hand, p), g.length))
+}
+
+// A wide spike on the forearm can invert the bounding-box estimate. Require
+// an open rim and identify the transverse axis from the offset thumb.
+priv fn gauntlet_profile(points: [Position], mut g: GauntletPlan) -> Option<Position> needs { DressMath } {
+    let rim = empty_band()
+    let row = empty_band()
+    let thumb = empty_band()
+    let count: u64 = 0
+    for p in points {
+        if gauntlet_rim(p) { include_point(mut rim, p); count += 1 }
+        if p.y < 0.145 { include_point(mut row, p) }
+        if p.y >= 0.15 && p.y < 0.30 { include_point(mut thumb, p) }
+    }
+    if count < 12 { return .None }
+    let .Some(centre) = band_center(rim) else { return .None }
+    let .Some(fingers) = band_center(row) else { return .None }
+    let .Some(base) = band_center(thumb) else { return .None }
+    let size = sub3(row.hi, row.lo)
+    let width = size.x.max(size.z)
+    if width < 0.18 || width >= 0.35 || size.x.min(size.z) > width * 0.68 { return .None }
+    let across = if size.x > size.z { head_axis(0) } else { head_axis(2) }
+    let offset = dot3(sub3(base, fingers), across)
+    if !offset.is_finite() || offset.abs() < 0.026 { return .None }
+    let scale = (0.72 / width).clamp(2.65, 3.10)
+
+    // The lower eighth must lie in both half-open radius ranges. Counting
+    // values below each bound gives the same answer as selecting the order
+    // statistic, with constant memory even for a densely scanned rim.
+    let occupied = [false; 12]
+    let sectors: u64 = 0
+    let small: u64 = 0
+    let below: u64 = 0
+    for p in points {
+        if !gauntlet_rim(p) { continue }
+        let x = p.x - centre.x
+        let z = p.z - centre.z
+        let radius = (x * x + z * z).sqrt()
+        if radius < 0.065 || radius * scale < 0.18 { small += 1 }
+        if radius < 0.19 && radius * scale < 0.43 { below += 1 }
+        let angle = DressMath.atan2(z, x) / DRESS_TAU * 12.0
+        let index = (angle.floor() + 12.0).to_u64() % 12
+        if !occupied[index] { occupied[index] = true; sectors += 1 }
+    }
+    if sectors < 10 || small > count / 8 || below <= count / 8 { return .None }
+    let x = scale3(across, offset.signum())
+    let y = head_axis(1)
+    let axes = foot_transpose([x, y, cross3(x, y)])
+    g.frame = PatternBasis { x: axes[0], y: axes[1], z: axes[2] }
+    g.scale = scale
+    g.centre = point3(centre.x, 1.235 / scale, centre.z)
+    .Some(fingers)
+}
+
+// A profile can be recognizable but already seated correctly. Keep it
+// distinct from an absent profile to reject two possible orientations.
+priv fn gauntlet_match(
+    points: [Position], current: [Position], joints: [Position], mut g: GauntletPlan,
+) -> u32 needs { DressMath } {
+    if points.len() != current.len() || joints.len() != 10 || !g.length.is_finite() ||
+        g.length <= 0.0 || !finite3(g.root) || !finite3(g.hand.x) || !finite3(g.hand.y) ||
+        !finite3(g.hand.z) { return 0 }
+    for p in joints { if !finite3(p) { return 0 } }
+    g.active = 0
+    let shape = gauntlet_profile(points, mut g)
+    let .Some(tip) = shape else { return 1 }
+    let .Some(arm) = unit3(gauntlet_local(g, joints[0])) else { return 2 }
+    if arm.y < 0.87 { return 2 }
+    let band = empty_band()
+    for i in 0..points.len() {
+        if gauntlet_rim(points[i]) {
+            if !finite3(current[i]) { return 0 }
+            include_point(mut band, gauntlet_local(g, current[i]))
+        }
+    }
+    let .Some(cuff) = band_center(band) else { return 0 }
+    if dot3(cuff, arm) > -0.5 { return 2 }
+    g.rotation = ensemble_arc(head_axis(1), arm)
+    g.arch = gauntlet_local(g, joints[1]).z.clamp(-0.12, 0.12) * 0.25
+    let goal = panel_zero()
+    for i in 0..4u64 {
+        let a = gauntlet_local(g, joints[2 + 2 * i])
+        let b = gauntlet_local(g, joints[3 + 2 * i])
+        let direction = unit3(sub3(b, a)).unwrap_or(panel_zero())
+        goal = add3(goal, add3(b, scale3(direction, 0.13)))
+    }
+    let delta = sub3(scale3(goal, 0.25), gauntlet_pose(g, tip))
+    g.tips = point3(delta.x.clamp(-0.18, 0.18), 0.0, delta.z.clamp(-0.18, 0.18))
+    g.active = 1
+    2
+}
+
+priv fn gauntlet_apply(g: GauntletPlan, mut rigid: [Position], mut seated: [Position]) -> bool {
+    if g.active != 1 || rigid.len() != seated.len() { return false }
+    for i in 0..rigid.len() {
+        let q = gauntlet_pose(g, rigid[i])
+        let p = pattern_mix(q, rotate_anchor(g.rotation, q), dress_ease((q.y + 0.38) / 0.82))
+        let fingers = dress_ease((-q.y - 0.18) / 0.5)
+        p.x += q.x * (0.08 * fingers) + g.tips.x * dress_ease((-q.y - 0.30) / 0.70)
+        p.z += (q.z * 0.22 + g.arch) * fingers + g.tips.z * 0.85 * dress_ease((-q.y - 0.62) / 0.62)
+        rigid[i] = gauntlet_world(g, q)
+        seated[i] = gauntlet_world(g, p)
+        if !finite3(rigid[i]) || !finite3(seated[i]) { return false }
+    }
+    true
+}
+
+// Scale the matrix before multiplying the centred point. Dividing the
+// rotated point instead can round onto the wrong side of a rim boundary.
+priv fn gauntlet_normalize(g: GauntletPlan, points: [Position], mut local: [Position]) -> bool {
+    let span = g.size.x.max(g.size.y).max(g.size.z)
+    let axes = digit_orientation(g.size, g.stage != 1)
+    let turn = [divide3(axes[0], span), divide3(axes[1], span), divide3(axes[2], span)]
+    for i in 0..points.len() {
+        let p = add3(columns3(turn, sub3(points[i], g.mid)), point3(0.0, 0.5, 0.0))
+        if !finite3(p) { return false }
+        local[i] = p
+    }
+    true
+}
+
+// The first match stays in the rigid output until the second orientation
+// is ruled out. Only that case needs the second output during the search.
+// Return 0 for invalid data, 1 for no unique active plan, 2 when complete,
+// or 3 for the next page. The host can resolve joints after the shape gate.
+@export("ad_gauntlet_match")
+pub fn fit_gauntlet(
+    points: [Position], current: [Position], joints: [Position], mut g: GauntletPlan,
+    mut rigid: [Position], mut seated: [Position],
+) -> u32 {
+    let n = points.len()
+    if g.stage == 0 {
+        if g.next != 0 { return 0 }
+        if n < 64 { return 1 }
+        let (low, high) = foot_bounds(points)
+        let size = sub3(high, low)
+        let span = size.x.max(size.y).max(size.z)
+        if span < 1e-8 || size.x.min(size.y).min(size.z) / span < 0.18 ||
+            columns3(digit_orientation(size, false), size).x.abs() > 0.52 * span { return 1 }
+        g.mid = scale3(add3(high, low), 0.5)
+        g.size = size
+        g.stage = 1
+        return 3
+    }
+    if g.stage > 4 || g.next >= n || current.len() != n || joints.len() != 10 ||
+        rigid.len() != n || (g.stage >= 3 && seated.len() != n) { return 0 }
+    let start = g.next
+    let end = start + std.num.min(n - start, 2048u64)
+    g.next = end
+    if g.stage == 4 {
+        if !gauntlet_apply(g, mut rigid[start..end], mut seated[start..end]) { return 0 }
+        return if end == n { 2u32 } else { 3u32 }
+    }
+    let ok = if g.stage == 3 {
+        gauntlet_normalize(g, points[start..end], mut seated[start..end])
+    } else {
+        gauntlet_normalize(g, points[start..end], mut rigid[start..end])
+    }
+    if !ok { return 0 }
+    if end < n { return 3 }
+    g.next = 0
+    if g.stage == 3 {
+        let other = g.clone()
+        let status = provide { DressMath } { gauntlet_match(seated, current, joints, mut other) }
+        if status == 0 { return 0 }
+        if status == 2 { return 1 }
+    } else {
+        let status = provide { DressMath } { gauntlet_match(rigid, current, joints, mut g) }
+        if status == 0 { return 0 }
+        if g.stage == 1 {
+            g.stage = if status == 2 { 3 } else { 2 }
+            return 3
+        }
+        if status != 2 { return 1 }
+    }
+    if g.active != 1 { return 1 }
+    g.stage = 4
+    3
+}

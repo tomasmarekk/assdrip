@@ -1,0 +1,52 @@
+namespace ad_core
+
+// The decoder writes full u32s even for UNSIGNED_SHORT. Pack forward on
+// little-endian Windows so the write never overwrites an unread index.
+// A failure invalidates the borrowed stream, including its packed prefix.
+priv fn pack_short_indices(mut ids: [u32]) -> bool {
+    let pairs = ids.len() / 2
+    for i in 0..pairs {
+        let a = ids[2*i]
+        let b = ids[2*i+1]
+        if (a | b) > 0xffff { return false }
+        ids[i] = a | (b << 16)
+    }
+    if ids.len() % 2 != 0 {
+        let last = ids[2*pairs]
+        if last > 0xffff { return false }
+        ids[pairs] = last
+    }
+    true
+}
+
+/// Check EXT_meshopt_compression before allocating its output. With no
+/// words, return the requested decoder and filter. Only short indices
+/// require a second call after decoding. Discard output on errors (8–13).
+@export("ad_gltf_stream")
+pub fn gltf_stream(
+    mode: [u8], filter: [u8], count: u64, stride: u64, length: u64, mut ids: [u32],
+) -> u32 {
+    // Dividing the declared size avoids multiplying untrusted dimensions.
+    if count == 0 || length > 256 * 1024 * 1024 || length % count != 0 ||
+        length / count != stride { return 8 }
+    let plain = std.bytes.eq(filter, "NONE")
+    if std.bytes.eq(mode, "ATTRIBUTES") {
+        if stride < 4 || stride > 256 || stride % 4 != 0 { return 9 }
+        if ids.len() != 0 { return 0 }
+        if plain { return 1 }
+        if std.bytes.eq(filter, "EXPONENTIAL") { return 2 }
+        if (stride is 4 | 8) && std.bytes.eq(filter, "OCTAHEDRAL") { return 3 }
+        if stride == 8 && std.bytes.eq(filter, "QUATERNION") { return 4 }
+        // The vertex decoder's diagnostic takes precedence over this filter.
+        return 5
+    }
+    let triangles = std.bytes.eq(mode, "TRIANGLES")
+    if !triangles && !std.bytes.eq(mode, "INDICES") { return 13 }
+    if !(stride is 2 | 4) || !plain || count > GLTF_MAX_INDICES { return 10 }
+    if triangles && count % 3 != 0 { return 11 }
+    if ids.len() != 0 {
+        if ids.len() != count { return 0 }
+        if stride == 2 && !pack_short_indices(mut ids) { return 12 }
+    }
+    if triangles { 6 } else { 7 }
+}

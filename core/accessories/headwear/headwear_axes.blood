@@ -1,0 +1,217 @@
+namespace ad_core
+
+@derive(Copy)
+priv struct HeadBasis {
+    priv y: Position
+    priv z: Position
+}
+
+priv fn head_axis(i: u32) -> Position {
+    if i == 0 { point3(1.0, 0.0, 0.0) }
+    else if i == 1 { point3(0.0, 1.0, 0.0) }
+    else { point3(0.0, 0.0, 1.0) }
+}
+
+priv fn head_turn(turn: HeadBasis, p: Position) -> Position {
+    point3(dot3(cross3(turn.y, turn.z), p), dot3(turn.y, p), dot3(turn.z, p))
+}
+
+priv fn head_splat(v: f64) -> Position { point3(v, v, v) }
+
+priv fn head_extent(v: Position) -> f64 { v.x.max(v.y).max(v.z) }
+
+// A crown closes over the middle of the opening. On glasses the bridge
+// crosses the centre of the frame while the temples extend to the rear.
+priv fn head_principal(points: [Position], mid: Position, size: Position, hat: bool) -> HeadBasis {
+    let span = head_extent(size)
+    let range = high3(size, head_splat(span * 1e-6))
+    let center = [panel_zero(); 3]
+    let low = [head_splat(1.0); 3]
+    let high = [head_splat(-1.0); 3]
+    let n = [0u64; 3]
+    let step = (points.len() + 8191) / 8192
+    let at: u64 = 0
+    while at < points.len() {
+        let v = sub3(points[at], mid)
+        let q = point3(v.x / range.x, v.y / range.y, v.z / range.z)
+        for i in 0..3u32 {
+            let d = component3(q, i)
+            let inside = if hat { dot3(q, q) - d * d < 0.17 * 0.17 } else { d.abs() < 0.2 }
+            if inside {
+                let k = i.to_u64()
+                center[k] = add3(center[k], q)
+                low[k] = low3(low[k], q)
+                high[k] = high3(high[k], q)
+                n[k] += 1
+            }
+        }
+        at += step
+    }
+    for i in 0..3u64 { center[i] = divide3(center[i], n[i].to_f64().max(1.0)) }
+    let turn = HeadBasis { y: head_axis(1), z: head_axis(2) }
+    if hat {
+        let best = 0.08f64
+        for i in 0..3u32 {
+            let depth = component3(center[i.to_u64()], i)
+            let score = depth.abs() - 0.09 * component3(size, i) / span + (if i == 1 { 0.05 } else { 0.0 })
+            if score > best {
+                best = score
+                turn.y = scale3(head_axis(i), depth.signum())
+            }
+        }
+        return turn
+    }
+    let best = std.f64.NEG_INFINITY
+    for width in 0..3u32 {
+        let wide = component3(size, width)
+        if wide < span * 0.6 { continue }
+        let i = width.to_u64()
+        for depth in 0..3u32 {
+            if depth == width { continue }
+            let height = 3 - width - depth
+            let closed = component3(low[i], depth) < -0.35 && component3(high[i], depth) > 0.35
+            let offset = component3(center[i], depth)
+            let score = offset.abs() + 0.20 * wide / span - 0.35 * component3(size, height) / span +
+                (if closed && component3(size, depth) > 0.55 * span { 0.12 } else { 0.0 }) +
+                (if height == 1 { 0.03 } else { 0.0 })
+            if score > best {
+                turn = HeadBasis { y: head_axis(height), z: scale3(head_axis(depth), offset.signum()) }
+                best = score
+            }
+        }
+    }
+    turn
+}
+
+priv fn head_bounds(points: [Position], turn: HeadBasis) -> (Position, Position) {
+    let low = head_splat(std.f64.INFINITY)
+    let high = head_splat(std.f64.NEG_INFINITY)
+    for p in points {
+        let q = head_turn(turn, p)
+        low = low3(low, q)
+        high = high3(high, q)
+    }
+    (low, high)
+}
+
+// Count matched cells once, so a detailed hinge cannot dominate this
+// plan-view reflection score. Visit headings in the original tie order.
+priv fn head_symmetric(points: [Position], up: u32) -> (f64, HeadBasis) needs { DressMath } {
+    let a = head_axis((up + 1) % 3)
+    let b = head_axis((up + 2) % 3)
+    let best = 0.0f64
+    let result = HeadBasis { y: head_axis(1), z: head_axis(2) }
+    for i in 0..90u64 {
+        let angle = (i.to_f64() * 2.0) * 0.017453292519943295
+        let (s, c) = (DressMath.sin(angle), DressMath.cos(angle))
+        let z = sub3(scale3(b, c), scale3(a, s))
+        let turn = HeadBasis { y: head_axis(up), z }
+        let (low, high) = head_bounds(points, turn)
+        let size = sub3(high, low)
+        if size.x < size.z * 0.55 || size.z < 1e-10 || size.x < 1e-10 { continue }
+        let cells = [0u64; 40]
+        let bridge = 0.0f64
+        let count: u64 = 0
+        for p in points {
+            let q = sub3(head_turn(turn, p), low)
+            let x = q.x / size.x
+            let v = q.z / size.z
+            let k = (x * 40.0).clamp(0.0, 39.0).to_u64()
+            cells[k] |= 1u64 << (v * 40.0).clamp(0.0, 39.0).to_u64()
+            if (x - 0.5).abs() < 0.16 {
+                bridge += v - 0.5
+                count += 1
+            }
+        }
+        if count == 0 { continue }
+        let occupied: u64 = 0
+        let matched: u64 = 0
+        for j in 0..40u64 {
+            occupied += cells[j].popcount()
+            matched += (cells[j] & cells[39 - j]).popcount()
+        }
+        let score = 0.52 * matched.to_f64() / occupied.to_f64() +
+            0.46 * bridge.abs() / count.to_f64() + 0.12 * (size.x / size.z).min(1.0) +
+            (if i % 45 == 0 { 0.025 } else { 0.0 })
+        if score > best {
+            result = HeadBasis { y: turn.y, z: scale3(z, bridge.signum()) }
+            best = score
+        }
+    }
+    (best, result)
+}
+
+priv fn head_matrix(basis: HeadBasis) -> PatternBasis {
+    let axes = foot_transpose([cross3(basis.y, basis.z), basis.y, basis.z])
+    PatternBasis { x: axes[0], y: axes[1], z: axes[2] }
+}
+
+/// A visor or symmetry scan returns the full signed frame. For hats keep
+/// the caller's yaw when already upright. Otherwise level the opening,
+/// measure its new extents, then choose the yaw from the measured brim.
+/// -1 rejects a bad scan, -2 preserves the separate dimensions diagnostic.
+@export("ad_head_orient")
+pub fn head_orient(
+    points: [Position], mid: Position, size: Position, mode: u32, mut result: PatternBasis,
+) -> f64 {
+    provide { DressMath } { orient_frame(points, mid, size, mode, mut result) }
+}
+
+priv fn orient_frame(
+    points: [Position], mid: Position, size: Position, mode: u32, mut result: PatternBasis,
+) -> f64 needs { DressMath } {
+    if points.len() == 0 || !finite3(mid) || !finite3(size) || mode > 4 { return -1.0 }
+    if mode >= 2 {
+        for p in points { if !finite3(p) { return -1.0 } }
+        if points.len() > 4096 { return -1.0 }
+        let (score, turn) = head_symmetric(points, mode - 2)
+        result = head_matrix(turn)
+        return score
+    }
+    if head_extent(size) <= 0.0 { return -1.0 }
+    let basis = head_principal(points, mid, size, mode == 1)
+    // The principal axis is only an estimate from a bounded sample.
+    // Validate every input before committing it, fusing that pass with
+    // the bounds measurement when we must level a tilted hat.
+    if mode == 0 || basis.y == head_axis(1) {
+        for p in points { if !finite3(p) { return -1.0 } }
+        if mode == 0 { result = head_matrix(basis) }
+    } else {
+        let q = joint_matrix(bevel_turn(basis.y, head_axis(1)))
+        let level = [joint_column(q, 0), joint_column(q, 4), joint_column(q, 8)]
+        let bounds = empty_band()
+        for p in points {
+            if !finite3(p) { return -1.0 }
+            include_point(mut bounds, columns3(level, sub3(p, mid)))
+        }
+        let direction = accessory_heading(points, FIT_HAT, mid, sub3(bounds.hi, bounds.lo), .Some(level))
+        if direction == 0 { return -2.0 }
+        let yaw = foot_yaw((direction - 1).to_f64() * 1.5707963267948966)
+        let axes = foot_compose(yaw, level)
+        result = PatternBasis { x: axes[0], y: axes[1], z: axes[2] }
+    }
+    1.0
+}
+
+/// A flexible pair of temples must be separate, with no strap or bridge at
+/// the rear. Check the full input before bending any scratch coordinates.
+priv fn visor_flex(mut points: [Position], width: f64) -> u32 {
+    if !(width > 0.0) || !width.is_finite() { return 0 }
+    let left = false
+    let right = false
+    let strap = false
+    for p in points {
+        if !finite3(p) { return 0 }
+        if p.z < -0.5 * width {
+            if p.x.abs() < width * 0.25 { strap = true }
+            if p.x > 0.0 { right = true } else { left = true }
+        }
+    }
+    if !left || !right || strap { return 1 }
+    for p in mut points {
+        let bend = band_ease((-p.z / width - 0.18) / 0.6)
+        p.x += (p.x / (0.25 * width)).clamp(-1.0, 1.0) * width * 0.085 * bend
+        if !p.x.is_finite() { return 0 }
+    }
+    2
+}

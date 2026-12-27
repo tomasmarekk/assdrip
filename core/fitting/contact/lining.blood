@@ -1,0 +1,428 @@
+namespace ad_core
+
+// A coarse outer triangle can cut through a finer lining after pressure
+// interpolation. Propose a local lift only for a newly intersecting pair.
+priv const LINING_BAND: f64 = 0.006
+priv const LINING_RADIUS: f64 = 0.012
+priv const LINING_LIMIT: u64 = 32768
+priv const LINING_PAGE: u64 = 1024
+priv const LINING_PANELS: u64 = 2048
+// Each corner lives in nine (x,y) buckets. The z range is read directly.
+priv const LINING_CELLS: u64 = 27
+
+// Sorting is a separate step, with a cancellation point on either side.
+priv const FIND_BACK: u64 = 1
+priv const SORT_BACK: u64 = 2
+priv const FIND_PAIRS: u64 = 3
+priv const SORT_PAIRS: u64 = 4
+priv const CHECK_PAIRS: u64 = 5
+priv const SORT_CROSSINGS: u64 = 6
+priv const SPREAD_LIFT: u64 = 7
+priv const SORT_LIFTS: u64 = 8
+priv const LIFT_LINING: u64 = 9
+priv const CHECK_LINING: u64 = 10
+priv const APPLY_LIFT: u64 = 11
+
+@repr(C) @derive(Copy)
+pub struct LiningCell {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub id: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct LiningPair {
+    pub vertex: u64
+    pub face: u64
+    pub lift: Position
+    pub first: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct LiningPasses {
+    pub budget: u64 = 0
+    pub used: u64 = 0
+    pub phase: u64 = 0
+    pub start: u64 = 0
+    pub cells: u64 = 0
+    pub pairs: u64 = 0
+    pub locked: u64 = 0
+}
+
+priv fn lining_cell(p: Position, id: u64) -> Option<LiningCell> {
+    let v = divide3(p, LINING_RADIUS)
+    // Keep room for signed differences and both adjacent cells.
+    let bound = 4611686018427387904.0f64
+    if !(v.x.abs() < bound && v.y.abs() < bound && v.z.abs() < bound) { return .None }
+    .Some(LiningCell {
+        x: v.x.floor().to_i64(), y: v.y.floor().to_i64(), z: v.z.floor().to_i64(), id,
+    })
+}
+
+priv fn lining_lower(cells: [LiningCell], x: i64, y: i64, z: i64) -> u64 {
+    let lo = 0u64
+    let hi = cells.len()
+    while lo < hi {
+        let i = lo + (hi - lo) / 2
+        let p = cells[i]
+        if p.x < x || (p.x == x && (p.y < y || (p.y == y && p.z < z))) {
+            lo = i + 1
+        } else {
+            hi = i
+        }
+    }
+    lo
+}
+
+priv fn lining_over(t: [Position;3], p: Position, depth: f64) -> bool {
+    let d = sub3(columns3(t, closest_bary(t, p)), p)
+    dot3(d, d) <= depth * depth + 0.0007 * 0.0007
+}
+
+// Only a panel spanning a pressure cell can bridge a peak. Screen
+// pages before the first sort, so a uniformly fine lining never needs
+// the ordered spatial index or the candidate-pair allocation.
+priv fn lining_wide(t: [Position;3]) -> bool {
+    for i in 0..3u64 {
+        let edge = sub3(t[i], t[(i + 1) % 3])
+        if dot3(edge, edge) > LAYER_CELL * LAYER_CELL { return true }
+    }
+    false
+}
+
+// Visit each nonempty z range in one lookup. Charge for the entire box,
+// including empty cells, before visiting points in source index order.
+priv fn lining_search(
+    rest: [Position], moved: [Position], normals: [Position], faces: [Triangle], f: u64,
+    cells: [LiningCell], mut pairs: [LiningPair], mut work: LiningPasses,
+) -> u32 {
+    let .Some(tri) = load_triangle(rest, faces, f) else { return 0 }
+    if !lining_wide(tri) { return 1 }
+    let .Some(t) = load_triangle(moved, faces, f) else { return 0 }
+    let n = layer_unit(face_cross(tri[0], tri[1], tri[2]))
+    let sum = add3(add3(t[0], t[1]), t[2])
+    let d = sub3(sub3(sub3(sum, tri[0]), tri[1]), tri[2])
+    if dot3(n, d) <= panel_norm(d) * 0.72 { return 1 }
+    let m = layer_unit(face_cross(t[0], t[1], t[2]))
+    if dot3(m, n) < 0.91 { return 1 }
+    let (a, b) = bounds3(tri)
+    let margin = head_splat(LINING_BAND)
+    let .Some(lo) = lining_cell(sub3(a, margin), 0) else { return 2 }
+    let .Some(hi) = lining_cell(add3(b, margin), 0) else { return 2 }
+    let dx = hi.x - lo.x
+    let dy = hi.y - lo.y
+    let dz = hi.z - lo.z
+    if dx > 10 || dy > 10 || dz > 10 { return 1 }
+    let count = ((dx + 1) * (dy + 1) * (dz + 1)).to_u64()
+    if count > work.budget { return 2 }
+    work.budget -= count
+    for x in lo.x..(hi.x + 1) {
+        for y in lo.y..(hi.y + 1) {
+            let at = lining_lower(cells, x, y, lo.z)
+            while at < cells.len() {
+                let key = cells[at]
+                if key.x != x || key.y != y || key.z > hi.z { break }
+                if work.budget == 0 { return 2 }
+                work.budget -= 1
+                at += 1
+                let i = key.id
+                if i >= rest.len() { return 0 }
+                if dot3(normals[i], n) > -0.90 { continue }
+                let depth = dot3(sub3(tri[0], rest[i]), n)
+                if depth < 0.001 || depth > LINING_BAND { continue }
+                let gap = dot3(sub3(t[0], moved[i]), m)
+                let lack = (depth * 0.9).min(0.0025) - gap
+                if gap <= 0.00035 && lack <= 0.004 && lining_over(tri, rest[i], depth) &&
+                    lining_over(t, moved[i], gap) {
+                    if work.used == LINING_LIMIT { return 2 }
+                    if work.used >= pairs.len() { return 0 }
+                    pairs[work.used] = LiningPair { vertex: i, face: f, lift: scale3(m, lack), first: 0 }
+                    work.used += 1
+                }
+            }
+        }
+    }
+    1
+}
+
+// Proximity also finds seams and trim. Confirm a transverse intersection
+// which did not exist in the source. Remember the first encounter to break
+// ties in exactly the original inside-face, corner and candidate order.
+priv fn lining_confirm(
+    rest: [Position], moved: [Position], faces: [Triangle], f: u64,
+    mut pairs: [LiningPair], mut work: LiningPasses,
+) -> u32 {
+    let face = faces[f]
+    let ids = [face.a.to_u64(), face.b.to_u64(), face.c.to_u64()]
+    for k in 0..3u64 {
+        let id = ids[k]
+        if id >= rest.len() { return 0 }
+        let lo = 0u64
+        let hi = pairs.len()
+        while lo < hi {
+            let i = lo + (hi - lo) / 2
+            if pairs[i].vertex < id { lo = i + 1 } else { hi = i }
+        }
+        while lo < pairs.len() && pairs[lo].vertex == id {
+            if work.budget == 0 { return 2 }
+            work.budget -= 1
+            if pairs[lo].first == 0 {
+                let outer = pairs[lo].face
+                let .Some(a) = load_triangle(moved, faces, outer) else { return 0 }
+                let .Some(b) = load_triangle(moved, faces, f) else { return 0 }
+                if transverse(a, b) {
+                    let .Some(c) = load_triangle(rest, faces, outer) else { return 0 }
+                    let .Some(d) = load_triangle(rest, faces, f) else { return 0 }
+                    if !transverse(c, d) { pairs[lo].first = 3 * f + k + 1 }
+                }
+            }
+            lo += 1
+        }
+    }
+    1
+}
+
+// One maximum lift per affected face. Each corner contributes once to
+// each neighbouring cell, in face order even at coincident vertices.
+priv fn lining_spread(
+    rest: [Position], faces: [Triangle], pairs: [LiningPair], start: u64, end: u64,
+    mut cells: [LiningCell], mut work: LiningPasses,
+) -> u32 {
+    for i in start..end {
+        let f = pairs[i].face
+        if i > 0 && pairs[i - 1].face == f { continue }
+        if work.used >= LINING_PANELS * LINING_CELLS { return 2 }
+        if work.used + LINING_CELLS > cells.len() { return 0 }
+        let .Some(t) = load_triangle(rest, faces, f) else { return 0 }
+        let best = i
+        let next = i + 1
+        while next < pairs.len() && pairs[next].face == f {
+            let point = pairs[next].lift
+            let previous = pairs[best].lift
+            if dot3(point, point) > dot3(previous, previous) { best = next }
+            next += 1
+        }
+        for j in 0..3u64 {
+            let .Some(c) = lining_cell(t[j], 3 * best + j) else { return 2 }
+            for x in (c.x - 1)..(c.x + 2) {
+                for y in (c.y - 1)..(c.y + 2) {
+                    cells[work.used] = LiningCell { x, y, z: c.z, id: c.id }
+                    work.used += 1
+                }
+            }
+        }
+    }
+    1
+}
+
+priv fn lining_lift(
+    rest: [Position], normal: Position, faces: [Triangle], p: Position,
+    cells: [LiningCell], pairs: [LiningPair], mut work: LiningPasses, mut change: Position,
+) -> u32 {
+    let .Some(c) = lining_cell(p, 0) else { return 2 }
+    let at = lining_lower(cells, c.x, c.y, c.z - 1)
+    let best = panel_zero()
+    let winner = 0u64
+    while at < cells.len() {
+        let key = cells[at]
+        if key.x != c.x || key.y != c.y || key.z > c.z + 1 { break }
+        if work.budget == 0 { return 2 }
+        work.budget -= 1
+        at += 1
+        if key.id / 3 >= pairs.len() { return 0 }
+        let pair = pairs[key.id / 3]
+        let .Some(tri) = load_triangle(rest, faces, pair.face) else { return 0 }
+        let d = sub3(p, tri[key.id % 3])
+        let t = 1.0 - dot3(d, d) / (LINING_RADIUS * LINING_RADIUS)
+        if t <= 0.0 || dot3(normal, pair.lift) <= 0.25 * panel_norm(pair.lift) { continue }
+        let shift = scale3(scale3(pair.lift, t), t)
+        // The three z buckets are visited in coordinate order. Restore
+        // the original face/corner tie-break even across a bucket edge.
+        let strength = dot3(shift, shift)
+        let previous = dot3(best, best)
+        if strength > previous || (strength == previous && key.id < winner) {
+            best = shift
+            winner = key.id
+        }
+    }
+    change = best
+    1
+}
+
+// Source and destination are disjoint, even if a later page fails.
+// After pairing each point reads only its own normal. Reuse that slot
+// for the proposed displacement, then for the accepted position.
+priv fn lining_batch(
+    rest: [Position], moved: [Position], faces: [Triangle], mut scratch: [Position],
+    end: u64, locked: [u8], mut cells: [LiningCell], mut pairs: [LiningPair],
+    mut work: LiningPasses,
+) -> u32 {
+    let start = work.start
+    if work.phase == FIND_BACK {
+        if start == 0 { work.budget = std.num.min(std.num.max(100 * faces.len(), 2048), 24000000) }
+        for i in start..end {
+            if !finite3(rest[i]) || !finite3(moved[i]) || !finite3(scratch[i]) { return 0 }
+            if dot3(sub3(moved[i], rest[i]), scratch[i]) < -0.0005 {
+                if work.used >= cells.len() { return 0 }
+                let .Some(c) = lining_cell(rest[i], i) else { return 2 }
+                cells[work.used] = c
+                work.used += 1
+            }
+        }
+    } else if work.phase == FIND_PAIRS {
+        for i in start..end {
+            let code = lining_search(rest, moved, scratch, faces, i, cells, mut pairs, mut work)
+            if code != 1 { return code }
+        }
+    } else if work.phase == CHECK_PAIRS {
+        for i in start..end {
+            let code = lining_confirm(rest, moved, faces, i, mut pairs, mut work)
+            if code != 1 { return code }
+        }
+    } else if work.phase == SPREAD_LIFT {
+        return lining_spread(rest, faces, pairs, start, end, mut cells, mut work)
+    } else if work.phase == LIFT_LINING {
+        if locked.len() != end - start { return 0 }
+        for i in start..end {
+            let normal = scratch[i]
+            scratch[i] = panel_zero()
+            if locked[i - start] != 0 { continue }
+            let code = lining_lift(rest, normal, faces, rest[i], cells, pairs, mut work, mut scratch[i])
+            if code != 1 { return code }
+        }
+    } else if work.phase == CHECK_LINING {
+        for i in start..end {
+            let .Some(shift) = load_triangle(scratch, faces, i) else { return 0 }
+            if shift[0] == panel_zero() && shift[1] == panel_zero() && shift[2] == panel_zero() { continue }
+            let .Some(t) = load_triangle(moved, faces, i) else { return 0 }
+            let before = face_cross(t[0], t[1], t[2])
+            let after = face_cross(add3(t[0], shift[0]), add3(t[1], shift[1]), add3(t[2], shift[2]))
+            if dot3(before, after) <= 0.0 { return 2 }
+        }
+    } else if work.phase == APPLY_LIFT {
+        for i in start..end { scratch[i] = add3(moved[i], scratch[i]) }
+    } else { return 0 }
+    1
+}
+
+// Compact the live prefix before requesting a sort. An empty proposal
+// never allocates the next workspace or changes any accepted position.
+priv fn finish_lining(cells: [LiningCell], mut pairs: [LiningPair], mut work: LiningPasses) -> u32 {
+    if work.phase == FIND_BACK || work.phase == SPREAD_LIFT {
+        if work.used > cells.len() { return 0 }
+        if work.used == 0 { return 2 }
+        work.cells = work.used
+    } else if work.phase == FIND_PAIRS {
+        if work.used > pairs.len() { return 0 }
+        if work.used == 0 { return 2 }
+        work.pairs = work.used
+    } else if work.phase == CHECK_PAIRS {
+        let keep = 0u64
+        for i in 0..pairs.len() {
+            if pairs[i].first == 0 { continue }
+            if keep != i { pairs[keep] = pairs[i] }
+            keep += 1
+        }
+        if keep == 0 { return 2 }
+        work.pairs = keep
+    } else if work.phase == APPLY_LIFT {
+        work.phase += 1
+        return 3
+    }
+    work.phase += 1
+    work.start = 0
+    work.used = 0
+    1
+}
+
+priv fn order_lining(faces: u64, mut cells: [LiningCell], mut pairs: [LiningPair], mut work: LiningPasses) -> bool {
+    if work.start != 0 || work.used != 0 || cells.len() == 0 || work.locked != 0 { return false }
+    if work.phase == SORT_BACK || work.phase == SORT_LIFTS {
+        std.slice.sort_unstable_by(mut cells) { a, b =>
+            if a.x != b.x { a.x.cmp(b.x) }
+            else if a.y != b.y { a.y.cmp(b.y) }
+            else if a.z != b.z { a.z.cmp(b.z) }
+            else { a.id.cmp(b.id) }
+        }
+        if work.phase == SORT_BACK {
+            work.pairs = std.num.min(std.num.min(work.cells, LINING_LIMIT) * faces, LINING_LIMIT)
+        }
+    } else if work.phase == SORT_PAIRS {
+        std.slice.sort_unstable_by(mut pairs) { a, b =>
+            a.vertex.cmp(b.vertex).then(a.face.cmp(b.face))
+        }
+    } else if work.phase == SORT_CROSSINGS {
+        std.slice.sort_unstable_by(mut pairs) { a, b =>
+            a.face.cmp(b.face).then(a.first.cmp(b.first))
+        }
+        work.cells = std.num.min(work.pairs, LINING_PANELS) * LINING_CELLS
+    } else { return false }
+    work.phase += 1
+    true
+}
+
+// Every call completes one page, a sort or a pass boundary. Buffer lengths
+// always name the initialized prefix for the next call. Status 1 requests
+// another step, 2 skips an optional repair, 3 publishes the complete mesh.
+@export("ad_lining_step")
+pub fn lining_step(
+    rest: [Position], moved: [Position], faces: [Triangle], mut scratch: [Position],
+    locked: [u8], mut cells: [LiningCell], mut pairs: [LiningPair], mut work: LiningPasses,
+) -> u32 {
+    if moved.len() != rest.len() || scratch.len() != rest.len() || faces.len() > 0xffffffff ||
+        work.phase > APPLY_LIFT || work.pairs > LINING_LIMIT || work.budget > 24000000 ||
+        cells.len() != work.cells || pairs.len() != work.pairs || locked.len() != work.locked { return 0 }
+    if work.phase == 0 {
+        if work.start != 0 || work.used != 0 || work.cells != 0 || work.pairs != 0 || work.locked != 0 { return 0 }
+        // The first call borrows a freshly zeroed workspace.
+        if vertex_normals(rest, faces, [], true, mut scratch) != 1 { return 0 }
+        work.phase = FIND_BACK
+    } else {
+        if work.phase > FIND_BACK && cells.len() == 0 || work.phase >= SORT_PAIRS && pairs.len() == 0 { return 0 }
+        if work.phase == SORT_BACK {
+            if work.used != 0 || work.locked != 0 || work.start > faces.len() || work.start % LINING_PAGE != 0 { return 0 }
+            let end = std.num.min(work.start + LINING_PAGE, faces.len())
+            for i in work.start..end {
+                let .Some(t) = load_triangle(rest, faces, i) else { return 0 }
+                if lining_wide(t) { break }
+            } else {
+                if end == faces.len() { return 2 }
+                work.start = end
+                return 1
+            }
+            work.start = 0
+        }
+        if work.phase == SORT_BACK || work.phase == SORT_PAIRS ||
+            work.phase == SORT_CROSSINGS || work.phase == SORT_LIFTS {
+            if !order_lining(faces.len(), mut cells, mut pairs, mut work) { return 0 }
+        } else {
+            let n = if work.phase == FIND_BACK || work.phase == LIFT_LINING || work.phase == APPLY_LIFT {
+                rest.len()
+            } else if work.phase == SPREAD_LIFT { pairs.len() } else { faces.len() }
+            if work.start > n || work.start < n && work.start % LINING_PAGE != 0 { return 0 }
+            let chunk = std.num.min(n - work.start, LINING_PAGE)
+            if work.locked != (if work.phase == LIFT_LINING { chunk } else { 0 }) { return 0 }
+            if chunk > 0 {
+                let end = work.start + chunk
+                let code = lining_batch(rest, moved, faces, mut scratch, end, locked,
+                    mut cells, mut pairs, mut work)
+                if code != 1 { return code }
+                work.start = end
+            }
+            // Yield before compaction or skipping a pass with no output.
+            if chunk == 0 || (work.start == n && (work.used != 0 || work.phase >= LIFT_LINING)) {
+                let code = finish_lining(cells, mut pairs, mut work)
+                if code != 1 { return code }
+            }
+        }
+    }
+    work.locked = 0
+    if work.phase == FIND_BACK {
+        if work.used > work.start { return 0 }
+        work.cells = work.used + std.num.min(rest.len() - work.start, LINING_PAGE)
+    } else if work.phase == LIFT_LINING {
+        work.locked = std.num.min(rest.len() - work.start, LINING_PAGE)
+    }
+    1
+}

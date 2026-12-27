@@ -1,0 +1,630 @@
+namespace ad_core
+
+test "glove schedule keeps all four pressure and relaxation budgets" {
+    let source = LatticeNode { id: 0, weight: 0.125 }
+    let pressure = [GloveForce { weights: [source; 8], normal: head_axis(0), target: 0.02 }]
+    let rounds = [1u32, 5, 1, 4]
+    for k in 0..4u32 {
+        let step = GloveStep { kind: k, round: 0, pass: 0 }
+        let field = [panel_zero()]
+        let passes = if k == 3 { 48u32 } else { 24u32 }
+        for r in 0..rounds[k.to_u64()] {
+            for j in 0..passes {
+                assert step.round == r && step.pass == j
+                let status = glove_projection([], pressure, [], [], mut step, mut field)
+                if j + 1 < passes { assert status == 2 }
+                else if r + 1 < rounds[k.to_u64()] { assert status == 3 }
+                else { assert status == 1 }
+            }
+        }
+        let cap = [0.012f64, 0.012, 0.003, 0.005]
+        assert (field[0].x - cap[k.to_u64()]).abs() < 1e-14
+        assert glove_projection([], pressure, [], [], mut step, mut field) == 0
+    }
+}
+
+test "glove planning needs no graph and spends no relaxation pass" {
+    let node = LatticeNode { id: 0, weight: 0.125 }
+    let force = [GloveForce { weights: [node; 8], normal: head_axis(0), target: 0.0 }]
+    for kind in 0..4u32 {
+        let field = [panel_zero()]
+        let step = GloveStep { kind: kind, round: 0, pass: 0 }
+        let threshold = if kind == 3 { 0.0015f64 } else { 0.0025f64 }
+        assert projection_rule(kind, 0).clearance == threshold
+        assert glove_gate(1, threshold, threshold) == 1
+        assert glove_gate(1, threshold + 1e-10, threshold) == GLOVE_ACTIVE
+        assert glove_gate(GLOVE_ACTIVE, 0.0, threshold) == GLOVE_ACTIVE
+        assert glove_gate(0, 0.0, threshold) == GLOVE_ACTIVE
+        assert glove_projection([], force, [], [], mut step, mut field[..0]) == 0
+        assert glove_projection([], [], [], [], mut step, mut field) == 0
+        assert step.round == 0 && step.pass == 0 && field[0] == panel_zero()
+        force[0].target = threshold
+        assert glove_projection([], force, [], [], mut step, mut field) == 2
+        assert step.pass == 1
+    }
+}
+
+test "glove release assigns the most restrictive radius and gradient including zero weights" {
+    let ids = [0u64; 8]
+    ids[0] = 1
+    let limits = [GloveLimit { radius: 0.005, gradient: 0.15 }; 3]
+    let a = [panel_zero(); 2]
+    let b = [point3(0.008, 0.0, 0.0), point3(0.0, 0.013, 0.0)]
+    assert glove_cell_limit(a[0], b[0], 0.12, ids, mut limits)
+    assert glove_cell_limit(a[1], b[1], 0.11, [0u64; 8], mut limits)
+    assert limits[0].radius == 0.0 && limits[0].gradient == 0.11
+    assert (limits[1].radius - 0.004).abs() < 1e-14 && limits[1].gradient == 0.12
+    assert limits[2].radius == 0.005 && limits[2].gradient == 0.15
+    ids[7] = 3
+    assert !glove_cell_limit(a[1], b[1], 0.1, ids, mut limits)
+}
+
+test "glove pressure uses rest cells, re-evaluates the moved surface, and preserves signed depth" {
+    let z = panel_zero()
+    let skin = [point3(-2.0, -2.0, 0.0), point3(2.0, -2.0, 0.0), point3(0.0, 2.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: skin[0], high: point3(2.0, 2.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let point = [point3(0.0, 0.0, -0.003)]
+    let row = [LatticeNode { id: 0, weight: 0.125 }; 8]
+    let out = [GloveForce { weights: row, normal: z, target: 0.0 }]
+    let read = GloveStep { kind: 0 }
+    let sites = [blank_contour_site(); 8]
+    let buckets = [0u32; 8]
+    let cells = [blank_contour_site(); 1]
+    let heads = [0u32; 2]
+    let picks = [0u64; 1]
+    let shifted = [z]
+    read.first = 0
+    read.kind = 3
+    assert glove_samples(skin, faces, [0], [0], nodes, point, [], [], mut sites, mut buckets,
+        mut cells, mut heads, mut picks, mut out, mut shifted[..0], mut read) == 1
+    assert read.gate == GLOVE_ACTIVE
+    assert read.written == 1 && (out[0].target - 0.0045).abs() < 1e-14
+    assert read.selected == 1 && picks[0] == 0 && read.used == 8
+    let delta = [point3(0.0, 0.0, 0.009); 8]
+    read.first = 0
+    read.kind = 3
+    assert glove_samples(skin, faces, [0], [0], nodes, point, [0], delta, mut sites,
+        mut buckets, mut cells[..0], mut heads[..0], mut picks[..0], mut out, mut shifted[..0], mut read) == 1
+    assert read.written == 0
+    read.first = 0
+    let depth = GloveRead { inside: 0, squared: 0.0 }
+    assert glove_depth(skin, faces, [0], [0], nodes, point, [0], mut depth) == 1
+    assert depth.inside == 1 && (depth.squared - 9e-6).abs() < 1e-14
+    read.first = 0
+    read.kind = 0
+    assert glove_samples(skin, faces, [0], [0], nodes, point, [1], delta, mut sites,
+        mut buckets, mut cells[..0], mut heads[..0], mut picks[..0], mut out, mut shifted[..0], mut read) == 0
+    read.first = 0
+    read.stage = GLOVE_SHIFT
+    assert glove_samples([], [], [], [], [], point, [], delta, mut sites, mut buckets,
+        mut cells[..0], mut heads[..0], mut picks[..0], mut out[..0], mut shifted, mut read) == 1
+    assert (shifted[0].z - 0.006).abs() < 1e-14
+    let p = [point3(0.003, 0.003, -0.003), point3(0.02, 0.0, -0.001), point3(0.0, 0.02, -0.005)]
+    let w = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    let patches = [GlovePanel { weights: w, normal: z, target: 0.0 }]
+    let grid = ContourGrid { used: 0, rows: 0 }
+    let table = [blank_contour_site(); 24]
+    let links = [0u32; 4]
+    let rows = [blank_contour_row(), blank_contour_row(), blank_contour_row()]
+    let mass: [f64; 0] = []
+    assert contour_cells(p, 0, 0.006, [], 0.0, 0.0, mut table, mut links, mut rows, mut mass, mut grid) == 1
+    assert grid.used == 24
+    let blank = GloveLimit { radius: 0.0, gradient: 0.0 }
+    let caps = [blank; 24]
+    let slopes = [0.15f64; 3]
+    let pass = GloveBudget { stage: 0, next: 0, initial: blank }
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [1], mut table, mut links,
+        mut patches, mut mass, mut caps[..0], mut pass) == 0
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches[..0], mut mass, mut caps[..0], mut pass) == 0
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches, mut mass, mut caps[..0], mut pass) == 2
+    assert patches[0].weights[0].weight == 0.0625 && patches[0].weights[8].weight == 0.0
+    assert (patches[0].target - 0.0055).abs() < 1e-14
+    for i in 0..24u64 {
+        let factor = if i / 8 == 1 { 0.0f64 } else { 0.5f64 }
+        let node = rows[i / 8].nodes[i % 8]
+        assert patches[0].weights[i].id == node.id && patches[0].weights[i].weight == factor * node.weight
+    }
+    assert pass.gate == GLOVE_ACTIVE
+    assert pass.stage == 1 && pass.initial.radius == 0.005 && pass.initial.gradient == 0.15
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches[..0], mut slopes, mut caps[..0], mut pass) == 1
+    assert pass.stage == 2
+    for i in 0..24u64 { caps[i] = pass.initial }
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches[..0], mut slopes, mut caps[..23], mut pass) == 0
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches[..0], mut slopes, mut caps, mut pass) == 1
+    assert pass.stage == 3 && caps[23].radius == 0.005
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches[..0], mut slopes, mut caps, mut pass) == 0
+    pass = GloveBudget { stage: 0, next: 0, initial: blank, gate: 1 }
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches, mut mass, mut caps[..0], mut pass) == 2
+    assert pass.gate == 1
+    pass = GloveBudget { stage: 0, next: 0, initial: blank }
+    assert glove_limits(skin, faces, [16], [0], nodes, p, p, faces, [0], mut table, mut links,
+        mut patches, mut mass, mut caps[..0], mut pass) == 1
+    pass = GloveBudget { stage: 0, next: 0, initial: blank }
+    assert glove_limits(skin, faces, [0], [0], nodes, p, p, faces, [0], mut table[..0], mut links,
+        mut patches, mut mass, mut caps[..0], mut pass) == std.u64.MAX
+}
+
+test "release rejects invalid seam parents before publishing any result" {
+    let points = [panel_zero(); 2]
+    let trial = [head_axis(2); 2]
+    let step = ReleasePass { stage: 0, next: 0, changed: 0, gain: 1.0 }
+    assert glove_rebalance(points, points, [], [0, 0], mut trial, mut step) == 2
+    assert trial[0].z == 0.012
+    assert glove_rebalance(points, points, [], [0, 0], mut trial, mut step) == 2
+    assert glove_rebalance(points, points, [], [1, 0], mut trial, mut step) == 0
+    assert glove_rebalance(points, points, [], [0, 0], mut trial, mut step) == 1
+    assert trial[1] == trial[0]
+}
+
+test "glove batches reject short storage and never grow a solved field" {
+    let point = [point3(-0.006, -0.003, 0.001)]
+    let sites = [blank_contour_site(); 8]
+    let heads = [0u32; 1]
+    let cells = [blank_contour_site(); 1]
+    let keys = [0u32; 1]
+    let out = [GloveForce {
+        weights: [LatticeNode { id: 0, weight: 0.0 }; 8], normal: panel_zero(), target: 0.0,
+    }]
+    let shifted = [panel_zero()]
+    let picks = [0u64; 1]
+    let read = GloveStep { kind: 0 }
+    assert glove_grid(point, [], [], mut sites[..7], mut heads, mut cells, mut keys,
+        mut picks, mut out, mut shifted[..0], mut read) == 0
+    assert glove_grid(point, [], [], mut sites, mut heads, mut cells, mut keys,
+        mut picks[..0], mut out, mut shifted[..0], mut read) == 0
+    assert glove_grid(point, [], [], mut sites, mut heads, mut cells, mut keys,
+        mut picks, mut out, mut shifted[..0], mut read) == 1
+    assert read.first == 1
+    read.first = 0
+    let field = [panel_zero(); 8]
+    read.stage = GLOVE_SHIFT
+    assert glove_grid(point, [], field[..7], mut sites, mut heads, mut cells[..0], mut keys[..0],
+        mut picks[..0], mut out[..0], mut shifted, mut read) == 0
+    assert glove_grid([head_axis(2)], [], field, mut sites, mut heads, mut cells[..0], mut keys[..0],
+        mut picks[..0], mut out[..0], mut shifted, mut read) == 3
+    assert shifted[0] == panel_zero() && read.used == 8
+}
+
+test "glove depth separates the count gate from tied and improved lifts" {
+    let read = GloveRead { inside: 4, squared: 0.75,
+        prior_inside: 3, prior_squared: 1.0, compare: 1 }
+    for rule in 0..3u8 {
+        read.rule = rule
+        assert !glove_accept(read)
+        read.inside = 3
+        assert glove_accept(read)
+        read.inside = 4
+    }
+    read.rule = 4
+    read.squared = 1.0
+    assert glove_accept(read)
+    read.squared = 1.0000000000000002
+    assert !glove_accept(read)
+    read.rule = 5
+    read.squared = 0.8
+    assert !glove_accept(read)
+    read.squared = 0.7999999999999999
+    assert glove_accept(read)
+    assert glove_depth_stride(3, 0) == 1
+    assert glove_depth_stride(3, 8192) == 1 && glove_depth_stride(3, 8193) == 2
+    assert glove_depth_stride(2, 48000) == 1 && glove_depth_stride(2, 48001) == 2
+    assert glove_depth_stride(1, std.u64.MAX) == 1
+}
+
+@tag("native")
+test "glove depth keeps order across the tail and rejects a bad material id" {
+    let skin = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [tri(0, 1, 2)]
+    let tree = [BvhNode { low: skin[0], high: point3(1.0, 1.0, 0.0),
+                start: 0, end: 1, left: 0, right: 0 }]
+    let a = point3(0.25, 0.25, -0.125)
+    let points = [a; 513]
+    let read = GloveRead { inside: 0, squared: 0.25, rule: 1 }
+    assert glove_depth(skin, faces, [0], [0], tree, points, [], mut read) == 3
+    assert read.first == 512 && read.inside == 512 && read.squared == 8.25
+    assert glove_depth(skin, faces, [0], [0], tree, points, [], mut read) == 1
+    assert read.first == 513 && read.inside == 513 && read.squared == 8.265625
+    read.rule = 0
+    read.first = 0
+    read.inside = 0
+    assert glove_depth(skin, faces, [0], [0], tree, points, [512,513], mut read) == 0
+}
+
+test "glove cursors resume within complete buffers and reject stale ranges" {
+    let point = point3(0.0, 0.0, 0.0)
+    let base = [point; 513]
+    let sites = [blank_contour_site(); 8]
+    let buckets = [0u32; 2]
+    let cells = [blank_contour_site(); 1]
+    let keys = [0u32; 2]
+    let picks = [0u64; 1]
+    let out = [GloveForce {
+        weights: [LatticeNode { id: 0, weight: 0.0 }; 8], normal: panel_zero(), target: 0.0,
+    }]
+    let shifted = [panel_zero(); 513]
+    let read = GloveStep { kind: 1, first: 512 }
+    assert glove_grid(base, [], [], mut sites, mut buckets, mut cells, mut keys,
+        mut picks, mut out, mut shifted[..0], mut read) == 1
+    assert read.first == 513 && read.written == 1 && read.used == 8 && picks[0] == 512
+    let field = [head_axis(2); 8]
+    let ids = [std.u64.MAX; 513]
+    ids[512] = 512
+    read.first = 512
+    read.stage = GLOVE_RESAMPLE
+    assert glove_grid(base, ids, field, mut sites, mut buckets, mut cells[..0], mut keys[..0],
+        mut picks[..0], mut out, mut shifted[..0], mut read) == 1
+    assert read.first == 513 && read.written == 1
+    read.first = 512
+    read.stage = GLOVE_SHIFT
+    assert glove_grid(base, [], field, mut sites, mut buckets, mut cells[..0], mut keys[..0],
+        mut picks[..0], mut out[..0], mut shifted[..512], mut read) == 0
+    assert read.first == 512
+    assert glove_grid(base, [], field, mut sites, mut buckets, mut cells[..0], mut keys[..0],
+        mut picks[..0], mut out[..0], mut shifted, mut read) == 1
+    assert read.first == 513 && shifted[511] == panel_zero() && shifted[512] == head_axis(2)
+    for invalid in [513u64, 514, std.u64.MAX] {
+        read.first = invalid
+        assert glove_grid(base, [], field, mut sites, mut buckets, mut cells[..0], mut keys[..0],
+            mut picks[..0], mut out[..0], mut shifted, mut read) == 0
+    }
+    read.stage = GLOVE_SHIFT
+    read.gate = 3
+    read.first = 512
+    assert glove_samples([], [], [], [], [], base, [], field, mut sites, mut buckets, mut cells[..0],
+        mut keys[..0], mut picks[..0], mut out[..0], mut shifted, mut read) == 0
+}
+
+test "glove pressure resumes only a complete lattice and releases the final frame once" {
+    let point = [point3(0.25, 0.25, -0.003)]
+    let skin = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [tri(0, 1, 2)]
+    let tree = [BvhNode { low: skin[0], high: point3(1.0, 1.0, 0.0),
+                start: 0, end: 1, left: 0, right: 0 }]
+    let sites = [blank_contour_site(); 8]
+    let buckets = [0u32; 8]
+    let cells = [blank_contour_site(); 1]
+    let heads = [0u32; 2]
+    let picked = [1u64]
+    let force = [GloveForce {
+        weights: [LatticeNode { id: 0, weight: 0.0 }; 8], normal: panel_zero(), target: 0.0,
+    }]
+    let field = [panel_zero(); 8]
+    let trial = [panel_zero()]
+    let step = GloveStep { kind: 1 }
+    assert glove_pressure(skin, faces, [0], [0], tree, point, [], [], [], [],
+        mut sites, mut buckets, mut cells, mut heads, mut picked, mut force,
+        mut field[..0], mut trial[..0], mut step) == 1
+    assert step.stage == GLOVE_PROJECT && step.selected == 1 && picked[0] == 0
+    assert step.used == 8 && step.first == 1 && step.written == 1
+    let ids = [0u64]
+    for length in [0u64, 7] {
+        assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+            mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+            mut force, mut field[..length], mut trial[..0], mut step) == 0
+    }
+    assert step.pass == 0 && step.round == 0
+    step.first = 0
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force, mut field, mut trial[..0], mut step) == 0
+    step.first = 1
+    step.pass = 23
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force, mut field, mut trial[..0], mut step) == 1
+    assert step.stage == GLOVE_RESAMPLE && step.round == 1 && step.first == 0
+    field = [point3(0.0, 0.0, 0.009); 8]
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force, mut field, mut trial[..0], mut step) == 1
+    assert step.stage == GLOVE_PROJECT && step.first == 1 && step.written == 0
+    step.round = 4
+    step.pass = 23
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force[..0], mut field, mut trial[..0], mut step) == 1
+    assert step.stage == GLOVE_SHIFT && step.first == 0
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force[..0], mut field, mut trial, mut step) == 1
+    assert step.stage == GLOVE_DONE && (trial[0].z - 0.006).abs() < 1e-14
+    assert glove_pressure(skin, faces, [0], [0], tree, point, ids, [], [], [],
+        mut sites, mut buckets, mut cells[..0], mut heads[..0], mut picked[..0],
+        mut force[..0], mut field, mut trial, mut step) == 0
+}
+
+priv fn glove_test_leaf() -> BvhNode {
+    BvhNode { low: panel_zero(), high: head_splat(1.0), start: 0, end: 1, left: 0, right: 0 }
+}
+
+priv fn gather_glove(base: [Position], mut samples: [u64], mut work: GloveWork) -> u8 {
+    let skin = [panel_zero(), head_axis(0), head_axis(1)]
+    collect_glove(skin, [tri(0,1,2)], [0], [0], [glove_test_leaf()], base, mut samples, mut work, { _ => false })
+}
+
+test "glove activation keeps strict clearance and an inactive shell spends no relaxation pass" {
+    let threshold = 0.0015f64
+    let above = 0.0015000000000000002f64
+    assert above > threshold
+    for z in [0.0f64, above - threshold, -0.01] {
+        let p = [point3(0.1, 0.1, -z)]
+        let picks = [0u64]
+        for clear in [0u8, 1] {
+            let work = glove_work(1, 3, clear)
+            assert gather_glove(p, mut picks, mut work) == 0
+            let active = z > 0.0 || (z == 0.0 && clear == 0)
+            assert (work.step.gate == GLOVE_ACTIVE) == active
+            if z >= 0.0 {
+                assert work.pressure.len() == 1
+                assert work.pressure[0].target == if z == 0.0 { threshold } else { above }
+            } else {
+                assert work.pressure.is_empty()
+            }
+        }
+    }
+}
+
+test "glove solve skips incomplete storage, reports the right stage and never accepts a partial trial" {
+    let skin = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [tri(0,1,2)]
+    let nodes = [glove_test_leaf()]
+    let p = [panel_zero(); 2]
+    let picks = [0u64; 2]
+    let trial = GloveTrial { kind: 3, clear: 0 }
+    let work = glove_work(2, 3, 0)
+    let panels: Vec<GlovePanel> = []
+    let limits: Vec<GloveLimit> = []
+    assert glove_constraints(skin, faces, [0], [0], nodes, p, p, faces, [], mut work,
+        mut panels, mut limits, mut trial, { _ => false }) == PROBE_SAMPLE
+    assert gather_glove(p, mut picks, mut work) == 0
+    assert glove_constraints(skin, faces, [0], [0], nodes, p, p, faces, [], mut work,
+        mut panels, mut limits, mut trial, { _ => false }) == PROBE_SLOPE
+    let field = Vec.filled(work.sites.len(), panel_zero())
+    let invalid = field.len()
+    let shifted = [panel_zero(); 2]
+    assert settle_glove(skin, faces, [0], [0], nodes, p, picks[..work.step.selected], [], [], [1, invalid],
+        mut work, mut field, mut shifted, mut trial, { _ => false }) == PROBE_PROJECT
+    assert shifted == p && trial.selected == 0
+    assert solve_glove(skin, faces, [0], [0], nodes, p, p, [], [], mut picks[..0],
+        mut shifted, mut trial, { _ => false }) == PROBE_SAMPLE
+    assert solve_glove(skin, faces, [0], [0], nodes, p, p, [], [], mut picks,
+        mut shifted[..1], mut trial, { _ => false }) == PROBE_SAMPLE
+    assert shifted == p && trial.selected == 0
+    let bad = glove_work(2, 3, 0)
+    assert gather_glove(p, mut picks, mut bad) == 0
+    bad.step.pass = 1
+    assert settle_glove(skin, faces, [0], [0], nodes, p, picks[..bad.step.selected], [], [], [],
+        mut bad, mut field[..0], mut shifted, mut trial, { _ => false }) == PROBE_SAMPLE
+}
+
+@tag("native")
+test "glove samples keep the first probe across batches and retire both force buffers before shifting" {
+    let skin = [point3(-2.0,-2.0,0.0),point3(2.0,-2.0,0.0),point3(0.0,2.0,0.0)]
+    let faces = [tri(0,1,2)]
+    let nodes = [BvhNode { low: skin[0], high: point3(2.0,2.0,0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let points = Vec.filled(1025, point3(0.0,0.0,-0.003))
+    points[511].x = -0.001
+    points[512].x = -0.0
+    points[513].x = 0.00125
+    points[1024].x = 0.004
+    let picks = Vec.filled(1025,0u64)
+    let out = Vec.filled(1025,panel_zero())
+    for kind in [1u32, 3] {
+        let work = glove_work(1025, kind, 0)
+        let trial = GloveTrial { kind, clear: 0 }
+        assert collect_glove(skin, faces, [0], [0], nodes, points, mut picks, mut work, { _ => false }) == 0
+        assert work.ready && work.pressure.len() == work.step.selected
+        let n = if kind == 3 { 4u64 } else { 3u64 }
+        assert work.step.selected == n
+        assert picks[0] == 0 && picks[1] == 511 && picks[n - 1] == 1024
+        if n == 4 { assert picks[2] == 513 }
+        let field = Vec.filled(work.sites.len(), point3(0.0,0.0,0.009))
+        work.step.stage = GLOVE_RESAMPLE
+        work.step.first = 0
+        work.step.round = if kind == 3 { 3u32 } else { 4u32 }
+        assert settle_glove(skin, faces, [0], [0], nodes, points, picks[..n], [], [], [],
+            mut work, mut field, mut out, mut trial, { _ => false }) == 0
+        assert work.pressure.is_empty() && work.scratch.is_empty()
+        assert work.step.selected == n && work.step.stage == GLOVE_DONE && work.step.first == points.len()
+        assert picks[0] == 0 && picks[1] == 511 && picks[n - 1] == 1024
+        if n == 4 { assert picks[2] == 513 }
+        for i in 0..points.len() {
+            assert panel_norm(sub3(out[i],add3(points[i],field[0]))) < 1e-14
+        }
+    }
+    let dense = Vec.filled(513, point3(0.0,0.0,-0.003))
+    for i in 0..512u64 { dense[i].x = i.to_f64() * 0.002 - 0.5 }
+    dense[512] = dense[0]
+    let work = glove_work(513, 1, 0)
+    work.pressure.reserve(512)
+    let capacity = work.pressure.cap()
+    let trial = GloveTrial { kind: 1, clear: 0 }
+    assert collect_glove(skin, faces, [0], [0], nodes, dense, mut picks[..513], mut work, { _ => false }) == 0
+    assert work.step.selected == 512 && work.pressure.len() == 512 && work.pressure.cap() == capacity
+    let field = Vec.filled(work.sites.len(), panel_zero())
+    work.step.stage = GLOVE_RESAMPLE
+    work.step.first = 0
+    work.step.round = 1
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut work, mut field, mut out[..513], mut trial, { _ => true }) == PROBE_CANCEL
+    work.step.stage = GLOVE_SHIFT
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut work, mut field, mut out[..513], mut trial, { _ => false }) == PROBE_SHIFT
+    let fresh = glove_work(513, 1, 0)
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut fresh, mut field, mut out[..513], mut trial, { _ => false }) == PROBE_SAMPLE
+    assert collect_glove(skin, faces, [0], [0], nodes, dense, mut picks[..513], mut fresh, { _ => false }) == 0
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut fresh, mut field[..1], mut out[..513], mut trial, { _ => false }) == PROBE_SAMPLE
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut fresh, mut field, mut out[..513], mut trial, { _ => false }) == PROBE_SAMPLE
+    let stale = glove_work(513, 1, 0)
+    assert collect_glove(skin, faces, [0], [0], nodes, dense, mut picks[..513], mut stale, { _ => false }) == 0
+    stale.step.stage = GLOVE_DONE
+    assert settle_glove(skin, faces, [0], [0], nodes, dense, picks[..512], [], [], [],
+        mut stale, mut field, mut out[..513], mut trial, { _ => false }) == PROBE_SHIFT
+}
+
+@tag("native")
+test "glove site ceiling still allows exactly 200000 distinct corners" {
+    let skin = [point3(-2.0,-2.0,0.0),point3(2.0,-2.0,0.0),point3(0.0,2.0,0.0)]
+    let faces = [tri(0,1,2)]
+    let tree = [BvhNode { low: skin[0], high: point3(2.0,2.0,0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let sparse = Vec.with_capacity<Position>(25001)
+    for i in 0..25001u64 { sparse.push(point3(i.to_f64() * 0.025,0.0,0.0)) }
+    let ids = Vec.filled(25001, 0u64)
+    for n in [25000u64, 25001] {
+        let work = glove_work(n,0,0)
+        assert collect_glove(skin, faces, [0], [0], tree, sparse[..n], mut ids[..n],
+            mut work, { _ => false }) == 0
+        assert work.ready == (n == 25000)
+        if work.ready { assert work.sites.len() == 200000 }
+    }
+}
+
+@tag("native")
+test "an active contact on either side of a page survives re-sampling without another scratch allocation" {
+    let skin = [panel_zero(),head_axis(0),head_axis(1)]
+    let faces = [tri(0,1,2)]
+    let tree = [glove_test_leaf()]
+    for index in [0u64,512,1024] {
+        let p = Vec.filled(1025,point3(0.1,0.1,0.0))
+        p[index].z = -0.002
+        let picks = Vec.filled(1025,0u64)
+        let work = glove_work(1025,3,1)
+        assert gather_glove(p, mut picks, mut work) == 0
+        assert work.step.gate == GLOVE_ACTIVE
+        let capacity = work.scratch.cap()
+        let field = Vec.filled(work.sites.len(),panel_zero())
+        let out = Vec.filled(1025,panel_zero())
+        let trial = GloveTrial { kind: 3, clear: 1 }
+        work.step.stage = GLOVE_RESAMPLE
+        work.step.round = 1
+        work.step.first = 0
+        // A malformed graph rejects the trial only after re-sampling completes.
+        assert settle_glove(skin, faces, [0], [0], tree, p, picks[..work.step.selected], [], [], [0],
+            mut work, mut field, mut out, mut trial, { _ => false }) == PROBE_PROJECT
+        assert work.scratch.cap() == capacity && work.scratch.len() == 512
+        assert work.step.first == work.step.selected && work.step.stage == GLOVE_PROJECT
+        assert work.pressure.len() == work.step.selected
+    }
+}
+
+@tag("native")
+test "final glove limits borrow probe keys and stride crossings only above 8192" {
+    let skin = [panel_zero(),head_axis(0),head_axis(1)]
+    let faces = [tri(0,1,2)]
+    let tree = [glove_test_leaf()]
+    let pos = Vec.filled(1025,point3(0.1,0.1,-0.002))
+    pos[1].x += 0.02
+    pos[2].y += 0.02
+    let ids = Vec.filled(1025,0u64)
+    let work = glove_work(1025,3,0)
+    assert gather_glove(pos, mut ids, mut work) == 0
+    let n = work.sites.len()
+    let crossed = Vec.filled(8193,0u32)
+    let cloth = Vec.filled(4097,faces[0])
+    for i in 0..4096u64 { crossed[2*i+1] = 0xffffffff }
+    let panels: Vec<GlovePanel> = []
+    let limits: Vec<GloveLimit> = []
+    let trial = GloveTrial { kind: 3, clear: 0 }
+    assert glove_constraints(skin, faces, [0], [0], tree, pos, pos, cloth, crossed,
+        mut work, mut panels, mut limits, mut trial, { _ => false }) == 0
+    assert panels.len() == 4097 && limits.len() == n && work.sites.len() == n
+    for limit in limits { assert limit.radius == 0.005 && limit.gradient == 0.15 }
+    for panel in panels { assert panel.target.to_bits() == panels[0].target.to_bits() }
+    let tail = Vec.filled(257,1u32)
+    tail[0] = 0
+    tail[256] = 0
+    let sparse = [faces[0],tri(0,0,0)]
+    let compact: Vec<GlovePanel> = []
+    limits = []
+    assert glove_constraints(skin, faces, [0], [0], tree, pos, pos, sparse, tail,
+        mut work, mut compact, mut limits, mut trial, { _ => false }) == 0
+    assert compact.len() == 2 && compact.cap() == 256
+    panels = []
+    limits = []
+    assert glove_constraints(skin, faces, [0], [0], tree, [], pos, cloth, crossed[..8192],
+        mut work, mut panels, mut limits, mut trial, { _ => false }) == PROBE_PANEL
+    panels = []
+    assert glove_constraints(skin, faces, [0], [0], tree, [], pos, cloth, crossed[..8192],
+        mut work, mut panels, mut limits, mut trial, { _ => true }) == PROBE_CANCEL
+    assert glove_constraints(skin, faces, [0], [0], tree, [], pos, cloth, [],
+        mut work, mut panels, mut limits, mut trial, { _ => true }) == PROBE_COUNT
+    assert glove_constraints(skin, faces, [0], [0], tree, pos, pos, cloth, [],
+        mut work, mut panels, mut limits, mut trial, { _ => true }) == PROBE_CANCEL
+    assert glove_constraints(skin, faces, [0], [0], tree, pos, pos, [], [],
+        mut work, mut panels, mut limits, mut trial, { _ => true }) == PROBE_CANCEL
+}
+
+@tag("native")
+test "a stop at every glove operation discards the complete proposal" {
+    let skin = [panel_zero(),head_axis(0),head_axis(1)]
+    let faces = [tri(0,1,2)]
+    let tree = [glove_test_leaf()]
+    let pos = Vec.filled(1025,point3(0.1,0.1,-0.002))
+    pos[1].x += 0.02
+    pos[2].y += 0.02
+    let ids = Vec.filled(1025,0u64)
+    let out = Vec.filled(1025,panel_zero())
+    let trial = GloveTrial { kind: 3, clear: 0 }
+    let stages: Vec<u8> = []
+    let code = solve_glove(skin, faces, [0], [0], tree, pos, pos, faces, [0],
+        mut ids, mut out, mut trial) { stage =>
+        stages.push(stage)
+        false
+    }
+    assert code == 0 && trial.selected == 3
+    for target in [PROBE_SAMPLE,PROBE_PANEL,PROBE_SLOPE,PROBE_LIMIT,PROBE_CONTOUR,PROBE_PROJECT,PROBE_SHIFT] {
+        assert stages.contains(target)
+    }
+    for at in 0..stages.len() {
+        let seen = 0u64
+        let status = solve_glove(skin, faces, [0], [0], tree, pos, pos, faces, [0],
+            mut ids, mut out, mut trial) { stage =>
+            assert stage == stages[seen]
+            seen += 1
+            seen == at + 1
+        }
+        assert status == PROBE_CANCEL && trial.selected == 0
+    }
+}
+
+@tag("native")
+test "glove sizing defers both output buffers and keeps the selected prefix exact" {
+    let skin = [panel_zero(),head_axis(0),head_axis(1)]
+    let faces = [tri(0,1,2)]
+    let tree = [glove_test_leaf()]
+    let pos = Vec.filled(1025,point3(0.1,0.1,-0.002))
+    pos[511].x += 0.02
+    pos[1024].y += 0.02
+    let ids = Vec.filled(1025,0u64)
+    let out = Vec.filled(1025,panel_zero())
+    let trial = GloveTrial { kind: 3, clear: 0 }
+    assert solve_glove(skin, faces, [0], [0], tree, pos, pos, [], [], mut ids[..0],
+        mut out[..0], mut trial, { stage => stage == PROBE_PROJECT }) == 0
+    let n = trial.selected
+    assert n == 3
+    assert solve_glove(skin, faces, [0], [0], tree, pos, pos, [], [], mut ids[..n-1],
+        mut out, mut trial, { _ => false }) == PROBE_SAMPLE
+    assert trial.selected == 0
+    assert solve_glove(skin, faces, [0], [0], tree, pos, pos, [], [], mut ids[..n],
+        mut out, mut trial, { _ => false }) == 0
+    assert trial.selected == n && ids[0] == 0 && ids[1] == 511 && ids[2] == 1024
+    let full = Vec.filled(1025,panel_zero())
+    assert solve_glove(skin, faces, [0], [0], tree, pos, pos, [], [], mut ids,
+        mut full, mut trial, { _ => false }) == 0
+    assert trial.selected == n
+    for i in 0..full.len() { assert out[i] == full[i] }
+    assert solve_glove(skin, faces, [0], [0], tree, pos, [], [], [], mut ids[..0],
+        mut out[..0], mut trial, { _ => false }) == PROBE_COUNT
+    assert trial.selected == 0
+}

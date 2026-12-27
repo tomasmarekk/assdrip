@@ -1,0 +1,244 @@
+namespace ad_core
+
+// Coordinates in metres. A zero span disables the body-space field without
+// disabling the transition between independently sampled arm and rib meshes.
+@repr(C)
+pub struct SleeveGrid {
+    pub origin: Position
+    pub center: Position
+    pub neck: Position
+    pub height: f64
+    pub span: f64
+    pub cell: f64
+    pub has_neck: u32
+}
+
+@repr(C)
+pub struct SleevePlan {
+    pub base: Position
+    pub x: Position
+    pub y: Position
+    pub z: Position
+    pub mask: f64
+    pub amount: f64
+    pub across: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct SleeveContact {
+    pub arm: f64
+    pub ribs: f64
+    pub amount: f64
+    pub share: f64
+}
+
+priv fn fade(x: f64) -> f64 {
+    x.clamp(0.0, 1.0)
+}
+
+priv fn sleeve_basis(x: f64) -> Position {
+    let a = 0.5 - x
+    let b = 0.5 + x
+    point3(0.5 * (a * a), 0.75 - x * x, 0.5 * (b * b))
+}
+
+// The front layers of a collar share an anchor near the base of the neck,
+// so the chin cannot attract a different layer as the wearer tips the head.
+priv fn collar_probe(p: Position, grid: SleeveGrid) -> Position {
+    if grid.has_neck == 0 { return p }
+    let v = divide3(sub3(p, grid.neck), grid.span)
+    let anchor = fade((0.39 - v.x.abs()) / 0.125) * fade((v.z - 0.01) / 0.10) *
+        fade((v.y + 0.28) / 0.16) * fade((0.23 - v.y) / 0.09)
+    let center = add3(grid.neck, scale3(point3(v.x * 0.55, 0.0, 0.163), grid.span))
+    add3(scale3(p, 1.0 - 0.60 * anchor), scale3(center, 0.60 * anchor))
+}
+
+// Leave one cell on either side of every signed 32-bit lattice index.
+priv fn sleeve_cell(base: Position) -> bool {
+    finite3(base) && base.x.abs().max(base.y.abs()).max(base.z.abs()) <= 2147483646.0
+}
+
+// Prepare the quadratic B-spline basis before masking pinned rows.
+priv fn sleeve_plan(
+    grid: SleeveGrid, pass: u32, points: [Position], mut plans: [SleevePlan],
+) -> u32 {
+    if pass > 2 || points.len() != plans.len() || !finite3(grid.origin) ||
+        !grid.height.is_finite() || grid.height <= 0.0 ||
+        !grid.cell.is_finite() || grid.cell <= 0.0 ||
+        !grid.span.is_finite() || grid.span < 0.0 ||
+        !finite3(grid.center) || (grid.has_neck != 0 && !finite3(grid.neck)) { return 0 }
+    for i in 0..points.len() {
+        let p = points[i]
+        if !finite3(p) { return 0 }
+        plans[i].mask = 0.0
+        plans[i].amount = 0.0
+        plans[i].across = 0.0
+        if pass == 0 {
+            // A cuff near a hip must still follow the wrist.
+            let x = (p.x - grid.origin.x).abs() / grid.height
+            let y = (p.y - grid.origin.y) / grid.height
+            plans[i].mask = fade((y - 0.62) / 0.04) * fade((0.88 - y) / 0.04) *
+                fade((x - 0.03) / 0.025) * fade((0.18 - x) / 0.025)
+        }
+        if grid.span == 0.0 { continue }
+        let d = divide3(sub3(p, grid.center), grid.span)
+        let side = d.x.abs()
+        let probe = p
+        if pass == 0 {
+            let down = -d.y
+            let core = fade((0.49 - side) / 0.20)
+            let arm = fade((side - 0.64) / 0.22) * fade((1.32 - side) / 0.26)
+            let across = core.max(arm).max(fade((0.25 - down) / 0.21))
+            plans[i].amount = across * fade((1.64 - down) / 0.26) * fade((down + 0.65) / 0.20)
+            probe = collar_probe(p, grid)
+        } else if pass == 1 {
+            let r = point3((side - 0.56) / 0.35, (d.y + 0.44) / 0.46, (d.z - 0.07) / 0.46)
+            let f = fade((1.0 - dot3(r, r)) * 1.6)
+            plans[i].amount = 0.42 * f * f * (3.0 - 2.0 * f)
+        } else {
+            let r = point3((side - 0.70) / 0.51, (d.y + 0.44) / 0.72, (d.z - 0.05) / 0.77)
+            let f = fade((1.0 - dot3(r, r)) * 2.0)
+            let back = fade((0.155 - d.z) / 0.18)
+            plans[i].across = fade((side - 0.51) / 0.18).max(0.65 * back)
+            plans[i].amount = 0.8 * f * f * (3.0 - 2.0 * f)
+        }
+        if plans[i].amount <= 0.0 { continue }
+        let q = divide3(sub3(probe, grid.origin), grid.cell)
+        let base = point3(q.x.round(), q.y.round(), q.z.round())
+        if !sleeve_cell(base) { return 0 }
+        let local = sub3(q, base)
+        plans[i].base = base
+        plans[i].x = sleeve_basis(local.x)
+        plans[i].y = sleeve_basis(local.y)
+        plans[i].z = sleeve_basis(local.z)
+    }
+    1
+}
+
+/// Replace the torso mask with the amount that survives the distance limit
+/// and compute the arm's share of the two independent surface samples.
+priv fn sleeve_contacts(height: f64, range: f64, mut contacts: [SleeveContact]) -> u32 {
+    if !height.is_finite() || height <= 0.0 || !range.is_finite() || range <= 0.0 { return 0 }
+    for c in mut contacts {
+        if !c.arm.is_finite() || !c.ribs.is_finite() || c.arm < 0.0 || c.ribs < 0.0 ||
+            !(c.amount >= 0.0 && c.amount <= 1.0) { return 0 }
+        let far = c.arm.max(c.ribs)
+        let mask = c.amount
+        c.amount = 0.0
+        c.share = 0.0
+        if far > range { continue }
+        let amount = mask * fade(3.0 * (1.0 - (c.arm + c.ribs) / (height * 0.074))) *
+            fade((range - far) / (height * 0.005))
+        if amount <= 0.0 { continue }
+        let a = c.arm * c.arm.sqrt()
+        let b = c.ribs * c.ribs.sqrt()
+        if a + b < 1e-12 { continue }
+        c.amount = amount
+        c.share = b / (a + b)
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct ArmPoint {
+    pub local: Position
+    pub mask: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct ArmEdge {
+    pub edge: u64
+    pub fraction: f64
+    pub threshold: f64
+}
+
+pub fn armhole_points(
+    points: [Position], center: Position, span: f64, mut out: [ArmPoint],
+) -> u32 {
+    if points.len() != out.len() || !span.is_finite() || span <= 0.0 { return 0 }
+    for i in 0..points.len() {
+        let p = divide3(sub3(points[i], center), span)
+        if !finite3(p) { return 0 }
+        let r = point3((p.x.abs() - 0.58) / 0.44, (p.y + 0.47) / 0.60, (p.z - 0.02) / 0.50)
+        let t = fade(2.0 * (1.0 - dot3(r, r)))
+        out[i] = ArmPoint { local: p, mask: t * t * (3.0 - 2.0 * t) }
+    }
+    1
+}
+
+/// Compare a narrow triangle's apex to its projection on the longest edge.
+/// A geometric exclusion never inspects the three source rows.
+priv fn armhole_edge(a: ArmPoint, b: ArmPoint, c: ArmPoint, span: f64) -> ArmEdge {
+    let skip = ArmEdge { edge: 3, fraction: 0.0, threshold: 0.0 }
+    if a.mask == 0.0 && b.mask == 0.0 && c.mask == 0.0 { return skip }
+    let p = [a.local, b.local, c.local]
+    let i = bind_edge(p)
+    let j = (i + 1) % 3
+    let k = (i + 2) % 3
+    let edge = sub3(p[j], p[i])
+    let length = dot3(edge, edge)
+    if length < 1e-10 || length > 1.0 / 144.0 { return skip }
+    let t = fade(dot3(sub3(p[k], p[i]), edge) / length)
+    let offset = sub3(p[k], add3(scale3(p[i], 1.0 - t), scale3(p[j], t)))
+    let h = dot3(offset, offset).sqrt()
+    if h * h >= 0.21 * 0.21 * length { return skip }
+    ArmEdge { edge: i, fraction: t, threshold: 5.25 * h.max(0.0001 / span) }
+}
+
+pub fn armhole_faces(
+    points: [ArmPoint], faces: [Triangle], span: f64, source: [BoundaryRow],
+    weights: [Weight], arm: [u8], mut marked: [u8],
+) -> u32 {
+    if points.len() != source.len() || points.len() != marked.len() ||
+        !span.is_finite() || span <= 0.0 { return 0 }
+    for face in faces {
+        let a = face.a.to_u64()
+        let b = face.b.to_u64()
+        let c = face.c.to_u64()
+        if a >= points.len() || b >= points.len() || c >= points.len() { return 0 }
+        let edge = armhole_edge(points[a], points[b], points[c], span)
+        if !armhole_select(edge, [a,b,c], source, weights, arm, mut marked) { return 0 }
+    }
+    1
+}
+
+/// Resolve the shoulder frame, then test the thin faces. A skipped face
+/// must not inspect its weight rows, even when a later row is malformed.
+/// 0 invalid, 1 stopped, 2 unchanged, 3 open the selected sites.
+@export("ad_armhole_faces")
+pub fn armhole_region(
+    positions: [Position], faces: [Triangle], center: Position, span: f64,
+    source: [BoundaryRow], weights: [Weight], arm: [u8],
+    mut points: [ArmPoint], mut marked: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    prepare_armhole(positions, faces, center, span, source, weights, arm, mut points,
+        mut marked) { _ => stopped(stop) }
+}
+
+priv fn prepare_armhole(
+    positions: [Position], faces: [Triangle], center: Position, span: f64,
+    source: [BoundaryRow], weights: [Weight], arm: [u8],
+    mut points: [ArmPoint], mut marked: [u8], cancelled: u64 -> bool,
+) -> u32 {
+    let n = positions.len()
+    if points.len() != n || marked.len() != n || source.len() != n { return 0 }
+    let start = 0u64
+    while start < n {
+        if cancelled(start) { return 1 }
+        let end = std.num.min(start + 1024, n)
+        if armhole_points(positions[start..end], center, span, mut points[start..end]) != 1 { return 0 }
+        for i in start..end { marked[i] = 0 }
+        start = end
+    }
+    start = 0
+    while start < faces.len() {
+        if cancelled(n + start) { return 1 }
+        let end = std.num.min(start + 1024, faces.len())
+        if armhole_faces(points, faces[start..end], span, source, weights, arm, mut marked) != 1 { return 0 }
+        start = end
+    }
+    for flag in marked {
+        if flag != 0 { return 3 }
+    }
+    2
+}

@@ -1,0 +1,142 @@
+namespace ad_core
+
+priv fn fbx_joint(i: u64) -> u64 { 100 + 3 * i }
+priv fn fbx_material(i: u64) -> u64 { 1000000 + 8 * i }
+
+priv fn fbx_pose_node(mut b: Fbx, id: u64, matrix: [f64; 16]) {
+    let h = fbx_begin(mut b, "PoseNode", 0)
+    fbx_id(mut b, "Node", id)
+    fbx_matrix(mut b, "Matrix", matrix)
+    fbx_end(mut b, h)
+}
+
+priv fn fbx_rig(mut b: Fbx, joints: [FbxJoint], labels: [str]) {
+    let skin = fbx_object(mut b, "Deformer", 3, "Skin", "Skin")
+    fbx_number(mut b, "Version", 101)
+    fbx_label(mut b, "SkinningType", "Linear")
+    fbx_end(mut b, skin)
+    let first = 0u32
+    for i in 0..joints.len() {
+        let id = fbx_joint(i)
+        let (model, props) = fbx_model(mut b, id, labels[i], "LimbNode")
+        fbx_vector(mut b, "Lcl Translation", "Lcl Translation", joints[i].position)
+        fbx_vector(mut b, "Lcl Rotation", "Lcl Rotation", joints[i].degrees)
+        fbx_vector(mut b, "Lcl Scaling", "Lcl Scaling", joints[i].scale)
+        let p = fbx_property(mut b, "InheritType", "enum", ["", ""], 1)
+        fbx_int(mut b, 1)
+        fbx_leaf(mut b, p)
+        fbx_end(mut b, props)
+        fbx_end(mut b, model)
+        let attr = fbx_object(mut b, "NodeAttribute", id + 1, labels[i], "LimbNode")
+        fbx_label(mut b, "TypeFlags", "Skeleton")
+        fbx_end(mut b, attr)
+        // Keep empty clusters to preserve the same skeleton across garments.
+        let cluster = fbx_object(mut b, "Deformer", id + 2, labels[i], "Cluster")
+        fbx_number(mut b, "Version", 100)
+        let count = joints[i].end - first
+        fbx_span(mut b, "Indexes", 12, first, count)
+        fbx_span(mut b, "Weights", 13, first, count)
+        first = joints[i].end
+        fbx_matrix(mut b, "Transform", joints[i].inverse)
+        fbx_matrix(mut b, "TransformLink", joints[i].bind)
+        fbx_end(mut b, cluster)
+    }
+    let pose = fbx_object(mut b, "Pose", 4, "BindPose", "BindPose")
+    fbx_label(mut b, "Type", "BindPose")
+    fbx_number(mut b, "Version", 100)
+    fbx_number(mut b, "NbPoseNodes", joints.len().to_u32() + 1)
+    fbx_pose_node(mut b, 2, [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                            0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0])
+    for i in 0..joints.len() { fbx_pose_node(mut b, fbx_joint(i), joints[i].bind) }
+    fbx_end(mut b, pose)
+}
+
+priv fn fbx_texture(mut b: Fbx, id: u64, file: str) {
+    let video = fbx_object(mut b, "Video", id + 1, file, "Clip")
+    fbx_label(mut b, "Type", "Clip")
+    fbx_label(mut b, "Filename", file)
+    fbx_label(mut b, "RelativeFilename", file)
+    fbx_end(mut b, video)
+    let texture = fbx_object(mut b, "Texture", id, file, "")
+    fbx_label(mut b, "Type", "TextureVideoClip")
+    fbx_number(mut b, "Version", 202)
+    let name = fbx_begin(mut b, "TextureName", 1)
+    fbx_class(mut b, file, "Texture")
+    fbx_leaf(mut b, name)
+    let media = fbx_begin(mut b, "Media", 1)
+    fbx_class(mut b, file, "Video")
+    fbx_leaf(mut b, media)
+    fbx_label(mut b, "FileName", file)
+    fbx_label(mut b, "RelativeFilename", file)
+    fbx_end(mut b, texture)
+}
+
+priv fn fbx_surfaces(mut b: Fbx, materials: [FbxMaterial], labels: [str]) {
+    let index = 0u64
+    for i in 0..materials.len() {
+        let m = materials[i]
+        let id = fbx_material(i)
+        let h = fbx_object(mut b, "Material", id, labels[index], "")
+        index += 1
+        fbx_number(mut b, "Version", 102)
+        fbx_label(mut b, "ShadingModel", "phong")
+        let props = fbx_begin(mut b, "Properties70", 0)
+        fbx_vector(mut b, "DiffuseColor", "Color",
+                   [m.color[0].to_f64(), m.color[1].to_f64(), m.color[2].to_f64()])
+        let diffuse = fbx_property(mut b, "DiffuseFactor", "Number", ["", "A"], 1)
+        fbx_double(mut b, 1.0)
+        fbx_leaf(mut b, diffuse)
+        for key in ["Roughness", "Metallic"] {
+            let p = fbx_property(mut b, key, "double", ["Number", "U"], 1)
+            fbx_double(mut b, if key == "Roughness" { m.roughness.to_f64() } else { m.metallic.to_f64() })
+            fbx_leaf(mut b, p)
+        }
+        fbx_end(mut b, props)
+        fbx_end(mut b, h)
+        for j in 0..3u32 {
+            if (m.maps & (1u32 << j)) == 0 { continue }
+            fbx_texture(mut b, id + 1 + 2 * j.to_u64(), labels[index])
+            index += 1
+        }
+    }
+}
+
+priv fn fbx_link(mut b: Fbx, child: u64, parent: u64) {
+    let h = fbx_begin(mut b, "C", 3)
+    fbx_text(mut b, "OO")
+    fbx_long(mut b, child)
+    fbx_long(mut b, parent)
+    fbx_leaf(mut b, h)
+}
+
+priv fn fbx_connections(mut b: Fbx, joints: [FbxJoint], materials: [FbxMaterial]) {
+    let group = fbx_begin(mut b, "Connections", 0)
+    fbx_link(mut b, 2, 0)
+    fbx_link(mut b, 1, 2)
+    fbx_link(mut b, 3, 1)
+    for i in 0..joints.len() {
+        let id = fbx_joint(i)
+        let parent = joints[i].parent
+        fbx_link(mut b, id, if parent == 0xffffffff { 0u64 } else { fbx_joint(parent.to_u64()) })
+        fbx_link(mut b, id + 1, id)
+        fbx_link(mut b, id + 2, 3)
+        fbx_link(mut b, id, id + 2)
+    }
+    let keys = ["DiffuseColor", "NormalMap", "ORM"]
+    for i in 0..materials.len() {
+        let id = fbx_material(i)
+        fbx_link(mut b, id, 2)
+        for j in 0..3u32 {
+            if materials[i].maps & (1u32 << j) == 0 { continue }
+            let t = id + 1 + 2 * j.to_u64()
+            fbx_link(mut b, t + 1, t)
+            let h = fbx_begin(mut b, "C", 4)
+            fbx_text(mut b, "OP")
+            fbx_long(mut b, t)
+            fbx_long(mut b, id)
+            fbx_text(mut b, keys[j.to_u64()])
+            fbx_leaf(mut b, h)
+        }
+    }
+    fbx_end(mut b, group)
+}

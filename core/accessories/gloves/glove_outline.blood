@@ -1,0 +1,214 @@
+namespace ad_core
+
+// Search both a measured and an authored long axis before refining a
+// registration. A step is one width trial or one sweep over the three axes.
+@repr(C)
+pub struct GloveOutline {
+    pub turn: [Position; 3]
+    pub shift: Position
+    pub axis: Position
+    pub across: Position
+    pub vertical: Position
+    pub old: f64
+    pub best: f64
+    pub step: u64
+}
+
+// Pair adjacent samples to reuse the same skin coordinates. Keep the two
+// forward gaps separate so that the sum still follows the input order.
+priv fn outline_pair(
+    a: Position, b: Position, skin: [Position], mut surface: [f64],
+) -> (f64, f64) {
+    let first = 0.16
+    let second = 0.16
+    for i in 0..skin.len() {
+        let d = sub3(skin[i], a)
+        let e = sub3(skin[i], b)
+        let x = d.x * d.x + d.y * d.y + d.z * d.z
+        let y = e.x * e.x + e.y * e.y + e.z * e.z
+        first = if x < first { x } else { first }
+        second = if y < second { y } else { second }
+        let next = if x < surface[i] { x } else { surface[i] }
+        surface[i] = if y < next { y } else { next }
+    }
+    (first, second)
+}
+
+priv fn outline_cost(
+    points: [Position], turn: [Position; 3], origin: Position,
+    skin: [Position], sign: f64, mut surface: [f64], limit: f64,
+) -> f64 {
+    for s in mut surface { s = 1.0 }
+    let inside = 0.0
+    let count = 0u64
+    let last = panel_zero()
+    for p in points {
+        let q = add3(columns3(turn, p), origin)
+        if q.y > 0.20 { continue }
+        count += 1
+        if (count & 1) == 1 { last = q; continue }
+        let (first, second) = outline_pair(last, q, skin, mut surface)
+        inside += first
+        inside += second
+        // Omitted cuffs can only reduce the final denominator. The remaining
+        // squared distances and the reverse cost cannot lower this bound.
+        if inside / points.len().to_f64() >= limit { return limit }
+    }
+    if (count & 1) == 1 {
+        let (gap, _) = outline_pair(last, last, skin, mut surface)
+        inside += gap
+    }
+    let sum = 0.0
+    for i in 0..skin.len() {
+        let emphasis = if skin[i].x + skin[i].z * sign > 0.42 { 4.0f64 } else { 1.0 }
+        sum += surface[i].min(0.16) * emphasis
+    }
+    1.5 * (sum / skin.len().to_f64()) + inside / count.to_f64().max(1.0)
+}
+
+priv fn outline_test(
+    points: [Position], turn: [Position; 3], shift: Position,
+    skin: [Position], sign: f64, mut costs: [f64], mut fit: GloveOutline,
+) {
+    let loss = outline_cost(points, turn, shift, skin, sign, mut costs, fit.best)
+    if loss < fit.best {
+        fit.best = loss
+        fit.turn = turn
+        fit.shift = shift
+    }
+}
+
+priv fn outline_reject(v: Position, axis: Position) -> Position {
+    sub3(v, scale3(axis, dot3(v, axis)))
+}
+
+priv fn glove_half_turn() -> [Position; 3] {
+    [point3(-1.0, 0.0, 0.0), head_axis(1), point3(0.0, 0.0, -1.0)]
+}
+
+// Retain the signed zero terms of the axis-angle transform. An orientation
+// change and a translation both start at the best pose before this axis.
+priv fn outline_rotation(axis: Position, angle: f64) -> [Position; 3] needs { DressMath } {
+    let s = scale3(axis, DressMath.sin(angle))
+    let c = DressMath.cos(angle)
+    let w = 1.0 - c
+    let xy = axis.x * axis.y * w
+    let xz = axis.x * axis.z * w
+    let yz = axis.y * axis.z * w
+    [point3(axis.x * axis.x * w + c, xy + s.z, xz - s.y),
+     point3(xy - s.z, axis.y * axis.y * w + c, yz + s.x),
+     point3(xz + s.y, yz - s.x, axis.z * axis.z * w + c)]
+}
+
+priv fn outline_final(
+    samples: [Position], skin: [Position], sign: f64, mut costs: [f64], mut fit: GloveOutline,
+) -> u32 {
+    if fit.best >= 0.033 || fit.best >= fit.old * 0.60 { return 1 }
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for p in samples {
+        let q = add3(columns3(fit.turn, p), fit.shift)
+        if q.y >= -0.88 && q.y < -0.25 {
+            lo = lo.min(q.x)
+            hi = hi.max(q.x)
+        }
+    }
+    if !lo.is_finite() { return 1 }
+    if hi + lo < -0.035 {
+        fit.turn = foot_compose(glove_half_turn(), fit.turn)
+        fit.shift = columns3(glove_half_turn(), fit.shift)
+    }
+    let allowance = [point3(1.15, 0.0, 0.0), head_axis(1), point3(0.0, 0.0, 1.36)]
+    fit.turn = foot_compose(allowance, fit.turn)
+    fit.shift = sub3(columns3(allowance, fit.shift), scale3(head_axis(1), 0.04))
+    if outline_cost(samples, fit.turn, fit.shift, skin, sign, mut costs, fit.old) < fit.old { 2 } else { 1 }
+}
+
+/// Match coverage in both directions. The original pose must improve by
+/// at least 40 percent before adding room across the palm and knuckles.
+/// 0 invalid, 1 no proposal, 2 accepted, 3 resume, 4 cancelled.
+@export("ad_glove_outline")
+pub fn glove_outline(
+    samples: [Position], current: [Position], skin: [Position], sign: f64,
+    detailed: u32, cancelled: u32, mut fit: GloveOutline,
+) -> u32 {
+    if detailed > 1 || cancelled > 1 || sign.abs() != 1.0 || fit.step > 15 { return 0 }
+    if samples.len() == 0 || skin.len() == 0 { return 1 }
+    let costs = Vec.filled<f64>(skin.len(), 1.0)
+    if fit.step == 0 {
+        for p in samples { if !finite3(p) { return 0 } }
+        if glove_axis(samples, mut fit.axis) == 0 { return 1 }
+        let across: Vec<Position> = []
+        for p in samples { across.push(outline_reject(p, fit.axis)) }
+        let axis = panel_zero()
+        if glove_axis(across, mut axis) == 0 { return 1 }
+        let .Some(direction) = unit3(outline_reject(axis, fit.axis)) else { return 1 }
+        fit.across = direction
+        let (lo, hi) = dress_bounds(samples)
+        let size = sub3(hi, lo)
+        let vertical = if size.y > size.x { 1u32 } else { 0 }
+        if size.z > size.x.max(size.y) { vertical = 2 }
+        fit.vertical = head_axis(vertical)
+        let identity = [head_axis(0), head_axis(1), head_axis(2)]
+        fit.old = outline_cost(current, identity, panel_zero(), skin, sign, mut costs, std.f64.INFINITY)
+        if fit.old < 0.04 { return 1 }
+        fit.best = std.f64.INFINITY
+        fit.step = 1
+    }
+    while fit.step <= 8 {
+        let i = fit.step - 1
+        fit.step += 1
+        let axis = if i < 4 { fit.axis } else { fit.vertical }
+        let .Some(across) = unit3(outline_reject(fit.across, axis)) else { continue }
+        let up = if (i & 2) == 0 { axis } else { scale3(axis, -1.0) }
+        let orientation = foot_transpose([across, up, cross3(across, up)])
+        let lo = head_splat(std.f64.INFINITY)
+        let hi = head_splat(std.f64.NEG_INFINITY)
+        for v in samples {
+            let p = columns3(orientation, v)
+            lo = low3(lo, p)
+            hi = high3(hi, p)
+        }
+        let size = sub3(hi, lo)
+        if size.x.min(size.y).min(size.z) <= 1e-8 { continue }
+        if cancelled != 0 { return 4 }
+        let nominal = (0.95 / size.x).clamp(1.50 / size.y, 2.50 / size.y)
+        let width = if (i & 1) == 0 { nominal } else { nominal * 1.16 }
+        let a = head_splat(std.f64.INFINITY)
+        let b = head_splat(std.f64.NEG_INFINITY)
+        for v in samples {
+            let p = columns3(orientation, v)
+            let d = (p.y - lo.y) * width - 1.23
+            if d >= -0.4 && d <= 0.0 { a = low3(a, p); b = high3(b, p) }
+        }
+        let mid = scale3(add3(a, b), 0.5)
+        if !finite3(mid) { continue }
+        mid.y = lo.y + 1.23 / width
+        let pivot = columns3(foot_transpose(orientation), mid)
+        for flip in [false, true] {
+            let r = if flip { foot_compose(glove_half_turn(), orientation) } else { orientation }
+            let turn = [scale3(r[0], width), scale3(r[1], width), scale3(r[2], width)]
+            let shift = scale3(columns3(turn, pivot), -1.0)
+            outline_test(samples, turn, shift, skin, sign, mut costs, mut fit)
+        }
+        return 3
+    }
+    if !fit.best.is_finite() { return 1 }
+    let at = fit.step - 9
+    let count = if detailed == 1 { 6u64 } else { 3 }
+    if at >= count { return outline_final(samples, skin, sign, mut costs, mut fit) }
+    if cancelled != 0 { return 4 }
+    let full = [0.09f64, 0.06, 0.045, 0.0225, 0.015, 0.0075]
+    let step = if detailed == 1 { full[at] } else { [0.09f64, 0.045, 0.0225][at] }
+    for axis in [head_axis(0), head_axis(1), head_axis(2)] {
+        let base = fit.turn
+        let shift = fit.shift
+        for amount in [-step, step] {
+            let rot = provide { DressMath } { outline_rotation(axis, amount) }
+            outline_test(samples, foot_compose(rot, base), columns3(rot, shift), skin, sign, mut costs, mut fit)
+            outline_test(samples, base, add3(shift, scale3(axis, amount)), skin, sign, mut costs, mut fit)
+        }
+    }
+    fit.step += 1
+    3
+}

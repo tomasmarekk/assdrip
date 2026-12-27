@@ -1,0 +1,125 @@
+namespace ad_core
+
+priv fn mixed_far(p: Position) -> bool {
+    p.x.abs().max(p.y.abs()).max(p.z.abs()) > 3.0
+}
+
+// A centimetre export contains a glove and boot on each side, while the
+// rest of the suit is near the origin in metres. Only build islands once
+// both pairs satisfy the size and ground tests. Status 3 excludes the
+// entire mesh, while a later batch may still change status 1 or 2.
+@export("ad_mixed_scan")
+pub fn mixed_scan(box: Bounds, points: [Position], mut pairs: [Bounds]) -> u32 {
+    if pairs.len() != 4 || !finite3(box.low) || !finite3(box.high) { return 0 }
+    let width = box.high.x - box.low.x
+    if width < 100.0 || width >= 170.0 || box.low.z > -80.0 || box.high.z.abs() > 2.0 ||
+        (box.low.x + box.high.x).abs() > 4.0 { return 3 }
+    for p in points {
+        if !finite3(p) { return 0 }
+        if !mixed_far(p) || p.x == 0.0 { continue }
+        let side = if p.x > 0.0 { 1u64 } else { 0 }
+        let i = if p.z < -65.0 { side } else { side + 2 }
+        pairs[i].low = low3(pairs[i].low, p)
+        pairs[i].high = high3(pairs[i].high, p)
+    }
+    for side in 0..2u64 {
+        let glove = pairs[side]
+        let foot = pairs[side + 2]
+        let g = sub3(glove.high, glove.low)
+        let f = sub3(foot.high, foot.low)
+        if glove.low.x.abs().min(glove.high.x.abs()) < 45.0 || glove.high.z > -75.0 ||
+            g.x < 8.0 || g.x >= 24.0 || g.z < 8.0 || g.z >= 28.0 ||
+            foot.low.x.abs().min(foot.high.x.abs()) < 6.0 || f.z < 20.0 || f.z >= 48.0 ||
+            f.y < 18.0 || f.y >= 42.0 || foot.high.z.abs() > 2.0 { return 2 }
+    }
+    1
+}
+
+// Labels remain private to the pending mesh. The seam-connected islands
+// must form a partition, and no island can cross between the unit systems.
+@export("ad_mixed_restore")
+pub fn mixed_restore(ids: [u64], ends: [u64], mut labels: [u8], mut points: [Position]) -> u32 {
+    if ids.len() != points.len() || labels.len() != points.len() { return 0 }
+    let outer = 1u8
+    let suit = 2u8
+    let trousers = 3u8
+    let harness = 4u8
+    let from = 0u64
+    let sleeves = [false; 2]
+    let legs = [false; 2]
+    for end in ends {
+        if end <= from || end > ids.len() { return 0 }
+        let group = ids[from..end]
+        from = end
+        let .Some(box) = pattern_bounds(points, group) else { return 0 }
+        let a = box.lo
+        let b = box.hi
+        let center = scale3(add3(a, b), 0.5)
+        let size = sub3(b, a)
+        let label = harness
+        if mixed_far(a) || mixed_far(b) {
+            if a.x * b.x <= 0.0 || (a.z < -65.0 && b.z >= -65.0) { return 2 }
+            label = outer
+        } else if center.y < -0.65 {
+            if a.y < -1.35 && b.y > -1.28 {
+                if a.x < -0.45 { sleeves[0] = true }
+                if b.x > 0.45 { sleeves[1] = true }
+            }
+            label = suit
+        } else if b.y > 0.30 {
+            if size.y > 0.55 {
+                if a.x < -0.10 { legs[0] = true }
+                if b.x > 0.10 { legs[1] = true }
+            }
+            label = trousers
+        } else if a.y < -0.27 && b.y < 0.0 && size.y > 0.28 && center.x.abs() > 0.12 {
+            label = suit
+        } else if center.x.abs() > 0.15 && size.z > 0.14 && a.z < -0.09 && b.z > 0.05 {
+            label = trousers
+        }
+        for i in group {
+            if labels[i] != 0 { return 0 }
+            if label == outer && !mixed_far(points[i]) { return 2 }
+            labels[i] = label
+        }
+    }
+    if from != ids.len() { return 0 }
+    if !(sleeves[0] && sleeves[1] && legs[0] && legs[1]) { return 2 }
+
+    let strap = empty_band()
+    let pants = empty_band()
+    let lowest = std.f64.INFINITY
+    for i in 0..points.len() {
+        let p = points[i]
+        if labels[i] == harness { include_point(mut strap, p) }
+        if labels[i] == trousers { include_point(mut pants, p) }
+        if labels[i] == suit { lowest = lowest.min(p.y) }
+    }
+    let rise = lowest.abs()
+    let length = pants.hi.y - pants.lo.y
+    let span = sub3(strap.hi, strap.lo)
+    if length < 0.9 || length >= 1.24 || span.z < 0.4 || span.z >= 0.65 ||
+        span.x < 0.27 || span.x >= 0.48 || rise < 1.50 || rise >= 1.95 { return 2 }
+    // Place the harness about the centre of its entire waist band.
+    let band = empty_band()
+    for i in 0..points.len() {
+        if labels[i] == harness && points[i].z > strap.hi.z - 0.08 { include_point(mut band, points[i]) }
+    }
+    let .Some(center) = band_center(band) else { return 2 }
+    let pivot = rise * 0.60 + center.z
+    for i in 0..points.len() {
+        let p = points[i]
+        let label = labels[i]
+        points[i] = if label == suit {
+            point3(p.x, -p.y, -p.z)
+        } else if label == trousers {
+            point3(p.x, pants.hi.y + rise * 0.032 - p.y, -p.z)
+        } else if label == harness {
+            point3(p.x - center.x, pivot - p.z, p.y - center.y)
+        } else {
+            scale3(point3(p.x, -p.z, p.y), 0.01)
+        }
+        labels[i] = if p.z < -65.0 { 1 } else { 0 }
+    }
+    1
+}

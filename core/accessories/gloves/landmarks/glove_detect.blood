@@ -1,0 +1,184 @@
+namespace ad_core
+
+// Search the wrist in both directions. Each batch traverses one complete
+// cut. The host can cancel before the next, without exposing a partial hand.
+@repr(C)
+pub struct DigitScan {
+    pub bounds: Bounds
+    pub step: u32
+    pub left: u32
+    pub groups: [[u64; 2]; 5]
+}
+
+// Stable descending Y, X, Z preference on tied spans. Both choices
+// are rotations so reversing the cuff never changes handedness.
+priv fn digit_orientation(size: Position, reverse: bool) -> [Position; 3] {
+    let basis = [head_axis(1), head_axis(0), head_axis(2)]
+    for i in 1..3u64 {
+        let v = basis[i]
+        let extent = dot3(size, v)
+        let j = i
+        while j > 0 {
+            let prev = dot3(size, basis[j - 1])
+            if prev > extent || (prev == extent && prev.to_bits() <= extent.to_bits()) { break }
+            basis[j] = basis[j - 1]
+            j -= 1
+        }
+        basis[j] = v
+    }
+    let up = if reverse { scale3(basis[0], -1.0) } else { basis[0] }
+    foot_transpose([basis[1], up, cross3(basis[1], up)])
+}
+
+priv const FINGER_CUTS: [f64; 8] = [-0.20f64, -0.23, -0.17, -0.26, -0.14, -0.29, -0.32, -0.11]
+
+// Islands are stable by centre X, including -0.0 before +0.0. Keep the
+// depth-first visit order inside each island, even when reversing the row.
+priv fn digit_order(bounds: [PatternBand], mut groups: [[u64; 2]]) -> bool {
+    let order = [0u64, 1, 2, 3, 4]
+    for i in 1..5u64 {
+        let x = (bounds[i].lo.x + bounds[i].hi.x) * 0.5
+        let j = i
+        while j > 0 {
+            let prev = bounds[order[j - 1]]
+            let y = (prev.lo.x + prev.hi.x) * 0.5
+            if y < x || (y == x && y.to_bits() >= x.to_bits()) { break }
+            order[j] = order[j - 1]
+            j -= 1
+        }
+        order[j] = i
+    }
+    let a = bounds[order[0]].lo.y
+    let b = bounds[order[4]].lo.y
+    if a.max(b) < bounds[order[2]].lo.y + 0.085 || (a - b).abs() < 0.03 { return false }
+    let sorted = [[0u64; 2]; 5]
+    for i in 0..5u64 {
+        let j = if a < b { 4 - i } else { i }
+        sorted[i] = groups[order[j]]
+    }
+    for i in 0..5u64 { groups[i] = sorted[i] }
+    true
+}
+
+priv fn digit_islands(
+    points: [Position], offsets: [u64], links: [u64], ids: [u64], cut: f64, mark: u8,
+    mut seen: [u8], mut order: [u32], mut groups: [[u64; 2]],
+) -> u32 {
+    let n = points.len()
+    let bounds = [empty_band(); 5]
+    let end = 0u64
+    let count = 0u64
+    for i in ids {
+        if i >= n { return 0 }
+        if seen[i] == mark || points[i].y > cut { continue }
+        // Visited vertices grow from the front. The stack grows backwards
+        // from the end. Mark on push so a vertex can occupy only one slot.
+        // The opposite hand has zero local Y and cannot pass any cut.
+        // Keep only this side's slots and reject stale cross-hand rows.
+        if end >= order.len() { return 0 }
+        let start = end
+        let top = order.len() - 1
+        order[top] = i.to_u32()
+        seen[i] = mark
+        let band = empty_band()
+        while top < order.len() {
+            let j = order[top].to_u64()
+            top += 1
+            order[end] = j.to_u32()
+            end += 1
+            include_point(mut band, points[j])
+            let (a, b) = (offsets[j], offsets[j + 1])
+            if a > b || b > links.len() { return 0 }
+            for k in links[a..b] {
+                if k >= n { return 0 }
+                if seen[k] != mark && points[k].y <= cut {
+                    if top <= end { return 0 }
+                    seen[k] = mark
+                    top -= 1
+                    order[top] = k.to_u32()
+                }
+            }
+        }
+        let span = sub3(band.hi, band.lo)
+        if end - start < 6 || span.y <= 0.025 || band.hi.y <= cut - 0.05 {
+            end = start
+            continue
+        }
+        if count == 5 || span.x > 0.21 || span.z > 0.24 { return 1 }
+        bounds[count] = band
+        groups[count] = [start, end]
+        count += 1
+    }
+    if count == 5 && digit_order(bounds, mut groups) { 2 } else { 1 }
+}
+
+// Once five tubes have matched, a nearly flat bend is ambiguous. Do not
+// retry a different section in that case, as it can reverse chirality.
+priv fn digit_curl(points: [Position], order: [u32], groups: [[u64; 2]]) -> Option<(Position, Position, f64)> {
+    let bounds = [empty_band(); 5]
+    for d in 1..5u64 {
+        for j in groups[d][0]..groups[d][1] { include_point(mut bounds[d], points[order[j].to_u64()]) }
+    }
+    let .Some(index) = band_center(bounds[1]) else { return .None }
+    let .Some(pinky) = band_center(bounds[4]) else { return .None }
+    let across = sub3(index, pinky)
+    across.y = 0.0
+    let .Some(x) = unit3(across) else { return .None }
+    let z = cross3(x, head_axis(1))
+    let curl = 0.0f64
+    for d in 1..5u64 {
+        let tip = empty_band()
+        let base = empty_band()
+        for j in groups[d][0]..groups[d][1] {
+            let p = points[order[j].to_u64()]
+            if p.y < bounds[d].lo.y + 0.04 { include_point(mut tip, p) }
+            if p.y > bounds[d].hi.y - 0.04 { include_point(mut base, p) }
+        }
+        let .Some(t) = band_center(tip) else { return .None }
+        let .Some(b) = band_center(base) else { return .None }
+        curl += dot3(sub3(t, b), z)
+    }
+    if curl.abs() < 0.025 { return .None }
+    .Some((x, z, curl))
+}
+
+/// Return 0 for invalid data, 1 for no match, 2 for a fully oriented
+/// hand, or 3 to try the next cut on the same buffers.
+@export("ad_glove_detect")
+pub fn glove_detect(
+    source: [Position], offsets: [u64], links: [u64], ids: [u64],
+    mut local: [Position], mut seen: [u8], mut order: [u32], mut scan: DigitScan,
+) -> u32 {
+    let n = source.len()
+    if n > 0xffffffff || scan.step >= 16 || local.len() != n || seen.len() != n ||
+        ids.len() > n || order.len() != ids.len() ||
+        offsets.len() != n + 1 || offsets[0] != 0 || offsets[n] != links.len() { return 0 }
+    let step = scan.step.to_u64()
+    if step % 8 == 0 {
+        let size = sub3(scan.bounds.high, scan.bounds.low)
+        let span = size.x.max(size.y).max(size.z)
+        if span < 1e-8 { return 1 }
+        let axis = digit_orientation(size, step != 0)
+        let aspect = columns3(axis, size).x / span
+        if !(aspect >= 0.32 && aspect < 0.95) { return 1 }
+        let mid = scale3(add3(scan.bounds.low, scan.bounds.high), 0.5)
+        for i in ids {
+            if i >= n { return 0 }
+            local[i] = divide3(columns3(axis, sub3(source[i], mid)), span)
+            if !finite3(local[i]) { return 0 }
+        }
+    }
+    let status = digit_islands(local, offsets, links, ids, FINGER_CUTS[step % 8], (step + 1).to_u8(),
+        mut seen, mut order, mut scan.groups)
+    if status == 0 { return 0 }
+    if status == 1 {
+        scan.step += 1
+        return if scan.step < 16 { 3u32 } else { 1u32 }
+    }
+    let .Some((x, z, curl)) = digit_curl(local, order, scan.groups) else { return 1 }
+    scan.left = if curl > 0.0 { 1 } else { 0 }
+    let sign = if curl > 0.0 { 1.0f64 } else { -1.0 }
+    let turn = foot_transpose([x, head_axis(1), scale3(z, sign)])
+    for i in ids { local[i] = columns3(turn, local[i]) }
+    2
+}

@@ -1,0 +1,61 @@
+namespace ad_core
+
+test "contact index orders face identities and preserves changes across batches" {
+    let a = FacePair { first: 3, second: 6 }
+    let b = FacePair { first: 0, second: 2 }
+    let c = FacePair { first: 0, second: 3 }
+    let original = [a, c, b]
+    assert contact_index(mut original) == 1
+    assert original[0].second == 2 && original[1].second == 3 && original[2].first == 3
+    let x = SelfHit { first: 3, second: 6, coplanar: 0 }
+    let y = SelfHit { first: 1, second: 3, coplanar: 1 }
+    let z = SelfHit { first: 0, second: 2, coplanar: 1 }
+    let seen = [0u8, 0, 0]
+    let changed = [0u8, 0]
+    let scan = blank_scan()
+    let faces = [tri(0, 1, 2); 7]
+    let unused: [u8; 0] = []
+    assert contact_folds(faces, [y, x], mut unused, mut scan, original, mut seen, mut changed) == 1
+    assert changed[..].eq([1, 0]) && seen[..].eq([0, 0, 1])
+    assert contact_folds(faces, [z, y], mut unused, mut scan, original, mut seen, mut changed) == 1
+    assert changed[..].eq([0, 1]) && seen[..].eq([1, 0, 1])
+    let empty: Vec<u8> = []
+    assert contact_folds(faces, [x, z], mut unused, mut scan, original, mut empty, mut changed) == 1
+    assert changed[..].eq([0, 0])
+    assert contact_folds(faces, [x], mut unused, mut scan, original, mut seen, mut changed) == 0
+    assert contact_folds(faces, [x, z], mut unused, mut scan, original, mut seen[..2], mut changed) == 0
+    assert scan.cloth_pairs == 6 && scan.cloth_first == 0 && scan.cloth_second == 2
+    let marks = [1u8; 3]
+    assert contact_folds(faces, [y, z], mut marks, mut scan, original, mut seen, mut changed) == 1
+    assert changed[..].eq([1, 0]) && marks[..].eq([3, 3, 3]) && scan.cloth_pairs == 8
+    assert contact_folds(faces[..2], [x, z], mut unused, mut scan, original, mut seen, mut changed) == 0
+    assert contact_folds(faces, [x, z], mut unused, mut scan, original, mut seen, mut changed[..1]) == 0
+    original[1].second = 0
+    assert contact_index(mut original) == 0
+}
+
+test "contact folds use minimum pair identity without affecting the signed area" {
+    let points = test_points()
+    let faces = [tri(0, 1, 2), tri(0, 1, 3), tri(0, 1, 4)]
+    let scan = blank_scan()
+    let marks = [0u8, 0, 0, 0, 1]
+    let seen: [u8; 0] = []
+    let added: [u8; 0] = []
+    let x = SelfHit { first: 1, second: 2, coplanar: 1 }
+    let y = SelfHit { first: 0, second: 2, coplanar: 0 }
+    let z = SelfHit { first: 0, second: 1, coplanar: 0 }
+    assert contact_folds(faces, [x], mut marks, mut scan, [], mut seen, mut added) == 1
+    assert marks[..].eq([2, 2, 0, 2, 3])
+    assert contact_folds(faces, [y, z], mut marks, mut scan, [], mut seen, mut added) == 1
+    assert scan.cloth_pairs == 3 && scan.cloth_first == 0 && scan.cloth_second == 1
+    assert marks[..].eq([2, 2, 2, 2, 3])
+    let flags = [0u8, 0]
+    scan.minimum_sq = 0.000004
+    let out = [0u32]
+    assert contact_summary(points, points, faces[..2], mut marks, 0, 1.5, mut flags, mut scan, mut out) == 1
+    assert scan.faces == 0 && scan.percent == 0.0 && scan.minimum_mm == 2.0
+    assert contact_folds(faces[..2], [x], mut marks, mut scan, [], mut seen, mut added) == 0
+    assert contact_folds(faces, [x], mut marks[..4], mut scan, [], mut seen, mut added) == 0
+    scan.cloth_pairs = std.u64.MAX
+    assert contact_folds(faces, [x], mut marks, mut scan, [], mut seen, mut added) == 0
+}

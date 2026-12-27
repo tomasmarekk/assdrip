@@ -1,0 +1,137 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct FbxSourceBone {
+    pub node: u64
+    pub parent: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct FbxTake {
+    pub begin: f64
+    pub end: f64
+    pub rate: f64
+    pub frames: u64 = 0
+    pub numerator: u32 = 0
+    pub denominator: u32 = 0
+}
+
+// The host interns exact names by source bone ID. A scene node index
+// includes intervening non-bones and need not equal either rig's bone ID.
+// Keep the full name correspondence immutable: a weighted joint can use a
+// parent whose own bind matrix differs, provided its parent name matches.
+priv fn fbx_parent(source: [FbxSourceBone], names: [u64], id: u64, parent: u64) -> bool {
+    let actual = source[id].parent
+    if parent == NO_PARENT { return actual == NO_PARENT }
+    parent < names.len() && actual < source.len() && names[parent] == actual
+}
+
+// A take requires every joint, in order, before timing can be checked.
+priv fn fbx_take(
+    source: [FbxSourceBone], names: [u64], mut parents: [u64], mut take: FbxTake,
+) -> u32 {
+    let count = source.len()
+    if count == 0 || count > 10000 || parents.len() != count || names.len() != count { return 0 }
+    for i in 0..count {
+        let id = names[i]
+        if id >= count { return 5 + i.to_u32() }
+        if !fbx_parent(source, names, id, parents[i]) { return 2 }
+    }
+    let rate = take.rate
+    if !(rate >= 1.0 && rate <= 240.0 && take.end >= take.begin) { return 3 }
+    let frames = ((take.end - take.begin) * rate).round() + 1.0
+    if !(frames >= 1.0 && frames <= 36000.0 && frames * count.to_f64() <= 8000000.0) { return 4 }
+    let ntsc = rate * 1001.0
+    let den: u32 = if (rate - rate.round()).abs() < 1e-6 {
+        1
+    } else if (ntsc - ntsc.round()).abs() < 0.01 && rate < 240.0 {
+        1001
+    } else {
+        1000
+    }
+    take.frames = frames.to_u64()
+    take.numerator = (rate * den.to_f64()).round().to_u32()
+    take.denominator = den
+    for i in 0..count { parents[i] = source[names[i]].node }
+    1
+}
+
+priv fn fbx_same_bind(matrices: [f64], a: u64, b: u64) -> bool {
+    for j in 0..16u64 {
+        if !((matrices[16 * a + j] - matrices[16 * b + j]).abs() <= 1e-4) { return false }
+    }
+    true
+}
+
+// An incompatible garment remains an editable static mesh. Check every
+// used joint and all row boundaries before changing even one influence.
+priv fn fbx_rebind(
+    source: [FbxSourceBone], names: [u64], mut parents: [u64], matrices: [f64],
+    offsets: [u32], mut skin: [Influence],
+) -> u32 {
+    let count = source.len()
+    if count == 0 || count > 65535 || names.len() == 0 || names.len() > 10000 ||
+        parents.len() != names.len() || matrices.len() != 16 * (count + names.len()) ||
+        offsets.len() < 2 || offsets[0] != 0 || offsets[offsets.len()-1].to_u64() != skin.len() {
+        return 0
+    }
+    for i in 0..names.len() {
+        let id = names[i]
+        let matches = id < count && fbx_parent(source, names, id, parents[i]) &&
+            fbx_same_bind(matrices, id, count + i)
+        parents[i] = if matches { id } else { NO_PARENT }
+    }
+    let compatible = true
+    for i in 1..offsets.len() {
+        let a = offsets[i-1].to_u64()
+        let b = offsets[i].to_u64()
+        if b <= a || b - a > 64 || b > skin.len() { return 0 }
+        for j in a..b {
+            let id = skin[j].bone.to_u64()
+            if id >= parents.len() { return 0 }
+            if parents[id] == NO_PARENT { compatible = false }
+        }
+    }
+    if !compatible { return 2 }
+    for i in 1..offsets.len() {
+        let a = offsets[i-1].to_u64()
+        let b = offsets[i].to_u64()
+        let sorted = true
+        for j in a..b {
+            skin[j].bone = parents[skin[j].bone.to_u64()].to_u32()
+            if j > a && skin[j-1].bone > skin[j].bone { sorted = false }
+        }
+        if !sorted {
+            std.slice.sort_unstable_by(mut skin[a..b]) { x, y => x.bone.cmp(y.bone) }
+        }
+    }
+    1
+}
+
+/// Resolve both FBX consumers against an indexed skeleton. The parent
+/// scratch becomes the node list for animation or the garment palette.
+@export("ad_fbx_correspondence")
+pub fn fbx_correspondence(
+    source: [FbxSourceBone], names: [u64], mut parents: [u64], mut take: [FbxTake],
+    matrices: [f64], offsets: [u32], mut skin: [Influence],
+) -> u32 {
+    if take.len() == 0 {
+        return fbx_rebind(source, names, mut parents, matrices, offsets, mut skin)
+    }
+    if take.len() != 1 || matrices.len() != 0 || offsets.len() != 0 || skin.len() != 0 { return 0 }
+    fbx_take(source, names, mut parents, mut take[0])
+}
+
+/// Change the basis in place on the final matrix page. Preserve both
+/// products, including their order and the signed zeros in the inverse.
+@export("ad_fbx_components")
+pub fn fbx_components(basis: [f64], inverse: [f64], mut matrices: [f64]) -> u32 {
+    if basis.len() != 16 || inverse.len() != 16 || matrices.len() % 16 != 0 { return 0 }
+    for i in 0..matrices.len() / 16 {
+        let at = i * 16
+        let first = multiply_pose(basis, matrices[at..at + 16])
+        let world = multiply_pose(first, inverse)
+        for j in 0..16u64 { matrices[at + j] = world[j] }
+    }
+    1
+}

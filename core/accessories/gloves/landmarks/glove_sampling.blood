@@ -1,0 +1,174 @@
+namespace ad_core
+
+// The normalized input spans at most 17 cells along each axis. Account
+// for the two endpoint cells, including roundoff near integer boundaries.
+// A 19^3 bitset fits in 215 words. Keep source indices in insertion order
+// after those words so the final stride depends on all occupied cells.
+priv const GLOVE_WORDS: u64 = 215
+priv const GLOVE_CELLS: u64 = 6859
+
+@repr(C)
+pub struct GloveSampling {
+    pub root: Position
+    pub frame: [Position; 3]
+    pub length: f64
+    pub middle: Position
+    pub scale: f64
+    pub lo: Position
+    pub hi: Position
+    pub turn: [Position; 3]
+    pub shift: Position
+    pub cursor: u64
+    pub count: u64
+    pub skin: u64
+    pub phase: u64
+}
+
+priv fn glove_relative(s: GloveSampling, p: Position) -> Position {
+    divide3(sub3(p, s.middle), s.scale)
+}
+
+priv fn glove_local(s: GloveSampling, p: Position) -> Position {
+    divide3(columns3(foot_transpose(s.frame), sub3(p, s.root)), s.length)
+}
+
+priv fn glove_cell(p: Position, width: f64) -> Position {
+    point3((p.x * width).floor(), (p.y * width).floor(), (p.z * width).floor())
+}
+
+priv fn glove_first(cell: Position, mut bits: [u32]) -> Option<bool> {
+    if !(cell.x >= 0.0 && cell.x < 19.0 && cell.y >= 0.0 && cell.y < 19.0 &&
+         cell.z >= 0.0 && cell.z < 19.0) { return .None }
+    let id = cell.x.to_u64() + 19 * (cell.y.to_u64() + 19 * cell.z.to_u64())
+    let bit = 1u32 << (id % 32).to_u32()
+    let fresh = (bits[id / 32] & bit) == 0
+    bits[id / 32] |= bit
+    .Some(fresh)
+}
+
+priv fn glove_cloud_bounds(points: [Position], mut s: GloveSampling) -> u32 {
+    if s.cursor == 0 {
+        s.lo = head_splat(std.f64.INFINITY)
+        s.hi = head_splat(std.f64.NEG_INFINITY)
+    }
+    let end = std.num.min(s.cursor + 4096, points.len())
+    for i in s.cursor..end {
+        let p = points[i]
+        if !finite3(p) { return 0 }
+        s.lo = low3(s.lo, p)
+        s.hi = high3(s.hi, p)
+    }
+    s.cursor = end
+    let size = sub3(s.hi, s.lo)
+    s.scale = size.x.max(size.y).max(size.z)
+    // A collapsed glove yields no proposal even when already cancelled.
+    // Once the extent clears the threshold, cancellation takes precedence.
+    if end < points.len() { return if s.scale < 1e-8 { 4 } else { 3 } }
+    if s.scale < 1e-8 { return 1 }
+    s.middle = scale3(add3(s.lo, s.hi), 0.5)
+    if !s.scale.is_finite() || !finite3(s.middle) { return 0 }
+    s.lo = glove_cell(glove_relative(s, s.lo), 17.0)
+    s.cursor = 0
+    s.phase = 1
+    3
+}
+
+priv fn glove_coarse(
+    points: [Position], current: [Position], mut words: [u32],
+    mut out: [Position], mut s: GloveSampling,
+) -> u32 {
+    if s.count > GLOVE_CELLS || GLOVE_WORDS + s.count > words.len() { return 0 }
+    if s.cursor == 0 {
+        s.count = 0
+        for i in 0..GLOVE_WORDS { words[i] = 0 }
+    }
+    let end = std.num.min(s.cursor + 1024, points.len())
+    for i in s.cursor..end {
+        let cell = sub3(glove_cell(glove_relative(s, points[i]), 17.0), s.lo)
+        let .Some(fresh) = glove_first(cell, mut words) else { return 0 }
+        if fresh {
+            if GLOVE_WORDS + s.count >= words.len() || s.count == GLOVE_CELLS { return 0 }
+            words[GLOVE_WORDS + s.count] = i.to_u32()
+            s.count += 1
+        }
+    }
+    s.cursor = end
+    if end < points.len() { return 3 }
+    if s.count < 64 { return 1 }
+    let stride = (s.count + 479) / 480
+    let n = (s.count + stride - 1) / stride
+    if out.len() < 2 * n { return 0 }
+    for k in 0..n {
+        let i = words[GLOVE_WORDS + k * stride].to_u64()
+        if i >= points.len() { return 0 }
+        let source = glove_relative(s, points[i])
+        let old = glove_local(s, current[i])
+        if !finite3(source) || !finite3(old) { return 0 }
+        out[k] = source
+        out[n + k] = old
+    }
+    s.cursor = 0
+    s.count = n
+    s.skin = 0
+    s.phase = 2
+    for i in 0..GLOVE_WORDS { words[i] = 0 }
+    3
+}
+
+priv fn glove_body(
+    body: [Position], mut words: [u32], mut out: [Position], mut s: GloveSampling,
+) -> u32 needs { DressMath } {
+    if s.count == 0 || s.count > 480 || s.skin > GLOVE_CELLS || 2 * s.count + s.skin > out.len() { return 0 }
+    let end = std.num.min(s.cursor + 4096, body.len())
+    for i in s.cursor..end {
+        let q = glove_local(s, body[i])
+        if !finite3(q) { return 0 }
+        if q.y < -1.35 || q.y >= 0.1 || DressMath.hypot(q.x, q.z) >= 0.6 { continue }
+        let cell = add3(glove_cell(q, 10.0), point3(6.0, 14.0, 6.0))
+        let .Some(fresh) = glove_first(cell, mut words) else { return 0 }
+        if fresh {
+            let at = 2 * s.count + s.skin
+            if at >= out.len() { return 0 }
+            out[at] = q
+            s.skin += 1
+        }
+    }
+    s.cursor = end
+    if end < body.len() { return 3 }
+    if s.skin < 32 { return 1 }
+    s.phase = 3
+    2
+}
+
+/// Prepare paired source and existing poses, then wrist-local skin.
+/// Reuse the normalization to place either accepted turn in world space.
+/// Return 0 on invalid inputs, 1 for sparse geometry, 2 when ready or
+/// 3 at a cancellation boundary. Resume 4 until the extent is known.
+@export("ad_glove_clouds")
+pub fn glove_clouds(
+    points: [Position], current: [Position], body: [Position], mut words: [u32],
+    mut out: [Position], mut s: GloveSampling,
+) -> u32 {
+    if !finite3(s.root) || !s.length.is_finite() || s.length <= 0.0 { return 0 }
+    for axis in s.frame { if !finite3(axis) { return 0 } }
+    if s.phase != 0 && (!s.scale.is_finite() || s.scale < 1e-8 || !finite3(s.middle)) { return 0 }
+    if s.phase == 3 {
+        if points.len() != out.len() || points.len() > 1024 { return 0 }
+        for i in 0..points.len() {
+            let q = add3(columns3(s.turn, glove_relative(s, points[i])), s.shift)
+            let p = add3(s.root, scale3(columns3(s.frame, q), s.length))
+            if !finite3(p) { return 0 }
+            out[i] = p
+        }
+        return 2
+    }
+    if points.len() != current.len() || points.len() > INCOMING.to_u64() ||
+        body.len() > INCOMING.to_u64() || words.len() < GLOVE_WORDS ||
+        s.cursor > (if s.phase == 2 { body.len() } else { points.len() }) { return 0 }
+    if s.phase == 0 { return glove_cloud_bounds(points, mut s) }
+    if s.phase == 1 { return glove_coarse(points, current, mut words, mut out, mut s) }
+    if s.phase == 2 {
+        return provide { DressMath } { glove_body(body, mut words, mut out, mut s) }
+    }
+    0
+}

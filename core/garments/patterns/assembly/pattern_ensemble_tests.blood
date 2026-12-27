@@ -1,0 +1,92 @@
+namespace ad_core
+
+@tag("native")
+test "ensemble sloped sleeve reaches the hand and preserves the torso" {
+    let elbow = point3(0.18, 0.675, -0.005)
+    let hand = point3(0.255, 0.585, 0.087)
+    let points: Vec<Position> = []
+    for i in 0..51u64 {
+        let center = pattern_mix(point3(0.16, 0.72, -0.05), point3(0.32, 0.56, 0.0), i.to_f64() / 50.0)
+        for corner in 0..16u64 {
+            let angle = corner.to_f64() * 6.283185307179586 / 16.0
+            let axis = provide { DressMath } { foot_pitch(angle)[1] }
+            points.push(add3(center, scale3(point3(axis.y, axis.y, axis.z), 0.02)))
+        }
+    }
+    let .Some((origin, span)) = ensemble_measure(points) else { assert false; return }
+    let v = panel_zero()
+    let s = EnsembleSleeve {
+        offset: v, elbow: v, axis: v, rotation: [0.0f64; 4], bend: v, stretch: v, measured: 1,
+    }
+    assert ensemble_bend(origin, span, elbow, hand, mut s)
+    let wrist = point3(0.312, 0.568, -0.0025)
+    assert pattern_norm(sub3(ensemble_sleeve(s, wrist), hand)) < 0.012
+    let band = point3(0.02, 0.02, 0.0)
+    let width = sub3(ensemble_sleeve(s, add3(wrist, band)), ensemble_sleeve(s, sub3(wrist, band)))
+    assert (2.0 * pattern_norm(band) - pattern_norm(width)).abs() < 0.002
+    let torso = point3(0.08, 0.66, -0.055)
+    assert ensemble_sleeve(s, torso) == add3(torso, point3(0.0, 0.0, 0.022))
+    assert ensemble_measure(points[0..80]) is .None
+}
+
+test "ensemble crest must be separate before lifting" {
+    let original = [
+        point3(0.0, 0.78, 0.0), point3(0.04, 0.79, 0.02), point3(-0.05, 0.91, 0.06),
+        point3(0.05, 0.91, 0.06), point3(0.0, 0.93, -0.05), point3(0.05, 1.0, 0.07),
+    ]
+    let points = original
+    assert ensemble_crest([], mut points)
+    assert points[5].y > 1.05 && points[0] == original[0] && points[1] == original[1]
+    let distance = pattern_norm(sub3(original[2], original[5]))
+    assert (pattern_norm(sub3(points[2], points[5])) - distance).abs() < 1e-10
+    points = original
+    assert !ensemble_crest([Triangle { a: 0, b: 1, c: 2, slot: 0 }], mut points)
+    for i in 0..points.len() { assert points[i] == original[i] }
+}
+
+test "ensemble moves paired soles without disturbing a train or an intact hem" {
+    let body: Vec<Position> = []
+    let boots: Vec<Position> = []
+    for side in [-1.0f64, 1.0] {
+        for x in [0.06f64, 0.12] {
+            for z in [-0.025f64, 0.115] {
+                body.push(point3(side * x, 0.0, z))
+                boots.push(point3(side * (x + 0.03), 0.002, z - 0.037))
+            }
+        }
+    }
+    let tail = point3(0.13, 0.01, -0.28)
+    boots.push(tail)
+    let placed: Vec<Position> = []
+    for p in boots { placed.push(p) }
+    ensemble_boots(body, 0.0, 1.0, mut placed)
+    assert placed[8] == tail
+    for i in 0..body.len() {
+        let p = add3(placed[i], point3(0.0, 0.0, 0.022))
+        assert p.y < body[i].y && (p.x - body[i].x).abs() < 0.004 && (p.z - body[i].z).abs() < 0.006
+    }
+    boots.push(point3(0.0, 0.015, 0.08))
+    let rigid: Vec<Position> = []
+    for p in boots { rigid.push(p) }
+    ensemble_boots(body, 0.0, 1.0, mut rigid)
+    for i in 0..boots.len() { assert rigid[i] == boots[i] }
+}
+
+priv fn pending_sleeve() -> EnsembleSleeve {
+    let v = panel_zero()
+    EnsembleSleeve { offset: v, elbow: v, axis: v, rotation: [0.0f64; 4], bend: v, stretch: v, measured: 0 }
+}
+
+test "suit projection does not cross the next cancellation boundary" {
+    let p = point3(0.02,0.6,0.0)
+    let points = Vec.filled<Position>(2049,p)
+    let fit = EnsembleFit { sleeves: [pending_sleeve(),pending_sleeve()] }
+    let joints = [p;4]
+    assert ensemble_register([p],[],0.0,1.0,joints,mut points,mut fit) == 3
+    assert fit.next == 1 && points[0] == p && points[2048] == p
+    assert ensemble_register([p],[],0.0,1.0,joints,mut points,mut fit) == 3
+    assert fit.next == 2049 && points[2047].z == 0.022 && points[2048] == p
+    assert ensemble_register([p],[],0.0,1.0,joints,mut points,mut fit) == 1
+    assert fit.next == 2050 && points[2048] == points[0]
+    assert ensemble_register([p],[],0.0,1.0,joints,mut points,mut fit) == 0
+}

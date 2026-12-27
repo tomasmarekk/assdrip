@@ -1,0 +1,419 @@
+namespace ad_core
+
+// Separate a crossing by the shorter of the cloth and skin normals.
+// An oblique cloth normal must still point sufficiently far outwards.
+priv fn separate_by(a: [Position; 3], b: [Position; 3], n: Position) -> f64 {
+    let edge = dot3(a[0], n).min(dot3(a[1], n)).min(dot3(a[2], n))
+    let tip = dot3(b[0], n).max(dot3(b[1], n)).max(dot3(b[2], n))
+    (tip - edge).max(0.0) + 0.0008
+}
+
+priv fn patch_pressure(a: [Position; 3], b: [Position; 3], cloth: Position, skin: Position) -> Position {
+    let axis = if dot3(cloth, skin) < 0.0 { scale3(cloth, -1.0) } else { cloth }
+    let body_gap = separate_by(a, b, skin)
+    let panel_gap = separate_by(a, b, axis)
+    if panel_gap < body_gap && dot3(axis, skin) > 0.2 { return scale3(axis, panel_gap) }
+    scale3(skin, body_gap)
+}
+
+/// Consume the host BVH's ordered candidate pairs. Direct passes move the
+/// seam representative. Patch passes distribute the force across shared cells.
+/// Apply the accumulated pressure only at the end of the ordered stream.
+/// A final patch with no contributing cell returns 2, skipping projection.
+pub fn strain_pressure(
+    body: [Position], faces: [Triangle], corners: [SizeCorner],
+    mut points: [Position], garment: [Triangle], pairs: [u32], last: u8,
+    parents: [u64], stencils: [LatticeNode], mut push: [Position], mut mass: [f64],
+) -> u32 {
+    let patch = stencils.len() != 0
+    if last > 1 || pairs.len() % 2 != 0 || corners.len() / 3 != faces.len() || corners.len() % 3 != 0 { return 0 }
+    if patch {
+        if stencils.len() % 8 != 0 || stencils.len() / 8 != points.len() || mass.len() != push.len() {
+            return 0
+        }
+    } else if parents.len() != points.len() || push.len() != points.len() {
+        return 0
+    }
+    for i in 0..pairs.len() / 2 {
+        let j = pairs[2 * i].to_u64()
+        let k = pairs[2 * i + 1].to_u64()
+        let .Some(a) = load_triangle(points, garment, j) else { return 0 }
+        let .Some(b) = load_triangle(body, faces, k) else { return 0 }
+        let .Some(na) = unit3(face_cross(a[0], a[1], a[2])) else { continue }
+        let .Some(nb) = unit3(face_cross(b[0], b[1], b[2])) else { continue }
+        if classify(a, b, na, nb) != 1 { continue }
+        let n = if reverse_normal(nb, corners, k) { scale3(nb, -1.0) } else { nb }
+        let f = garment[j]
+        let ids = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        if patch {
+            // The broad phase has already excluded caps spanning a limb.
+            let step = panel_clamp(patch_pressure(a, b, na, n), 0.0, 0.003)
+            for id in ids {
+                for node in lattice_row(stencils, id) {
+                    if node.id >= push.len() { return 0 }
+                    push[node.id] = add3(push[node.id], scale3(step, node.weight))
+                    mass[node.id] += node.weight
+                }
+            }
+        } else {
+            for id in ids {
+                let v = parents[id]
+                if v >= points.len() { return 0 }
+                let need = 0.0015 - dot3(n, sub3(add3(points[v], push[v]), b[0]))
+                if need > 0.0 { push[v] = add3(push[v], scale3(n, need)) }
+            }
+        }
+    }
+    if last == 0 { return 1 }
+    if patch {
+        let active = false
+        for i in 0..mass.len() {
+            if mass[i] == 0.0 { continue }
+            active = true
+            push[i] = divide3(push[i], mass[i].max(0.17))
+        }
+        if !active { return 2 }
+    } else {
+        for i in 0..points.len() {
+            let parent = parents[i]
+            if parent >= push.len() { return 0 }
+            points[i] = add3(points[i], panel_clamp(push[parent], 0.0, 0.008))
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct SkinSupport {
+    pub point: Position
+    pub normal: Position
+    pub gap: f64
+    pub state: u64
+}
+
+priv fn support_at(p: Position, h: SurfaceHit) -> SkinSupport {
+    let gap = dot3(h.normal, sub3(p, h.point))
+    let unknown = h.ambiguous != 0 || (h.distance > 1e-8 && gap.abs() < h.distance * 0.5)
+    SkinSupport { point: h.point, normal: h.normal, gap, state: if unknown { 2 } else { 1 } }
+}
+
+/// Cache the initial contact lazily. The three passes use distinct limits
+/// for surface relaxation, direct intersection repair and patch relief.
+pub fn strain_support(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], stencils: [LatticeNode], field: [Position], mode: u32,
+    first: u64, mut cache: [SkinSupport], mut trial: [Position],
+) -> u64 {
+    if first >= base.len() || mode > 2 || base.len() != trial.len() || base.len() != cache.len() ||
+        (mode == 2 && (stencils.len() % 8 != 0 || stencils.len() / 8 != base.len())) { return 0 }
+    let z = panel_zero()
+    let hits = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    let end = std.num.min(first + 1024, base.len())
+    for i in first..end {
+        let a = base[i]
+        let b = trial[i]
+        if mode == 0 && a == b { continue }
+        // Interpolate in the same order as panel_shift, without a second
+        // full pose or a nearest query for stationary cells.
+        let step = z
+        if mode == 2 {
+            let .Some(d) = lattice_value(lattice_row(stencils, i), field) else { return 0 }
+            if !finite3(d) { return 0 }
+            if d == z { continue }
+            step = d
+        }
+        if cache[i].state == 0 {
+            if query_surface(body, faces, flags, order, nodes, [a], 1, mut hits) != 1 { return 0 }
+            cache[i] = support_at(a, hits[0])
+        }
+        let support = cache[i]
+        let n = support.normal
+        let known = support.state == 1
+        if mode == 0 {
+            let allowed = if known { (support.gap - 0.001).max(0.0) } else { 0.0 }
+            let d = panel_clamp(sub3(b, a), 0.0, 0.012)
+            trial[i] = add3(add3(a, d), scale3(n, (-dot3(d, n) - allowed).max(0.0)))
+        } else if mode == 1 {
+            let target = b
+            if known && support.gap < 0.020 {
+                let gap = dot3(n, sub3(b, support.point))
+                if gap < 0.002 { target = add3(b, scale3(n, (0.002 - gap).min(0.010))) }
+            }
+            trial[i] = add3(a, panel_clamp(sub3(target, a), 0.0, 0.035))
+        } else {
+            let d = panel_clamp(add3(sub3(b, a), step), 0.0, 0.012)
+            if known {
+                let min = -(support.gap - 0.0007).max(0.0)
+                d = add3(d, scale3(n, (min - dot3(d, n)).max(0.0)))
+            }
+            trial[i] = add3(a, d)
+        }
+        if !finite3(trial[i]) { return 0 }
+    }
+    end
+}
+
+/// Project both the long edge and the short altitude of an opening.
+/// The next face sees the updates immediately, including shared seams.
+priv fn strain_share(base: [Position], faces: [Triangle], parents: [u64], mut trial: [Position]) -> u32 {
+    if base.len() != trial.len() || parents.len() != base.len() { return 0 }
+    let status: u32 = 1
+    for f in faces {
+        if f.a.to_u64() >= parents.len() || f.b.to_u64() >= parents.len() || f.c.to_u64() >= parents.len() {
+            return 0
+        }
+        let a = parents[f.a.to_u64()]
+        let b = parents[f.b.to_u64()]
+        let c = parents[f.c.to_u64()]
+        if a >= base.len() || b >= base.len() || c >= base.len() { return 0 }
+        if base[a] == trial[a] && base[b] == trial[b] && base[c] == trial[c] { continue }
+        let ab = panel_sq(sub3(base[a], base[b]))
+        let ac = panel_sq(sub3(base[a], base[c]))
+        let bc = panel_sq(sub3(base[b], base[c]))
+        if ac > ab && ac >= bc {
+            let tmp = b
+            b = c
+            c = tmp
+        } else if bc > ab && bc > ac {
+            let tmp = a
+            a = b
+            b = c
+            c = tmp
+        }
+        let edge = sub3(base[b], base[a])
+        let span = panel_sq(edge)
+        if span < 1e-28 { continue }
+        let dx = sub3(sub3(trial[b], trial[a]), edge)
+        let limit = 0.17 * span.sqrt()
+        if panel_sq(dx) > limit * limit {
+            let correction = scale3(sub3(dx, panel_clamp(dx, 0.0, limit)), 0.5)
+            trial[a] = add3(trial[a], correction)
+            trial[b] = sub3(trial[b], correction)
+            status = 2
+        }
+        let t = (dot3(sub3(base[c], base[a]), edge) / span).max(0.0).min(1.0)
+        let height = sub3(base[c], panel_mix(base[a], base[b], t))
+        let dy = sub3(sub3(trial[c], panel_mix(trial[a], trial[b], t)), height)
+        let cap = 0.17 * panel_norm(height)
+        if panel_sq(dy) > cap * cap {
+            let excess = sub3(dy, panel_clamp(dy, 0.0, cap))
+            let norm = 1.0 + t * t + (1.0 - t) * (1.0 - t)
+            let correction = point3(excess.x / norm, excess.y / norm, excess.z / norm)
+            trial[a] = add3(trial[a], scale3(correction, 1.0 - t))
+            trial[b] = add3(trial[b], scale3(correction, t))
+            trial[c] = sub3(trial[c], correction)
+            status = 2
+        }
+    }
+    status
+}
+
+// Stream the body index in its native order. Neither a whole candidate
+// list for one large triangle nor a heap allocation per probe is needed.
+// Keep the original pressure boundary at exactly 2,048 pairs, independently
+// of the traversal page size. Repeated seam representatives are significant.
+priv fn collect_pressure(
+    body: [Position], faces: [Triangle], order: [u64], nodes: [BvhNode], corners: [SizeCorner],
+    mut trial: [Position], garment: [Triangle], hits: [u32],
+    parents: [u64], stencils: [LatticeNode], mut push: [Position], mut mass: [f64],
+    cancelled: u64 -> bool,
+) -> u32 {
+    let patch = stencils.len() != 0
+    for v in mut push { v = panel_zero() }
+    for w in mut mass { w = 0.0 }
+    let ids = [0u32; 1024]
+    let stack = [0u64; 64]
+    let empty: [FaceWork; 0] = []
+    let pairs = [0u32; 4096]
+    let used = 0u64
+    for id in hits {
+        let j = id.to_u64()
+        let .Some(tri) = load_triangle(trial, garment, j) else { return 0 }
+        if patch {
+            // Exclude caps spanning a limb before querying the body.
+            let cap = 0.085 * 0.085
+            if brush_squared(tri[0], tri[1]) > cap || brush_squared(tri[1], tri[2]) > cap ||
+                brush_squared(tri[2], tri[0]) > cap { continue }
+        }
+        let scan = ProbeState { next: 0, pending: 0, visited: 0, tested: 0, node_start: 0, test_start: 0 }
+        while scan.next == 0 {
+            if cancelled(j) { return 6 }
+            let prior = scan.visited
+            let count = probe_faces(body, faces, order, nodes, trial, garment[j..j+1], [], 0, 0.0,
+                mut empty, mut stack, mut ids, mut scan)
+            if count == 0 || count > ids.len() + 1 || scan.next > 1 ||
+                (scan.next == 0 && scan.visited <= prior) { return 0 }
+            for k in ids[..count - 1] {
+                pairs[used] = id
+                pairs[used + 1] = k
+                used += 2
+                if used == pairs.len() {
+                    if cancelled(j) { return 6 }
+                    if strain_pressure(body, faces, corners, mut trial, garment, pairs, 0,
+                        parents, stencils, mut push, mut mass) != 1 { return 0 }
+                    used = 0
+                }
+            }
+        }
+    }
+    strain_pressure(body, faces, corners, mut trial, garment, pairs[..used], 1,
+        parents, stencils, mut push, mut mass)
+}
+
+// The support cache belongs to one fixed start pose. Later trial positions
+// may change but must always be compared with the same signed distances.
+priv fn project_support(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], stencils: [LatticeNode], field: [Position], mode: u32,
+    mut cache: [SkinSupport], mut trial: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    let first = 0u64
+    while first < trial.len() {
+        if cancelled(first) { return 6 }
+        let next = strain_support(body, faces, flags, order, nodes, base, stencils, field,
+            mode, first, mut cache, mut trial)
+        if next <= first || next > trial.len() { return 0 }
+        first = next
+    }
+    1
+}
+
+priv fn check_pressure(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], trial: [Position], cloth: [Triangle], cancelled: u64 -> bool,
+) -> u32 {
+    let check = ReliefChange { uncertain: 0, improved: 0 }
+    loop {
+        let value = review_relief(body, faces, flags, order, nodes, base, trial, cloth,
+            [], [], PANEL_PRESSURE, mut check)
+        if value != 3 { return value }
+        if cancelled(check.cursor) { return 6 }
+    }
+}
+
+// A solve retains only counts between crossing scans. The owner lends
+// the original, trial and best positions in disjoint buffers. Only a
+// strict improvement may replace the best geometry.
+@repr(C) @derive(Copy)
+pub struct PressureRun {
+    pub best: u64 = 0
+    pub attempted: u64 = 0
+    pub softened: u64 = 0
+    pub pass: u32 = 0
+    pub mode: u32 = 0
+    pub final_stage: u32 = 0
+    pub retry: u32 = 0
+}
+
+// 1 finishes the search, 2 continues with the original trial and
+// 3 requests one independent repair of a promising folded patch.
+priv fn pressure_review(
+    count: u64, safe: u32, trial: [Position], softer: [Position],
+    mut accepted: [Position], mut run: PressureRun,
+) -> u32 {
+    let patch = run.mode == 2
+    let rounds = if patch { 10u32 } else { 12u32 }
+    if run.pass > rounds || run.retry > 1 || run.final_stage > 1 ||
+        (run.retry != 0 && (!patch || run.final_stage == 0 || run.pass == 0)) { return 0 }
+    if run.pass == 0 {
+        run.best = count
+        run.attempted = count
+        return if count == 0 { 1u32 } else { 2u32 }
+    }
+    let repair = run.retry == 1
+    let hits = if repair { run.softened } else { count }
+    if hits < run.best {
+        if safe == 2 {
+            if repair {
+                if accepted.len() != softer.len() { return 0 }
+                let _ = std.slice.copy_from(mut accepted, softer)
+            } else {
+                if accepted.len() != trial.len() { return 0 }
+                let _ = std.slice.copy_from(mut accepted, trial)
+            }
+            run.best = hits
+        } else if safe != 1 { return safe }
+        else if !repair && patch && run.final_stage != 0 && hits < run.attempted {
+            run.attempted = hits
+            run.retry = 1
+            return 3
+        }
+    }
+    run.retry = 0
+    run.softened = 0
+    if run.pass == rounds || run.best == 0 || count == 0 ||
+        (patch && run.pass >= 3 && count > run.best * 2) { return 1 }
+    2
+}
+
+/// Resolve a full pressure step against the borrowed body. Mode zero
+/// performs the complete twelve-pass relaxation. Direct and patch modes
+/// yield only for a native crossing scan (2) or a separate repair (3).
+/// 0 rejects malformed input, 1 completes the solve and 6 cancels.
+@export("ad_strain_pressure")
+pub fn project_pressure(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    corners: [SizeCorner], source: [Position], garment: [Triangle], start: [Position],
+    edges: [StrainEdge], seam: [u64], stencils: [LatticeNode], hits: [u32],
+    softer: [Position], mut accepted: [Position], mut trial: [Position],
+    mut cache: [SkinSupport], mut push: [Position], mut mass: [f64],
+    mut run: PressureRun, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let n = trial.len()
+    let mode = run.mode
+    let patch = mode == 2
+    if mode > 2 || start.len() != n || cache.len() != n ||
+        (!patch && seam.len() != n) || n > 0xffffffff || garment.len() > 0xffffffff { return 0 }
+    if mode == 0 {
+        // Re-apply unilateral skin constraints on every pass so tension
+        // can move the free endpoint when its neighbour cannot follow.
+        for _ in 0..12 {
+            let relaxed = solve_constraints(edges, [], [], seam, mut trial, 2, 0) { _ => stopped(stop) }
+            if relaxed != 1 { return relaxed }
+            let support = project_support(body, faces, flags, order, nodes, start, [], [], 0,
+                mut cache, mut trial) { _ => stopped(stop) }
+            if support != 1 { return support }
+        }
+        return 1
+    }
+    if accepted.len() != n || source.len() != n || hits.len() > garment.len() ||
+        run.best > garment.len() || run.attempted > garment.len() || run.softened > garment.len() ||
+        (run.retry == 1 && softer.len() != n) || (run.retry == 0 && softer.len() != 0) ||
+        (patch && (n == 0 || stencils.len() != 8 * n || mass.len() != push.len())) ||
+        (!patch && (stencils.len() != 0 || push.len() != n)) { return 0 }
+    // Even the last crossing count is meaningful only if it describes
+    // this garment. A rejected scan must not publish the pending pose.
+    for id in hits {
+        if id.to_u64() >= garment.len() { return 0 }
+    }
+    let safe = 2u32
+    if patch && run.pass > 0 {
+        if run.retry == 1 && run.softened < run.best {
+            safe = check_pressure(body, faces, flags, order, nodes, start, softer, garment) { _ => stopped(stop) }
+        } else if run.retry == 0 && hits.len() < run.best {
+            safe = check_pressure(body, faces, flags, order, nodes, start, trial, garment) { _ => stopped(stop) }
+        }
+    }
+    if stopped(stop) { return 6 }
+    let action = pressure_review(hits.len(), safe, trial, softer, mut accepted, mut run)
+    if action != 2 { return action }
+    let active = collect_pressure(body, faces, order, nodes, corners, mut trial, garment, hits,
+        seam, stencils, mut push, mut mass) { _ => stopped(stop) }
+    if active == 2 && patch { return 1 }
+    if active != 1 { return active }
+    // A chord across a curved surface can still cut into it after relaxing
+    // the seam. Re-project the patch, including vertices away from the cut.
+    if !patch && run.pass < 9 {
+        let swept = solve_constraints(edges, [], [], seam, mut trial, 3, 0) { _ => stopped(stop) }
+        if swept != 1 { return swept }
+    }
+    let supported = project_support(body, faces, flags, order, nodes, start, stencils, push,
+        mode, mut cache, mut trial) { _ => stopped(stop) }
+    if supported != 1 { return supported }
+    if !patch {
+        let fixed = solve_constraints([], source, garment, seam, mut trial, 0, 0) { _ => stopped(stop) }
+        if fixed != 1 { return fixed }
+    }
+    run.pass += 1
+    2
+}

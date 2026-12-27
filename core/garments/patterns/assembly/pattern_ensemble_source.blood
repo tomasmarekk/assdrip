@@ -1,0 +1,156 @@
+namespace ad_core
+
+// The unit change and the quarter turn each require an empty interval
+// and a face cut. A single outlier or an attached cape must not qualify.
+priv fn suit_extent(p: Position) -> f64 { p.x.abs().max(p.y.abs()).max(p.z.abs()) }
+priv fn suit_flip(p: Position) -> Position { point3(p.x, -p.y, -p.z) }
+priv fn suit_cuff(p: Position) -> bool { p.y < 0.05 && p.x.abs() > 0.23 }
+
+priv fn suit_side(p: Position, kind: u32, height: f64) -> bool {
+    if kind == 3 { return p.z < -0.5 * height }
+    if kind == 4 { return suit_extent(p) > 3.0 }
+    suit_extent(p) <= 3.0 && suit_cuff(divide3(suit_flip(p), height))
+}
+
+priv fn suit_separate(points: [Position], faces: [Triangle], kind: u32, height: f64) -> bool {
+    for f in faces {
+        let a = suit_side(points[f.a.to_u64()], kind, height)
+        if a != suit_side(points[f.b.to_u64()], kind, height) ||
+            a != suit_side(points[f.c.to_u64()], kind, height) { return false }
+    }
+    true
+}
+
+priv fn suit_mixed_boots(points: [Position], faces: [Triangle], band: PatternBand) -> bool {
+    let a = band.lo
+    let b = band.hi
+    if b.x - a.x < 300.0 || b.x - a.x >= 850.0 || (a.x + b.x).abs() > 20.0 ||
+        a.y < -700.0 || a.y >= -180.0 || b.y.abs() > 30.0 ||
+        b.z - a.z < 170.0 || b.z - a.z >= 440.0 { return false }
+    let feet = [empty_band(); 2]
+    let shins = [empty_band(); 2]
+    for p in points {
+        let size = suit_extent(p)
+        if size <= 3.0 { continue }
+        if size < 45.0 { return false }
+        if p.x.abs() <= 60.0 { continue }
+        let k = if p.x > 0.0 { 1u64 } else { 0 }
+        if p.y > a.y * 0.18 { include_point(mut feet[k], p) }
+        if p.y < a.y * 0.45 { include_point(mut shins[k], p) }
+    }
+    for k in 0..2u64 {
+        let width = feet[k].hi.z - feet[k].lo.z
+        let shin = shins[k].hi.z - shins[k].lo.z
+        if width <= 170.0 || shin < 0.0 || width <= 1.45 * shin { return false }
+    }
+    suit_separate(points, faces, 4, 1.0)
+}
+
+priv fn suit_mixed_axis(points: [Position], faces: [Triangle], height: f64) -> bool {
+    let band = empty_band()
+    for p in points {
+        if p.z < -0.5 * height { include_point(mut band, p) }
+        else if p.z <= -0.2 * height { return false }
+    }
+    let a = band.lo
+    let b = band.hi
+    let span = (b.x - a.x) / height
+    a.z / height >= -0.96 && a.z / height < -0.7 && b.z < -0.55 * height &&
+        a.y.abs().max(b.y.abs()) < 0.2 * height && span >= 0.25 && span < 0.55 &&
+        (b.x + a.x).abs() < 0.04 * height && suit_separate(points, faces, 3, height)
+}
+
+// Require independent landmarks for the head, sleeves and both soles.
+// Status 1 is a train, 2 no match, 3 a separate shoulder piece,
+// 4 paired boots, 5 boots with possible bands.
+priv fn ensemble_source(source: [Position], faces: [Triangle], mut points: [Position], mut cuffs: u64) -> u32 {
+    if source.len() != points.len() { return 0 }
+    cuffs = 0
+    if source.len() == 0 { return 2 }
+    let bounds = empty_band()
+    let large = empty_band()
+    let short = -std.f64.INFINITY
+    for p in source {
+        if !finite3(p) { return 0 }
+        include_point(mut bounds, p)
+        if suit_extent(p) > 3.0 { include_point(mut large, p) }
+        else { short = short.max(-p.y) }
+    }
+    for f in faces {
+        if f.a.to_u64() >= source.len() || f.b.to_u64() >= source.len() || f.c.to_u64() >= source.len() { return 0 }
+    }
+    let a = bounds.lo
+    let b = bounds.hi
+    let boots = a.y < -100.0 && suit_mixed_boots(source, faces, large)
+    let height = if boots { short } else { a.y.abs().max(b.y.abs()) }
+    if !(height >= 1.35 && height < 2.25) && !(height >= 1350.0 && height < 2250.0) { return 2 }
+    let axes = !boots && a.y < -0.9 * height && suit_mixed_axis(source, faces, height)
+    if !boots && !axes && (b.z - a.z <= 0.5 * height || b.x - a.x <= 0.64 * height) { return 2 }
+    let head = empty_band()
+    let arms = empty_band()
+    let soles = empty_band()
+    let bands = false
+    for i in 0..source.len() {
+        let p = source[i]
+        if boots && suit_extent(p) > 3.0 { p = divide3(p, 1000.0) }
+        if axes && p.z < -0.5 * height { p = point3(p.x, -p.z, p.y) }
+        else if a.y.abs() > b.y.abs() { p = suit_flip(p) }
+        p = divide3(p, height)
+        if p.y < -0.1 { return 2 }
+        if p.y >= 0.91 && p.y <= 1.01 { include_point(mut head, p) }
+        if p.y >= 0.54 && p.y <= 0.68 { include_point(mut arms, p) }
+        if p.y >= -0.02 && p.y <= 0.10 { include_point(mut soles, p) }
+        if boots && suit_cuff(p) { cuffs += 1 }
+        if p.y < -0.02 { bands = true }
+        points[i] = p
+    }
+    let width = head.hi.x - head.lo.x
+    if width < 0.07 || width >= 0.19 || (head.hi.x + head.lo.x).abs() >= 0.04 ||
+        (head.hi.z + head.lo.z).abs() >= 0.13 || arms.lo.x < -0.4 || arms.lo.x >= -0.21 ||
+        arms.hi.x < 0.21 || arms.hi.x >= 0.4 || (arms.lo.x + arms.hi.x).abs() >= 0.045 ||
+        soles.lo.x >= -0.10 || soles.hi.x <= 0.10 { return 2 }
+    if axes { return 3 }
+    if !boots { return 1 }
+    if cuffs != 0 && !suit_separate(source, faces, 5, height) { return 2 }
+    if bands { 5 } else { 4 }
+}
+
+@repr(C) @derive(Copy)
+pub struct EnsembleScan {
+    pub roots: u64 = 0
+    pub cuffs: u64 = 0
+    pub next: u64 = 0
+    pub mode: u32 = 0
+}
+
+/// Normalize once. Only the detached shoulder and loose bands need a
+/// connectivity forest. Return 3 to borrow exactly the requested storage
+/// and 4 after a face page, including the last, before moving any details.
+@export("ad_ensemble_source")
+pub fn ensemble_scan(
+    source: [Position], faces: [Triangle], mut points: [Position], mut roots: [u64],
+    mut gloves: [u64], mut scan: EnsembleScan,
+) -> u32 {
+    let n = source.len()
+    if points.len() != n || scan.roots != roots.len() || scan.cuffs != gloves.len() { return 0 }
+    if scan.mode == 0 {
+        if scan.next != 0 || roots.len() != 0 || gloves.len() != 0 { return 0 }
+        scan.mode = ensemble_source(source, faces, mut points, mut scan.cuffs)
+        if scan.mode <= 2 { return scan.mode }
+        if scan.mode != 4 { scan.roots = n }
+        return 3
+    }
+    if scan.mode < 3 || scan.mode > 5 || n == 0 ||
+        (if scan.mode == 4 { 0u64 } else { n }) != roots.len() { return 0 }
+    let count = if roots.len() > 0 { faces.len() } else { 0u64 }
+    if scan.next > count { return 0 }
+    if scan.next < count {
+        if scan.next % 2048 != 0 { return 0 }
+        let end = std.num.min(scan.next + 2048, count)
+        let finish = if end == count { 1u32 } else { 0u32 }
+        if opening_islands(faces[scan.next..end], finish, mut roots) != 1 { return 0 }
+        scan.next = end
+        return 4
+    }
+    provide { DressMath } { ensemble_details(source, roots, scan.mode, mut points, mut gloves) }
+}

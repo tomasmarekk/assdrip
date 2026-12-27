@@ -1,0 +1,82 @@
+namespace ad_core
+
+priv fn example_edge_scan() -> FbxEdgeScan {
+    FbxEdgeScan { phase: 0, cursor: 0, chain: 0, written: 0 }
+}
+
+priv fn example_edge_corner() -> SizeCorner {
+    SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }
+}
+
+test "FBX edges preserve first-use order and compare the last use against the first" {
+    let faces = [
+        Triangle { a: 2, b: 0, c: 1, slot: 1 },
+        Triangle { a: 0, b: 2, c: 3, slot: 2 },
+        Triangle { a: 2, b: 0, c: 4, slot: 3 },
+        Triangle { a: 0, b: 2, c: 5, slot: 4 },
+    ]
+    let corners = [example_edge_corner(); 12]
+    corners[3].frame[2] = 1.0
+    corners[6].frame[0] = 1.0
+    corners[9].frame[1] = -0.00001
+    corners[9].uv[1] = 0.3
+    corners[10].frame[5] = 0.7
+    let heads = [0u32; 6]
+    let work = [0u32; 12]
+    let scan = example_edge_scan()
+    // One operation per call cuts across every possible checkpoint.
+    for _ in 0..44u64 { assert fbx_edges(faces, corners, mut heads, mut work, 1, mut scan) == 2 }
+    assert fbx_edges(faces, corners, mut heads, mut work, 1, mut scan) == 1
+    assert scan.written == 9
+    let expected = [FBX_SMOOTH, 1, 2, 4, 5, 7, 8, 10, 11]
+    for i in 0..9u64 { assert work[i] == expected[i] }
+}
+
+test "FBX edges reset a formerly smooth flag and keep both normal tests" {
+    let faces = [
+        Triangle { a: 0, b: 1, c: 2, slot: 0 },
+        Triangle { a: 1, b: 0, c: 3, slot: 0 },
+        Triangle { a: 1, b: 0, c: 4, slot: 0 },
+    ]
+    for bad in 6..9u64 {
+        let corners = [example_edge_corner(); 9]
+        corners[bad].frame[2] = 0.0000101
+        let heads = [0u32; 5]
+        let work = [0u32; 9]
+        let scan = example_edge_scan()
+        assert fbx_edges(faces, corners, mut heads, mut work, 49152, mut scan) == 1
+        assert scan.written == 7
+        assert work[0] == (if bad == 8 { FBX_SMOOTH } else { 0u32 })
+    }
+}
+
+test "FBX edges handle a self loop and a same-direction duplicate" {
+    let faces = [
+        Triangle { a: 0, b: 0, c: 1, slot: 0 },
+        Triangle { a: 0, b: 1, c: 2, slot: 0 },
+    ]
+    let corners = [example_edge_corner(); 6]
+    let heads = [0u32; 3]
+    let work = [0u32; 6]
+    let scan = example_edge_scan()
+    assert fbx_edges(faces, corners, mut heads, mut work, 49152, mut scan) == 1
+    assert scan.written == 4 && work[0] == 0 && work[1] == 1 && work[2] == 4 && work[3] == 5
+}
+
+test "FBX edges reject bad IDs lengths and resume state" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [example_edge_corner(); 3]
+    let heads = [0u32; 3]
+    let work = [0u32; 3]
+    let scan = example_edge_scan()
+    assert fbx_edges(faces, corners, mut heads[0..2], mut work, 8, mut scan) == 0
+    assert fbx_edges(faces, corners[0..2], mut heads, mut work, 8, mut scan) == 0
+    assert fbx_edges(faces, corners, mut heads, mut work, 0, mut scan) == 0
+    scan.phase = 1
+    scan.cursor = 3
+    scan.chain = 4
+    assert fbx_edges(faces, corners, mut heads, mut work, 8, mut scan) == 0
+    scan.phase = 2
+    scan.written = 4
+    assert fbx_edges(faces, corners, mut heads, mut work, 8, mut scan) == 0
+}

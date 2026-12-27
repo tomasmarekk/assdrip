@@ -1,0 +1,137 @@
+namespace ad_core
+
+// The parent inverse includes the non-uniform scale for translation.
+// Rotation needs only the conjugate of the original parent orientation.
+@repr(C)
+pub struct HandleDrag {
+    pub inverse: [f64; 16]
+    pub parent: [f64; 4]
+    pub center: Position
+    pub anchor: Position
+    pub axes: [Position; 3]
+    pub part: u64
+    pub original: Placement
+}
+
+priv fn compose_drag(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+        a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+        a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+        a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+    ]
+}
+
+/// Freeze a placement frame at pointer down. With a panel, the input
+/// contains the original mesh and just its selected faces. Otherwise
+/// the points are the entire placed garment, including previous edits.
+priv fn gizmo_target(
+    global: Placement, panel: [Placement], points: [Position], faces: [Triangle], mut d: HandleDrag,
+) -> u32 needs { DressMath } {
+    if panel.len() > 1 || points.len() == 0 || !valid_placement(global) { return 0 }
+    let q = placement_quat(global.angles)
+    let axes = scaled_axes(q, scale3(global.factors, global.scale))
+    let (x, y, z, t) = (axes[0], axes[1], axes[2], placement_shift(global))
+    let world = [
+        x.x, x.y, x.z, 0.0,
+        y.x, y.y, y.z, 0.0,
+        z.x, z.y, z.z, 0.0,
+        t.x, t.y, t.z, 1.0,
+    ]
+    let .Some(inv) = inverse_pose(world) else { return 0 }
+    let parent = [0.0f64, 0.0, 0.0, 1.0]
+    let rotation = q
+    let center = point3(0.0, 0.0, 0.0)
+    if panel.len() == 1 {
+        if !valid_placement(panel[0]) { return 0 }
+        let .Some(pivot) = panel_center(points, faces) else { return 0 }
+        center = skin_point(world, add3(pivot, scale3(panel[0].mm, 0.001)))
+        parent = q
+        rotation = placement_quat(panel[0].angles)
+    } else {
+        if faces.len() != 0 { return 0 }
+        let bounds = Bounds { low: points[0], high: points[0] }
+        if extend_bounds(points, mut bounds) != 1 { return 0 }
+        center = scale3(add3(bounds.low, bounds.high), 0.5)
+    }
+    let anchor = skin_point(inv, center)
+    if !finite3(center) || !finite3(anchor) { return 0 }
+    let basis = compose_drag(parent, rotation)
+    d = HandleDrag {
+        inverse: inv, parent, center, anchor, part: panel.len(),
+        original: if panel.len() == 1 { panel[0].clone() } else { global.clone() },
+        axes: [rotate_anchor(basis, head_axis(0)), rotate_anchor(basis, head_axis(1)), rotate_anchor(basis, head_axis(2))],
+    }
+    1
+}
+
+// Match the Windows trigonometry used by the placement matrix when
+// converting the saved rotation to a quaternion at either end of a drag.
+priv fn drag_quat(angles: Position) -> [f64; 4] needs { DressMath } {
+    half_rotation(scale3(angles, 0.008726646259971648))
+}
+
+priv fn half_rotation(a: Position) -> [f64; 4] needs { DressMath } {
+    xyz_half(DressMath.sin(a.x), DressMath.cos(a.x), DressMath.sin(a.y), DressMath.cos(a.y),
+        DressMath.sin(a.z), DressMath.cos(a.z))
+}
+
+priv fn drag_rotation(parent: [f64; 4], axis: Position, angle: f64, start: Position) -> Position needs { DressMath } {
+    let v = rotate_anchor([-parent[0], -parent[1], -parent[2], parent[3]], axis)
+    let (sin, w) = (DressMath.sin(angle * 0.5), DressMath.cos(angle * 0.5))
+    let a = scale3(v, sin)
+    let b = drag_quat(start)
+    // Compose the world-space increment on the left. Retain the
+    // order of the four terms at the singularities of the XYZ chart.
+    let c = xyz_components(unit_quat(compose_drag([a.x, a.y, a.z, w], b)))
+    point3(
+        joint_degrees(-DressMath.atan2(c[0], c[1])),
+        joint_degrees(-DressMath.atan2(c[2], c[3])),
+        joint_degrees(-DressMath.atan2(c[4], c[5])),
+    )
+}
+
+priv fn drag_offset(p: Placement, center: Position, anchor: Position) -> Position needs { DressMath } {
+    let scale = scale3(p.factors, p.scale)
+    let axes = compose_pose(LocalPose {
+        scale: [scale.x, scale.y, scale.z],
+        rotation: drag_quat(p.angles),
+        translation: [0.0, 0.0, 0.0],
+    })
+    let linear = [joint_column(axes, 0), joint_column(axes, 4), joint_column(axes, 8)]
+    scale3(sub3(center, columns3(linear, anchor)), 1000.0)
+}
+
+/// Apply travel from the original press, never the last preview. An
+/// identity gesture (2) cancels the preview even after earlier movement.
+/// A valid edit (1) is still subject to the full layout constraints.
+priv fn gizmo_drag(d: HandleDrag, axis: Position, mode: u32, travel: f64, mut next: Placement, mut amount: f64) -> u32 needs { DressMath } {
+    if mode > HANDLE_SCALE || d.part > 1 || !finite3(axis) || !travel.is_finite() { return 0 }
+    amount = travel
+    if mode == HANDLE_SCALE {
+        amount = DressMath.exp(travel.clamp(-9.0, 9.0))
+        if amount == 1.0 { return 2 }
+        next.scale = (next.scale * amount).clamp(0.00001, 10000.0)
+    } else {
+        if mode == 0 || travel == 0.0 { return 2 }
+        if mode == HANDLE_MOVE {
+            // The whole garment has an identity parent. Inverting it
+            // leaves signed zero cofactors that affect a saved -0 offset.
+            let inverse = if d.part == 1 {
+                [joint_column(d.inverse, 0), joint_column(d.inverse, 4), joint_column(d.inverse, 8)]
+            } else {
+                [point3(1.0, -0.0, 0.0), point3(-0.0, 1.0, -0.0), point3(0.0, -0.0, 1.0)]
+            }
+            let delta = columns3(inverse, scale3(axis, amount))
+            next.mm = add3(next.mm, scale3(delta, 1000.0))
+        } else {
+            next.angles = drag_rotation(d.parent, axis, amount, next.angles)
+        }
+    }
+    // A selected panel already rotates around its own source bounds.
+    // The entire garment instead keeps its placed centre under the handle.
+    if d.part == 0 && mode != HANDLE_MOVE {
+        next.mm = drag_offset(next, d.center, d.anchor)
+    }
+    if finite3(next.mm) && finite3(next.angles) && next.scale.is_finite() { 1 } else { 0 }
+}

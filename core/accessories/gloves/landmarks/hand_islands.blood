@@ -1,0 +1,187 @@
+namespace ad_core
+
+// Hand recognition only runs on small single-part sources. Keep repeated
+// neighbours, degenerate edges and the original corner order because the
+// finger detector uses both the vertex degree and traversal order.
+priv fn island_links(
+    faces: [Triangle], seam: [u64], mut offsets: [u64], mut links: [u64],
+) {
+    for f in faces {
+        for v in [f.a, f.b, f.c] { offsets[seam[v.to_u64()]] += 2 }
+    }
+    let count = 0u64
+    for v in 0..seam.len() {
+        let n = offsets[v]
+        offsets[v] = count
+        count += n
+    }
+    for f in faces {
+        let ids = [seam[f.a.to_u64()], seam[f.b.to_u64()], seam[f.c.to_u64()]]
+        for k in 0..3u64 {
+            let a = ids[k]
+            let b = ids[(k + 1) % 3]
+            links[offsets[a]] = b
+            offsets[a] += 1
+            links[offsets[b]] = a
+            offsets[b] += 1
+        }
+    }
+    for i in 0..seam.len() { offsets[seam.len() - i] = offsets[seam.len() - i - 1] }
+    offsets[0] = 0
+}
+
+@derive(Copy)
+priv struct IslandHand {
+    priv extent: f64
+    priv centre: Position
+    priv thumb: f64
+}
+
+priv fn island_hand(
+    points: [Position], ids: [u64], offsets: [u64], links: [u64],
+    mut local: [u64], mut hand: IslandHand,
+) -> u32 {
+    let .Some(box) = pattern_bounds(points, ids) else { return 0 }
+    let span = sub3(box.hi, box.lo)
+    hand.extent = span.x.max(span.y).max(span.z)
+    if hand.extent <= 1e-10 { return 1 }
+    hand.centre = scale3(add3(box.lo, box.hi), 0.5)
+    let samples: Vec<Position> = []
+    for i in 0..ids.len() {
+        let v = ids[i]
+        local[v] = i
+        samples.push(layer_div(sub3(points[v], hand.centre), hand.extent))
+    }
+    let rows = Vec.filled(ids.len() + 1, 0u64)
+    let columns: Vec<u64> = []
+    for i in 0..ids.len() {
+        let v = ids[i]
+        for j in offsets[v]..offsets[v + 1] { columns.push(local[links[j]]) }
+        rows[i + 1] = columns.len()
+    }
+    let axis = head_axis(dominant_axis(span).to_u32())
+    island_palm(samples, rows, columns, axis, mut hand.thumb)
+}
+
+priv fn island_left(a: IslandHand, b: IslandHand) -> Option<bool> {
+    let size = a.extent.max(b.extent)
+    if a.extent.min(b.extent) < 0.80 * size || panel_norm(sub3(a.centre, b.centre)) < 0.25 * size ||
+        a.thumb.abs().min(b.thumb.abs()) < 0.025 || a.thumb * b.thumb >= 0.0 ||
+        (a.thumb - b.thumb).abs() < 0.08 { return .None }
+    .Some(a.thumb > b.thumb)
+}
+
+priv fn island_distance(points: [Position], part: [u64], hand: [u64]) -> f64 {
+    let sum = 0.0f64
+    let count = 0u64
+    let at = 0u64
+    while at < part.len() {
+        let p = points[part[at]]
+        let best = std.f64.INFINITY
+        for v in hand { best = best.min(panel_sq(sub3(p, points[v]))) }
+        sum += best.sqrt()
+        count += 1
+        at += (part.len() + 15) / 16
+    }
+    sum / count.to_f64()
+}
+
+// Return one complete side per original vertex, including both sides of UV
+// seams. A part without an equally connected counterpart is never discarded.
+priv fn island_pair(
+    points: [Position], faces: [Triangle], seam: [u64], mut labels: [u8],
+) -> u32 {
+    let n = points.len()
+    if n < 512 || n > 32768 || faces.len() > 65536 { return 1 }
+    if seam.len() != n { return 0 }
+    for i in 0..n {
+        let s = seam[i]
+        if s > i || seam[s] != s || points[i] != points[s] { return 0 }
+    }
+    let offsets = Vec.filled(n + 1, 0u64)
+    let links = Vec.filled(faces.len() * 6, 0u64)
+    island_links(faces, seam, mut offsets, mut links)
+    let ids: Vec<u64> = []
+    let starts = [0u64; 17]
+    let order = [0u64; 16]
+    let count = 0u64
+    for v in seam {
+        if labels[v] != 0 { continue }
+        if count == 16 || offsets[v] == offsets[v + 1] { return 1 }
+        let at = ids.len()
+        let tag = (count + 1).to_u8()
+        ids.push(v)
+        labels[v] = tag
+        while at < ids.len() {
+            let u = ids[at]
+            at += 1
+            for j in offsets[u]..offsets[u + 1] {
+                let w = links[j]
+                if labels[w] == 0 {
+                    labels[w] = tag
+                    ids.push(w)
+                }
+            }
+        }
+        starts[count + 1] = ids.len()
+        let size = ids.len() - starts[count]
+        let insert = count
+        while insert > 0 {
+            let before = order[insert - 1]
+            if starts[before + 1] - starts[before] >= size { break }
+            order[insert] = before
+            insert -= 1
+        }
+        order[insert] = count
+        count += 1
+    }
+    if count < 2 || count % 2 != 0 { return 1 }
+    let a = order[0]
+    let b = order[1]
+    let size = starts[a + 1] - starts[a]
+    if size < 200 || size * 3 < ids.len() { return 1 }
+    let scratch = Vec.filled(n, 0u64)
+    for i in 0..ids.len() {
+        let v = ids[i]
+        scratch[i] = offsets[v + 1] - offsets[v]
+    }
+    for i in 0..count {
+        let k = order[i]
+        std.slice.sort_unstable_by(mut scratch[starts[k]..starts[k + 1]]) { x, y => x.cmp(y) }
+        if i % 2 == 1 {
+            let m = order[i - 1]
+            if !std.slice.eq(scratch[starts[k]..starts[k + 1]], scratch[starts[m]..starts[m + 1]]) {
+                return 1
+            }
+        }
+    }
+    let hands = [IslandHand { extent: 0.0, centre: panel_zero(), thumb: 0.0 }; 2]
+    for i in 0..2u64 {
+        let k = order[i]
+        let part = ids[starts[k]..starts[k + 1]]
+        let result = island_hand(points, part, offsets, links, mut scratch, mut hands[i])
+        if result == 3 { return 5 }
+        if result != 2 { return result }
+    }
+    let .Some(left) = island_left(hands[0], hands[1]) else { return 1 }
+    let side = [0u8; 16]
+    side[a] = if left { 2u8 } else { 1u8 }
+    side[b] = 3 - side[a]
+    let radius = 0.08 * hands[0].extent.max(hands[1].extent)
+    for i in 2u64..count {
+        let k = order[i]
+        let part = ids[starts[k]..starts[k + 1]]
+        let u = island_distance(points, part, ids[starts[a]..starts[a + 1]])
+        let v = island_distance(points, part, ids[starts[b]..starts[b + 1]])
+        if u.min(v) > radius || u.min(v) * 2.0 >= u.max(v) { return 1 }
+        side[k] = if u < v { side[a] } else { side[b] }
+        if i % 2 == 1 && side[k] == side[order[i - 1]] { return 1 }
+    }
+    // A representative always precedes its copies. Resolve in reverse so
+    // the component tags remain intact until every copy has used them.
+    for j in 0..n {
+        let i = n - j - 1
+        labels[i] = side[labels[seam[i]].to_u64() - 1]
+    }
+    2
+}

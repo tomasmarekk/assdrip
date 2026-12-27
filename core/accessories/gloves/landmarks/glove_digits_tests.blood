@@ -1,0 +1,114 @@
+namespace ad_core
+
+// Port of the editor chain test. Sampling after the final joint must
+// retain the last bone even though the geometric tip extends past it.
+test "glove digit weights blend and do not pass the tip" {
+    let c = DigitChain {
+        joints: [panel_zero(), point3(0.0, -1.0, 0.0), point3(0.0, -2.0, 0.0)],
+        bones: [3, 4, 5], tip: point3(0.0, -3.0, 0.0), delta: panel_zero(),
+    }
+    for i in 0..49u64 {
+        let t = i.to_f64() / 48.0
+        let (p, a, b) = digit_bend(c, t)
+        assert a.weight >= 0.0 && b.weight >= 0.0 && (a.weight + b.weight - 1.0).abs() < 0.000001
+        assert (p.y + t * 3.0).abs() < 0.000001
+    }
+    let (p, a, _) = digit_bend(c, 1.3)
+    assert p == c.tip && a.bone == 5 && a.weight == 1.0
+}
+
+priv fn example_digit_rig() -> DigitRig {
+    let rig = DigitRig {
+        root: panel_zero(), length: 1.0,
+        frame: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        forearm: head_axis(1), cuff: point3(0.0, 0.3, 0.0), joints: [panel_zero(); 15],
+        bones: [0; 18], start: [panel_zero(); 5], end: [panel_zero(); 5], minimum: [-0.5; 5],
+    }
+    for d in 0..5u64 {
+        let x = 0.4 - d.to_f64() * 0.2
+        for k in 0..3u64 {
+            rig.joints[3 * d + k] = point3(x, -0.3 * (k + 1).to_f64(), 0.0)
+            rig.bones[3 * d + 3 + k] = (3 * d + 3 + k).to_u32()
+        }
+        rig.start[d] = point3(x, -0.2, 0.0)
+        rig.end[d] = point3(x, -0.5, 0.0)
+    }
+    rig
+}
+
+test "glove digit reach accumulates separated tips over batches" {
+    let rig = example_digit_rig()
+    let reach = [0.0f64; 5]
+    let points = [panel_zero(); 5]
+    for i in 0..5u64 { points[i] = point3(rig.start[i].x, -1.0, 0.01) }
+    assert digit_reach(rig, points[0..4], mut reach) == 2
+    let out = [panel_zero()]
+    let weights = [inf(0, 0.0); 3]
+    assert digit_place(rig, reach, [0u64], [points[1]], [1u8], mut out, mut weights) == 1
+    assert digit_reach(rig, points[4..5], mut reach) == 2
+    assert digit_place(rig, reach, [0u64], [rig.end[1]], [1u8], mut out, mut weights) == 2
+    assert weights[1].bone == 8 && weights[1].weight == 1.0
+    assert (out[0].y + 1.028).abs() < 1e-14
+    assert digit_place(rig, reach, [1u64], [points[1]], [1u8], mut out, mut weights) == 0
+    assert digit_place(rig, reach, [0u64], [points[1]], [6u8], mut out, mut weights) == 0
+}
+
+test "finger bands exclude the exact upper and lower boundaries" {
+    let rig = example_digit_rig()
+    let tags = [5u8; 5]
+    let points = [
+        point3(0.0, -0.5, 0.0), point3(1.0, -0.5 + 0.042, 0.0),
+        point3(2.0, -0.2 - 0.045, 0.0), point3(3.0, -0.2, 0.0), panel_zero(),
+    ]
+    assert digit_band(mut rig, 3, points, [3, 0, 2, 1], mut tags)
+    assert rig.minimum[3] == -0.5 && rig.start[3] == points[3] && rig.end[3] == points[0]
+    assert tags == [3u8, 3, 3, 3, 5]
+    assert !digit_band(mut rig, 1, points, [1, 5], mut tags)
+}
+
+test "finger preparation rejects bad ranges or cursors without writing the candidate" {
+    let rig = example_digit_rig()
+    let pass = DigitPass { groups: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 6]] }
+    let body = [panel_zero()]
+    let ids = [0u64, 1, 2, 3, 4]
+    let order = [4u32, 3, 2, 1, 0]
+    let local = rig.start
+    let tags = [5u8; 5]
+    let out = [head_axis(0); 5]
+    let weights = [inf(4, 1.0); 15]
+    assert fit_digits(mut rig, body, ids, local, order, mut tags, mut out, mut weights, mut pass) == 0
+    pass = DigitPass { groups: [[0, 1], [1, 2], [2, 3], [3, 4], [4, 5]] }
+    assert fit_digits(mut rig, body, ids, local, order, mut tags, mut out, mut weights, mut pass) == 3
+    assert tags == [4u8, 3, 2, 1, 0] && pass.step == 6 && !finite3(rig.cuff)
+    pass.next = 2
+    assert fit_digits(mut rig, body, ids, local, order, mut tags, mut out, mut weights, mut pass) == 0
+    pass.next = 0
+    assert fit_digits(mut rig, body, ids, local, order, mut tags, mut out, mut weights, mut pass) == 3
+    assert fit_digits(mut rig, body, ids, local, order, mut tags, mut out, mut weights, mut pass) == 1
+    assert out == [head_axis(0); 5] && weights[0].bone == 4 && weights[14].weight == 1.0
+}
+
+test "digit ranges must partition a unique subset of their own hand" {
+    let rig = example_digit_rig()
+    let ranges = [[0u64, 1], [1, 2], [2, 3], [3, 4], [4, 5]]
+    let ids = [0u64, 1, 2, 3, 4, 5]
+    let order = [0u32, 1, 2, 3, 4]
+    let local = [panel_zero(); 6]
+    let tags = [5u8; 6]
+    let out = [head_axis(0); 6]
+    let weights = [inf(4, 1.0); 18]
+    let body = [panel_zero()]
+    for i in 0..5u64 {
+        let pass = DigitPass { groups: ranges }
+        let hand = ids
+        let group = order
+        if i == 0 { pass.groups[2] = pass.groups[1] }
+        if i == 1 { hand[5] = 4 }
+        if i == 2 { group[2] = 1 }
+        if i == 3 { group[2] = 5 }
+        let start = if i == 4 { 5u64 } else { 0u64 }
+        let end = if i == 3 { 5u64 } else { 6u64 }
+        assert fit_digits(mut rig, body, hand[start..end], local, group, mut tags, mut out, mut weights, mut pass) == 0
+    }
+    assert out == [head_axis(0); 6]
+}

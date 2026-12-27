@@ -1,0 +1,117 @@
+namespace ad_core
+
+// The host supplies Unicode-lowercased UTF-8 keys so comparisons preserve
+// the case mapping used by existing authoring profiles. A key need not be
+// NUL-terminated. Its offsets are checked before sorting the index table.
+priv fn offset_field(names: [u8], offsets: [u32], index: u64) -> [u8] {
+    names[offsets[index].to_u64()..offsets[index + 1].to_u64()]
+}
+
+/// Return 1 on success, 2 or 3 for a package/object mismatch, 4 + the first
+/// invalid bone row, or 0 on ABI rejection.
+/// Report the earliest duplicate or bad parent in original table order.
+priv fn job_hierarchy(
+    mesh: [u8], skeleton: [u8], parents: [i64], names: [u8], offsets: [u32],
+) -> u32 {
+    if !object_names_match(mesh) { return 2 }
+    if !object_names_match(skeleton) { return 3 }
+    let count = parents.len()
+    if count == 0 || count > 65535 || offsets.len() != count + 1 ||
+        offsets[0] != 0 || offsets[count].to_u64() != names.len() { return 0 }
+    let invalid = count
+    let order: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..count {
+        if offsets[i] > offsets[i + 1] { return 0 }
+        let p = parents[i]
+        if offsets[i] == offsets[i + 1] || !((i == 0 && p == -1) || (p >= 0 && p < i.to_i64())) {
+            invalid = std.num.min(invalid, i)
+        }
+        order.push(i)
+    }
+    order.sort_unstable_by { a, b =>
+        std.bytes.cmp(offset_field(names, offsets, a), offset_field(names, offsets, b)).then(a.cmp(b))
+    }
+    for i in 1..count {
+        let row = order[i]
+        if row < invalid && std.bytes.eq(offset_field(names, offsets, order[i - 1]), offset_field(names, offsets, row)) {
+            invalid = row
+        }
+    }
+    if invalid == count { 1 } else { invalid.to_u32() + 4 }
+}
+
+/// The schema checks the /Game/ path grammar. The final package and object
+/// names must additionally agree byte for byte, including case.
+priv fn object_names_match(path: [u8]) -> bool {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path[i] == '/' { start = i + 1 }
+    }
+    let dot = std.bytes.find_byte(path, start, path.len(), '.')
+    if dot == path.len() || dot == start { return false }
+    std.bytes.eq(path[start..dot], path[dot + 1..])
+}
+
+// Reference captures are valid editing inputs but cannot be used for a
+// native build. Preserve this distinction in the source error diagnostic.
+priv fn job_source(
+    format: [u8], origin: [u8], engine: [u8], build: [u8],
+    target_origin: [u8], target_engine: [u8], target_build: [u8],
+) -> u32 {
+    if !std.bytes.eq(format, "assdrip.profile/1") { return 2 }
+    if !std.bytes.eq(origin, target_origin) || !std.bytes.eq(engine, target_engine) ||
+        !std.bytes.eq(build, target_build) { return 3 }
+    1
+}
+
+// The bone table is shared by standalone profiles, project captures and
+// job sources. Only a job appends eight identity fields and the previous
+// (digest, mesh) pairs, in source order. The host applies a source verdict
+// after validating the profile payload and before opening the first LOD.
+@export("ad_job_profile")
+pub fn job_profile(
+    mesh: [u8], skeleton: [u8], parents: [i64], data: [u8], offsets: [u32],
+) -> u32 {
+    let n = parents.len()
+    if n > 65535 || offsets.len() <= n || offsets[n].to_u64() > data.len() { return 0 }
+    let status = job_hierarchy(mesh, skeleton, parents, data[..offsets[n].to_u64()], offsets[..n + 1])
+    if status >= 4 { return status + 3 } // 7 + the earliest invalid bone row
+    if status != 1 { return status }
+    let fields = offsets.len() - n - 1
+    if fields == 0 { return if offsets[n].to_u64() == data.len() { 1u32 } else { 0u32 } }
+    if fields < 8 || fields > 22 || fields % 2 != 0 ||
+        offsets[n + fields].to_u64() != data.len() { return 0 }
+    for i in n..n + fields {
+        if offsets[i] >= offsets[i + 1] { return 0 }
+    }
+    let check = job_source(
+        offset_field(data, offsets, n), offset_field(data, offsets, n + 1),
+        offset_field(data, offsets, n + 2), offset_field(data, offsets, n + 3),
+        offset_field(data, offsets, n + 4), offset_field(data, offsets, n + 5),
+        offset_field(data, offsets, n + 6),
+    )
+    if check != 1 { return check + 3 } // 5 reference, 6 mismatched source
+    let digest = offset_field(data, offsets, n + 7)
+    // Profile and reference schemas restrict Unreal object paths to ASCII.
+    for i in 0..(fields - 8) / 2 {
+        let start = n + 8 + i * 2
+        if std.bytes.eq(digest, offset_field(data, offsets, start)) ||
+            proof_same_path(mesh, offset_field(data, offsets, start + 1)) { return 6 }
+    }
+    4
+}
+
+/// A single fabric map spans every size's original LOD0 topology.
+/// Face order, winding and material assignment are all part of its identity.
+@export("ad_job_fabric")
+pub fn job_fabric(movement: [u8], vertices: u64, first: [Triangle], faces: [Triangle]) -> u32 {
+    if vertices != movement.len() || faces.len() != first.len() { return 0 }
+    let pinned = false
+    let moving = false
+    for value in movement {
+        if value == 0 { pinned = true } else { moving = true }
+        if pinned && moving { break }
+    }
+    if !pinned || !moving { return 0 }
+    if same_faces(first, faces) { 1 } else { 0 }
+}

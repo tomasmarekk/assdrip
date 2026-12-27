@@ -1,0 +1,213 @@
+namespace ad_core
+
+// The low word selects a diagnostic, the high word carries the failing row.
+priv const SHORT_HEADER: u64 = 1
+priv const BAD_MAGIC: u64 = 2
+priv const NONZERO_RESERVED: u64 = 3
+priv const MESH_LIMIT: u64 = 4
+priv const BAD_INFLUENCE_COUNT: u64 = 5
+priv const BAD_LENGTH: u64 = 6
+priv const NONFINITE_F64: u64 = 7
+priv const NONFINITE_F32: u64 = 8
+priv const BAD_FACE: u64 = 9
+priv const BAD_TANGENT: u64 = 10
+priv const BAD_OFFSETS: u64 = 11
+priv const BAD_BONE: u64 = 12
+priv const BAD_SKIN: u64 = 13
+priv const BAD_CLIP_SHAPE: u64 = 14
+priv const BAD_RATE: u64 = 15
+
+priv fn invalid_row(code: u64, row: u64) -> u64 {
+    (row << 32) | code
+}
+
+// Read unaligned little-endian fields only after validating their entire section.
+priv fn word(data: [u8], at: u64) -> u64 {
+    std.bytes.load_u32_le(data, at).to_u64()
+}
+
+priv fn scalar(data: [u8], at: u64) -> f32 {
+    std.f32.from_bits(std.bytes.load_u32_le(data, at))
+}
+
+priv fn finite_fields(data: [u8], start: u64, count: u64, stride: u64) -> bool {
+    for i in 0..count {
+        if !scalar(data, start + i * stride).is_finite() { return false }
+    }
+    true
+}
+
+// ADM1 corners and ADC1 transforms are contiguous binary32 fields.
+// Process a transform at a time, then any remaining corner components.
+priv fn finite_floats(data: [u8]) -> bool {
+    if data.len() % 4 != 0 { return false }
+    let records = data.len() / 48
+    for i in 0..records {
+        let at = i * 48
+        let record = data[at..at + 48]
+        // Isolate both binary32 exponents, then increment each one. An
+        // all-ones exponent alone sets the sign bit. Neither lane can wrap.
+        let flags: u64 = 0
+        for pair in 0..6u64 {
+            let bits = std.bytes.load_u64_le(record, 8 * pair)
+            flags |= (bits & 0x7f8000007f800000) + 0x0080000000800000
+        }
+        if (flags & 0x8000000080000000) != 0 { return false }
+    }
+    for i in records * 12..data.len() / 4 {
+        if !scalar(data, 4 * i).is_finite() { return false }
+    }
+    true
+}
+
+/// Validate an ADC1 clip and its complete table of row-major 3x4 transforms.
+priv fn validate_clip(data: [u8]) -> u64 {
+    if data.len() < 4 { return SHORT_HEADER }
+    if !data[0..4].eq("ADC1") { return BAD_MAGIC }
+    if data.len() < 24 { return SHORT_HEADER }
+    if word(data, 20) != 0 { return NONZERO_RESERVED }
+    let frames = word(data, 4)
+    let bones = word(data, 8)
+    if frames == 0 || frames > 36_000 || bones == 0 || bones > 65_535 {
+        return BAD_CLIP_SHAPE
+    }
+    let num = word(data, 12)
+    let den = word(data, 16)
+    if num == 0 || num > 240_000 || den == 0 || den > 10_000 { return BAD_RATE }
+    let records = frames * bones
+    if data.len() != 24 + records * 48 { return BAD_LENGTH }
+    if !finite_floats(data[24..]) { return NONFINITE_F32 }
+    0
+}
+
+priv fn unit_vector(x: f32, y: f32, z: f32) -> bool {
+    ((x * x + y * y + z * z).sqrt() - 1.0).abs() <= 0.0001
+}
+
+priv fn valid_basis(data: [u8], at: u64) -> bool {
+    let nx = scalar(data, at)
+    let ny = scalar(data, at + 4)
+    let nz = scalar(data, at + 8)
+    let tx = scalar(data, at + 12)
+    let ty = scalar(data, at + 16)
+    let tz = scalar(data, at + 20)
+    unit_vector(nx, ny, nz) && unit_vector(tx, ty, tz) &&
+        (nx * tx + ny * ty + nz * tz).abs() <= 0.0001 &&
+        scalar(data, at + 24).abs() == 1.0
+}
+
+priv fn check_skin(
+    offsets: [u8],
+    weights: [u8],
+    vertices: u64,
+    bones: u64,
+    count: u64,
+    mut widest: u64,
+) -> u64 {
+    if offsets.len() != 4 * (vertices + 1) || word(offsets, 0) != 0 ||
+        word(offsets, vertices * 4) != count { return BAD_OFFSETS }
+    let prior: u64 = 0
+    for i in 0..vertices {
+        let next = word(offsets, 4 * (i + 1))
+        if next < prior { return BAD_OFFSETS }
+        widest = std.num.max(widest, next - prior)
+        prior = next
+    }
+    if bones == 0 { return 0 }
+
+    // Only monotone offsets with known end points are safe to use as indices.
+    for i in 0..vertices {
+        let start = word(offsets, i * 4)
+        let end = word(offsets, i * 4 + 4)
+        let valid = end > start && end - start <= 64
+        let last: u64 = 0
+        let sum: f64 = 0.0
+        for j in start..end {
+            let at = j * 8
+            let bone = word(weights, at)
+            if bone >= bones { return invalid_row(BAD_BONE, i) }
+            let w = scalar(weights, at + 4)
+            valid = valid && (j == start || bone > last) && w > 0.0
+            last = bone
+            sum += w.to_f64()
+        }
+        if !valid || (sum - 1.0).abs() > 0.00001 { return invalid_row(BAD_SKIN, i) }
+    }
+    0
+}
+
+priv fn mesh_shape(
+    vertices: u64, faces: u64, uv_sets: u64, slots: u64, bones: u64, count: u64,
+) -> u64 {
+    if vertices < 3 || vertices > 5_000_000 || faces == 0 || faces > 5_000_000 ||
+        uv_sets == 0 || uv_sets > 4 || slots == 0 || slots > 32 || bones > 65_535 {
+        return MESH_LIMIT
+    }
+    if (bones == 0 && count != 0) || (bones > 0 && (count < vertices || count > 64 * vertices)) {
+        return BAD_INFLUENCE_COUNT
+    }
+    0
+}
+
+priv fn finite_positions(data: [u8]) -> bool {
+    for i in 0..data.len() / 8 {
+        if !std.f64.from_bits(std.bytes.load_u64_le(data, i * 8)).is_finite() { return false }
+    }
+    true
+}
+
+priv fn check_faces(data: [u8], vertices: u64, slots: u64) -> u64 {
+    for i in 0..data.len() / 16 {
+        let at = i * 16
+        if word(data, at) >= vertices || word(data, at + 4) >= vertices ||
+            word(data, at + 8) >= vertices || word(data, at + 12) >= slots {
+            return invalid_row(BAD_FACE, i)
+        }
+    }
+    0
+}
+
+// Validate untrusted counts and all section lengths before reserving host
+// memory. Dimensions bound every intermediate below u64::MAX.
+priv fn mesh_header(data: [u8]) -> u64 {
+    if data.len() < 4 { return SHORT_HEADER }
+    if !data[0..4].eq("ADM1") { return BAD_MAGIC }
+    if data.len() < 32 { return SHORT_HEADER }
+    if word(data, 28) != 0 { return NONZERO_RESERVED }
+    let vertices = word(data, 4)
+    let faces = word(data, 8)
+    let sets = word(data, 12)
+    let count = word(data, 24)
+    let bad = mesh_shape(vertices, faces, sets, word(data, 16), word(data, 20), count)
+    if bad != 0 { return bad }
+    let expected = 32 + 24 * vertices + 16 * faces + (28 + 8 * sets) * 3 * faces +
+        4 * (vertices + 1) + 8 * count
+    if data.len() != expected { return BAD_LENGTH }
+    0
+}
+
+/// Validate ADM1 in place, without allocating or modifying the input.
+priv fn validate_mesh_input(data: [u8], mut widest: u64) -> u64 {
+    let bad = mesh_header(data)
+    if bad != 0 { return bad }
+    let vertices = word(data, 4)
+    let faces = word(data, 8)
+    let count = word(data, 24)
+    let triangles = 32 + 24 * vertices
+    let corners = triangles + 16 * faces
+    let stride = 28 + 8 * word(data, 12)
+    let offsets = corners + 3 * faces * stride
+    let weights = offsets + 4 * (vertices + 1)
+
+    // Decode failures precede semantic failures, even in later sections.
+    if !finite_positions(data[32..triangles]) { return NONFINITE_F64 }
+    if !finite_floats(data[corners..offsets]) || !finite_fields(data, weights + 4, count, 8) {
+        return NONFINITE_F32
+    }
+    let invalid = check_faces(data[triangles..corners], vertices, word(data, 16))
+    if invalid != 0 { return invalid }
+    for i in 0..faces * 3 {
+        if !valid_basis(data, corners + i * stride) { return invalid_row(BAD_TANGENT, i) }
+    }
+    check_skin(data[offsets..weights], data[weights..], vertices, word(data, 20), count, mut widest)
+}

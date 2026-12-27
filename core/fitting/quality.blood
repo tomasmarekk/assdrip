@@ -1,0 +1,275 @@
+namespace ad_core
+
+// Measure non-degenerate edges in source order.
+priv fn quality_scales(
+    original: [Position], placed: [Position], faces: [Triangle], mut ratios: [f64],
+) -> u64 {
+    if original.len() != placed.len() || faces.len() > ratios.len() / 3 { return 0 }
+    let count: u64 = 0
+    for i in 0..faces.len() {
+        let .Some(rest) = load_triangle(original, faces, i) else { return 0 }
+        let .Some(now) = load_triangle(placed, faces, i) else { return 0 }
+        for j in 0..3u64 {
+            let k = if j == 2 { 0u64 } else { j + 1 }
+            let ref_edge = sub3(rest[j], rest[k])
+            let length = dot3(ref_edge, ref_edge).sqrt()
+            if length > 1e-10 {
+                let edge = sub3(now[j], now[k])
+                ratios[count] = dot3(edge, edge).sqrt() / length
+                count += 1
+            }
+        }
+    }
+    count + 1
+}
+
+@repr(C) @derive(Copy)
+pub struct CoverageStats {
+    pub squared: f64
+    pub farthest: f64
+    pub inside: u64
+    pub count: u64
+}
+
+/// Each hit is relative to the sampled garment vertex. Ambiguous or
+/// tangential hits contribute to distance but never certify a penetration.
+priv fn quality_coverage(hits: [SurfaceSample], tolerance: f64, mut stats: CoverageStats) -> u32 {
+    if !tolerance.is_finite() || tolerance < 0.0 ||
+        stats.inside > stats.count || stats.count > 0xffffffffffffffff - hits.len() { return 0 }
+    for hit in hits {
+        if hit.distance > stats.farthest { stats.farthest = hit.distance }
+        stats.squared += hit.distance * hit.distance
+        let gap = dot3(hit.normal, hit.point)
+        if hit.ambiguous == 0 && gap < -tolerance &&
+            !(hit.distance > 1e-8 && gap.abs() < hit.distance * 0.5) {
+            stats.inside += 1
+        }
+    }
+    stats.count += hits.len()
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct Drape {
+    pub stretch: f64
+    pub rms: f64
+    pub farthest: f64
+    pub inside: u64
+    pub crossings: u64
+}
+
+priv fn viable_trial(old: Drape, trial: Drape) -> bool {
+    if trial.farthest > 0.25 || trial.rms > 0.080 || trial.crossings > old.crossings {
+        return false
+    }
+    // A floating island can leave the entire asset without weights.
+    if old.farthest > 0.30 && trial.rms < old.rms && trial.stretch < 2.9 {
+        return trial.inside.saturating_sub(old.inside) <= 2
+    }
+    trial.inside <= old.inside && trial.rms <= old.rms + 0.012 && trial.stretch < old.stretch * 0.85
+}
+
+/// Compare the complete drape before accepting an optional registration.
+/// 1 accepts, 2 keeps the original and 0 indicates an invalid request.
+priv fn quality_decide(rule: u32, pair: [Drape]) -> u32 {
+    if pair.len() != 2 || rule > 8 { return 0 }
+    let old = pair[0]
+    let trial = pair[1]
+    let clears = trial.inside <= old.inside
+    let clean = trial.crossings <= old.crossings
+    let fewer = trial.crossings < old.crossings
+    let accept = match rule {
+        0 => viable_trial(old, trial)
+        1 => clears && trial.stretch <= std.num.max(old.stretch, 1.65) &&
+            trial.rms < old.rms + 0.045 && trial.farthest < old.farthest + 0.135
+        2 => clean && clears && trial.stretch < std.num.min(old.stretch * 0.9, 2.0) &&
+            trial.rms <= old.rms + 0.012 && trial.farthest < 0.16
+        3 => trial.inside < old.inside && trial.stretch <= old.stretch &&
+            trial.rms <= old.rms + 0.005 && trial.farthest <= old.farthest + 0.02
+        4 => clears && trial.stretch <= std.num.max(old.stretch, 1.75) &&
+            trial.rms <= old.rms + 0.035 && trial.farthest <= old.farthest + 0.105
+        5 => fewer && trial.stretch < old.stretch * 0.8 &&
+            trial.inside.saturating_sub(old.inside) <= 2 && trial.rms < 0.065 && trial.farthest < 0.2
+        6 => clean && clears && trial.rms <= old.rms + 0.005 && trial.farthest < 0.16 &&
+            (trial.stretch < old.stretch * 0.9 ||
+                (trial.stretch < 2.0 && (fewer || trial.rms < old.rms * 0.78)))
+        7 => viable_trial(old, trial) || (fewer && clears &&
+            trial.stretch < std.num.max(old.stretch, 2.0) && trial.rms < old.rms + 0.01 &&
+            trial.farthest < std.num.max(old.farthest, 0.14))
+        _ => !clean && old.farthest > 0.30 && trial.farthest < 0.15 &&
+            trial.stretch < 2.5 && trial.rms < old.rms * 0.5 && clears
+    }
+    if accept { 1 } else { 2 }
+}
+
+// Pick an exact zero-based rank. A three-way partition discards ties in
+// one pass. Switch to fixed-width radix selection if repeated poor pivots
+// would scan more than four times the original length. Scales are positive
+// or zero. The ordered fallback also covers non-finite arithmetic.
+priv fn ratio_at(mut values: [f64], rank: u64) -> f64 {
+    let lo = 0u64
+    let hi = values.len()
+    let budget = 4 * hi
+    while hi - lo > 1 {
+        let n = hi - lo
+        if n > budget { return ordered_sample(values[lo..hi], rank - lo) }
+        budget -= n
+        let a = values[lo]
+        let b = values[lo + n / 2]
+        let c = values[hi - 1]
+        let pivot = a.max(b).min(a.min(b).max(c))
+        let left = lo
+        let right = hi
+        let i = lo
+        while i < right {
+            let v = values[i]
+            if v < pivot {
+                values[i] = values[left]
+                values[left] = v
+                left += 1
+                i += 1
+            } else if v > pivot {
+                right -= 1
+                values[i] = values[right]
+                values[right] = v
+            } else if v == pivot {
+                i += 1
+            } else {
+                return ordered_sample(values[lo..hi], rank - lo)
+            }
+        }
+        if rank < left { hi = left }
+        else if rank >= right { lo = right }
+        else { return pivot }
+    }
+    values[lo]
+}
+
+priv fn drape_stretch(mut ratios: [f64]) -> f64 {
+    let n = ratios.len()
+    if n < 96 { return 1.0 }
+    let median = ratio_at(mut ratios, n / 2)
+    if !(median > 0.0) { return std.f64.INFINITY }
+    ratio_at(mut ratios, n * 99 / 100) / median
+}
+
+@repr(C) @derive(Copy)
+pub struct DrapeMeasure {
+    pub coverage: CoverageStats
+    pub face: u64
+    pub used: u64
+    pub stretch: f64
+    pub rms: f64
+}
+
+priv fn drape_hit() -> SurfaceHit {
+    let z = panel_zero()
+    SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }
+}
+
+// A return of 2 yields to the caller for cancellation. 3 and 4 identify
+// invalid stretch and coverage respectively. Zero rejects a surface query.
+// Use the original signed hit even when only the distance is reliable.
+priv fn quality_measure(
+    body: [Position], facets: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], placed: [Position], faces: [Triangle], stride: u64,
+    tolerance: f64, mut ratios: [f64], mut state: DrapeMeasure,
+) -> u32 {
+    if stride == 0 || !tolerance.is_finite() || tolerance < 0.0 { return 4 }
+    if original.len() != placed.len() || faces.len() > ratios.len() / 3 ||
+        state.face > faces.len() || state.used > state.face * 3 { return 3 }
+    if state.face < faces.len() {
+        let end = std.num.min(state.face + 2048, faces.len())
+        let added = quality_scales(original, placed, faces[state.face..end], mut ratios[state.used..])
+        if added == 0 { return 3 }
+        state.used += added - 1
+        state.face = end
+        if end != faces.len() { return 2 }
+    }
+    if state.coverage.count == 0 { state.stretch = drape_stretch(mut ratios[..state.used]) }
+    if placed.len() == 0 {
+        state.rms = std.f64.from_bits(0xfff8000000000000)
+        return 1
+    }
+    let count = (placed.len() - 1) / stride + 1
+    if state.coverage.count >= count { return 4 }
+    let end = std.num.min(state.coverage.count + 256, count)
+    let z = panel_zero()
+    // Amortize traversal setup across a small stack buffer. Contiguous
+    // passes can borrow the fitted points without gathering them.
+    let hits = [
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+    ]
+    let queries = [z; 16]
+    while state.coverage.count < end {
+        let start = state.coverage.count
+        let n = std.num.min(end - start, hits.len())
+        if stride == 1 {
+            if query_surface(body, facets, flags, order, nodes, placed[start..start + n], 1,
+                mut hits[..n]) != 1 { return 0 }
+        } else {
+            for j in 0..n { queries[j] = placed[(start + j) * stride] }
+            if query_surface(body, facets, flags, order, nodes, queries[..n], 1,
+                mut hits[..n]) != 1 { return 0 }
+        }
+        for h in hits[..n] {
+            if !finite3(h.normal) || !finite3(h.bary) || !finite3(h.point) || h.face > 0xffffffff ||
+                h.ambiguous > 1 { return 0 }
+            let sample = SurfaceSample { point: sub3(placed[state.coverage.count * stride], h.point),
+                normal: h.normal, distance: h.distance, ambiguous: h.ambiguous }
+            if quality_coverage([sample], tolerance, mut state.coverage) != 1 { return 4 }
+        }
+    }
+    if end != count { return 2 }
+    state.rms = (state.coverage.squared / count.to_f64()).sqrt()
+    1
+}
+
+@repr(C)
+pub struct QualityCheck {
+    pub page: DrapeMeasure
+    pub current: Drape
+    pub trial: Drape
+    pub round: u32
+    pub keep: u32
+}
+
+// Use the same trial IDs as quality_decide. Registration samples up to
+// 4096 points. Collars need every point at the same tolerance. A paired
+// measurement reuses the ratio buffer and yields between complete meshes.
+@export("ad_quality_measure")
+pub fn quality_check(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], cloth: [Triangle], placed: [Position], prior: [Position],
+    rule: u32, mut ratios: [f64], mut check: QualityCheck,
+) -> u32 {
+    let paired = rule == 1 || rule == 2 || rule == 4
+    if rule > 4 || check.round > 1 || (!paired && (check.round != 0 || prior.len() != 0)) { return 4 }
+    // The cuff solver must test its proposal first. Gowns and soles test
+    // the accepted fit first. A failure on either side ends the comparison.
+    let previous = paired && ((rule == 2) == (check.round == 1))
+    let stride = if rule == 0 && placed.len() > 0 { (placed.len() - 1) / 4096 + 1 } else { 1u64 }
+    let tolerance = if paired { 0.0001 } else { 0.002 }
+    let status = quality_measure(points, faces, flags, order, nodes, original,
+        if previous { prior } else { placed }, cloth, stride, tolerance, mut ratios, mut check.page)
+    if status != 1 { return status }
+    let row = check.page
+    let score = Drape { stretch: row.stretch, rms: row.rms, farthest: row.coverage.farthest,
+        inside: row.coverage.inside, crossings: 0 }
+    if previous { check.current = score } else { check.trial = score }
+    if paired && check.round == 0 {
+        check.round = 1
+        let empty = CoverageStats { squared: 0.0, farthest: 0.0, inside: 0, count: 0 }
+        check.page = DrapeMeasure { coverage: empty, face: 0, used: 0, stretch: 0.0, rms: 0.0 }
+        return 2
+    }
+    // Cuffs still need exact crossing counts before the recovery plan
+    // can decide. Gowns and soles have already improved that count.
+    check.keep = if (rule == 1 || rule == 4) &&
+        quality_decide(rule, [check.current, check.trial]) == 1 { 1 } else { 0 }
+    check.round = 2
+    1
+}

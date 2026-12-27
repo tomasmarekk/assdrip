@@ -1,0 +1,419 @@
+namespace ad_core
+
+// Sources are unique but several linings can share a shell. Keep one slot
+// per connected component, in topology order. Validate against the finished
+// table so a chain is rejected regardless of the order of the input pairs.
+priv fn motion_linings(pairs: [u32], mut targets: [u32]) -> u32 {
+    if pairs.len() % 2 != 0 || targets.len() > 0xffffffffu64 { return 0 }
+    let count = pairs.len() / 2
+    for target in mut targets { target = 0xffffffff }
+    for i in 0..count {
+        let inner = pairs[2 * i].to_u64()
+        let outer = pairs[2 * i + 1]
+        if inner >= targets.len() || outer.to_u64() >= targets.len() ||
+            targets[inner] != 0xffffffff { return 0 }
+        targets[inner] = outer
+    }
+    for i in 0..count {
+        if targets[pairs[2 * i + 1].to_u64()] != 0xffffffff { return 0 }
+    }
+    1
+}
+
+/// Find the support of a batch of garment points. Passes 0 and 1 use the
+/// body, 2 retries only ambiguous body hits.
+/// A retry receives the previous hits, so a failed probe cannot replace one.
+priv fn motion_contacts(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], directions: [Position], ids: [u64], limit: f64, pass: u32,
+    mut hits: [SurfaceHit], mut accepted: [u8],
+) -> u32 {
+    if pass > 2 || accepted.len() > 256 || hits.len() != cloth.len() { return 0 }
+    if pass == 2 {
+        if directions.len() != 0 { return 0 }
+        return motion_patch(points, faces, flags, order, nodes, cloth, ids, limit, mut hits, mut accepted)
+    }
+    if ids.len() != 0 || accepted.len() != cloth.len() { return 0 }
+    if query_surface(points, faces, flags, order, nodes, cloth, 1, mut hits) != 1 { return 0 }
+    motion_anchors(hits, directions, limit, pass, mut accepted)
+}
+
+// The first pass trusts either side of registered cloth. Manual or explicitly
+// lined garments must also face the sampled patch within sixty degrees.
+priv fn motion_anchors(
+    hits: [SurfaceHit], directions: [Position], limit: f64, both_sides: u32, mut trusted: [u8],
+) -> u32 {
+    if hits.len() != trusted.len() || both_sides > 1 || !(limit > 0.0 && limit.is_finite()) { return 0 }
+    if directions.len() != hits.len() && !(both_sides == 1 && directions.len() == 0) { return 0 }
+    for i in 0..hits.len() {
+        let d = hits[i].distance
+        if !(d >= 0.0 && d.is_finite()) || hits[i].ambiguous > 1 { return 0 }
+        let accept = hits[i].ambiguous == 0 && d <= limit &&
+            (both_sides == 1 || dot3(directions[i], hits[i].normal) >= 0.5)
+        trusted[i] = if accept { 1 } else { 0 }
+    }
+    1
+}
+
+// On an open edge try six offsets in a fixed order. The distance to the
+// original cloth point controls both the cutoff and the strict tie break.
+priv fn motion_patch(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], ids: [u64], limit: f64, mut hits: [SurfaceHit], mut accepted: [u8],
+) -> u32 {
+    if hits.len() != cloth.len() || accepted.len() != ids.len() ||
+        !(limit > 0.0 && limit.is_finite()) { return 0 }
+    let z = point3(0.0, 0.0, 0.0)
+    let axes = [point3(1.0,0.0,0.0), point3(0.0,1.0,0.0), point3(0.0,0.0,1.0)]
+    let probe = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for j in 0..ids.len() {
+        let i = ids[j]
+        if i >= hits.len() { return 0 }
+        accepted[j] = 0
+        if hits[i].ambiguous > 1 || hits[i].face >= faces.len() ||
+            !(hits[i].distance >= 0.0 && hits[i].distance.is_finite()) ||
+            !finite3(hits[i].point) || !finite3(hits[i].normal) ||
+            !finite3(hits[i].bary) || !finite3(cloth[i]) { return 0 }
+        if hits[i].ambiguous == 0 || hits[i].distance > limit { continue }
+        let p = hits[i].point
+        let n = hits[i].normal
+        for axis in axes {
+            for offset in [-0.003f64,0.003f64] {
+                let q = add3(p, scale3(axis, offset))
+                if query_surface(points, faces, flags, order, nodes, [q], 1, mut probe) != 1 { return 0 }
+                let delta = sub3(cloth[i], probe[0].point)
+                let d = dot3(delta, delta).sqrt()
+                let side = sub3(p, probe[0].point)
+                if probe[0].ambiguous == 0 && d <= limit && dot3(side, side) < 0.004 * 0.004 &&
+                    dot3(probe[0].normal, n) > 0.75 && (accepted[j] == 0 || d < hits[i].distance) {
+                    hits[i] = SurfaceHit {
+                        point: probe[0].point, normal: probe[0].normal, bary: probe[0].bary,
+                        face: probe[0].face, distance: d, ambiguous: 0,
+                    }
+                    accepted[j] = 1
+                }
+            }
+        }
+    }
+    1
+}
+
+// Only the first page searches the entire unsupported island. Later pages
+// reuse its inclusive cutoff, even if the nearest hit is on the last page.
+priv fn motion_band(hits: [SurfaceHit], ids: [u64], mut limit: f64) -> bool {
+    if limit != 0.0 { return limit >= 0.025 && limit <= 0.30 }
+    let nearest = std.f64.INFINITY
+    for id in ids {
+        if id >= hits.len() || hits[id].ambiguous > 1 { return false }
+        let d = hits[id].distance
+        if !(d >= 0.0 && d.is_finite()) { return false }
+        if hits[id].ambiguous == 0 && d < nearest { nearest = d }
+    }
+    limit = (nearest + 0.025).min(0.30)
+    true
+}
+
+/// A complete trim island is one cancellation unit. The panel and the island
+/// share the garment's position buffer. Gather a small page at a time into
+/// the BVH query, retaining only the supported prefix in garment order.
+/// Return zero on error or one plus the number of selected vertices.
+priv fn motion_panel_contacts(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    group: [u64], lining: u32, mut hits: [SurfaceHit], mut selected: [u64],
+) -> u32 {
+    let n = group.len()
+    if n == 0 || n > 2048 || hits.len() != n || selected.len() != n || lining > 1 { return 0 }
+    let page = [point3(0.0, 0.0, 0.0); 64]
+    let start = 0u64
+    while start < n {
+        let end = std.num.min(start + page.len(), n)
+        for i in start..end {
+            if group[i] >= points.len() { return 0 }
+            page[i - start] = points[group[i]]
+        }
+        if query_surface(points, faces, flags, order, nodes, page[..end - start], 1,
+            mut hits[start..end]) != 1 { return 0 }
+        start = end
+    }
+    if lining == 1 {
+        for i in 0..n { selected[i] = group[i] }
+        return n.to_u32() + 1
+    }
+    trim_contacts(points, group, mut hits, mut selected)
+}
+
+// Input IDs were checked during gathering. A distant tail rejects the
+// whole island, never a partial set of up to three contacts.
+priv fn trim_contacts(points: [Position], group: [u64], mut hits: [SurfaceHit], mut selected: [u64]) -> u32 {
+    let count = 0u64
+    let origin = points[group[0]]
+    for i in 0..group.len() {
+        let v = sub3(points[group[i]], origin)
+        let hit = hits[i]
+        if !finite3(v) || !(hit.distance >= 0.0 && hit.distance.is_finite()) { return 0 }
+        if dot3(v, v) > 0.08 * 0.08 || hit.distance > 0.018 { return 1 }
+        if hit.distance <= 0.003 {
+            selected[count] = group[i]
+            hits[count] = hit
+            count += 1
+        }
+    }
+    if count < 3 { 1 } else { 1 + count.to_u32() }
+}
+
+/// A complete trim island or a page of unpinned lining vertices. Short
+/// output reports the required count before publishing any destination.
+@export("ad_motion_project")
+pub fn motion_project(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    group: [u64], lining: u32, limit: f64, source: [BoundaryRow], values: [Weight],
+    mut hits: [SurfaceHit], mut selected: [u64], mut ends: [u64], mut output: [Weight],
+) -> u32 {
+    if source.len() != points.len() || ends.len() != group.len() ||
+        !(limit > 0.0 && limit.is_finite()) { return 0 }
+    let status = motion_panel_contacts(points, faces, flags, order, nodes, group, lining, mut hits, mut selected)
+    if status <= 1 { return status }
+    let n = status.to_u64() - 1
+    if !project_rows(faces, hits[..n], source, values, lining, limit, mut ends[..n], mut output) { return 0 }
+    status
+}
+
+priv fn project_rows(
+    faces: [Triangle], hits: [SurfaceHit], source: [BoundaryRow], values: [Weight],
+    lining: u32, limit: f64, mut ends: [u64], mut output: [Weight],
+) -> bool {
+    // Each corner holds one sorted map. Merge the three streams directly
+    // into the caller's row, adding each bone in original corner order.
+    // Even an exactly zero coefficient stores a key on a lining.
+    let written = 0u64
+    for i in 0..hits.len() {
+        let b = hits[i].bary
+        let d = hits[i].distance
+        if !finite3(b) || !(d >= 0.0 && d.is_finite()) { return false }
+        let mix = [b.x, b.y, b.z]
+        let index = [0u64; 3]
+        let end = [0u64; 3]
+        if hits[i].face >= faces.len() { return false }
+        let face = faces[hits[i].face]
+        let vertices = [face.a, face.b, face.c]
+        for k in 0..3u64 {
+            let v = vertices[k].to_u64()
+            if v >= source.len() { return false }
+            let r = source[v]
+            if r.start > r.end || r.end > values.len() { return false }
+            end[k] = r.end
+            index[k] = if d <= limit && (lining == 1 || mix[k] > 0.0) { r.start } else { r.end }
+        }
+        while index[0] != end[0] || index[1] != end[1] || index[2] != end[2] {
+            let bone = 0xffffffffu32
+            for k in 0..3u64 {
+                if index[k] < end[k] { bone = std.num.min(bone, values[index[k]].bone) }
+            }
+            let value = 0.0f64
+            for k in 0..3u64 {
+                if index[k] < end[k] && values[index[k]].bone == bone {
+                    value += mix[k] * values[index[k]].value
+                    index[k] += 1
+                    if index[k] < end[k] && values[index[k]].bone <= bone { return false }
+                }
+            }
+            if !value.is_finite() { return false }
+            if written < output.len() { output[written] = Weight { bone, value } }
+            written += 1
+        }
+        ends[i] = written
+    }
+    true
+}
+
+@repr(C) @derive(Copy)
+pub struct Inseam {
+    pub mid: Position
+    pub width: f64
+    pub length: f64
+    pub step: f64
+    pub limit: f64
+    pub phases: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct SeamPlan {
+    pub support: f64
+    pub field: f64
+    pub end: u64
+    pub skip: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct SeamQuery {
+    pub point: Position
+    pub basis: f64
+    pub node: u64
+}
+
+/// A rig without sufficient hip separation or thigh length keeps ordinary
+/// registered transfer. Stagger across the medial axis only in automatic mode.
+priv fn motion_inseam(joints: [Position], limit: f64, automatic: u32, mut seam: Inseam) -> u32 {
+    if joints.len() != 4 || !(limit > 0.0 && limit.is_finite()) || automatic > 1 { return 0 }
+    let mid = scale3(add3(joints[0], joints[1]), 0.5)
+    let width = (joints[0].x - joints[1].x).abs()
+    let length = mid.y - (joints[2].y + joints[3].y) * 0.5
+    if !(width > 0.01 && length > 0.01) { return 2 }
+    if !finite3(mid) || !width.is_finite() || !length.is_finite() { return 0 }
+    let wide = (0.14 * width).min(0.025)
+    let stagger = automatic == 1 && limit >= 2.0 * wide
+    seam = Inseam {
+        mid, width, length, limit,
+        step: if stagger { wide } else { (0.11 * width).min(0.025) },
+        phases: if stagger { 8 } else { 4 },
+    }
+    1
+}
+
+priv fn valid_inseam(seam: Inseam) -> bool {
+    finite3(seam.mid) && seam.width > 0.01 && seam.width.is_finite() &&
+        seam.length > 0.01 && seam.length.is_finite() &&
+        seam.step > 0.0 && seam.step.is_finite() && seam.limit > 0.0 && seam.limit.is_finite() &&
+        (seam.phases == 4 || seam.phases == 8)
+}
+
+// The first optional probe biases the saddle towards the current leg. The
+// others are the nonzero corners of four or eight shifted trilinear grids.
+// Identical grid nodes share the same position, including on separate panels.
+priv fn motion_plan(
+    seam: Inseam, cloth: [Position], pinned: [u8], trusted: [u8], mut plans: [SeamPlan], mut queries: [SeamQuery],
+) -> u32 {
+    if !valid_inseam(seam) || plans.len() != cloth.len() ||
+        trusted.len() != cloth.len() || pinned.len() != cloth.len() { return 0 }
+    let end = 0u64
+    for i in 0..cloth.len() {
+        if (pinned[i] | trusted[i]) > 1 { return 0 }
+        if pinned[i] != 0 || trusted[i] == 0 {
+            plans[i] = SeamPlan { support: 0.0, field: 0.0, end, skip: 1 }
+            continue
+        }
+        let p = cloth[i]
+        if !finite3(p) { return 0 }
+        let d = sub3(p, seam.mid)
+        let u = d.x / (seam.width * 0.27)
+        let v = (d.y / seam.length + 0.22) / 0.16
+        let support = ((1.0 - u * u - v * v) * 1.6).clamp(0.0, 1.0)
+        if support > 0.0 {
+            let side = (d.x / (seam.width * 0.065)).clamp(-1.0, 1.0)
+            let probe = add3(p, scale3(point3(side, 1.0, 0.0), 0.013 * seam.length))
+            if end >= queries.len() || !finite3(probe) { return 0 }
+            queries[end] = SeamQuery { point: probe, basis: 1.0, node: 0 }
+            end += 1
+        }
+        let x = d.x / (seam.width * 0.32)
+        let y = (d.y / seam.length + 0.22) / 0.205
+        let field = ((1.0 - x * x - y * y) * 1.8).clamp(0.0, 1.0)
+        if field <= 0.0 || seam.limit < 2.0 * seam.step || d.z.abs() > seam.length {
+            plans[i] = SeamPlan { support, field: 0.0, end }
+            continue
+        }
+        let q = point3(d.x / seam.step, d.y / seam.step, d.z / seam.step)
+        if seam.phases == 8 { q.x += 0.2 * q.x.clamp(-1.0, 1.0) }
+        for phase in 0..seam.phases {
+            let shift_x = if seam.phases == 8 { 1 + 2 * (phase / 4) } else { 2u64 }
+            let shift = point3(shift_x.to_f64(), (2 * (phase & 1)).to_f64(), (phase & 2).to_f64())
+            let cell = add3(q, scale3(shift, 0.25))
+            let base = point3(cell.x.floor(), cell.y.floor(), cell.z.floor())
+            let frac = sub3(cell, base)
+            for k in 0..8u64 {
+                let corner = point3((k & 1).to_f64(), ((k >> 1) & 1).to_f64(), (k >> 2).to_f64())
+                let r = sub3(corner, frac)
+                let basis = (1.0 - r.x.abs()) * (1.0 - r.y.abs()) * (1.0 - r.z.abs()) / seam.phases.to_f64()
+                if basis <= 0.0 { continue }
+                let node = sub3(scale3(add3(base, corner), 4.0), shift)
+                let point = add3(seam.mid, scale3(node, 0.25 * seam.step))
+                if end >= queries.len() || !finite3(point) { return 0 }
+                queries[end] = SeamQuery { point, basis, node: 0 }
+                end += 1
+            }
+        }
+        plans[i] = SeamPlan { support, field, end }
+    }
+    1
+}
+
+priv fn seam_fade(mut row: Vec<Weight>, old: f64, source: [Weight], amount: f64) {
+    for w in mut row { w.value *= old }
+    sparse_mix(mut row, source, amount, false)
+    let count = 0u64
+    for i in 0..row.len() {
+        let term = row[i]
+        if term.value > 0.0 {
+            row[count] = term
+            count += 1
+        }
+    }
+    row.truncate(count)
+}
+
+// Keep all intermediate weights in binary64. Apply the near-leg probe first,
+// then accumulate the ordered field, keeping its original transfer radius.
+// A successful short output reports its exact required length in ends.
+@export("ad_motion_mix")
+pub fn motion_mix(
+    seam: Inseam, cloth: [Position], plans: [SeamPlan], queries: [SeamQuery],
+    hits: [SurfaceHit], cache_ends: [u64], cache: [Weight], primary: [SurfaceHit],
+    faces: [Triangle], offsets: [u32], skin: [Influence], mut ends: [u64], mut output: [Weight],
+) -> u32 {
+    if !valid_inseam(seam) || plans.len() != cloth.len() || ends.len() != cloth.len() ||
+        primary.len() != cloth.len() { return 0 }
+    let row: Vec<Weight> = []
+    let field: Vec<Weight> = []
+    let sample: Vec<Weight> = []
+    let start = 0u64
+    let written = 0u64
+    for i in 0..plans.len() {
+        let plan = plans[i]
+        if !finite3(cloth[i]) || !(plan.support >= 0.0 && plan.support <= 1.0) ||
+            !(plan.field >= 0.0 && plan.field <= 1.0) || plan.end < start ||
+            plan.end > queries.len() || plan.end - start > 65 { return 0 }
+        if plan.skip != 0 {
+            if plan.skip != 1 || plan.end != start || plan.support != 0.0 || plan.field != 0.0 { return 0 }
+            ends[i] = written
+            continue
+        }
+        let direct = primary[i]
+        if direct.ambiguous != 0 || !sparse_sample(direct.face, direct.bary, faces, offsets, skin, mut row) { return 0 }
+        field.clear()
+        let sum = 0.0f64
+        for j in start..plan.end {
+            let query = queries[j]
+            let node = query.node
+            if node >= hits.len() || !(query.basis > 0.0 && query.basis <= 1.0) { return 0 }
+            if hits[node].ambiguous != 0 { continue }
+            let diff = sub3(cloth[i], hits[node].point)
+            let d = dot3(diff, diff).sqrt()
+            if !d.is_finite() { return 0 }
+            let support = j == start && plan.support > 0.0
+            if support && d > seam.limit { continue }
+            if support {
+                if !sparse_sample(hits[node].face, hits[node].bary, faces, offsets, skin, mut sample) { return 0 }
+                seam_fade(mut row, 1.0 - plan.support, sample, plan.support)
+            } else {
+                let a = query.basis * ((seam.limit - d) / seam.step).clamp(0.0, 1.0)
+                sum += a
+                if node >= cache_ends.len() { return 0 }
+                let lo = if node == 0 { 0u64 } else { cache_ends[node - 1] }
+                let hi = cache_ends[node]
+                if lo > hi || hi > cache.len() { return 0 }
+                sparse_mix(mut field, cache[lo..hi], a, false)
+            }
+        }
+        if plan.field > 0.0 {
+            seam_fade(mut row, (1.0 - sum * plan.field).max(0.0), field, plan.field)
+        }
+        if written + row.len() <= output.len() {
+            for j in 0..row.len() { output[written + j] = row[j] }
+        }
+        written += row.len()
+        ends[i] = written
+        start = plan.end
+    }
+    if start != queries.len() { return 0 }
+    if written > output.len() { 2 } else { 1 }
+}

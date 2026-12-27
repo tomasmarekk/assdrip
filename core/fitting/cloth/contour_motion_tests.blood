@@ -1,0 +1,121 @@
+namespace ad_core
+
+test "a moving limb protects the old drape instead of creating a distant constraint" {
+    let n = point3(0.0, 0.0, 1.0)
+    let z = panel_zero()
+    let hits = [SurfaceHit { point: z, normal: n, bary: point3(1.0,0.0,0.0), face: 0,
+        distance: 0.0, ambiguous: 0 }]
+    let body = [z]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let samples = [single_node(0)]
+    let hold = [0.0f64]
+    let rows = [MotionPlane { index: 0, normal: z, need: 0.0 }]
+    assert contour_planes(body, faces, [z], [n], [z], hits, samples, 0, 0, mut hold, mut rows) == 1
+    assert hold[0] == 1.0
+    let points = [n]
+    assert contour_protect(samples, [z], hold, [z], mut points) == 1
+    assert points[0] == z
+    assert contour_planes(body, faces, [z], [z], [z], hits, samples, 0, 0, mut hold, mut rows) == 2
+    assert rows[0].normal == n && rows[0].need == 0.004
+    assert contour_planes(body, faces, [z], [z], [z], hits, samples, 0, 1, mut hold, mut rows) == 2
+    assert rows[0].need == 0.003
+    hits[0].ambiguous = 1
+    assert contour_planes(body, faces, [z], [z], [z], hits, samples, 0, 1, mut hold, mut rows) == 1
+    assert contour_planes(body, faces, [z], [z], [z], hits, samples, 1, 0, mut hold, mut rows) == 0
+}
+
+test "posed gradients project in order and displacement respects original travel" {
+    let z = panel_zero()
+    let samples = [single_node(0)]
+    let planes = [MotionPlane { index: 0, normal: point3(0.0,0.0,2.0), need: 0.02 }]
+    let field = [z]
+    assert contour_sweep(samples, planes, mut field) == 1
+    assert (field[0].z - 0.0055).abs() < 1e-14
+    let points = [point3(0.001,0.0,0.0)]
+    assert contour_protect(samples, field, [0.0], [z], mut points) == 1
+    assert (points[0].z - 0.0025).abs() < 1e-14
+    planes[0].index = 1
+    assert contour_sweep(samples, planes, mut field) == 0
+}
+
+test "contour motion holds the rest mesh until four ordered sweeps complete" {
+    let z = panel_zero()
+    let sample = [single_node(0)]
+    let plane = [MotionPlane { index: 0, normal: point3(0.0,0.0,1.0), need: 0.02 }]
+    let field = [z]
+    let p = point3(0.004, 0.0, 0.0)
+    let points = [p]
+    for stop in 0..4u64 {
+        field[0] = z
+        let result = contour_motion(sample, plane, [0.0], [z], mut field, mut points) { stage => stage == stop }
+        assert result == 2 && points[0] == p
+    }
+    assert contour_motion(sample, [], [], [z], mut field, mut points, { _ => false }) == 0
+    field[0] = z
+    let polls = 0u64
+    let result = contour_motion(sample, plane, [0.0], [z], mut field, mut points) { stage =>
+        assert polls == stage
+        polls += 1
+        false
+    }
+    assert result == 1 && polls == 4 && points[0].z == 0.010
+    assert contour_motion(sample, plane, [0.0], [], mut field, mut points, { _ => false }) == 0
+}
+
+test "contour collection transforms only moving contacts and keeps failures distinct" {
+    let z = panel_zero()
+    let x = point3(1.0,0.0,0.0)
+    let hits = [SurfaceHit { point: z, normal: x, bary: x, face: 0, distance: 0.0, ambiguous: 0 }]
+    let body = [z]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let samples = [single_node(0)]
+    let hold = [0.0f64]
+    let rows = [MotionPlane { index: 0, normal: z, need: 0.0 }]
+    let palette = joint_matrix([0.0, 0.0, 0.0, 1.0])
+    let skin = [Influence { bone: 0, weight: 0.25 }]
+    let cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,body,hits,samples,mut cursor,[0,1],skin,palette,mut hold,mut rows) == 1
+    assert cursor.read == 1 && cursor.count == 1
+    assert rows[0].normal.x == 0.25 && rows[0].need == 0.004
+    cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,[],hits,samples,mut cursor,[],[],[],mut hold,mut rows) == 1
+    assert rows[0].normal.x == 1.0 && rows[0].need == 0.003
+    cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,body,hits,samples,mut cursor,[0,2],skin,palette,mut hold,mut rows) == 3
+    cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,body,hits,samples,mut cursor,[],[],[],mut hold,mut rows) == 0
+    cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,[],hits,samples,mut cursor,[],[],palette,mut hold,mut rows) == 0
+    cursor = MotionCursor { read: NO_PARENT }
+    assert gather_planes(body,faces,body,body,[],hits,samples,mut cursor,[],[],[],mut hold,mut rows) == 0
+    hits[0].normal.z = std.f64.INFINITY
+    cursor = MotionCursor {}
+    assert gather_planes(body,faces,body,body,[],hits,samples,mut cursor,[],[],[],mut hold,mut rows) == 0
+}
+
+test "a full motion page keeps raw normals until the last contact is checked" {
+    let z = panel_zero()
+    let x = point3(1.0,0.0,0.0)
+    let hits = [
+        SurfaceHit { point: z, normal: x, bary: x, face: 0, distance: 0.0, ambiguous: 0 },
+        SurfaceHit { point: z, normal: x, bary: x, face: 0, distance: 0.0, ambiguous: 0 },
+        SurfaceHit { point: z, normal: x, bary: x, face: 0, distance: 0.0, ambiguous: 0 },
+    ]
+    hits[1].ambiguous = 1
+    let body = [z]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let points = [z;3]
+    let samples = [single_node(0),single_node(1),single_node(2)]
+    let hold = [0.0f64;3]
+    let rows = [MotionPlane { index: 0, normal: z, need: 0.0 };3]
+    let palette = joint_matrix([0.0, 0.0, 0.0, 1.0])
+    let skin = [Influence { bone: 0, weight: 0.25 };3]
+    let cursor = MotionCursor {}
+    assert gather_planes(body,faces,points,points,points,hits,samples,mut cursor,
+        [0,1,2,3],skin,palette,mut hold,mut rows[..1]) == 2
+    assert cursor.read == 1 && cursor.count == 1 && rows[0].normal.x == 1.0
+    assert gather_planes(body,faces,points,points,points,hits,samples,mut cursor,
+        [0,1,2,3],skin,palette,mut hold,mut rows) == 1
+    assert cursor.read == 3 && cursor.count == 2 && rows[1].index == 2
+    assert rows[0].normal.x == 0.25 && rows[1].normal.x == 0.25
+}

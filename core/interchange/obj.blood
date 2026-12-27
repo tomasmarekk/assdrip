@@ -1,0 +1,249 @@
+namespace ad_core
+
+// The cursor survives batch boundaries. Relative indices always see the
+// attribute counts at the face, even when later lines add more attributes.
+@repr(C) @derive(Copy)
+pub struct ObjCursor {
+    pub offset: u64
+    pub line: u64
+    pub vertices: u64
+    pub uv: u64
+    pub normals: u64
+}
+
+// [start,end) is either a source byte range, or a range of corner triples
+// for a face. Publish individual errors in source order so an earlier file
+// resolution, resource limit or geometry error still takes precedence.
+@repr(C) @derive(Copy)
+pub struct ObjRecord {
+    pub kind: u32
+    pub error: u32
+    pub line: u64
+    pub start: u64
+    pub end: u64
+    pub x: f64
+    pub y: f64
+    pub z: f64
+}
+
+priv const OBJ_V: u32 = 1
+priv const OBJ_VT: u32 = 2
+priv const OBJ_VN: u32 = 3
+priv const OBJ_GROUP: u32 = 4
+priv const OBJ_SMOOTH: u32 = 5
+priv const OBJ_LIBRARY: u32 = 6
+priv const OBJ_MATERIAL: u32 = 7
+priv const OBJ_FACE: u32 = 8
+priv const MTL_NEW: u32 = 9
+priv const MTL_COLOR: u32 = 10
+priv const MTL_BASE: u32 = 11
+priv const MTL_BUMP: u32 = 12
+priv const MTL_OPACITY: u32 = 13
+priv const OBJ_MISSING: u32 = 0xffffffff
+
+priv fn obj_kind(key: [u8], mtl: bool) -> u32 {
+    if mtl {
+        if std.bytes.eq(key, "newmtl") { return MTL_NEW }
+        if std.bytes.eq(key, "Kd") { return MTL_COLOR }
+        if std.bytes.eq(key, "map_Kd") { return MTL_BASE }
+        if std.bytes.eq(key, "map_Bump") || std.bytes.eq(key, "bump") { return MTL_BUMP }
+        if std.bytes.eq(key, "d") { return MTL_OPACITY }
+    } else {
+        if std.bytes.eq(key, "v") { return OBJ_V }
+        if std.bytes.eq(key, "vt") { return OBJ_VT }
+        if std.bytes.eq(key, "vn") { return OBJ_VN }
+        if std.bytes.eq(key, "f") { return OBJ_FACE }
+        if std.bytes.eq(key, "o") || std.bytes.eq(key, "g") { return OBJ_GROUP }
+        if std.bytes.eq(key, "s") { return OBJ_SMOOTH }
+        if std.bytes.eq(key, "mtllib") { return OBJ_LIBRARY }
+        if std.bytes.eq(key, "usemtl") { return OBJ_MATERIAL }
+    }
+    0
+}
+
+priv fn space_width(data: [u8], i: u64) -> u64 {
+    let c = data[i]
+    if c < 128 { return if std.bytes.is_space(c) { 1 } else { 0 } }
+    if c < 0xc2 { return 0 }
+    try {
+        let scalar = std.bytes.decode_utf8_at(data, i)?
+        if std.text.is_whitespace(scalar.c) { scalar.len } else { 0 }
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+priv fn skip_space(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() {
+        let n = space_width(data, i)
+        if n == 0 { break }
+        i += n
+    }
+    i
+}
+
+priv fn word_end(data: [u8], start: u64) -> u64 {
+    let i = start
+    while i < data.len() && space_width(data, i) == 0 { i += 1 }
+    i
+}
+
+priv fn trim_end(data: [u8], start: u64) -> u64 {
+    let end = data.len()
+    while end > start {
+        let i = end - 1
+        while i > start && data[i] & 0xc0 == 0x80 { i -= 1 }
+        if space_width(data, i) == 0 { break }
+        end = i
+    }
+    end
+}
+
+priv fn obj_vector(data: [u8], mut r: ObjRecord) {
+    let i = r.start
+    let fields: u64 = if r.kind == MTL_OPACITY { 1 } else if r.kind == OBJ_VT { 2 } else { 3 }
+    for j in 0..fields {
+        // Opacity consumes the entire trimmed value. Other records ignore
+        // extra fields, including homogeneous positions and vertex colours.
+        let end = if fields == 1 { r.end } else { word_end(data, i) }
+        if i == end {
+            r.error = if fields == 1 { 11 } else { 1 }
+            return
+        }
+        let x = try {
+            std.num.parse_f64_bytes(data[i..end])?
+        } catch {
+            std.Malformed { .. } => {
+                r.error = 2
+                return
+            },
+        }
+        if !x.is_finite() {
+            r.error = 3
+            return
+        }
+        if j == 0 { r.x = x } else if j == 1 { r.y = x } else { r.z = x }
+        if j + 1 < fields { i = skip_space(data, end) }
+    }
+}
+
+priv fn obj_index(token: [u8], count: u64) -> (u32, u32) {
+    if token.len() == 0 { return (0, 5) }
+    let raw = try {
+        std.num.parse_i64_bytes(token)?
+    } catch {
+        std.Malformed { .. } => { return (0, 4) },
+        std.Overflow { .. } => { return (0, if token[0] == '-' { 7 } else { 6 }) },
+    }
+    let id = if raw > 0 { raw - 1 } else { count.to_i64() + raw }
+    if id < 0 || id >= count.to_i64() { return (0, 8) }
+    (id.to_u32(), 0)
+}
+
+priv fn obj_corner(token: [u8], cursor: ObjCursor, mut out: [u32]) -> u32 {
+    let stop = token.len()
+    let v = std.bytes.find_byte(token, 0, stop, '/')
+    let (id, err) = obj_index(token[0..v], cursor.vertices)
+    // Only position index errors carry the source line in the public API.
+    if err != 0 { return 16 + err }
+    out[0] = id
+    out[1] = OBJ_MISSING
+    out[2] = OBJ_MISSING
+    if v == stop { return 0 }
+    let t = std.bytes.find_byte(token, v + 1, stop, '/')
+    if t > v + 1 {
+        let (uv, uv_error) = obj_index(token[v + 1..t], cursor.uv)
+        if uv_error != 0 { return uv_error }
+        out[1] = uv
+    }
+    if t == stop { return 0 }
+    let n = std.bytes.find_byte(token, t + 1, stop, '/')
+    if n > t + 1 {
+        let (normal, normal_error) = obj_index(token[t + 1..n], cursor.normals)
+        if normal_error != 0 { return normal_error }
+        out[2] = normal
+    }
+    if n == stop { 0 } else { 9 }
+}
+
+priv fn obj_face(data: [u8], cursor: ObjCursor, used: u64, mut r: ObjRecord, mut corners: [u32]) {
+    let i = r.start
+    r.start = used
+    r.end = used
+    while i < data.len() {
+        if r.end - used == 1024 {
+            r.error = 10
+            return
+        }
+        let end = word_end(data, i)
+        let at = r.end * 3
+        r.error = obj_corner(data[i..end], cursor, mut corners[at..at + 3])
+        if r.error != 0 { return }
+        r.end += 1
+        i = skip_space(data, end)
+    }
+}
+
+/// Read a batch from one BOM-stripped UTF-8 source, mode 0 for OBJ or 1 for
+/// MTL. Return one plus the number of records, or zero for an invalid call.
+/// Leave enough space for a complete face before consuming its source line.
+@export("ad_obj_records")
+pub fn obj_records(
+    data: [u8], mode: u32, mut cursor: ObjCursor, mut records: [ObjRecord], mut corners: [u32],
+) -> u32 {
+    let cap = corners.len() / 3
+    if mode > 1 || records.len() == 0 || records.len() > 0xfffffffe ||
+        (mode == 0 && cap < 1024) || data.len() > 0xffffffff ||
+        cursor.offset > data.len() || cursor.line > cursor.offset ||
+        cursor.vertices > cursor.offset || cursor.uv > cursor.offset || cursor.normals > cursor.offset {
+        return 0
+    }
+    let written: u64 = 0
+    let used: u64 = 0
+    while cursor.offset < data.len() && written < records.len() {
+        if mode == 0 && cap - used < 1024 { break }
+        let begin = cursor.offset
+        let end = std.bytes.find_byte2(data, begin, data.len(), '#', '\n')
+        let newline = if end < data.len() && data[end] == '#' {
+            std.bytes.find_byte(data, end, data.len(), '\n')
+        } else { end }
+        cursor.offset = if newline < data.len() { newline + 1 } else { newline }
+        cursor.line += 1
+        let line = data[begin..end]
+        let first = skip_space(line, 0)
+        if first == line.len() { continue }
+        let key_end = word_end(line, first)
+        let kind = obj_kind(line[first..key_end], mode == 1)
+        if mode == 1 && kind == 0 { continue }
+        let start = skip_space(line, key_end)
+        let r = ObjRecord {
+            kind: kind, error: 0, line: cursor.line, start: start, end: line.len(),
+            x: 0.0, y: 0.0, z: 0.0,
+        }
+        if kind == OBJ_FACE {
+            obj_face(line, cursor, used, mut r, mut corners)
+            used = r.end
+        } else {
+            if kind == OBJ_GROUP || kind == OBJ_SMOOTH {
+                r.end = word_end(line, start)
+                if kind == OBJ_SMOOTH && (std.bytes.eq(line[start..r.end], "off") ||
+                    std.bytes.eq(line[start..r.end], "0")) { r.end = start }
+            } else if kind == OBJ_V || kind == OBJ_VT || kind == OBJ_VN || kind == MTL_COLOR {
+                obj_vector(line, mut r)
+                if kind == OBJ_V { cursor.vertices += 1 }
+                if kind == OBJ_VT { cursor.uv += 1 }
+                if kind == OBJ_VN { cursor.normals += 1 }
+            } else {
+                r.end = trim_end(line, start)
+                if kind == MTL_OPACITY { obj_vector(line, mut r) }
+            }
+            r.start += begin
+            r.end += begin
+        }
+        records[written] = r
+        written += 1
+        if mode == 0 && r.error != 0 { break }
+    }
+    written.to_u32() + 1
+}

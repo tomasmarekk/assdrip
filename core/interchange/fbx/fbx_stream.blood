@@ -1,0 +1,108 @@
+namespace ad_core
+
+// The caller retains the immutable mesh and, for larger files, a copy of
+// the compact plan. Only lengths and offsets survive between calls.
+@repr(C) @derive(Copy)
+pub struct FbxStream {
+    pub total: u64
+    pub records: u64
+    pub count: u64
+    pub written: u64
+    pub at: u64
+    pub span: u64
+    pub item: u64
+}
+
+priv fn fbx_size(b: Fbx) -> Option<u64> {
+    let total = b.meta.len() + b.bulk
+    if total > 0xffffffff { .None } else { .Some(total) }
+}
+
+priv fn fbx_save(b: Fbx, mut metadata: [u8], mut spans: [FbxSpan]) -> bool {
+    if metadata.len() < b.meta.len() || spans.len() < b.spans.len() { return false }
+    let _ = std.slice.copy_bytes(mut metadata[..b.meta.len()], b.meta.view_of())
+    for i in 0..b.spans.len() { spans[i] = b.spans[i] }
+    true
+}
+
+// Interleave records and payloads in file order. The window can end inside
+// a record, vector or polygon, but never inside a scalar payload element.
+priv fn fbx_window(
+    points: [Position], faces: [Triangle], corners: [SizeCorner], edges: [u32],
+    weights: [FbxWeight], metadata: [u8], spans: [FbxSpan], mut state: FbxStream, mut out: [u8],
+) -> u32 {
+    if metadata.len() != state.records || spans.len() != state.count ||
+        state.span > spans.len() || state.written >= state.total || state.total > 0xffffffff { return 0 }
+    let used = 0u64
+    while used < out.len() {
+        let last = state.span == spans.len()
+        let at = if last { metadata.len() } else { spans[state.span].at.to_u64() }
+        if state.at > at || at > metadata.len() { return 0 }
+        if state.at < at {
+            let n = std.num.min(at - state.at, out.len() - used)
+            let _ = std.slice.copy_bytes(mut out[used..used + n], metadata[state.at..state.at + n])
+            state.at += n
+            used += n
+        }
+        if last || used == out.len() { break }
+        let span = spans[state.span]
+        let count = span.count.to_u64()
+        if state.item >= count { return 0 }
+        let width = if fbx_wide(span.kind) { 8u64 } else { 4u64 }
+        let n = std.num.min(count - state.item, (out.len() - used) / width)
+        if n == 0 { break }
+        let end = used + n * width
+        if fbx_payload(points, faces, corners, edges, weights, span.kind,
+            span.start.to_u64() + state.item, mut out[used..end]) != 1 { return 0 }
+        used = end
+        state.item += n
+        if state.item == count {
+            state.span += 1
+            state.item = 0
+        }
+    }
+    if used == 0 || used > state.total - state.written { return 0 }
+    state.written += used
+    if state.at == metadata.len() && state.span == spans.len() {
+        return if state.written == state.total && state.item == 0 { 1u32 } else { 0 }
+    }
+    if state.written < state.total { 3 } else { 0 }
+}
+
+/// Emit one bounded window. 1 complete, 2 allocate the compact plan,
+/// 3 resume, 4 FBX 7.4 size limit, 0 invalid. The host checks cancellation
+/// before allocating and between windows, even for long runs of empty bones.
+@export("ad_fbx_stream")
+pub fn fbx_stream(
+    points: [Position], faces: [Triangle], corners: [SizeCorner], edges: [u32],
+    weights: [FbxWeight], uv_sets: u32, joints: [FbxJoint], materials: [FbxMaterial], names: [u8],
+    mut metadata: [u8], mut spans: [FbxSpan], mut state: FbxStream, mut out: [u8],
+) -> u32 {
+    if out.len() < 8 || out.len() > 262144 { return 0 }
+    if state.written == 0 {
+        if state.at != 0 || state.span != 0 || state.item != 0 ||
+            points.len() > 0xffffffff || faces.len() > 0xffffffff ||
+            edges.len() > 0xffffffff || weights.len() > 0xffffffff { return 0 }
+        let mesh = FbxMesh {
+            points: points.len().to_u32(), faces: faces.len().to_u32(), uv_sets,
+            edges: edges.len().to_u32(), weights: weights.len().to_u32(),
+        }
+        let .Some(b) = fbx_plan(mesh, joints, materials, names) else { return 0 }
+        let .Some(total) = fbx_size(b) else { return 4 }
+        if state.total == 0 {
+            state.total = total
+            state.records = b.meta.len()
+            state.count = b.spans.len()
+            if total <= out.len() {
+                return fbx_window(points, faces, corners, edges, weights, b.meta.view_of(), b.spans,
+                    mut state, mut out)
+            }
+            if metadata.len() < state.records || spans.len() < state.count { return 2 }
+        }
+        if total != state.total || b.meta.len() != state.records || b.spans.len() != state.count ||
+            !fbx_save(b, mut metadata, mut spans) { return 0 }
+    }
+    if metadata.len() < state.records || spans.len() < state.count { return 0 }
+    fbx_window(points, faces, corners, edges, weights, metadata[..state.records], spans[..state.count],
+        mut state, mut out)
+}

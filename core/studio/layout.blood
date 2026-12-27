@@ -1,0 +1,295 @@
+namespace ad_core
+
+// The stored placement uses degrees and millimetres. Convert directly
+// from the document with the same XYZ rotation as the editor handles.
+@repr(C)
+pub struct PanelTransform {
+    pub edit: Placement
+    pub first: u64
+    pub end: u64
+}
+
+priv fn placement_axes(p: Placement) -> [Position; 3] needs { DressMath } {
+    let scale = scale3(p.factors, p.scale)
+    if p.angles.x == 0.0 && p.angles.y == 0.0 && p.angles.z == 0.0 {
+        return [point3(scale.x, 0.0, 0.0), point3(0.0, scale.y, 0.0), point3(0.0, 0.0, scale.z)]
+    }
+    scaled_axes(placement_quat(p.angles), scale)
+}
+
+priv fn placement_quat(angles: Position) -> [f64; 4] needs { DressMath } {
+    // Preserve the two rounding steps of degrees.to_radians() and
+    // the half angles. Even subnormal rotations can survive the conversion.
+    let radians = scale3(angles, 0.017453292519943295)
+    half_rotation(scale3(radians, 0.5))
+}
+
+priv fn rotation_axes(q: [f64; 4]) -> [Position; 3] {
+    // Quantities near the subnormal range require doubling the component
+    // before each product. The gesture solver has its own rounding order.
+    let (x, y, z, w) = (q[0], q[1], q[2], q[3])
+    let (xx, yy, zz) = (x + x, y + y, z + z)
+    [
+        point3(1.0 - (y * yy + z * zz), x * yy + w * zz, x * zz - w * yy),
+        point3(x * yy - w * zz, 1.0 - (x * xx + z * zz), y * zz + w * xx),
+        point3(x * zz + w * yy, y * zz - w * xx, 1.0 - (x * xx + y * yy)),
+    ]
+}
+
+priv fn scaled_axes(q: [f64; 4], scale: Position) -> [Position; 3] {
+    let v = rotation_axes(q)
+    let axes = [scale3(v[0], scale.x), scale3(v[1], scale.y), scale3(v[2], scale.z)]
+    // Placement matrices were postmultiplied by a translation of -ZERO.
+    // Its +0 terms normalize signed zeros in the columns and the shift.
+    let zero = point3(0.0, 0.0, 0.0)
+    [add3(zero, axes[0]), add3(zero, axes[1]), add3(zero, axes[2])]
+}
+
+priv fn placement_shift(p: Placement) -> Position {
+    add3(point3(0.0, 0.0, 0.0), scale3(p.mm, 0.001))
+}
+
+// A finite sum proves all coordinates are finite. On overflow
+// inspect the components before rejecting a large coordinate.
+@inline(always)
+priv fn placed_triangle(t: [Position; 3]) -> bool {
+    let v = add3(add3(t[0], t[1]), t[2])
+    (v.x + v.y + v.z).is_finite() || (finite3(t[0]) && finite3(t[1]) && finite3(t[2]))
+}
+
+priv fn panel_center(points: [Position], faces: [Triangle]) -> Option<Position> {
+    let .Some(tri) = load_triangle(points, faces, 0) else { return .None }
+    if !placed_triangle(tri) { return .None }
+    let (low, high) = bounds3(tri)
+    for i in 1..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return .None }
+        if !placed_triangle(t) { return .None }
+        let (a, b) = bounds3(t)
+        low = low3(low, a)
+        high = high3(high, b)
+    }
+    .Some(scale3(add3(low, high), 0.5))
+}
+
+// Read bounds before writing anything. This also validates every corner
+// against the source array, including vertices shared by adjacent panels.
+priv fn place_panel(
+    m: PanelTransform, axes: [Position; 3], points: [Position], faces: [Triangle], mut output: [Position],
+) -> bool {
+    if output.len() != points.len() { return false }
+    if m.first >= m.end || m.end > faces.len() { return false }
+    let .Some(center) = panel_center(points, faces[m.first..m.end]) else { return false }
+    let shift = add3(center, placement_shift(m.edit))
+    let translation = add3(columns3(axes, scale3(center, -1.0)), shift)
+    for i in m.first..m.end {
+        let f = faces[i]
+        for vertex in [f.a, f.b, f.c] {
+            let j = vertex.to_u64()
+            output[j] = add3(translation, columns3(axes, points[j]))
+        }
+    }
+    true
+}
+
+/// The host hands over an initialized working copy. A global move
+/// operates directly on it. Panels also borrow the immutable original
+/// so shared vertices obey the last nondefault transform in edit order.
+@export("ad_place")
+pub fn place_panels(
+    points: [Position], faces: [Triangle], global: Placement, parts: [PanelTransform], mut output: [Position],
+) -> u32 {
+    if parts.len() != 0 && output.len() != points.len() { return 0 }
+    for m in parts {
+        if m.first >= m.end || same_placement(m.edit, identity_placement()) { continue }
+        let axes = provide { DressMath } { placement_axes(m.edit) }
+        if !place_panel(m, axes, points, faces, mut output) { return 0 }
+    }
+    let linear = provide { DressMath } { placement_axes(global) }
+    let shift = placement_shift(global)
+    for p in mut output {
+        let moved = add3(shift, columns3(linear, p))
+        if !finite3(moved) { return 0 }
+        p = moved
+    }
+    1
+}
+
+@repr(C)
+pub struct Placement {
+    pub mm: Position
+    pub angles: Position
+    pub scale: f64
+    pub factors: Position
+}
+
+// All three operations validate the same document. The proposed clearance
+// is supplied independently because fitting may repair the stored value.
+@repr(C) @derive(Copy)
+pub struct Document {
+    pub parts: u64 = 0
+    pub settings: EditSettings
+    pub retention: u8 = 0
+    pub smoothing: u8 = 0
+}
+
+/// Pose keys and material identity are guaranteed by the owner's maps.
+/// Each finish contributes RGB, roughness and metallic. The limit on one
+/// interactive selection does not apply to a stored document.
+priv fn valid_document(
+    doc: Document, transforms: [Placement], reversed: [u32], pose: [Position],
+    mask: [MaskRun], finishes: [f32], gap_mm: f64, replacement: u64,
+) -> bool {
+    if transforms.len() == 0 || transforms.len() - 1 != doc.parts ||
+        !valid_edit_settings(doc.settings) || finishes.len() % 5 != 0 ||
+        reversed.len() > 2_000_000 || !gap_mm.is_finite() || gap_mm < 0.0 ||
+        gap_mm > 100.0 || doc.retention > 100 || doc.smoothing > 100 { return false }
+    for value in finishes {
+        if !valid_factor(value) { return false }
+    }
+    if !valid_mask(mask, RUN_LIMIT) { return false }
+    for i in 1..reversed.len() {
+        if reversed[i - 1] >= reversed[i] { return false }
+    }
+    for p in pose {
+        if !finite3(p) || p.x.abs() > 180.0 || p.y.abs() > 180.0 || p.z.abs() > 180.0 {
+            return false
+        }
+    }
+    // A replacement may repair its own invalid stored record, never
+    // another one. Keep the accepted snapshot untouched throughout.
+    for i in 0..transforms.len() {
+        if i != replacement && !valid_placement(transforms[i]) { return false }
+    }
+    true
+}
+
+priv fn valid_placement(m: Placement) -> bool {
+    if !m.scale.is_finite() || m.scale < 0.00001 || m.scale > 10000.0 { return false }
+    for v in [m.mm.x, m.mm.y, m.mm.z, m.angles.x, m.angles.y, m.angles.z] {
+        if !v.is_finite() || v.abs() >= 1e9 { return false }
+    }
+    for f in [m.factors.x, m.factors.y, m.factors.z] {
+        if !f.is_finite() || f < 0.01 || f > 100.0 { return false }
+    }
+    true
+}
+
+// The owner supplies stored transforms in document order, with the
+// whole garment first. Blood selects the single record to replace.
+@repr(C)
+pub struct PlacementEdit {
+    pub proposed: Placement
+    pub target: u64
+    pub gap: f64
+}
+
+priv fn identity_placement() -> Placement {
+    Placement {
+        mm: point3(0.0, 0.0, 0.0), angles: point3(0.0, 0.0, 0.0),
+        scale: 1.0, factors: point3(1.0, 1.0, 1.0),
+    }
+}
+
+priv fn same_placement(a: Placement, b: Placement) -> bool {
+    a.mm == b.mm && a.angles == b.angles && a.scale == b.scale && a.factors == b.factors
+}
+
+// Only the selected record can differ. A numeric clearance change
+// preserves the solution. A handle always starts at the source. Studio
+// requires confirmation to clear the solution and its dependent maps.
+priv fn placement_change(mode: u8, solved: u8, prior_mm: f64, prior: Placement, edit: PlacementEdit) -> u32 {
+    let moved = !same_placement(prior, edit.proposed)
+    if mode >= 3 {
+        if solved != 0 && mode == 3 { return 5 }
+        if moved || solved != 0 { return 4 }
+        return 1
+    }
+    if moved || mode == 2 { return 3 }
+    if edit.gap != prior_mm { return 2 }
+    1
+}
+
+/// Check one borrowed document before allowing a change. Mode 0 checks
+/// a snapshot at a transform, 1..4 edit it, 5 replaces coverage and 6
+/// considers a drag, slide or fit. Only a transform carries a replacement.
+/// An empty coverage proposal removes the previous mask.
+priv fn review_layout(
+    mut query: PlacementQuery, mut stage: [u8], transforms: [Placement], reversed: [u32],
+    pose: [Position], mask: [MaskRun], finishes: [f32],
+    previous_mask: [MaskRun],
+) -> u32 {
+    let mode = query.mode
+    let gate = query.gate
+    if mode > 6 || (mode != 5 && previous_mask.len() != 0) { return 0 }
+    // A stage is emitted only after clearance admission. A preview or
+    // unrelated document edit never starts a foreground fit.
+    if stage.len() != 48 || !write_label(mut stage, "") { return 0 }
+    let mm = query.accepted_mm
+    let replacement = transforms.len()
+    if mode == 6 {
+        if query.has_fit > 1 || query.previous > 3 { return 0 }
+        gate.gap = mm / 1000.0
+        if gate.kind == 0 {
+            // An explicit new clearance may repair a saved value. Reject
+            // it before checking the revision or consuming either cache.
+            let status = fit_gap(mut gate)
+            if status != 1 { return if status == 4 { 11u32 } else { 12u32 } }
+            mm = gate.gap * 1000.0
+        } else if (gate.kind != 2 && gate.kind != 3) ||
+            query.cut > CUT_SKIRT + 1 || query.has_hem > 1 { return 0 }
+    } else if mode == 5 {
+        let v = query.document.settings
+        let status = edit_settings(6, gate.current, gate.requested, gate.visible,
+            query.pending, gate.solved, v, v)
+        if status != 4 { return status }
+    } else {
+        if gate.solved > 1 { return 0 }
+        if mode >= 3 && query.edit.target != 0 { return 0 }
+        if query.edit.target >= transforms.len() || !valid_placement(query.edit.proposed) { return 0 }
+        replacement = query.edit.target
+        mm = query.edit.gap
+    }
+
+    let valid = valid_document(query.document, transforms, reversed, pose, mask, finishes, mm, replacement)
+    if mode == 6 {
+        gate.origin = layer_flag(transforms.len() != 0 && same_placement(transforms[0], identity_placement()))
+        return admit_placement(mut query, gate, valid, mut stage)
+    }
+    if mode == 5 {
+        if !valid { return 2 }
+        return setting_edit(true, std.slice.eq(mask, previous_mask))
+    }
+    if !valid { return 0 }
+    if mode == 0 { return 1 }
+    placement_change(mode, gate.solved, query.accepted_mm, transforms[query.edit.target], query.edit)
+}
+
+/// Admission and tile validation use one revision of the document. Check
+/// even a repeated nonempty mask against the current capture. Clearing is
+/// independent of the body and must work after the capture is detached.
+@export("ad_layout")
+pub fn plan_layout(
+    mut query: PlacementQuery, mut stage: [u8], transforms: [Placement], reversed: [u32],
+    pose: [Position], mask: [MaskRun], finishes: [f32], previous: [MaskRun],
+    capture: [MaskRequest], origin: [u8], source: [u8], corners: [SizeCorner],
+) -> u32 {
+    if stage.len() != 96 || capture.len() > 1 { return 0 }
+    let editing = query.mode == 5
+    if !editing && capture.len() != 0 { return 0 }
+    if capture.len() == 0 && (origin.len() | source.len() | corners.len()) != 0 { return 0 }
+    let status = review_layout(mut query, mut stage[..48], transforms, reversed, pose,
+        mask, finishes, previous)
+    if !editing { return status }
+    if status == 1 { return mask_issue(mut stage, "Layer changed. Reopen body visibility.") }
+    if status != 3 && status != 4 { return mask_issue(mut stage, "Invalid body mask.") }
+    if mask.len() == 0 { return status }
+    if capture.len() == 0 { return mask_issue(mut stage, "Choose a body.") }
+    let pixels = Vec.filled<u8>(PIXELS, 0)
+    let boxes: Vec<u16> = []
+    let empty: Vec<u8> = []
+    let checked = mask_tile(1, capture[0], origin, source, corners, mask,
+        mut pixels, mut boxes, mut empty, mut stage[..0])
+    if checked == 1 { return status }
+    if !write_label(mut stage, mask_problem(1, checked)) { return 0 }
+    5
+}

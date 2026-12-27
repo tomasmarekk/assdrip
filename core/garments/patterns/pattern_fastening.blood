@@ -1,0 +1,95 @@
+namespace ad_core
+
+// A fastener exported separately may retain the ground origin in a
+// different unit system. Move it only if the entire piece is detached.
+@repr(C) @derive(Copy)
+pub struct Fastening {
+    pub split: f64
+    pub origin: Position
+    pub anchor: Position
+    pub scale: f64
+}
+
+@export("ad_fastening_plan")
+pub fn fastening_plan(points: [Position], upper: u32, mut item: Fastening) -> u32 {
+    if upper > 1 { return 0 }
+    let all = empty_band()
+    for p in points {
+        if !finite3(p) { return 0 }
+        include_point(mut all, p)
+    }
+    let extent = sub3(all.hi, all.lo)
+    if all.hi.z >= 0.0 || extent.z < extent.x.max(extent.y) { return 2 }
+    let split = all.lo.z + extent.z * 0.1
+    let body = empty_band()
+    let clasp = empty_band()
+    for p in points {
+        if p.z < split { include_point(mut clasp, p) }
+        else { include_point(mut body, p) }
+    }
+    let lo = body.lo
+    let hi = body.hi
+    let size = sub3(hi, lo)
+    let detail = sub3(clasp.hi, clasp.lo)
+    let h = size.z
+    if h <= 0.0 || size.x < size.y || size.x > h * 1.25 ||
+        lo.z - clasp.hi.z < 0.20 * h || !(lo.x <= 0.0 && hi.x > 0.0) ||
+        !(lo.y <= 0.0 && hi.y > 0.0) || detail.z < detail.x.max(detail.y) * 1.4 ||
+        detail.x.min(detail.y).min(detail.z) <= 0.0 { return 2 }
+
+    let origin = scale3(add3(clasp.lo, clasp.hi), 0.5)
+    let ratio = lo.z / origin.z
+    let scale = if ratio < 0.25 { ratio } else { 1.0 }
+    let length = detail.z * scale / h
+    if !(length >= 0.002 && length < 0.055) { return 2 }
+    let front = if upper == 1 && lo.y + hi.y < -0.07 * size.x { -1.0f64 } else { 1.0 }
+    let top = lo.z + h * (if upper == 1 { 0.09f64 } else { 0.035 })
+    let center = (lo.x + hi.x) * 0.5
+    let best = -std.f64.INFINITY
+    let target = panel_zero()
+    for p in points {
+        let dz = (p.z - top).abs()
+        let dx = (p.x - center).abs()
+        if dz >= 0.03 * h || dx >= 0.045 * size.x { continue }
+        let rank = front * p.y - dz - dx
+        // max_by(total_cmp) takes the last tie and orders +0 above -0.
+        if rank > best || (rank == best && rank.to_bits() <= best.to_bits()) {
+            best = rank
+            target = p
+        }
+    }
+    if !best.is_finite() || target.y * front < size.y * 0.1 { return 2 }
+    let anchor = add3(target, point3(0.0, front * detail.y * 0.50 * scale, 0.0))
+    if !finite3(anchor) || !finite3(origin) { return 0 }
+    item = Fastening { split, origin, anchor, scale }
+    1
+}
+
+@export("ad_fastening_faces")
+pub fn fastening_faces(
+    item: Fastening, points: [Position], faces: [Triangle], total: u64, mut count: u64,
+) -> u32 {
+    if faces.len() > total || count > total - faces.len() { return 0 }
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= points.len() || b >= points.len() || c >= points.len() { return 0 }
+        let above = points[a].z < item.split
+        if above != (points[b].z < item.split) || above != (points[c].z < item.split) { return 2 }
+        if above { count += 1 }
+    }
+    if count > total / 30 { return 2 }
+    1
+}
+
+@export("ad_fastening_apply")
+pub fn fastening_apply(item: Fastening, mut points: [Position]) -> u32 {
+    for p in mut points {
+        if p.z < item.split {
+            p = add3(item.anchor, scale3(sub3(p, item.origin), item.scale))
+            if !finite3(p) { return 0 }
+        }
+    }
+    1
+}

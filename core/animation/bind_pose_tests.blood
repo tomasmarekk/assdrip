@@ -1,0 +1,130 @@
+namespace ad_core
+
+priv fn arm_test_palette(dx: f64) -> [f64;80] {
+    let palette = [0.0f64;80]
+    for g in 0..5u64 {
+        for j in 0..4u64 { palette[g * 16 + j * 5] = 1.0 }
+    }
+    palette[28] = dx
+    palette
+}
+
+test "arm pose gathers a batch with global offsets and rejects bad bone groups" {
+    let p = [point3(0.5, 1.0, -0.5)]
+    let palette = arm_test_palette(2.0)
+    let skin = [
+        Influence { bone: 99, weight: 1.0 },
+        Influence { bone: 0, weight: 0.25 },
+        Influence { bone: 1, weight: 0.25 },
+        Influence { bone: 2, weight: 0.5 },
+    ]
+    let row = [9.0f64;5]
+    assert bind_pose(palette, [0,1,1], [1,4], skin, mut p, mut row) == 1
+    assert row[0] == 0.25 && row[1] == 0.75 && row[2] == 0.0 && row[4] == 0.0
+    assert p[0].x == 2.0 && p[0].y == 1.0 && p[0].z == -0.5
+    assert bind_pose(palette, [0,1,1], [0,4], skin, mut p, mut row) == 0
+    assert bind_pose(palette, [0,1,5], [1,4], skin, mut p, mut row) == 0
+    assert bind_pose(palette, [0,1,1], [4,1], skin, mut p, mut row) == 0
+    assert bind_pose(palette, [0,1,1], [1,4], skin, mut p, mut row[..4]) == 0
+}
+
+test "arm restoration interpolates triangle influences through the seam lattice" {
+    let p = [point3(0.5,1.0,-0.5)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let weights = [0.0f64;15]
+    weights[1] = 1.0
+    weights[6] = 0.5
+    let hits = [SurfaceHit {
+        bary: point3(0.25,0.5,0.25), point: p[0], normal: panel_zero(),
+        distance: 0.0, face: 0, ambiguous: 0,
+    }]
+    let samples = [0.0f64;10]
+    assert bind_sample(faces,weights,hits,mut samples[..5]) == 1
+    assert samples[1] == 0.5
+    assert bind_sample(faces,weights[..10],hits,mut samples[..5]) == 0
+    let nodes = [LatticeNode { id: 1, weight: 0.0 };8]
+    nodes[0] = LatticeNode { id: 0, weight: 0.75 }
+    nodes[1] = LatticeNode { id: 1, weight: 0.25 }
+    let inverse = arm_test_palette(-2.0)
+    assert bind_restore(inverse, samples[..5], nodes, mut p) == 0
+    assert bind_restore(inverse, samples, nodes, mut p) == 1
+    assert p[0].x == -0.25 && p[0].y == 1.0 && p[0].z == -0.5
+}
+
+test "arm groups use the first spelling in rig order and inherit from earlier parents" {
+    let names = "UPPERARM_Llowerarm_lhand_lupperarm_rlowerarm_rhand_rupperarm_l"
+    let ends = [0u32,10,20,26,36,46,52,62]
+    let p = point3(0.1, 0.2, 0.3)
+    let rest = [p; 7]
+    rest[6] = panel_zero()
+    let joints = [panel_zero(); 6]
+    let parents = [NO_PARENT,0,1,NO_PARENT,3,4,5]
+    assert arm_groups(names, ends, rest, mut parents, mut joints)
+    assert parents[..].eq([1,2,2,3,4,4,4])
+    assert joints[0].x == p.x && joints[5].z == p.z
+    let bad = [NO_PARENT,0,1,NO_PARENT,3,4,6]
+    assert !arm_groups(names, ends, rest, mut bad, mut joints)
+    assert !arm_groups(names, ends[..6], rest[..5], mut bad[..5], mut joints)
+}
+
+test "arm palette validates shoulder and forearm rotations before fitting" {
+    let rest = [point3(0.0,1.0,0.0); 6]
+    rest[1] = point3(1.0,1.0,0.0)
+    let pose = [0.0f64; 16]
+    for i in 0..4u64 { pose[i * 4 + 3] = 1.0 }
+    let palette = [0.0f64; 80]
+    assert arm_palette(rest, pose, mut palette) == 2
+    assert palette[..].eq(arm_test_palette(0.0))
+    pose[2] = 0.6
+    pose[3] = 0.8
+    assert arm_palette(rest, pose, mut palette) == 1
+    let elbow = arm_transform(palette, 1, rest[1])
+    let hand = arm_transform(palette, 2, rest[1])
+    assert elbow.x == hand.x && elbow.y == hand.y
+    assert (elbow.x - 0.28).abs() < 1e-12 && (elbow.y - 1.96).abs() < 1e-12
+    pose[7] = 0.0
+    assert arm_palette(rest, pose, mut palette) == 3
+    pose[4] = 1.0
+    assert arm_palette(rest, pose, mut palette) == 3
+    assert arm_palette(rest, pose[..15], mut palette) == 0
+    assert arm_palette(rest[..5], pose, mut palette) == 0
+    assert arm_palette(rest, pose, mut palette[..79]) == 0
+}
+
+test "arm field rejects invalid normals before interpolating weights" {
+    let z = panel_zero()
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let weights = [1.0f64; 15]
+    let sites = [ExactSite { key: [2147483648; 3], child: [0; 2] }; 17]
+    let samples = [0.0f64; 85]
+    for h in [0.0f64, 1e160, 1.0] {
+        let x = point3(h, 0.0, 0.0)
+        let y = point3(0.0, h, 0.0)
+        let nodes = [BvhNode { low: z, high: add3(x,y), start: 0, end: 1, left: 0, right: 0 }]
+        let status = arm_field([z,x,y], faces, [0], [0], nodes, weights, sites, 0.042, mut samples)
+        if h == 1.0 {
+            assert status == 1 && samples[84] == 1.0
+        } else {
+            assert status == 0 && samples[0] == 0.0
+        }
+    }
+}
+
+test "arm pose advances whole skin rows and refuses a truncated row without advancing" {
+    let z = panel_zero()
+    let palette = arm_test_palette(2.0)
+    let next = 0u64
+    let groups = [0u64, 1]
+    let skin = [Influence { bone: 1, weight: 1.0 }, Influence { bone: 0, weight: 1.0 }]
+    let offsets = [0u32, 1, 2]
+    let p = [z]
+    let row = [0.0f64; 5]
+    assert arm_page(palette, groups, offsets, skin, mut next, mut p, mut row) == 1
+    assert next == 1 && p[0].x == 2.0 && row[1] == 1.0
+    assert arm_page(palette, groups, offsets[..2], skin, mut next, mut p, mut row) == 0
+    assert next == 1
+    assert arm_page(palette, groups, offsets, skin, mut next, mut p, mut row) == 1
+    assert next == 2 && p[0].x == 2.0 && row[0] == 1.0
+    next = NO_PARENT
+    assert arm_page(palette, groups, offsets, skin, mut next, mut p, mut row) == 0
+}

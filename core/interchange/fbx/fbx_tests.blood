@@ -1,0 +1,189 @@
+namespace ad_core
+
+priv fn example_joint() -> FbxJoint {
+    let identity = [1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+                    0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]
+    FbxJoint {
+        parent: 0xffffffff, end: 3, position: [0.0f64; 3], degrees: [0.0f64; 3],
+        scale: [1.0f64; 3], inverse: identity, bind: identity
+    }
+}
+
+test "FBX records account for every inserted payload including empty UV layers" {
+    let mesh = FbxMesh { points: 3, faces: 1, edges: 3, uv_sets: 0, weights: 3 }
+    let joints = [example_joint()]
+    let fabric = [FbxMaterial { color: [0.5f32; 3], roughness: 0.7, metallic: 0.1, maps: 1 }]
+    let names: [u8; 8] = ['M', 0, 'J', 0, 'F', 0, 'T', 0]
+    let .Some(b) = fbx_plan(mesh, joints, fabric, names) else { assert false; return }
+    assert b.spans.len() == 8
+    let meta = Vec.filled(b.meta.len(), 0u8)
+    let spans = Vec.filled(8, FbxSpan { at: 0, kind: 0, start: 0, count: 0 })
+    assert fbx_save(b, mut meta, mut spans)
+    assert std.slice.eq(meta[..20], "Kaydara FBX Binary  ")
+    assert std.bytes.load_u32_le(meta, 23) == 7400
+    let at = 0u64
+    let skipped = 0u64
+    for s in spans {
+        let n = s.at.to_u64()
+        assert n > at && n < meta.len()
+        assert std.bytes.load_u32_le(meta, n - 12) == s.count
+        assert std.bytes.load_u32_le(meta, n - 8) == 0
+        skipped += std.bytes.load_u32_le(meta, n - 4).to_u64()
+        at = n
+    }
+    assert skipped == 72 + 12 + 12 + 12 + 72 + 4 + 12 + 24
+    assert spans[6].kind == 12 && spans[7].kind == 13
+    assert (meta.len() + skipped) % 16 == 0
+    assert std.bytes.load_u32_le(meta, meta.len() - 140) == 7400
+    assert !fbx_save(b, mut meta[..30], mut spans)
+    assert fbx_plan(mesh, joints, fabric, names[..7]) is .None
+    names[0] = 255
+    assert fbx_plan(mesh, joints, fabric, names) is .None
+    names[0] = 'M'
+    joints[0].parent = 0
+    assert fbx_plan(mesh, joints, fabric, names) is .None
+}
+
+test "FBX probe reports a 32 bit overflow without allocating the file" {
+    let mesh = FbxMesh { points: 5000000, faces: 5000000, edges: 7500000, uv_sets: 4, weights: 320000000 }
+    let joints = [example_joint()]
+    joints[0].end = mesh.weights
+    let fabric = [FbxMaterial { color: [0.5f32; 3], roughness: 0.7, metallic: 0.1, maps: 0 }]
+    let names: [u8; 6] = ['M', 0, 'J', 0, 'F', 0]
+    let .Some(b) = fbx_plan(mesh, joints, fabric, names) else { assert false; return }
+    assert fbx_size(b) is .None
+}
+
+test "FBX planning rejects nonfinite transforms and material values before output" {
+    let mesh = FbxMesh { points: 3, faces: 1, edges: 3, uv_sets: 1, weights: 3 }
+    let joints = [example_joint()]
+    let fabric = [FbxMaterial { color: [0.5f32; 3], roughness: 0.7, metallic: 0.1, maps: 0 }]
+    let names: [u8; 6] = ['M', 0, 'J', 0, 'F', 0]
+    assert fbx_plan(mesh, joints, fabric, names) is .Some
+    for i in 0..41u64 {
+        joints[0] = example_joint()
+        if i < 3 { joints[0].position[i] = std.f64.NAN }
+        else if i < 6 { joints[0].degrees[i - 3] = std.f64.NAN }
+        else if i < 9 { joints[0].scale[i - 6] = std.f64.NAN }
+        else if i < 25 { joints[0].inverse[i - 9] = std.f64.INFINITY }
+        else { joints[0].bind[i - 25] = -std.f64.INFINITY }
+        assert fbx_plan(mesh, joints, fabric, names) is .None
+    }
+    joints[0] = example_joint()
+    for i in 0..5u64 {
+        let valid = fabric[0]
+        if i < 3 { fabric[0].color[i] = std.f32.INFINITY }
+        else if i == 3 { fabric[0].roughness = std.f32.NAN }
+        else { fabric[0].metallic = -std.f32.INFINITY }
+        assert fbx_plan(mesh, joints, fabric, names) is .None
+        fabric[0] = valid
+    }
+}
+
+test "FBX stream batches split vectors and encode seams, clusters and signed polygon ends" {
+    let points = [point3(2.0, 3.0, 1.0), point3(0.0, 4.0, 5.0), point3(1.0, 0.0, 0.0)]
+    let faces = [Triangle { a: 2, b: 1, c: 0, slot: 1 }]
+    let corners = [SizeCorner { frame: [0.0f32; 7], uv: [0.25f32; 8] }; 3]
+    let edges = [0x80000002u32]
+    let weights = [FbxWeight { point: 1, weight: 0.5 }]
+    let out = [0u8; 16]
+    assert fbx_payload(points, faces, corners, edges, weights, 1, 1, mut out) == 1
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 0)) == -100.0
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 8)) == 300.0
+    assert fbx_payload(points, faces, corners, edges, weights, 2, 1, mut out[..8]) == 1
+    assert std.bytes.load_u32_le(out, 0) == 1 && std.bytes.load_u32_le(out, 4) == 0xffffffff
+    for i in [3u32, 4, 6, 12] {
+        assert fbx_payload(points, faces, corners, edges, weights, i, 0, mut out[..4]) == 1
+        assert std.bytes.load_u32_le(out, 0) == if i == 3 { 2u32 } else { 1u32 }
+    }
+    assert fbx_payload(points, faces, corners, edges, weights, 10, 0, mut out) == 1
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 8)) == 0.75
+    assert fbx_payload(points, faces, corners, edges, weights, 13, 0, mut out[..8]) == 1
+    assert std.f64.from_bits(std.bytes.load_u64_le(out, 0)) == 0.5
+    assert fbx_payload(points, faces, corners, edges, weights, 1, 8, mut out) == 0
+    assert fbx_payload(points, faces, corners, edges, weights, 1, 1, mut out[..3]) == 0
+    assert fbx_payload(points, faces, corners, edges, weights, 14, 0, mut out) == 0
+}
+
+priv fn fbx_start() -> FbxStream {
+    FbxStream { total: 0, records: 0, count: 0, written: 0, at: 0, span: 0, item: 0 }
+}
+
+// Four full 7.4 plans and a byte-for-byte comparison exceed the VM heap
+// budget. Exercise the cursor separately below with short synthetic records.
+@tag("native")
+test "FBX windows split records and payloads without skipping a single byte" {
+    let joints = [example_joint()]
+    let fabric = [FbxMaterial { color: [0.5f32; 3], roughness: 0.7, metallic: 0.1, maps: 1 }]
+    let names: [u8; 8] = ['M', 0, 'J', 0, 'F', 0, 'T', 0]
+    let points = [point3(2.0, 3.0, 1.0), point3(0.0, 4.0, 5.0), point3(1.0, 0.0, 0.0)]
+    let faces = [Triangle { a: 2, b: 1, c: 0, slot: 0 }]
+    let corners = [SizeCorner { frame: [0.0f32; 7], uv: [0.25f32; 8] }; 3]
+    let edges = [0x80000002u32, 0, 1]
+    let weights = [FbxWeight {point: 0, weight: 1.0}, FbxWeight {point: 2, weight: 0.5},
+        FbxWeight {point: 1, weight: 0.75}]
+    let image = Vec.filled<u8>(16384, 0)
+    let empty: Vec<u8> = []
+    let none: Vec<FbxSpan> = []
+    let done = fbx_start()
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut empty, mut none, mut done, mut image) == 1
+    assert done.written == done.total && done.total > 4096 && done.count == 16
+    let s = fbx_start()
+    let page = [0u8; 47]
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut empty, mut none, mut s, mut page) == 2
+    assert s.written == 0 && s.total == done.total
+    let meta = Vec.filled<u8>(s.records, 0)
+    let spans = Vec.filled(s.count, FbxSpan { at: 0, kind: 0, start: 0, count: 0 })
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut meta, mut spans[..1], mut s, mut page) == 0
+    // A speculative reservation may have spare space or fall short. A
+    // short one requests exact sizes before emitting any part of the file.
+    let room = Vec.filled<u8>(s.records + 7, 0xee)
+    let table = Vec.filled(s.count + 3, FbxSpan { at: 0, kind: 99, start: 0, count: 0 })
+    let probe = fbx_start()
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut room[..s.records - 1], mut table, mut probe, mut page) == 2
+    assert probe.written == 0 && probe.records == s.records && probe.count == s.count
+    assert room[0] == 0xee && table[0].kind == 99
+    let ready = fbx_start()
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut room, mut table, mut ready, mut page) == 3
+    assert std.slice.eq(page, image[..ready.written])
+    assert room[s.records] == 0xee && table[s.count].kind == 99
+    while s.written < s.total {
+        let start = s.written
+        let status = fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+            mut meta, mut spans, mut s, mut page)
+        assert s.written > start && s.written - start <= page.len()
+        assert status == if s.written == s.total { 1u32 } else { 3u32 }
+        assert std.slice.eq(page[..s.written - start], image[start..s.written])
+    }
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut meta, mut spans, mut s, mut page) == 0
+    s.written = 1
+    s.span = 0
+    spans[0].kind = 0
+    s.at = spans[0].at.to_u64()
+    assert fbx_stream(points, faces, corners, edges, weights, 4, joints, fabric, names,
+        mut meta, mut spans, mut s, mut page) == 0
+}
+
+test "FBX payload resumes a split vector and carries on with the next record" {
+    let points = [point3(2.0, 3.0, 1.0)]
+    let metadata = [10u8, 11, 12, 13, 14]
+    let spans = [FbxSpan { at: 2, kind: 1, start: 0, count: 3 }]
+    let s = FbxStream { total: 29, records: 5, count: 1, written: 0, at: 0, span: 0, item: 0 }
+    let page = [0u8; 12]
+    assert fbx_window(points, [], [], [], [], metadata, spans, mut s, mut page) == 3
+    assert s.written == 10 && s.item == 1 && page[0] == 10 && page[1] == 11
+    assert std.f64.from_bits(std.bytes.load_u64_le(page, 2)) == 200.0
+    assert fbx_window(points, [], [], [], [], metadata, spans, mut s, mut page) == 3
+    assert s.written == 18 && s.item == 2
+    assert std.f64.from_bits(std.bytes.load_u64_le(page, 0)) == -100.0
+    assert fbx_window(points, [], [], [], [], metadata, spans, mut s, mut page) == 1
+    assert s.written == 29 && s.span == 1 && s.at == 5
+    assert std.f64.from_bits(std.bytes.load_u64_le(page, 0)) == 300.0
+    assert page[8] == 12 && page[9] == 13 && page[10] == 14
+}

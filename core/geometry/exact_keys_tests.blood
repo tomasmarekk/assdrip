@@ -1,0 +1,25 @@
+namespace ad_core
+
+test "exact keys distinguish the last bit and signed zeros in a single bucket" {
+    let z = [0u64; 3]
+    let sites = Vec.filled<ExactSite>(193, ExactSite { key: z, child: [0; 2] })
+    let buckets = [0u32]
+    // Keep the all-zero key until the end. At every previous depth one
+    // more single-bit key blocks the same path through the tree.
+    for i in 0..193u64 {
+        let key = [0u64; 3]
+        if i < 192 { key[i % 3] = 1u64 << (i / 3) }
+        assert exact_insert(key, mut sites, mut buckets, i) == .Some(i)
+        assert exact_lookup(key, sites[..i + 1], buckets) == .Some(i)
+    }
+    let neg = [0u64, 0, 0x8000000000000000]
+    assert exact_insert(neg, mut sites, mut buckets, 193) == .Some(191)
+    assert exact_lookup(z, sites, buckets) == .Some(192)
+    let missing = [1u64, 2, 3]
+    assert exact_lookup(missing, sites, buckets) == .Some(193)
+    assert exact_insert(missing, mut sites, mut buckets, 193) is .None
+    assert exact_insert(z, mut sites, mut buckets, 194) is .None
+    assert exact_lookup(z, sites, [0,0,0]) is .None
+    sites[0].child[0] = 1
+    assert exact_lookup(z, sites, buckets) is .None
+}

@@ -1,0 +1,470 @@
+namespace ad_core
+
+priv fn vacant_constraint() -> PanelLimit {
+    PanelLimit { key: 0, first: 0, end: 0, offset: panel_zero(), cap: 0.0, floor: 0.0, inverse: 0.0 }
+}
+
+test "panel pressure is shared by welded points and cannot escape its radius" {
+    let v = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 16]
+    let contacts = [PanelContact { a: 1, b: 1, c: 1, bary: x, normal: x, offset: 2.0 }]
+    let field = [v, v]
+    assert panel_pass(weights, [], contacts, [], [], 1.0, 0.5, mut field) == 1
+    assert field[0] == scale3(x, 0.5)
+    let out = [v, v]
+    assert panel_shift([v, x], weights, field, mut out) == 1
+    assert out[0].x == 0.5 && out[1].x == 1.5
+    assert panel_pass(weights, [0, 1], [], [], [], 1.0, 0.5, mut field) == 1
+    assert (field[0].x - field[1].x - 0.21).abs() < 1e-14
+    assert panel_pass(weights, [0, 2], [], [], [], 1.0, 0.5, mut field) == 0
+    assert panel_shift([], weights[0..15], field, mut out) == 0
+}
+
+test "panel gradients collapse shared lattice nodes before normalization" {
+    let v = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    for k in 8..16u64 { weights[k].id = 1 }
+    let row = [LatticeNode { id: 0, weight: 0.0 }; 24]
+    let limit = vacant_constraint()
+    gradient(weights, [0, 1, 2], [-1.0, 1.0, 0.0], 7, v, 0.5, 0.0, mut row, mut limit)
+    assert limit.end == 2 && limit.inverse == 0.5 && limit.key == 7
+    let field = [v, x]
+    assert panel_pass(weights, [], [], [limit], row, 1.0, 1.0, mut field) == 1
+    assert field[0].x == 0.25 && field[1].x == 0.75
+}
+
+test "panel checks reject folded strips, sinking soles and unmatched vertices" {
+    let a = panel_zero()
+    let b = point3(0.01, 0.0, 0.0)
+    let c = point3(0.005, 0.00002, 0.0)
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let base = [a, b, c]
+    let flipped = [a, b, point3(c.x, -c.y, 0.0)]
+    let scan = PanelScan { cursor: 0, base_low: 0.0, trial_low: 0.0 }
+    assert check_panel(base, base, [face], [], [], 1, 0.006, mut scan) == 3
+    assert check_panel(base, base, [face], [], [], 1, 0.006, mut scan) == 1
+    scan.cursor = 0
+    assert check_panel(base, flipped, [face], [], [], 0, 0.006, mut scan) == 3
+    assert check_panel(base, flipped, [face], [], [], 0, 0.006, mut scan) == 2
+    scan.cursor = 0
+    let sunk = [a, b, point3(c.x, -0.000501, 0.0)]
+    assert check_panel(base, sunk, [], [], [], 1, 0.006, mut scan) == 2
+    assert check_panel(base, [a], [face], [], [], 1, 0.006, mut scan) == 0
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    for k in 16..24u64 { weights[k].id = 1 }
+    let limits: Vec<PanelLimit> = Vec.new()
+    for _ in 0..5 { limits.push(vacant_constraint()) }
+    let rows = [LatticeNode {id: 0, weight: 0.0}; 120]
+    let delta = [a, a, sub3(flipped[2], c)]
+    let state = PanelMerge { face: 0, read: 0, written: 0, terms: 0 }
+    assert panel_limits(base, base, delta, weights, [face], [], [1.0, 1.0], [],
+        mut limits, mut rows, mut state) == 2
+    assert limits[0].key == 1 && limits[0].end == 2
+    let next = PanelMerge { face: 0, read: 0, written: 0, terms: 0 }
+    assert panel_limits(base, base, delta, weights, [face], [], [1.0, 1.0], [],
+        mut limits, mut rows[0..119], mut next) == 0
+}
+
+test "panel merge keeps the first limit for a key across pages and passes" {
+    let a = panel_zero()
+    let base = [a, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    for k in 0..24u64 { weights[k].id = k / 8 }
+    let rows = [LatticeNode { id: 0, weight: 0.0 }; 242]
+    let delta = [a, scale3(base[1], 3.0), scale3(base[2], 3.0)]
+    let out: Vec<PanelLimit> = Vec.new()
+    for _ in 0..10 { out.push(vacant_constraint()) }
+    let old = [vacant_constraint(), vacant_constraint()]
+    old[0].key = 1
+    old[0].cap = 0.25
+    old[0].end = 1
+    old[1].key = 9
+    old[1].first = 1
+    old[1].end = 2
+    let state = PanelMerge { face: 0, read: 0, written: 0, terms: 2 }
+    assert panel_limits(base, base, delta, weights, [face], [], [1.0, 1.0], old,
+        mut out, mut rows, mut state) == 6
+    assert state.read == 1 && out[1].first == 0 && out[1].cap == 0.25
+    for i in 0..5u64 { assert out[i].key == i }
+    let used = state.terms
+    assert panel_limits(base, base, [a; 3], weights, [face], [], [1.0, 1.0], old,
+        mut out, mut rows, mut state) == 7
+    assert state.terms == used && state.read == 2 && state.face == 2 && out[5].key == 9
+    let invalid = PanelMerge { face: 0, read: 0, written: 0, terms: 0 }
+    assert panel_limits(base, base, [a; 3], weights, [face], [], [1.0, 1.0], old,
+        mut out, mut rows, mut invalid) == 0
+}
+
+test "panel storage probe advances on translation and retries a changed page exactly once" {
+    let a = panel_zero()
+    let b = point3(1.0, 0.0, 0.0)
+    let base = [a, b, point3(0.0, 1.0, 0.0)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    let rows = [LatticeNode { id: 0, weight: 0.0 }; 120]
+    let out: Vec<PanelLimit> = Vec.new()
+    let state = PanelMerge { face: 0, read: 0, written: 0, terms: 0 }
+    assert panel_limits(base, base, [b; 3], weights, [face], [], [1.0, 1.0], [],
+        mut out, mut rows[..0], mut state) == 1
+    assert state.face == 1
+    let delta = [a, b, a]
+    assert panel_limits(base, base, delta, weights, [face], [], [1.0, 1.0], [],
+        mut out, mut rows[..0], mut state) == 0xffffffffffffffff
+    assert state.face == 1 && state.terms == 0 && state.written == 0
+    for _ in 0..5 { out.push(vacant_constraint()) }
+    assert panel_limits(base, base, delta, weights, [face], [], [1.0, 1.0], [],
+        mut out, mut rows, mut state) > 1
+    assert state.face == 2 && out[0].key == 5
+}
+
+test "panel support keeps the first occupant across batches even for rejected cells" {
+    let a = panel_zero()
+    let skin = [a, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: a, high: add3(skin[1], skin[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 8]
+    let buckets = [0u32]
+    let samples = [99u32; 4]
+    let cursor = PanelCursor { first: 0, used: 0 }
+    let near = point3(0.22, 0.23, 0.0065)
+    let far = point3(0.22, 0.23, 0.007)
+    let below = point3(0.22, 0.23, -0.07)
+    let batch = [far, near, below, a]
+    assert panel_support(skin, faces, [0], [0], nodes, batch, 0,
+        mut sites, mut buckets, mut samples, mut cursor) == 3
+    assert cursor.first == 4 && cursor.used == 3 && samples[0] == 2 && samples[1] == 3
+    let next = [near, point3(-0.0, -0.0, 0.0), point3(-0.002, 0.0, 0.0), below]
+    assert panel_support(skin, faces, [0], [0], nodes, next, 0,
+        mut sites, mut buckets, mut samples, mut cursor) == 2
+    assert cursor.first == 8 && cursor.used == 4 && samples[0] == 6
+    assert panel_support(skin, faces, [0], [0], nodes, next, 0,
+        mut sites, mut buckets, mut samples[..3], mut cursor) == 0
+    assert panel_support(skin, faces, [0], [0], nodes, next, 0,
+        mut sites[..7], mut buckets, mut samples, mut cursor) == 0
+    assert cursor.first == 8 && cursor.used == 4
+    assert panel_cell(-1e30) == panel_cell(-9223372036854775808.0)
+    assert panel_cell(1e30) == panel_cell(9223372036854775808.0)
+    assert panel_cell(-0.0) == panel_cell(0.0) && panel_cell(-0.01) == panel_cell(-1.0)
+}
+
+test "panel contact batches borrow either source vertices or crossing face ids" {
+    let a = panel_zero()
+    let skin = [a, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: a, high: add3(skin[1], skin[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let contacts = [PanelContact { a: 4, b: 4, c: 4, bary: a, normal: a, offset: 0.0 }]
+    assert panel_contacts(skin, faces, [0], [0], nodes, skin, skin, [], [2], [],
+        0, mut contacts) == 2
+    assert contacts[0].a == 2 && contacts[0].b == 2 && contacts[0].c == 2 && contacts[0].offset == 0.00065
+    assert panel_contacts(skin, faces, [0], [0], nodes, skin, skin, faces, [], [0],
+        0, mut contacts) == 2
+    assert contacts[0].a == 0 && contacts[0].b == 1 && contacts[0].c == 2
+    assert panel_contacts(skin, faces, [0], [0], nodes, skin, skin, faces, [], [1],
+        0, mut contacts) == 0
+    assert panel_contacts(skin, faces, [0], [0], nodes, skin, skin, [], [3], [],
+        0, mut contacts) == 0
+}
+
+test "panel pass schedule preserves ordered contact, strain and final shifts" {
+    let v = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let w = [LatticeNode { id: 0, weight: 0.125 }; 8]
+    let c = [PanelContact { a: 0, b: 0, c: 0, bary: x, normal: x, offset: 2.0 }]
+    for support in [0u32, 1] {
+        let p = blank_material()
+        p.support = support
+        let radius = if support == 0 { 0.006f64 } else { 0.012f64 }
+        let field = [v]
+        let trial = [x]
+        for i in 0..40u32 {
+            assert p.pass == i
+            if i == 14 || i == 27 {
+                assert panel_step(w, [], c, [], [], mut p, mut field, [x], mut trial) == 3
+                assert p.pass == i && p.protect == 1 && trial[0] == v
+            }
+            field[0] = v
+            let status = panel_step(w, [], c, [], [], mut p, mut field, [x], mut trial)
+            assert p.protect == 0 && p.pass == i + 1
+            if i < 12 { assert field[0].x == radius } else { assert field[0] == v }
+            if i < 39 { assert status == 1 } else { assert status == 2 && trial[0] == x }
+        }
+        assert panel_step(w, [], c, [], [], mut p, mut field, [x], mut trial) == 0
+    }
+}
+
+test "panel review only measures improvements and includes a fourth round result" {
+    let p = blank_material()
+    p.best = 2
+    let scan = PanelScan { cursor: 0, base_low: 0.0, trial_low: 0.0 }
+    let many = [0u32; 5]
+    // A non-improving scan short-circuits even when cancellation is set.
+    assert panel_review([], [], [], [], many, 0, mut p, mut scan) == 2
+    assert panel_review([], [], [], [], many, 0, mut p, mut scan) == 2
+    let worse = blank_material()
+    worse.best = p.best
+    worse.round = p.round
+    assert panel_review([], [], [], [], many, 0, mut worse, mut scan) == 2
+    assert worse.done == 1 && worse.round == 3
+    assert panel_review([], [], [], [], many[..4], 0, mut p, mut scan) == 2
+    assert p.round == 3 && p.done == 0
+    assert panel_review([], [], [], [], [], 0, mut p, mut scan) == 4 && p.round == 3
+    assert panel_review([], [], [], [], [], 1, mut p, mut scan) == 1
+    assert p.round == 4 && p.done == 1
+    let gaps = [0.0f64; 4097]
+    gaps[0] = -0.01
+    gaps[4096] = -0.002
+    assert panel_tally(gaps, mut p) { i => i == 4096 } == 5 && p.measured == 0
+    assert panel_tally(gaps, mut p) { _ => false } == 1 && p.measured == 1
+    assert panel_tally(gaps, mut p) { i => i == 4096 } == 5 && p.best == 2
+    assert panel_tally(gaps, mut p) { _ => false } == 2 && p.best == 0
+    assert panel_review([], [], [], [], [], 1, mut p, mut scan) == 0
+}
+
+test "panel depth accepts only a simultaneous non-increase on the original baseline" {
+    let p = blank_material()
+    p.best = 4
+    p.hits = 3
+    assert panel_tally([-0.01, -0.003], mut p) { _ => false } == 1
+    assert panel_tally([-0.001, -0.001, -0.001], mut p) { _ => false } == 1
+    assert panel_tally([-0.0101], mut p) { _ => false } == 1
+    assert panel_tally([-0.009, -0.008], mut p) { _ => false } == 1
+    assert p.best == 4 && p.original.count == 2 && p.original.peak == 0.01
+    assert panel_tally([-0.001], mut p) { _ => false } == 2 && p.best == 3 && p.done == 0
+    p.hits = 0
+    assert panel_tally([-0.01, -0.003], mut p) { _ => false } == 2 && p.best == 0 && p.done == 1
+    let bad = blank_material()
+    bad.support = 2
+    let field = [panel_zero()]
+    let trial = [panel_zero()]
+    assert panel_step([], [], [], [], [], mut bad, mut field, [], mut trial) == 0
+    assert panel_tally([], mut bad) { _ => false } == 0
+}
+
+test "panel sweep grows between batches without consuming or reordering probes" {
+    let a = panel_zero()
+    let base = [a, point3(0.001, 0.0, 0.0), point3(0.0, 0.001, 0.0)]
+    let triangle = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let faces = [triangle]
+    let nodes = [BvhNode { low: a, high: add3(base[1], base[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    let contacts = [PanelContact { a: 4, b: 4, c: 4, bary: a, normal: a, offset: 0.0 }]
+    let trial = base
+    let field = [a]
+    let limits: [PanelLimit; 0] = []
+    let rows: [LatticeNode; 0] = []
+    let plan = blank_material()
+    let work = PanelSweep { merge: PanelMerge { face: 0, read: 0, written: 0, terms: 0 } }
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut contacts[..0], mut field, mut trial, mut plan, mut work) == 5
+    assert work.need_contacts == 1 && work.contacts == 0 && work.cursor == 0 && plan.pass == 0
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut contacts, mut field, mut trial, mut plan, mut work) == 1
+    assert work.contacts == 1 && work.cursor == 1 && contacts[0].a == 2 && plan.pass == 0
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut contacts, mut field, mut trial, mut plan, mut work) == 5
+    assert work.need_contacts == 2 && work.cursor == 1 && work.contacts == 1
+    let pair = [PanelContact { a: 2, b: 2, c: 2, bary: a, normal: a, offset: 0.0 },
+        PanelContact { a: 0, b: 0, c: 0, bary: a, normal: a, offset: 0.0 }]
+    pair[0] = contacts[0]
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut pair, mut field, mut trial, mut plan, mut work) == 1
+    assert work.contacts == 2 && work.cursor == 2 && pair[0].a == 2 && pair[1].a == 0 && plan.pass == 0
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut pair, mut field, mut trial, mut plan, mut work) == 1
+    assert plan.pass == 1 && field[0].z > 0.0
+    work.cursor = 3
+    assert panel_sweep(base, faces, [0], [0], nodes, base, base, faces, [], [2], [0], weights, [],
+        [], mut limits, mut rows, mut pair, mut field, mut trial, mut plan, mut work) == 0
+}
+
+test "panel protection yields precisely at the face page boundary with no rigid scratch" {
+    let a = panel_zero()
+    let base = [a, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 257]
+    let weights = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    let trial = [a; 3]
+    let field = [a]
+    let limits: [PanelLimit; 0] = []
+    let rows: [LatticeNode; 0] = []
+    let contacts: [PanelContact; 0] = []
+    let plan = blank_material()
+    plan.pass = 14
+    let work = PanelSweep { merge: PanelMerge { face: 0, read: 0, written: 0, terms: 0 } }
+    for i in 0..4 {
+        let status = panel_sweep([], [], [], [], [], base, base, faces, [], [], [], weights, [],
+            [], mut limits, mut rows, mut contacts, mut field, mut trial, mut plan, mut work)
+        if i == 2 { assert status == 3 } else { assert status == 1 }
+        if i == 0 { assert work.merge.face == 0 && plan.protect == 1 }
+        if i == 1 { assert work.merge.face == 256 && plan.pass == 14 }
+        if i == 2 { assert work.merge.face == 257 && plan.pass == 14 }
+        if i == 3 { assert plan.pass == 15 && plan.protect == 0 }
+        assert work.need_limits == 0 && work.need_terms == 0
+    }
+}
+
+test "support retains the first sample across pages and discards cancelled work" {
+    let a = panel_zero()
+    let skin = [a, point3(1.0,0.0,0.0), point3(0.0,1.0,0.0)]
+    let faces = [tri(0,1,2)]
+    let nodes = [test_node(0,1,0,0)]
+    nodes[0].high = point3(1.0,1.0,1.0)
+    let points = [a; 257]
+    points[127] = point3(0.25,0.25,0.007)
+    points[128] = point3(0.25,0.25,0.0065)
+    points[256] = point3(0.25,0.25,-0.02)
+    for stop in 0..4 {
+        let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 257]
+        let buckets = [0u32; 512]
+        let ids = [99u32; 257]
+        let visits = 0u64
+        let result = panel_samples(skin, faces, [0], [0], nodes, points, 0,
+            mut sites, mut buckets, mut ids) { first =>
+            assert first == visits * 128
+            visits += 1
+            visits > stop
+        }
+        if stop < 3 {
+            assert result == std.u64.MAX && visits == stop + 1
+        } else {
+            assert result == 3 && visits == 3 && ids[0] == 0 && ids[1] == 256
+        }
+    }
+}
+
+test "material selection and shoe review can stop at every boundary before publication" {
+    let base = [panel_zero(); 2049]
+    base[1].x = 1.0
+    base[2].y = 1.0
+    let faces = [tri(0,1,2); 2049]
+    let ratios = [0.0f64; 6147]
+    for stop in 0..4 {
+        let p = blank_material()
+        p.support = 1
+        let visits = 0u64
+        let result = panel_scales(base, base, faces, [], 0, mut ratios, mut p) { first =>
+            assert first == std.num.min(2048 * visits, 2049)
+            visits += 1
+            visits > stop
+        }
+        if stop < 3 {
+            assert result == 4 && visits == stop + 1 && p.pitch == 0.0
+        } else {
+            assert result == 1 && visits == 3 && p.pitch == 0.025 && p.scales == [1.0,0.0]
+        }
+    }
+    base[2048].y = -0.01
+    let trial = base
+    trial[0].y = -0.001
+    for stop in 0..5 {
+        let p = blank_material()
+        p.support = 1
+        p.best = 1
+        let visits = 0u64
+        let result = judge_panel(base, trial, faces, [], [], [], mut p) { at =>
+            assert at == [0u64,2048,2049,4097][visits]
+            visits += 1
+            visits > stop
+        }
+        if stop < 4 {
+            assert result == 5 && visits == stop + 1 && p.round == 0 && p.review == 0
+        } else {
+            assert result == 3 && visits == 4 && p.round == 1 && p.review == 3
+        }
+    }
+}
+
+test "panel review reuses the first depth and rejects incomplete or cancelled reductions" {
+    let pose = [panel_zero(); 4097]
+    let depths = [-0.001f64; 4097]
+    depths[4096] = -0.02
+    let p = blank_material()
+    p.best = 3
+    assert judge_panel(pose, pose, [], [], [99,99,99], [], mut p) { _ => true } == 1
+    assert judge_panel(pose, pose, [], [], [], [], mut p) { _ => true } == 5
+    assert p.round == 1
+    assert judge_panel(pose, pose, [], [], [], [], mut p) { _ => false } == 3
+    assert judge_panel(pose, pose, [], [], [], depths[..4096], mut p) { _ => false } == 0
+    assert judge_panel(pose, pose, [], [], [], depths, mut p) { _ => false } == 4
+    assert p.measured == 1 && p.best == 3
+    depths[4096] = -0.021
+    assert judge_panel(pose, pose, [], [], [], depths, mut p) { _ => false } == 1
+    assert p.done == 0 && p.review == 0
+    assert judge_panel(pose, pose, [], [], [], [], mut p) { _ => false } == 4
+    depths[4096] = -0.02
+    for stop in [0u64,4096] {
+        let copy = blank_material()
+        copy.best = 3
+        copy.measured = 1
+        copy.review = 4
+        copy.depth_len = 4097
+        assert judge_panel(pose, pose, [], [], [], depths, mut copy) { first => first == stop } == 5
+        assert copy.best == 3 && copy.done == 0
+    }
+    assert judge_panel(pose, pose, [], [], [], depths, mut p) { _ => false } == 2
+    assert p.done == 1 && p.best == 0 && p.review == 0
+}
+
+test "a partial sweep cannot publish or move a cursor during a retry" {
+    let empty = PanelMerge { face: 0, read: 0, written: 0, terms: 0 }
+    let next = PanelSweep { merge: empty, cursor: 3 }
+    let start = PanelProgress { merge: empty, cursor: 0, contacts: 0, pass: 0, phase: 0 }
+    assert panel_progress(start, next, 0, 0, 1, 3, 257)
+    assert !panel_progress(start, next, 0, 0, 5, 3, 257)
+    start.pass = 39
+    assert !panel_progress(start, next, 40, 0, 2, 3, 257)
+    start.cursor = 3
+    start.pass = 7
+    assert !panel_progress(start, next, 8, 0, 2, 3, 257)
+    start.pass = 39
+    assert panel_progress(start, next, 40, 0, 2, 3, 257)
+    assert !panel_progress(start, next, 40, 1, 2, 3, 257)
+    start.pass = 14
+    start.phase = 1
+    start.merge = PanelMerge { face: 256, read: 4, written: 6, terms: 48 }
+    next.merge = start.merge
+    assert !panel_progress(start, next, 14, 1, 3, 3, 257)
+    next.merge.face = 257
+    assert panel_progress(start, next, 14, 1, 3, 3, 257)
+    let good = next.merge
+    for i in 0..6 {
+        next.merge = good
+        match i {
+            0 => { next.merge.face = 255 }
+            1 => { next.merge.read = 3 }
+            2 => { next.merge.written = 5 }
+            3 => { next.merge.written = 12 }
+            4 => { next.merge.terms = 47 }
+            _ => { next.merge.terms = 169 }
+        }
+        assert !panel_progress(start, next, 14, 1, 3, 3, 257)
+    }
+}
+
+test "cancelled and invalid panel pages cannot bias a later review" {
+    let pose = [panel_zero(); 4097]
+    let gaps = [-0.001f64; 4097]
+    let p = blank_material()
+    p.best = 3
+    assert judge_panel(pose, pose, [], [], [], [], mut p) { _ => false } == 3
+    assert judge_panel(pose[..1], pose[..1], [], [], [], gaps[..1], mut p) { _ => false } == 0
+    assert judge_panel(pose, pose, [], [], [], gaps, mut p) { first => first == 4096 } == 5
+    assert p.review == 3 && p.measured == 0 && p.original.count == 0
+    gaps[4096] = std.f64.NAN
+    assert judge_panel(pose, pose, [], [], [], gaps, mut p) { _ => false } == 0
+    assert p.review == 3 && p.measured == 0 && p.original.count == 0
+    let clean = [0.0f64; 4097]
+    assert judge_panel(pose, pose, [], [], [], clean, mut p) { _ => false } == 4
+    assert judge_panel(pose[..2], pose[..2], [], [], [], clean[..2], mut p) { _ => false } == 0
+    clean[0] = -0.001
+    assert judge_panel(pose, pose, [], [], [], clean, mut p) { _ => false } == 1
+    assert p.best == 3 && p.original.count == 0
+    assert judge_panel(pose, pose, [], [], [], [], mut p) { _ => false } == 4
+    assert judge_panel(pose, pose, [], [], [], gaps, mut p) { _ => false } == 0
+    assert judge_panel(pose, pose, [], [], [], clean, mut p) { first => first == 4096 } == 5
+    clean[0] = 0.0
+    assert judge_panel(pose, pose, [], [], [], clean, mut p) { _ => false } == 2
+    assert p.done == 1 && p.best == 0
+}

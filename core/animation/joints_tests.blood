@@ -1,0 +1,365 @@
+namespace ad_core
+
+priv fn joint_identity() -> [f64; 16] {
+    [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+}
+
+test "local edit rotates the child around its parent in the bind frame" {
+    let pairs: Vec<f64> = []
+    for i in 0..4u64 {
+        let m = joint_identity()
+        m[12] = [1.0f64, -1.0, 3.0, -3.0][i]
+        for x in m { pairs.push(x) }
+    }
+    let out = pose_frames()
+    let edit = JointEdit { bone: 0, angles: point3(0.0, 0.0, 90.0) }
+    assert joint_pose(pairs, [NO_PARENT, 0], [edit], mut out) == 1
+    assert (out[28] - 1.0).abs() < 1e-14 && (out[29] - 2.0).abs() < 1e-14
+    assert joint_pose(pairs, [NO_PARENT, 1], [edit], mut out) == 0
+    assert joint_pose(pairs, [NO_PARENT, 0], [edit, edit], mut out) == 0
+    edit.bone = 2
+    assert joint_pose(pairs, [NO_PARENT, 0], [edit], mut out) == 0
+    edit.bone = 0
+    edit.angles.y = 180.00001
+    assert joint_pose(pairs, [NO_PARENT, 0], [edit], mut out) == 0
+    edit.angles.y = std.f64.from_bits(0x7ff8000000000000)
+    assert joint_pose(pairs, [NO_PARENT, 0], [edit], mut out) == 0
+}
+
+test "sagittal reflection rejects shear and same-side joints and retains a gimbal lock" {
+    let a = joint_identity()
+    let b = joint_identity()
+    a[12] = 1.0
+    b[12] = -1.0
+    let angle = point3(12.0, 25.0, -31.0)
+    let out = angle
+    assert joint_mirror(a, b, angle, mut out) == 1
+    assert (out.x - 12.0).abs() < 1e-12
+    assert (out.y + 25.0).abs() < 1e-12
+    assert (out.z - 31.0).abs() < 1e-12
+    assert joint_mirror(a, b, point3(0.0, 90.0, 0.0), mut out) == 1
+    assert (out.y + 90.0).abs() < 1e-12 && out.z == 0.0
+    assert joint_mirror(a, a, angle, mut out) == 0
+    b[1] = 0.03
+    assert joint_mirror(a, b, angle, mut out) == 0
+    b[0] = 0.0
+    b[1] = 0.0
+    assert joint_mirror(a, b, angle, mut out) == 0
+}
+
+// Exercise the same blend, replay and threshold code in the VM without
+// host effects. The desktop entry points use the UCRT regression below.
+priv fn test_joint_cosines(x: f64) -> (f64, f64) {
+    let a = x.acos() / 3.0
+    ((a + 2.0943951023931953).cos(), a.cos())
+}
+
+test "inverse blend solves a translated two-bone transform and replays each bone" {
+    let transforms = pose_frames()
+    let skin = [Influence { bone: 0, weight: 0.5 }, Influence { bone: 1, weight: 0.5 }]
+    let goal = point3(-3.5, 0.5, 15.0)
+    let out = [goal]
+    let errors = [0.0f64]
+    assert invert_blend([goal], [], [], transforms, [0, 2], skin, mut out, mut errors, test_joint_cosines) == 1
+    assert errors[0] >= 0.0 && errors[0] < 1e-9
+    assert (out[0].x - 1.0).abs() < 1e-12
+    assert (out[0].y - 2.0).abs() < 1e-12
+    assert (out[0].z - 3.0).abs() < 1e-12
+    assert invert_blend([goal], [], [], transforms, [0, 3], skin, mut out, mut errors, test_joint_cosines) == 0
+    assert invert_blend([goal], [], [], transforms, [1, 0], skin, mut out, mut errors, test_joint_cosines) == 0
+    skin[1].bone = 2
+    assert invert_blend([goal], [], [], transforms, [0, 2], skin, mut out, mut errors, test_joint_cosines) == 0
+}
+
+test "untouched vertices stay exact even with no influences and replay identifies the first error" {
+    let a = point3(-0.0, 2.0, 3.0)
+    let b = point3(1.0, 1.0, 1.0)
+    let c = point3(1.0, 1.05, 2.0)
+    let skin = [Influence { bone: 0, weight: 1.0 }]
+    let out = [b, a]
+    let errors = [0.0f64, 0.0]
+    assert invert_blend([a, b], [a, b], [a, c], joint_identity(),
+        [0, 0, 1], skin, mut out, mut errors, test_joint_cosines) == 1
+    assert out[0].x.to_bits() == a.x.to_bits() && out[1] == c
+    assert errors[0] == 0.0 && errors[1] == 0.0
+    assert invert_blend([a, b], [b, a], [c, c], joint_identity(),
+        [0, 0, 1], skin, mut out, mut errors, test_joint_cosines) == 3
+    assert errors[0] == -1.0
+}
+
+test "conditioning tests absolute scale and relative singular value ratio" {
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let z = point3(0.0, 0.0, 1.0)
+    assert stable_joint([x, y, z], test_joint_cosines)
+    assert !stable_joint([x, y, scale3(z, 0.04)], test_joint_cosines)
+    assert !stable_joint([scale3(x, 6.0), y, scale3(z, 0.055)], test_joint_cosines)
+    assert stable_joint([scale3(x, 5.0), y, scale3(z, 0.055)], test_joint_cosines)
+    assert !stable_joint([x, y, scale3(z, 0.049999)], test_joint_cosines)
+    assert stable_joint([x, y, scale3(z, 0.050001)], test_joint_cosines)
+    assert !stable_joint([x, point3(1.0, 0.001, 0.0), z], test_joint_cosines)
+    assert !stable_joint([scale3(x, std.f64.from_bits(0x7ff8000000000000)), y, z], test_joint_cosines)
+}
+
+test "inverse frame keeps global IDs, clears padding and polls even on untouched pages" {
+    let z = point3(-0.0, 0.0, 0.0)
+    let p = [z; 257]
+    let out = [point3(0.0, 1.0, 0.0); 257]
+    let palette = joint_identity()
+    let bits = [0xffffffffffffffffu64; 5]
+    let peak = 9.0f64
+    assert invert_frame(p, p, p, joint_identity(), mut palette, [], [], mut out,
+        mut peak, mut bits, test_joint_cosines, { first => first == 256 }) == 3
+    assert out[255].x.to_bits() == z.x.to_bits() && out[256].y == 1.0
+    assert invert_frame(p, p, p, joint_identity(), mut palette, [], [], mut out,
+        mut peak, mut bits, test_joint_cosines, { _ => false }) == 1
+    assert out[256].x.to_bits() == z.x.to_bits() && bits == [0u64; 5] && peak == 0.0
+    let offsets = [0u32; 258]
+    assert invert_frame(p, [], [], joint_identity(), mut palette, offsets, [], mut out,
+        mut peak, mut bits, test_joint_cosines, { _ => false }) == 1
+    assert bits[0] == 0xffffffffffffffff && bits[3] == bits[0] && bits[4] == 1
+    assert invert_frame(p, [], [], joint_identity(), mut palette, offsets, [], mut out,
+        mut peak, mut bits[..4], test_joint_cosines, { _ => false }) == 0
+    offsets[257] = 1
+    let w = [Influence { bone: 0, weight: 1.0 }]
+    let before = p
+    before[256].y = 1.0
+    assert invert_frame(p, before, p, joint_identity(), mut palette, offsets, w, mut out,
+        mut peak, mut bits, test_joint_cosines, { _ => false }) == 260
+}
+
+test "contact frame checks the last page before exposing any singular IDs" {
+    let z = point3(0.0, 0.0, 0.0)
+    let p = [z; 257]
+    let requests = p
+    requests[255].x = 0.01
+    requests[256].x = 0.01
+    let fixed = [0u8; 257]
+    let bits = [0xffffffffffffffffu64; 5]
+    let peak = [0.0f64; 257]
+    let edits = p
+    let contacts = [MotionContact { gradient: z, deficit: 0.0 }; 257]
+    let offsets = [0u32; 258]
+    let m = joint_identity()
+    assert record_frame(p, p, offsets, [], m, requests, fixed,
+        mut peak, mut edits, mut contacts, mut bits, test_joint_cosines, { first => first == 256 }) == 3
+    assert peak[255] == 0.01 && peak[256] == 0.0
+    peak[255] = 0.0
+    assert record_frame(p, p, offsets, [], m, requests, fixed,
+        mut peak, mut edits, mut contacts, mut bits, test_joint_cosines, { _ => false }) == 1
+    assert bits == [0u64, 0, 0, 0x8000000000000000, 1]
+    peak[255] = 0.0
+    peak[256] = 0.0
+    offsets[257] = 1
+    let before = p
+    before[256].y = 0.1
+    let w = [Influence { bone: 0, weight: 1.0 }]
+    assert record_frame(p, before, offsets, w, m, requests, fixed,
+        mut peak, mut edits, mut contacts, mut bits, test_joint_cosines, { _ => false }) == 260
+    peak[256] = 0.0
+    assert record_frame(p, p, offsets, [], m, requests, fixed,
+        mut peak, mut edits, mut contacts, mut bits, test_joint_cosines, { _ => false }) == 2
+}
+
+@tag("native")
+test "desktop joint thresholds distinguish singular and stable edits at both limits" {
+    // At full binary64 precision the first blend fails the relative limit.
+    // The second passes the absolute scale limit. Rounding either cosine
+    // or its inverse differently can reverse one of these decisions.
+    let m = [
+         0.06604209169580641f64, 0.062189777864860796, 0.04208174964948547, 0.0,
+        -0.7151859356821105, 1.755515723261338, -1.4719625072618954, 0.0,
+        -6.892341438501682, 2.796466974132158, 6.683966035049949, 0.0,
+         0.0, 0.0, 0.0, 1.0,
+         0.3195597316833929, -0.0890059627509162, -0.5424598513454597, 0.0,
+         0.03373022206257949, 0.9158333089239499, -0.130398230381011, 0.0,
+        -0.3187687379357248, 0.1108264110384322, 0.6959172540544514, 0.0,
+         0.0, 0.0, 0.0, 1.0,
+    ]
+    let skin = [Influence { bone: 0, weight: 1.0 }, Influence { bone: 1, weight: 1.0 }]
+    let zero = point3(0.0, 0.0, 0.0)
+    let before = [zero; 2]
+    let after = [point3(0.003, 0.0, 0.0); 2]
+    let rest = before
+    let palette = [0.0f64; 32]
+    for i in 0..8u64 { palette[(i / 4) * 16 + (i % 4) * 5] = 1.0 }
+    let peak = 1.0f64
+    let bits = [0xffffffffffffffffu64]
+    assert provide { DressMath } {
+        invert_frame(before, before, after, m, mut palette, [0,1,2], skin, mut rest,
+            mut peak, mut bits, { x => joint_cosines(x) }, { _ => false })
+    } == 1
+    assert bits == [1] && peak >= 0.0 && peak < 1e-9 && palette == m
+    let deficits = [0.0f64; 2]
+    let contacts = [MotionContact { gradient: zero, deficit: 0.0 }; 2]
+    bits[0] = 0xffffffffffffffff
+    assert provide { DressMath } {
+        record_frame(before, before, [0,1,2], skin, m, after, [0,0],
+            mut deficits, mut rest, mut contacts, mut bits, { x => joint_cosines(x) }, { _ => false })
+    } == 1
+    assert bits == [1]
+}
+
+test "posed face normals respect the bind side and leave other corner data untouched" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let z = point3(0.0, 0.0, 1.0)
+    let saved = SizeCorner { frame: [-1.0f32; 7], uv: [0.25f32; 8] }
+    let corners = [saved; 4]
+    // Summing in binary32 would lose the second vote and reverse the result.
+    corners[0].frame[2] = 33554432.0
+    corners[2].frame[2] = -33554432.0
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 1 }]
+    assert joint_normals([zero, x, y], [zero, x, z], faces, mut corners) == 1
+    for i in 0..3u64 {
+        let frame = corners[i].frame
+        assert frame[0] == 0.0 && frame[1] == 1.0 && frame[2] == 0.0
+        for j in 3..7u64 { assert frame[j] == saved.frame[j] }
+        assert corners[i].uv == saved.uv
+    }
+    assert corners[3].frame == saved.frame && corners[3].uv == saved.uv
+    assert joint_normals([zero, x, y], [zero, x, x], faces, mut corners) == 1
+    assert corners[0].frame[1] == 0.0
+    assert joint_normals([zero, x], [zero, x], faces, mut corners) == 0
+    assert joint_normals([zero, x, y], [zero, x, z], faces, mut corners[..2]) == 0
+}
+
+priv fn test_sleeve_grid() -> SleeveGrid {
+    SleeveGrid {
+        origin: point3(0.0, 0.0, 0.0),
+        center: point3(0.0, 0.825, 0.02),
+        neck: point3(0.0, 0.86, 0.02),
+        has_neck: 1, height: 1.0, span: 0.2, cell: 0.019,
+    }
+}
+
+priv fn empty_sleeve_plan() -> SleevePlan {
+    let zero = point3(0.0, 0.0, 0.0)
+    SleevePlan { base: zero, x: zero, y: zero, z: zero, mask: 0.0, amount: 0.0, across: 0.0 }
+}
+
+test "sleeve grid protects the inner crease and avoids wrists near the hips" {
+    let grid = test_sleeve_grid()
+    let p = point3(0.112, 0.737, 0.034)
+    let wrist = point3(0.11, 0.35, 0.034)
+    let out = [empty_sleeve_plan(), empty_sleeve_plan()]
+    assert sleeve_plan(grid, 0, [p, wrist], mut out) == 1
+    assert out[0].mask == 1.0 && out[0].amount == 0.0 && out[1].mask == 0.0
+    grid.cell = 0.0385
+    assert sleeve_plan(grid, 1, [p, wrist], mut out) == 1
+    assert out[0].amount == 0.42 && out[1].amount == 0.0
+    assert sleeve_plan(grid, 2, [p, wrist], mut out) == 1
+    assert out[0].amount == 0.8 && out[0].across > 0.0
+    grid.span = 0.0
+    assert sleeve_plan(grid, 0, [p, wrist], mut out) == 1
+    assert out[0].mask == 1.0 && out[0].amount == 0.0
+    assert sleeve_plan(grid, 3, [p, wrist], mut out) == 0
+}
+
+test "sleeve basis sums to one and collar probes are anchored away from the chin" {
+    let grid = test_sleeve_grid()
+    let p = point3(0.0, 0.86, 0.064)
+    let probe = collar_probe(p, grid)
+    assert probe.z < p.z && probe.z > grid.neck.z
+    grid.has_neck = 0
+    assert collar_probe(p, grid) == p
+    let out = [empty_sleeve_plan()]
+    assert sleeve_plan(grid, 0, [p], mut out) == 1
+    assert out[0].amount == 1.0
+    for v in [out[0].x, out[0].y, out[0].z] {
+        assert (v.x + v.y + v.z - 1.0).abs() < 1e-14
+        assert v.x >= 0.0 && v.y >= 0.0 && v.z >= 0.0
+    }
+    grid.cell = 1e-18
+    assert sleeve_plan(grid, 0, [p], mut out) == 0
+}
+
+test "arm and rib samples honor the range and do not divide coincident distances" {
+    let a = SleeveContact { arm: 0.02, ribs: 0.02, amount: 1.0, share: 0.0 }
+    let c = [a, a, a, a]
+    c[1].arm = 0.041
+    c[2].arm = 0.0
+    c[3].arm = 0.0
+    c[3].ribs = 0.0
+    assert sleeve_contacts(1.0, 0.04, mut c) == 1
+    assert c[0].amount == 1.0 && c[0].share == 0.5
+    assert c[1].amount == 0.0 && c[2].share == 1.0 && c[3].amount == 0.0
+    c[0].arm = -1.0
+    assert sleeve_contacts(1.0, 0.04, mut c) == 0
+}
+
+test "armhole projection returns a bounded threshold only for thin supported faces" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let points = [point3(0.56, -0.47, 0.02), point3(0.60, -0.47, 0.02), point3(0.58, -0.469, 0.02)]
+    let v = ArmPoint { local: zero, mask: 0.0 }
+    let local = [v, v, v]
+    assert armhole_points(points, zero, 1.0, mut local) == 1
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 0 }]
+    let edge = armhole_edge(local[2], local[0], local[1], 1.0)
+    assert edge.edge == 1 && (edge.fraction - 0.5).abs() < 1e-12
+    assert (edge.threshold - 0.00525).abs() < 1e-12
+    let rows = [BoundaryRow { start: 0, end: 0 }; 3]
+    let marked = [0u8; 3]
+    assert armhole_faces(local, faces, 1.0, rows, [], [], mut marked) == 1
+    local[2].local.y = -0.45
+    assert armhole_edge(local[2], local[0], local[1], 1.0).edge == 3
+    assert armhole_faces(local, faces, 1.0, rows, [], [], mut marked) == 1
+    assert armhole_faces(local[0..2], faces, 1.0, rows[..2], [], [], mut marked[..2]) == 0
+    assert armhole_points(points, zero, 0.0, mut local) == 0
+}
+
+test "joint pairing preserves exact UTF8, empty stems, duplicates and rig order" {
+    let text = "Ž_lhand_rŽ_rŽ_lhand_lhand_rhand_long_l_l_rHAND_lhand_Lhand"
+    let offsets: [u32; 14] = [0,4,10,14,18,24,30,41,43,45,51,57,61,61]
+    let menu = [0u8; 13]
+    let no = 0xffffffffu32
+    let peers = [2u32, 4, 0, 2, 1, 4, no, 8, 7, no, no, no, no]
+    let pair = JointPair { angles: point3(0.0, 0.0, 0.0) }
+    assert mirror_joints(text, offsets, mut menu, [], [], mut pair) == 1
+    assert pair.selected == 1 && pair.reselect == 0 && pair.peer == 4
+    pair.explicit = 1
+    for i in 0..menu.len() {
+        assert menu[i] == layer_flag(i == 1 || i == 4 || i == 5)
+        pair.selected = i.to_u32()
+        assert mirror_joints(text, offsets, mut menu, [], [], mut pair) == 1
+        assert pair.selected.to_u64() == i && pair.peer == peers[i]
+        assert pair.reselect == layer_flag(i == 0)
+    }
+    assert mirror_joints("_l", [0,2], mut menu[..1], [], [], mut pair) == 0
+    pair.explicit = 0
+    pair.selected = 0
+    assert mirror_joints(text, offsets, mut menu, [], [], mut pair) == 1
+    assert pair.selected == 1 && pair.reselect == 0
+    assert mirror_joints("_l", [0,2], mut menu[..1], [], [], mut pair) == 1
+    assert pair.selected == 0 && menu[0] == 0 && pair.peer == no
+}
+
+test "joint index rejects ambiguous and malformed ranges before writing" {
+    let menu = [5u8; 2]
+    let pair = JointPair { angles: point3(0.0, 0.0, 0.0) }
+    assert mirror_joints("_l_r", [0,5,4], mut menu, [], [], mut pair) == 0
+    assert mirror_joints("_l_r", [0,2,5], mut menu, [], [], mut pair) == 0
+    assert mirror_joints("_l_r", [0,4], mut menu, [], [], mut pair) == 0
+    assert mirror_joints("_l_r", [0,2,4], mut menu, [0.0], [], mut pair) == 0
+    assert mirror_joints("", [0], mut menu[..0], [], [], mut pair) == 0
+    assert mirror_joints("", [], mut menu, [], [], mut pair) == 0
+    assert menu[0] == 5 && menu[1] == 5
+}
+
+test "single reflection requests only the opposite key without a menu" {
+    let name = [0u8; 4]
+    let pair = JointPair { angles: panel_zero() }
+    assert mirror_joints("Ž_l", [], mut name, [], [], mut pair) == 1
+    assert std.bytes.eq(name, "Ž_r")
+    assert mirror_joints("_r", [], mut name[..2], [], [], mut pair) == 1
+    assert std.bytes.eq(name[..2], "_l")
+    assert mirror_joints("_L", [], mut name[..2], [], [], mut pair) == 0
+    assert mirror_joints("_l", [], mut name[..1], [], [], mut pair) == 0
+    assert mirror_joints("_l", [], mut name[..2], [1.0], [], mut pair) == 0
+}

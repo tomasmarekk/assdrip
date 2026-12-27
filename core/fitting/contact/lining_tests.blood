@@ -1,0 +1,213 @@
+namespace ad_core
+
+priv fn lining_empty_cell() -> LiningCell { LiningCell { x: 0, y: 0, z: 0, id: 0 } }
+
+priv fn lining_empty_pair() -> LiningPair {
+    LiningPair { vertex: 0, face: 0, first: 0, lift: panel_zero() }
+}
+
+test "lining rejects incomplete inputs and stale indices before any write to the accepted mesh" {
+    let v = panel_zero()
+    let moved = point3(0.0,0.0,-0.001)
+    let cells = [lining_empty_cell()]
+    let pairs = [lining_empty_pair()]
+    let work = LiningPasses { used: 0, budget: 0 }
+    let normal = [v]
+    let empty: Vec<LiningPair> = []
+    assert lining_step([v], [], [], mut normal, [], mut cells[..0], mut empty, mut work) == 0
+    assert lining_step([v], [moved], [], mut normal, [], mut cells[..0], mut empty, mut work) == 1
+    assert work.phase == 1 && work.cells == 1
+    normal[0] = head_axis(2)
+    assert lining_step([v], [moved], [], mut normal, [], mut cells, mut empty, mut work) == 1
+    assert work.phase == SORT_BACK && work.cells == 1 && work.budget == 2048 && cells[0].id == 0
+    let bad = [Triangle { a: 0, b: 0, c: 1, slot: 0 }]
+    work.phase = FIND_PAIRS
+    work.start = 0
+    assert lining_batch([v], [moved], bad, mut normal, 1, [], mut cells, mut pairs, mut work) == 0
+    work.phase = LIFT_LINING
+    assert lining_batch([v], [moved], [], mut normal, 1, [], mut cells, mut pairs, mut work) == 0
+    work.start = 1
+    assert lining_batch([v], [moved], [], mut normal, 1, [], mut cells, mut pairs, mut work) == 1
+    work.phase = 12
+    assert lining_step([v], [moved], [], mut normal, [], mut cells, mut empty, mut work) == 0
+}
+
+test "lining probes the closest point on both triangles and charges empty cells" {
+    let v = point3(-0.027,-0.020,0.0)
+    let w = point3(0.027,-0.020,0.0)
+    let u = point3(0.0,0.029,0.0)
+    let back = point3(0.0,0.004,-0.003)
+    let rest = [v,w,u,back]
+    let delta = point3(0.0,0.0,0.012)
+    let moved = [add3(v,delta),add3(w,delta),add3(u,delta),point3(0.0,0.004,0.013)]
+    let flags = [head_axis(2),head_axis(2),head_axis(2),point3(0.0,0.0,-1.0)]
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let cells = [LiningCell { x: 0, y: 0, z: -1, id: 3 }]
+    let pairs = [lining_empty_pair()]
+    let work = LiningPasses { used: 0, budget: 1 }
+    assert lining_search(rest, moved, flags, tri, 0, cells, mut pairs, mut work) == 2
+    assert work.used == 0
+    work.budget = 2048
+    assert lining_search(rest, moved, flags, tri, 0, cells, mut pairs, mut work) == 1
+    assert work.used == 1 && pairs[0].vertex == 3 && pairs[0].face == 0
+    assert (pairs[0].lift.z - 0.0035).abs() < 1e-14
+    assert work.budget == 2048 - (6 * 6 * 2 + 1)
+    assert !lining_over([v,w,u],point3(0.023,0.024,-0.003),0.003)
+    work.used = LINING_LIMIT
+    assert lining_search(rest, moved, flags, tri, 0, cells, mut pairs, mut work) == 2
+}
+
+test "lining requires a new crossing and records its first inside corner" {
+    let a = point3(-0.027,-0.020,0.0)
+    let b = point3(0.027,-0.020,0.0)
+    let c = point3(0.0,0.029,0.0)
+    let rest = [a,b,c,point3(-0.005,-0.006,-0.003),point3(0.0,0.004,-0.003),point3(0.005,-0.006,-0.003)]
+    let moved = rest
+    moved[4].z = 0.001
+    let faces = [Triangle { a: 0,b: 1,c: 2,slot: 0 },Triangle { a: 3,b: 4,c: 5,slot: 0 }]
+    let pairs = [LiningPair { vertex: 4, face: 0, lift: point3(0.0,0.0,0.0035), first: 0 }]
+    let work = LiningPasses { used: 0, budget: 2 }
+    assert lining_confirm(moved, moved, faces, 1, mut pairs, mut work) == 1
+    assert pairs[0].first == 0
+    assert lining_confirm(rest, moved, faces, 1, mut pairs, mut work) == 1
+    assert pairs[0].first == 5 && work.budget == 0
+    assert lining_confirm(rest, moved, faces, 1, mut pairs, mut work) == 2
+    let cells = [lining_empty_cell();27]
+    assert lining_spread(rest,faces,pairs,0,1,mut cells,mut work) == 1
+    assert work.used == 27 && cells[0].id == 0 && cells[26].id == 2
+    work.budget = 1
+    let change = panel_zero()
+    assert lining_lift(rest,head_axis(2),faces,a,cells[4..5],pairs,mut work,mut change) == 1
+    assert change == pairs[0].lift
+    work.used = LINING_PANELS * LINING_CELLS
+    assert lining_spread(rest,faces,pairs,0,1,mut cells,mut work) == 2
+}
+
+test "lining rejects reversed trim and keeps locked and inward points still" {
+    let v = panel_zero()
+    let pts = [v,head_axis(0),head_axis(1)]
+    let face = [Triangle {a:0,b:1,c:2,slot:0}]
+    let cells = [lining_empty_cell()]
+    let pairs = [LiningPair { vertex: 1, face: 0, lift: head_axis(2), first: 1 }]
+    let work = LiningPasses { used: 0, budget: 4 }
+    let normals = [head_axis(2);3]
+    work.phase = LIFT_LINING
+    assert lining_batch(pts,pts,face,mut normals,3,[1,0,0],mut cells,mut pairs,mut work) == 1
+    assert normals == [v;3] && work.budget == 4
+    normals[0].z = -1.0
+    assert lining_batch(pts,pts,face,mut normals,3,[0,0,0],mut cells,mut pairs,mut work) == 1
+    assert normals[0] == v && work.budget == 3
+    work.phase = CHECK_LINING
+    let shifts = [v, v, point3(0.0,-2.0,0.0)]
+    assert lining_batch(pts,pts,face,mut shifts,1,[],mut cells,mut pairs,mut work) == 2
+    shifts[2] = point3(0.0,-0.5,0.0)
+    assert lining_batch(pts,pts,face,mut shifts,1,[],mut cells,mut pairs,mut work) == 1
+}
+
+test "lining allocates only the next page, rejects short scratch and skips empty repairs" {
+    let v = panel_zero()
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let cells = [lining_empty_cell();3]
+    let pairs: Vec<LiningPair> = []
+    let normal = [v;3]
+    let work = LiningPasses {}
+    let points = [v,x,y]
+    assert lining_step(points, points, tri, mut normal, [], mut cells[..0], mut pairs, mut work) == 1
+    assert work.phase == 1 && work.cells == 3 && work.start == 0
+    assert normal == [head_axis(2);3]
+    assert lining_step(points, points, tri, mut normal, [], mut cells[..2], mut pairs, mut work) == 0
+    assert lining_step(points, points, tri, mut normal, [], mut cells, mut pairs, mut work) == 1
+    assert work.start == 3 && work.cells == 0
+    assert lining_step(points, points, tri, mut normal, [], mut cells[..0], mut pairs, mut work) == 2
+    work = LiningPasses { phase: 1, start: 2 }
+    assert lining_step(points, points, tri, mut normal, [], mut cells[..0], mut pairs, mut work) == 0
+    work = LiningPasses { phase: CHECK_LINING, start: 1 }
+    assert lining_step(points, points, tri, mut normal, [], mut cells[..0], mut pairs, mut work) == 0
+}
+
+test "lining schedules compact lists and frozen pages before the no-inversion pass" {
+    let v = panel_zero()
+    let pairs = [lining_empty_pair();3]
+    let cells = [lining_empty_cell();27]
+    let work = LiningPasses { phase: FIND_BACK, used: 3 }
+    assert finish_lining(cells[..3], mut pairs, mut work) == 1
+    assert work.phase == SORT_BACK && work.cells == 3 && work.pairs == 0
+    assert order_lining(100000, mut cells[..3], mut pairs[..0], mut work)
+    assert work.phase == FIND_PAIRS && work.pairs == LINING_LIMIT
+    work.used = 3
+    assert finish_lining(cells[..3], mut pairs, mut work) == 1
+    assert work.phase == SORT_PAIRS && work.pairs == 3 && work.used == 0
+    assert order_lining(1, mut cells[..3], mut pairs, mut work)
+    pairs[1].first = 5
+    assert finish_lining(cells[..3], mut pairs, mut work) == 1
+    assert work.phase == SORT_CROSSINGS && work.pairs == 1 && pairs[0].first == 5
+    assert order_lining(1, mut cells[..3], mut pairs[..1], mut work)
+    assert work.phase == SPREAD_LIFT && work.cells == 27
+    work.used = 27
+    work.start = 1
+    let pts = Vec.filled<Position>(1600, v)
+    let moved = Vec.filled<Position>(1600, head_axis(1))
+    let scratch = Vec.filled<Position>(1600, head_axis(0))
+    let fixed = Vec.filled<u8>(1024, 1)
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 1
+    assert work.phase == SORT_LIFTS && work.locked == 0
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 1
+    assert work.phase == LIFT_LINING && work.locked == 1024
+    assert lining_step(pts, moved, tri, mut scratch, fixed[..1023], mut cells, mut pairs[..1], mut work) == 0
+    assert lining_step(pts, moved, tri, mut scratch, fixed, mut cells, mut pairs[..1], mut work) == 1
+    assert scratch[1023] == v && scratch[1024] != v && work.start == 1024 && work.locked == 576
+    assert lining_step(pts, moved, tri, mut scratch, fixed[..576], mut cells, mut pairs[..1], mut work) == 1
+    assert scratch[1599] == v && work.locked == 0
+    assert work.phase == CHECK_LINING && work.start == 0
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 1
+    assert work.phase == APPLY_LIFT && work.start == 0
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 1
+    assert scratch[1023] == moved[1023] && scratch[1024] == v && work.start == 1024
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 3
+    assert work.start == 1600 && scratch[1599] == moved[1599]
+    assert lining_step(pts, moved, tri, mut scratch, [], mut cells, mut pairs[..1], mut work) == 0
+}
+
+test "equal lifts across z boundaries follow face order, including a lower budget" {
+    let v = panel_zero()
+    let pts = [point3(0.0,0.0,0.003), point3(0.0,0.0,-0.003)]
+    let faces = [tri(0,0,0), tri(1,1,1)]
+    let a = point3(0.001,0.0,0.003)
+    let b = point3(-0.001,0.0,0.003)
+    let pairs = [
+        LiningPair { vertex: 0, face: 0, lift: a, first: 1 },
+        LiningPair { vertex: 1, face: 1, lift: b, first: 2 },
+    ]
+    let cells = [LiningCell { x: 0, y: 0, z: 0, id: 0 }, LiningCell { x: 0, y: 0, z: -1, id: 3 }]
+    let work = LiningPasses { phase: SORT_LIFTS, budget: 1, cells: 2, pairs: 2 }
+    assert order_lining(2, mut cells, mut pairs, mut work)
+    assert cells[0].id == 3 && cells[1].id == 0
+    let change = v
+    assert lining_lift(pts,head_axis(2),faces,v,cells,pairs,mut work,mut change) == 2
+    assert change == v
+    work.budget = 2
+    assert lining_lift(pts,head_axis(2),faces,v,cells,pairs,mut work,mut change) == 1
+    assert change.x > 0.0 && work.budget == 0
+}
+
+test "lining checks the strict cell width before sorting and resumes at a late coarse panel" {
+    let v = panel_zero()
+    let x = point3(LAYER_CELL, 0.0, 0.0)
+    let y = point3(std.f64.from_bits(LAYER_CELL.to_bits() + 1), 0.0, 0.0)
+    let pts = [v, x, y]
+    let faces = Vec.filled<Triangle>(1025, tri(0,1,1))
+    let work = LiningPasses { phase: SORT_BACK, cells: 2 }
+    let cells = [LiningCell { x: 1, y: 0, z: 0, id: 1 }, lining_empty_cell()]
+    let pairs: Vec<LiningPair> = []
+    let scratch = [v;3]
+    assert lining_step(pts, pts, faces, mut scratch, [], mut cells, mut pairs, mut work) == 1
+    assert work.phase == SORT_BACK && work.start == 1024 && work.pairs == 0
+    assert lining_step(pts, pts, faces, mut scratch, [], mut cells, mut pairs, mut work) == 2
+    assert cells[0].id == 1 && work.pairs == 0
+    faces[1024] = tri(0,2,2)
+    assert lining_step(pts, pts, faces, mut scratch, [], mut cells, mut pairs, mut work) == 1
+    assert work.phase == FIND_PAIRS && work.start == 0 && work.pairs == 2050 && cells[0].id == 0
+}

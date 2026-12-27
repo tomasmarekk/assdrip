@@ -1,0 +1,145 @@
+namespace ad_core
+
+// Packed (min, max) keys preserve lexicographic vertex order. Only
+// single occurrences form a boundary. Keep one key per distinct edge
+// for the distance sweeps, including edges in the fabric interior.
+priv fn hanging_paths(mut edges: [u64], mut paths: [u64]) -> Option<u64> {
+    std.slice.sort_unstable(mut edges)
+    let count = 0u64
+    let i = 0u64
+    while i < edges.len() {
+        let key = edges[i]
+        let a = key >> 32
+        let b = key & 0xffffffff
+        if a >= b || b >= paths.len() { return .None }
+        let next = i + 1
+        while next < edges.len() && edges[next] == key { next += 1 }
+        if next == i + 1 {
+            let u = opening_root(mut paths, a)
+            let v = opening_root(mut paths, b)
+            if u >= paths.len() || v >= paths.len() { return .None }
+            paths[std.num.max(u, v)] = std.num.min(u, v)
+        }
+        edges[count] = key
+        count += 1
+        i = next
+    }
+    .Some(count)
+}
+
+priv const HEM_BATCH: u64 = 2048
+
+@repr(C)
+@derive(Copy)
+pub struct HangingHem {
+    pub cursor: u64
+    pub used: u64
+    pub sweep: u64
+}
+
+/// Advance one face batch or one bidirectional relaxation before the
+/// next cancellation check. Return 3 to resume, 2 if the rims do not
+/// match and 1 only when both tips and the final cuff weights are ready.
+@export("ad_hanging_hem")
+pub fn hanging_hem(
+    points: [Position], seam: [u64], faces: [Triangle], mut edges: [u64],
+    mut state: HangingHem, mut tips: [Position], mut distance: [f64],
+) -> u32 {
+    if state.cursor > faces.len() || state.used > edges.len() || state.sweep > 24 ||
+        points.len() > 5_000_000 || tips.len() != 2 { return 0 }
+    if state.sweep == 0 {
+        let remaining = faces[state.cursor..]
+        let status = hanging_rims(points, seam, remaining, mut edges, mut state.used, mut tips, mut distance)
+        if status == 3 {
+            state.cursor += HEM_BATCH
+            return 3
+        }
+        if status != 1 { return status }
+        state.cursor = faces.len()
+        state.sweep = 1
+        return 3
+    }
+    if state.cursor != faces.len() { return 0 }
+    let last: u32 = if state.sweep == 24 { 1 } else { 0 }
+    let code = hanging_sweep(points, seam, edges[..state.used], mut distance, last)
+    if code == 2 { return 1 }
+    if code != 1 || last == 1 { return 0 }
+    state.sweep += 1
+    3
+}
+
+// The final face batch replaces the edge prefix with ordered sweep links.
+priv fn hanging_rims(
+    points: [Position], seam: [u64], faces: [Triangle], mut edges: [u64],
+    mut used: u64, mut tips: [Position], mut distance: [f64],
+) -> u32 {
+    let n = points.len()
+    let count = std.num.min(faces.len(), HEM_BATCH)
+    if n > 5_000_000 || seam.len() != n || tips.len() != 2 || distance.len() != n ||
+        used > edges.len() || edges.len() - used < 3 * count { return 0 }
+    for f in faces[..count] {
+        let x = f.a.to_u64()
+        let y = f.b.to_u64()
+        let z = f.c.to_u64()
+        if x >= n || y >= n || z >= n { return 0 }
+        let a = seam[x]
+        let b = seam[y]
+        let c = seam[z]
+        if a > x || b > y || c > z { return 0 }
+        if a != b {
+            edges[used] = brush_edge(a, b)
+            used += 1
+        }
+        if b != c {
+            edges[used] = brush_edge(b, c)
+            used += 1
+        }
+        if c != a {
+            edges[used] = brush_edge(c, a)
+            used += 1
+        }
+    }
+    if count < faces.len() { return 3 }
+    let paths = Vec.filled(n, 0u64)
+    for i in 0..n {
+        let id = seam[i]
+        if id > i || seam[id] != id || !finite3(points[i]) { return 0 }
+        paths[i] = id
+    }
+    let .Some(unique) = hanging_paths(mut edges[..used], mut paths) else { return 0 }
+    used = unique
+    // Allocate boxes only for nontrivial components. Most vertices
+    // belong to the fabric interior and do not need a box.
+    let slot = Vec.filled(n, 0u32)
+    let boxes: Vec<PatternBand> = []
+    for i in 0..n {
+        let root = opening_root(mut paths, i)
+        if root >= n { return 0 }
+        paths[i] = root
+        if i == root { continue }
+        if slot[root] == 0 {
+            boxes.push(PatternBand { lo: points[root], hi: points[root] })
+            slot[root] = boxes.len().to_u32()
+        }
+        include_point(mut boxes[slot[root].to_u64() - 1], points[i])
+    }
+    let found = [n; 2]
+    for root in 0..n {
+        if slot[root] == 0 { continue }
+        let box = boxes[slot[root].to_u64() - 1]
+        let mid = scale3(add3(box.lo, box.hi), 0.5)
+        let size = sub3(box.hi, box.lo)
+        if mid.x.abs() <= 0.26 || mid.y < -0.56 || mid.y >= -0.31 ||
+            size.x < 0.105 || size.x >= 0.245 || size.z < 0.095 || size.z >= 0.26 || size.y >= 0.124 { continue }
+        let side: u64 = if mid.x > 0.0 { 1 } else { 0 }
+        if found[side] == n || mid.y <= tips[side].y {
+            found[side] = root
+            tips[side] = mirrored(mid)
+        }
+    }
+    if found[0] == n || found[1] == n || pattern_norm(sub3(tips[0], tips[1])) > 0.105 { return 2 }
+    for i in 0..n {
+        distance[i] = if paths[i] == found[0] || paths[i] == found[1] { 0.0 } else { 0.20 }
+    }
+    1
+}

@@ -3,7 +3,7 @@ version: 2
 # PRs are notices. Apply selected changes in a separate, human-authored commit.
 updates:
   - package-ecosystem: "cargo"
-    directory: "/"
+    directory: "/native/rust"
     schedule:
       interval: weekly
       day: monday

@@ -1,0 +1,61 @@
+namespace ad_core
+
+// Monotonic nanoseconds relative to the instant the document was opened.
+// The host retains its directories, the pending writer and the clock.
+@repr(C) @derive(Copy)
+pub struct Autosave {
+    pub previous: u64
+    pub saved: u64
+    pub recovered: u64
+    pub failed: u64
+    pub first: u64
+    pub last: u64
+    pub has_saved: u8
+    pub has_recovered: u8
+    pub has_failed: u8
+}
+
+priv fn saved_revision(state: Autosave, revision: u64) -> bool {
+    state.has_saved == 1 && state.saved == revision
+}
+
+priv fn protected_revision(state: Autosave, revision: u64) -> bool {
+    saved_revision(state, revision) ||
+        (state.has_recovered == 1 && state.recovered == revision)
+}
+
+/// Observe one editor tick. A running writer delays the observation of
+/// edits until its completion. A failed manual save still allows recovery.
+/// Result 0 rejects malformed input, 1 sleeps, 2 requests another tick,
+/// 3 requests a recovery write for the current revision.
+priv fn recovery_tick(
+    mut state: Autosave, revision: u64, now: u64, event: u8, completed: u64, blocked: u8,
+) -> u32 {
+    if event > 4 || (state.has_saved | state.has_recovered | state.has_failed | blocked) > 1 ||
+        now < state.first || now < state.last { return 0 }
+    let writing = event == 1
+    if event == 2 || event == 3 {
+        if event == 2 {
+            state.saved = completed
+            state.has_saved = 1
+        } else {
+            state.recovered = completed
+            state.has_recovered = 1
+        }
+        state.first = now
+        state.has_failed = 0
+    } else if event == 4 {
+        state.failed = completed
+        state.has_failed = 1
+    }
+    if !writing && state.previous != revision {
+        if protected_revision(state, state.previous) { state.first = now }
+        state.previous = revision
+        state.last = now
+    }
+    if protected_revision(state, revision) || (state.has_failed == 1 && state.failed == revision) {
+        return 1
+    }
+    if writing || blocked != 0 { return 2 }
+    if now - state.last >= 3000000000 || now - state.first >= 30000000000 { 3 } else { 2 }
+}

@@ -1,0 +1,154 @@
+namespace ad_core
+
+test "glove catches a fingertip inside a triangle and only applies residual pressure" {
+    let a = point3(-0.02, -0.01, 0.004)
+    let b = point3(0.02, -0.01, 0.004)
+    let c = point3(0.0, 0.02, 0.004)
+    let origin = point3(0.0, 0.0, 0.0)
+    let tri = [GloveTri { a: 0, b: 1, c: 2 }]
+    let probes = [GloveProbe { centre: origin, radius: 0.009 }]
+    let push = [origin; 3]
+    for _ in 0..2 {
+        assert glove_probes(tri, [a, b, c], probes, [origin; 3], 0.024, mut push) == 1
+        for d in push { assert glove_length(d, point3(0.0, 0.0, 0.005)) < 1e-12 }
+    }
+    assert glove_probes(tri, [a, b], probes, [origin; 2], 0.024, mut push[..2]) == 0
+    assert glove_probes(tri, [a, b, c], probes, [origin; 3], 0.0, mut push) == 0
+}
+
+test "glove samples signed distances and ignores unreliable skin" {
+    let o = point3(0.0, 0.0, 0.0)
+    let body = [o, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: o, high: add3(body[1], body[2]), start: 0, end: 1, left: 0, right: 0 }]
+    let trial = [point3(0.2, 0.2, 0.0), point3(0.202, 0.2, 0.0), point3(0.2, 0.202, -0.001)]
+    let tri = [GloveTri { a: 0, b: 1, c: 2 }]
+    let active = [0u8; 3]
+    let push = [o; 3]
+    assert glove_skin(body, faces, [16], [0], nodes, tri, trial, [o; 3], 0,
+        0.014, mut active, mut push) == 1
+    assert active[2] == 0 && push[2] == o
+    assert glove_skin(body, faces, [0], [0], nodes, tri, trial, [o; 3], 0,
+        0.014, mut active, mut push) == 1
+    assert active[0] == 1 && active[1] == 1 && active[2] == 1
+    assert push[0] == o && push[1] == o && (push[2].z - 0.0018).abs() < 1e-12
+    assert glove_skin(body, faces, [0], [0], nodes, tri, trial, [o; 3], 2,
+        0.014, mut active, mut push) == 0
+}
+
+test "glove projection respects both edge limits and preserves the midpoint" (seed: u64) {
+    let d = (seed % 4096 + 1).to_f64() / 1024.0
+    let edge = [GloveEdge { a: 0, b: 1, rest: 1.0 }]
+    let p = [point3(0.0, 0.0, 0.0), point3(d, 0.0, 0.0)]
+    let status = glove_relax(edge, mut p)
+    assert status == 1 || status == 2
+    assert (p[0].x + p[1].x - d).abs() < 1e-12
+    assert (p[1].x - p[0].x - d.clamp(0.61, 1.65)).abs() <= 0.0001
+    assert glove_relax(edge, mut p) == 1
+    assert glove_relax(edge, mut p[..1]) == 0
+}
+
+test "glove pressure reaches a material seam and leaves disconnected digits still" {
+    let o = point3(0.0, 0.0, 0.0)
+    let links = [GloveLink { vertex: 1, length: 0.001 }, GloveLink { vertex: 0, length: 0.001 }]
+    let shift = [o; 3]
+    let push = [point3(0.0, 0.0, 0.008), o, o]
+    let wave = GloveWave { head: 0, tail: 0, slack: 0.002, slope: 0.15, limit: 0.006 }
+    let bounds = [GloveEnvelope { low: o, high: o, queued: 0 }; 3]
+    let queue = [0u32; 3]
+    assert glove_extend([0, 1, 2, 2], links, push, mut shift, mut wave, mut bounds, mut queue) == 1
+    assert shift[2] == o && shift[1].z > 0.001 && shift[0].z <= 0.006
+    assert glove_length(shift[0], shift[1]) <= 0.00015 + 1e-12
+    assert glove_extend([0, 1, 2, 2], links, push, mut shift, mut wave, mut bounds, mut queue[..2]) == 0
+    wave.head = 0
+    wave.tail = 1
+    queue[0] = 3
+    assert glove_extend([0, 1, 2, 2], links, push, mut shift, mut wave, mut bounds, mut queue) == 0
+}
+
+test "glove axis resolves ties in source order and rejects collapsed clouds" {
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let axis = y
+    assert glove_axis([x, y, scale3(x, -1.0), scale3(y, -1.0)], mut axis) == 1
+    assert axis == x
+    assert glove_axis([x, x, x], mut axis) == 0
+}
+
+test "glove slice retains equal height candidates stably and rejects an invalid graph" {
+    let o = point3(0.0, 0.0, 0.0)
+    let direction = point3(0.0, 1.0, 0.0)
+    let digits = [GloveFinger { base: o, tip: o, height: 0.0 }; 4]
+    let points: Vec<Position> = []
+    let rows: Vec<u64> = [0]
+    let links: Vec<u64> = []
+    for finger in 0..5u64 {
+        for j in 0..8u64 {
+            let i = points.len()
+            let step = if finger == 4 { 0.04f64 } else { 0.02f64 }
+            points.push(point3(finger.to_f64() * 0.1, 0.01 + j.to_f64() * step, 0.0))
+            if j > 0 { links.push(i - 1) }
+            if j < 7 { links.push(i + 1) }
+            rows.push(links.len())
+        }
+    }
+    assert glove_candidates(points, rows, links, direction, 0.0, 1.0, mut digits) == 2
+    assert digits[0].base.x == 0.4 && digits[1].base.x == 0.0 && digits[3].base.x == 0.2
+    assert glove_candidates(points, rows, links, direction, 0.25, 1.0, mut digits) == 1
+    links[0] = points.len()
+    assert glove_candidates(points, rows, links, direction, 0.0, 1.0, mut digits) == 0
+}
+
+test "glove spread requires four distal tubes and a lateral thumb" {
+    let points: Vec<Position> = []
+    let out = [point3(0.0, 0.0, 0.0); 5]
+    for i in 0..4u64 {
+        for j in 0..21u64 {
+            points.push(point3(-0.33 + i.to_f64() * 0.15 + j.to_f64() * 0.004, -0.23, 0.0))
+        }
+    }
+    assert glove_spread(points, mut out) == 1
+    points.push(point3(0.38, -0.11, -0.1))
+    assert glove_spread(points, mut out) == 2
+    assert out[0].x < out[3].x && out[3].x < out[4].x
+    for i in 0..24u64 { points.push(point3(-0.25 + i.to_f64() * 0.003, -0.23, 0.0)) }
+    assert glove_spread(points, mut out) == 1
+}
+
+@tag("native")
+test "glove blending preserves the cuff centre and allows room at the fingertip" {
+    provide { DressMath } {
+        let o = point3(0.0, 0.0, 0.0)
+        let p = point3(-0.2, -1.1, 0.14)
+        let out = [o]
+        let a = [GloveAnchor { point: o, shift: point3(0.1, 0.0, 0.1) }]
+        assert glove_field([o], a, 0, [], 0.0, [], [], 0, mut out) == 1
+        assert out[0] == point3(0.1, 0.0, 0.13)
+        assert glove_field([p], [], 1, [], 0.0, [], [], 0, mut out) == 1
+        assert out[0].x < 0.0 && out[0].y < 0.0 && out[0].z > 0.0
+        assert glove_field([o], a, 2, [], 0.0, [], [], 0, mut out) == 0
+        assert glove_field([o], a, 0, [], 0.0, [], [], 0, mut out[..0]) == 0
+    }
+}
+
+test "finger room does not change the cuff or move the centre out of plane" {
+    for y in [-0.28f64, 0.0, 0.25] {
+        assert finger_room(point3(0.2, y, 0.12), 0.09) == point3(0.0, 0.0, 0.0)
+    }
+    let tip = point3(-0.2, -1.1, 0.14)
+    let offset = finger_room(tip, 0.06)
+    assert offset.x < 0.0 && offset.y < 0.0 && offset.z > 0.0
+    assert finger_room(tip, 0.0).z == 0.0
+    assert finger_room(tip, -0.06).z == -offset.z
+}
+
+test "glove lattice limits neighbouring displacements without moving the centre" {
+    let p = point3(0.0, 0.0, 0.16)
+    let shifts = [p, scale3(p, -1.0)]
+    let links = [GlovePair { a: 0, b: 1 }]
+    assert glove_balance(links, 0.0125, mut shifts) == 2
+    assert add3(shifts[0], shifts[1]) == point3(0.0, 0.0, 0.0)
+    assert glove_length(shifts[0], shifts[1]) < 0.012501
+    assert glove_balance(links, 0.0125, mut shifts) == 1
+    assert glove_balance(links, 0.0125, mut shifts[..1]) == 0
+}

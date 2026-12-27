@@ -1,0 +1,216 @@
+namespace ad_core
+
+priv fn fitted_sample() -> ContourSample {
+    let nodes = [LatticeNode { id: 0, weight: 0.0 }; 8]
+    nodes[0].weight = 1.0
+    ContourSample { index: 0, strength: 1.0, nodes }
+}
+
+test "sample poses ignore travel and retain earliest twist and largest joint offset" {
+    let matrices = [0.0f64; 128]
+    for i in 0..4u64 {
+        matrices[i * 32 + 12] = i.to_f64()
+        matrices[i * 32 + 28] = i.to_f64()
+    }
+    let frames = [0u64; 4]
+    assert contour_poses(matrices, 2, mut frames) == 2
+    matrices[48] = 1.0
+    matrices[80] = 1.0
+    matrices[124] += 1.0
+    assert contour_poses(matrices, 2, mut frames) == 4
+    assert frames[0] == 0 && frames[1] == 3 && frames[2] == 1
+    assert contour_poses(matrices, 0, mut frames) == 0
+    assert contour_poses(matrices, 3, mut frames) == 0
+}
+
+test "clearance recovers an interior point and caps each correction" {
+    let z = panel_zero()
+    let normal = point3(0.0, 0.0, 1.0)
+    let hit = SurfaceHit { point: z, normal, bary: z, face: 0, distance: 0.04, ambiguous: 0 }
+    let samples = [fitted_sample()]
+    let field = [z]
+    let points = [point3(0.0, 0.0, -0.04)]
+    let limits = [Clearance { normal: z, gap: 0.0 }]
+    assert contour_attract(samples, points, [hit], [], 1.7, 0.004, 1.0, mut limits, mut field) == 1
+    assert limits[0].normal.z == 1.0 && limits[0].gap == 0.025 && field[0].z > 0.0
+    let scratch = [z]
+    assert contour_solve(samples, limits, [1.0], 0.05, mut field, mut scratch, mut points) == 1
+    assert (points[0].z + 0.022).abs() < 1e-14
+}
+
+test "free trim is not pulled towards the body without a torso target" {
+    let z = panel_zero()
+    let n = point3(0.0, 1.0, 0.0)
+    let contacts = [SurfaceHit { point: z, normal: n, bary: z, face: 0, distance: 1.0, ambiguous: 0 }]
+    let samples = [fitted_sample()]
+    let field = [z]
+    let limits = [Clearance { normal: n, gap: 1.0 }]
+    assert contour_attract(samples, [n], contacts, [], 1.7, 0.004, 1.0, mut limits, mut field) == 1
+    assert field[0].y == 0.0
+    assert contour_attract(samples, [n], contacts, contacts, 1.7, 0.004, 1.0, mut limits, mut field) == 1
+    assert field[0].y < 0.0
+}
+
+test "slide maintains half a millimetre and rejects incomplete lattice rows" {
+    let n = point3(0.0, 0.0, 1.0)
+    let samples = [fitted_sample()]
+    let anchors = [Clearance { normal: n, gap: 0.002 }]
+    let field = [panel_zero()]
+    let points = [scale3(n, 0.002)]
+    let rows = [SlideStep { delta: panel_zero(), correction: n }]
+    assert slide_project(samples, [1.0], anchors, -0.1, 0, rows[..0], mut field, mut points) == 1
+    assert (points[0].z - 0.0005).abs() < 1e-14
+    let step = point3(0.03, 0.0, 0.0)
+    rows[0].delta = step
+    assert slide_project(samples, [1.0], anchors, 0.0, 1, rows, mut field, mut points) == 1
+    assert points[0].x == 0.03 && points[0].z == 1.0005
+    samples[0].nodes[2].id = 2
+    assert slide_project(samples, [1.0], anchors, 0.0, 0, rows[..0], mut field, mut points) == 0
+}
+
+@tag("native")
+test "sliding uses one step count for both near and far vertices and respects the cap" {
+    let points = [panel_zero(), point3(0.01, 0.0, 0.0)]
+    let delta = [SlideStep { delta: panel_zero(), correction: panel_zero() }; 2]
+    let edit = panel(1.0, 0.0, 0, 0).edit
+    assert provide { DressMath } { slide_steps(edit, points, mut delta) } == 1
+    assert delta[0].delta == panel_zero() && delta[1].delta == panel_zero()
+    edit.mm.x = 8.0
+    edit.factors.x = 2.0
+    assert provide { DressMath } { slide_steps(edit, points, mut delta) } == 3
+    assert delta[0].delta.x == 0.008 / 3.0 && delta[1].delta.x == (0.02 + 0.008 - 0.01) / 3.0
+    edit.mm.x = -1500.0
+    assert provide { DressMath } { slide_steps(edit, points, mut delta) } == 12 && delta[0].delta.x == -0.125
+    assert provide { DressMath } { slide_steps(edit, points[1..], mut delta) } == 0
+    points[1].z = std.f64.NAN
+    assert provide { DressMath } { slide_steps(edit, points, mut delta) } == 0
+}
+
+test "contour body scan selects the original passes and the placed pitch threshold" {
+    let a = point3(-2.0, -0.5, 0.0)
+    let b = point3(3.0, 1.5, 0.0)
+    let plan = ContourPlan {}
+    assert contour_plan([a, b], 0.001, 0.49, 1, 0, 0, mut plan) == 1
+    assert plan.count == 13 && plan.height == 2.0 && plan.center == 0.5
+    assert plan.floor == -0.5 && plan.desired == 0.0045 && plan.pitch == 0.044
+    assert contour_plan([a, b], 0.006, 0.5, 1, 0, 0, mut plan) == 1
+    assert plan.pitch == 0.032 && plan.desired == 0.006
+    assert contour_plan([a, b], std.f64.NAN, 1.0, 0, 1, 0, mut plan) == 1
+    assert plan.count == 24 && plan.desired == 0.0045
+    assert contour_plan([a, b], 0.001, 1.0, 0, 1, 1, mut plan) == 1
+    assert plan.count == 5 && plan.desired == 0.0033
+    assert contour_plan([], 0.0, 0.0, 0, 0, 0, mut plan) == 0
+    assert contour_plan([a, a], 0.0, 0.0, 0, 0, 0, mut plan) == 0
+    assert contour_plan([a, b], 0.0, 0.0, 1, 1, 0, mut plan) == 0
+}
+
+test "contour pass reuses filtered samples but requests fresh cells for unconstrained motion" {
+    let z = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let body = [z,x,y]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: z, high: add3(x,y), start: 0, end: 1, left: 0, right: 0 }]
+    let limits = [Clearance { normal: z, gap: 0.0 }]
+    let sample = [fitted_sample()]
+    let field = [z]
+    let scratch = [z]
+    let points = [point3(0.2,0.2,0.02)]
+    let plan = ContourPlan {}
+    assert contour_plan(body, 0.001, 0.0, 0, 1, 0, mut plan) == 1
+    for i in 0..13u64 {
+        let expected = if i == 12 { 1u32 } else { 2u32 }
+        assert contour_pass(body, faces, [0], [0], nodes, [], [], [], sample, [1.0],
+            mut limits, mut field, mut scratch, mut points, mut plan, { _ => false }) == expected
+        assert plan.pass.to_u64() == i + 1
+    }
+    assert contour_plan(body, 0.001, 1.0, 0, 0, 1, mut plan) == 1
+    assert contour_pass(body, faces, [0], [0], nodes, [], [], [], sample, [1.0],
+        mut limits, mut field, mut scratch[..0], mut points, mut plan, { _ => false }) == 0
+    let polls = 0u64
+    let result = contour_pass(body, faces, [0], [0], nodes, [0], [0], nodes, sample, [1.0],
+        mut limits, mut field, mut scratch[..0], mut points, mut plan) { offset =>
+        assert offset == 0
+        polls += 1
+        false
+    }
+    assert result == 1 && plan.pass == 5 && polls == 5
+    assert points[0].z < 0.02
+    assert contour_pass(body, faces, [0], [0], nodes, [0], [0], nodes, sample, [1.0],
+        mut limits, mut field, mut scratch[..0], mut points, mut plan, { _ => false }) == 0
+}
+
+test "contour checks the next query page before any displacement or invalid source lookup" {
+    let z = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let body = [z,x,y]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: z, high: add3(x,y), start: 0, end: 1, left: 0, right: 0 }]
+    let limits = Vec.filled(513, Clearance { normal: z, gap: 0.0 })
+    let samples: Vec<ContourSample> = []
+    for _ in 0..513 { samples.push(fitted_sample()) }
+    samples[512].index = 1
+    let field = [z]
+    let scratch = [z]
+    let first = point3(0.2,0.2,0.02)
+    let points = [first]
+    let plan = ContourPlan {}
+    assert contour_plan(body, 0.001, 1.0, 1, 0, 0, mut plan) == 1
+    let polls = 0u64
+    let result = contour_pass(body, faces, [0], [0], nodes, [], [], [], samples, [1.0],
+        mut limits, mut field, mut scratch, mut points, mut plan) { offset =>
+        polls += 1
+        offset == 512
+    }
+    assert result == 3 && polls == 2 && points[0] == first && plan.pass == 0
+    assert contour_pass(body, faces, [0], [0], nodes, [], [], [], samples, [1.0],
+        mut limits, mut field, mut scratch, mut points, mut plan, { _ => false }) == 0
+    assert points[0] == first && plan.pass == 0
+}
+
+test "slide binding and target queries keep independent offsets and skip far vertices" {
+    let z = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let body = [z,x,y]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: z, high: add3(x, y), start: 0, end: 1, left: 0, right: 0 }]
+    let points = [point3(0.25, 0.25, 0.125), point3(0.25, 0.25, 0.003)]
+    let anchors = [Clearance { normal: z, gap: 0.0 }; 2]
+    let steps = [SlideStep { delta: point3(0.0, 0.0, -0.01), correction: x }; 2]
+    assert slide_targets(body, faces, [0], [0], nodes, points, 1, [], mut anchors[1..], mut steps[..0]) == 1
+    assert anchors[1].gap == 0.003 && anchors[1].normal.z == 1.0
+    assert slide_targets(body, faces, [0], [0], nodes, points, 0, [], mut anchors[..1], mut steps[..0]) == 1
+    let empty = [Clearance { normal: z, gap: 0.0 }]
+    assert slide_targets([], [], [], [], [], points, 0, anchors, mut empty[..0], mut steps[..1]) == 1
+    assert steps[0].correction == z
+    assert slide_targets(body, faces, [0], [0], nodes, points, 1, anchors, mut empty[..0], mut steps[1..]) == 1
+    assert steps[1].correction.z == 0.01
+    assert slide_targets(body, faces, [0], [0], nodes, points, 1, anchors, mut empty[..0], mut steps) == 0
+    assert slide_targets(body, faces, [0], [0], nodes, points, 0, anchors, mut empty, mut steps) == 0
+    assert slide_targets(body, faces, [0], [0], nodes, points, 0, anchors[..1], mut empty[..0], mut steps) == 0
+    assert slide_pull(0.021) == 1.0 && slide_pull(0.064) == 0.0
+}
+
+@tag("native")
+test "slide request separates initial deltas from target correction and stops after the last update" {
+    let n = point3(0.0, 0.0, 1.0)
+    let samples = [fitted_sample()]
+    let anchors = [Clearance { normal: n, gap: 0.002 }]
+    let field = [panel_zero()]
+    let points = [scale3(n, 0.002)]
+    let rows = [SlideStep { delta: panel_zero(), correction: n }]
+    let edit = identity_placement()
+    edit.mm.x = 16.0
+    let placement = [edit]
+    assert slide_move(samples, [1.0], anchors, 0.0, placement, 0, mut rows, mut field, mut points) == 3
+    assert rows[0].delta.x == 0.008 && points[0].x == 0.0
+    assert slide_move(samples, [1.0], anchors, 0.0, placement, 2, mut rows, mut field, mut points) == 2
+    assert points[0].x == 0.008 && field[0] == n
+    assert slide_move(samples, [1.0], anchors, 0.0, placement, 1, mut rows, mut field, mut points) == 1
+    assert points[0].x == 0.016 && field[0] == panel_zero()
+    assert slide_move(samples, [1.0], anchors, 0.0, placement, 13, mut rows, mut field, mut points) == 0
+    assert slide_move(samples, [1.0], anchors, 0.0, [], 0, mut rows, mut field, mut points) == 0
+    assert slide_move(samples, [], anchors, 0.0, [], 0, mut rows[..0], mut field, mut points) == 0
+}

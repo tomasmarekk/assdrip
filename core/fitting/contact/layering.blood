@@ -1,0 +1,762 @@
+namespace ad_core
+
+// The contact sphere and pressure lattice share a 22 mm pitch. Distances
+// stay in metres. Only the outward hemisphere through 45 mm contributes.
+priv const LAYER_CELL: f64 = 0.022
+priv const LAYER_REACH: f64 = 0.045
+priv const NO_LAYER_NODE: u32 = 0xffffffff
+
+@derive(Copy)
+priv struct LayerCell {
+    pub x: i64
+    pub y: i64
+    pub z: i64
+    pub fraction: Position
+}
+
+@repr(C) @derive(Copy)
+pub struct LayerContact {
+    pub point: Position
+    pub direction: Position
+    pub peak: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct LayerPressure {
+    pub direction: Position
+    pub peak: f64
+}
+
+priv fn layer_unit(v: Position) -> Position {
+    let .Some(dir) = unit3(v) else { return point3(0.0, 0.0, 0.0) }
+    dir
+}
+
+priv fn layer_div(p: Position, d: f64) -> Position {
+    point3(p.x / d, p.y / d, p.z / d)
+}
+
+priv fn layer_weight(f: Position, corner: u64) -> f64 {
+    let x = 1.0 - ((corner & 1).to_f64() - f.x).abs()
+    let y = 1.0 - (((corner >> 1) & 1).to_f64() - f.y).abs()
+    let z = 1.0 - (((corner >> 2) & 1).to_f64() - f.z).abs()
+    x * y * z
+}
+
+priv fn layer_cells(points: [Position], mut cells: [LayerCell]) -> u32 {
+    if points.len() != cells.len() { return 0 }
+    for i in 0..points.len() {
+        let q = layer_div(points[i], LAYER_CELL)
+        // Leave room for both the upper corner and its six neighbours.
+        if !(q.x.abs() < 9223372036854775808.0 && q.y.abs() < 9223372036854775808.0 &&
+            q.z.abs() < 9223372036854775808.0) { return 0 }
+        let base = point3(q.x.floor(), q.y.floor(), q.z.floor())
+        cells[i] = LayerCell {
+            x: base.x.to_i64(), y: base.y.to_i64(), z: base.z.to_i64(),
+            fraction: sub3(q, base),
+        }
+    }
+    1
+}
+
+/// Accumulate in source order. The first 9 mm of contact spans the cell.
+/// The excess fades with corner weight to avoid lifting a whole panel.
+priv fn layer_push(
+    cells: [LayerCell], ids: [u32], samples: [LayerPressure], mut field: [LayerPressure],
+) -> u32 {
+    if cells.len() != samples.len() || cells.len() > 1024 || ids.len() != cells.len() * 8 { return 0 }
+    for i in 0..cells.len() {
+        let dir = samples[i].direction
+        let d = samples[i].peak
+        if !finite3(dir) || !d.is_finite() || d < 0.0 { return 0 }
+        for k in 0..8u64 {
+            let j = ids[i * 8 + k].to_u64()
+            if j >= field.len() { return 0 }
+            let w = (layer_weight(cells[i].fraction, k) * 2.8).min(1.0)
+            field[j].direction = add3(field[j].direction, scale3(dir, d * w))
+            field[j].peak = field[j].peak.max(d.min(0.009) + (d - 0.009).max(0.0) * w)
+        }
+    }
+    1
+}
+
+priv fn layer_delta(p: LayerPressure) -> Position {
+    scale3(layer_unit(p.direction), p.peak)
+}
+
+/// One simultaneous pass on a contiguous part of the lattice. Read the
+/// six axial neighbours in -X,+X,-Y,+Y,-Z,+Z order, omitting missing keys.
+priv fn layer_diffuse(
+    field: [LayerPressure], start: u64, ids: [u32], mut output: [LayerPressure],
+) -> u32 {
+    if start > field.len() || output.len() > field.len() - start || output.len() > 1024 ||
+        ids.len() != output.len() * 6 { return 0 }
+    for i in 0..output.len() {
+        let node = field[start + i]
+        let sum = point3(0.0, 0.0, 0.0)
+        let count = 0.0f64
+        for k in 0..6u64 {
+            let id = ids[i * 6 + k]
+            if id == NO_LAYER_NODE { continue }
+            if id.to_u64() >= field.len() { return 0 }
+            sum = add3(sum, layer_delta(field[id.to_u64()]))
+            count += 1.0
+        }
+        if count == 0.0 {
+            output[i] = node
+        } else {
+            let delta = add3(scale3(layer_delta(node), 0.60), scale3(layer_div(sum, count), 0.40))
+            output[i] = LayerPressure { direction: delta, peak: dot3(delta, delta).sqrt() }
+        }
+    }
+    1
+}
+
+/// Copy locked points before interpolation to preserve signed zero.
+priv fn layer_apply(
+    points: [Position], cells: [LayerCell], ids: [u32],
+    field: [LayerPressure], locked: [u8], mut output: [Position],
+) -> u32 {
+    if points.len() != cells.len() || points.len() != output.len() || points.len() > 1024 ||
+        locked.len() != points.len() || ids.len() != points.len() * 8 { return 0 }
+    for i in 0..points.len() {
+        if locked[i] != 0 {
+            output[i] = points[i]
+            continue
+        }
+        let delta = point3(0.0, 0.0, 0.0)
+        for k in 0..8u64 {
+            let id = ids[i * 8 + k]
+            if id == NO_LAYER_NODE { continue }
+            if id.to_u64() >= field.len() { return 0 }
+            let node = field[id.to_u64()]
+            let w = layer_weight(cells[i].fraction, k)
+            delta = add3(delta, scale3(layer_unit(node.direction), w * node.peak))
+        }
+        output[i] = add3(points[i], delta)
+        if !finite3(output[i]) { return 0 }
+    }
+    1
+}
+
+// The pressure lattice accepts signed 64-bit cells. Add the sign bias in
+// integer space, preserving consecutive keys on both sides of zero.
+priv fn layer_word(v: i64) -> u64 {
+    if v < 0 { (v - std.i64.MIN).to_u64() } else { 0x8000000000000000u64 + v.to_u64() }
+}
+
+priv fn layer_base(cell: LayerCell) -> Option<[u64; 3]> {
+    let f = cell.fraction
+    if !(f.x >= 0.0 && f.x <= 1.0 && f.y >= 0.0 && f.y <= 1.0 && f.z >= 0.0 && f.z <= 1.0) {
+        return .None
+    }
+    let base = [layer_word(cell.x), layer_word(cell.y), layer_word(cell.z)]
+    for v in base {
+        if v == 0 || v >= std.u64.MAX - 1 { return .None }
+    }
+    .Some(base)
+}
+
+// Resolve all eight corners, including zero-weight ones. The common peak
+// may affect neighbouring cells even where no direction accumulates.
+priv fn layer_scatter(
+    cells: [LayerCell], samples: [LayerPressure], mut sites: [ExactSite],
+    mut buckets: [u32], used: u64, mut field: [LayerPressure],
+) -> u64 {
+    if cells.len() != samples.len() || cells.len() > 128 || field.len() != sites.len() ||
+        used > sites.len() || !grid_capacity(buckets.len()) { return 0 }
+    let ids = [0u32; 1024]
+    let corners = [0u64; 8]
+    let last = [0u64; 3]
+    let count = used
+    for i in 0..cells.len() {
+        let .Some(base) = layer_base(cells[i]) else { return 0 }
+        if i == 0 || last != base {
+            last = base
+            if !contour_corners(base, mut sites, mut buckets, mut corners, mut count) { return 0 }
+        }
+        for k in 0..8u64 { ids[8*i+k] = corners[k].to_u32() }
+    }
+    for j in used..count { field[j] = LayerPressure { direction: point3(0.0,0.0,0.0), peak: 0.0 } }
+    if layer_push(cells, ids[..8*cells.len()], samples, mut field[..count]) != 1 { return 0 }
+    count + 1
+}
+
+/// Only Blood needs lattice coordinates. Materialize them after collecting
+/// contacts, so the grid format never crosses the desktop boundary.
+priv fn layer_seed(
+    points: [Position], samples: [LayerPressure],
+    mut sites: [ExactSite], mut buckets: [u32], used: u64, mut field: [LayerPressure],
+) -> u64 {
+    if points.len() > 128 || points.len() != samples.len() { return 0 }
+    let blank = LayerCell { x: 0, y: 0, z: 0, fraction: panel_zero() }
+    let cells = [blank; 128]
+    if layer_cells(points,mut cells[..points.len()]) != 1 { return 0 }
+    layer_scatter(cells[..points.len()],samples,mut sites,mut buckets,used,mut field)
+}
+
+/// One source-ordered page for clearance, collars and residual corrections.
+/// Select contacts before scaling. A zero-strength correction still inserts
+/// all eight corners, while inactive or locked probes never enter the grid.
+@export("ad_layer_push")
+pub fn layer_page(
+    points: [Position], samples: [LayerPressure], contacts: [LayerContact], active: u64,
+    mut sites: [ExactSite], mut buckets: [u32], used: u64, mut field: [LayerPressure],
+) -> u64 {
+    if active > 128 || points.len() != samples.len() { return 0 }
+    if contacts.len() != 0 {
+        if points.len() != 0 || contacts.len() != active { return 0 }
+    } else if points.len() > 128 || active > points.len() { return 0 }
+    if contacts.len() == 0 && active == samples.len() {
+        return layer_seed(points, samples, mut sites, mut buckets, used, mut field)
+    }
+    let positions = [panel_zero(); 128]
+    let pressures = [LayerPressure { direction: panel_zero(), peak: 0.0 }; 128]
+    for i in 0..contacts.len() {
+        let c = contacts[i]
+        if !c.peak.is_finite() || c.peak < 0.0 { return 0 }
+        positions[i] = c.point
+        pressures[i] = LayerPressure { direction: c.direction, peak: c.peak }
+    }
+    let count = contacts.len()
+    for i in 0..points.len() {
+        let p = samples[i]
+        if !p.peak.is_finite() || p.peak < 0.0 { return 0 }
+        if p.peak > 0.0 || active == samples.len() {
+            positions[count] = points[i]
+            pressures[count] = p
+            count += 1
+        }
+    }
+    if count != active { return 0 }
+    layer_seed(positions[..count], pressures[..count], mut sites, mut buckets, used, mut field)
+}
+
+/// One simultaneous pass. Keep just the current page of neighbours.
+priv fn layer_sweep(
+    field: [LayerPressure], sites: [ExactSite], buckets: [u32], start: u64, mut out: [LayerPressure],
+) -> u32 {
+    if field.len() != sites.len() || start > field.len() || out.len() > 1024 ||
+        out.len() > field.len() - start || !grid_capacity(buckets.len()) { return 0 }
+    let ids = [NO_LAYER_NODE; 6144]
+    for i in 0..out.len() {
+        let key = sites[start + i].key
+        for axis in 0..3u64 {
+            let v = key[axis]
+            if v == 0 || v == std.u64.MAX { return 0 }
+            for side in 0..2u64 {
+                let other = key
+                other[axis] = if side == 0 { v - 1 } else { v + 1 }
+                let .Some(id) = exact_lookup(other,sites,buckets) else { return 0 }
+                if id < sites.len() { ids[i*6+axis*2+side] = id.to_u32() }
+            }
+        }
+    }
+    layer_diffuse(field,start,ids[..out.len()*6],mut out)
+}
+
+// Only nonuniform fields need scratch. Keep the first inserted site
+// as the reference for the strict tolerance, including exact ties.
+priv fn layer_spread(
+    mut field: [LayerPressure], sites: [ExactSite], buckets: [u32],
+    mut scratch: [LayerPressure], cancelled: u64 -> bool,
+) -> u32 {
+    if field.len() != sites.len() || !grid_capacity(buckets.len()) { return 0 }
+    if scratch.len() == 0 {
+        for i in 0..field.len() {
+            if i % 1024 == 0 && cancelled(i) { return 0 }
+            if !((field[i].peak - field[0].peak).abs() < 1e-7) { return 2 }
+        }
+        return 1
+    }
+    if scratch.len() != field.len() { return 0 }
+    // Preserve the last complete pass on interruption. A return of 3
+    // hands the host the completed first pass instead of a partial second.
+    for pass in 0..2u64 {
+        let start = 0u64
+        while start < field.len() {
+            let end = start + std.num.min(1024u64, field.len() - start)
+            let failure = if pass == 0 { 0u32 } else { 3u32 }
+            if cancelled(start) { return failure }
+            let valid = if pass == 0 {
+                layer_sweep(field, sites, buckets, start, mut scratch[start..end])
+            } else {
+                layer_sweep(scratch, sites, buckets, start, mut field[start..end])
+            }
+            if valid != 1 { return failure }
+            start = end
+        }
+    }
+    1
+}
+
+@export("ad_layer_diffuse")
+pub fn spread_pressure(
+    mut field: [LayerPressure], sites: [ExactSite], buckets: [u32],
+    mut scratch: [LayerPressure], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    layer_spread(mut field, sites, buckets, mut scratch) { _ => stopped(stop) }
+}
+
+priv fn layer_gather(
+    points: [Position], sites: [ExactSite], buckets: [u32], field: [LayerPressure],
+    locked: [u8], mut out: [Position],
+) -> u32 {
+    let n = points.len()
+    if n > 128 || locked.len() != n || out.len() != n || field.len() != sites.len() ||
+        !grid_capacity(buckets.len()) { return 0 }
+    let blank = LayerCell { x: 0, y: 0, z: 0, fraction: point3(0.0,0.0,0.0) }
+    let cells = [blank; 128]
+    if layer_cells(points,mut cells[..n]) != 1 { return 0 }
+    let ids = [NO_LAYER_NODE; 1024]
+    for i in 0..n {
+        if locked[i] != 0 { continue }
+        let .Some(base) = layer_base(cells[i]) else { return 0 }
+        for k in 0..8u64 {
+            let key = [base[0] + (k & 1), base[1] + ((k >> 1) & 1), base[2] + (k >> 2)]
+            let .Some(id) = exact_lookup(key,sites,buckets) else { return 0 }
+            if id < sites.len() { ids[8*i+k] = id.to_u32() }
+        }
+    }
+    layer_apply(points,cells[..n],ids[..8*n],field,locked,mut out)
+}
+
+/// Three tangent-sphere refinements over the same borrowed obstacle index.
+/// Preserve the nearest point tie break of all other unsigned queries.
+priv fn layer_distance(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    p: Position, dir: Position, gap: f64,
+) -> Option<f64> {
+    if !gap.is_finite() || gap < 0.0 { return .None }
+    let hits = [drape_hit()]
+    let d = 0.0f64
+    for _ in 0..3 {
+        let center = add3(p, scale3(dir, d + LAYER_CELL))
+        if query_surface(points, faces, flags, order, nodes, [center], 0, mut hits) != 1 { return .None }
+        let v = sub3(hits[0].point, p)
+        let up = dot3(v, dir)
+        let side = sub3(v, scale3(dir, up))
+        let sq = dot3(side, side)
+        if sq > LAYER_CELL * LAYER_CELL || !(up >= -gap && up <= LAYER_REACH) { break }
+        let next = up + gap + (LAYER_CELL * LAYER_CELL - sq).sqrt() - LAYER_CELL
+        if next <= d { break }
+        d = next
+    }
+    .Some(d)
+}
+
+@repr(C)
+pub struct LayerArm {
+    pub origin: Position
+    pub outward: Position
+    pub down: Position
+    pub front: Position
+    pub span: f64
+}
+
+priv fn layer_ease(t: f64) -> f64 {
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn layer_rib(arm: LayerArm, q: Position) -> f64 {
+    let x = arm.outward.x.signum() * q.x
+    let r = point3((x - 0.05) / 0.25, (q.y + 0.59) / 0.41, (q.z - 0.05) / 0.53)
+    let side = ((0.165 - x) / 0.145).clamp(0.0, 1.0)
+    let zone = (1.0 - dot3(r, r)).max(0.0)
+    let front = ((q.z + 0.025) / 0.165).clamp(0.0, 1.0)
+    layer_ease(side) * layer_ease(zone) * (0.30 + 0.70 * layer_ease(front))
+}
+
+priv fn layer_exit(arm: LayerArm, q: Position, normal: Position) -> Position {
+    let x = dot3(q, arm.outward)
+    let y = dot3(q, arm.down)
+    let z = dot3(q, arm.front)
+    let r = point3((x - 0.06) / 0.255, (y - 0.49) / 0.40, z / 0.42)
+    let t = ((1.0 - dot3(r, r)) * 1.65).clamp(0.0, 1.0)
+    if t <= 0.0 { return normal }
+    let exit = add3(add3(arm.down, scale3(arm.outward, 0.32)), scale3(arm.front, z * 6.0))
+    let w = layer_ease(t)
+    let blended = add3(scale3(normal, 1.0 - w), scale3(layer_unit(exit), w))
+    let .Some(dir) = unit3(blended) else { return normal }
+    dir
+}
+
+priv fn layer_arm_valid(arm: LayerArm) -> bool {
+    arm.span > 0.0 && arm.span.is_finite() && finite3(arm.origin) &&
+        finite3(arm.outward) && finite3(arm.down) && finite3(arm.front)
+}
+
+/// Mode 0 builds a frame from shoulder, elbow, lower and upper spine.
+/// Mode 1 samples an existing frame for direction or lateral allowance.
+@export("ad_layer_arm")
+pub fn layer_arm(
+    mode: u32, mut arm: LayerArm, points: [Position], mut directions: [Position], mut shares: [f64],
+) -> u32 {
+    if mode == 0 {
+        if points.len() != 4 || directions.len() != 0 || shares.len() != 0 { return 0 }
+        let origin = points[0]
+        let axis = sub3(points[1], origin)
+        let .Some(down) = unit3(sub3(points[2], points[3])) else { return 0 }
+        let .Some(front) = unit3(cross3(down, sub3(origin, points[3]))) else { return 0 }
+        let outward = cross3(front, down)
+        let span = dot3(axis, axis).sqrt()
+        if !span.is_finite() || span < 0.02 || dot3(axis, outward) < 0.18 * span { return 0 }
+        arm = LayerArm { origin, outward, down, front, span }
+        return 1
+    }
+    if mode != 1 { return 0 }
+    if !layer_arm_valid(arm) ||
+        (directions.len() != 0 && directions.len() != points.len()) ||
+        (shares.len() != 0 && shares.len() != points.len()) { return 0 }
+    for i in 0..points.len() {
+        let q = layer_div(sub3(points[i], arm.origin), arm.span)
+        if directions.len() != 0 { directions[i] = layer_exit(arm, q, directions[i]) }
+        if shares.len() != 0 { shares[i] = layer_rib(arm, q) }
+    }
+    1
+}
+
+// Centroids and lifts have no projection. Where planes are projected,
+// a body crossing takes precedence over an impulse, which in turn takes
+// precedence over the generic outside direction.
+priv fn layer_contact(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], p: Position, tag: u8, impulse: Position,
+) -> Option<LayerPressure> {
+    if !finite3(p) || !finite3(impulse) || arms.len() > 2 { return .None }
+    let body = (tag & 1) != 0
+    if !body && tag != 0 {
+        let sq = dot3(impulse, impulse)
+        if sq > 1e-10 {
+            let len = sq.sqrt()
+            if !len.is_finite() { return .None }
+            return .Some(LayerPressure { direction: scale3(impulse, 1.0 / len), peak: len.clamp(0.002, 0.006) })
+        }
+    }
+    let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, p) else { return .None }
+    if body {
+        let peak = (0.002 - dot3(sub3(p, hit.point), hit.normal)).clamp(0.002, 0.006)
+        return .Some(LayerPressure { direction: hit.normal, peak })
+    }
+    let .Some(direction) = layer_direction(arms, p, hit) else { return .None }
+    .Some(LayerPressure { direction, peak: if tag != 0 { 0.003 } else { 0.004 } })
+}
+
+// In sparse scans walk past untouched pages without passing them back
+// to the host. A zero strength still inserts every selected site.
+priv fn layer_pressure(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], probes: [Position], crossed: [u8], impulses: [Position],
+    locked: [u8], power: f64, mut out: [LayerContact], cancelled: u64 -> bool,
+) -> u64 {
+    let n = probes.len()
+    let projected = impulses.len() != 0
+    if n == 0 || n > std.u64.MAX >> 9 || crossed.len() != n || locked.len() != n ||
+        (projected && impulses.len() != n) || out.len() != std.num.min(128u64, n) ||
+        power < 0.0 || !power.is_finite() || arms.len() > 2 { return 0 }
+    let count = 0u64
+    let first = 0u64
+    let empty = [0u8; 128]
+    while first < n {
+        if cancelled(first) { return 0 }
+        let end = std.num.min(first + 128, n)
+        let zero = empty[..end - first]
+        if !std.bytes.eq(crossed[first..end], zero) || !std.bytes.eq(locked[first..end], zero) {
+            for i in first..end {
+                if locked[i] > 1 || crossed[i] > 3 { return 0 }
+                if crossed[i] == 0 || locked[i] != 0 { continue }
+                let tag = if projected { crossed[i] } else { 0u8 }
+                let push = if projected { impulses[i] } else { panel_zero() }
+                let .Some(sample) = layer_contact(skin, faces, flags, order, nodes, arms,
+                    probes[i], tag, push) else { return 0 }
+                out[count] = LayerContact { point: probes[i], direction: sample.direction, peak: sample.peak * power }
+                count += 1
+                if count == 128 { return ((i + 1) << 9) | (count + 1) }
+            }
+        }
+        first = end
+    }
+    (n << 9) | (count + 1)
+}
+
+priv fn layer_direction(arms: [LayerArm], p: Position, hit: SurfaceHit) -> Option<Position> {
+    let dir = if hit.distance > 0.015 { layer_unit(sub3(p, hit.point)) } else { hit.normal }
+    for arm in arms {
+        if !layer_arm_valid(arm) { return .None }
+        let q = layer_div(sub3(p, arm.origin), arm.span)
+        dir = layer_exit(arm, q, dir)
+    }
+    .Some(dir)
+}
+
+priv fn layer_in_range(p: Position, bounds: [Position]) -> bool {
+    let lo = bounds[0]
+    let hi = bounds[1]
+    p.x >= lo.x && p.y >= lo.y && p.z >= lo.z && p.x <= hi.x && p.y <= hi.y && p.z <= hi.z
+}
+
+/// Sample the body and obstacle in sequence, emitting only the normalized
+/// displacement and its magnitude for accumulation into the pressure grid.
+priv fn layer_clearance(
+    skin: [Position], body: [Triangle], body_flags: [u8], skin_order: [u64], skin_nodes: [BvhNode],
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], bounds: [Position], gap: f64, power: f64,
+    probes: [Position], locked: [u8], mut out: [LayerPressure], mut active: u64,
+) -> u32 {
+    if probes.len() > 128 || arms.len() > 2 || bounds.len() != 2 || !power.is_finite() || !gap.is_finite() ||
+        out.len() != probes.len() || locked.len() != probes.len() || !(gap >= 0.0) { return 0 }
+    active = 0
+    for i in 0..probes.len() {
+        let p = probes[i]
+        out[i] = LayerPressure { direction: panel_zero(), peak: 0.0 }
+        if locked[i] != 0 || !layer_in_range(p, bounds) { continue }
+        let .Some(hit) = opening_hit(skin, body, body_flags, skin_order, skin_nodes, p) else { return 0 }
+        let .Some(normal) = layer_direction(arms, p, hit) else { return 0 }
+        let dir = scale3(normal, power.signum())
+        let .Some(d) = layer_distance(points, faces, flags, order, nodes, p, dir, gap) else { return 0 }
+        let delta = scale3(dir, d * power.abs())
+        let length = dot3(delta, delta).sqrt()
+        if !length.is_finite() { return 0 }
+        if length > 0.0 {
+            out[i] = LayerPressure { direction: layer_div(delta, length), peak: length }
+            active += 1
+        }
+    }
+    1
+}
+
+/// Tucking can spend only the signed clearance above a 2 mm skin margin.
+/// Ambiguous or nearly tangential contact never permits an inward move.
+priv fn layer_tuck(p: Position, hit: SurfaceHit, proposed: Position) -> Position {
+    let .Some(d) = opening_gap(hit, p) else { return p }
+    let delta = sub3(proposed, p)
+    let room = (d - 0.002).max(0.0)
+    if room <= 0.0 || dot3(delta, hit.normal) >= 0.0 { return p }
+    let sq = dot3(delta, delta)
+    if sq > room * room { delta = scale3(layer_div(delta, sq.sqrt()), room) }
+    add3(p, delta)
+}
+
+// A page borrows one pressure grid and at most one surface. Apply the
+// displacement first, then use the moved points for sleeve relief or the
+// original points for an inward limit. A collar seat has no grid.
+@export("ad_layer_adjust")
+pub fn layer_move(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], bounds: [Position], locked: [u8], gap: f64, power: f64,
+    sites: [ExactSite], buckets: [u32], field: [LayerPressure],
+    original: [Position], mut next: [Position],
+) -> u32 {
+    if buckets.len() == 0 {
+        if sites.len() != 0 || field.len() != 0 || power != 0.0 { return 0 }
+        if arms.len() == 0 && bounds.len() == 1 {
+            if original.len() != 0 || next.len() > 128 { return 0 }
+            let active = 0u64
+            let band = [LayerPressure { direction: panel_zero(), peak: 0.0 }; 128]
+            if layer_collar(points, faces, flags, order, nodes, next, locked, bounds[0],
+                1, gap, 1.0, mut band[..next.len()], mut active) != 1 { return 0 }
+            for i in 0..next.len() {
+                if band[i].peak > 0.0 {
+                    next[i] = add3(next[i], scale3(band[i].direction, band[i].peak))
+                }
+            }
+            return 1
+        }
+        return layer_adjust(points, faces, flags, order, nodes, arms, bounds, locked, gap, original, mut next)
+    }
+    if !gap.is_finite() || gap < 0.0 || !power.is_finite() || arms.len() > 2 { return 0 }
+    if bounds.len() == 0 {
+        if points.len() != 0 || faces.len() != 0 || flags.len() != 0 || order.len() != 0 ||
+            nodes.len() != 0 || arms.len() != 0 || gap != 0.0 || power != 0.0 { return 0 }
+        return layer_gather(original, sites, buckets, field, locked, mut next)
+    }
+    if bounds.len() != 2 || layer_gather(original, sites, buckets, field, locked, mut next) != 1 { return 0 }
+    if power <= 0.0 {
+        return layer_adjust(points, faces, flags, order, nodes, [], [], [], 0.0, original, mut next)
+    }
+    let allowance = (gap * 5.5).min(0.0165) * power
+    if allowance <= 0.0 || arms.len() == 0 { return 1 }
+    layer_adjust(points, faces, flags, order, nodes, arms, bounds, locked, allowance, [], mut next)
+}
+
+// Ease the outside fold against the unsigned obstacle or limit a tuck
+// against the body at the original position.
+priv fn layer_adjust(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], bounds: [Position], locked: [u8], allowance: f64,
+    original: [Position], mut next: [Position],
+) -> u32 {
+    if next.len() > 128 { return 0 }
+    if arms.len() == 0 {
+        if original.len() != next.len() || bounds.len() != 0 || locked.len() != 0 { return 0 }
+        for i in 0..next.len() {
+            let p = original[i]
+            if next[i] == p { continue }
+            let .Some(hit) = opening_hit(points, faces, flags, order, nodes, p) else { return 0 }
+            next[i] = layer_tuck(p, hit, next[i])
+        }
+        return 1
+    }
+    if arms.len() > 2 || original.len() != 0 || bounds.len() != 2 || locked.len() != next.len() ||
+        !allowance.is_finite() || allowance < 0.0 { return 0 }
+    for arm in arms {
+        if !layer_arm_valid(arm) { return 0 }
+    }
+    let hits = [drape_hit()]
+    for i in 0..next.len() {
+        // Test eligibility only once. The second sleeve sees the first
+        // sleeve's corrected point even when it moved beyond the box.
+        if locked[i] != 0 || !layer_in_range(next[i], bounds) { continue }
+        for arm in arms {
+            let p = next[i]
+            let share = layer_rib(arm, layer_div(sub3(p, arm.origin), arm.span))
+            if share <= 0.0 { continue }
+            if query_surface(points, faces, flags, order, nodes, [p], 0, mut hits) != 1 { return 0 }
+            let room = allowance.min(arm.span * 0.06)
+            let close = ((LAYER_CELL - hits[0].distance) / (0.5 * LAYER_CELL)).clamp(0.0, 1.0)
+            next[i].x += arm.outward.x.signum() * share * room * close
+        }
+    }
+    1
+}
+
+priv fn band_ease(t: f64) -> f64 {
+    layer_ease(t.clamp(0.0, 1.0))
+}
+
+priv fn band_weight(q: Position) -> f64 {
+    let back = band_ease((0.069 - q.z) / 0.029)
+    let side = band_ease((q.x.abs() - 0.022) / 0.024) * band_ease((0.093 - q.z) / 0.037)
+    let height = band_ease((q.y + 0.043) / 0.036) * band_ease((0.090 - q.y) / 0.030)
+    back.max(side) * height * band_ease((0.135 - dot3(q,q).sqrt()) / 0.025)
+}
+
+/// A folded collar reverses the order of the shirt and tie locally. Mode
+/// 0 lifts the stand over the tie, 1 seats the band on the body, 2 reserves
+/// room for the folded fabric under a jacket. Return 2 for a collar in mode
+/// 0, 1 for any other successful batch, or 0 for an invalid query.
+priv fn layer_collar(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    probes: [Position], locked: [u8], neck: Position, mode: u32, gap: f64, power: f64,
+    mut output: [LayerPressure], mut active: u64,
+) -> u32 {
+    if probes.len() != locked.len() || output.len() != probes.len() || mode > 2 ||
+        !finite3(neck) || !power.is_finite() || !(gap >= 0.0 && gap.is_finite()) { return 0 }
+    let z = point3(0.0, 0.0, 0.0)
+    let hits = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    let status: u32 = 1
+    active = 0
+    for i in 0..probes.len() {
+        output[i] = LayerPressure { direction: z, peak: 0.0 }
+        if locked[i] != 0 { continue }
+        let p = probes[i]
+        let q = sub3(p, neck)
+        if mode == 0 {
+            if q.y < -0.027 || q.y >= 0.064 || dot3(q, q) > 0.125 * 0.125 { continue }
+            if band_weight(q) > 0.5 { status = 2 }
+            let .Some(dir) = unit3(point3(q.x, 0.0, q.z)) else { continue }
+            let side = 1.0 - ((dir.z - 0.76) / 0.22).clamp(0.0, 1.0)
+            let height = ((q.y + 0.027) / 0.022).clamp(0.0, 1.0)
+            let pressure = side * height * power / 100.0
+            if pressure <= 0.0 { continue }
+            let .Some(d) = layer_distance(points, faces, flags, order, nodes, p, dir, gap) else { return 0 }
+            let distance = d.min(0.018) * pressure
+            if distance <= 0.0 { continue }
+            let lift = ((q.y + 0.016) / 0.032).clamp(0.0, 1.0)
+            let delta = add3(scale3(dir, distance * (1.0 - 0.40 * lift)),
+                point3(0.0, 0.017 * pressure * lift, 0.0))
+            output[i] = LayerPressure { direction: layer_unit(delta), peak: dot3(delta, delta).sqrt() }
+            if output[i].peak > 0.0 { active += 1 }
+            continue
+        }
+        let amount = band_weight(q)
+        if amount <= 0.0 { continue }
+        if query_surface(points, faces, flags, order, nodes, [p], 1, mut hits) != 1 { return 0 }
+        let hit = hits[0]
+        if mode == 1 {
+            let toward = sub3(hit.point, p)
+            if hit.distance <= gap || dot3(toward, hit.normal) >= 0.0 { continue }
+            let travel = ((hit.distance - gap) * 0.84).min(0.027)
+            output[i] = LayerPressure { direction: toward, peak: amount * travel / hit.distance }
+        } else if hit.distance < gap && hit.distance > 1e-8 {
+            let dir = layer_div(sub3(p, hit.point), hit.distance)
+            output[i] = LayerPressure { direction: dir, peak: (gap - hit.distance).min(0.005) * amount * power }
+        }
+        if output[i].peak > 0.0 { active += 1 }
+    }
+    status
+}
+
+/// Parallel clearance keeps the source index of every sample. Serial
+/// residual and collar scans instead return a compact page in source
+/// order. Above the seat bit and count, report how many inputs were read.
+/// Advance even across a run with no contacts, polling every 128 points.
+priv fn layer_scan(
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8], wearer_order: [u64], wearer_nodes: [BvhNode],
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], bounds: [Position], gap: f64, power: f64, mode: u32,
+    probes: [Position], locked: [u8], crossed: [u8], impulses: [Position],
+    mut out: [LayerPressure], mut contacts: [LayerContact], cancelled: u64 -> bool,
+) -> u64 {
+    let n = probes.len()
+    if mode == 3 {
+        if points.len() != 0 || faces.len() != 0 || flags.len() != 0 || order.len() != 0 ||
+            nodes.len() != 0 || bounds.len() != 0 || gap != 0.0 || out.len() != 0 { return 0 }
+        return layer_pressure(wearer, wearer_faces, wearer_flags, wearer_order, wearer_nodes, arms,
+            probes, crossed, impulses, locked, power, mut contacts, cancelled)
+    }
+    if crossed.len() != 0 || impulses.len() != 0 || locked.len() != n { return 0 }
+    let active = 0u64
+    if mode == 1 {
+        if n > 128 || contacts.len() != 0 { return 0 }
+        for flag in locked { if flag > 1 { return 0 } }
+        if layer_clearance(wearer, wearer_faces, wearer_flags, wearer_order, wearer_nodes, points, faces, flags,
+            order, nodes, arms, bounds, gap, power, probes, locked, mut out, mut active) != 1 { return 0 }
+        return (n << 9) | (active + 1)
+    }
+    if (mode != 0 && mode != 2) || bounds.len() != 1 || arms.len() != 0 || power < 0.0 ||
+        wearer.len() != 0 || wearer_faces.len() != 0 || wearer_flags.len() != 0 || wearer_order.len() != 0 ||
+        wearer_nodes.len() != 0 || n == 0 || n > std.u64.MAX >> 9 || out.len() != 0 ||
+        contacts.len() != std.num.min(128u64, n) { return 0 }
+    let seat = 0u64
+    let used = 0u64
+    let first = 0u64
+    let scratch = [LayerPressure { direction: panel_zero(), peak: 0.0 }; 128]
+    // Return at least half a page when more work remains. This keeps the
+    // next probe batch bounded away from one even on very sparse inputs.
+    while first < n && used < 64 {
+        if cancelled(first) { return 0 }
+        let count = std.num.min(128u64 - used, n - first)
+        let end = first + count
+        for flag in locked[first..end] { if flag > 1 { return 0 } }
+        let result = layer_collar(points, faces, flags, order, nodes,
+            probes[first..end], locked[first..end], bounds[0], mode, gap, power, mut scratch[..count], mut active)
+        if result == 0 { return 0 }
+        if result == 2 { seat = 256 }
+        if active > 0 {
+            for i in 0..count {
+                let p = scratch[i]
+                if !p.peak.is_finite() || p.peak < 0.0 { return 0 }
+                if p.peak > 0.0 {
+                    contacts[used] = LayerContact { point: probes[first + i], direction: p.direction, peak: p.peak }
+                    used += 1
+                }
+            }
+        }
+        first = end
+    }
+    (first << 9) | seat | (used + 1)
+}
+
+@export("ad_layer_pressure")
+pub fn sample_layer(
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8], wearer_order: [u64], wearer_nodes: [BvhNode],
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    arms: [LayerArm], bounds: [Position], gap: f64, power: f64, mode: u32,
+    probes: [Position], locked: [u8], crossed: [u8], impulses: [Position],
+    mut out: [LayerPressure], mut contacts: [LayerContact], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    layer_scan(wearer, wearer_faces, wearer_flags, wearer_order, wearer_nodes,
+        points, faces, flags, order, nodes, arms, bounds, gap, power, mode,
+        probes, locked, crossed, impulses, mut out, mut contacts) { _ => stopped(stop) }
+}

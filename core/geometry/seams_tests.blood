@@ -1,0 +1,177 @@
+namespace ad_core
+
+test "corner chains follow reverse face order across batches and UV splits" {
+    let heads = [NO_CORNER; 4]
+    let prev = [0u32; 6]
+    let keys = [0u64, 1, 2, 0]
+    assert cap_links([tri(0, 1, 2)], 0, keys, mut heads, mut prev[..3]) == 1
+    assert cap_links([tri(2, 3, 1)], 1, keys, mut heads, mut prev[3..]) == 1
+    assert heads == [4u32, 5, 3, NO_CORNER]
+    assert prev == [NO_CORNER, NO_CORNER, NO_CORNER, 2, 0, 1]
+    assert cap_links([tri(0, 1, 2)], 0, keys, mut heads, mut prev[..3]) == 0
+    assert cap_links([tri(4, 1, 2)], 2, keys, mut heads, mut prev[..3]) == 0
+    assert cap_links([tri(0, 1, 2)], 0x55555555, keys, mut heads, mut prev[..3]) == 0
+    assert cap_links([tri(0, 1, 2)], 2, [1, 1, 2, 0], mut heads, mut prev[..3]) == 0
+}
+
+test "exact seams merge signed zero but preserve subnormals and payloads" {
+    let a = point3(-0.0, 0.0, 1.0)
+    let b = point3(0.0, -0.0, 1.0)
+    let c = point3(0.0, std.f64.from_bits(1), 1.0)
+    let d = point3(std.f64.from_bits(0x7ff8000000000001), 0.0, 0.0)
+    let e = point3(std.f64.from_bits(0x7ff8000000000002), 0.0, 0.0)
+    let points = [a, b, c, d, e, c, d, b]
+    let table = [0u32; 16]
+    let first = [99u64; 8]
+    assert seam_index(points, [], 0, mut table, mut first[..3]) == 1
+    assert seam_index(points, [], 3, mut table, mut first[3..]) == 1
+    assert first == [0u64, 0, 2, 3, 4, 2, 3, 0]
+    let sorted = [77u64; 8]
+    ordered_seams(points, mut table[..8], mut sorted)
+    assert sorted == first
+}
+
+test "seam chains join only previous occurrences on the same hand" {
+    let points = [point3(0.0, 1.0, 2.0); 7]
+    let sides = [1u8, 0, 0, 1, 0, 1, 1]
+    let table = [0u32; 16]
+    let links = [99u64; 7]
+    assert seam_index(points, sides, 0, mut table, mut links[..4]) == 1
+    assert seam_index(points, sides, 4, mut table, mut links[4..]) == 1
+    assert links == [0u64, 1, 1, 0, 2, 3, 5]
+}
+
+test "a full seam table requests a retry and malformed batches are refused" {
+    let points = test_points()
+    let table = [0u32; 4]
+    let links = [99u64; 5]
+    assert seam_index(points, [], 0, mut table, mut links) == 2
+    assert links[4] == 99
+    assert seam_index(points, [], 0, mut table[..3], mut links) == 0
+    assert seam_index(points, [], 1, mut table, mut links) == 0
+    assert seam_index(points, [0], 0, mut table, mut links) == 0
+    assert seam_index(points, [2u8; 5], 0, mut table, mut links) == 0
+    let stale = [6u32; 16]
+    assert seam_index(points, [], 0, mut stale, mut links) == 0
+    assert seam_index([], [], 0, mut table, mut links[..0]) == 1
+}
+
+test "distinct positions with the same starting bucket never alias" {
+    let points: Vec<Position> = Vec.new()
+    let i = 1u64
+    while points.len() < 65 && i < 100000 {
+        let p = point3(i.to_f64(), 0.0, 0.0)
+        if (seam_bucket(seam_position(p), 0) & 255) == 0 { points.push(p) }
+        i += 1
+    }
+    assert points.len() == 65
+    let table = [0u32; 256]
+    let links = [99u64; 65]
+    assert seam_index(points, [], 0, mut table, mut links) == 2
+    for j in 0..64u64 { assert links[j] == j }
+    assert links[64] == 99
+    let repeated = points[7]
+    points.push(repeated)
+    points.push(points[0])
+    let whole = [99u64; 67]
+    assert index_panel(points, mut whole) == 1
+    for i in 0..65u64 { assert whole[i] == i }
+    assert whole[65] == 7 && whole[66] == 0
+    // Restart from a populated hash table and poisoned output.
+    let roots = [0u32; 2]
+    let empty = [0u64; 1]
+    let retry = [99u64; 67]
+    assert group_seams(points, [], 0, mut table, mut retry[..64], [], [], mut empty[..0], mut roots) == 1
+    assert group_seams(points, [], 64, mut table, mut retry[64..], [], [], mut empty[..0], mut roots) == 1
+    assert retry == whole
+}
+
+test "the panel index publishes separate source representatives and traversal roots" {
+    let a = point3(0.0, -0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let d = point3(1.0, 1.0, 0.0)
+    let points = [a, b, c, c, b, d, point3(-0.0, 0.0, 0.0)]
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let ids = [99u64; 7]
+    let roots = [99u64; 7]
+    let retry = [0u32; 2]
+    let table = [0u32; 16]
+    assert group_seams(points, [], 0, mut table[..0], mut ids, faces, [], mut roots, mut retry[..0]) == 1
+    assert ids == [0u64, 1, 2, 2, 1, 5, 0]
+    assert roots == [0u64, 1, 2, 2, 1, 5, 6]
+    let damaged = [tri(0, 3, 7), tri(0, 1, 2), tri(0, 7, 3), tri(3, 4, 5), tri(9, 0, 1)]
+    let inspected = [99u64; 7]
+    assert group_seams(points, [], 0, mut table[..0], mut ids, damaged, [], mut inspected, mut retry[..0]) == 3
+    assert inspected == roots
+    assert panel_groups(points, damaged, mut ids, mut inspected) == 0
+    assert brush_seams(damaged, ids, mut inspected) == 0
+    // Unique vertices still require valid source indices for editing.
+    assert panel_groups(points[..3], damaged, mut ids[..3], mut inspected[..3]) == 0
+    assert group_seams(points[..3], [], 0, mut table[..0], mut ids[..3], damaged, [],
+        mut inspected[..3], mut retry[..0]) == 3
+    assert inspected[..3].eq([0u64, 1, 2])
+    let rebuilt = [99u64; 7]
+    let empty = [0u64; 1]
+    assert group_seams([], [], 0, mut table[..0], mut empty[..0], faces, ids, mut rebuilt, mut retry[..0]) == 1
+    assert rebuilt == roots
+    assert group_seams(points, [], 0, mut table, mut ids, faces, [], mut roots, mut retry[..0]) == 0
+    assert group_seams(points, [], 0, mut table[..0], mut ids, faces, [], mut roots[..6], mut retry[..0]) == 0
+    assert group_seams(points, [], 1, mut table[..0], mut ids, faces, [], mut roots, mut retry[..0]) == 0
+    assert group_seams(points, [], 0, mut table[..0], mut ids[..4], faces, [], mut roots, mut retry[..0]) == 0
+    assert group_seams(points, [], 0, mut table, mut ids, [], [], mut roots[..0], mut retry[..0]) == 1
+    assert ids == [0u64, 1, 2, 2, 1, 5, 0]
+    assert group_seams(points, [], 0, mut table[..0], mut ids, faces, [], mut roots, mut retry) == 0
+}
+
+test "tree retry retains both hand chains and children across pages" {
+    let a = point3(-0.0, 0.0, 1.0)
+    let b = point3(std.f64.from_bits(1), 0.0, 1.0)
+    let c = point3(0.0, std.f64.from_bits(0x7ff8000000000001), 1.0)
+    let d = point3(0.0, std.f64.from_bits(0x7ff8000000000002), 1.0)
+    let points = [a, b, c, a, d, b, a, c, b, d, point3(0.0, 0.0, 1.0), a]
+    let sides = [0u8, 0, 0, 1, 0, 1, 0, 0, 0, 0, 1, 0]
+    let roots = [0u32; 2]
+    let empty = [0u64; 1]
+    let children = [0xffffffffu32; 24]
+    let links = [99u64; 12]
+    assert group_seams(points, sides, 0, mut children, mut links[..6], [], [], mut empty[..0], mut roots) == 1
+    assert group_seams(points, sides, 6, mut children, mut links[6..], [], [], mut empty[..0], mut roots) == 1
+    assert links == [0u64, 1, 2, 3, 4, 5, 0, 2, 1, 4, 3, 6]
+}
+
+test "tree retry rejects short storage, forward links and cycles" {
+    let points = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0)]
+    let roots = [0u32; 2]
+    let children = [1u32; 4]
+    let links = [99u64; 2]
+    assert seam_tree(points, [], 0, mut children[..3], mut links, mut roots) == 0
+    assert seam_tree(points, [], 0, mut children, mut links, mut roots[..1]) == 0
+    assert seam_tree(points, [0], 0, mut children, mut links, mut roots) == 0
+    assert seam_tree(points, [2, 0], 0, mut children, mut links, mut roots) == 0
+    assert seam_tree(points, [], 1, mut children, mut links, mut roots) == 0
+    roots[0] = 2
+    assert seam_tree(points, [], 1, mut children, mut links[1..], mut roots) == 0
+    roots[0] = 1
+    assert seam_tree(points, [], 1, mut children, mut links[1..], mut roots) == 0
+    assert links == [99u64; 2]
+}
+
+test "tree retry resolves the last of all 192 coordinate bits" {
+    let origin = point3(1.0, 1.0, 1.0)
+    let points = [origin; 194]
+    // At depth d the new representative differs from the last point only
+    // in the bit inspected at d. Both final positions use all 192 branches.
+    for d in 0..192u64 {
+        let v = [1.0f64; 3]
+        let bit = 1u64 << ((d / 3 + 32) & 63)
+        v[d % 3] = std.f64.from_bits(1.0f64.to_bits() ^ bit)
+        points[d] = point3(v[0], v[1], v[2])
+    }
+    let roots = [0u32; 2]
+    let children = [0xffffffffu32; 388]
+    let links = [99u64; 194]
+    assert seam_tree(points, [], 0, mut children, mut links, mut roots) == 1
+    for i in 0..193u64 { assert links[i] == i }
+    assert links[193] == 192
+}

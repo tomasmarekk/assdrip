@@ -1,0 +1,583 @@
+namespace ad_core
+
+test "publish one through eight sizes and distinguish index and extra counts" {
+    for n in 0..11u64 {
+        assert (size_count(1, n, 0, 0.0, "") == 1) == (n < 8)
+        assert (size_count(2, n, 0, 0.0, "") == 1) == (n == 0)
+        assert (size_count(2, n, 1, 0.0, "") == 1) == (n < 8)
+        assert (size_count(3, n, 0, 1.0, "") == 1) == (n > 0 && n < 8)
+        assert (size_count(3, n, 0, 300.0, "") == 1) == (n > 0 && n < 8)
+        assert (size_count(4, n, 2, 0.0, "assdrip.sizes/1") == 1) == (n >= 2 && n <= 8)
+    }
+    assert size_count(3, 1, 1, 1.0, "") == 0
+    assert size_count(3, 1, 0, 0.999, "") == 0
+    assert size_count(3, 1, 0, 300.001, "") == 0
+    assert size_count(3, 1, 0, std.f64.NAN, "") == 0
+    assert size_count(4, 2, 3, 0.0, "assdrip.sizes/1") == 0
+    assert size_count(4, 2, 2, 0.0, "assdrip.sizes/2") == 0
+    assert size_count(0, 2, 2, 0.0, "assdrip.sizes/1") == 0
+}
+
+test "publish synthetic data blocks native output before clip or fit errors" {
+    let source = PublishSource {
+        profile: 0, captured: 0, clip: 0, fit: 0, linked: 0, weighted: 0, layout: 0,
+    }
+    assert publish_source(source) == 2
+    source.profile = 1
+    assert publish_source(source) == 3
+    source.captured = 1
+    assert publish_source(source) == 4
+    source.clip = 1
+    assert publish_source(source) == 5
+    source.fit = 1
+    assert publish_source(source) == 6
+    source.linked = 1
+    assert publish_source(source) == 6
+    source.weighted = 1
+    assert publish_source(source) == 7
+    source.layout = 1
+    assert publish_source(source) == 1
+    source.captured = 0
+    assert publish_source(source) == 3
+}
+
+test "publish sources admit the primary before count and return decisions in source order" {
+    let source = PublishSource { profile: 1, captured: 1, clip: 1, fit: 1, linked: 1, weighted: 1, layout: 1 }
+    let rows = [source; 9]
+    let out = [0u8; 64]
+    assert publish_sizes(1, 0, 0, 0.0, "", [], [], 0, mut out[..0]) == 0
+    assert publish_sizes(1, 0, 0, 0.0, "", [], [], 0, mut out) == 0
+    assert publish_sizes(1, 8, 0, 0.0, "", rows, [], 0, mut out) == 0
+    assert publish_sizes(1, 7, 0, 0.0, "", rows[..8], [], 0, mut out[..9]) == 0
+    let bad = [0u8; 65]
+    assert publish_sizes(1, 7, 0, 0.0, "", rows[..8], [], 0, mut bad) == 0
+    assert publish_sizes(1, 6, 0, 0.0, "", rows[..8], [], 0, mut out) == 0
+    assert publish_sizes(3, 1, 0, 2.0, "", rows[..1], [], 0, mut out[..1]) == 0
+    assert publish_sizes(1, 0xffffffffffffffff, 0, 0.0, "", rows[..1], [], 0, mut out) == 4
+    let limit = "Up to eight source sizes per outfit."
+    assert out[0] == 4 && std.bytes.eq(out[1..1+limit.len()], limit)
+    rows[0].layout = 0
+    assert publish_sizes(1, 8, 0, 0.0, "", rows[..1], [], 0, mut out) == 4
+    let layout = "Unsupported body capture layout"
+    assert out[0] == 4 && std.bytes.eq(out[1..1+layout.len()], layout)
+    rows[0].profile = 0
+    rows[1].captured = 0
+    rows[2].clip = 0
+    rows[3].fit = 0
+    rows[4].linked = 0
+    rows[5].weighted = 0
+    rows[6].layout = 0
+    let phases = [2u8, 3, 2, 2, 2, 2, 4, 1]
+    let reasons = ["Choose a captured Full Body", "Native output disabled for test data",
+        "Preview a compatible captured clip before staging", "Accept a fit and transfer weights first",
+        "Stale profile, weights or topology", "Stale profile, weights or topology", layout, ""]
+    for i in 0..8u64 {
+        let reply = publish_sizes(1, 7, 0, 0.0, "", rows[..8], [], 0, mut out)
+        let expected = if i < 7 { 4 + i } else { 1u64 }
+        assert reply == expected && out[0] == phases[i]
+        assert std.bytes.eq(out[1..1+reasons[i].len()], reasons[i])
+        rows[i] = source
+    }
+    for i in 1..out.len() { assert out[i] == 0 }
+}
+
+test "publish capabilities precede fabric then mask then multiple sizes" {
+    let caps = [0u8; 5]
+    for i in 0..4u64 {
+        assert publish_probe("1.0.0", caps, 1, 1, 8) == 2 + i.to_u32()
+        caps[i] = 1
+    }
+    assert publish_probe("1.1.1", caps, 1, 1, 8) == 6
+    assert publish_probe("1.0.0", caps, 0, 1, 8) == 7
+    assert publish_probe("1.0.0", caps, 0, 0, 8) == 8
+    caps[4] = 1
+    for v in ["1.3.0", "1.3.1", "1.3.2", "1.3.3", "1.3.4", "1.3.5", "1.3.6"] {
+        assert publish_probe(v, caps, 1, 1, 8) == 1
+    }
+    for v in ["1.1.0", "1.1.1", "1.2.0"] {
+        assert publish_probe(v, caps, 0, 1, 8) == 1
+        assert publish_probe(v, caps, 1, 1, 1) == 6
+    }
+    for v in ["", "1.0.0", "1.1.2", "1.2.1", "1.3.7", "1.3.60", "1.3.6 ", "1.4.0"] {
+        assert publish_probe(v, caps, 0, 1, 1) == 1
+        assert publish_probe(v, caps, 0, 1, 2) == 8
+        assert publish_probe(v, caps, 1, 1, 2) == 6
+    }
+    assert publish_probe("", [], 1, 1, 8) == 0
+}
+
+test "publish preflight keeps strict proof separate from pending manifests" {
+    let ids = "parametricmissingavailableaaba"
+    let fields = [0u32, 10, 17, 26, 27, 28, 29, 30]
+    // Sources a,a and clips b,a can share the same clip. Source b without
+    // a matching clip must fail before version and capability checks.
+    assert publish_preflight("1.3.6", ids, fields, 2, 1, 0) == 5
+    assert publish_preflight("1.3.6", ids, fields, 2, 1, 1) == 1
+    assert publish_preflight("1.3.7", ids, fields, 2, 1, 1) == 3
+    assert publish_preflight("1.3.7", ids, fields, 3, 1, 1) == 2
+    let fixed = "fixedavailableavailableaa"
+    assert publish_preflight("1.3.6", fixed, [0u32, 5, 14, 23, 24, 25], 1, 0, 1) == 4
+    assert publish_preflight("1.3.6", "fixedprovenmissingaa", [0u32, 5, 11, 18, 19, 20], 1, 0, 0) == 1
+}
+
+test "publish preflight rejects malformed offsets before reading hashes" {
+    assert publish_preflight("", "", [], 0, 0, 0) == 0
+    assert publish_preflight("", "", [0u32, 0, 0, 0], 1, 0, 0) == 0
+    assert publish_preflight("", "", [0u32, 0, 0, 0], 0xffffffffffffffff, 0, 0) == 0
+    assert publish_preflight("", "", [0u32, 0, 0, 0, 1], 1, 0, 0) == 0
+    assert publish_preflight("", "", [0u32, 0, 1, 0, 0], 1, 0, 0) == 0
+    assert publish_preflight("", "fixed", [0u32, 5, 5, 5, 5], 1, 0, 2) == 0
+}
+
+test "publish preflight limits match both job versions" {
+    let ids = "parametricprovenproven"
+    let fields = [22u32; 45]
+    fields[0] = 0
+    fields[1] = 10
+    fields[2] = 16
+    assert publish_preflight("1.0.0", ids, fields[..4], 0, 0, 0) == 0
+    assert publish_preflight("1.3.6", ids, fields[..5], 1, 1, 1) == 2
+    assert publish_preflight("1.3.6", ids, fields[..44], 8, 1, 1) == 1
+    assert publish_preflight("1.3.6", ids, fields, 8, 1, 0) == 0
+    assert publish_preflight("1.3.6", ids, fields, 9, 0, 1) == 0
+    assert publish_preflight("1.3.6", "fixeDprovenproven", [0u32, 5, 11, 17, 17, 17], 1, 0, 0) == 0
+    assert publish_preflight("1.0.0", "fixedprovenproven", [0u32, 5, 11, 17, 17, 17, 17], 2, 0, 0) == 0
+}
+
+test "publish opaque acknowledgement only removes alpha warnings" {
+    let warnings = [1u8, 3, 2, 0, 3, 0]
+    assert piece_materials(mut warnings, 0, 0, 0) == 3
+    assert std.slice.eq(warnings, [0u8, 1, 0, 1, 1, 1])
+    warnings = [1u8, 3, 2, 0, 3, 0]
+    assert piece_materials(mut warnings, 1, 0, 0) == 3
+    assert std.slice.eq(warnings, [0u8, 0, 0, 1, 0, 1])
+    let alpha = [3u8, 2, 1]
+    assert piece_materials(mut alpha, 1, 1, 1) == 2
+    let clean = [1u8, 2]
+    assert piece_materials(mut clean, 0, 1, 1) == 1
+    let unit = [1u8]
+    assert piece_materials(mut unit, 1, 0, 1) == 4
+    let notice = [2u8]
+    assert piece_materials(mut notice, 1, 1, 0) == 4
+}
+
+test "publish one ordered material decision for every piece, including empty rows" {
+    let slots = [empty_label()]
+    let rows = [1u8, 1, 1, 3, 0, 0, 0, 3, 1, 0]
+    assert publish_materials(mut rows, [1, 4, 5, 8, 10], 1, 1, "", [0], mut slots[..0]) == 6
+    // Decisions 1, 2, 4, 3, 3 interleaved with masks 0, 0, 1, 0, 1.
+    assert std.slice.eq(rows, [1u8, 2, 0, 0, 4, 3, 1, 0, 3, 1])
+    let original = [1u8, 1, 3, 0, 1, 3, 0]
+    let bad = original
+    assert publish_materials(mut bad, [5, 4], 0, 1, "", [0], mut slots[..0]) == 0
+    bad = original
+    assert publish_materials(mut bad, [1, 8], 0, 1, "", [0], mut slots[..0]) == 0
+    bad = original
+    assert publish_materials(mut bad, [0, 7], 0, 1, "", [0], mut slots[..0]) == 0
+    bad = original
+    assert publish_materials(mut bad, [4, 6], 0, 1, "", [0], mut slots[..0]) == 0
+    bad = original
+    bad[4] = 2
+    assert publish_materials(mut bad, [4, 7], 0, 1, "", [0], mut slots[..0]) == 0
+    bad = original
+    bad[6] = 4
+    assert publish_materials(mut bad, [4, 7], 0, 1, "", [0], mut slots[..0]) == 0
+    assert publish_materials(mut bad[..0], [], 1, 0, "", [0], mut slots[..0]) == 1
+}
+
+test "material review cannot approve a malformed row after an earlier failure" {
+    let bad = [0u8, 3, 0, 4]
+    let slots = [empty_label()]
+    assert publish_materials(mut bad, [2, 4], 0, 1, "", [0], mut slots[..0]) == 0
+    let row = [1u8]
+    assert publish_materials(mut row, [1], 2, 1, "", [0], mut slots[..0]) == 0
+    assert publish_materials(mut row, [1], 0, 2, "", [0], mut slots[..0]) == 0
+    assert publish_materials(mut row, [1], 0, 1, "x", [0, 2], mut slots[..0]) == 0
+}
+
+test "publish layer errors keep input order and check edits before source state" {
+    let source = PublishSource { profile: 1, captured: 1, clip: 1, fit: 1, linked: 1, weighted: 1, layout: 1 }
+    source.name = 1
+    source.visible = 1
+    source.active = 1
+    source.ready = 1
+    let pairs = [source; 6]
+    pairs[1].visible = 0
+    pairs[2].name = 0
+    pairs[3].active = 0
+    pairs[4].ready = 0
+    for i in 2..6u64 {
+        pairs[i].captured = 0
+        if i < 4 { pairs[i].active = 0 }
+        if i < 5 { pairs[i].ready = 0 }
+    }
+    let out = [0u8; 64]
+    let hashes = "ABC"
+    let offsets = [0u32, 1, 2, 3]
+    assert publish_sizes(2, 3, 4, 0.0, "ABA", pairs, offsets, 1, mut out) == 2
+    assert publish_sizes(2, 3, 4, 0.0, hashes, pairs, offsets, 1, mut out) == 3
+    assert publish_sizes(2, 6, 6, 0.0, hashes, pairs, offsets, 1, mut out) == 5
+    assert out[0] == 5
+    pairs[5].ready = 2
+    assert publish_sizes(2, 6, 6, 0.0, hashes, pairs, offsets, 1, mut out) == 0
+    pairs[5].ready = 1
+    let phases = [5u8, 6, 6, 3]
+    let reasons = ["Match the layer order, names and combined outfit selection at",
+        "Complete the active edit.", "Complete the size edit.", "Native output disabled for test data"]
+    for i in 2..6u64 {
+        assert publish_sizes(2, 6, 6, 0.0, hashes, pairs, offsets, 0, mut out) == 4 + i
+        assert out[0] == phases[i-2] && std.bytes.eq(out[1..1+reasons[i-2].len()], reasons[i-2])
+        pairs[i] = source
+    }
+    assert publish_sizes(2, 2, 2, 0.0, hashes, pairs[..2], offsets, 0, mut out) == 1
+    assert publish_sizes(2, 5, 5, 0.0, hashes, pairs, offsets, 0, mut out) == 0
+    assert publish_sizes(2, 6, 6, 0.0, hashes, pairs, offsets, 0, mut out[..5]) == 0
+    pairs[0].visible = 2
+    assert publish_sizes(2, 6, 6, 0.0, hashes, pairs, offsets, 1, mut out) == 0
+}
+
+test "publish profiles distinguish missing, empty, repeated and malformed hashes" {
+    let out = [0u8;64]
+    assert publish_sizes(2, 0, 0, 0.0, "", [], [0], 0, mut out) == 2
+    assert publish_sizes(2, 0, 0, 0.0, "", [], [0,0], 0, mut out) == 1
+    assert publish_sizes(2, 0, 0, 0.0, "", [], [0,0,0], 0, mut out) == 2
+    assert publish_sizes(2, 0, 0, 0.0, "aAbcdefg", [], [0,1,2,3,4,5,6,7,8], 0, mut out) == 1
+    assert publish_sizes(2, 0, 0, 0.0, "aAbcdefa", [], [0,1,2,3,4,5,6,7,8], 0, mut out) == 2
+    assert publish_sizes(2, 0, 0, 0.0, "abcdefghi", [], [0,1,2,3,4,5,6,7,8,9], 0, mut out) == 0
+    assert publish_sizes(2, 0, 0, 0.0, "", [], [0,1,0], 0, mut out) == 0
+    assert publish_sizes(2, 0, 0, 0.0, "", [], [0,0], 2, mut out) == 0
+    assert publish_sizes(1, 0, 0, 0.0, "", [], [0], 0, mut out) == 0
+}
+
+test "publish collection selects an exact slot before checking size admission" {
+    let labels = [empty_label(); 6]
+    let offsets = [0u32, 4, 8, 9, 14, 18, 18, 19, 20, 21, 29]
+    let text = "CoatcoatXstageCoatabccombined"
+    let flags = [0u64; 3]
+    let plan = PublishedItems {}
+    let both = [0u64, 0, 2, 1, 0, 2]
+    let last = [0u64, 2, 0, 1, 0, 2]
+    assert wardrobe_items(text[..21], offsets[..10], mut flags, both, 7, mut labels, mut plan) == 1
+    assert std.bytes.eq(labels[4].bytes[..labels[4].count.to_u64()], "Coat_3")
+    flags = [1, 0, 0]
+    assert wardrobe_items(text, offsets, mut flags, both, 8, mut labels, mut plan) == 3
+    flags = [1, 0, 1]
+    assert wardrobe_items(text, offsets, mut flags, both, 8, mut labels, mut plan) == 4
+    flags = [1, 0, 1]
+    assert wardrobe_items(text, offsets, mut flags, both, 7, mut labels, mut plan) == 8
+    flags = [1, 0, 1]
+    assert wardrobe_items(text, offsets, mut flags, last, 0, mut labels, mut plan) == 9
+    assert plan.combined == 1 && plan.temporary == 0
+    flags = [1, 1, 1]
+    assert wardrobe_items(text, offsets, mut flags, [], 0, mut labels, mut plan) == 10
+    assert std.bytes.eq(labels[5].bytes[..labels[5].count.to_u64()], "Outfit")
+    assert plan.temporary == 3 && std.slice.eq(flags, [0u64, 1, 2])
+    flags = [1, 1, 2]
+    assert wardrobe_items(text, offsets, mut flags, both, 0, mut labels, mut plan) == 0
+    flags = [1, 1, 0]
+    assert wardrobe_items(text, offsets, mut flags, [0, 0, 0, 0, 0, 0], 0, mut labels, mut plan) == 0
+    flags = [1, 1, 0]
+    assert wardrobe_items(text, offsets, mut flags, [18446744073709551615, 0, 1], 0, mut labels, mut plan) == 0
+    flags = [1, 1, 0]
+    assert wardrobe_items(text, offsets, mut flags, both[..4], 0, mut labels, mut plan) == 0
+    assert wardrobe_items(text, offsets, mut flags, both, 0, mut labels[..1], mut plan) == 0
+    offsets[10] = 33
+    assert wardrobe_items("CoatcoatXstageCoatabcoutfit:stage", offsets, mut flags, both, 0, mut labels, mut plan) == 8
+    assert wardrobe_items("CoatcoatXstageCoatabcoutfit:Stage", offsets, mut flags, both, 8, mut labels, mut plan) == 2
+    offsets[10] = 22
+    assert wardrobe_items(text[..22], offsets, mut flags, both, 0, mut labels, mut plan) == 7
+    offsets[5] = 28
+    assert wardrobe_items(text[..22], offsets, mut flags, both, 0, mut labels, mut plan) == 0
+}
+
+test "publish collection distinguishes no selection from an empty key" {
+    let labels = [empty_label(); 1]
+    let plan = PublishedItems {}
+    let flags: [u64; 0] = []
+    assert wardrobe_items("", [0, 0], mut flags, [], 0, mut labels, mut plan) == 1
+    assert wardrobe_items("", [0, 0], mut flags, [], 1, mut labels, mut plan) == 4
+    assert wardrobe_items("", [0, 0, 0], mut flags, [], 1, mut labels, mut plan) == 2
+    assert wardrobe_items("", [0], mut flags, [], 0, mut labels, mut plan) == 0
+}
+
+test "publish captures precede outfit admission and only new combinations yield layer IDs" {
+    let labels = [empty_label(); 6]
+    let flags = [0u64, 1, 1]
+    let rows = [0u64; 2]
+    let plan = PublishedItems { selected: 1, sizes: 7, second: 1 }
+    let text = "ABCaabcombinedbMH_MH_4a/Game/A/Game/AssDripLab/Profiles/Aba"
+    let fields = [0u32, 1, 2, 3, 3, 4, 5, 6, 14, 15, 22, 23, 30, 57, 58, 58, 58, 59]
+    let wrong = "ABCaabcombinedbMH_MH_4a/Game/A/Game/AssDripLab/Profiles/Abb"
+    assert publish_collection(wrong, fields, mut flags, [], mut rows, mut labels, mut plan) == 4
+    assert plan.slot == 0 && plan.temporary == 0 && labels[4].count == 0 && flags[1] == 1
+    assert publish_collection(text, fields, mut flags, [], mut rows, mut labels, mut plan) == 2
+    assert plan.slot == 8 && plan.temporary == 2 && plan.combined == 1 && plan.characters == 3
+    assert std.slice.eq(rows, [1u64, 0]) && std.slice.eq(flags[..2], [1u64, 2])
+    assert std.bytes.eq(labels[4].bytes[..labels[4].count.to_u64()], "MH_4")
+    assert std.bytes.eq(labels[5].bytes[..labels[5].count.to_u64()], "A")
+    flags = [0, 0, 0]
+    plan.second = 0
+    plan.sizes = 8
+    assert publish_collection(text, fields, mut flags, [], mut rows, mut labels, mut plan) == 2
+    assert plan.slot == 3 && plan.temporary == 0 && plan.characters == 2
+    assert publish_collection(text, fields, mut flags, [], mut rows, mut labels[..2], mut plan) == 0
+    assert publish_collection(text, fields[..10], mut flags, [], mut rows, mut labels, mut plan) == 0
+    plan.catalogue = 1
+    assert publish_collection(text[..58], fields[..17], mut flags, [], mut rows, mut labels[..5], mut plan) == 0
+    let all = [0u64; 3]
+    assert publish_collection(text[..58], fields[..17], mut flags, [], mut all, mut labels[..5], mut plan) == 2
+    assert plan.slot == 0 && plan.characters == 0 && std.slice.eq(all[..2], [1u64, 0])
+    fields[8] = 60
+    assert publish_collection(text, fields, mut flags, [], mut all, mut labels[..5], mut plan) == 0
+    fields[8] = 14
+    fields[9] = 90
+    assert publish_collection(text, fields, mut flags, [], mut all, mut labels[..5], mut plan) == 0
+}
+
+test "publish wearers keep import order and report the first selection error" {
+    let text = "a/Game/A/Game/AssDripLab/Profiles/Ab/Game/MH_MH_4/Game/AssDripLab/Profiles/Bc/Game/c-abab"
+    let offsets = [0u32, 1, 8, 35, 36, 49, 76, 77, 84, 85, 86, 86, 86, 87, 88, 89]
+    let out = [0u64; 5]
+    let labels = [empty_label(); 3]
+    assert publish_wearers("c", text[..86], offsets[..13], 0, 1, mut out, mut labels[..0]) == 3
+    assert std.slice.eq(out[..3], [2u64, 0, 1])
+    assert publish_wearers("c", text, offsets, 0, 1, mut out[..4], mut labels[..0]) == 0
+    // Even the incomplete second capture of a makes the selected a ambiguous.
+    assert publish_wearers("c", text, offsets, 0, 0, mut out[..4], mut labels) == 5
+    assert publish_wearers("a", text, offsets, 0, 0, mut out[..4], mut labels) == 6
+    assert std.bytes.eq(labels[0].bytes[..labels[0].count.to_u64()], "Character4")
+    assert publish_wearers("b", text, offsets, 0, 0, mut out[..4], mut labels) == 6
+    assert publish_wearers("c", text, offsets, 0, 0, mut out, mut labels) == 0
+    assert publish_wearers("c", text, offsets, 0, 0, mut out[..4], mut labels[..2]) == 0
+    assert publish_wearers("c", text, offsets, 0, 1, mut out[..4], mut labels) == 0
+    assert publish_wearers("c", text, offsets, 0, 2, mut out[..4], mut labels) == 0
+    assert publish_wearers("c", text[..1], offsets, 0, 0, mut out[..4], mut labels) == 0
+    offsets[2] = 1000000
+    assert publish_wearers("c", text, offsets, 0, 0, mut out[..4], mut labels) == 0
+}
+
+test "active capture matches exactly once even without additional wearers" {
+    let labels: [AssetLabel; 0] = []
+    let out = [77u64]
+    let offsets = [0u32, 1, 1, 1, 2, 2, 2, 3, 3, 3, 3, 3, 3]
+    assert publish_wearers("a", "aAa", offsets, 0, 0, mut out, mut labels) == 2
+    assert publish_wearers("A", "aAa", offsets, 0, 0, mut out, mut labels) == 1
+    assert out[0] == 1
+    assert publish_wearers("", "aAa", offsets, 0, 0, mut out, mut labels) == 1
+    assert out[0] == 3
+    assert publish_wearers("x", "aAa", offsets, 0, 0, mut out, mut labels) == 2
+    assert publish_wearers("", "", [0], 0, 0, mut out, mut labels) == 2
+    assert publish_wearers("", "", [0], 0, 0, mut out[..0], mut labels) == 0
+}
+
+test "material approval keeps literal and generated slots in one case-insensitive namespace" {
+    let text = "CoatFabric3FABRIC3_fabric3__9BadNameName"
+    let offsets = [0u32, 4, 11, 19, 28, 32, 36, 40]
+    let slots = [empty_label(); 6]
+    let row = [1u8, 3]
+    assert publish_materials(mut row, [2], 1, 1, text, offsets, mut slots) == 1
+    assert row[0] == 2 && row[1] == 0
+    let expected = ["Fabric3", "FABRIC3_", "fabric3__", "Fabric3___", "Name", "Fabric5"]
+    for i in 0..slots.len() {
+        assert std.bytes.eq(slots[i].bytes[..slots[i].count.to_u64()], expected[i])
+    }
+    row[0] = 1
+    row[1] = 3
+    assert publish_materials(mut row, [2], 0, 1, "9", [0,1], mut slots[..0]) == 4
+    assert row[0] == 3 && row[1] == 1
+    row[0] = 1
+    row[1] = 2
+    assert publish_materials(mut row, [2], 0, 1, "9", [0,1], mut slots[..0]) == 3
+    assert publish_materials(mut row, [2], 0, 1, text, offsets, mut slots[..5]) == 0
+}
+
+test "material approval preserves the full forty byte slot and bounds malformed rows" {
+    let name = "Aa12345678901234567890123456789012345678"
+    let row = [1u8, 1]
+    let slots = [empty_label(); 33]
+    let offsets = [40u32; 35]
+    offsets[0] = 0
+    assert publish_materials(mut row, [2], 1, 1, name, offsets, mut slots) == 0
+    assert publish_materials(mut row, [2], 1, 1, name, offsets[..34], mut slots[..32]) == 1
+    assert std.bytes.eq(slots[31].bytes[..slots[31].count.to_u64()], "Fabric31")
+    let label = material_slot(name, [])
+    assert label.count == 40 && std.bytes.eq(label.bytes[..40], name)
+    let unicode = material_slot("Ž", [])
+    assert std.bytes.eq(unicode.bytes[..unicode.count.to_u64()], "Fabric0")
+}
+
+test "editor evidence distinguishes incomplete bundles from invalid versions" {
+    let ok = [1u8; 4]
+    assert unreal_build(1, "5.9.0", ok, 61469031) == 1
+    assert unreal_build(1, "5.9.7", [1,1,1,0], 1) == 2
+    assert unreal_build(1, "5.10.0", [1,1,1,0], 1) == 0
+    assert unreal_build(1, "5.9.0", ok, 0) == 0
+    for at in 0..3u64 {
+        let missing = ok
+        missing[at] = 0
+        assert unreal_build(1, "5.9.0", missing, 1) == 0
+    }
+    assert unreal_build(1, "5.9.0", [1,1,1,2], 1) == 0
+    assert unreal_build(2, "1.3.6", [1u8; 5], 0) == 1
+    assert unreal_build(2, "1.3.5", [1u8; 5], 0) == 0
+    for at in 0..5u64 {
+        let missing = [1u8; 5]
+        missing[at] = 0
+        assert unreal_build(2, "1.3.6", missing, 0) == 0
+    }
+    assert unreal_build(0, "1.3.6", [1u8; 7], 8) == 1
+    assert unreal_build(0, "1.1.1", [1u8; 7], 8) == 6
+    assert unreal_build(0, "1.3.6", [1u8; 6], 1) == 0
+    assert unreal_build(4, "1.3.6", [1u8; 5], 0) == 0
+}
+
+test "prior complete plugin file sets require their original engine and changelist" {
+    let old = "773abc467c435ca664748974608de1f713b29059d852f191a9a7e3e31d989430"
+    assert unreal_build(3, "5.9.0", old, 61469031) == 1
+    assert unreal_build(3, "5.9.1", old, 61469031) == 0
+    assert unreal_build(3, "5.9.0", old, 61469032) == 0
+    assert unreal_build(3, "5.9.0", [0u8; 64], 61469031) == 0
+}
+
+test "one build check distinguishes pending coverage, release proof and live preview" {
+    let labels = "parametricmissingavailableaaba"
+    let fields = [0u32, 10, 17, 26, 27, 28, 29, 30]
+    let detail = [0u8; 128]
+    assert check_unreal_build(4, "1.3.6", [1,1,1,1,1,1], 2, labels, fields, mut detail) == 1
+    assert check_unreal_build(4, "1.3.6", [1,0,1,1,1,1], 2, labels, fields, mut detail) == 2
+    assert std.bytes.eq(detail[1..14], "parametric_wi") && detail[14] == 0 && detail[0] == 0
+    assert check_unreal_build(4, "1.0.0", [1,0,1,1,1,1], 3, labels, fields, mut detail) == 4
+    assert std.bytes.eq(detail[1..23], "Each size needs a clip")
+    assert check_unreal_build(4, "1.3.6", [0,1,1,1,1,1], 0, "", [], mut detail) == 6
+    let proof = [1u8; 6]
+    for i in 2..6u64 {
+        proof[i] = 0
+        assert check_unreal_build(4, "1.3.6", proof, 0, "", [], mut detail) == 5
+        assert detail[0] == 0 && std.bytes.eq(detail[1..6], "Probe") && detail[6] == 0
+        proof[i] = 1
+    }
+    let caps = "provenavailableprovenavailableproven"
+    let ends = [0u32,6,15,21,30,36]
+    assert check_unreal_build(0, "1.3.6", [1,1], 2, caps, ends, mut detail) == 1
+    assert detail[0] == 1 && detail[1] == 0
+    assert check_unreal_build(0, "1.0.0", [0,1], 2, caps, ends, mut detail) == 2
+    assert detail[0] == 1 && std.bytes.eq(detail[1..15], "Use a matching")
+    assert check_unreal_build(0, "1.0.0", [1,1], 2, caps, ends, mut detail) == 3
+    assert detail[0] == 0 && std.bytes.eq(detail[1..13], "Fabric needs")
+    assert check_unreal_build(0, "1.3.6", [1,1], 2, "provenavailableprovenavailableproven!", [0u32,6,15,21,30,37], mut detail) == 2
+    assert detail[0] == 0 && std.bytes.eq(detail[1..18], "The paired editor")
+    assert check_unreal_build(0, "1.3.6", [1,1], 2, "available!availableprovenavailableproven", [0u32,10,19,25,34,40], mut detail) == 2
+}
+
+test "build admission rejects mixed evidence and truncated diagnostic storage" {
+    let detail = [0u8; 128]
+    assert check_unreal_build(2, "1.3.6", [1u8; 5], 0, "", [], mut detail[..0]) == 1
+    assert check_unreal_build(2, "1.3.6", [1u8; 5], 0, "", [0], mut detail[..0]) == 0
+    assert check_unreal_build(0, "", [1,1], 1, "", [0,0,0,0,0,0], mut detail[..3]) == 0
+    assert check_unreal_build(0, "", [1,1], 1, "", [0,0,0,0,0,1], mut detail) == 0
+    assert check_unreal_build(0, "", [1,2], 1, "", [0,0,0,0,0,0], mut detail) == 0
+    assert check_unreal_build(4, "", [1,2], 1, "", [], mut detail) == 0
+    assert check_unreal_build(4, "", [0u8; 7], 1, "", [], mut detail) == 0
+    assert check_unreal_build(0, "", [0u8; 6], 1, "", [0,0,0,0,0,0], mut detail) == 0
+    assert check_unreal_build(4, "", [1,2,1,1,1,1], 1, "", [], mut detail) == 0
+    assert check_unreal_build(4, "", [1,0,1,1,1,1], 1, "", [], mut detail[..127]) == 0
+    assert check_unreal_build(4, "", [0,0], 1, "", [], mut detail[..0]) == 0
+    assert check_unreal_build(5, "", [0,0], 1, "", [], mut detail) == 0
+}
+
+test "publication classifies original warning text and preserves its first diagnostic" {
+    let slots = [empty_label()]
+    let text = [0u8; 256]
+    let input = "ANo UVBNo tangent"
+    let _ = std.slice.copy_bytes(mut text[..input.len()], input)
+    let flags = [2u8, 3]
+    let expected = "A · Resolve material or geometry warnings before staging. No UV"
+    let fields = [0u32, 1, 6, 7, 17]
+    assert review_publication(mut flags, [2, 4], 0, 0, mut text, fields, mut slots[..0]) == expected.len()
+    assert std.bytes.eq(text[..expected.len()], expected)
+    assert flags == [2u8, 3]
+    let _ = std.slice.copy_bytes(mut text[..input.len()], input)
+    assert review_publication(mut flags, [2, 4], 0, 0, mut text[..input.len()], fields, mut slots[..0]) == 0
+    assert std.bytes.eq(text[..input.len()], input)
+    assert review_publication(mut flags, [2, 2], 0, 0, mut text, fields, mut slots[..0]) == 0
+    assert review_publication(mut flags, [2, 4], 0, 0, mut text, [0, 1, 6, 7, 5], mut slots[..0]) == 0
+    assert review_publication(mut flags, [2, 4], 0, 0, mut text, [0, 1, 6], mut slots[..0]) == 0
+}
+
+test "opaque conversion is ordered and only exact importer notices qualify" {
+    let slots = [empty_label()]
+    let alpha = "The preview treats transparent materials as opaque."
+    let copy = "Working copy. Check fine details, seams and textures before fitting."
+    let text = [0u8; 256]
+    let _ = std.slice.copy_bytes(mut text[..alpha.len()], alpha)
+    let flags = [1u8, 3]
+    let fields = [0u32, 0, alpha.len().to_u32(), alpha.len().to_u32()]
+    assert review_publication(mut flags, [2, 3], 1, 1, mut text, fields, mut slots[..0]) == 1
+    assert flags == [6u8, 5]
+    assert warning_class(alpha) == 3 && warning_class(copy) == 2
+    assert warning_class(text[..alpha.len() + 1]) == 0
+    assert warning_class("OBJ has no units · choose a scale") == 1
+    assert warning_class("OBJ has no unit") == 0
+}
+
+test "publication accepts only complete slot tables and disjoint approval flags" {
+    let name = "Aa12345678901234567890123456789012345678"
+    let text = [0u8; 160]
+    let _ = std.slice.copy_bytes(mut text[..40], name)
+    // Slug, 32 empty material names and the unnamed garment title.
+    let offsets = [40u32; 36]
+    offsets[0] = 0
+    let flags = [1u8]
+    let slots = [empty_label(); 33]
+    assert review_publication(mut flags, [1], 0, 1, mut text, offsets, mut slots) == 0
+    assert review_publication(mut flags, [1], 0, 1, mut text, offsets[..35], mut slots[..31]) == 0
+    assert flags[0] == 1 && slots[0].count == 0
+    assert review_publication(mut flags, [1], 0, 1, mut text, offsets[..35], mut slots[..32]) == 1
+    assert flags[0] == 5 && std.bytes.eq(slots[31].bytes[..slots[31].count.to_u64()], "Fabric31")
+    // A previous response is not a valid subsequent request.
+    assert review_publication(mut flags, [1], 0, 1, mut text, offsets[..35], mut slots[..32]) == 0
+}
+
+test "publication checks all warnings before an invalid UTF-8 slug prefix" {
+    let slots = [empty_label()]
+    let flags = [1u8]
+    let text = [0u8; 160]
+    let slug: [u8] = "Aa12345678901234567890123456789012345678🌐"
+    let _ = std.slice.copy_bytes(mut text[..41], slug[..41])
+    let warning = "No UV"
+    let _ = std.slice.copy_bytes(mut text[41..46], warning)
+    let blocked = "Resolve material or geometry warnings before staging. No UV"
+    assert review_publication(mut flags, [2], 0, 1, mut text, [0,41,41,46], mut slots[..0]) == blocked.len()
+    assert std.bytes.eq(text[..blocked.len()], blocked)
+    let _ = std.slice.copy_bytes(mut text[..41], slug[..41])
+    let invalid = "Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores"
+    assert review_publication(mut flags, [1], 0, 1, mut text, [0,41,41], mut slots[..0]) == invalid.len()
+    assert std.bytes.eq(text[..invalid.len()], invalid) && flags[0] == 1
+}
+
+test "paired size sources preserve the order of topology layout and sibling checks" {
+    let source = PublishSource { profile: 1, captured: 1, clip: 1, fit: 1, linked: 1, weighted: 1, layout: 1 }
+    let rows = [source; 8]
+    let out = [0u8; 64]
+    for i in 2..8u64 {
+        for j in 0..i - 1 {
+            for bit in 1..4u64 {
+                rows[i].prior[j] = bit.to_u8()
+                assert publish_sizes(1, 7, 0, 0.0, "", rows, [], 0, mut out) == 4 + i
+                assert out[0] == 4 && std.bytes.eq(out[1..1+duplicate_size().len()], duplicate_size())
+            }
+            rows[i] = source
+        }
+    }
+    rows[2].prior[0] = 4
+    assert publish_sizes(1, 7, 0, 0.0, "", rows, [], 0, mut out) == 0
+    rows[2].prior[0] = 1
+    rows[2].layout = 0
+    assert publish_sizes(1, 7, 0, 0.0, "", rows, [], 0, mut out) == 6
+    let detail = "Unsupported body capture layout"
+    assert out[0] == 4 && std.bytes.eq(out[1..1+detail.len()], detail)
+    rows[1].clip = 0
+    assert publish_sizes(1, 7, 0, 0.0, "", rows, [], 0, mut out) == 5 && out[0] == 2
+    rows[1].prior[0] = 1
+    assert publish_sizes(1, 7, 0, 0.0, "", rows, [], 0, mut out) == 0
+}

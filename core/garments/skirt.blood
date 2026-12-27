@@ -1,0 +1,172 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct SkirtBand {
+    pub low: DressAxis
+    pub high: DressAxis
+    pub count: u64
+    pub written: u64
+    pub sectors: u64
+}
+
+priv fn skirt_sector(index: f64) -> u64 {
+    1u64 << ((index.floor() + 16.0).to_u64() % 16)
+}
+
+priv fn skirt_coverage(mask: u64) -> u64 {
+    let count = 0u64
+    for bit in 0..16u64 {
+        if mask & (1u64 << bit) != 0 { count += 1 }
+    }
+    count
+}
+
+// Measure ten transverse slices, then write normalized radial distances
+// into the caller's single scratch array in the order of the input points.
+priv fn skirt_channel(
+    points: [Position], lo: Position, hi: Position, axis: u32, pass: u32,
+    mut bands: [SkirtBand], mut distances: [f64],
+) -> u32 needs { DressMath } {
+    if axis < 1 || axis > 2 || pass > 1 || bands.len() != 10 || !finite3(lo) || !finite3(hi) {
+        return 0
+    }
+    let size = sub3(hi, lo)
+    if size.x.min(size.y).min(size.z) < 1e-10 || distances.len() < 160 { return 2 }
+    let starts = [0u64; 10]
+    if pass != 0 {
+        let start = 0u64
+        for i in 0..10u64 {
+            starts[i] = start
+            if bands[i].count > distances.len() - start { return 0 }
+            start += bands[i].count
+        }
+        if start != distances.len() { return 0 }
+    }
+    for p in points {
+        let d = sub3(p, lo)
+        let q = point3(d.x / size.x, d.y / size.y, d.z / size.z)
+        if !finite3(q) { return 0 }
+        let i = (component3(q, axis) * 10.0).clamp(0.0, 9.0).to_u64()
+        let x = q.x
+        let z = component3(q, 3 - axis)
+        let b = bands[i]
+        if pass == 0 {
+            if b.count >= distances.len() { return 0 }
+            bands[i].count += 1
+            if b.count == 0 {
+                bands[i].low = dress_axis(x, z)
+                bands[i].high = dress_axis(x, z)
+            } else {
+                bands[i].low = dress_axis(b.low.x.min(x), b.low.z.min(z))
+                bands[i].high = dress_axis(b.high.x.max(x), b.high.z.max(z))
+            }
+        } else {
+            if b.written >= b.count { return 0 }
+            bands[i].written += 1
+            let rx = (b.high.x - b.low.x) * 0.5
+            let rz = (b.high.z - b.low.z) * 0.5
+            if b.count < 8 || rx.min(rz) < 0.01 { continue }
+            let u = (x - (b.high.x + b.low.x) * 0.5) / rx
+            let v = (z - (b.high.z + b.low.z) * 0.5) / rz
+            let angle = DressMath.atan2(v, u)
+            bands[i].sectors |= skirt_sector(angle * (16.0 / DRESS_TAU))
+            distances[starts[i] + b.written] = u * u + v * v
+        }
+    }
+    1
+}
+
+priv fn skirt_score(bands: [SkirtBand], mut distances: [f64]) -> Option<(f64, f64)> {
+    if bands.len() != 10 { return .None }
+    let radii = [0.0f64; 10]
+    let start = 0u64
+    let score = 0.0f64
+    for i in 0..10u64 {
+        let b = bands[i]
+        if b.written != b.count || b.count > distances.len() - start { return .None }
+        let end = start + b.count
+        let rx = (b.high.x - b.low.x) * 0.5
+        let rz = (b.high.z - b.low.z) * 0.5
+        if b.count >= 8 && rx.min(rz) >= 0.01 {
+            radii[i] = (rx * rz).sqrt()
+            // Squared radii are nonnegative, so in-place selection preserves
+            // the total order including zero. The next axis replaces the page.
+            let inner = ratio_at(mut distances[start..end], b.count / 20)
+            score += skirt_coverage(b.sectors).to_f64() / 160.0 * inner.sqrt().min(1.0)
+        }
+        start = end
+    }
+    if start != distances.len() || !score.is_finite() { return .None }
+    let taper = if radii[0].min(radii[9]) > 0.1 {
+        (radii[0] + radii[1] - radii[8] - radii[9]) * 0.5
+    } else { 0.0 }
+    .Some((score, taper))
+}
+
+priv fn skirt_raised(mid: Position, size: Position, axis: u32) -> bool {
+    let depth = 3 - axis
+    let h = component3(mid, axis).abs()
+    h > size.x.max(size.y).max(size.z) * 0.4 && mid.x.abs() < size.x * 0.2 &&
+        component3(mid, depth).abs() < component3(size, depth) * 0.2 &&
+        h >= component3(size, axis) * 0.47
+}
+
+// A retained world origin outranks taper for a raised, asymmetric sash.
+priv fn skirt_axis(
+    lo: Position, hi: Position, a: f64, ay: f64, b: f64, bz: f64, mut axis: PatternBasis,
+) -> u32 {
+    let mid = scale3(add3(hi, lo), 0.5)
+    let size = sub3(hi, lo)
+    let raised = skirt_raised(mid, size, 1) && a > 0.4
+    let sideways = !raised && skirt_raised(mid, size, 2)
+    if sideways && (b < 0.30 || b + 0.1 < a) { return 2 }
+    if !raised && !sideways && (a.max(b) < 0.42 || (a - b).abs() < 0.10) { return 2 }
+    let use_z = !raised && (sideways || b >= a)
+    let flip = if raised { mid.y < 0.0 } else if sideways { mid.z < 0.0 }
+        else { (if use_z { bz } else { ay }) < -0.035 }
+    let x = point3(1.0, 0.0, 0.0)
+    let up = point3(0.0, 1.0, 0.0)
+    let front = point3(0.0, 0.0, 1.0)
+    axis = if use_z { PatternBasis { x, y: scale3(front, -1.0), z: up } }
+        else { PatternBasis { x, y: up, z: front } }
+    if flip {
+        let turn = PatternBasis { x, y: point3(0.0, -1.0, 0.0), z: point3(0.0, 0.0, -1.0) }
+        axis = PatternBasis {
+            x: pattern_rotate(turn, axis.x), y: pattern_rotate(turn, axis.y), z: pattern_rotate(turn, axis.z),
+        }
+    }
+    1
+}
+
+// For each axis, visit exactly one page of either extents or distances.
+// Save only the Y score before reusing both scratch tables for Z. The
+// last page yields before the final choice, including for a short page.
+priv fn skirt_upright(
+    lo: Position, hi: Position, points: [Position], mut scan: FrameScan,
+    mut distances: [f64], mut axis: PatternBasis,
+) -> u32 needs { DressMath } {
+    let n = points.len()
+    if !finite3(lo) || !finite3(hi) || distances.len() != n || scan.pass > 4 ||
+        scan.next > n || scan.next % 8192 != 0 { return 0 }
+    if n < 160 { return 2 }
+    if scan.next == 0 && (scan.pass == 2 || scan.pass == 4) {
+        let .Some((score, taper)) = skirt_score(scan.bands, mut distances) else { return 0 }
+        if scan.pass == 4 { return skirt_axis(lo, hi, scan.score, scan.taper, score, taper, mut axis) }
+        scan.score = score
+        scan.taper = taper
+    }
+    if scan.pass == 4 || scan.next == n { return 0 }
+    if scan.next == 0 && scan.pass % 2 == 0 {
+        let zero = dress_axis(0.0, 0.0)
+        scan.bands = [SkirtBand { low: zero, high: zero, count: 0, written: 0, sectors: 0 }; 10]
+    }
+    let end = scan.next + std.num.min(n - scan.next, 8192)
+    let status = skirt_channel(points[scan.next..end], lo, hi, 1 + scan.pass.to_u32() / 2,
+        scan.pass.to_u32() % 2, mut scan.bands, mut distances)
+    if status != 1 { return status }
+    if end == n {
+        scan.next = 0
+        scan.pass += 1
+    } else { scan.next = end }
+    3
+}

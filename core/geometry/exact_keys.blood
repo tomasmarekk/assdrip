@@ -1,0 +1,66 @@
+namespace ad_core
+
+// The caller chooses whether to canonicalize zeros before inserting a key.
+// Entries are stored in first-use order. A zero link means absent, otherwise
+// the link is a one-based index. Reallocation between calls preserves IDs.
+@repr(C) @derive(Copy)
+pub struct ExactSite {
+    pub key: [u64; 3]
+    pub child: [u32; 2]
+}
+
+@derive(Copy)
+priv struct ExactSlot {
+    priv id: u64
+    priv parent: u64
+    priv branch: u64
+}
+
+@inline(always)
+priv fn exact_slot(key: [u64; 3], sites: [ExactSite], buckets: [u32]) -> Option<ExactSlot> {
+    let n = sites.len()
+    if n > 0xffffffff || buckets.len() == 0 || (buckets.len() & (buckets.len() - 1)) != 0 {
+        return .None
+    }
+    let branch = seam_bucket(key, 0) & (buckets.len() - 1)
+    let parent = n
+    let entry = buckets[branch]
+    // Even in one bucket a miss requires at most 192 descents. Children
+    // must be newer than their parent, so corrupted cycles are rejected.
+    for depth in 0..193u64 {
+        if entry == 0 { return .Some(ExactSlot { id: n, parent, branch }) }
+        let id = entry.to_u64() - 1
+        if id >= n || (parent != n && id <= parent) { return .None }
+        if sites[id].key == key { return .Some(ExactSlot { id, parent, branch }) }
+        if depth == 192 { return .None }
+        branch = (key[depth % 3] >> (depth / 3)) & 1
+        parent = id
+        entry = sites[id].child[branch]
+    }
+    .None
+}
+
+// Search a populated prefix. The prefix length denotes a missing key.
+@inline(always)
+priv fn exact_lookup(key: [u64; 3], sites: [ExactSite], buckets: [u32]) -> Option<u64> {
+    let .Some(slot) = exact_slot(key, sites, buckets) else { return .None }
+    .Some(slot.id)
+}
+
+// On insertion the returned ID equals used. Existing keys can still be
+// resolved when the caller's storage is full.
+@inline(always)
+priv fn exact_insert(
+    key: [u64; 3], mut sites: [ExactSite], mut buckets: [u32], used: u64,
+) -> Option<u64> {
+    if used > sites.len() { return .None }
+    let .Some(slot) = exact_slot(key, sites[..used], buckets) else { return .None }
+    if slot.id == used {
+        if used == sites.len() || used == 0xffffffff { return .None }
+        sites[used] = ExactSite { key, child: [0; 2] }
+        let entry = (used + 1).to_u32()
+        if slot.parent == used { buckets[slot.branch] = entry }
+        else { sites[slot.parent].child[slot.branch] = entry }
+    }
+    .Some(slot.id)
+}

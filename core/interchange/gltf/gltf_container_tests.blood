@@ -1,0 +1,137 @@
+namespace ad_core
+
+priv fn test_glb_input() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.with_capacity(36)
+    b.push_str("glTF")
+    b.push_u32_le(2)
+    b.push_u32_le(36)
+    b.push_u32_le(4)
+    b.push_str("JSON{}  ")
+    b.push_u32_le(4)
+    b.push_u32_le(GLB_BIN)
+    b.push_u32_le(0xffffffff)
+    b
+}
+
+test "gltf detects text and borrows distinct JSON and BIN spans" {
+    let b = test_glb_input()
+    let ranges = Vec.filled<u64>(4, 99)
+    assert gltf_container(b, mut ranges) == 1
+    assert ranges[..].eq([20, 24, 32, 36])
+    b.put_u32_le(8, 24)
+    assert gltf_container(b.view_range(0, 24), mut ranges) == 1
+    assert ranges[..].eq([20, 24, 0, 0])
+    b.put_u32_le(24, 0)
+    assert gltf_container(b, mut ranges) == 1
+    assert ranges[..].eq([20, 24, 32, 32])
+    assert gltf_container(b.view_range(20, 24), mut ranges) == 1
+    assert ranges[..].eq([0, 4, 0, 0])
+    assert gltf_container([], mut ranges) == 1
+    assert ranges[..].eq([0, 0, 0, 0])
+}
+
+test "gltf truncations never publish a partial chunk" {
+    let b = test_glb_input()
+    let ranges = Vec.filled<u64>(4, 17)
+    for n in 4..36u64 {
+        b.put_u32_le(8, n.to_u32())
+        if n == 24 { continue }
+        let status = if n < 20 || (n > 24 && n < 32) { 2u32 } else if n < 24 { 7u32 } else { 9u32 }
+        assert gltf_container(b.view_range(0, n), mut ranges) == status
+        assert ranges[..].eq([17, 17, 17, 17])
+    }
+    let short = Vec.filled<u64>(3, 0)
+    assert gltf_container(b, mut short) == 0
+}
+
+test "gltf preserves length, version, kind and extent error precedence" {
+    let b = test_glb_input()
+    let ranges = Vec.filled<u64>(4, 11)
+    b.put_u32_le(4, 1)
+    b.put_u32_le(8, 0)
+    assert gltf_container(b, mut ranges) == 3
+    b.put_u32_le(8, 0xffffffff)
+    assert gltf_container(b, mut ranges) == 3
+    b.put_u32_le(8, 36)
+    assert gltf_container(b, mut ranges) == 4
+    b.put_u32_le(4, 2)
+    b.put_u32_le(12, 0xffffffff)
+    b.put_u32_le(16, 0)
+    assert gltf_container(b, mut ranges) == 6
+    b.put_u32_le(16, GLB_BIN)
+    assert gltf_container(b, mut ranges) == 5
+    b.put_u32_le(16, GLB_JSON)
+    assert gltf_container(b, mut ranges) == 7
+    b.put_u32_le(12, 4)
+    b.put_u32_le(24, 0xffffffff)
+    b.put_u32_le(28, GLB_JSON)
+    assert gltf_container(b, mut ranges) == 8
+    b.put_u32_le(28, 0)
+    assert gltf_container(b, mut ranges) == 6
+    b.put_u32_le(28, GLB_BIN)
+    assert gltf_container(b, mut ranges) == 9
+    assert ranges[..].eq([11, 11, 11, 11])
+}
+
+@tag("vm")
+test "gltf fuzz bounded envelopes publish only disjoint input ranges" (seed: u64, mut t: std.Tape) {
+    let b = test_glb_input()
+    let at = t.pick(9) * 4
+    b.put_u32_le(at, (t.pick_any() & 0xffffffff).to_u32())
+    let n = t.pick(37)
+    let r = Vec.filled<u64>(4, 99)
+    if gltf_container(b.view_range(0, n), mut r) == 1 {
+        assert r[0] <= r[1] && r[1] <= n
+        if r[2] == 0 {
+            assert r[3] == 0
+        } else {
+            assert r[1] + 8 == r[2] && r[2] <= r[3] && r[3] <= n
+        }
+    } else {
+        assert r[..].eq([99, 99, 99, 99])
+    }
+}
+
+test "working copies use the conservative budget and cannot wrap sizes" {
+    let budget = 536870912u64 - 36
+    assert glb_size(budget, 0) == budget + 28
+    assert glb_size(1, budget - 1) == budget + 32
+    assert glb_size(0, budget + 1) == 0
+    assert glb_size(budget, 1) == 0
+    assert glb_size(0xffffffffffffffff, 1) == 0
+    assert glb_size(1, 0xffffffffffffffff) == 0
+}
+
+test "working GLB padding is explicit and the empty binary chunk remains present" {
+    let source = [123u8, 125, 10, 32, 13, 9, 10]
+    let bin = [71u8, 8, 57, 0, 0, 51, 255]
+    let ranges = [0u64; 4]
+    let query: [u8; 0] = []
+    for n in 2..8u64 {
+        for k in 0..8u64 {
+            let size = gltf_write(source[..n], bin[..k], mut query)
+            let json_end = 20 + 4 * ((n + 3) / 4)
+            let at = json_end + 8
+            assert size == at + 4 * ((k + 3) / 4)
+            let bytes = Vec.filled(size, 0xccu8)
+            assert gltf_write(source[..n], bin[..k], mut bytes) == size
+            assert gltf_container(bytes, mut ranges) == 1
+            assert std.slice.eq(ranges, [20, json_end, at, size])
+            assert std.slice.eq(bytes[20..20 + n], source[..n])
+            for i in 20 + n..json_end { assert bytes[i] == 32 }
+            assert std.slice.eq(bytes[at..at + k], bin[..k])
+            for i in at + k..size { assert bytes[i] == 0 }
+        }
+    }
+}
+
+test "working GLB rejects any wrong output size before touching its header" {
+    let bytes = [90u8; 37]
+    assert gltf_write([123, 125], [1], mut bytes[..35]) == 0
+    assert gltf_write([123, 125], [1], mut bytes) == 0
+    assert std.slice.eq(bytes, [90u8; 37])
+    let valid = test_glb_input()
+    assert gltf_write([123, 125], [255u8; 4], mut bytes[..36]) == 36
+    assert std.slice.eq(bytes[..36], valid.view_of())
+    assert bytes[36] == 90
+}

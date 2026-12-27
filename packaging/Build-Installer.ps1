@@ -24,17 +24,27 @@ if ((Get-FileHash $archive).Hash -ne 'BA63DFFC4410EE89193E1CB5A41989991BD77C6106
 }
 [IO.Compression.ZipFile]::ExtractToDirectory($archive, "$out/tools")
 
-# Only remove files we ship. RMDir leaves non-empty directories alone.
+# Verify parent directories before their contents, then uninstall in reverse.
+# RMDir leaves non-empty directories alone. Both lists use the same paths.
+$checkList = Join-Path $out 'check.nsh'
 $removeList = Join-Path $out 'remove.nsh'
-$commands = foreach ($item in (Get-ChildItem -LiteralPath $source -Force -Recurse | Sort-Object FullName -Descending)) {
+$checks = [Collections.Generic.List[string]]::new()
+$checks.Add('!insertmacro CheckPayloadPath "Uninstall.exe" 0')
+$commands = foreach ($item in (Get-ChildItem -LiteralPath $source -Force -Recurse | Sort-Object FullName)) {
     $relative = [IO.Path]::GetRelativePath($source, $item.FullName)
-    if ($relative -notmatch '^[a-zA-Z0-9_.\\-]+$') { throw "Unsupported package path $relative" }
+    if ($relative -notmatch '^[a-zA-Z0-9_.\\-]+$' -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "Unsupported package path $relative"
+    }
+    $kind = if ($item.PSIsContainer) { 16 } else { 0 }
+    $checks.Add(('!insertmacro CheckPayloadPath "{0}" {1}' -f $relative, $kind))
     $op = if ($item.PSIsContainer) { 'RMDir' } else { 'Delete' }
     '{0} "$INSTDIR\{1}"' -f $op, $relative
 }
+[array]::Reverse($commands)
+Set-Content -LiteralPath $checkList -Value $checks
 Set-Content -LiteralPath $removeList -Value $commands
 & "$out/tools/nsis-3.13/Bin/makensis.exe" /V2 /WX "/DVERSION=$version" "/DSOURCE=$source" `
-    "/DOUTPUT=$setup" "/DREMOVE_LIST=$removeList" "/DAPPICON=$root\apps\assdrip\icon.ico" "$PSScriptRoot/AssDrip.nsi" | Out-Host
+    "/DOUTPUT=$setup" "/DREMOVE_LIST=$removeList" "/DCHECK_LIST=$checkList" "/DAPPICON=$root\native\rust\apps\assdrip\icon.ico" "$PSScriptRoot/AssDrip.nsi" | Out-Host
 if ($LASTEXITCODE -or !(Test-Path -LiteralPath $setup)) { throw 'NSIS compilation failed.' }
 if ($SigningCertificate) {
     & "$PSScriptRoot/Sign-Windows.ps1" -Thumbprint $SigningCertificate -Path $setup

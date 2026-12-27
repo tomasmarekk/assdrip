@@ -1,0 +1,129 @@
+namespace ad_core
+
+priv fn anchor(p: Position, target: Position, weight: f64) -> AnchorPair {
+    AnchorPair { garment: p, body: target, weight }
+}
+
+priv fn fit_output() -> [f64; 8] {
+    [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+}
+
+test "weighted anchors recover a proper similarity at varying scales" (seed: u64) {
+    let scale = 0.1 + (seed % 421).to_f64() / 100.0
+    let t = point3(0.13, -0.75, (seed % 43).to_f64() - 21.0)
+    let points = test_points()
+    let pairs = Vec.with_capacity<AnchorPair>(5)
+    for i in 0..5u64 {
+        let p = points[i]
+        let rotated = point3(-p.y, p.x, p.z)
+        pairs.push(anchor(p, add3(t, scale3(rotated, scale)), (i + 1).to_f64()))
+    }
+    let out = fit_output()
+    assert align(pairs, mut out) == ALIGNED
+    assert (out[7] - scale).abs() < 1e-12
+    assert (out[4] - t.x).abs() < 1e-12
+    assert (out[5] - t.y).abs() < 1e-12
+    assert (out[6] - t.z).abs() < 1e-12
+    let q = [out[0], out[1], out[2], out[3]]
+    for p in points {
+        let d = sub3(rotate_anchor(q, p), point3(-p.y, p.x, p.z))
+        assert dot3(d, d) < 1e-22
+    }
+}
+
+test "alignment accepts three coplanar anchors and ignores an inactive outlier" {
+    let o = point3(0.0, 0.0, 0.0)
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let z = point3(0.0, 0.0, 1.0)
+    let pairs = [
+        anchor(o, o, 1.0), anchor(x, scale3(x, -1.0), 1.0),
+        anchor(y, scale3(y, -1.0), 1.0), anchor(z, x, 0.0),
+    ]
+    let out = fit_output()
+    assert align(pairs, mut out) == ALIGNED
+    assert (out[2].abs() - 1.0).abs() < 1e-12
+    assert (out[7] - 1.0).abs() < 1e-12
+}
+
+test "alignment validates every pair before testing active count and geometry" {
+    let o = point3(0.0, 0.0, 0.0)
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let p = anchor(o, o, 1.0)
+    let q = anchor(x, x, 1.0)
+    let out = fit_output()
+    let bad = point3(std.f64.from_bits(0x7ff0000000000000), 0.0, 0.0)
+    assert align([anchor(o, bad, 0.0)], mut out) == INVALID_PAIR
+    assert align([anchor(bad, o, 1.0)], mut out) == INVALID_PAIR
+    assert align([anchor(o, o, bad.x)], mut out) == INVALID_PAIR
+    assert align([anchor(o, o, -1.0)], mut out) == INVALID_PAIR
+    assert align([p, q, anchor(y, y, 0.0)], mut out) == TOO_FEW_PAIRS
+    assert align([p, q, anchor(x, y, 1.0)], mut out) == COLLINEAR
+    assert align([p, q, anchor(y, x, 1.0)], mut out) == COLLINEAR
+    assert align([p, p, p], mut out) == COLLINEAR
+    assert align([p, q, anchor(y, y, 1.0)], mut out[..7]) == INVALID_PAIR
+}
+
+test "alignment rejects equal dominant eigenvalues for a reflection" {
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let z = point3(0.0, 0.0, 1.0)
+    let nx = scale3(x, -1.0)
+    let ny = scale3(y, -1.0)
+    let nz = scale3(z, -1.0)
+    let pairs = [
+        anchor(x, x, 1.0), anchor(nx, nx, 1.0),
+        anchor(y, y, 1.0), anchor(ny, ny, 1.0),
+        anchor(z, nz, 1.0), anchor(nz, z, 1.0),
+    ]
+    let out = fit_output()
+    assert align(pairs, mut out) == AMBIGUOUS
+}
+
+priv fn unresolved_anchor(id: u32) -> SurfaceAnchor {
+    SurfaceAnchor { vertex: id, bary: point3(0.0, 0.0, 0.0) }
+}
+
+test "vertex anchors resolve the earliest corners by requested page and preserve picks" {
+    let pick = SurfaceAnchor { face: 1, bary: point3(0.25, 0.5, 0.25) }
+    let a = unresolved_anchor(255)
+    let b = unresolved_anchor(256)
+    let c = unresolved_anchor(4095)
+    let d = unresolved_anchor(4096)
+    let picks = [a, b, b, c, a, d, d, pick, c, a, pick, a]
+    let faces = [
+        Triangle {a: 256, b: 256, c: 255, slot: 0},
+        Triangle {a: 255, b: 4095, c: 256, slot: 0},
+    ]
+    resolve_anchors(4096, faces, mut picks, 0)
+    assert picks[0].face == 0 && picks[0].bary == head_axis(2)
+    assert picks[1].face == 0xffffffff && picks[2].face == 0 && picks[2].bary == head_axis(0)
+    assert picks[4].face == 0 && picks[6].face == 0xffffffff
+    assert picks[8].face == 1 && picks[8].bary == head_axis(1)
+    assert picks[10].face == 1 && picks[10].bary == pick.bary
+    resolve_anchors(4096, faces, mut picks, 1)
+    assert picks[1].face == 0 && picks[3].face == 1 && picks[5].face == 0xffffffff
+    assert picks[7].bary == pick.bary && picks[11].bary == head_axis(2)
+}
+
+@tag("native")
+test "alignment reports bad vertex requests before geometry in alternating surface order" {
+    let x = point3(1.0, 0.0, 0.0)
+    let points = [x, x, x]
+    let faces = [Triangle {a: 0, b: 1, c: 2, slot: 0}]
+    let ok = unresolved_anchor(1)
+    let bad = unresolved_anchor(0xffffffff)
+    let picks = [ok, bad, bad, ok]
+    let base = [identity_placement()]
+    let raw = [0.0f64; 8]
+    assert fit_anchors([], points, faces, points, faces, mut picks, mut base, mut raw[..0]) == 7
+    picks[0] = bad
+    assert fit_anchors([], points, faces, points, faces, mut picks, mut base, mut raw[..0]) == 6
+    picks = [ok; 4]
+    assert fit_anchors([], points, faces, points, faces, mut picks, mut base, mut raw[..0]) == TOO_FEW_PAIRS
+    assert same_placement(base[0], identity_placement())
+    assert fit_anchors([], points, faces, points, faces, mut picks[..3], mut base, mut raw[..0]) == INVALID_PAIR
+    assert fit_anchors([], points, faces, points, faces, mut picks, mut base, mut raw) == INVALID_PAIR
+    assert fit_anchors([], points, faces, points, faces, mut picks, mut base[..0], mut raw) == INVALID_PAIR
+}

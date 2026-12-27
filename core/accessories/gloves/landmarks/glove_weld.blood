@@ -1,0 +1,97 @@
+namespace ad_core
+
+// Weld the fitted surface to the first vertex at each rounded micrometre.
+// panel_cell preserves both saturated i64 endpoints and coalesces signed zero.
+@inline(always)
+priv fn weld_key(x: f64) -> u64 { panel_cell((x * 1e6).round()) }
+
+@repr(C) @derive(Copy)
+pub struct WeldProgress {
+    pub stage: u64 = 0
+    pub next: u64 = 0
+    pub used: u64 = 0
+}
+
+priv fn weld_link(mut starts: [u32], mut links: [u32], a: u64, b: u64) -> bool {
+    let end = starts[a].to_u64()
+    if end == 0 || end > links.len() { return false }
+    starts[a] -= 1
+    links[end - 1] = b.to_u32()
+    true
+}
+
+/// Resolve 512 points or 2048 faces per cancellation interval. The first
+/// stage borrows the row offsets for the first vertex of each site. Discard
+/// that index before allocating the six directed links per face.
+@export("ad_digit_weld")
+pub fn digit_weld(
+    points: [Position], faces: [Triangle], mut sites: [ExactSite], mut buckets: [u32],
+    mut roots: [u32], mut starts: [u32], mut links: [u32], mut scan: WeldProgress,
+) -> u32 {
+    let n = points.len()
+    let nf = faces.len()
+    if n > 5_000_000 || nf > 5_000_000 || roots.len() != n || starts.len() != n + 1 ||
+        scan.stage > 2 || scan.used > n { return 0 }
+    if scan.stage == 0 {
+        if scan.next > n || scan.used > scan.next { return 0 }
+        let end = std.num.min(n, scan.next + 512)
+        let used = scan.used
+        for i in scan.next..end {
+            let p = points[i]
+            if !finite3(p) { return 0 }
+            let key = [weld_key(p.x), weld_key(p.y), weld_key(p.z)]
+            let .Some(id) = exact_insert(key, mut sites, mut buckets, used) else { return 0 }
+            if id == used {
+                starts[id] = i.to_u32()
+                used += 1
+            } else {
+                let at = starts[id].to_u64()
+                if at >= i || roots[at] != starts[id] { return 0 }
+            }
+            roots[i] = starts[id]
+        }
+        scan.used = used
+        scan.next = end
+        if end == n {
+            for start in mut starts { start = 0 }
+            scan.next = 0
+            scan.stage = if nf == 0 { 3u64 } else { 1u64 }
+        }
+        return 1
+    }
+    if scan.next >= nf || (scan.stage == 2 && links.len() != 6 * nf) { return 0 }
+    let end = std.num.min(nf, scan.next + 2048)
+    for i in scan.next..end {
+        let f = faces[if scan.stage == 1 { i } else { nf - 1 - i }]
+        let (x, y, z) = (f.a.to_u64(), f.b.to_u64(), f.c.to_u64())
+        if x >= n || y >= n || z >= n { return 0 }
+        let (a, b, c) = (roots[x].to_u64(), roots[y].to_u64(), roots[z].to_u64())
+        if a > x || b > y || c > z { return 0 }
+        if scan.stage == 1 {
+            for id in [a, b, c] {
+                if starts[id].to_u64() > 6 * nf { return 0 }
+                starts[id] += 2
+            }
+        } else {
+            // Reverse both face and link order to keep the original sum
+            // order even for repeated and coincident corners.
+            if !weld_link(mut starts, mut links, a, c) || !weld_link(mut starts, mut links, c, a) ||
+                !weld_link(mut starts, mut links, c, b) || !weld_link(mut starts, mut links, b, c) ||
+                !weld_link(mut starts, mut links, b, a) || !weld_link(mut starts, mut links, a, b) { return 0 }
+        }
+    }
+    scan.next = end
+    if end < nf { return 1 }
+    if scan.stage == 1 {
+        let sum = 0u64
+        for start in mut starts {
+            sum += start.to_u64()
+            if sum > 6 * nf { return 0 }
+            start = sum.to_u32()
+        }
+        if sum != 6 * nf { return 0 }
+    } else if starts[0] != 0 || starts[n].to_u64() != 6 * nf { return 0 }
+    scan.next = 0
+    scan.stage += 1
+    1
+}

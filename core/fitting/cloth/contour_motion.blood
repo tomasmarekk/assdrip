@@ -1,0 +1,169 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct MotionPlane {
+    pub index: u64
+    pub normal: Position
+    pub need: f64
+}
+
+priv fn hold_nodes(sample: ContourSample, amount: f64, width: f64, mut hold: [f64]) -> bool {
+    for node in sample.nodes {
+        if node.id >= hold.len() { return false }
+        let value = amount * ease_curve(node.weight / width)
+        hold[node.id] = hold[node.id].max(value)
+    }
+    true
+}
+
+/// Translate the posed collision back to its original triangle. Contacts
+/// with a passing limb protect the drape instead of pulling it across space.
+/// A bind pass contributes only the near-surface clearance constraints.
+priv fn contour_planes(
+    body: [Position], faces: [Triangle], base: [Position], points: [Position],
+    posed: [Position], hits: [SurfaceHit], samples: [ContourSample], first: u64, bind: u32,
+    mut hold: [f64], mut planes: [MotionPlane],
+) -> u64 {
+    if bind > 1 || points.len() != base.len() || points.len() != samples.len() ||
+        posed.len() != hits.len() || first > points.len() || posed.len() > points.len() - first ||
+        planes.len() < hits.len() { return 0 }
+    let count = 0u64
+    for j in 0..hits.len() {
+        let i = first + j
+        let hit = hits[j]
+        let touch = support_at(posed[j], hit)
+        if touch.state != 1 { continue }
+        let gap = touch.gap
+        let need = 0.004 - gap
+        if bind == 1 {
+            if gap >= 0.014 { continue }
+            need = need.min(0.003)
+        } else {
+            if gap < -0.02 || gap >= 0.040 { continue }
+            if hit.face >= faces.len() || samples[i].index != i { return 0 }
+            let t = faces[hit.face]
+            let ids = [t.a.to_u64(), t.b.to_u64(), t.c.to_u64()]
+            for id in ids { if id >= body.len() { return 0 } }
+            let origin = panel_bary(body, ids, hit.bary)
+            if panel_sq(sub3(points[i], origin)) > 0.100 * 0.100 {
+                let fraction = ease_curve((need + 0.036) / 0.030)
+                if !hold_nodes(samples[i], fraction, 0.025, mut hold) { return 0 }
+                continue
+            }
+            if need <= 0.0 { continue }
+            let travel = panel_norm(sub3(points[i], base[i]))
+            let soften = ease_curve((need - 0.003) / 0.006) * ease_curve((travel - 0.004) / 0.010)
+            if !hold_nodes(samples[i], 0.95 * soften, 0.09, mut hold) { return 0 }
+        }
+        if !need.is_finite() || !finite3(hit.normal) { return 0 }
+        planes[count] = MotionPlane { index: i, normal: hit.normal, need }
+        count += 1
+    }
+    count + 1
+}
+
+/// A pose owns the suffix of the ordered plane list. Keep the raw normals
+/// until every contact has been validated. A malformed later contact must
+/// win over a bad gradient, even if the two straddle a capacity boundary.
+@repr(C) @derive(Copy)
+pub struct MotionCursor {
+    pub read: u64 = 0
+    pub count: u64 = 0
+}
+
+@export("ad_contour_planes")
+pub fn gather_planes(
+    body: [Position], faces: [Triangle], base: [Position], points: [Position],
+    posed: [Position], hits: [SurfaceHit], samples: [ContourSample], mut cursor: MotionCursor,
+    offsets: [u32], skin: [Influence], palette: [f64], mut hold: [f64], mut planes: [MotionPlane],
+) -> u32 {
+    let n = points.len()
+    let bind = palette.len() == 0
+    if palette.len() % 16 != 0 || hits.len() != n || samples.len() != n || base.len() != n ||
+        cursor.read >= n || cursor.count > cursor.read || cursor.count >= planes.len() ||
+        posed.len() != (if bind { 0u64 } else { n }) { return 0 }
+    let active = if bind { points } else { posed }
+    while cursor.read < n {
+        let first = cursor.read
+        let capacity = planes.len() - cursor.count
+        if capacity == 0 { return 2 }
+        // Unconstrained vertices leave space for the next run of hits.
+        let end = first + std.num.min(n - first, capacity)
+        if !contour_hits_ok(hits[first..end]) { return 0 }
+        let code = contour_planes(body, faces, base, points, active[first..end], hits[first..end],
+            samples, first, if bind { 1u32 } else { 0u32 }, mut hold, mut planes[cursor.count..])
+        if code == 0 { return 0 }
+        cursor.read = end
+        cursor.count += code - 1
+    }
+    if !bind && cursor.count != 0 &&
+        refine_planes(offsets, skin, palette, mut planes[..cursor.count]) != 1 { return 3 }
+    1
+}
+
+/// Project an ordered sweep. Normals are already in bind space and are
+/// intentionally not renormalized after blended joint transforms.
+priv fn contour_sweep(samples: [ContourSample], planes: [MotionPlane], mut field: [Position]) -> u32 {
+    for plane in planes {
+        if plane.index >= samples.len() { return 0 }
+        let s = samples[plane.index]
+        let .Some(d) = lattice_value(s.nodes, field) else { return 0 }
+        let lift = plane.need - dot3(d, plane.normal)
+        if !lift.is_finite() { return 0 }
+        if lift <= 0.0 { continue }
+        let sq = 0.0f64
+        for node in s.nodes { sq += node.weight * node.weight }
+        let norm = panel_sq(plane.normal) * sq
+        let step = scale3(plane.normal, 0.55 * lift / norm.max(0.01))
+        if !scatter_sample(s, step, mut field) { return 0 }
+    }
+    1
+}
+
+priv fn contour_protect(
+    samples: [ContourSample], field: [Position], hold: [f64], base: [Position], mut points: [Position],
+) -> u32 {
+    if samples.len() != points.len() || points.len() != base.len() || field.len() != hold.len() { return 0 }
+    for i in 0..samples.len() {
+        let s = samples[i]
+        if s.index != i { return 0 }
+        let .Some(d) = lattice_value(s.nodes, field) else { return 0 }
+        let limit = (panel_norm(sub3(points[i], base[i])) * 2.5).min(0.010)
+        let keep = 0.0f64
+        for node in s.nodes { keep += hold[node.id] * node.weight }
+        let adjusted = add3(points[i], panel_clamp(d, 0.0, limit))
+        let p = panel_mix(adjusted, base[i], keep)
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    1
+}
+
+/// Keep the four projections local. The garment stays untouched until
+/// every ordered sweep succeeds, including the final partial page.
+@export("ad_contour_protect")
+pub fn protect_contour(
+    samples: [ContourSample], planes: [MotionPlane], hold: [f64], base: [Position],
+    mut field: [Position], mut points: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    contour_motion(samples, planes, hold, base, mut field, mut points) { _ => stopped(stop) }
+}
+
+priv fn contour_motion(
+    samples: [ContourSample], planes: [MotionPlane], hold: [f64], base: [Position],
+    mut field: [Position], mut points: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    for stage in 0..4u64 {
+        let first = 0u64
+        loop {
+            if cancelled(stage) { return 2 }
+            if points.len() != samples.len() || base.len() != points.len() ||
+                hold.len() != field.len() { return 0 }
+            let end = first + std.num.min(8192u64, planes.len() - first)
+            if contour_sweep(samples, planes[first..end], mut field) != 1 { return 0 }
+            if end == planes.len() { break }
+            first = end
+        }
+    }
+    contour_protect(samples, field, hold, base, mut points)
+}

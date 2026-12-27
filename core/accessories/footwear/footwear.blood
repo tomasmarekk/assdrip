@@ -1,0 +1,177 @@
+namespace ad_core
+
+// The original Windows solver uses the UCRT logarithm for silhouette
+// scoring. Keep the same rounding when candidate orientations nearly tie.
+priv extern service FootMath {
+    fn log(x: f64) -> f64 = "log"
+}
+
+priv const FOOT_RAD: f64 = 0.017453292519943295
+
+priv fn foot_transpose(m: [Position; 3]) -> [Position; 3] {
+    [point3(m[0].x, m[1].x, m[2].x), point3(m[0].y, m[1].y, m[2].y), point3(m[0].z, m[1].z, m[2].z)]
+}
+
+priv fn foot_compose(a: [Position; 3], b: [Position; 3]) -> [Position; 3] {
+    [columns3(a, b[0]), columns3(a, b[1]), columns3(a, b[2])]
+}
+
+priv fn foot_yaw(angle: f64) -> [Position; 3] needs { DressMath } {
+    let c = DressMath.cos(angle)
+    let s = DressMath.sin(angle)
+    [point3(c, 0.0, -s), head_axis(1), point3(s, 0.0, c)]
+}
+
+priv fn foot_pitch(angle: f64) -> [Position; 3] needs { DressMath } {
+    let c = DressMath.cos(angle)
+    let s = DressMath.sin(angle)
+    [head_axis(0), point3(0.0, c, s), point3(0.0, -s, c)]
+}
+
+priv fn foot_bounds(points: [Position]) -> (Position, Position) {
+    let lo = head_splat(std.f64.INFINITY)
+    let hi = head_splat(std.f64.NEG_INFINITY)
+    for p in points {
+        lo = low3(lo, p)
+        hi = high3(hi, p)
+    }
+    (lo, hi)
+}
+
+priv fn foot_transform(points: [Position], turn: [Position; 3], mut work: [Position]) {
+    for i in 0..points.len() { work[i] = columns3(turn, points[i]) }
+}
+
+priv fn foot_edge_cost(e: [f64; 4]) -> f64 {
+    let x = e[0] - 0.96
+    let y = e[1] - 1.86
+    let z = e[2] - 0.803
+    let w = e[3] - 1.89
+    x * x + y * y + z * z + w * w
+}
+
+// Silhouette extremes avoid overweighting detailed buckles and stitching.
+// The toe is shorter than the shaft. Both ends should reach the ground.
+priv fn foot_score(
+    points: [Position], turn: [Position; 3], mut work: [Position],
+) -> f64 needs { FootMath } {
+    foot_transform(points, turn, mut work)
+    let (a, b) = foot_bounds(work)
+    let size = sub3(b, a)
+    if size.x.min(size.y).min(size.z) <= head_extent(size) * 1e-6 { return std.f64.INFINITY }
+    let inv = point3(1.0 / size.x, 1.0 / size.y, 1.0 / size.z)
+    let profile = head_splat(std.f64.NEG_INFINITY)
+    let heel = std.f64.INFINITY
+    let sides = [[std.f64.NEG_INFINITY; 4]; 2]
+    for p in work {
+        let q = sub3(p, a)
+        let x = q.x * inv.x
+        let y = q.y * inv.y
+        let z = q.z * inv.z
+        profile = high3(profile, point3(y + z, z - y, y - z))
+        heel = heel.min(y + z)
+        for i in 0..2u64 {
+            let s = if i == 0 { x } else { 1.0 - x }
+            sides[i][0] = sides[i][0].max(s - y)
+            sides[i][1] = sides[i][1].max(s + y)
+            sides[i][2] = sides[i][2].max(s - z)
+            sides[i][3] = sides[i][3].max(s + z)
+        }
+    }
+    let shape = point3(
+        FootMath.log(size.x / size.z / 0.416) * 0.50,
+        FootMath.log(size.y / size.z / 0.37).min(0.0) * 0.41,
+        FootMath.log(size.y / size.z / 1.26).max(0.0) * 0.18,
+    )
+    panel_sq(shape) + panel_sq(sub3(profile, point3(1.42, 0.937, 0.92))) +
+        (heel - 0.04) * (heel - 0.04) + 0.2 * (foot_edge_cost(sides[0]) + foot_edge_cost(sides[1])) +
+        0.006 * (1.0 - turn[1].y)
+}
+
+// Try six up axes and 36 headings. Each fine search starts at the last
+// best frame, so all six rotations at one resolution share their origin.
+priv fn foot_search(points: [Position], mut work: [Position]) -> [Position; 3] needs { DressMath, FootMath } {
+    let best = [head_axis(0), head_axis(1), head_axis(2)]
+    let cost = std.f64.INFINITY
+    for axis in 0..3u32 {
+        for sign in [-1.0f64, 1.0] {
+            let up = scale3(head_axis(axis), sign)
+            let side = head_axis((axis + 2) % 3)
+            let frame = foot_transpose([side, up, cross3(side, up)])
+            for step in 0..36u64 {
+                let turn = foot_compose(foot_yaw(step.to_f64() * 10.0 * FOOT_RAD), frame)
+                let value = foot_score(points, turn, mut work)
+                if value < cost {
+                    cost = value
+                    best = turn
+                }
+            }
+        }
+    }
+    for degrees in [6.0f64, 4.0, 2.0, 1.0] {
+        let start = best
+        for axis in 0..3u32 {
+            for sign in [-1.0f64, 1.0] {
+                let angle = sign * degrees * FOOT_RAD
+                let base = if axis == 0 { foot_pitch(angle) }
+                else if axis == 1 { foot_yaw(angle) }
+                else {
+                    let s = DressMath.sin(angle)
+                    let c = DressMath.cos(angle)
+                    [point3(c, s, 0.0), point3(-s, c, 0.0), head_axis(2)]
+                }
+                let turn = foot_compose(base, start)
+                let value = foot_score(points, turn, mut work)
+                if value < cost {
+                    cost = value
+                    best = turn
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Return a column-major rotation and the evidence that determined it.
+/// Status 0 rejects invalid data, 1 is the silhouette, 2 the normalized
+/// cube, 3 the tall shaft, and 4 an inverted sole brought back to level.
+priv fn foot_heading(points: [Position], mut output: [Position]) -> u32 needs { DressMath, FootMath } {
+    if output.len() != 3 || points.len() == 0 { return 0 }
+    for p in points { if !finite3(p) { return 0 } }
+    shoe_direction(points, mut output)
+}
+
+priv fn shoe_direction(points: [Position], mut output: [Position]) -> u32 needs { DressMath, FootMath } {
+    if foot_cube(points) is .Some(frame) {
+        for i in 0..3u64 { output[i] = frame[i] }
+        return 2
+    }
+    let sample: Vec<Position> = []
+    let stride = (points.len() + 2047) / 2048
+    let at: u64 = 0
+    while at < points.len() {
+        sample.push(points[at])
+        at += stride
+    }
+    let work = Vec.filled<Position>(sample.len(), panel_zero())
+    let best = foot_search(sample, mut work)
+    let shaft = foot_shaft(sample)
+    if shaft is .Some(frame) {
+        foot_transform(sample, frame, mut work)
+        let (lo, hi) = foot_bounds(work)
+        let up = dot3(foot_transpose(best)[1], foot_transpose(frame)[1])
+        if hi.y - lo.y > 1.33 * (hi.z - lo.z) || up < 0.7 {
+            for i in 0..3u64 { output[i] = frame[i] }
+            return 3
+        }
+    }
+    foot_transform(sample, best, mut work)
+    let inverted = foot_inverted(work)
+    if inverted {
+        best = foot_compose([head_axis(0), point3(0.0, -1.0, 0.0), point3(0.0, 0.0, -1.0)], best)
+        foot_transform(sample, best, mut work)
+        best = foot_level(work, best)
+    }
+    for i in 0..3u64 { output[i] = best[i] }
+    if inverted { 4 } else { 1 }
+}

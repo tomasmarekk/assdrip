@@ -1,0 +1,512 @@
+namespace ad_core
+
+// The importer permits at most two million triangles per primitive and
+// eight million in the scene including all instances.
+priv const GLTF_MAX_INDICES: u64 = 6000000
+priv const GLTF_MIN_AREA_SQUARED: f64 = 1e-28
+
+@repr(C) @derive(Copy)
+pub struct GltfPart {
+    pub indices: u32
+    pub first: u32 = 0
+    pub area: f64
+    pub instances: u32
+    pub goal: u32 = 0
+}
+
+@derive(Copy)
+priv struct GltfSurface {
+    pub area: f64
+    pub valid: u64
+    pub zero: u64
+    pub tiny: u64
+}
+
+// Both operations return a face count per panel. Opening masks are in
+// active-scene order. A whole panel must be dropped before decoding its
+// vertex attributes. Only a partially cut panel needs a mask slice.
+@export("ad_gltf_targets")
+pub fn gltf_panels(
+    mut parts: [GltfPart], limit: u64, omit: [u8],
+) -> u32 {
+    if omit.len() == 0 { return gltf_targets(mut parts, limit) }
+    if limit != 0 || omit.len() > 0xffffffff { return 0 }
+    let at = 0u64
+    for part in mut parts {
+        let n = part.indices.to_u64()
+        if part.instances != 1 || n > GLTF_MAX_INDICES || n % 3 != 0 || n / 3 > omit.len() - at { return 2 }
+        let end = at + n / 3
+        let kept = 0u64
+        for bit in omit[at..end] {
+            if bit > 1 { return 0 }
+            if bit == 0 { kept += 1 }
+        }
+        // Zero means unchanged. Only a partial panel needs a one-based offset.
+        part.first = if kept != 0 && kept < n / 3 { (at + 1).to_u32() } else { 0u32 }
+        part.goal = kept.to_u32()
+        at = end
+    }
+    if at != omit.len() { return 3 }
+    1
+}
+
+/// Reserve small panels first, then divide the remaining face budget by
+/// physical area and source density. Shared instances consume budget each.
+priv fn gltf_targets(mut parts: [GltfPart], limit: u64) -> u32 {
+    if parts.len() > 8000000 { return 0 }
+    let total: u64 = 0
+    let copies: u64 = 0
+    let area: f64 = 0.0
+    for part in parts {
+        if part.instances == 0 || part.instances > 10000 || part.indices > 6000000 || part.indices % 3 != 0 ||
+            !part.area.is_finite() || part.area < 0.0 { return 0 }
+        total += (part.indices / 3).to_u64() * part.instances.to_u64()
+        if total > 8000000 { return 0 }
+        area += part.area
+        // A collapsed primitive keeps its slot in the document-order table,
+        // but cannot reserve triangles intended for a surviving panel.
+        if part.indices != 0 { copies += part.instances.to_u64() }
+    }
+    if total <= limit {
+        for part in mut parts { part.goal = part.indices / 3 }
+        return 1
+    }
+    let reserve = std.num.min(limit / 5 / copies, 2048)
+    let left = limit
+    for part in mut parts {
+        let n = std.num.min((part.indices / 3).to_u64(), reserve)
+        part.goal = n.to_u32()
+        left -= part.instances.to_u64() * n
+    }
+    let by_area = left * 2 / 5
+    if area > 0.0 {
+        for p in mut parts {
+            let count = p.instances.to_u64()
+            let take = (by_area.to_f64() * (p.area / area) / count.to_f64()).floor().to_u64()
+            let share = std.num.min(std.num.min(take, (p.indices / 3 - p.goal).to_u64()), left / count)
+            p.goal += share.to_u32()
+            left -= share * count
+        }
+    }
+    let rest = total - (limit - left)
+    for p in mut parts {
+        p.goal += ((p.indices / 3 - p.goal).to_u64() * left / rest).to_u32()
+    }
+    1
+}
+
+// All instances share the same local points. Lift the twelve affine
+// coefficients once per instance, preserving the original column order.
+priv fn gltf_basis(world: [f64]) -> GltfBasis {
+    GltfBasis { x: gltf_axis(world, 0), y: gltf_axis(world, 4), z: gltf_axis(world, 8) }
+}
+
+@inline(always)
+priv fn gltf_area(basis: GltfBasis, offset: Position, points: [f32], ids: [u32], i: u64) -> f64 {
+    // Transform points before subtracting them. At large world translations
+    // rounding can collapse an edge even when a local-space test would pass.
+    let a = add3(direction(basis, points, ids[i].to_u64() * 3), offset)
+    let b = add3(direction(basis, points, ids[i + 1].to_u64() * 3), offset)
+    let c = add3(direction(basis, points, ids[i + 2].to_u64() * 3), offset)
+    let cross = face_cross(a, b, c)
+    dot3(cross, cross)
+}
+
+priv fn gltf_surface_shape(world: [f64], points: [f32], ids: [u32]) -> bool {
+    if world.len() != 16 || points.len() % 3 != 0 || points.len() > GLTF_MAX_INDICES ||
+        ids.len() % 3 != 0 || ids.len() > GLTF_MAX_INDICES { return false }
+    // Validate before compaction overwrites IDs, including omitted faces.
+    let largest = 0u32
+    for id in ids { largest = std.num.max(largest, id) }
+    ids.len() == 0 || largest.to_u64() < points.len() / 3
+}
+
+/// Keep the removal rows private to one decoded primitive. A copy can
+/// classify variants while counting repairs, whereas a preview only needs
+/// the counts. Publish a panel budget only after all instances succeeded.
+@export("ad_gltf_surface")
+pub fn gltf_surface_plan(
+    worlds: [f64], points: [f32], ids: [u32], mut plan: GltfPlan,
+    mut panel: [GltfPart], mut first: [u64], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    measure_instances(worlds, points, ids, mut plan, mut panel, mut first) { _ => stopped(stop) }
+}
+
+priv fn measure_instances(
+    worlds: [f64], points: [f32], ids: [u32], mut plan: GltfPlan,
+    mut panel: [GltfPart], mut first: [u64], cancelled: u64 -> bool,
+) -> u32 {
+    let count = worlds.len() / 16
+    let faces = ids.len() / 3
+    let shared = first.len() != 0
+    if count == 0 || count > 10000 || worlds.len() % 16 != 0 ||
+        panel.len() > 1 || plan.variants > 1 ||
+        shared != (plan.variants == 1 && count > 1) || (shared && first.len() != count) { return 0 }
+    // Before cancellation, preserve the original allocation guard for masks.
+    if shared && faces > 2000000 / count { return 3 }
+    if cancelled(0) { return 2 }
+    if faces == 0 || faces > 2000000 / count || ids.len() % 3 != 0 { return 0 }
+    let mask = Vec.filled<u8>(if shared { faces * count } else { 0u64 }, 0)
+    let stats = GltfSurface { area: 0.0, valid: 0, zero: 0, tiny: 0 }
+    let start = 0u64
+    while start < count {
+        if start != 0 && cancelled(start) { return 2 }
+        let end = gltf_measure(worlds, points, ids, start, mut stats, mut mask, mut first)
+        if end <= start || end > count || stats.valid > faces { return 0 }
+        start = end
+    }
+    if panel.len() == 1 {
+        // Shared areas are checked later, in document order with all
+        // single-instance panels, to preserve the first failing primitive.
+        if !shared && !stats.area.is_finite() { return 0 }
+        panel[0] = GltfPart {
+            indices: (stats.valid * 3).to_u32(), area: stats.area, instances: count.to_u32(),
+        }
+    } else {
+        if plan.faces > 8000000 || plan.zero > plan.faces || plan.tiny > plan.faces - plan.zero ||
+            stats.zero + stats.tiny > plan.faces - plan.zero - plan.tiny { return 0 }
+        plan.zero += stats.zero
+        plan.tiny += stats.tiny
+    }
+    1
+}
+
+/// Advance one primitive in scene order. Polling remains possible between
+/// pages of at most 65,536 transformed faces (or a single larger instance).
+/// A shared mesh carries one scratch row per instance. Refine its groups
+/// only after the final row, using all the previous primitives' splits.
+/// Return the next node, zero on failure. Discard partial state on failure.
+priv fn gltf_measure(
+    worlds: [f64], points: [f32], ids: [u32], start: u64,
+    mut stats: GltfSurface, mut mask: [u8], mut first: [u64],
+) -> u64 {
+    let count = worlds.len() / 16
+    let faces = ids.len() / 3
+    if worlds.len() % 16 != 0 || count > 10000 || start >= count ||
+        faces == 0 || faces > 2000000 / count || ids.len() % 3 != 0 { return 0 }
+    let shared = first.len() != 0
+    if shared {
+        if first.len() != count || mask.len() != faces * count { return 0 }
+    } else if mask.len() != 0 { return 0 }
+    let page = std.num.max(65536 / faces, 1)
+    if start % page != 0 || stats.zero > start * faces ||
+        stats.tiny > start * faces - stats.zero { return 0 }
+    let end = std.num.min(start + page, count)
+    let stride = if shared { faces } else { 0 }
+    if gltf_surface(worlds[start * 16..end * 16], points, ids, mut stats,
+        mut mask[start * stride..end * stride]) != 1 { return 0 }
+    if end == count && shared && gltf_variants(mask, mut first) != 1 { return 0 }
+    end
+}
+
+/// Classify transformed triangles in node order, validating the common
+/// index buffer once. Accumulate total area without regrouping additions.
+/// Panel budgets need the largest surviving face count of any one copy.
+/// Repair diagnostics count every omission, including repeated instances.
+priv fn gltf_surface(
+    worlds: [f64], points: [f32], ids: [u32], mut stats: GltfSurface, mut mask: [u8],
+) -> u32 {
+    let count = worlds.len() / 16
+    let faces = ids.len() / 3
+    if count == 0 || count > 10000 || worlds.len() % 16 != 0 ||
+        faces > 2000000 / count || (mask.len() != 0 && mask.len() != count * faces) ||
+        stats.valid > faces || stats.zero > 2000000 || stats.tiny > 2000000 ||
+        !gltf_surface_shape(worlds[..16], points, ids) { return 0 }
+    let area = stats.area
+    let valid = stats.valid
+    let zero = stats.zero
+    let tiny = stats.tiny
+    for node in 0..count {
+        let world = worlds[node * 16..node * 16 + 16]
+        let basis = gltf_basis(world)
+        let offset = gltf_axis(world, 12)
+        let kept = 0u64
+        for i in 0..faces {
+            let squared = gltf_area(basis, offset, points, ids, i * 3)
+            if mask.len() != 0 {
+                mask[node * faces + i] = if squared < GLTF_MIN_AREA_SQUARED { 1 } else { 0 }
+            }
+            if squared >= GLTF_MIN_AREA_SQUARED {
+                area += squared.sqrt()
+                kept += 1
+            } else if squared == 0.0 {
+                zero += 1
+            } else if squared < GLTF_MIN_AREA_SQUARED {
+                tiny += 1
+            }
+        }
+        valid = std.num.max(valid, kept)
+    }
+    stats = GltfSurface { area, valid, zero, tiny }
+    1
+}
+
+/// Refine the previous primitives' first-use IDs by the current primitive.
+/// Every instance of one mesh has the same number of faces. A single
+/// removed face splits each group in two at most. Keep the first instance
+/// as leader for its side, and remember the first opposite value for the
+/// other side. Equal rows can never merge groups split by an earlier face.
+priv fn gltf_variants(removed: [u8], mut first: [u64]) -> u32 {
+    let n = first.len()
+    if n == 0 || n > 10000 || removed.len() == 0 || removed.len() > 2000000 ||
+        removed.len() % n != 0 { return 0 }
+    for i in 0..n {
+        if first[i] > i || first[first[i]] != first[i] { return 0 }
+    }
+    let faces = removed.len() / n
+    let opposite = Vec.filled<u64>(n, n)
+    for face in 0..faces {
+        for i in 0..n {
+            let leader = first[i]
+            let flag = removed[i * faces + face]
+            if flag > 1 { return 0 }
+            if leader == i {
+                opposite[i] = n
+            } else if removed[leader * faces + face] != flag {
+                if opposite[leader] == n { opposite[leader] = i }
+                first[i] = opposite[leader]
+            }
+        }
+    }
+    1
+}
+
+@inline(always)
+priv fn keep_triangle(mut ids: [u32], at: u64, dest: u64) {
+    if at != dest {
+        ids[dest] = ids[at]
+        ids[dest + 1] = ids[at + 1]
+        ids[dest + 2] = ids[at + 2]
+    }
+}
+
+// The first call filters one original primitive, preserving opening
+// diagnostics before vertex validation. The native simplifier may then
+// propose one candidate and, only for a stretched panel, one locked retry.
+// Source and candidate never alias. Reject a collapsed candidate before
+// packing any attributes or changing the output scene.
+@repr(C) @derive(Copy)
+pub struct GltfPanel {
+    pub goal: u64
+    pub used: u64
+    pub anchors: u64
+    pub masked: u8
+    pub lock: u8
+    pub attempt: u8
+}
+
+@export("ad_gltf_compact")
+pub fn gltf_panel(
+    world: [f64], points: [f32], omit: [u8], original: [u32],
+    mut ids: [u32], mut anchors: [u8], mut panel: GltfPanel,
+) -> u32 {
+    if panel.attempt == 0 {
+        if original.len() != 0 || anchors.len() != 0 { return 0 }
+        let reduce = panel.goal != 0xffffffffffffffff
+        let status = gltf_prepare(world, points, omit, panel.masked,
+            if reduce { 1u8 } else { 0u8 }, mut ids, mut panel.used)
+        if status != 1 || !reduce { return status }
+        // Keep at least 32 triangles in a panel. Only retained triangles
+        // determine whether the external simplifier needs to run.
+        let goal = std.num.max(panel.goal, 32)
+        if goal >= panel.used / 3 { return 1 }
+        panel.goal = goal * 3
+        panel.attempt = 1
+        panel.anchors = if panel.used >= 90000 { points.len() / 3 } else { 0u64 }
+        return 4
+    }
+    if omit.len() != 0 || panel.attempt > 2 || original.len() != panel.used ||
+        original.len() > GLTF_MAX_INDICES || original.len() % 3 != 0 ||
+        ids.len() == 0 || ids.len() > original.len() || ids.len() % 3 != 0 ||
+        panel.goal >= original.len() || panel.goal < 96 || panel.goal % 3 != 0 { return 0 }
+    if panel.attempt == 1 && original.len() >= 90000 && ids.len() < original.len() {
+        let status = gltf_anchors(points, original, ids, panel.lock, mut anchors)
+        if status == 0 { return 6 }
+        if status == 2 {
+            panel.attempt = 2
+            return 5
+        }
+    }
+    let count = gltf_compact(world, points, [], mut ids)
+    if count == 0 { return 0 }
+    if count == 1 { return 7 }
+    panel.used = count - 1
+    1
+}
+
+/// Apply the opening before filtering in world space. Only a reduction
+/// request permits removing repeated oriented triangles. Keep the two
+/// mask errors ahead of geometry checks, even for an empty supplied mask.
+priv fn gltf_prepare(
+    world: [f64], points: [f32], omit: [u8], masked: u8, reduce: u8,
+    mut ids: [u32], mut used: u64,
+) -> u32 {
+    if masked > 1 || reduce > 1 || ids.len() > GLTF_MAX_INDICES { return 0 }
+    if masked == 1 {
+        if ids.len() % 3 != 0 || omit.len() != ids.len() / 3 { return 2 }
+        if std.bytes.rfind_byte(omit, 0) is .None { return 3 }
+    } else if omit.len() != 0 { return 0 }
+    let count = gltf_compact(world, points, omit, mut ids)
+    if count == 0 { return 0 }
+    if reduce == 1 && count > 1 {
+        count = gltf_unique(mut ids[..count - 1])
+        if count == 0 { return 0 }
+    }
+    used = count - 1
+    1
+}
+
+/// In-place compaction. The return value is one plus the retained word count.
+priv fn gltf_compact(world: [f64], points: [f32], omit: [u8], mut ids: [u32]) -> u64 {
+    if !gltf_surface_shape(world, points, ids) ||
+        (omit.len() != 0 && omit.len() != ids.len() / 3) { return 0 }
+    let basis = gltf_basis(world)
+    let offset = gltf_axis(world, 12)
+    let end: u64 = 0
+    if omit.len() == 0 {
+        for i in 0..ids.len() / 3 {
+            if gltf_area(basis, offset, points, ids, i * 3) >= GLTF_MIN_AREA_SQUARED {
+                keep_triangle(mut ids, i * 3, end)
+                end += 3
+            }
+        }
+    } else {
+        for i in 0..omit.len() {
+            if omit[i] > 1 { return 0 }
+            if omit[i] == 1 { continue }
+            if gltf_area(basis, offset, points, ids, i * 3) >= GLTF_MIN_AREA_SQUARED {
+                keep_triangle(mut ids, i * 3, end)
+                end += 3
+            }
+        }
+    }
+    end + 1
+}
+
+@derive(Copy)
+priv struct GltfKey {
+    priv x: u32
+    priv y: u32
+    priv z: u32
+    priv source: u32
+}
+
+priv fn ordered_triangle(a: u32, b: u32, c: u32, source: u32) -> GltfKey {
+    if a <= b && a < c { return GltfKey { x: a, y: b, z: c, source } }
+    if b <= c && b < a { return GltfKey { x: b, y: c, z: a, source } }
+    GltfKey { x: c, y: a, z: b, source }
+}
+
+/// Remove only cyclic duplicates. Keep the first occurrence in its original
+/// order and preserve the opposite winding as a separate triangle.
+priv fn gltf_unique(mut ids: [u32]) -> u64 {
+    if ids.len() % 3 != 0 || ids.len() > GLTF_MAX_INDICES { return 0 }
+    // Sort untrusted keys with the original face ID as the tie-breaker.
+    // Scratch storage is bounded by 17 bytes per input triangle.
+    let count = ids.len() / 3
+    let order: Vec<GltfKey> = Vec.with_capacity(count)
+    for i in 0..count {
+        let at = i * 3
+        order.push(ordered_triangle(ids[at], ids[at + 1], ids[at + 2], i.to_u32()))
+    }
+    order.sort_unstable_by { a, b =>
+        a.x.cmp(b.x).then(a.y.cmp(b.y)).then(a.z.cmp(b.z)).then(a.source.cmp(b.source))
+    }
+    let duplicate = Vec.filled<u8>(count, 0)
+    for i in 1..count {
+        let a = order[i - 1]
+        let b = order[i]
+        if a.x == b.x && a.y == b.y && a.z == b.z { duplicate[b.source.to_u64()] = 1 }
+    }
+    let end: u64 = 0
+    for i in 0..count {
+        if duplicate[i] == 0 {
+            keep_triangle(mut ids, i * 3, end)
+            end += 3
+        }
+    }
+    end + 1
+}
+
+priv fn long_edge(points: [f32], ids: [u32], start: u64, limit: f32) -> bool {
+    for j in 0..3u64 {
+        let a = ids[start + j].to_u64() * 3
+        let b = ids[start + (j + 1) % 3].to_u64() * 3
+        let x = points[a] - points[b]
+        let y = points[a + 1] - points[b + 1]
+        let z = points[a + 2] - points[b + 2]
+        if x * x + y * y + z * z > limit * limit { return true }
+    }
+    false
+}
+
+priv fn anchor_cell(point: f32, origin: f32, scale: f32) -> u64 {
+    std.num.min(((point - origin) * scale).to_u64(), 37)
+}
+
+/// Detect newly stretched edges on long, narrow panels. Only on a retry
+/// lock the first source vertex in each cell. Return 1 to keep the current
+/// reduction, 2 to retry with anchors, and 0 for an invalid call.
+priv fn gltf_anchors(
+    points: [f32], ids: [u32], reduced: [u32], lock: u8, mut anchors: [u8],
+) -> u32 {
+    if points.len() % 3 != 0 || points.len() > GLTF_MAX_INDICES ||
+        ids.len() % 3 != 0 || reduced.len() % 3 != 0 || ids.len() > GLTF_MAX_INDICES ||
+        anchors.len() != points.len() / 3 || lock == 0 { return 0 }
+    if ids.len() < 90000 || reduced.len() >= ids.len() { return 1 }
+    panel_locks(points, ids, reduced, lock, mut anchors)
+}
+
+priv fn panel_locks(points: [f32], ids: [u32], reduced: [u32], lock: u8, mut anchors: [u8]) -> u32 {
+    let lo = [std.f32.INFINITY, std.f32.INFINITY, std.f32.INFINITY]
+    let hi = [-std.f32.INFINITY, -std.f32.INFINITY, -std.f32.INFINITY]
+    for id in ids {
+        if id.to_u64() >= anchors.len() { return 0 }
+        for axis in 0..3u64 {
+            let x = points[3 * id.to_u64() + axis]
+            if !x.is_finite() { return 0 }
+            lo[axis] = lo[axis].min(x)
+            hi[axis] = hi[axis].max(x)
+        }
+    }
+    for id in reduced {
+        if id.to_u64() >= anchors.len() { return 0 }
+    }
+    let dx = hi[0] - lo[0]
+    let dy = hi[1] - lo[1]
+    let dz = hi[2] - lo[2]
+    let span = dx.max(dy).max(dz)
+    let small = dx.min(dy).min(dz)
+    let middle = dx.min(dy).max(dx.max(dy).min(dz))
+    if span <= 0.0 || small > 0.32 * span || middle > 0.85 * span { return 1 }
+    let stretched: u64 = 0
+    let very_long = false
+    for i in 0..reduced.len() / 3 {
+        if long_edge(points, reduced, i * 3, span * 0.30) {
+            stretched += 1
+            if long_edge(points, reduced, i * 3, span * 0.35) { very_long = true }
+            if very_long && stretched >= 8 { break }
+        }
+    }
+    if !very_long || stretched < 8 { return 1 }
+    for i in 0..ids.len() / 3 {
+        if long_edge(points, ids, i * 3, span * 0.15) { return 1 }
+    }
+    for value in mut anchors { value = 0 }
+    // Quantization divides by the longest extent. Every coordinate lies
+    // in 0..=37, including the endpoint on the longest axis.
+    let cells = Vec.filled<u8>(38 * 38 * 38, 0)
+    let scale = 37.0f32 / span
+    for id in ids {
+        let at = 3 * id.to_u64()
+        let x = anchor_cell(points[at], lo[0], scale)
+        let y = anchor_cell(points[at + 1], lo[1], scale)
+        let z = anchor_cell(points[at + 2], lo[2], scale)
+        let key = (x * 38 + y) * 38 + z
+        if cells[key] == 0 {
+            cells[key] = 1
+            anchors[id.to_u64()] = lock
+        }
+    }
+    2
+}

@@ -1,0 +1,291 @@
+namespace assdrip
+
+// The matching repr(C) types live in the Windows host's editor_args.rs.
+// Text operands are one-based argv positions (zero = absent), so no path or
+// identifier needs to make a round trip through UTF-8. Numeric values are final.
+@repr(C)
+priv struct EditorPlan {
+    priv body: u64 = 0
+    priv initial: u64 = 0
+    priv garment: u64 = 0
+    priv matching_file: u64 = 0
+    priv zone: u64 = 0
+    priv clip: u64 = 0
+    priv mask_file: u64 = 0
+    priv output: u64 = 0
+    priv capture: u64 = 0
+    priv placement: [f64; 4] = [0.0, 0.0, 0.0, 0.0]
+    priv factors: [f64; 3] = [0.0, 0.0, 0.0]
+    priv transfer: f64 = 20.0
+    priv offset_mm: f64 = 0.0
+    priv island: u64 = 0
+    priv part: u64 = 0
+    priv frame_index: u64 = 0
+    priv link_count: u64 = 0
+    priv opacity: f32 = 1.0
+    priv light: f32 = 0.0
+    priv fit_controls: [u8; 2] = [0, 0]
+    priv passes: u8 = 0
+    priv peak: u8 = 0    // 0 off, 1 stretch, 2 fold
+    priv axis: u8 = 0    // 0 off, 1 X, 2 Y, 3 Z
+    priv gizmo: u8 = 0   // 0 select, 1 move, 2 rotate, 3 scale
+    priv has_island: bool = false
+    priv has_zone: bool = false
+    priv flip: bool = false
+    priv normals: bool = false
+    priv steps: [u8; 22] = [0; 22]
+}
+
+@repr(C)
+@derive(Copy)
+priv struct EditorPair {
+    priv first: u64
+    priv second: u64
+}
+
+priv struct EditorRequest {
+    priv plan: EditorPlan = EditorPlan {}
+    priv pairs: Vec<EditorPair> = []
+}
+
+@derive(Copy)
+priv struct InspectionError {
+    priv flag_index: u64
+}
+
+priv fn consume(args: [str], mut at: u64, flag: str) -> bool {
+    if at >= args.len() || args[at] != flag { return false }
+    at += 1
+    true
+}
+
+priv fn position(args: [str], mut at: u64) -> u64 {
+    if at >= args.len() { return 0 }
+    at += 1
+    at
+}
+
+priv fn operand(args: [str], mut at: u64, flag: str) -> u64 {
+    if consume(args, mut at, flag) { position(args, mut at) } else { 0 }
+}
+
+priv fn word(args: [str], mut at: u64) -> view str {
+    let i = position(args, mut at)
+    if i == 0 { return "" }
+    args[i - 1]
+}
+
+priv fn read_pairs(args: [str], mut at: u64, flag: str, mut pairs: Vec<EditorPair>) {
+    while consume(args, mut at, flag) {
+        let first = std.num.parse_u64(word(args, mut at)) ?? std.u64.MAX
+        let second = std.num.parse_u64(word(args, mut at)) ?? std.u64.MAX
+        pairs.push(EditorPair { first, second })
+    }
+}
+
+// These switches alone can be interleaved or repeated. Parse f32 directly
+// for display values so range checks use the same rounding as the viewport.
+priv fn inspection(args: [str], mut at: u64, mut plan: EditorPlan) fails { InspectionError } {
+    while at < args.len() {
+        let flag_index = at
+        let flag = args[at]
+        at += 1
+        match flag {
+            "--flip" => { plan.flip = true },
+            "--normals" => { plan.normals = true },
+            "--gizmo" => {
+                plan.gizmo = match word(args, mut at) {
+                    "move" => 1,
+                    "rotate" => 2,
+                    "scale" => 3,
+                    _ => fail InspectionError { flag_index },
+                }
+            },
+            "--section" => {
+                plan.axis = match word(args, mut at) {
+                    "x" | "X" => 1,
+                    "y" | "Y" => 2,
+                    "z" | "Z" => 3,
+                    _ => fail InspectionError { flag_index },
+                }
+                let mm = std.num.parse_f64(word(args, mut at)) ?? std.f64.NAN
+                if !mm.is_finite() || mm < -10000000.0 || mm > 10000000.0 {
+                    fail InspectionError { flag_index }
+                }
+                plan.offset_mm = mm
+            },
+            "--opacity" | "--light" => {
+                let value = std.num.parse_f32(word(args, mut at)) ?? std.f32.NAN
+                if !value.is_finite() { fail InspectionError { flag_index } }
+                if flag == "--opacity" {
+                    if value < 0.0 || value > 1.0 { fail InspectionError { flag_index } }
+                    plan.opacity = value
+                } else {
+                    if value < -180.0 || value > 180.0 { fail InspectionError { flag_index } }
+                    plan.light = value
+                }
+            },
+            "--solo" => {
+                plan.part = std.num.parse_u64(word(args, mut at)) ?? 0
+                if plan.part == 0 { fail InspectionError { flag_index } }
+            },
+            _ => {
+                // The original final lookahead consumes one token even when
+                // it is not --snapshot. The following token is the frame.
+                if flag == "--snapshot" { plan.capture = position(args, mut at) }
+                plan.frame_index = std.num.parse_u64(word(args, mut at)) ?? 0
+                return
+            },
+        }
+    }
+}
+
+@derive(Copy)
+priv enum EditorStep {
+    Profile, Open, OpenStrict, Import, Place, Stretch,
+    Link, Align, Pose, Bind, ShowPose, Controls, InvalidControls,
+    Fit, LocalFit, FitConflict, Transfer, SmoothWeights, SmoothFolds,
+    Frame, Clip, Mask, Save, SaveClip, Capture,
+    CaptureFrame, Review, ShowMask, Inspect, Scan, View,
+    PreviewAlignment,
+}
+
+// Each group of five tags has at most one instruction. Only one of the
+// two alignment phases can run. At most 22 instructions fit the grammar.
+priv fn enqueue(mut plan: EditorPlan, mut at: u64, step: EditorStep) {
+    plan.steps[at] = match step {
+        .Profile => 10, .Open => 11, .OpenStrict => 12, .Import => 20,
+        .Place => 30, .Stretch => 40, .Link => 50, .Align => 60,
+        .Pose => 70, .Bind => 75, .ShowPose => 76, .Controls => 80, .InvalidControls => 81,
+        .Fit => 90, .LocalFit => 91, .FitConflict => 92, .Transfer => 100,
+        .SmoothWeights => 110, .SmoothFolds => 111, .Frame => 120, .Clip => 130,
+        .Mask => 140, .Save => 150, .SaveClip => 151, .Capture => 160,
+        .CaptureFrame => 161, .Review => 170, .ShowMask => 180, .Inspect => 190,
+        .Scan => 200, .View => 210, .PreviewAlignment => 220,
+    }
+    at += 1
+}
+
+priv fn parse_editor(args: [str]) -> EditorRequest fails { InspectionError } {
+    let at: u64 = 0
+    let plan = EditorPlan {}
+    plan.body = operand(args, mut at, "--body")
+    let home = consume(args, mut at, "--home")
+    if plan.body == 0 && !home { plan.initial = position(args, mut at) }
+    plan.garment = operand(args, mut at, "--garment")
+    // Missing values and malformed numbers deliberately reach scene validation
+    // with the same sentinels as the original desktop editor.
+    let has_placement = consume(args, mut at, "--place")
+    if has_placement {
+        for i in 0..4 {
+            plan.placement[i] = std.num.parse_f64(word(args, mut at)) ?? std.f64.NAN
+        }
+    }
+    let has_factors = consume(args, mut at, "--stretch")
+    if has_factors {
+        for i in 0..3 {
+            plan.factors[i] = std.num.parse_f64(word(args, mut at)) ?? std.f64.NAN
+        }
+    }
+    let pairs: Vec<EditorPair> = []
+    read_pairs(args, mut at, "--link", mut pairs)
+    plan.link_count = pairs.len()
+    read_pairs(args, mut at, "--anchor", mut pairs)
+    let align_preview = consume(args, mut at, "--align-preview")
+    plan.matching_file = operand(args, mut at, "--match")
+    let has_controls = consume(args, mut at, "--fit-controls")
+    if has_controls {
+        for i in 0..2 {
+            plan.fit_controls[i] = std.num.parse_u8(word(args, mut at)) ?? 255
+        }
+    }
+    let fit = consume(args, mut at, "--fit")
+    plan.has_island = consume(args, mut at, "--fit-island")
+    if plan.has_island {
+        plan.island = std.num.parse_u64(word(args, mut at)) ?? std.u64.MAX
+    }
+    plan.has_zone = consume(args, mut at, "--fit-zone")
+    if plan.has_zone { plan.zone = position(args, mut at) }
+    let has_transfer = consume(args, mut at, "--transfer")
+    if has_transfer {
+        plan.transfer = std.num.parse_f64(word(args, mut at)) ?? 20.0
+    }
+    let review_weights = consume(args, mut at, "--review-weights")
+    let smooth: Option<EditorStep> = if consume(args, mut at, "--smooth-weights") {
+        .Some(.SmoothWeights)
+    } else if consume(args, mut at, "--smooth-folds") {
+        .Some(.SmoothFolds)
+    } else { .None }
+    if smooth is .Some(_) { plan.passes = std.num.parse_u8(word(args, mut at)) ?? 0 }
+    plan.clip = operand(args, mut at, "--clip")
+    plan.mask_file = operand(args, mut at, "--body-mask")
+    plan.output = operand(args, mut at, "--save-project")
+    let show_mask = consume(args, mut at, "--show-mask")
+    let inspect_mesh = consume(args, mut at, "--inspect")
+    let scan = consume(args, mut at, "--scan")
+    if scan {
+        if consume(args, mut at, "--peak-stretch") {
+            plan.peak = 1
+        } else if consume(args, mut at, "--peak-fold") {
+            plan.peak = 2
+        }
+    }
+    inspection(args, mut at, mut plan)?
+    // Build the execution order only after all inspection options have
+    // parsed. The host resolves Windows paths and executes these operations
+    // in order. A conflict is a deferred error at the point where it used
+    // to occur, never a reason to skip a preceding import or binding.
+    let local = plan.has_island || plan.has_zone
+    let preview = plan.capture != 0
+    let view = plan.opacity != 1.0 || plan.light != 0.0 || plan.normals ||
+        plan.axis != 0 || plan.flip || plan.part != 0 || plan.gizmo != 0
+    let at_step = 0u64
+    if plan.body != 0 {
+        enqueue(mut plan, mut at_step, .Profile)
+    } else if plan.initial != 0 {
+        enqueue(mut plan, mut at_step, if preview { .OpenStrict } else { .Open })
+    }
+    if plan.garment != 0 { enqueue(mut plan, mut at_step, .Import) }
+
+    let before = at_step
+    if has_placement { enqueue(mut plan, mut at_step, .Place) }
+    if has_factors { enqueue(mut plan, mut at_step, .Stretch) }
+    if plan.link_count != 0 { enqueue(mut plan, mut at_step, .Link) }
+    let anchors = pairs.len() > plan.link_count
+    if anchors && !align_preview { enqueue(mut plan, mut at_step, .Align) }
+    if plan.matching_file != 0 {
+        // Install and commit the pose first. A failed read or edit must
+        // never start a bind. Preview alignment remains a separate last step.
+        enqueue(mut plan, mut at_step, .Pose)
+        let bind = fit || local || has_transfer
+        enqueue(mut plan, mut at_step, if bind { .Bind } else { .ShowPose })
+    }
+    if has_controls {
+        let valid = plan.fit_controls[0] <= 100 && plan.fit_controls[1] <= 100
+        enqueue(mut plan, mut at_step, if valid { .Controls } else { .InvalidControls })
+    }
+    if local {
+        enqueue(mut plan, mut at_step, if fit { .FitConflict } else { .LocalFit })
+    } else if fit {
+        enqueue(mut plan, mut at_step, .Fit)
+    }
+    if has_transfer { enqueue(mut plan, mut at_step, .Transfer) }
+    if smooth is .Some(action) { enqueue(mut plan, mut at_step, action) }
+    // Even deferred anchors require a scene before loading a clip.
+    if at_step != before || anchors { enqueue(mut plan, mut at_step, .Frame) }
+
+    if plan.clip != 0 { enqueue(mut plan, mut at_step, .Clip) }
+    if plan.mask_file != 0 { enqueue(mut plan, mut at_step, .Mask) }
+    if plan.output != 0 {
+        let save: EditorStep = if plan.clip != 0 { .SaveClip } else { .Save }
+        enqueue(mut plan, mut at_step, save)
+    }
+    if preview { enqueue(mut plan, mut at_step, if home { .Capture } else { .CaptureFrame }) }
+    if review_weights { enqueue(mut plan, mut at_step, .Review) }
+    if show_mask { enqueue(mut plan, mut at_step, .ShowMask) }
+    if inspect_mesh { enqueue(mut plan, mut at_step, .Inspect) }
+    if scan { enqueue(mut plan, mut at_step, .Scan) }
+    if view { enqueue(mut plan, mut at_step, .View) }
+    if align_preview { enqueue(mut plan, mut at_step, .PreviewAlignment) }
+    EditorRequest { plan, pairs }
+}

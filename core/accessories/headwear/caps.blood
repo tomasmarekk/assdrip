@@ -1,0 +1,351 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct CapSegment {
+    pub start: Position
+    pub end: Position
+}
+
+@repr(C) @derive(Copy)
+pub struct CapSeed {
+    pub center: Position
+    pub axis: Position
+    pub face: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct CapWalk {
+    pub depth: u64
+    pub count: u64
+}
+
+// Unlike the garment opening probe, the cap probe accepts the segment's
+// start and excludes its end. Edge contacts are valid from both sides.
+priv fn cap_pierce(t: [Position; 3], segment: CapSegment) -> Option<Position> {
+    let edge = sub3(t[1], t[0])
+    let other = sub3(t[2], t[0])
+    let ray = sub3(segment.end, segment.start)
+    let p = cross3(ray, other)
+    let det = dot3(edge, p)
+    if det.abs() < 1e-14 { return .None }
+    let v = sub3(segment.start, t[0])
+    let q = cross3(v, edge)
+    let u = dot3(v, p) / det
+    let w = dot3(ray, q) / det
+    let distance = dot3(other, q) / det
+    if distance >= 0.0 && distance < 1.0 && u >= 0.0 && w >= 0.0 && u + w <= 1.0 {
+        return .Some(add3(segment.start, scale3(ray, distance)))
+    }
+    .None
+}
+
+// Return count plus one, including seeds from earlier face batches.
+// A seventeenth hit deliberately disables the automatic cut.
+priv fn cap_seeds(
+    points: [Position], faces: [Triangle], offset: u64, paths: [CapSegment],
+    previous: u64, mut seeds: [CapSeed],
+) -> u64 {
+    if paths.len() > 6 || seeds.len() != 16 || previous > 16 ||
+        offset > 0xffffffffffffffff - faces.len() { return 0 }
+    for path in paths {
+        if !finite3(path.start) || !finite3(path.end) { return 0 }
+    }
+    let count = previous
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        for path in paths {
+            let .Some(center) = cap_pierce(tri, path) else { continue }
+            if count == 16 { return 18 }
+            let axis = layer_unit(sub3(path.end, path.start))
+            seeds[count] = CapSeed { center, axis, face: offset + i }
+            count += 1
+        }
+    }
+    count + 1
+}
+
+priv const NO_CORNER: u32 = 0xffffffff
+
+/// Build one reverse list of corners per seam. A sparse head indexed by
+/// the first vertex avoids a second pass to compact the seam IDs.
+priv fn cap_links(
+    faces: [Triangle], offset: u64, keys: [u64], mut heads: [u32], mut previous: [u32],
+) -> u32 {
+    if keys.len() != heads.len() || offset > 0x55555555 ||
+        faces.len() > 0x55555555 - offset || previous.len() != 3 * faces.len() { return 0 }
+    let j = 0u64
+    for face in faces {
+        for id in [face.a, face.b, face.c] {
+            let i = id.to_u64()
+            if i >= keys.len() { return 0 }
+            let key = keys[i]
+            if key > i || keys[key] != key { return 0 }
+            let corner = (offset * 3 + j).to_u32()
+            let older = heads[key]
+            if older != NO_CORNER && older >= corner { return 0 }
+            previous[j] = older
+            heads[key] = corner
+            j += 1
+        }
+    }
+    1
+}
+
+// Each position has one list of incident corners, including split UVs.
+// Lists are consumed in reverse insertion order, exactly as if all faces
+// were appended to the DFS stack. No material can be removed on overrun.
+// Return 1 when complete, 2 when the panel is too large, 3 to continue.
+priv fn cap_walk(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], cloth: [Triangle], keys: [u64], previous: [u32], mut heads: [u32],
+    seed: CapSeed, glove: u32, stamp: u32, mut seen: [u8], mut stack: [u32],
+    mut panel: [u32], mut walk: CapWalk,
+) -> u32 {
+    if glove > 1 || stamp == 0 || stamp > 16 || seed.face >= cloth.len() ||
+        keys.len() != points.len() || seen.len() != cloth.len() ||
+        cloth.len() > 0x55555555 || previous.len() != 3 * cloth.len() ||
+        panel.len() != cloth.len() / 12 || stack.len() < 1 ||
+        walk.depth > stack.len() || walk.count > panel.len() { return 0 }
+    if walk.depth == 0 {
+        if walk.count != 0 { return 0 }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, seed.center) else { return 0 }
+        let .Some(gap) = opening_gap(hit, seed.center) else { return 1 }
+        if gap >= -0.003 { return 1 }
+        stack[0] = NO_CORNER
+        walk.depth = 1
+    }
+    let radius = if glove == 1 { 0.047f64 } else { 0.059f64 }
+    let half_depth = if glove == 1 { 0.012f64 } else { 0.021f64 }
+    let cosine = if glove == 1 { 0.71f64 } else { 0.36f64 }
+    for _ in 0..256u64 {
+        if walk.depth == 0 { return 1 }
+        let top = walk.depth - 1
+        let corner = stack[top]
+        let id = seed.face
+        if corner == NO_CORNER {
+            walk.depth = top
+        } else {
+            if corner.to_u64() >= previous.len() { return 0 }
+            id = corner.to_u64() / 3
+            let next = previous[corner.to_u64()]
+            if next == NO_CORNER {
+                walk.depth = top
+            } else {
+                if next >= corner { return 0 }
+                stack[top] = next
+            }
+        }
+        if seen[id] == stamp.to_u8() { continue }
+        seen[id] = stamp.to_u8()
+        let .Some(t) = load_triangle(points, cloth, id) else { return 0 }
+        let center = divide3(add3(add3(t[0], t[1]), t[2]), 3.0)
+        let delta = sub3(center, seed.center)
+        let normal = layer_unit(face_cross(t[0], t[1], t[2]))
+        if panel_norm(delta) > radius || dot3(delta, seed.axis).abs() > half_depth ||
+            dot3(normal, seed.axis).abs() < cosine { continue }
+        if glove == 0 {
+            let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, center) else { return 0 }
+            if dot3(sub3(center, hit.point), hit.normal) > -0.0005 { continue }
+        }
+        if walk.count == panel.len() { return 2 }
+        panel[walk.count] = id.to_u32()
+        walk.count += 1
+        let face = cloth[id]
+        for v in [face.a, face.b, face.c] {
+            let key = keys[v.to_u64()]
+            if key >= heads.len() { return 0 }
+            let head = heads[key]
+            if head == NO_CORNER { continue }
+            if walk.depth >= stack.len() { return 0 }
+            stack[walk.depth] = head
+            walk.depth += 1
+            heads[key] = NO_CORNER
+        }
+    }
+    if walk.depth == 0 { 1 } else { 3 }
+}
+
+// Make the wrist, ankle and toe probes from the same first matching
+// palette indices as skin binding. Resolve a complete side before the
+// next side, so a missing joint still names the earliest failure.
+priv fn cap_ray(a: Position, b: Position, amount: f64) -> CapSegment {
+    CapSegment { start: a, end: add3(scale3(a, 1.0 - amount), scale3(b, amount)) }
+}
+
+priv fn cap_casts(
+    kind: u8, names: [u8], ends: [u32], origins: [Position], mut paths: Vec<CapSegment>,
+) -> str {
+    for s in 0..2u64 {
+        if kind < PROP_PAIR && s != kind.to_u64() { continue }
+        let side = if s == 0 { "l" } else { "r" }
+        if kind == PROP_GLOVES {
+            let hand = prop_anchor(names, ends, origins, "hand_$side")
+            if hand.id == ACCESSORY_ABSENT { return "hand_$side" }
+            let arm = prop_anchor(names, ends, origins, "lowerarm_$side")
+            if arm.id == ACCESSORY_ABSENT { return "lowerarm_$side" }
+            paths.push(cap_ray(hand.position, arm.position, 0.38))
+        } else {
+            let foot = prop_anchor(names, ends, origins, "foot_$side")
+            if foot.id == ACCESSORY_ABSENT { return "foot_$side" }
+            let ball = prop_anchor(names, ends, origins, "ball_$side")
+            if ball.id == ACCESSORY_ABSENT { return "ball_$side" }
+            let calf = prop_anchor(names, ends, origins, "calf_$side")
+            if calf.id == ACCESSORY_ABSENT { return "calf_$side" }
+            let toe = sub3(ball.position, foot.position)
+            toe.y = 0.0
+            paths.push(cap_ray(foot.position, calf.position, 0.39))
+            paths.push(CapSegment { start: foot.position, end: ball.position })
+            paths.push(CapSegment { start: ball.position, end: add3(ball.position, scale3(toe, 0.39)) })
+        }
+    }
+    ""
+}
+
+// Resolve all probes before the host builds the wearer's surface index.
+// Explicit rays retain the same endpoint semantics as anatomical rays.
+@export("ad_cap_seeds")
+pub fn cap_scan(
+    points: [Position], faces: [Triangle], kind: u8, paths: [CapSegment],
+    names: [u8], ends: [u32], origins: [Position], mut seeds: [CapSeed],
+    mut issue: [u8], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    let rays: Vec<CapSegment> = Vec.with_capacity(6)
+    if kind == 255 {
+        if paths.len() > 6 || names.len() != 0 || ends.len() != 0 || origins.len() != 0 { return 0 }
+        for path in paths { rays.push(path) }
+    } else {
+        if kind > PROP_GLOVES || paths.len() != 0 || ends.len() != origins.len() + 1 ||
+            ends[0] != 0 || ends[origins.len()].to_u64() != names.len() { return 0 }
+        for i in 0..origins.len() { if ends[i] > ends[i + 1] { return 0 } }
+        let missing = cap_casts(kind, names, ends, origins, mut rays)
+        if missing.len() != 0 {
+            let _ = write_label(mut issue, "This rig has no $missing joint. Choose manual fitting.")
+            return 0
+        }
+    }
+    let count = 0u64
+    let first = 0u64
+    while first < faces.len() {
+        if stopped(stop) { return 19 }
+        let end = std.num.min(faces.len(), first + 2048)
+        let result = cap_seeds(points, faces[first..end], first, rays, count, mut seeds)
+        if result == 0 { return 0 }
+        if result == 18 { return 1 }
+        count = result - 1
+        first = end
+    }
+    count + 1
+}
+
+// Process the seeds in encounter order. Head links are deliberately
+// consumed across walks, so each connected panel is considered once.
+priv fn cap_panels(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], cloth: [Triangle], keys: [u64], seeds: [CapSeed],
+    glove: u32, mut mask: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let count = cloth.len()
+    if seeds.len() > 16 || count > 0x55555555 || keys.len() != points.len() ||
+        mask.len() != count || glove > 1 { return 0 }
+    if stopped(stop) { return 3 }
+    let previous = Vec.filled(3 * count, NO_CORNER)
+    let heads = Vec.filled(keys.len(), NO_CORNER)
+    let first = 0u64
+    while first < count {
+        if stopped(stop) { return 3 }
+        let end = std.num.min(first + 2048, count)
+        if cap_links(cloth[first..end], first, keys, mut heads,
+            mut previous[3 * first..3 * end]) != 1 { return 0 }
+        for i in first..end { mask[i] = 0 }
+        first = end
+    }
+    let seen = Vec.filled(count, 0u8)
+    let panel = Vec.filled(count / 12, 0u32)
+    let stack = Vec.filled(3 * panel.len() + 1, 0u32)
+    for i in 0..seeds.len() {
+        let seed = seeds[i]
+        if seed.face >= count { return 0 }
+        if mask[seed.face] != 0 { continue }
+        let walk = CapWalk { depth: 0, count: 0 }
+        loop {
+            if stopped(stop) { return 3 }
+            let code = cap_walk(skin, faces, flags, order, nodes, points, cloth, keys,
+                previous, mut heads, seed, glove, i.to_u32() + 1, mut seen, mut stack,
+                mut panel, mut walk)
+            if code == 1 { break }
+            if code != 3 { return code }
+        }
+        if walk.count >= 3 {
+            for j in 0..walk.count {
+                if j % 2048 == 0 && stopped(stop) { return 3 }
+                mask[panel[j].to_u64()] = 1
+            }
+        }
+    }
+    1
+}
+
+// Reassemble adjacent primitives of a single named glove. A split for
+// 16-bit indices must not interrupt the bevel at the wrist.
+priv fn cap_bevels(
+    points: [Position], cloth: [Triangle], parts: [PairPart], names: [u8],
+    mut mask: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let first = 0u64
+    let at = 0u64
+    while first < parts.len() {
+        if stopped(stop) { return 3 }
+        let group = parts[first]
+        if group.name_end < at || group.name_end > names.len() { return 0 }
+        let name = names[at..group.name_end]
+        let end = group.end
+        at = group.name_end
+        first += 1
+        while name.len() != 0 && first < parts.len() {
+            if first % 1024 == 0 && stopped(stop) { return 3 }
+            let part = parts[first]
+            if part.name_end < at || part.name_end > names.len() { return 0 }
+            if part.start != end || name != names[at..part.name_end] { break }
+            at = part.name_end
+            end = part.end
+            first += 1
+        }
+        if group.start > end || end > cloth.len() { return 0 }
+        let n = end - group.start
+        let hit = for i in group.start..end {
+            if i % 4096 == 0 && stopped(stop) { return 3 }
+            if mask[i] != 0 { break true }
+        } else { false }
+        if !hit { continue }
+        let bits = Vec.filled((n + 7) / 8, 0u8)
+        let status = cuff_cut(points, cloth[group.start..end], mask[group.start..end], stop, mut bits)
+        if status == 2 { continue }
+        if status != 1 { return status }
+        for i in 0..n {
+            if i % 4096 == 0 && stopped(stop) { return 3 }
+            mask[group.start + i] |= (bits[i / 8] >> (i % 8).to_u8()) & 1
+        }
+    }
+    if at == names.len() { 1 } else { 0 }
+}
+
+@export("ad_cap_mask")
+pub fn cap_mask(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], cloth: [Triangle], keys: [u64], seeds: [CapSeed],
+    glove: u32, parts: [PairPart], names: [u8], mut mask: [u8], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let status = cap_panels(skin, faces, flags, order, nodes, points, cloth, keys,
+        seeds, glove, mut mask, stop)
+    if status != 1 { return status }
+    if glove == 1 {
+        let bevels = cap_bevels(points, cloth, parts, names, mut mask, stop)
+        if bevels != 1 { return bevels }
+    }
+    let removed = 0u64
+    for i in 0..mask.len() {
+        if i % 4096 == 0 && stopped(stop) { return 3 }
+        removed += mask[i].to_u64()
+    }
+    if removed > cloth.len() / 10 { 2 } else { 1 }
+}

@@ -1,0 +1,93 @@
+namespace ad_core
+
+// The FBX parser supplies cluster indices, not skeleton bone IDs. A vertex
+// can have many terms for one bone, including across input page boundaries.
+@repr(C) @derive(Copy)
+pub struct FbxTerm {
+    pub cluster: u32
+    pub value: f64
+}
+
+@repr(C)
+pub struct FbxRead {
+    pub next: u64 = 0
+    pub offset: u64 = 0
+    pub consumed: u64 = 0
+    pub count: u64 = 0
+    pub bones: [u32; 64] = [0; 64]
+    pub sums: [f64; 64] = [0.0; 64]
+}
+
+// Merge duplicates in encounter order. The total must be accumulated
+// later in increasing BoneId order, exactly as with the original ordered map.
+priv fn fbx_term(mut read: FbxRead, bone: u32, value: f64) {
+    if value == 0.0 || read.count > 64 { return }
+    let i = 0u64
+    while i < read.count && read.bones[i] < bone { i += 1 }
+    if i < read.count && read.bones[i] == bone {
+        read.sums[i] += value
+        return
+    }
+    if read.count == 64 {
+        // Keep checking cluster indices and weights until the row ends.
+        // An invalid input term precedes the too-many-influences error.
+        read.count = 65
+        return
+    }
+    let j = read.count
+    while j > i {
+        read.bones[j] = read.bones[j - 1]
+        read.sums[j] = read.sums[j - 1]
+        j -= 1
+    }
+    read.bones[i] = bone
+    read.sums[i] = value
+    read.count += 1
+}
+
+/// Read one bounded stream page. Completed input counts become absolute
+/// skin offsets. Only a complete, validated draft can be published.
+/// 1 complete, 2 unknown cluster, 3 bad weight, 4 unusable row, 5 more terms.
+@export("ad_fbx_reference")
+pub fn fbx_reference(
+    matrix: [f64], joints: [u32], terms: [FbxTerm], mut points: [Position],
+    mut counts: [u32], mut read: FbxRead, mut output: [Influence],
+) -> u32 {
+    if matrix.len() != 16 || points.len() != counts.len() || read.next > points.len() ||
+        read.offset > 0xffffffff || read.count > 65 || read.count > read.consumed { return 0 }
+    let at = 0u64
+    let written = 0u64
+    while read.next < points.len() {
+        let i = read.next
+        let n = counts[i].to_u64()
+        if read.consumed > n { return 0 }
+        while read.consumed < n {
+            if at == terms.len() { return if at > 0 { 5 } else { 0 } }
+            let term = terms[at]
+            let cluster = term.cluster.to_u64()
+            if cluster >= joints.len() { return 2 }
+            if !term.value.is_finite() || term.value < 0.0 { return 3 }
+            fbx_term(mut read, joints[cluster], term.value)
+            read.consumed += 1
+            at += 1
+        }
+        if read.count == 0 || read.count > 64 { return 4 }
+        let total = 0.0f64
+        for j in 0..read.count { total += read.sums[j] }
+        if !total.is_finite() || total <= 0.0 { return 4 }
+        if read.count > output.len() - written || read.count > 0xffffffff - read.offset { return 0 }
+        for j in 0..read.count {
+            output[written + j] = Influence {
+                bone: read.bones[j], weight: (read.sums[j] / total).to_f32(),
+            }
+        }
+        points[i] = skin_point(matrix, points[i])
+        written += read.count
+        read.offset += read.count
+        counts[i] = read.offset.to_u32()
+        read.count = 0
+        read.consumed = 0
+        read.next += 1
+    }
+    if at == terms.len() && read.consumed == 0 { 1 } else { 0 }
+}

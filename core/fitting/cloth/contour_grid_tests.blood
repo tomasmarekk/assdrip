@@ -1,0 +1,172 @@
+namespace ad_core
+
+priv fn blank_contour_site() -> ExactSite { ExactSite { key: [0; 3], child: [0; 2] } }
+
+priv fn signed_site(site: ExactSite) -> [i64; 3] {
+    [site.key[0].to_i64() - 2147483648, site.key[1].to_i64() - 2147483648,
+     site.key[2].to_i64() - 2147483648]
+}
+
+priv fn blank_contour_row() -> ContourSample {
+    ContourSample { index: 0, strength: 0.0, nodes: [LatticeNode { id: 0, weight: 0.0 }; 8] }
+}
+
+test "contour lattice weights use floor and x y z corner bits in that order" {
+    let rows = [blank_contour_row(), blank_contour_row()]
+    let sites = [blank_contour_site(); 24]
+    let buckets = [0u32; 4]
+    let mass: [f64; 0] = []
+    let grid = ContourGrid { used: 0, rows: 0 }
+    let points = [point3(-1.5, 1.0, 3.5), point3(0.0, -0.0, -2.0)]
+    assert contour_cells(points, 0, 2.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 1
+    assert grid.rows == 2 && grid.used == 16
+    assert std.slice.eq(signed_site(sites[0]), [-1i64, 0, 1])
+    let weights = [0.09375f64, 0.03125, 0.09375, 0.03125, 0.28125, 0.09375, 0.28125, 0.09375]
+    for i in 0..8u64 {
+        assert rows[0].nodes[i].id == i && rows[0].nodes[i].weight == weights[i]
+        assert rows[1].nodes[i].id == i + 8
+        assert rows[1].nodes[i].weight == if i == 0 { 1.0f64 } else { 0.0 }
+    }
+    assert rows[1].index == 1 && rows[1].strength == 1.0
+    let large = [point3(-1e20, 2147483648.0, 1e20)]
+    assert contour_cells(large, 0, 1.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows[..1], mut mass, mut grid) == 1
+    assert grid.rows == 1 && grid.used == 24
+    assert std.slice.eq(signed_site(sites[16]), [-2147483648i64, 2147483647, 2147483647])
+    assert std.slice.eq(signed_site(sites[23]), [-2147483647i64, 2147483648, 2147483648])
+    grid.used = 0
+    assert contour_cells(points, 0, 0.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 0
+    assert contour_cells(points, 0, 1.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows[..1], mut mass, mut grid) == 0
+}
+
+test "contour lattice keeps short locks and the half-open torso band" {
+    let points = [point3(0.0, 0.7, 1.0), point3(0.0, 0.52, 1.0),
+        point3(0.0, 0.89, 1.0), point3(0.0, 0.5535, 1.0), point3(0.0, 0.8, 1.0)]
+    let rows = [blank_contour_row(), blank_contour_row(), blank_contour_row(), blank_contour_row(), blank_contour_row()]
+    let sites = [blank_contour_site(); 40]
+    let buckets = [0u32; 8]
+    let mass: [f64; 0] = []
+    let grid = ContourGrid { used: 0, rows: 0 }
+    assert contour_cells(points, 0, 0.023, [1], 0.0, 1.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 1
+    assert grid.rows == 3
+    assert rows[0].index == 1 && rows[0].strength == 0.0
+    assert rows[1].index == 3 && (rows[1].strength - 0.5).abs() < 1e-14
+    assert rows[2].index == 4 && rows[2].strength == 1.0
+}
+
+test "later lattice pages keep absolute IDs through locks, compaction and short masks" {
+    let rows = [blank_contour_row(), blank_contour_row(), blank_contour_row()]
+    let sites = [blank_contour_site(); 24]
+    let buckets = [0u32; 4]
+    let mass = [-9.0f64; 24]
+    let grid = ContourGrid { used: 0, rows: 0 }
+    let p = point3(0.0, 0.75, 0.0)
+    let locks = [0u8, 0, 1]
+    assert contour_cells([p,p,p], 2, 1.0, locks, 0.0, 1.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 1
+    assert grid.rows == 2 && grid.used == 8
+    assert rows[0].index == 3 && rows[1].index == 4 && mass[0] == 0.5
+    assert contour_cells([p,p,p], 0xffffffffffffffff, 1.0, locks, 0.0, 1.0, mut sites,
+        mut buckets, mut rows, mut mass, mut grid) == 0
+    assert grid.rows == 2 && grid.used == 8 && mass[0] == 0.5
+}
+
+test "contour sites retain order across batches even with a single bucket" {
+    let rows = [blank_contour_row()]
+    let sites = [blank_contour_site(); 24]
+    let buckets = [0u32]
+    let mass = [-9.0f64; 24]
+    let grid = ContourGrid { used: 0, rows: 0 }
+    let a = point3(1.0, 0.0, 0.0)
+    let b = point3(0.0, 0.0, 0.0)
+    for p in [a, b, a, b] {
+        assert contour_cells([p], 0, 1.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 1
+        assert grid.rows == 1
+        if p == b {
+            assert rows[0].nodes[0].id == 8 && rows[0].nodes[1].id == 0
+        } else {
+            assert rows[0].nodes[0].id == 0 && rows[0].nodes[1].id == 1
+        }
+    }
+    assert grid.used == 12
+    assert mass[0] == 2.0 && mass[8] == 2.0 && mass[11] == 0.0 && mass[12] == -9.0
+    let out = [0u64; 72]
+    assert contour_pairs(sites[..12], buckets, 0, 12, mut out) == 21
+    for i in 1..20u64 {
+        let j = 2 * i
+        assert out[j] > out[j - 2] || (out[j] == out[j - 2] && out[j + 1] > out[j - 1])
+    }
+    assert contour_pairs(sites[..12], buckets, 8, 1, mut out) == 4
+    assert std.slice.eq(out[..6], [8u64, 0, 8, 9, 8, 10])
+}
+
+test "contour index rejects invalid capacity, cyclic child IDs and out-of-range keys" {
+    let rows = [blank_contour_row()]
+    let sites = [blank_contour_site(); 9]
+    let buckets = [0u32; 3]
+    let mass: [f64; 0] = []
+    let grid = ContourGrid { used: 1, rows: 0 }
+    let p = [point3(1.0, 0.0, 0.0)]
+    assert contour_cells(p, 0, 1.0, [], 0.0, 0.0, mut sites, mut buckets, mut rows, mut mass, mut grid) == 0
+    assert contour_cells(p, 0, 1.0, [], 0.0, 0.0, mut sites[..8], mut buckets[..1], mut rows, mut mass, mut grid) == 0
+    buckets[0] = 1
+    sites[0].child[1] = 1
+    assert contour_cells(p, 0, 1.0, [], 0.0, 0.0, mut sites, mut buckets[..1], mut rows, mut mass, mut grid) == 0
+    let out = [0u64; 6]
+    sites[0].key[0] = 4294967297
+    assert contour_pairs(sites[..1], buckets[..1], 0, 1, mut out) == 0
+    assert contour_pairs(sites[..1], buckets[..1], 1, 1, mut out) == 0
+}
+
+test "contour mass accumulates repeated corners at the same node" {
+    let row = ContourSample { index: 5, strength: 0.2, nodes: [LatticeNode { id: 1, weight: 0.125 }; 8] }
+    let weights = [0.5f64, 1.5]
+    assert contour_mass([row], mut weights) == 1 && weights[1] == 2.5
+    let bad = ContourSample { index: 0, strength: 1.0, nodes: [LatticeNode { id: 4, weight: 1.0 }; 8] }
+    assert contour_mass([bad], mut weights) == 0
+}
+
+test "contour panel cut keeps seam duplicates and joins the two low corners" {
+    let high = point3(0.0, 0.01, 0.0)
+    let low = point3(0.0, -0.5, 0.0)
+    let points = [high, low, high, low, low, low]
+    let faces = [Triangle { a: 4, b: 3, c: 2, slot: 0 }, Triangle { a: 5, b: 1, c: 2, slot: 0 }]
+    let parent = [0u64, 1, 2, 3, 0, 3]
+    assert contour_panels(points, faces[0..1], 0.5, 0, mut parent) == 1
+    assert contour_panels(points, faces[1..2], 0.5, 1, mut parent) == 1
+    assert std.slice.eq(parent, [0u64, 0, 2, 0, 0, 0])
+    assert contour_panels(points[0..5], faces, 0.5, 0, mut parent) == 0
+    let invalid = [Triangle { a: 0, b: 0, c: 6, slot: 0 }]
+    assert contour_panels(points, invalid, 0.5, 0, mut parent) == 0
+}
+
+test "contour pairs keep the leading face root across batches" {
+    let faces = [Triangle { a: 3, b: 1, c: 2, slot: 0 }, Triangle { a: 5, b: 0, c: 4, slot: 0 },
+        Triangle { a: 6, b: 1, c: 0, slot: 0 }]
+    let parent = [0u64, 1, 2, 3, 4, 5, 6]
+    assert join_fold(faces, FacePair { first: 0, second: 1 }, mut parent)
+    assert std.slice.eq(parent, [3u64, 3, 3, 3, 3, 3, 6])
+    assert join_fold(faces, FacePair { first: 2, second: 0 }, mut parent)
+    assert parent[3] == 6 && parent[6] == 6
+    assert !join_fold(faces, FacePair { first: 3, second: 1 }, mut parent)
+    parent[6] = 8
+    assert !join_fold(faces, FacePair { first: 2, second: 1 }, mut parent)
+}
+
+test "contour cut checks stop on the first invalid page and skips it for an empty mesh" {
+    let points = [point3(0.0,-0.5,0.0); 3]
+    let parent = [0u64,1,2]
+    let faces = Vec.filled(2049, Triangle { a: 0, b: 1, c: 2, slot: 0 })
+    faces[2048].b = 3
+    let mask: [u8; 1] = [0]
+    assert connected_panels([], [], [0.5], mut parent, [], mut mask[..0], { _ => true }) == 1
+    assert connected_panels(points, faces, [0.5], mut parent, [], mut mask[..0], { first => first == 2048 }) == 3
+    assert parent == [0u64,0,0]
+    assert connected_panels(points, faces, [0.5], mut parent, [], mut mask[..0], { _ => false }) == 0
+}
+
+test "arm and glove queries decode the sign bias including the last upper corner" {
+    let site = ExactSite { key: [1,4294967296,2147483648], child: [0; 2] }
+    let .Some(p) = lattice_position(site, 1.0) else { assert false; return }
+    assert p == point3(-2147483647.0, 2147483648.0, 0.0)
+    site.key[1] += 1
+    assert lattice_position(site, 1.0) == .None
+}

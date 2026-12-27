@@ -1,0 +1,206 @@
+namespace ad_core
+
+@repr(C)
+pub struct GloveRow {
+    pub digits: [GloveFinger; 4]
+    pub across: Position
+    pub along: Position
+    pub score: f64
+}
+
+@repr(C)
+pub struct GloveScan {
+    pub best: GloveRow
+    pub principal: Position
+    pub lo: f64
+    pub span: f64
+    pub step: u64
+    pub total: u64
+    pub depth: f64
+}
+
+priv fn empty_glove_row() -> GloveRow {
+    let v = panel_zero()
+    GloveRow { digits: [GloveFinger { base: v, tip: v, height: 0.0 }; 4], across: v, along: v, score: 0.0 }
+}
+
+priv fn empty_glove_scan() -> GloveScan {
+    GloveScan { best: empty_glove_row(), principal: panel_zero(), lo: 0.0, span: 0.0, step: 0, total: 0, depth: 0.0 }
+}
+
+// The four tallest components are already in descending height order.
+// Sort stably across their bases, then put the shorter outer digit first.
+priv fn glove_row_score(along: Position, mut row: GloveRow) -> u32 {
+    let bases = [panel_zero(); 4]
+    for i in 0..4u64 {
+        bases[i] = row.digits[i].base
+        if !finite3(bases[i]) { return 3 }
+    }
+    let principal = panel_zero()
+    if glove_axis(bases, mut principal) == 0 { return 1 }
+    let side = sub3(principal, scale3(along, dot3(principal, along)))
+    let .Some(across) = unit3(side) else { return 1 }
+    for i in 1..4u64 {
+        let digit = row.digits[i]
+        let x = dot3(digit.base, across)
+        let j = i
+        while j > 0 && dot3(row.digits[j - 1].base, across).cmp(x) == .Greater {
+            row.digits[j] = row.digits[j - 1]
+            j -= 1
+        }
+        row.digits[j] = digit
+    }
+    let gaps = [0.0f64; 3]
+    let width = 0.0f64
+    let low = std.f64.INFINITY
+    let high = 0.0f64
+    for i in 0..3u64 {
+        let gap = dot3(sub3(row.digits[i + 1].base, row.digits[i].base), across)
+        gaps[i] = gap
+        width += gap
+        low = low.min(gap)
+        high = high.max(gap)
+    }
+    if low < 0.035 || low < high * 0.38 || width < 0.185 || width > 0.62 { return 1 }
+    let normal = cross3(across, along)
+    let front = -std.f64.INFINITY
+    let back = std.f64.INFINITY
+    let shortest = 1.0f64
+    let tallest = 0.0f64
+    for i in 0..4u64 {
+        let z = dot3(bases[i], normal)
+        front = front.max(z)
+        back = back.min(z)
+        shortest = shortest.min(row.digits[i].height)
+        tallest = tallest.max(row.digits[i].height)
+    }
+    let skew = front - back
+    let range = tallest - shortest
+    if skew > 0.12 || range < 0.048 || range >= 0.24 { return 1 }
+    row.along = along
+    row.across = across
+    if row.digits[0].height > row.digits[3].height {
+        for i in 0..2u64 {
+            let digit = row.digits[i]
+            row.digits[i] = row.digits[3 - i]
+            row.digits[3 - i] = digit
+        }
+        row.across = scale3(across, -1.0)
+    }
+    let spread = 0.0f64
+    for gap in gaps {
+        let d = gap - width / 3.0
+        spread += d * d
+    }
+    let sum = 0.0f64
+    for digit in row.digits { sum += digit.height }
+    row.score = sum / 4.0 - 0.60 * skew - 0.90 * (spread / 3.0).sqrt()
+    if row.score > 0.09 { 2 } else { 1 }
+}
+
+priv fn glove_direction(axis: Position, s: GloveScan) -> Position {
+    let d = if s.step < 20 { axis } else { s.principal }
+    if s.step % 20 < 10 { d } else { scale3(d, -1.0) }
+}
+
+// Visit ten sections in each sign of the box axis and the principal axis.
+// Return 4 only when another nonempty span needs a cancellation checkpoint.
+priv fn glove_next_cut(points: [Position], axis: Position, mut s: GloveScan) -> u32 {
+    while s.step < s.total {
+        if s.step % 10 != 0 { return 4 }
+        let along = glove_direction(axis, s)
+        let lo = std.f64.INFINITY
+        let hi = -std.f64.INFINITY
+        for p in points {
+            let d = dot3(p, along)
+            lo = lo.min(d)
+            hi = hi.max(d)
+        }
+        s.lo = lo
+        s.span = hi - lo
+        if s.span != 0.0 { return 4 }
+        s.step += 10
+    }
+    if s.best.score > 0.0 { 2 } else { 1 }
+}
+
+priv fn glove_begin(points: [Position], axis: Position, mut s: GloveScan) -> u32 {
+    if points.len() == 0 { return 1 }
+    for p in points { if !finite3(p) { return 3 } }
+    s.best.score = 0.0
+    s.step = 0
+    s.total = if glove_axis(points, mut s.principal) == 1 { 40 } else { 20 }
+    glove_next_cut(points, axis, mut s)
+}
+
+priv fn glove_cut(
+    points: [Position], offsets: [u64], links: [u64], along: Position, cut: f64, span: f64,
+    mut row: GloveRow,
+) -> u32 {
+    let status = glove_candidates(points, offsets, links, along, cut, span, mut row.digits)
+    if status != 2 { return status }
+    glove_row_score(along, mut row)
+}
+
+priv fn glove_next_row(points: [Position], offsets: [u64], links: [u64], axis: Position, mut s: GloveScan) -> u32 {
+    if (s.total != 20 && s.total != 40) || s.step >= s.total { return 0 }
+    let along = glove_direction(axis, s)
+    let cut = s.lo + s.span * (0.84 - 0.035 * (s.step % 10).to_f64())
+    let candidate = empty_glove_row()
+    let status = glove_cut(points, offsets, links, along, cut, s.span, mut candidate)
+    if status == 0 || status == 3 { return status }
+    if status == 2 && candidate.score > s.best.score { s.best = move candidate }
+    s.step += 1
+    glove_next_cut(points, axis, mut s)
+}
+
+priv fn glove_palm_local(p: Position, base: Position, x: Position, y: Position, z: Position) -> Position {
+    let v = sub3(p, base)
+    point3(dot3(x, v), dot3(y, v), dot3(z, v))
+}
+
+// The fingertips define a transverse axis. Thumb depth in the wrist
+// frame distinguishes hands exported at unrelated rotations.
+priv fn glove_measure_palm(points: [Position], row: GloveRow, mut depth: f64) -> u32 {
+    if row.score < 0.15 { return 1 }
+    let band = empty_band()
+    for p in points { if dot3(p, row.along) < -0.25 { include_point(mut band, p) } }
+    let .Some(wrist) = band_center(band) else { return 1 }
+    let end = panel_zero()
+    let base = panel_zero()
+    for d in row.digits {
+        end = add3(end, d.tip)
+        base = add3(base, d.base)
+    }
+    end = scale3(end, 0.25)
+    base = scale3(base, 0.25)
+    let .Some(y) = unit3(sub3(wrist, end)) else { return 1 }
+    let .Some(z) = unit3(cross3(row.across, y)) else { return 1 }
+    let x = cross3(y, z)
+    let palm = empty_band()
+    for p in points {
+        let q = glove_palm_local(p, base, x, y, z)
+        if q.y >= 0.0 && q.y < 0.44 { include_point(mut palm, q) }
+    }
+    let offset = palm.hi.x + palm.lo.x
+    if !(offset >= 0.035 && offset < 0.32) { return 1 }
+    let thumb = empty_band()
+    for p in points {
+        let q = glove_palm_local(p, base, x, y, z)
+        if q.y >= 0.0 && q.y < 0.44 && q.x > palm.hi.x - 0.045 { include_point(mut thumb, q) }
+    }
+    let .Some(mid) = band_center(thumb) else { return 1 }
+    if !finite3(mid) || dot3(sub3(end, base), z) * mid.z < -0.0005 { return 1 }
+    depth = mid.z
+    2
+}
+
+// An island is already normalized by its longest side. Preserve errors
+// separately from an ordinary absence of a credible row or thumb.
+priv fn island_palm(samples: [Position], offsets: [u64], links: [u64], axis: Position, mut depth: f64) -> u32 {
+    let s = empty_glove_scan()
+    let status = glove_begin(samples, axis, mut s)
+    while status == 4 { status = glove_next_row(samples, offsets, links, axis, mut s) }
+    if status != 2 { return status }
+    glove_measure_palm(samples, s.best, mut depth)
+}

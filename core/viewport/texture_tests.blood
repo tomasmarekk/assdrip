@@ -1,0 +1,55 @@
+namespace ad_core
+
+test "nearest sampling preserves alpha and rounds ORM after texel selection" {
+    let src = [1u8, 1, 1, 40, 4, 5, 200, 80, 7, 8, 9, 120, 10, 11, 12, 160]
+    let out = [0u8; 8]
+    let plan = TexturePlan { width: 4, height: 1, columns: 2, rows: 1, channels: 4, roughness: 0.5, metallic: 2.0 }
+    assert material_pixels(plan, src, mut out) == 1
+    assert out == [4u8, 5, 200, 80, 10, 11, 12, 160]
+    plan.channels = 3
+    assert material_pixels(plan, src, mut out[..6]) == 1
+    assert std.bytes.eq(out[..6], [4u8, 3, 255, 10, 6, 24])
+}
+
+test "material sampling refuses malformed buffers and impossible dimensions" {
+    let src = [1u8; 4]
+    let out = [0u8; 4]
+    let plan = TexturePlan { width: 1, height: 1, columns: 1, rows: 1, channels: 4, roughness: 1.0, metallic: 1.0 }
+    assert material_pixels(plan, src[..3], mut out) == 0
+    assert material_pixels(plan, src, mut out[..3]) == 0
+    plan.channels = 2
+    assert material_pixels(plan, src, mut out[..2]) == 0
+    plan.channels = 4
+    plan.columns = 0
+    assert material_pixels(plan, src, mut out[..0]) == 0
+    plan.columns = 2
+    assert material_pixels(plan, src, mut out) == 0
+    plan.columns = 1
+    plan.width = 0xffffffff
+    plan.height = 0xffffffff
+    assert material_pixels(plan, src, mut out) == 0
+    assert out == [0u8; 4]
+}
+
+test "material admission sizes the output before writing and rejects a stale shape" {
+    let source = [37u8; 84]
+    let out = [0u8; 36]
+    let size = [0u32; 2]
+    assert material_map(7, 3, 4, 3, 1.0, 1.0, source, mut size, mut out[..0]) == 1
+    assert size == [4u32, 1]
+    assert material_map(3, 7, 4, 3, 1.0, 1.0, source, mut size, mut out[..12]) == 0
+    assert material_map(7, 3, 4, 3, 1.0, 1.0, source, mut size, mut out) == 0
+    assert out == [0u8; 36]
+    assert material_map(7, 3, 4, 3, 1.0, 1.0, source, mut size, mut out[..12]) == 1
+    for i in 0..12u64 { assert out[i] == 37 }
+    assert material_map(1, 21, 1, 4, 1.0, 1.0, source, mut size, mut out[..0]) == 1
+    assert size == [1u32, 1]
+    assert material_map(7, 3, 2048, 4, 1.0, 1.0, source, mut size, mut out[..0]) == 1
+    assert size == [7u32, 3]
+    assert material_map(7, 3, 0, 4, 1.0, 1.0, source, mut size, mut out[..0]) == 0
+    assert material_map(7, 3, 2049, 4, 1.0, 1.0, source, mut size, mut out[..0]) == 0
+    assert material_map(7, 3, 1, 4, 1.0, 1.0, source[..83], mut size, mut out[..0]) == 0
+    assert material_map(0xffffffff, 7, 1, 4, 1.0, 1.0, source, mut size, mut out[..0]) == 0
+    assert material_map(0, 0, 1, 4, 1.0, 1.0, [], mut size, mut out[..0]) == 0
+    assert size == [7u32, 3]
+}

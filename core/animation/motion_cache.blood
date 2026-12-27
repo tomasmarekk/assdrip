@@ -1,0 +1,57 @@
+namespace ad_core
+
+// A transfer retains exactly the grid prefix. A page may pause for site
+// capacity before the next query, without repeating earlier insertions.
+@repr(C) @derive(Copy)
+pub struct MotionPage {
+    pub used: u64
+    pub next: u64
+    pub pending: u64
+}
+
+/// Resolve the nonzero corners first. Both signs of zero are significant
+/// in this cache. A saddle probe has unit basis, unlike the four or eight
+/// shifted grids, and always gets its own uncached hit after the prefix.
+@export("ad_motion_cache")
+pub fn motion_cache(
+    mut queries: [SeamQuery], mut sites: [ExactSite], mut buckets: [u32],
+    mut pending: [Position], mut page: MotionPage,
+) -> u32 {
+    if queries.len() > 256 * 65 || page.pending > pending.len() ||
+        page.used > sites.len() || page.next > queries.len() ||
+        page.pending > page.next || page.pending > page.used { return 0 }
+    for i in page.next..queries.len() {
+        let q = queries[i]
+        if !(q.basis > 0.0 && q.basis <= 1.0) || !finite3(q.point) { return 0 }
+        if q.basis == 1.0 { continue }
+        let key = [q.point.x.to_bits(), q.point.y.to_bits(), q.point.z.to_bits()]
+        if page.used == sites.len() {
+            // A full index can satisfy a hit without growing the site's storage.
+            let .Some(id) = exact_lookup(key, sites, buckets) else { return 0 }
+            if id < page.used {
+                queries[i].node = id
+                continue
+            }
+            page.next = i
+            return 2
+        }
+        let .Some(id) = exact_insert(key, mut sites, mut buckets, page.used) else { return 0 }
+        queries[i].node = id
+        if id == page.used {
+            if page.pending >= pending.len() { return 0 }
+            pending[page.pending] = q.point
+            page.pending += 1
+            page.used += 1
+        }
+    }
+    page.next = queries.len()
+    let first = page.used - page.pending
+    for q in mut queries {
+        if q.basis != 1.0 { continue }
+        if page.pending >= pending.len() { return 0 }
+        q.node = first + page.pending
+        pending[page.pending] = q.point
+        page.pending += 1
+    }
+    1
+}

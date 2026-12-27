@@ -1,0 +1,213 @@
+namespace ad_core
+
+test "strain support caches the initial clearance across three kinds of projection" {
+    let z = panel_zero()
+    let skin = [z, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: z, high: point3(1.0, 1.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let start = [point3(0.25, 0.25, 0.004)]
+    let cache = [SkinSupport { point: z, normal: z, gap: 0.0, state: 0 }]
+    let trial = [point3(0.25, 0.25, -0.003)]
+    assert strain_support(skin, faces, [0], [0], nodes, start, [], [], 0, 0, mut cache, mut trial) == 1
+    assert cache[0].state == 1 && (trial[0].z - 0.001).abs() < 1e-14
+    assert strain_support(skin, faces, [0], [0], nodes, start, [], [], 1, 0, mut cache, mut trial) == 1
+    assert (trial[0].z - 0.002).abs() < 1e-14
+    let shift = [point3(0.0, 0.0, -0.04)]
+    let row = [LatticeNode { id: 0, weight: 0.125 }; 8]
+    assert strain_support(skin, faces, [0], [0], nodes, start, row, shift, 2, 0, mut cache, mut trial) == 1
+    assert (trial[0].z - 0.0007).abs() < 1e-14
+    assert strain_support(skin, faces, [0], [0], nodes, start, row, [], 2, 0, mut cache, mut trial) == 0
+    assert strain_support(skin, faces, [0], [0], nodes, start, row[..7], shift, 2, 0, mut cache, mut trial) == 0
+    cache[0].state = 0
+    let before = trial[0]
+    assert strain_support([], [], [], [], [], start, row, [z], 2, 0, mut cache, mut trial) == 1
+    assert cache[0].state == 0 && trial[0] == before
+}
+
+test "patch pressure preserves exact seam indices and rejects incomplete corner records" {
+    let z = panel_zero()
+    let body = [point3(-0.2, -0.2, 0.0), point3(0.2, -0.2, 0.0), point3(0.0, 0.2, 0.0)]
+    let cloth = [point3(-0.008, -0.008, -0.001), point3(0.008, -0.008, 0.001), point3(0.0, 0.008, 0.001)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corner = SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }
+    let corners = [corner; 3]
+    let delta = [z; 3]
+    let mass = [0.0f64; 3]
+    let ids = [0u64, 1, 2]
+    assert strain_pressure(body, faces, corners, mut cloth, faces, [0, 0], 0, ids, [], mut delta, mut mass) == 1
+    assert (delta[0].z - 0.0025).abs() < 1e-14 && (delta[1].z - 0.0005).abs() < 1e-14
+    assert strain_pressure(body, faces, corners[..2], mut cloth, faces, [0, 0], 0, ids, [], mut delta, mut mass) == 0
+    assert strain_pressure(body, faces, [corner; 4], mut cloth, faces, [0, 0], 0, ids, [], mut delta, mut mass) == 0
+    assert strain_pressure(body, faces, corners, mut cloth, faces, [0, 8], 0, ids, [], mut delta, mut mass) == 0
+    assert cloth[0].z == -0.001
+    let nodes = [LatticeNode { id: 2, weight: 0.125 }; 24]
+    assert strain_pressure(body, faces, corners, mut cloth, faces, [0, 0], 0, [], nodes, mut delta, mut mass) == 1
+    assert mass[2] == 3.0 && delta[2].z > 0.0005
+    let total = delta[2]
+    assert strain_pressure(body, faces, corners, mut cloth, faces, [], 1, [], nodes, mut delta, mut mass) == 1
+    assert delta[2] == divide3(total, 3.0)
+    assert cloth[0].z == -0.001
+}
+
+test "strain sharing resists inversion and preserves rigid translation" {
+    let a = point3(-0.01, 0.0, 0.0)
+    let b = point3(0.01, 0.0, 0.0)
+    let c = point3(0.0, 0.00002, 0.0)
+    let points = [a, b, c]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let d = point3(0.0, 0.0, 0.01)
+    let trial = [add3(a, d), add3(b, d), add3(c, d)]
+    assert strain_share(points, faces, [0, 1, 2], mut trial) == 1
+    trial[2].y = -c.y
+    assert strain_share(points, faces, [0, 1, 2], mut trial) == 2
+    assert trial[2].y > trial[0].y
+    assert strain_share(points, faces, [0, 1, 3], mut trial) == 0
+}
+
+test "final pressure batch applies shared seam limits or normalizes a sparse patch once" {
+    let z = panel_zero()
+    let x = point3(0.1, 0.0, 0.0)
+    let trial = [z, x, z]
+    let delta = [point3(0.0, 0.0, 0.016), z, x]
+    let mass = [0.0f64; 3]
+    let ids = [0u64, 1, 0]
+    let rows = [LatticeNode { id: 0, weight: 0.125 }; 24]
+    assert strain_pressure([], [], [], mut trial, [], [], 0, ids, [], mut delta, mut mass) == 1
+    assert trial[0] == z && trial[2] == z
+    assert strain_pressure([], [], [], mut trial, [], [], 1, ids, [], mut delta, mut mass) == 1
+    assert trial[0].z == 0.008 && trial[2] == trial[0] && trial[1] == x
+    assert strain_pressure([], [], [], mut trial, [], [], 1, [9, 1, 0], [], mut delta, mut mass) == 0
+    assert strain_pressure([], [], [], mut trial, [], [], 2, ids, [], mut delta, mut mass) == 0
+    let push = [z; 3]
+    assert strain_pressure([], [], [], mut trial, [], [], 1, [], rows, mut push, mut mass) == 2
+    push[0] = x
+    mass[0] = 0.01
+    assert strain_pressure([], [], [], mut trial, [], [], 1, [], rows, mut push, mut mass) == 1
+    assert push[0].x == x.x / 0.17
+}
+
+test "support resumes at its absolute stencil row and rejects an invalid cursor" {
+    let z = panel_zero()
+    let x = point3(0.125, 0.0, 0.0)
+    let rows = [LatticeNode { id: 1, weight: 0.125 }; 16]
+    for i in 8..16u64 { rows[i].id = 0 }
+    let trial = [x, z]
+    let cache = [SkinSupport { point: z, normal: z, gap: 0.0, state: 2 }; 2]
+    assert strain_support([], [], [], [], [], [z, z], rows, [x], 2, 1, mut cache, mut trial) == 2
+    assert trial[0] == x && trial[1].x == 0.012
+    assert strain_support([], [], [], [], [], [z, z], rows, [x], 2, 2, mut cache, mut trial) == 0
+    assert strain_support([], [], [], [], [], [z, z], rows, [x], 2, 0, mut cache, mut trial) == 0
+}
+
+priv fn verify_pressure_buffer(at: u64) {
+    let z = panel_zero()
+    let body = [point3(-0.2, -0.2, 0.0), point3(0.2, -0.2, 0.0), point3(0.0, 0.2, 0.0)]
+    let base = [point3(-0.008, -0.008, -0.001), point3(0.008, -0.008, 0.001), point3(0.0, 0.008, 0.001)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }; 3]
+    let tree = [BvhNode { low: body[0], high: point3(0.2,0.2,0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let hits = [0u32; 2049]
+    let delta = [z; 3]
+    let mass: [f64; 0] = []
+    let ids = [0u64, 1, 0]
+    let trial = base
+    let calls = 0u64
+    let status = collect_pressure(body, faces, [0], tree, corners, mut trial, faces, hits,
+        ids, [], mut delta, mut mass) { _ =>
+        calls += 1
+        calls > at
+    }
+    if at < 2050 {
+        assert calls == at + 1 && status == 6 && trial == base
+    } else {
+        let reference = base
+        delta = [z; 3]
+        let pairs = [0u32; 4096]
+        assert strain_pressure(body, faces, corners, mut reference, faces, pairs, 0,
+            ids, [], mut delta, mut mass) == 1
+        assert strain_pressure(body, faces, corners, mut reference, faces, [0,0], 1,
+            ids, [], mut delta, mut mass) == 1
+        assert status == 1 && calls == 2050 && trial == reference && trial != base
+    }
+    trial = base
+    assert collect_pressure(body, faces, [1], tree, corners, mut trial, faces, [0],
+        ids, [], mut delta, mut mass) { _ => false } == 0
+    assert collect_pressure(body, faces, [0], tree, corners, mut trial, faces, [1],
+        ids, [], mut delta, mut mass) { _ => false } == 0
+    assert trial == base
+}
+
+test "pressure walks preserve order before the first lookup" {
+    verify_pressure_buffer(0)
+}
+
+test "pressure walks preserve order before the last full-page lookup" {
+    verify_pressure_buffer(2047)
+}
+
+test "pressure walks preserve order before the first application" {
+    verify_pressure_buffer(2048)
+}
+
+test "pressure walks preserve order before the final partial page" {
+    verify_pressure_buffer(2049)
+}
+
+test "pressure walks preserve order through the final partial page" {
+    verify_pressure_buffer(2050)
+}
+
+test "strained patch retains the best pose through independent repair and late cancellation" {
+    let base = [panel_zero()]
+    let trial = [point3(0.01,0.0,0.0)]
+    let soft = [point3(0.001,0.0,0.0)]
+    let best = base
+    let run = PressureRun { mode: 2, final_stage: 1 }
+    assert pressure_review(9, 2, trial, [], mut best, mut run) == 2
+    run.pass = 1
+    assert pressure_review(7, 1, trial, [], mut best, mut run) == 3
+    assert run.attempted == 7 && run.retry == 1 && best == base
+    run.softened = 6
+    assert pressure_review(7, 6, trial, soft, mut best, mut run) == 6
+    assert run.best == 9 && best == base
+    assert pressure_review(7, 2, trial, soft, mut best, mut run) == 2
+    assert run.retry == 0 && run.best == 6 && best == soft
+    run.pass = 2
+    assert pressure_review(6, 2, trial, [], mut best, mut run) == 2 && best == soft
+    run.pass = 3
+    assert pressure_review(12, 2, trial, [], mut best, mut run) == 2
+    assert pressure_review(13, 2, trial, [], mut best, mut run) == 1 && best == soft
+    run.final_stage = 0
+    assert pressure_review(5, 1, trial, [], mut best, mut run) == 2 && best == soft
+    run.pass = 10
+    assert pressure_review(4, 2, trial, [], mut best, mut run) == 1 && best == trial
+    run.mode = 1
+    run.pass = 11
+    assert pressure_review(5, 2, trial, [], mut best, mut run) == 2
+    run.pass = 12
+    assert pressure_review(3, 2, soft, [], mut best, mut run) == 1 && best == soft
+}
+
+test "pressure approval and support stop at every original page boundary" {
+    let points = [panel_zero(); 1025]
+    let faces = [tri(0,0,0); 2049]
+    let visits = 0u64
+    assert check_pressure([], [], [], [], [], points, points, faces) { first =>
+        assert first == [0u64,2048,0,1024][visits]
+        visits += 1
+        visits == 4
+    } == 6
+    assert visits == 4
+    let zero = panel_zero()
+    let cache = [SkinSupport { point: zero, normal: zero, gap: 0.0, state: 0 }; 1025]
+    let trial = points
+    for stop in 0..3 {
+        visits = 0
+        let status = project_support([], [], [], [], [], points, [], [], 0, mut cache, mut trial) { first =>
+            assert first == visits * 1024
+            visits += 1
+            visits > stop
+        }
+        assert status == (if stop < 2 { 6u32 } else { 1u32 })
+    }
+}

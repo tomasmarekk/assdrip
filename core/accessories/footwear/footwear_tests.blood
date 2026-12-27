@@ -1,0 +1,196 @@
+namespace ad_core
+
+priv fn shoe_identity() -> [Position; 3] { [head_axis(0), head_axis(1), head_axis(2)] }
+
+test "footwear normalized boot uses the broad sole and narrow cuff" {
+    let boot: Vec<Position> = []
+    for height in [0.0f64, 1.0] {
+        let width: f64 = if height == 0.0 { 0.5 } else { 0.4 }
+        let depth: f64 = if height == 0.0 { 1.0 } else { 0.42 }
+        for x in [-width, width] {
+            for z in [0.0f64, depth] { boot.push(point3(x, height, z)) }
+        }
+    }
+    for roll in [false, true] {
+        let scan: Vec<Position> = []
+        for p in boot {
+            scan.push(if roll { point3(p.z, p.x, p.y) } else { point3(p.z, p.y, -p.x) })
+        }
+        let .Some(basis) = foot_cube(scan) else { assert false; return }
+        assert columns3(basis, if roll { head_axis(2) } else { head_axis(1) }).y > 0.999
+        assert columns3(basis, head_axis(0)).z > 0.999
+    }
+    boot[0].x -= 0.02
+    assert foot_cube(boot) is .None
+}
+
+@tag("native")
+test "footwear levels the ball and heel of an inverted sandal" {
+    let sole = [point3(0.0, 0.12, 0.0), point3(0.0, 0.0, 0.72), point3(0.0, 0.05, 1.0)]
+    let basis = provide { DressMath } { foot_level(sole, shoe_identity()) }
+    assert columns3(basis, sub3(sole[0], sole[1])).y.abs() < 1e-10
+}
+
+test "footwear flat sole gaps leave the heel grounded" {
+    for h in [0.0f64, 0.06, 0.21, 0.98] {
+        let profile = [0.0f64; 20]
+        for i in 4..9u64 { profile[i] = h }
+        profile[5] = std.f64.INFINITY
+        let lift = foot_arch(profile)
+        if h < 0.1 { assert lift == 0.0 }
+        else if h == 0.21 { assert (lift - 0.25).abs() < 1e-8 }
+        else { assert lift == 0.39 }
+    }
+}
+
+test "footwear bow at the toe is distinct from a grounded heel" {
+    let shoe: Vec<Position> = []
+    let z = [0.0f64, 0.3, 0.75, 1.0]
+    let width = [0.12f64, 0.22, 0.14, 0.1]
+    let bottom = [0.28f64, 0.0, 0.08, 0.0]
+    let top = [0.4f64, 0.4, 0.21, 0.2]
+    for i in 0..4u64 {
+        for x in [-width[i], width[i]] {
+            shoe.push(point3(x, bottom[i], z[i]))
+            shoe.push(point3(x, top[i], z[i]))
+        }
+    }
+    assert foot_inverted(shoe)
+    shoe.push(panel_zero())
+    assert !foot_inverted(shoe)
+}
+
+@tag("native")
+test "footwear slanted thigh boot still faces the toe" {
+    let boot: Vec<Position> = []
+    let height = [0.0f64, 0.4, 1.0]
+    let offset = [0.0f64, -0.05, -0.12]
+    let start = [-0.06f64, -0.06, -0.10]
+    let end = [0.21f64, 0.07, 0.11]
+    let width = [0.06f64, 0.065, 0.085]
+    for i in 0..3u64 {
+        for x in [-width[i], width[i]] {
+            for z in [start[i], end[i]] { boot.push(point3(x + offset[i], height[i], z)) }
+        }
+    }
+    let scan = Vec.filled<Position>(boot.len(), panel_zero())
+    for roll in [0.0f64, 3.141592653589793, 1.5707963267948966] {
+        let turn = provide { DressMath } { foot_compose(foot_pitch(roll), foot_yaw(0.46)) }
+        foot_transform(boot, turn, mut scan)
+        let found = provide { DressMath } { foot_shaft(scan) }
+        let .Some(basis) = found else { assert false; return }
+        assert (dot3(cross3(basis[0], basis[1]), basis[2]) - 1.0).abs() < 1e-8
+        let upright = foot_compose(basis, turn)
+        assert upright[1].y > 0.999 && upright[2].z > 0.999
+        let result = shoe_identity()
+        assert provide { DressMath, FootMath } { foot_heading(scan, mut result) } == 3
+        assert result == basis
+    }
+    let flat = provide { DressMath } { foot_shaft(boot[..4]) }
+    assert flat is .None
+}
+
+test "footwear shaft ring bounds and displacements agree across batch boundaries" (seed: u64) {
+    let amount = (seed % 50 + 1).to_f64() / 100.0
+    let leg = [point3(0.0, 0.0, 0.0), point3(0.05, 0.5, 0.0), point3(0.0, 1.0, 0.0)]
+    let cloud = [panel_zero(); 17]
+    for i in 0..17u64 { cloud[i] = point3(amount, i.to_f64() / 16.0, 0.0) }
+    let rings = [head_splat(std.f64.INFINITY); 34]
+    for i in 17..34u64 { rings[i] = head_splat(std.f64.NEG_INFINITY) }
+    let split = rings
+    let k = seed % 17
+    assert foot_scan(cloud, 0.0, 1.0, mut rings) == 1
+    assert foot_scan(cloud[..k], 0.0, 1.0, mut split) == 1
+    assert foot_scan(cloud[k..], 0.0, 1.0, mut split) == 1
+    assert rings == split
+    let parts = cloud
+    assert foot_seat(mut cloud, 0.0, 1.0, leg, rings) == 1
+    assert foot_seat(mut parts[..k], 0.0, 1.0, leg, split) == 1
+    assert foot_seat(mut parts[k..], 0.0, 1.0, leg, split) == 1
+    assert cloud == parts
+    assert cloud[0].x == amount && cloud[16].y < 1.0
+    assert foot_scan(cloud, 0.0, 1.0, mut rings[..33]) == 0
+    assert foot_seat(mut parts, 0.0, 1.0, leg[..2], rings) == 0
+}
+
+@tag("native")
+test "footwear rejects bad indices and non-finite scans before fitting" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let axis = [panel_zero()]
+    let mid = [0.0f64]
+    let tri = [Triangle { a: 0, b: 1, c: 3, slot: 0 }]
+    assert provide { DressMath } { foot_split(points, tri, mut axis, mut mid) } == 0
+    assert provide { DressMath } { foot_split(points, [], mut axis, mut mid) } == 1
+    let out = shoe_identity()
+    points[0].y = std.f64.NAN
+    assert provide { DressMath, FootMath } { foot_heading(points, mut out) } == 0
+    let plan = SoleSupport { low: panel_zero() }
+    assert foot_support(points, [], 0, panel_zero(), head_axis(2), mut plan, mut out[..0]) == 0
+}
+
+@tag("native")
+test "footwear masked support preserves a corrected opposite side" {
+    let points = [panel_zero(), head_axis(0), point3(0.0, 0.1, 1.0), point3(1.0, 0.05, 1.0)]
+    let sides = [1u8, 0, 1, 0]
+    let out = points
+    let plan = SoleSupport { low: panel_zero() }
+    for side in [0u32, 1] {
+        assert foot_support(points, sides, side, panel_zero(), head_axis(2), mut plan, mut out[..0]) == 2
+        assert foot_support(points, sides, side, panel_zero(), head_axis(2), mut plan, mut out) == 2
+        assert out[3].y == 0.0
+        if side == 0 { assert out[2] == points[2] }
+        else { assert out[2].y == 0.1 - 0.066 }
+    }
+    assert foot_support(points, sides[..3], 0, panel_zero(), head_axis(2), mut plan, mut out) == 0
+    sides[1] = 2
+    assert foot_support(points, sides, 0, panel_zero(), head_axis(2), mut plan, mut out[..0]) == 0
+}
+
+test "footwear registration and post-refinement have different movement limits" {
+    let base = [panel_zero(), head_axis(1)]
+    let points = [point3(0.0, -0.02, 0.0), point3(0.2, 1.0, 0.0)]
+    let floor = 0.0f64
+    assert foot_limit(base, mut points[..1], mut floor) == 0
+    assert foot_limit(base, mut points, mut floor) == 1
+    assert floor == -0.004 && points[0].y == floor && points[1].x == 0.025
+    points[0].y -= 0.3
+    points[1].x = 0.12
+    assert foot_limit([], mut points, mut floor) == 1
+    assert points[0].y == floor && points[1].x == 0.12
+}
+
+test "footwear short shaft skips fitting and tall shaft finishes scanning before writing" {
+    let points = [panel_zero(), head_axis(1)]
+    let leg = [panel_zero(), point3(0.2, 0.5, 0.0), head_axis(1)]
+    let rings = [panel_zero(); 34]
+    let s = ShaftScan {}
+    assert foot_shaft_fit(mut points[..1], leg, mut rings, mut s) == 1
+    assert foot_shaft_fit(mut points, leg, mut rings, mut s) == 2
+    assert s.pass == 1
+    assert foot_shaft_fit(mut points, leg, mut rings, mut s) == 2
+    assert s.pass == 2 && points[1] == head_axis(1)
+    assert foot_shaft_fit(mut points, leg, mut rings, mut s) == 1
+    assert points[1].y < 1.0
+    assert foot_shaft_fit(mut points, leg, mut rings, mut s) == 0
+}
+
+@tag("native")
+test "a zero turn returns the measured shoe frame bit for bit" {
+    let points: Vec<Position> = []
+    for h in [0.0f64, 1.0] {
+        let w = if h == 0.0 { 0.5f64 } else { 0.4f64 }
+        let d = if h == 0.0 { 1.0f64 } else { 0.42f64 }
+        for x in [-w, w] { for z in [0.0f64, d] { points.push(point3(z, h, -x)) } }
+    }
+    let raw = shoe_identity()
+    let evidence = provide { DressMath, FootMath } { foot_heading(points, mut raw) }
+    let plan = AccessoryPlan { kind: 0 }
+    let text: Vec<u8> = []
+    assert accessory_plan(mut plan, points, panel_zero(), panel_zero(), AccessoryResult {}, mut text) == 1
+    assert evidence > 0 && plan.evidence.to_u32() == evidence
+    for i in 0..3u64 {
+        assert plan.basis[i].x.to_bits() == raw[i].x.to_bits()
+        assert plan.basis[i].y.to_bits() == raw[i].y.to_bits()
+        assert plan.basis[i].z.to_bits() == raw[i].z.to_bits()
+    }
+}

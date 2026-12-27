@@ -1,0 +1,135 @@
+namespace ad_core
+
+priv fn gltf_test_layout(kind: u32, width: u32, count: u64) -> GltfAccessor {
+    GltfAccessor {
+        count, offset: 0, stride: component_size(kind) * width.to_u64(), sparse: 0,
+        ids_offset: 0, values_offset: 0, component: kind, dimensions: width, normalized: 0,
+        id_size: 0, sparse_stride: 0, flags: 0,
+    }
+}
+
+test "gltf interleaved signed normals clamp at minus one and skip padding" {
+    let a = gltf_test_layout(GL_BYTE, 3, 2)
+    a.offset = 1
+    a.stride = 5
+    a.normalized = 1
+    a.flags = 3
+    let data: [u8; 9] = [255, 128, 127, 0, 255, 255, 129, 1, 200]
+    let out = Vec.filled<u32>(6, 9)
+    assert gltf_accessor(a, data, [], [], 3, 0, mut out) == 1
+    assert std.f32.from_bits(out[0]) == -1.0 && std.f32.from_bits(out[1]) == 1.0
+    assert out[2] == 0 && std.f32.from_bits(out[3]) == -1.0
+    assert std.f32.from_bits(out[4]) == 1.0f32 / 127.0
+    assert std.f32.from_bits(out[5]) == -56.0f32 / 127.0
+    a.flags = 2
+    assert gltf_accessor(a, data, [], [], 3, 0, mut out) == 6
+}
+
+test "gltf sparse attributes use independent offsets and override nonfinite bases" {
+    let a = gltf_test_layout(GL_FLOAT, 2, 2)
+    a.sparse = 1
+    a.id_size = 2
+    a.ids_offset = 1
+    a.values_offset = 1
+    let ids: [u8; 3] = [99, 1, 0]
+    let values: [u8; 9] = [99, 0, 0, 128, 63, 0, 0, 0, 64]
+    let data = Vec.filled<u8>(16, 0)
+    let out = Vec.filled<u32>(4, 99)
+    data[10] = 192
+    data[11] = 127
+    assert gltf_accessor(a, data, ids, values, 2, 0, mut out) == 1
+    assert out[..].eq([0, 0, 0x3f800000, 0x40000000])
+    ids[1] = 0
+    assert gltf_accessor(a, data, ids, values, 2, 0, mut out) == 9
+    a.stride = 0
+    assert gltf_accessor(a, [], ids, values, 2, 0, mut out) == 1
+    assert out[..].eq([0x3f800000, 0x40000000, 0, 0])
+}
+
+test "gltf ranges guard sparse ordering offsets strides and allocation limits" {
+    let a = gltf_test_layout(GL_UNSIGNED_SHORT, 1, 3)
+    let base: [u8; 6] = [1, 0, 0, 0, 2, 0]
+    let values: [u8; 4] = [0, 0, 1, 0]
+    let ids: [u8; 2] = [0, 1]
+    let out = Vec.filled<u32>(3, 0)
+    a.sparse = 2
+    a.id_size = 1
+    assert gltf_accessor(a, base, ids, values, 1, 3, mut out) == 1
+    assert out[..].eq([0, 1, 2])
+    assert gltf_accessor(a, base, ids, values, 1, 2, mut out) == 12
+    assert gltf_accessor(a, base, ids, values, 1, 3, mut out[..2]) == 0
+    assert gltf_accessor(a, base, ids, values[..3], 0, 0, mut out) == 3
+    for bad in [[0u8, 0], [1, 0], [0, 3]] {
+        assert gltf_accessor(a, base, bad, values, 0, 0, mut out) == 5
+    }
+    a.sparse_stride = 1
+    assert gltf_accessor(a, base, ids, values, 0, 0, mut out) == 4
+    a.stride = 0xffffffffffffffff
+    assert gltf_accessor(a, base, ids, values, 0, 0, mut out) == 3
+    a.stride = 2
+    a.offset = 0xffffffffffffffff
+    assert gltf_accessor(a, base, ids, values, 0, 0, mut out) == 3
+    a.count = 6000001
+    assert gltf_accessor(a, base, ids, values, 0, 0, mut out) == 2
+}
+
+test "gltf normalized UVs signed shorts and unsigned indices decode little endian" {
+    let t = gltf_test_layout(GL_UNSIGNED_SHORT, 2, 1)
+    t.normalized = 1
+    let out = Vec.filled<u32>(2, 7)
+    assert gltf_accessor(t, [0, 1, 255, 255], [], [], 2, 0, mut out) == 1
+    assert std.f32.from_bits(out[0]) == 256.0f32 / 65535.0 && std.f32.from_bits(out[1]) == 1.0
+    t.component = GL_SHORT
+    t.flags = 1
+    assert gltf_accessor(t, [0, 128, 255, 127], [], [], 2, 0, mut out) == 1
+    assert std.f32.from_bits(out[0]) == -1.0 && std.f32.from_bits(out[1]) == 1.0
+    let index = gltf_test_layout(GL_UNSIGNED_INT, 1, 2)
+    assert gltf_accessor(index, [0, 0, 1, 0, 0, 0, 0, 0], [], [], 1, 65537, mut out) == 1
+    assert out[..].eq([65536, 0])
+    index.normalized = 1
+    assert gltf_accessor(index, [0, 0, 0, 0, 0, 0, 0, 0], [], [], 1, 1, mut out) == 10
+}
+
+test "gltf gloss clamps the factor and converts linear alpha with half-up rounding" {
+    let pixels: [u8; 12] = [9, 8, 7, 0, 9, 8, 7, 128, 9, 8, 7, 255]
+    let out = Vec.filled<u8>(12, 0)
+    assert gltf_gloss(0.25, [], mut out[..0]) == 0.75
+    assert gltf_gloss(-2.0, [], mut out[..0]) == 1.0
+    assert gltf_gloss(2.0, [], mut out[..0]) == 0.0
+    assert gltf_gloss(0.5, pixels, mut out) == 1.0
+    assert out[..].eq([255, 255, 0, 255, 255, 191, 0, 255, 255, 128, 0, 255])
+    assert gltf_gloss(1.0, pixels, mut out) == 1.0 && out[9] == 0
+    assert gltf_gloss(1.0, pixels, mut out[..8]) < 0.0
+    assert gltf_gloss(1.0, pixels[..5], mut out[..5]) < 0.0
+    assert gltf_gloss(std.f32.NAN, pixels, mut out) < 0.0
+}
+
+test "composed index streams apply sparse replacements before validation and expansion" {
+    let a = gltf_test_layout(GL_UNSIGNED_BYTE, 1, 5)
+    a.flags = 5
+    a.sparse = 1
+    a.id_size = 1
+    let bytes: [u8; 5] = [4, 3, 255, 1, 0]
+    let out = [0u32; 9]
+    assert gltf_accessor(a, bytes, [2], [2], 1, 5, mut out) == 1
+    assert out[..].eq([4, 3, 2, 2, 3, 1, 2, 1, 0])
+    assert gltf_accessor(a, bytes, [2], [6], 1, 5, mut out) == 12
+    assert gltf_accessor(a, bytes, [2], [2], 1, 5, mut out[..4]) == 0
+    assert gltf_accessor(a, bytes, [2], [2], 1, 5, mut out[..5]) == 13
+    a.flags = 14
+    assert gltf_accessor(a, bytes, [2], [2], 1, 5, mut out) == 0
+    a.component = 0
+    a.dimensions = 0
+    a.sparse = 0
+    a.id_size = 0
+    a.stride = 0
+    assert gltf_accessor(a, [], [], [], 1, 4, mut out) == 0
+    assert gltf_accessor(a, [], [], [], 1, 5, mut out) == 1
+    assert out[..].eq([0, 1, 2, 0, 2, 3, 0, 3, 4])
+    a.flags = 13
+    assert gltf_accessor(a, [], [], [], 1, 5, mut out) == 1
+    assert out[..].eq([0, 1, 2, 2, 1, 3, 2, 3, 4])
+    a.flags = 12
+    assert gltf_accessor(a, [], [], [], 1, 5, mut out[..5]) == 1
+    assert out[..5].eq([0, 1, 2, 3, 4])
+}

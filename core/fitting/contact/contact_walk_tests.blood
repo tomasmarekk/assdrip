@@ -1,0 +1,208 @@
+namespace ad_core
+
+priv fn blank_probe() -> ProbeState {
+    ProbeState { next: 0, pending: 0, visited: 0, tested: 0, node_start: 0, test_start: 0 }
+}
+
+test "contact walk resumes the last leaf after exactly 512 visits and caches the whole cost" {
+    let a = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let b = [a[0],a[1],a[2],point3(0.4,-1.0,-1.0),point3(0.4,2.0,-1.0),point3(0.4,0.0,1.0)]
+    let faces = [tri(0,1,2),tri(3,4,5)]
+    let nodes: Vec<BvhNode> = Vec.with_capacity(513)
+    // The right child is visited first. Only the very last leaf crosses.
+    for i in 0..256u64 {
+        nodes.push(test_node(i,257,2 * i + 1,2 * i + 2))
+        nodes.push(test_node(i,i+1,0,0))
+    }
+    nodes.push(test_node(256,257,0,0))
+    let order = [0u64;257]
+    order[0] = 1
+    let cache = [FaceWork { visited: 0, tested: 0, crossed: 0 }]
+    let stack = [0u64;257]
+    let ids = [9u32]
+    let scan = blank_probe()
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[],1000,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 1
+    assert scan.pending == 1 && scan.next == 0 && scan.visited == 512 && scan.tested == 256
+    assert cache[0].visited == 0 && ids[0] == 9
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[],1000,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 2
+    assert scan.pending == 0 && scan.next == 1 && scan.visited == 513 && scan.tested == 257
+    assert cache[0].visited == 513 && cache[0].tested == 257 && cache[0].crossed == 1 && ids[0] == 0
+    let replay = blank_probe()
+    ids[0] = 9
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[0,0,0],1000,0.0,
+        mut cache,mut stack,mut ids,mut replay) == 2
+    assert replay.visited == 513 && replay.tested == 257 && replay.next == 1 && ids[0] == 0
+}
+
+test "contact walk replays cached costs, counts the first over budget and invalidates moved vertices" {
+    let a = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let b = [point3(0.4,-1.0,-1.0),point3(0.4,2.0,-1.0),point3(0.4,0.0,1.0)]
+    let faces = [tri(0,1,2),tri(0,1,2)]
+    let nodes = [test_node(0,2,0,0)]
+    let cache = [FaceWork { visited: 0, tested: 0, crossed: 0 }; 2]
+    let stack = [0u64; 2]
+    let ids = [9u32,9]
+    let scan = blank_probe()
+    assert probe_faces(b,faces,[1,0],nodes,a,faces,[],2,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 3
+    assert scan.next == 2 && scan.visited == 2 && scan.tested == 2
+    assert cache[1].crossed == 1 && cache[1].tested == 1 && ids[..].eq([0,1])
+    let cached = blank_probe()
+    let last = a
+    let changes = [9u8; 3]
+    assert probe_changes(a,mut last,mut changes) == 1
+    assert changes[..].eq([0,0,0])
+    assert probe_faces(b,faces,[1,0],nodes,a,faces,changes,1,0.0,
+        mut cache,mut stack,mut ids,mut cached) == 2
+    assert cached.next == 1 && cached.visited == 2 && cached.tested == 2
+    let moved = [point3(0.0,0.0,0.0),point3(0.2,0.0,0.0),point3(0.0,1.0,0.0)]
+    let update = blank_probe()
+    assert probe_changes(moved,mut last,mut changes) == 1
+    assert changes[..].eq([0,1,0]) && last[1] == moved[1]
+    assert probe_faces(b,faces,[1,0],nodes,moved,faces,changes,2,0.0,
+        mut cache,mut stack,mut ids,mut update) == 1
+    assert update.next == 2 && update.visited == 2 && update.tested == 0
+    assert cache[0].crossed == 0 && cache[1].crossed == 0
+}
+
+test "contact walk resumes a nearby query between leaves and preserves right first order" {
+    let a = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let b = [point3(0.0,0.0,0.01),point3(1.0,0.0,0.01),point3(0.0,1.0,0.01)]
+    let faces = [tri(0,1,2); 4]
+    let nodes = [test_node(0,4,1,2),test_node(0,2,0,0),test_node(2,4,0,0)]
+    for node in mut nodes {
+        node.low = point3(0.0,0.0,0.01)
+        node.high = point3(1.0,1.0,0.01)
+    }
+    let order = [1u64,3,2,0]
+    let cache = [FaceWork { visited: 0, tested: 0, crossed: 0 }]
+    let stack = [0u64; 2]
+    let ids = [9u32; 8]
+    let scan = blank_probe()
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[],0,0.01,
+        mut cache[..0],mut stack,mut ids,mut scan) == 3
+    assert scan.next == 0 && scan.pending == 1 && scan.visited == 2 && ids[..2].eq([2,0])
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[],0,0.01,
+        mut cache[..0],mut stack,mut ids,mut scan) == 3
+    assert scan.next == 1 && scan.pending == 0 && scan.visited == 3 && ids[..2].eq([1,3])
+    let narrow = blank_probe()
+    assert probe_faces(b,faces,order,nodes,a,faces[..1],[],0,0.009,
+        mut cache[..0],mut stack,mut ids,mut narrow) == 1
+    assert narrow.next == 1 && narrow.visited == 1
+}
+
+test "contact walk rejects malformed triangles, cache, stack and order" {
+    let a = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let f = [tri(0,1,2)]
+    let nodes = [test_node(0,1,0,0)]
+    let work = [FaceWork { visited: 0, tested: 0, crossed: 0 }]
+    let stack = [0u64]
+    let ids = [9u32; 8]
+    let scan = blank_probe()
+    assert probe_faces(a,f,[0],nodes,a,[tri(0,1,3)],[],1,0.0,mut work,mut stack,mut ids,mut scan) == 0
+    assert probe_faces(a,f,[0],nodes,a,f,[0,0,0],1,0.0,mut work[..0],mut stack,mut ids,mut scan) == 0
+    let last = a
+    let changes = [9u8; 3]
+    assert probe_changes(a,mut last[..2],mut changes) == 0
+    assert probe_faces(a,f,[0],nodes,a,f,[],1,0.0,mut work,mut stack[..0],mut ids,mut scan) == 0
+    assert probe_faces(a,f,[0],nodes,a,f,[],0,1.1,mut work[..0],mut stack,mut ids,mut scan) == 0
+    assert probe_faces(a,f,[1],nodes,a,f,[],1,0.0,mut work,mut stack,mut ids,mut scan) == 0
+}
+
+test "contact walk hands off the same ordered subtrees at each partition cut" {
+    let nodes = [test_node(0,4,1,2),test_node(0,2,0,0),test_node(2,4,0,0)]
+    let root = NodePair { garment: 0, body: 0 }
+    let stack = [root; 3]
+    let pairs = [root; 3]
+    let walk = PairTraversal {}
+    assert pair_ranges(nodes,4,mut walk,mut stack,mut pairs) == 2 && walk.pending == 0
+    assert pairs[0].garment == 0 && pairs[0].body == 0
+    walk.pending = 1
+    assert pair_ranges(nodes,0,mut walk,mut stack,mut pairs[..1]) == 2 && walk.pending == 2
+    assert pairs[0].garment == 2 && pairs[0].body == 2
+    assert pair_ranges(nodes,0,mut walk,mut stack,mut pairs) == 3 && walk.pending == 0
+    assert pairs[0].garment == 1 && pairs[0].body == 2
+    assert pairs[1].garment == 1 && pairs[1].body == 1
+    stack[0] = root
+    walk.pending = 1
+    assert pair_ranges(nodes,0,mut walk,mut stack[..2],mut pairs) == 0
+    walk.pending = 4
+    assert pair_ranges(nodes,0,mut walk,mut stack,mut pairs) == 0
+}
+
+test "a tracked crossing refreshes the last point before consulting cached faces" {
+    let a = point3(0.0,0.0,0.0)
+    let cloth = [a; 2049]
+    cloth[1] = point3(1.0,0.0,0.0)
+    cloth[2048] = point3(0.0,1.0,0.0)
+    let last = cloth
+    last[2048] = a
+    let flags = [7u8; 2049]
+    let body = [point3(0.4,-1.0,-1.0),point3(0.4,2.0,-1.0),point3(0.4,0.0,1.0)]
+    let faces = [tri(0,1,2)]
+    let panels = [tri(0,1,2048)]
+    let nodes = [test_node(0,1,0,0)]
+    let cache = [FaceWork { visited: 0, tested: 0, crossed: 0 }]
+    let stack = [0u64; 2]
+    let ids = [9u32]
+    let scan = blank_probe()
+    assert probe_step(body,faces,[0],nodes,cloth,panels,mut last[..2048],mut flags,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 0
+    assert probe_step(body,faces,[0],nodes,cloth,panels,mut last,mut flags,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 1
+    assert scan.compared == 2048 && scan.next == 0 && flags[2047] == 0 && flags[2048] == 7
+    assert probe_step(body,faces,[0],nodes,cloth,panels,mut last,mut flags,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 1
+    assert scan.compared == 2049 && flags[2048] == 1 && last[2048] == cloth[2048] && ids[0] == 9
+    assert probe_step(body,faces,[0],nodes,cloth,panels,mut last,mut flags,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) == 2
+    assert ids[0] == 0 && scan.next == 1 && scan.visited == 1 && scan.tested == 1
+}
+
+test "contact walk aborts a sparse snapshot before the next page or the first hit" {
+    let a = point3(0.0,0.0,0.0)
+    let cloth = [a; 2049]
+    cloth[1] = point3(1.0,0.0,0.0)
+    cloth[2048] = point3(0.0,1.0,0.0)
+    let last = [a; 2049]
+    let changed = [9u8; 2049]
+    let body = [point3(0.4,-1.0,-1.0),point3(0.4,2.0,-1.0),point3(0.4,0.0,1.0)]
+    let faces = [tri(0,1,2)]
+    let panels = [tri(0,1,2048)]
+    let nodes = [test_node(0,1,0,0)]
+    let cache = [FaceWork { visited: 0, tested: 0, crossed: 0 }]
+    let stack = [0u64; 2]
+    let ids = [9u32]
+    let scan = blank_probe()
+    let status = probe_range(body,faces,[0],nodes,cloth,panels,mut last,mut changed,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) { compared => compared >= 2048 }
+    assert status == 1 && scan.next == 0 && scan.compared == 2048
+    assert changed[2048] == 9 && ids[0] == 9 && cache[0].visited == 0
+    // Discard the partial tracked snapshot as the native owner would.
+    scan = blank_probe()
+    last = [a; 2049]
+    let complete = probe_range(body,faces,[0],nodes,cloth,panels,mut last,mut changed,10,0.0,
+        mut cache,mut stack,mut ids,mut scan) { _ => false }
+    assert complete == 3 && ids[0] == 0 && scan.next == 1 && scan.compared == 2049
+    assert cache[0].visited == 1 && cache[0].crossed == 1 && cache[0].tested == 1
+}
+
+test "contact walk stops on cached costs without an intervening append" {
+    let a = [point3(0.0,0.0,0.0),point3(1.0,0.0,0.0),point3(0.0,1.0,0.0)]
+    let last = a
+    let changed = [0u8; 3]
+    let panels = [tri(0,1,2); 1025]
+    let nodes = [test_node(0,1,0,0)]
+    let cache = [FaceWork { visited: 1, tested: 1, crossed: 0 }; 1025]
+    let stack = [0u64; 2]
+    let ids = [9u32]
+    let scan = blank_probe()
+    let status = probe_range(a,panels[..1],[0],nodes,a,panels,mut last,mut changed,1024,0.0,
+        mut cache,mut stack,mut ids,mut scan) { _ => false }
+    assert status == 2 && scan.next == 1024 && scan.tested == 1025 && ids[0] == 9
+    let again = probe_range(a,panels[..1],[0],nodes,a,panels,mut last,mut changed,1024,0.0,
+        mut cache,mut stack,mut ids,mut scan) { _ => false }
+    assert again == 0
+}

@@ -1,0 +1,303 @@
+namespace ad_core
+
+// The host verifies the card digest first. Here matches means that the
+// card names the profile declared in the manifest, including no profile.
+// A library constraint must never hide an earlier document or asset error.
+@repr(C) @derive(Copy)
+pub struct WardrobeRecord {
+    pub outfits: u8 = 0
+    pub preview: u8 = 0
+    pub portable: u8 = 0
+    pub profile: u8 = 0
+    pub motion: u8 = 0
+    pub card: u8 = 0
+    pub matches: u8 = 0
+    pub fitted: u8 = 0
+    pub source: u8 = 0
+    pub target: u8 = 0
+    pub same: u8 = 0
+    pub capture: u8 = 0
+    pub reuse: u8 = 0
+    pub operation: u8 = 0
+    pub version: u8 = 0
+    pub with_preview: u8 = 0
+    // A standalone copy reports the metadata of the layer actually saved.
+    pub solved: u8 = 0
+    pub fabric: u8 = 0
+    // Only the admitted prefix may touch disk. Its last project can be
+    // partial, e.g. materials must be authenticated before a movement error.
+    pub admitted: u16 = 0
+    pub partial: u8 = 0
+    pub lists: [u8; 2] = [0, 0]
+    // Immutable input, independent of the output selected for this attempt.
+    pub attached: u8 = 0
+}
+
+priv fn capture_mode(count: u64, profile: u8, portable: u8, motion: u8) -> u8 {
+    if count > 0 || profile == 0 { 0u8 }
+    else if portable == 0 { 1u8 }
+    else { 2u8 + motion }
+}
+
+// Standalone wardrobes recover their body from the layers. A profile-only
+// wardrobe can instead reference the library or carry its own capture.
+priv fn wardrobe_read(
+    format: [u8], revision: [u8], count: u64, mut r: WardrobeRecord,
+) -> u32 {
+    let features = wardrobe_features(format, revision, count, r.outfits, r.preview, r.portable)
+    if features == 0 || r.card > 2 ||
+        (r.profile | r.motion | r.matches | r.fitted | r.source | r.target | r.same) > 1 { return 0 }
+    r.capture = capture_mode(count, r.profile, r.portable, r.motion)
+
+    // Card 1 inspects the saved fit. Card 2 inserts a fresh copy.
+    r.reuse = if r.card == 0 { 0u8 }
+        else if count != 1 || r.matches == 0 { 4u8 }
+        else if r.card == 1 {
+            if r.fitted == 0 || r.profile == 0 { 5u8 } else { 2u8 }
+        } else if r.source == 1 || r.fitted == 0 { 1u8 }
+        else if r.target == 0 { 6u8 }
+        else if r.same == 1 { 2u8 }
+        else { 3u8 }
+    features
+}
+
+// Missing properties inherit the loaded project. Only validate the
+// successfully decoded prefix of the settings in their original order.
+// A malformed JSON field, if any, precedes both external files.
+@repr(C) @derive(Copy)
+pub struct WardrobeLayer {
+    pub settings: EditSettings
+    pub response: u8 = 0
+    pub tuning: u8 = 0
+    pub layering: u8 = 0
+    pub finishes: u8
+    pub movement: u8
+    // 1 is a stored parser error before assets. 2 is a missing name,
+    // resolved last, after materials and fabric verification.
+    pub syntax: u8 = 0
+    pub issue: u8 = 0
+    pub visible: u8 = 0
+    // Write evidence. A row is still private until its project and
+    // associated assets have been serialized in the original order.
+    pub pending: u8 = 0
+    pub weighted: u8 = 0
+    // Bits for materials, movement, a fresh source and preview identity.
+    // The preview always authenticates the project before any asset.
+    pub reads: u8 = 0
+    pub points: u64 = 0
+    pub painted: u64 = 0
+}
+
+priv fn open_issue(row: WardrobeLayer, enabled: [u8]) -> u8 {
+    let v = row.settings
+    if row.response == 1 && (enabled[0] == 0 || !valid_fabric(v.fabric)) { return 2 }
+    if row.tuning == 1 && (enabled[1] == 0 ||
+        !valid_gravity(v.gravity) || !valid_detail(v.detail)) { return 3 }
+    if row.layering == 1 && (enabled[2] == 0 || !valid_layer(v.layer) ||
+        (enabled[1] == 0 && v.layer.strength != wardrobe_defaults().layer.strength)) { return 4 }
+    if row.syntax == 1 { return 7 }
+    if row.finishes == 1 && enabled[3] == 0 { return 5 }
+    if row.movement != 0 && (enabled[4] == 0 || row.movement != 1) { return 6 }
+    if row.syntax == 2 { return 12 }
+    1
+}
+
+/// Plan every row at once. A semantic error belongs to its own row and
+/// stage, so a later layer can never mask an earlier snapshot or IO error.
+/// Movement 0 is absent, 1 carries a hash and 2 has the wrong JSON type.
+priv fn plan_layer_reads(
+    enabled: [u8], mut rows: [WardrobeLayer], mut r: WardrobeRecord, baseline: EditSettings,
+) -> u32 {
+    if rows.len() > 10000 || enabled.len() != 5 { return 0 }
+    for flag in enabled {
+        if flag > 1 { return 0 }
+    }
+    r.admitted = 0
+    r.partial = 0
+    let ended = false
+    for row in mut rows {
+        if ended || (row.response | row.tuning | row.layering | row.finishes) > 1 ||
+            row.syntax > 2 || row.movement > 2 {
+            return 0
+        }
+        ended = row.syntax != 0
+        row.issue = open_issue(row, enabled)
+        // Keep validating the shape of the decoded input, but grant no
+        // access beyond the first faulty project, even in a reused buffer.
+        if r.partial != 0 {
+            row.reads = 0
+            continue
+        }
+        let fields = row.tuning * 3 | row.response * 4 | row.layering * 8
+        row.settings = merge_settings(baseline, row.settings, fields)
+        // Expose only the prefix of external reads preceding this
+        // layer's first error. A broken material file must still be
+        // reported before a bad movement version, but a rejected
+        // setting must never cause either file to be opened.
+        row.reads = if row.issue == 1 || row.issue == 12 { row.finishes | (row.movement << 1) }
+            else if row.issue == 6 { row.finishes }
+            else { 0u8 }
+        if r.preview != 0 { row.reads |= 8 }
+        // A source insertion authenticates both assets before resetting history.
+        if row.issue == 1 && r.reuse == 1 { row.reads |= 4 }
+        r.admitted += 1
+        r.partial = layer_flag(row.issue != 1)
+    }
+    1
+}
+
+/// One manifest supplies both the header and all decoded layer records.
+/// Only the first invalid field type can shorten the list. Report it at
+/// its original position. Settings precede side files, names follow them.
+/// Keep feature gates local. The caller only needs outfits and preview.
+priv fn open_wardrobe(
+    format: [u8], revision: [u8], count: u64, mut r: WardrobeRecord,
+    mut rows: [WardrobeLayer], baseline: EditSettings,
+) -> u32 {
+    let features = wardrobe_read(format, revision, count, mut r)
+    if features == 0 || rows.len() > count { return 0 }
+    if rows.len() < count && (rows.len() == 0 || rows[rows.len() - 1].syntax == 0) { return 0 }
+    let enabled = [
+        layer_flag(features & 64 != 0), layer_flag(features & 32 != 0),
+        layer_flag(features & 16 != 0), layer_flag(features & 8 != 0),
+        layer_flag(features & 4 != 0),
+    ]
+    if plan_layer_reads(enabled, mut rows, mut r, baseline) == 0 { return 0 }
+    features & 131
+}
+
+// Reading and writing share the revision grammar, record layout, and
+// feature gates. The editor can discover a local preview only after
+// staging every project. Choose both compatible versions up front.
+// Operation 1 writes a whole wardrobe, 2 a single library item.
+priv fn write_wardrobe(
+    format: [u8], revision: [u8], count: u64,
+    mut r: WardrobeRecord, mut rows: [WardrobeLayer], defaults: [EditSettings],
+) -> u32 {
+    if r.operation == 0 || r.operation > 2 || defaults.len() != 1 || format.len() != 0 || count != rows.len() ||
+        !wardrobe_revision(revision) || r.card != 0 || (r.profile | r.motion | r.outfits) > 1 { return 0 }
+    r.admitted = 0
+    r.partial = 0
+    let item = r.operation == 2
+    if item {
+        if count != 1 { return 0 }
+        r.motion = 0
+        r.outfits = 0
+    }
+    let versions = [0u8; 2]
+    if wardrobe_save(defaults[0], r.outfits, mut rows, mut versions) == 0 { return 0 }
+    r.version = versions[0]
+    r.with_preview = versions[1]
+    r.preview = layer_flag(!item && r.profile == 1)
+    r.portable = layer_flag(count == 0)
+    r.capture = capture_mode(count, r.profile, r.portable, r.motion)
+    for i in 0..rows.len() {
+        let row = rows[i]
+        if row.syntax != 0 || (row.visible | row.pending | row.weighted) > 1 { return 0 }
+        // Select the operation without publishing a later failure early.
+        // Values 1..7 and 12 belong to the reader. A write starts a new set (8),
+        // reuses the first capture (9), detaches a new library item (10)
+        // or rejects the pending gesture on this particular layer (11).
+        rows[i].issue = if row.pending != 0 { 11u8 } else if item { 10u8 }
+            else if i == 0 { 8u8 } else { 9u8 }
+        if item { rows[i].visible = 1 }
+        // Materials take priority over a stale movement map.
+        if row.painted > 0 && (row.painted != row.points || row.weighted == 0) {
+            rows[i].movement = 2
+        }
+        // A pending edit stops before its snapshot. A stale map still
+        // admits this project's snapshot and materials, never its movement.
+        if r.partial == 0 && r.admitted.to_u64() == i && row.pending == 0 {
+            r.admitted += 1
+            r.partial = layer_flag(rows[i].movement == 2)
+        }
+    }
+    1
+}
+
+/// Single-project snapshots do not serialize the wardrobe controls.
+/// Merge missing fields before the first project is opened.
+priv fn wardrobe_document(
+    format: [u8], revision: [u8], count: u64,
+    mut r: WardrobeRecord, mut rows: [WardrobeLayer], baseline: EditSettings,
+) -> u32 {
+    if !valid_edit_settings(baseline) { return 0 }
+    if r.operation == 0 {
+        return open_wardrobe(format, revision, count, mut r, mut rows, baseline)
+    }
+    write_wardrobe(format, revision, count, mut r, mut rows, [baseline])
+}
+
+// A failing document never reaches the next layer. Emit only its first
+// diagnostic, but delay publication until the preceding operations have
+// completed. JSON syntax errors keep the original parser's diagnostic.
+priv fn wardrobe_fault(message: str, mut detail: [u8]) -> u32 {
+    if detail.len() < message.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut detail[..message.len()], message)
+    1 + message.len().to_u32()
+}
+
+/// The caller completes only the admitted projects. Report a partial
+/// project at its last permitted asset, or a card fault after the document.
+/// Status is one plus the diagnostic length. Zero rejects malformed inputs.
+@export("ad_wardrobe_manifest")
+pub fn plan_wardrobe(
+    format: [u8], revision: [u8], count: u64,
+    mut r: WardrobeRecord, mut rows: [WardrobeLayer],
+    movement: [u8], mut detail: [u8],
+) -> u32 {
+    // On save this is the presence of a skin in the active document.
+    // The local fallback may only run for a complete wardrobe with a body.
+    let attached = r.attached
+    if attached > 1 || (r.operation == 0 && attached != 0) || r.solved > 1 || (r.operation != 2 && (movement.len() != 0 || r.solved != 0)) { return 0 }
+    let status = wardrobe_document(format, revision, count, mut r, mut rows, wardrobe_defaults())
+    if status == 0 { return 0 }
+    r.fabric = 0
+    if r.operation == 0 {
+        r.outfits = layer_flag((status & 1) != 0)
+        if r.partial != 0 {
+            let i = r.admitted.to_u64() - 1
+            let message: str = match rows[i].issue {
+                2 => "Invalid fabric response.",
+                3 => "Invalid garment settings.",
+                4 => "Invalid saved layer settings.",
+                5 => "Invalid material version.",
+                6 => "Invalid fabric preview version.",
+                7 => "",
+                12 => "Invalid item name",
+                _ => return 0,
+            }
+            return wardrobe_fault(message, mut detail)
+        }
+        if r.reuse > 3 {
+            let message: str = match r.reuse {
+                4 => "This entry is not a single garment.",
+                5 => "Missing saved fit.",
+                6 => "Choose a character before trying on a fitted garment.",
+                _ => return 0,
+            }
+            return wardrobe_fault(message, mut detail)
+        }
+        return 1
+    }
+    if r.preview != 0 && attached == 0 { r.preview = 2 }
+    // A private preview becomes known only after the projects are staged.
+    // 0 omits the list, 1 writes an empty list, 2 keeps the saved outfits.
+    r.lists[0] = if r.version == 1 { 0u8 } else { 1u8 + r.outfits }
+    r.lists[1] = 1u8 + r.outfits
+    r.reuse = 0
+    r.fitted = 0
+    if r.partial != 0 { return wardrobe_fault("Stale fabric preview.", mut detail) }
+    if r.admitted.to_u64() < count { return wardrobe_fault("Finish edits before saving.", mut detail) }
+    if r.operation == 2 {
+        if rows.len() != 1 || rows[0].painted != movement.len() { return 0 }
+        r.fitted = r.solved & rows[0].weighted
+        for v in movement {
+            if v != 0 {
+                r.fabric = 1
+                break
+            }
+        }
+    }
+    1
+}

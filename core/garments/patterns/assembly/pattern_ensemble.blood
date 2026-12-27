@@ -1,0 +1,304 @@
+namespace ad_core
+
+// A complete suit can include a separate crest, a long train, boots and
+// sleeves. Their relative scales are determined after unit/axis recovery.
+@repr(C)
+pub struct EnsembleSleeve {
+    pub offset: Position
+    pub elbow: Position
+    pub axis: Position
+    pub rotation: [f64; 4]
+    pub bend: Position
+    pub stretch: Position
+    pub measured: u64
+}
+
+@derive(Copy)
+priv struct EnsembleBoot {
+    priv start: Position
+    priv delta: Position
+    priv ratio: f64
+}
+
+priv fn ensemble_body(p: Position, floor: f64, height: f64) -> Position {
+    divide3(point3(p.x, p.y - floor, p.z), height)
+}
+
+priv fn ensemble_crest(faces: [Triangle], mut points: [Position]) -> bool {
+    let rear = -std.f64.INFINITY
+    for p in points {
+        if p.z < -0.015 && p.x.abs() < 0.08 { rear = rear.max(p.y) }
+    }
+    if rear < 0.90 || rear >= 0.945 { return false }
+    let band = empty_band()
+    for p in points {
+        if p.y >= rear - 0.045 && p.y <= rear { include_point(mut band, p) }
+    }
+    if band.lo.x > -0.04 || band.hi.x < 0.04 || band.hi.x - band.lo.x > 0.14 ||
+        band.lo.z > -0.035 || band.hi.z < 0.045 { return false }
+
+    // Only lift the crown across an empty horizontal section. No face may
+    // straddle this cut, including a face with a corner exactly on it.
+    for i in 0..20u64 {
+        let cut = 0.85 - i.to_f64() * 0.002
+        let separate = for face in faces {
+            let a = points[face.a.to_u64()].y >= cut
+            let b = points[face.b.to_u64()].y >= cut
+            let c = points[face.c.to_u64()].y >= cut
+            if a != b || b != c { break false }
+        } else { true }
+        if separate {
+            for p in mut points {
+                if p.y >= cut { p.y += 0.996 - rear }
+            }
+            return true
+        }
+    }
+    false
+}
+
+priv fn ensemble_shoulder(p: Position) -> bool {
+    p.x.abs() >= 0.097 && p.x.abs() < 0.123 && p.z.abs() < 0.08 && p.y < 0.86
+}
+
+priv fn ensemble_upper(
+    body: [Position], floor: f64, height: f64, crest: bool, mut points: [Position],
+) {
+    if crest {
+        let top = -std.f64.INFINITY
+        let target = -std.f64.INFINITY
+        for p in points { if ensemble_shoulder(p) { top = top.max(p.y) } }
+        for v in body {
+            let p = ensemble_body(v, floor, height)
+            if ensemble_shoulder(p) { target = target.max(p.y) }
+        }
+        if !top.is_finite() || !target.is_finite() { return }
+        let lift = (target - top + 0.006).clamp(0.0, 0.055)
+        for p in mut points {
+            p.y += lift * pattern_ramp(0.55, 0.79, p.y) * pattern_ramp(0.895, 0.84, p.y) *
+                pattern_ramp(0.23, 0.13, p.x.abs())
+        }
+    } else {
+        let temple = 0.0f64
+        for v in body {
+            let p = ensemble_body(v, floor, height)
+            if p.y >= 0.91 && p.y < 0.95 { temple = temple.max(p.x.abs()) }
+        }
+        if temple < 0.04 || temple >= 0.075 { return }
+        let expand = (temple / 0.048 - 1.0).clamp(0.0, 0.18)
+        for p in mut points {
+            if p.y >= 0.85 && p.y < 0.99 {
+                let amount = pattern_ramp(0.85, 0.91, p.y) * pattern_ramp(0.99, 0.95, p.y) *
+                    pattern_ramp(0.10, 0.06, p.x.abs())
+                p.x *= 1.0 + amount * expand
+            }
+        }
+    }
+}
+
+priv fn ensemble_boot(source: PatternBand, goal: PatternBand) -> Option<EnsembleBoot> {
+    let .Some(start) = band_center(source) else { return .None }
+    let .Some(end) = band_center(goal) else { return .None }
+    let span = sub3(source.hi, source.lo)
+    if span.x < 0.041 || span.x >= 0.1 || span.z < 0.12 || span.z >= 0.2 ||
+        span.z < 1.5 * span.x || source.lo.y > 0.012 { return .None }
+    let delta = point3(end.x - start.x, -0.004 - source.lo.y, end.z - 0.022 - start.z)
+    let ratio = ((goal.hi.z - goal.lo.z + 0.009) / span.z).clamp(1.0, 1.14)
+    if pattern_norm(delta) > 0.05 { return .None }
+    .Some(EnsembleBoot { start, delta, ratio })
+}
+
+// An intact hem is not a pair of soles. Measure both before moving either.
+priv fn ensemble_boots(body: [Position], floor: f64, height: f64, mut points: [Position]) {
+    let soles = [empty_band(); 2]
+    let targets = [empty_band(); 2]
+    for p in points {
+        if p.y >= -0.01 && p.y < 0.04 && p.x.abs() < 0.22 && p.z > -0.085 && p.z < 0.12 {
+            if p.x.abs() < 0.032 || p.x.abs() > 0.19 { return }
+            let side: u64 = if p.x > 0.0 { 1 } else { 0 }
+            include_point(mut soles[side], p)
+        }
+    }
+    for v in body {
+        let p = ensemble_body(v, floor, height)
+        if p.y >= 0.04 || p.x == 0.0 { continue }
+        let side: u64 = if p.x > 0.0 { 1 } else { 0 }
+        include_point(mut targets[side], p)
+    }
+    let .Some(left) = ensemble_boot(soles[0], targets[0]) else { return }
+    let .Some(right) = ensemble_boot(soles[1], targets[1]) else { return }
+    let pair = [left, right]
+    for p in mut points {
+        let side: u64 = if p.x > 0.0 { 1 } else { 0 }
+        let strength = pattern_ramp(0.27, 0.07, p.y) * pattern_ramp(0.015, 0.04, p.x.abs()) *
+            pattern_ramp(0.145, 0.085, p.z.abs())
+        let d = sub3(p, pair[side].start)
+        d.y = 0.0
+        p = add3(p, scale3(add3(pair[side].delta, scale3(d, pair[side].ratio - 1.0)), strength))
+    }
+}
+
+priv fn ensemble_reach(p: Position) -> f64 { (p.x + 0.8 - p.y) * 0.5 }
+
+priv fn ensemble_outside(p: Position) -> bool {
+    p.x > 0.14 && p.x + p.y > 0.81 && p.z.abs() < 0.123 && p.y >= 0.50 && p.y < 0.81
+}
+
+priv fn ensemble_section(band: PatternBand) -> Option<Position> {
+    let size = sub3(band.hi, band.lo)
+    if size.x.min(size.y).min(size.z) <= 0.012 || head_extent(size) >= 0.125 { return .None }
+    band_center(band)
+}
+
+// Both hands use the same source landmarks, obtained by cutting across
+// the sloping sleeve. A horizontal slice could also catch a train.
+priv fn ensemble_measure(points: [Position]) -> Option<(Position, Position)> {
+    let end = -std.f64.INFINITY
+    for v in points {
+        let p = mirrored(v)
+        if ensemble_outside(p) { end = end.max(ensemble_reach(p)) }
+    }
+    if end < 0.215 || end >= 0.33 { return .None }
+    let origin = empty_band()
+    let wrist = empty_band()
+    for v in points {
+        let p = mirrored(v)
+        if !ensemble_outside(p) { continue }
+        let t = ensemble_reach(p)
+        if (t - (0.04 + end) * 0.5).abs() < 0.009 { include_point(mut origin, p) }
+        if (t - (end - 0.008)).abs() < 0.009 { include_point(mut wrist, p) }
+    }
+    let .Some(a) = ensemble_section(origin) else { return .None }
+    let .Some(b) = ensemble_section(wrist) else { return .None }
+    .Some((a, sub3(b, a)))
+}
+
+priv fn ensemble_arc(a: Position, b: Position) -> [f64; 4] {
+    let d = dot3(a, b)
+    if d > 0.9999999999999996 { return [0.0, 0.0, 0.0, 1.0] }
+    if d < -0.9999999999999996 {
+        // Duff et al., Building an Orthonormal Basis, Revisited. The
+        // second tangent fixes the otherwise ambiguous axis at 180 degrees.
+        let z = a.z.signum()
+        let k = -1.0 / (z + a.z)
+        return [a.x * a.y * k, z + a.y * a.y * k, -a.y, 6.123233995736766e-17]
+    }
+    let c = cross3(a, b)
+    unit_quat([c.x, c.y, c.z, 1.0 + d])
+}
+
+priv fn ensemble_bend(
+    origin: Position, span: Position, elbow: Position, hand: Position, mut sleeve: EnsembleSleeve,
+) -> bool {
+    let goal = sub3(pattern_mix(hand, elbow, 0.04), elbow)
+    let ratio = pattern_norm(goal) / pattern_norm(span)
+    if ratio < 0.75 || ratio >= 1.35 || span.x < 0.05 || span.y > -0.045 ||
+        pattern_norm(sub3(elbow, origin)) > 0.095 { return false }
+    let .Some(a) = unit3(span) else { return false }
+    let .Some(b) = unit3(goal) else { return false }
+    sleeve.rotation = ensemble_arc(a, b)
+    sleeve.elbow = origin
+    sleeve.axis = divide3(span, panel_sq(span))
+    sleeve.bend = sub3(elbow, origin)
+    sleeve.stretch = sub3(goal, rotate_anchor(sleeve.rotation, span))
+    true
+}
+
+priv fn ensemble_prepare(
+    body: [Position], faces: [Triangle], floor: f64, height: f64, joints: [Position],
+    mut points: [Position], mut sleeves: [EnsembleSleeve],
+) -> u32 {
+    if sleeves.len() != 2 || joints.len() != 4 || !floor.is_finite() || !height.is_finite() { return 0 }
+    for p in joints { if !finite3(p) { return 0 } }
+    for p in body { if !finite3(p) { return 0 } }
+    for p in points { if !finite3(p) { return 0 } }
+    for f in faces {
+        if f.a.to_u64() >= points.len() || f.b.to_u64() >= points.len() || f.c.to_u64() >= points.len() { return 0 }
+    }
+    if height <= 0.0 || body.len() == 0 { return 2 }
+    let crest = ensemble_crest(faces, mut points)
+    ensemble_upper(body, floor, height, crest, mut points)
+    ensemble_boots(body, floor, height, mut points)
+    let measured = ensemble_measure(points)
+    for i in 0..2u64 {
+        let sign: f64 = if i == 1 { 1.0 } else { -1.0 }
+        let elbow = joints[2 * i]
+        let hand = joints[2 * i + 1]
+        let edge = -std.f64.INFINITY
+        for p in points {
+            if p.y >= 0.52 && p.y < 0.68 { edge = edge.max(p.x * sign) }
+        }
+        let section = empty_band()
+        for p in points {
+            if p.y >= 0.52 && p.y < 0.68 && p.x * sign > edge - 0.036 { include_point(mut section, p) }
+        }
+        let .Some(tip) = band_center(section) else { return 2 }
+        let goal = pattern_mix(hand, elbow, 0.18)
+        goal.x *= sign
+        sleeves[i].offset = pattern_clamp(sub3(ensemble_body(goal, floor, height), tip), 0.12)
+        sleeves[i].measured = 0
+        if measured is .Some((origin, span)) {
+            if ensemble_bend(origin, span, ensemble_body(elbow, floor, height), ensemble_body(hand, floor, height), mut sleeves[i]) {
+                sleeves[i].measured = 1
+            }
+        }
+    }
+    1
+}
+
+priv fn ensemble_sleeve(s: EnsembleSleeve, p: Position) -> Position {
+    let center = point3(0.0, 0.0, 0.022)
+    if s.measured == 0 {
+        let amount = pattern_ramp(0.105, 0.245, p.x.abs()) * pattern_ramp(0.46, 0.55, p.y) *
+            pattern_ramp(0.85, 0.67, p.y)
+        return add3(p, pattern_mix(center, s.offset, amount))
+    }
+    let q = mirrored(p)
+    let amount = pattern_ramp(0.1, 0.175, q.x) * pattern_ramp(0.68, 0.815, q.x + q.y) *
+        pattern_ramp(0.18, 0.10, q.z.abs()) * pattern_ramp(0.84, 0.72, q.y)
+    let d = sub3(q, s.elbow)
+    let t = dot3(s.axis, d)
+    let shift = add3(sub3(rotate_anchor(s.rotation, d), d), scale3(s.stretch, t))
+    let adjust = add3(s.bend, scale3(shift, pattern_ramp(-0.2, 0.35, t)))
+    adjust.x *= p.x.signum()
+    add3(p, pattern_mix(center, adjust, amount))
+}
+
+priv fn ensemble_map(sleeves: [EnsembleSleeve], floor: f64, height: f64, mut points: [Position]) -> u32 {
+    if sleeves.len() != 2 || height <= 0.0 { return 0 }
+    for v in mut points {
+        let side: u64 = if v.x > 0.0 { 1 } else { 0 }
+        let p = add3(point3(0.0, floor, 0.0), scale3(ensemble_sleeve(sleeves[side], v), height))
+        if !finite3(p) { return 0 }
+        v = p
+    }
+    1
+}
+
+@repr(C)
+pub struct EnsembleFit {
+    pub sleeves: [EnsembleSleeve; 2]
+    pub next: u64 = 0
+}
+
+/// Measure both sleeves in the complete normalized suit. Pause before
+/// the first projection and at each subsequent 2048-point boundary.
+/// Zero is the initial state, then next is the first pending point plus one.
+@export("ad_ensemble_register")
+pub fn ensemble_register(
+    body: [Position], faces: [Triangle], floor: f64, height: f64, joints: [Position],
+    mut points: [Position], mut fit: EnsembleFit,
+) -> u32 {
+    if fit.next == 0 {
+        let status = ensemble_prepare(body, faces, floor, height, joints, mut points, mut fit.sleeves)
+        if status != 1 { return status }
+        fit.next = 1
+        return 3
+    }
+    let start = fit.next - 1
+    if start >= points.len() || start % 2048 != 0 { return 0 }
+    let end = std.num.min(start + 2048, points.len())
+    if ensemble_map(fit.sleeves, floor, height, mut points[start..end]) != 1 { return 0 }
+    fit.next = end + 1
+    if end == points.len() { 1 } else { 3 }
+}

@@ -1,0 +1,141 @@
+namespace ad_core
+
+// Borrow a single column-major matrix. Constant indices let the native
+// compiler merge bounds checks in the inner loop of both skinning paths.
+@inline(always)
+priv fn skin_point(m: [f64], p: Position) -> Position {
+    point3(
+        m[0] * p.x + m[4] * p.y + m[8] * p.z + m[12],
+        m[1] * p.x + m[5] * p.y + m[9] * p.z + m[13],
+        m[2] * p.x + m[6] * p.y + m[10] * p.z + m[14],
+    )
+}
+
+@repr(C) @derive(Copy)
+pub struct BindMetrics {
+    pub error_m: f64
+    pub height_cm: f64
+}
+
+// Replace the caller's private inverse binds with the same transforms
+// for forward display and inverse corrections, in column-major order.
+priv fn compose_palette(matrices: [f64], mut palette: [f64]) -> bool {
+    if palette.len() != matrices.len() || matrices.len() % 16 != 0 { return false }
+    for i in 0..matrices.len() / 16 {
+        let at = i * 16
+        let m = multiply_pose(matrices[at..at + 16], palette[at..at + 16])
+        for j in 0..16u64 { palette[at + j] = m[j] }
+    }
+    true
+}
+
+/// A single sample drives the body and its optional garment. With a rig,
+/// replace the scratch inverse binds by global * inverse bind in the same
+/// column order as Studio. Without scratch, matrices is a prepared palette.
+/// A single metrics row requests a bind review in place of output positions.
+/// Neither output may be published unless both layers succeed.
+@export("ad_deform")
+pub fn deform_frame(
+    matrices: [f64], mut palette: [f64],
+    positions: [Position], offsets: [u32], influences: [Influence], mut output: [Position],
+    cloth: [Position], starts: [u32], weights: [Influence], mut garment: [Position],
+    mut metrics: [BindMetrics],
+) -> u32 {
+    if matrices.len() == 0 || matrices.len() % 16 != 0 || cloth.len() != garment.len() { return 0 }
+    if metrics.len() != 0 {
+        if metrics.len() != 1 || output.len() != 0 || cloth.len() != 0 ||
+            starts.len() != 0 || weights.len() != 0 { return 0 }
+    } else if positions.len() != output.len() { return 0 }
+    if palette.len() != 0 && !compose_palette(matrices, mut palette) { return 0 }
+    let transforms = if palette.len() == 0 { matrices } else { palette }
+    if metrics.len() != 0 {
+        return profile_bind(positions, transforms, offsets, influences, mut metrics[0])
+    }
+    if deform(positions, transforms, offsets, influences, mut output) != 1 { return 0 }
+    if cloth.len() == 0 { return 1 }
+    deform(cloth, transforms, starts, weights, mut garment)
+}
+
+priv fn deform(
+    positions: [Position],
+    transforms: [f64],
+    offsets: [u32],
+    influences: [Influence],
+    mut output: [Position],
+) -> u32 {
+    if positions.len() != output.len() { return 0 }
+    let unused = BindMetrics { error_m: 0.0, height_cm: 0.0 }
+    skin_rows(positions, transforms, offsets, influences, mut output, mut unused, false)
+}
+
+/// Verify the complete bind pose without materialising a deformed mesh.
+/// Report the maximum distance even beyond tolerance. Invalid skin takes
+/// precedence over any mismatch found earlier in the same capture.
+priv fn profile_bind(
+    positions: [Position],
+    transforms: [f64],
+    offsets: [u32],
+    influences: [Influence],
+    mut metrics: BindMetrics,
+) -> u32 {
+    let unused: [Position; 0] = []
+    skin_rows(positions, transforms, offsets, influences, mut unused, mut metrics, true)
+}
+
+// Both callers use the same CSR traversal and arithmetic. The constant
+// mode lets the compiler remove measurement from ordinary animation.
+@inline(always)
+priv fn skin_rows(
+    positions: [Position], transforms: [f64], offsets: [u32], influences: [Influence],
+    mut output: [Position], mut metrics: BindMetrics, measure: bool,
+) -> u32 {
+    if transforms.len() == 0 || transforms.len() % 16 != 0 { return 0 }
+    let vertices = positions.len()
+    if vertices == 0 {
+        if measure { metrics = BindMetrics { error_m: 0.0, height_cm: -std.f64.INFINITY } }
+        return 1
+    }
+    if offsets.len() <= vertices { return 0 }
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    let largest = 0.0
+
+    let bones = transforms.len() / 16
+    let count = influences.len()
+    let start = offsets[0].to_u64()
+    for i in 0..vertices {
+        let end = offsets[i + 1].to_u64()
+        if start >= end || end > count { return 0 }
+        let rest = positions[i]
+        let sx: f64 = 0.0
+        let sy: f64 = 0.0
+        let sz: f64 = 0.0
+        for j in start..end {
+            let bone = influences[j].bone.to_u64()
+            if bone >= bones { return 0 }
+            let w = influences[j].weight.to_f64()
+            let b = bone * 16
+            let moved = skin_point(transforms[b..b + 16], rest)
+            sx += moved.x * w
+            sy += moved.y * w
+            sz += moved.z * w
+        }
+        if !sx.is_finite() || !sy.is_finite() || !sz.is_finite() { return 0 }
+        let moved = point3(sx, sy, sz)
+        if measure {
+            let d = sub3(moved, rest)
+            let squared = dot3(d, d)
+            if squared > largest { largest = squared }
+            if rest.y < low { low = rest.y }
+            if rest.y > high { high = rest.y }
+        } else {
+            output[i] = moved
+        }
+        start = end
+    }
+    if measure {
+        metrics = BindMetrics { error_m: largest.sqrt(), height_cm: (high - low) * 100.0 }
+        if metrics.error_m > 1e-6 { return 2 }
+    }
+    1
+}

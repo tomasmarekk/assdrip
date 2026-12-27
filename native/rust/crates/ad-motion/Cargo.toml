@@ -1,0 +1,21 @@
+[package]
+name = "ad-motion"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["inspection"]
+inspection = ["ad-geometry/inspection"]
+
+[dependencies]
+ad-domain.workspace = true
+glam.workspace = true
+ad-geometry.workspace = true
+
+[dev-dependencies]
+ad-geometry = { workspace = true, features = ["inspection"] }

@@ -1,0 +1,106 @@
+namespace ad_core
+
+priv fn grading_frame(axis: Position) -> PatternBasis {
+    let z = layer_unit(cross3(axis,point3(-1.0,0.0,0.0)))
+    PatternBasis { x: cross3(axis,z),y: axis,z }
+}
+
+priv fn grading_arm() -> GradeArm {
+    let s = 0.45f64.sin() * 0.4
+    let c = 0.45f64.cos() * 0.4
+    GradeArm {
+        end: 0.1, pit: 0.54, body_pit: 0.7,
+        upper: UpperArm { shoulder: point3(0.258,0.79,0.0), target: point3(0.085,0.80,0.0),
+        map: PatternBasis { x: point3(c,s,0.0), y: point3(-s,c,0.0), z: point3(0.0,0.0,0.4) },
+        seam: 0.21 },
+        lower: ObliqueArm { source: point3(0.33,0.31,0.0), target: point3(0.18,0.67,0.0),
+        frame: grading_frame(point3(0.0,-1.0,0.0)), limb: grading_frame(point3(0.6,-0.8,0.0)),
+        span: 0.25, reach: 0.13 },
+    }
+}
+
+test "shoulder cap keeps its panel and the sleeve tracks the elbow" {
+    let arm = grading_arm()
+    let base = point3(0.109,0.842,0.0)
+    let rows = [PatternOval { mid: dress_axis(0.0,0.0),radius: dress_axis(0.06,0.06) };121]
+    let boundary = [0.21f64;121]
+    for x in [0.05f64,0.15,0.21,0.265] {
+        let p = point3(x,0.89,0.0)
+        let q = grade_shoulder(arm,rows,p,base,grade_share(arm.pit,boundary,p))
+        assert q.x == base.x && q.y == base.y && q.z == base.z
+    }
+    let p = point3(0.32,0.42,0.0)
+    let projected = add3(arm.upper.target,pattern_rotate(arm.upper.map,sub3(p,arm.upper.shoulder)))
+    let actual = grade_shoulder(arm,rows,p,base,grade_share(arm.pit,boundary,p))
+    assert pattern_norm(sub3(actual,projected)) < 1e-10
+    let last = base
+    for i in 0..201u64 {
+        let v = point3(0.23,0.89 - i.to_f64() * 0.001,0.0)
+        let next = grade_shoulder(arm,rows,v,base,grade_share(arm.pit,boundary,v))
+        assert pattern_norm(sub3(next,last)) < 0.002
+        last = next
+    }
+}
+
+test "oblique cuffs preserve the opening when the forearm turns" {
+    let arm = grading_arm()
+    let axis = layer_unit(point3(0.25,-0.5,0.3))
+    arm.lower.limb = grading_frame(axis)
+    assert (dot3(arm.lower.limb.x,cross3(arm.lower.limb.y,arm.lower.limb.z)) - 1.0).abs() < 1e-10
+    arm.lower.target = point3(0.0,1.0,0.0)
+    arm.lower.source = panel_zero()
+    arm.lower.span = 0.4
+    arm.lower.reach = 0.18
+    let rows = [PatternOval { mid: dress_axis(0.0,0.0),radius: dress_axis(0.05,0.05) };121]
+    let center = add3(arm.lower.target,scale3(axis,arm.lower.reach))
+    for i in 0..32u64 {
+        let angle = DRESS_TAU * i.to_f64() / 32.0
+        let p = pattern_rotate(arm.lower.frame,point3(angle.cos() * 0.05,0.4,angle.sin() * 0.05))
+        let q = sub3(grade_bend(arm,rows,p,p,1.0),center)
+        assert dot3(q,axis).abs() < 1e-10 && pattern_norm(q) >= 0.020 && pattern_norm(q) < 0.024
+        let fixed = grade_bend(arm,rows,p,p,0.0)
+        assert fixed.x == p.x && fixed.y == p.y && fixed.z == p.z
+    }
+}
+
+test "landmarks align monotonically and preserve the ankle height" {
+    assert grade_height(0.0,0.75,0.052,0.455,0.61) == 0.052
+    for (t,y) in [(0.0f64,0.04f64),(0.68,0.46),(1.0,0.57)] {
+        assert (grade_height(t,0.68,0.04,0.46,0.57) - y).abs() < 1e-9
+    }
+    for i in 0..100u64 {
+        let y = grade_height(i.to_f64() / 100.0,0.68,0.04,0.46,0.57)
+        assert y < grade_height((i + 1).to_f64() / 100.0,0.68,0.04,0.46,0.57)
+    }
+}
+
+test "matched rises respect the requested waist and both lift limits" {
+    let source = [PatternOval { mid: dress_axis(0.0,0.0),radius: dress_axis(0.17,0.17) };121]
+    let body = [PatternOval { mid: dress_axis(0.0,0.0),radius: dress_axis(0.101,0.101) };121]
+    assert grade_waist(source,body,0.75,0.455,0.57) > 0.60
+    assert grade_waist(source,body,0.86,0.455,0.57) == 0.57
+    assert grade_waist(source,body,0.75,0.455,0.69) == 0.69
+    assert grade_waist(source,body,0.6,0.455,0.6) == 0.62
+    assert grade_waist(source,body,0.6,0.455,0.52) == 0.52 + 0.045
+}
+
+test "grade accepts a single bent forearm and rejects mismatched or truncated rows" {
+    let body = DressBody { origin: panel_zero(), height: 1.0 }
+    let plan = GradePlan {
+        range: SkirtRange { source: body, body, low: 0.37, high: 0.81 },
+        split: 0.54, pit: 0.7, cuff: 0.47, slope: 0.0, cut: GRADE_SLEEVES,
+        upper: 0, match_rise: 0,
+    }
+    let arms = [grading_arm(),grading_arm()]
+    arms[1].lower.span = 0.0
+    let table = [PatternOval { mid: dress_axis(0.0,0.0),radius: dress_axis(0.06,0.06) };605]
+    let boundary = [0.21f64;242]
+    let points = [point3(-0.34,0.28,0.01),point3(0.34,0.28,0.01)]
+    let result = [panel_zero();2]
+    assert grade_pattern(plan,table,table,arms,boundary,table[..121],table[..0],points,mut result) == 1
+    assert grade_pattern(plan,table,table,arms,boundary,table[..0],table[..121],points,mut result) == 0
+    assert grade_pattern(plan,table,table[..604],arms,boundary,table[..121],table[..0],points,mut result) == 0
+    assert grade_pattern(plan,table,table,arms,boundary[..241],table[..121],table[..0],points,mut result) == 0
+    plan.upper = 1
+    assert grade_pattern(plan,table,table,arms,boundary,table[..121],table[..0],points,mut result) == 0
+}

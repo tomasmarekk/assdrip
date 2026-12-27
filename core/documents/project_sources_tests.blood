@@ -1,0 +1,102 @@
+namespace ad_core
+
+test "managed extensions preserve original identities and reject embedded path syntax" {
+    let primary = 0u32
+    let tags = [0u8; 3]
+    let sizes = [1u64, 0, (512u64 << 20) - 1]
+    let names = "c.JpgB.gLtFa.bin"
+    let offsets = [0u32, 5, 11, 16]
+    assert managed_sources("B.gLtF", names, offsets, sizes, mut tags, mut primary) == 1
+    assert tags == [6u8, 135, 0] && primary == 1
+    assert managed_sources("B.gLtF", names, offsets, sizes, mut tags[..0], mut primary) == 1
+    assert primary == 1 && tags == [6u8, 135, 0]
+    assert managed_sources("B.gLtF", names, offsets, sizes, mut tags[..2], mut primary) == 0
+    assert managed_sources("B.gltf", names, offsets, sizes, mut tags, mut primary) == 2
+    assert storage_suffix("x.obj/../file") == 0
+    assert storage_suffix("x.png.") == 0
+    assert storage_suffix(".jpeg") == 8
+    assert storage_suffix("obj") == 0
+    assert storage_suffix("vesta.fBx") == 3
+    assert storage_suffix("a.b.GlB") == 4
+    assert storage_suffix("a.b.OBJ") == 1
+    assert storage_suffix("A.mtl") == 2
+    assert storage_suffix("X.PnG") == 5
+    assert storage_suffix("A.jPeG") == 8
+}
+
+test "source order, length overflow and damaged offsets" {
+    let offsets = [0u32, 1, 2, 3]
+    let sizes = [1u64, 0, 0]
+    let primary = 0u32
+    let tags = [0u8; 3]
+    assert managed_sources("a", "aba", offsets, sizes, mut tags, mut primary) == 4
+    assert managed_sources("A", "abA", offsets, sizes, mut tags, mut primary) == 1
+    assert tags == [0u8, 0, 128]
+    sizes[1] = 0xFFFFFFFFFFFFFFFF
+    assert managed_sources("a", "abc", offsets, sizes, mut tags, mut primary) == 4
+    sizes[1] = 512u64 << 20
+    assert managed_sources("a", "abc", offsets, sizes, mut tags, mut primary) == 4
+    offsets[1] = 4
+    assert managed_sources("a", "abc", offsets, sizes, mut tags, mut primary) == 0
+    assert managed_sources("a", "abc", [], sizes, mut tags, mut primary) == 0
+}
+
+test "managed sources fit exactly 256 logical names including the main input" {
+    let offsets = [0u32; 258]
+    let sizes = [1u64; 257]
+    let primary = 0u32
+    let tags = [0u8; 257]
+    let names = [0u8; 257]
+    for i in 0..256u64 {
+        offsets[i + 1] = (i + 1).to_u32()
+        names[i] = (255 - i).to_u8()
+    }
+    assert managed_sources("X", names[..256], offsets[..257], sizes[..256], mut tags[..256], mut primary) == 1
+    assert tags[167] == 128 && primary == 167
+    for i in 0..256u64 { names[i] = i.to_u8() }
+    assert managed_sources("X", names[..256], offsets[..257], sizes[..256], mut tags[..256], mut primary) == 1
+    assert tags[88] == 128 && primary == 88 && tags[167] == 0
+    // Reject a repeated maximum, a duplicate of the first row and a
+    // duplicate of the primary after a sorted prefix of 255 names.
+    for repeated in [254u8, 0, 88] {
+        names[255] = repeated
+        assert managed_sources("X", names[..256], offsets[..257], sizes[..256], mut tags[..256], mut primary) == 4
+    }
+    offsets[257] = 257
+    assert managed_sources("X", names, offsets, sizes, mut tags, mut primary) == 3
+}
+
+@tag("native")
+test "single edit records choose the snapshot kind and the stored row order" {
+    let source = [Placement {
+        mm: point3(-250.0, 1000.0, 0.0), angles: point3(-0.0, 0.0, 0.0),
+        scale: 0.5, factors: point3(1.0, 4.0, 3.0),
+    }]
+    let out = [42.0f64; 16]
+    assert provide { DressMath } { project_edit(source[0], 0x80000000, 0, mut out) } == 3
+    assert provide { DressMath } { project_edit(source[0], 0xffffffffffffffff, 1, mut out) } == 3
+    assert provide { DressMath } { project_edit(source[0], 4, 2, mut out) } == 0
+    assert provide { DressMath } { project_edit(source[0], 4, 0, mut out[..15]) } == 0
+    assert out == [42.0f64; 16]
+    for count in 0..2u64 {
+        assert provide { DressMath } { project_edit(source[0], 0x7fffffff, count, mut out) } == count.to_u32() + 1
+        assert out == [
+            0.5, 0.0, 0.0, -0.25,
+            0.0, 2.0, 0.0, 1.0,
+            0.0, 0.0, 1.5, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ]
+    }
+}
+
+test "project title cuts on a Unicode scalar boundary and leaves source identity intact" {
+    let utf8 = [98u8; 210]
+    let _ = std.slice.copy_bytes(mut utf8[199..203], "🧵")
+    assert project_title("") == 0
+    assert project_title("Šev.OBJ") == 8
+    assert project_title(utf8[..199]) == 199
+    assert project_title(utf8[..203]) == 203
+    assert project_title(utf8) == 203
+    let _ = std.slice.copy_bytes(mut utf8[199..204], "a🧵")
+    assert project_title(utf8) == 200
+}

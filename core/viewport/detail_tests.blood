@@ -1,0 +1,288 @@
+namespace ad_core
+
+priv fn detail_empty() -> DetailGroup {
+    DetailGroup { count: 0, target: 0, vertices: 0, regularize: 0, weights: [0.0; 5], start: 0 }
+}
+
+test "detail groups preserve first use and separate tangent signs and signed UV zeros" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let faces = [a; 19]
+    faces[1].slot = 0
+    let corners = [0u8; 3420]
+    // Draws 6 and 12 share a seam. The first draw now belongs to slot 0.
+    corners[6 * 60 + 31] = 128
+    corners[12 * 60 + 31] = 128
+    corners[9 * 60 + 27] = 128
+    corners[15 * 60 + 59] = 128
+    corners[18 * 60 + 4] = 128
+    let groups = [detail_empty(); 3]
+    let order = [0u32; 19]
+    let ids = [0u32; 57]
+    let draws = [0u32; 57]
+    assert detail_plan(faces, corners, 3, 5, mut groups, mut order, mut ids, mut draws) == 1
+    assert groups[0].count == 3 && groups[0].vertices == 0
+    assert groups[1].count == 54 && groups[1].target == 48 && groups[1].vertices == 6
+    assert groups[2].count == 0
+    assert groups[0].start == 0 && groups[1].start == 3 && groups[2].start == 57
+    assert groups[1].weights == [0.04f32, 0.04, 0.04, 0.4, 0.4]
+    assert order[0] == 1 && order[1] == 0 && order[2] == 2
+    assert std.slice.eq(draws[3..9], [3u32, 4, 5, 6, 9, 15])
+    assert ids[6] == ids[12] && ids[18] == ids[3]
+    assert detail_plan(faces, corners, 2, 5, mut groups, mut order, mut ids, mut draws) == 3
+    assert detail_plan(faces, corners, 3, 5, mut groups[..1], mut order, mut ids, mut draws) == 2
+    assert detail_plan(faces, corners, 3, 0, mut groups, mut order, mut ids, mut draws) == 0
+}
+
+test "the same source point on two materials gets separate local indices" {
+    let a = Triangle { a: 1, b: 0, c: 2, slot: 0 }
+    let faces = [a; 34]
+    for i in 0..17u64 { faces[2 * i].slot = 1 }
+    let groups = [detail_empty(); 2]
+    let order = [0u32; 34]
+    let ids = [0u32; 102]
+    let draws = [0u32; 102]
+    assert detail_plan(faces, [0u8; 6120], 3, 99, mut groups, mut order, mut ids, mut draws) == 1
+    assert groups[0].vertices == 3 && groups[1].vertices == 3
+    assert order[0] == 1 && order[17] == 0 && order[33] == 32
+    assert std.slice.eq(draws[51..54], [51u32, 52, 53])
+    for i in 0..ids.len() { assert ids[i] == (i % 3).to_u32() }
+}
+
+test "detail keeps first use across four inline islands and sorted overflow in each material" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let faces = [a; 40]
+    let corners = [0u8; 7200]
+    // Two points share the same eight keys, in non-sorted order. Revisit
+    // every inline representative after overflow and duplicate overflow keys.
+    let keys = [90u8, 51, 13, 16, 6, 9, 90, 6, 51, 13, 16, 9, 4, 0, 9, 13, 0, 90, 51, 6]
+    let expected = [0u32, 3, 5, 7, 9, 11, 0, 9, 3, 5, 7, 11, 13, 15, 11, 5, 15, 0, 3, 9]
+    for i in 0..faces.len() {
+        if i % 2 == 1 { faces[i].slot = 0 }
+        corners[i * 180 + 59] = keys[i / 2]
+        corners[i * 180 + 119] = keys[i / 2]
+    }
+    let groups = [detail_empty(); 2]
+    let order = [0u32; 40]
+    let ids = [0u32; 120]
+    let draws = [0u32; 120]
+    assert detail_plan(faces, corners, 3, 10, mut groups, mut order, mut ids, mut draws) == 1
+    for slot in 0..2u64 {
+        let start = 60 * slot
+        assert groups[slot].vertices == 17
+        for i in 0..keys.len() {
+            let k = start + i * 3
+            assert ids[k] == expected[i] && ids[k + 1] == expected[i] + 1 && ids[k + 2] == 2
+        }
+        let offsets = [0u32, 1, 2, 3, 4, 6, 7, 9, 10, 12, 13, 15, 16, 36, 37, 39, 40]
+        for i in 0..offsets.len() { assert draws[start + i] == start.to_u32() + offsets[i] }
+    }
+}
+
+test "detail defers missing points in a short group until compact" {
+    let a = Triangle { a: 0, b: 1, c: 3, slot: 0 }
+    let groups = [detail_empty(); 1]
+    let order = [0u32; 1]
+    let ids = [0u32; 3]
+    let draws = [0u32; 3]
+    assert detail_plan([a], [0u8; 180], 3, 1, mut groups, mut order, mut ids, mut draws) == 1
+    assert groups[0].count == 3 && groups[0].vertices == 0
+    let out = [a]
+    let rows = [0u32; 4]
+    let paint: [u8; 0] = []
+    assert detail_compact([a], [0u32, 1, 2], 3, 1, 1, 0, 0, [], [], mut out, mut ids, mut rows, mut paint) == 0
+}
+
+test "compact follows selected corners while reusing topological IDs and rejecting stale indices" {
+    let a = Triangle { a: 2, b: 4, c: 1, slot: 3 }
+    let b = Triangle { a: 1, b: 4, c: 0, slot: 1 }
+    let faces = [a, b]
+    let out = [b; 2]
+    let ids = [0u32; 5]
+    let pick = [5u32, 3, 4, 1, 0, 2]
+    let rows = [0u32; 6]
+    let paint: [u8; 0] = []
+    let points = 5u64
+    assert detail_compact(faces, pick, points, 1, 4, 0, 0, [], [], mut out, mut ids, mut rows, mut paint) == 10
+    assert std.slice.eq(ids[..4], [0u32, 1, 4, 2])
+    assert out[0].a == 0 && out[0].b == 1 && out[0].c == 2 && out[0].slot == 1
+    assert out[1].a == 2 && out[1].b == 3 && out[1].c == 1 && out[1].slot == 3
+    points = 4
+    assert detail_compact(faces, pick, points, 1, 4, 0, 0, [], [], mut out, mut ids, mut rows, mut paint) == 0
+    points = 5
+    assert detail_compact(faces, pick, points, 1, 4, 0, 0, [], [], mut out, mut ids[..3], mut rows, mut paint) == 0
+    pick[3] = 6
+    assert detail_compact(faces, pick, points, 1, 4, 0, 0, [], [], mut out, mut ids, mut rows, mut paint) == 0
+}
+
+test "detail projects only retained weight spans and movement in first-use order" {
+    let t = Triangle { a: 2, b: 0, c: 1, slot: 0 }
+    let f = [t; 2]
+    let picks = [0u32, 1, 2, 4, 5, 3]
+    let out = [t; 2]
+    let ids = [0u32; 4]
+    let rows = [0u32; 5]
+    let paint = [0u8; 4]
+    let m = [2u8, 0, 255, 0]
+    let offsets = [0u32, 2, 6, 7, 99]
+    assert detail_compact(f, picks, 4, 1, 1, 8, 7, offsets, m, mut out, mut ids, mut rows, mut paint) == 9
+    assert std.slice.eq(ids[..3], [2u32, 0, 1])
+    assert std.slice.eq(rows[..4], [0u32, 1, 3, 7])
+    assert std.slice.eq(paint[..3], [255u8, 2, 0])
+    m[1] = 3
+    assert detail_compact(f, picks, 4, 1, 1, 8, 7, offsets, m, mut out, mut ids, mut rows, mut paint) == 2
+    offsets[1] = 8
+    f[0].c = 99
+    assert detail_compact(f, picks, 4, 1, 1, 8, 7, offsets, m, mut out, mut ids, mut rows, mut paint) == 1
+    f[0].a = 99
+    assert detail_compact(f, picks, 4, 1, 1, 8, 7, offsets, m, mut out, mut ids, mut rows, mut paint) == 0
+}
+
+test "detail refuses overlapping oversized rows after testing the movement mask" {
+    let t = Triangle { a: 0, b: 2, c: 4, slot: 0 }
+    let picks = [0u32, 1, 2]
+    let sets = 1u32
+    let offsets = [0u32, 0xffffffff, 0, 0xffffffff, 0, 0xffffffff]
+    let out = [t]
+    let ids = [0u32; 3]
+    let rows = [0u32; 4]
+    let paint = [0u8; 3]
+    let m = [0u8; 5]
+    assert detail_compact([t], picks, 5, sets, 1, 8, 0xffffffff, offsets, m,
+        mut out, mut ids, mut rows, mut paint) == 2
+    m[2] = 1
+    assert detail_compact([t], picks, 5, sets, 1, 8, 0xffffffff, offsets, m,
+        mut out, mut ids, mut rows, mut paint) == 5
+    sets = 0
+    assert detail_compact([t], picks, 5, sets, 1, 8, 0xffffffff, offsets, m,
+        mut out, mut ids, mut rows, mut paint) == 4
+    assert detail_compact([t], picks, 5, sets, 1, 8, 0xffffffff, offsets, m,
+        mut out, mut ids, mut rows[..3], mut paint) == 0
+    assert detail_compact([t], picks, 5, sets, 1, 8, 0xffffffff, offsets, m,
+        mut out, mut ids, mut rows, mut paint[..2]) == 0
+}
+
+test "oversized fitted data checks selected corners in order before scratch allocation" {
+    let t = Triangle { a: 0, b: 5000000, c: 5000001, slot: 0 }
+    let points = 5000001u64
+    let out = [t]
+    let ids = [42u32; 3]
+    let rows = [41u32; 4]
+    let paint = [40u8; 3]
+    assert detail_compact([t], [0,1,2], points, 1, 1, 1, 0, [0,0], [],
+        mut out, mut ids, mut rows, mut paint) == 1
+    assert detail_compact([t], [0,2,1], points, 1, 1, 1, 0, [0,0], [],
+        mut out, mut ids, mut rows, mut paint) == 0
+    assert detail_compact([t], [0,2,1], points, 1, 1, 1, 0, [1,0], [],
+        mut out, mut ids, mut rows, mut paint) == 1
+    points = 0x100000000
+    t.c = 0xffffffff
+    assert detail_compact([t], [2,0,1], points, 1, 1, 1, 0, [0,0], [],
+        mut out, mut ids, mut rows, mut paint) == 1
+    assert out[0].c == 5000001 && ids[0] == 42 && rows[0] == 41 && paint[0] == 40
+}
+
+test "detail restores repeated codec IDs, skips tiny groups and consumes each draw table once" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let faces = [a; 35]
+    faces[1].slot = 0
+    for i in 18..35u64 { faces[i].slot = 3 }
+    let positions = [Position { x: 1.0, y: 2.0, z: 3.0 }; 3]
+    positions[2].x = -2.5
+    let corners = [0u8; 6300]
+    put_float(mut corners, 4, 0.75)
+    put_float(mut corners, 32, -0.0)
+    let groups = [detail_empty(); 4]
+    let order = [0u32; 35]
+    let ids = [0u32; 105]
+    let draws = [0u32; 105]
+    let values = [0.0f32; 32]
+    let size = plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws, 0, [], mut values)
+    assert size == 6
+    assert groups[1].vertices == 4 && groups[3].vertices == 3
+    let issued = plan_reduction(faces, corners, positions, 20, mut groups[..2], mut order, mut ids[..54], mut draws[..54],
+        1, [], mut values)
+    assert issued == 6
+    assert values[0] == -2.5 && values[1] == 2.0 && values[2] == 3.0 && values[13] == 0.75
+    assert values[16].to_bits() == 0x80000000u32
+    let keep = [2u32, 3, 2, 1, 0, 1]
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        6, keep, mut values[..24]) == 8
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        8, [2u32, 1, 0], mut values[..0]) == 1
+    assert groups[0].count == 3 && groups[1].count == 6 && groups[2].count == 0 && groups[3].count == 3
+    assert std.slice.eq(ids[..12], [0u32, 1, 2, 5, 6, 5, 4, 3, 4, 56, 55, 54])
+    assert std.slice.eq(draws[..12], [3u32, 4, 5, 2, 6, 2, 1, 0, 1, 56, 55, 54])
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        8, [2u32, 1, 0], mut values[..0]) == 0
+}
+
+test "detail refuses bad codec replies and malformed workspaces before emitting the next stream" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 34]
+    for i in 17..34u64 { faces[i].slot = 1 }
+    let positions = [Position { x: 1.0, y: 2.0, z: 3.0 }; 3]
+    let corners = [0u8; 6120]
+    let groups = [detail_empty(); 2]
+    let order = [0u32; 34]
+    let ids = [0u32; 102]
+    let draws = [0u32; 102]
+    let values = [42.0f32; 24]
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 0, [], mut values) == 5
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 1, [], mut values[..23]) == 0
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 6, [0,1,2], mut values) == 0
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 5, [3,0,1], mut values) == 4
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 5, [], mut values) == 4
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 5, [1,2], mut values) == 4
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 5, [0u32; 54], mut values) == 4
+    order[0] = 0xffffffffu32
+    assert plan_reduction(faces, corners, positions, 10, mut groups, mut order, mut ids, mut draws, 1, [], mut values) == 0
+    assert values == [42.0f32; 24]
+}
+
+test "passthrough materials finish during inspection without a second codec request" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 2 }
+    let faces = [a; 32]
+    for i in 0..16u64 { faces[2 * i + 1].slot = 0 }
+    let groups = [detail_empty(); 3]
+    let order = [0u32; 32]
+    let ids = [0xffffffffu32; 96]
+    let draw = [0xffffffffu32; 96]
+    let values = [42.0f32; 1]
+    // The limit is per material. Missing positions in a short group are
+    // diagnosed only when fitting, even on this direct route.
+    assert plan_reduction(faces, [0u8; 5760], [], 1, mut groups, mut order,
+        mut ids, mut draw, 0, [], mut values) == 1
+    assert groups[0].count == 48 && groups[1].count == 0 && groups[2].count == 48
+    for i in 0..96u64 {
+        let local = i % 48
+        let first = if i < 48 { 3u64 } else { 0u64 }
+        assert ids[i] == i.to_u32()
+        assert draw[i].to_u64() == first + 6 * (local / 3) + local % 3
+    }
+    assert values[0] == 42.0
+}
+
+test "material prefixes protect future codec input and keep full source ordering" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 1 }
+    let faces = [a; 34]
+    for i in 17..34u64 { faces[i].slot = 0 }
+    let positions = [Position { x: 0.0, y: 1.0, z: 2.0 }; 3]
+    let corners = [0u8; 6120]
+    let groups = [detail_empty(); 2]
+    let order = [0u32; 34]
+    let ids = [0u32; 102]
+    let draws = [0u32; 102]
+    let values = [0.0f32; 24]
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        0, [], mut values) == 5
+    assert plan_reduction(faces, corners, positions, 20, mut groups[..1], mut order,
+        mut ids[..50], mut draws[..50], 1, [], mut values) == 0
+    assert plan_reduction(faces, corners, positions, 20, mut groups[..1], mut order,
+        mut ids[..51], mut draws[..51], 1, [], mut values) == 5
+    assert groups[1].count == 51 && ids[52] == 1 && draws[52] == 52
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        5, [0u32, 1, 2], mut values) == 6
+    assert std.slice.eq(draws[..3], [51u32,52,53])
+    assert plan_reduction(faces, corners, positions, 20, mut groups, mut order, mut ids, mut draws,
+        6, [2u32, 1, 0], mut values[..0]) == 1
+    assert std.slice.eq(draws[..6], [51u32,52,53,2,1,0])
+}

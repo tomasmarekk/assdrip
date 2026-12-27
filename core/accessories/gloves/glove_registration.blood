@@ -1,0 +1,201 @@
+namespace ad_core
+
+// The palm frame is right-handed for both sides. A glove brought in for
+// the opposite hand must retain its winding. All coordinates in the
+// landmark field are in units of the wearer's wrist-to-middle length.
+@repr(C)
+pub struct GloveRegistration {
+    pub root: Position
+    pub length: f64
+    pub frame: PatternBasis
+    pub middle: Position
+    pub span: f64
+    pub pivot: Position
+    pub rotation: PatternBasis
+    pub anchors: [GloveAnchor; 27]
+    pub count: u64
+}
+
+priv const PALM_LEVELS: [f64; 5] = [0.45f64, 0.28, 0.0, -0.24, -0.47]
+
+@derive(Copy)
+priv struct PalmSlice {
+    priv bounds: SectionBounds
+    priv lo: f64
+    priv hi: f64
+    priv count: u64
+}
+
+priv fn empty_palm_slice() -> PalmSlice {
+    PalmSlice { bounds: section_bounds(), lo: std.f64.INFINITY, hi: std.f64.NEG_INFINITY, count: 0 }
+}
+
+// Ignore the protruding thumb when measuring depth. If the middle is
+// empty, the full width still supplies a valid lower-arm cross-section.
+priv fn palm_slice(mut slices: [PalmSlice], p: Position) {
+    for i in 0..5u64 {
+        if (p.y - PALM_LEVELS[i]).abs() < 0.042 {
+            include_section(mut slices[i].bounds, p.x, p.z)
+            slices[i].count += 1
+            if p.x >= -0.2 && p.x < 0.1 {
+                slices[i].lo = slices[i].lo.min(p.z)
+                slices[i].hi = slices[i].hi.max(p.z)
+            }
+            return
+        }
+    }
+}
+
+priv fn palm_mid(s: PalmSlice, y: f64) -> Option<Position> {
+    if s.count < 8 { return .None }
+    let mid = point3((s.bounds.low.x + s.bounds.high.x) * 0.5, y, (s.bounds.low.z + s.bounds.high.z) * 0.5)
+    if s.hi >= s.lo { mid.z = (s.lo + s.hi) * 0.5 }
+    .Some(mid)
+}
+
+priv fn wrist_station(samples: [Position], row: GloveRow) -> Option<(Position, f64)> {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for p in samples {
+        let v = dot3(p, row.along)
+        lo = lo.min(v)
+        hi = hi.max(v)
+    }
+    let span = hi - lo
+    if !span.is_finite() || span <= 0.0 { return .None }
+    let width = dot3(sub3(row.digits[3].base, row.digits[0].base), row.across)
+    let scale = (0.50 / width).clamp(1.53 / span, 2.38 / span)
+    let station = dot3(add3(row.digits[1].tip, row.digits[2].tip), row.along) * 0.5 - 1.10 / scale
+    let count = 0u64
+    let wrist = empty_band()
+    for p in samples {
+        if (dot3(p, row.along) - station).abs() < 0.05 * span {
+            include_point(mut wrist, p)
+            count += 1
+        }
+    }
+    if count < 5 { return .None }
+    let .Some(pivot) = band_center(wrist) else { return .None }
+    .Some((pivot, span))
+}
+
+priv fn glove_chain_anchor(chain: [Position], tip: Position, base: Position, t: f64) -> GloveAnchor {
+    let src = pattern_mix(tip, base, t)
+    let y = chain[0].y + src.y - tip.y
+    let dst = chain[3]
+    for j in 0..3u64 {
+        let a = chain[j]
+        let b = chain[j + 1]
+        if y <= b.y {
+            dst = pattern_mix(a, b, ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0))
+            break
+        }
+    }
+    dst.y = y
+    GloveAnchor { point: src, shift: sub3(dst, src) }
+}
+
+/// Fit all four knuckle chains, then add soft anchors across the palm and
+/// wrist. Return 1 when the measurements cannot establish a registration,
+/// 2 for a usable fit, and 0 for invalid arguments.
+priv fn glove_register(
+    samples: [Position], row: GloveRow, body: [Position], joints: [Position], mut fit: GloveRegistration,
+) -> u32 {
+    fit.count = 0
+    if joints.len() != 12 || !fit.length.is_finite() || fit.length <= 0.0 { return 0 }
+    let .Some((pivot, span)) = wrist_station(samples, row) else { return 1 }
+    let mean = panel_zero()
+    for d in 0..4u64 { mean = add3(mean, row.digits[d].tip) }
+    mean = scale3(mean, 0.25)
+    let .Some(y) = unit3(sub3(pivot, mean)) else { return 1 }
+    let .Some(z) = unit3(cross3(row.across, y)) else { return 1 }
+    let x = cross3(y, z)
+    let inverse = foot_transpose([fit.frame.x, fit.frame.y, fit.frame.z])
+    let chains = [[panel_zero(); 4]; 4]
+    let axes = [panel_zero(); 4]
+    for d in 0..4u64 {
+        for j in 0..3u64 {
+            let v = sub3(joints[3 * d + j], fit.root)
+            chains[d][3 - j] = divide3(columns3(inverse, v), fit.length)
+        }
+        let .Some(axis) = unit3(sub3(chains[d][1], chains[d][2])) else { return 1 }
+        axes[d] = axis
+    }
+    // A single traversal of the skin supplies the four fingertip reaches
+    // and all five palm slices. No intermediate body cloud is allocated.
+    let reach = [0.0f64; 4]
+    let skin = [empty_palm_slice(); 5]
+    for p in body {
+        let q = divide3(columns3(inverse, sub3(p, fit.root)), fit.length)
+        if !(dot3(q, q) < 1.32 * 1.32) { continue }
+        palm_slice(mut skin, q)
+        for d in 0..4u64 {
+            let v = sub3(q, chains[d][1])
+            if pattern_norm(cross3(v, axes[d])) < 0.065 {
+                let t = dot3(v, axes[d])
+                if t > reach[d] && t < 0.26 { reach[d] = t }
+            }
+        }
+    }
+    let goal = panel_zero()
+    for d in 0..4u64 {
+        if reach[d] <= 0.0 { return 1 }
+        let tip = add3(chains[d][1], scale3(axes[d], reach[d] + 0.04))
+        if !(tip.y < chains[d][1].y && chains[d][1].y < chains[d][2].y &&
+            chains[d][2].y < chains[d][3].y) { return 1 }
+        chains[d][0] = tip
+        goal = add3(goal, tip)
+    }
+    let scale = (pattern_norm(scale3(goal, 0.25)) / pattern_norm(sub3(mean, pivot))).clamp(1.52 / span, 2.4 / span)
+    let r = foot_transpose([x, y, z])
+    let rotation = PatternBasis { x: scale3(r[0], scale), y: scale3(r[1], scale), z: scale3(r[2], scale) }
+    fit.pivot = pivot
+    for d in 0..4u64 {
+        let tip = pattern_rotate(rotation, sub3(row.digits[d].tip, pivot))
+        let base = pattern_rotate(rotation, sub3(row.digits[d].base, pivot))
+        for j in 0..3u64 {
+            fit.anchors[3 * d + j] = glove_chain_anchor(chains[d], tip, base, j.to_f64() * 0.5)
+        }
+    }
+    let cloth = [empty_palm_slice(); 5]
+    for p in samples { palm_slice(mut cloth, pattern_rotate(rotation, sub3(p, pivot))) }
+    let n = 12u64
+    for i in 0..5u64 {
+        let h = PALM_LEVELS[i]
+        let .Some(a) = palm_mid(cloth[i], h) else { continue }
+        let .Some(b) = palm_mid(skin[i], h) else { continue }
+        if h < 0.0 { b.x = 0.0 }
+        for dx in [-0.15f64, 0.0, 0.15] {
+            let point = add3(a, scale3(head_axis(0), dx))
+            fit.anchors[n] = GloveAnchor { point, shift: sub3(b, a) }
+            n += 1
+        }
+    }
+    fit.rotation = rotation
+    fit.count = n
+    2
+}
+
+/// Apply the same anchor field to the fitted and rigid control surfaces.
+/// Leave the other side untouched, even if a chunk straddles both hands.
+priv fn glove_orient(
+    fit: GloveRegistration, sides: [u8], left: u8, mut points: [Position], mut rigid: [Position],
+) -> u32 needs { DressMath } {
+    let n = points.len()
+    if n > 256 || left > 1 || sides.len() != n || rigid.len() != n || fit.count < 12 ||
+        fit.count > 27 || fit.count % 3 != 0 || !fit.span.is_finite() || fit.span < 1e-8 { return 0 }
+    let inverse = foot_transpose([fit.frame.x, fit.frame.y, fit.frame.z])
+    for i in 0..n {
+        if sides[i] > 1 { return 0 }
+        if sides[i] != left { continue }
+        let raw = columns3(inverse, sub3(points[i], fit.root))
+        let q = divide3(sub3(raw, fit.middle), fit.span)
+        let local = pattern_rotate(fit.rotation, sub3(q, fit.pivot))
+        let mapped = glove_shift(local, fit.anchors[..fit.count], 0)
+        if !finite3(mapped) { return 0 }
+        rigid[i] = add3(fit.root, scale3(pattern_rotate(fit.frame, local), fit.length))
+        points[i] = add3(fit.root, scale3(pattern_rotate(fit.frame, mapped), fit.length))
+        if !finite3(points[i]) || !finite3(rigid[i]) { return 0 }
+    }
+    1
+}

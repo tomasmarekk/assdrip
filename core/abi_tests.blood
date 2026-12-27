@@ -1,0 +1,6 @@
+namespace ad_core
+
+test "kernel rejects a neighbouring revision without borrowing a buffer" {
+    assert kernel_abi(KERNEL_ABI) == 1
+    assert kernel_abi(KERNEL_ABI ^ 1) == 0
+}

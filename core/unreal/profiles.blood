@@ -1,0 +1,247 @@
+namespace ad_core
+
+// The host resolves exact asset names against the currently open inventory.
+// Only a character supports body constraints. A preset supplies its own clip.
+priv fn linear_measurement(key: [u8]) -> bool {
+    for name in [
+        "Waist", "Chest", "Hip", "Across Shoulder", "Bicep", "Bust Span", "Calf",
+        "Elbow", "Forearm", "Front Interscye Length", "Hand Circumference", "High Hip",
+        "Inseam", "Knee", "Lower Arm Length", "Neck", "Neck Base", "Neck Length",
+        "Neck to Waist", "Rise", "Shoulder Height", "Shoulder to Apex", "Thigh",
+        "Underbust", "Upper Arm Length", "Wrist",
+    ] {
+        if std.bytes.eq(key, name) { return true }
+    }
+    false
+}
+
+// Measurements arrive in request and then BTreeMap order. The longest
+// recognized name fits in 23 bytes. Unknown names can never match by prefix.
+@repr(C) @derive(Copy)
+pub struct BodyTarget {
+    pub value: f64
+    pub size: u8
+    pub key: [u8; 23]
+}
+
+@repr(C)
+pub struct CaptureRow {
+    pub title: [u8; 128]
+    pub size: u8
+    pub preset: u8
+    pub clip: u8
+    pub count: u8
+    pub outcome: u8
+}
+
+/// Resolve the body and its optional animation together. Preset 0 means
+/// absent, 1 installed and 2 unavailable or conflicting. If multiple registry
+/// classes share a path, the character still supports body measurements.
+priv fn capture_request(
+    body: InventoryChoice, motion: InventoryChoice, targets: [BodyTarget], mut row: CaptureRow,
+) -> u8 {
+    if row.size > 128 || row.preset > 2 || row.clip > 1 || targets.len() > 31 { return 0 }
+    if row.preset != 0 {
+        if row.preset != 1 || row.clip != 0 { return 2 }
+    } else if (body.classes & CLASS_CHARACTER == 0 && (body.classes & CLASS_SKELETAL == 0 || targets.len() > 0)) ||
+        (row.clip != 0 && motion.classes & CLASS_MOTION == 0) { return 2 }
+
+    for i in 0..targets.len() {
+        let target = targets[i]
+        if target.size > 23 { return 0 }
+        let key = target.key[..target.size.to_u64()]
+        let v = target.value
+        let code = i.to_u8() * 2 + 3
+        let valid = if std.bytes.eq(key, "Height") {
+            v >= 100.0 && v <= 250.0
+        } else if std.bytes.eq(key, "Masculine/Feminine") || std.bytes.eq(key, "Fat") ||
+            std.bytes.eq(key, "Muscularity") {
+            v >= -5.0 && v <= 5.0
+        } else {
+            if !linear_measurement(key) { return code }
+            v >= 1.0 && v <= 250.0
+        }
+        if !valid { return code + 1 }
+    }
+    let name = row.title[..row.size.to_u64()]
+    if !valid_title(name) { return 65 }
+    let label = filtered_label(name)
+    if label.count == 0 { label = filtered_label("Custom") }
+    for i in 0..label.count.to_u64() { row.title[i] = label.bytes[i] }
+    row.size = label.count
+    1
+}
+
+// Fail the whole request in the same diagnostic buffer as inventory
+// selection. A rejected row can never be mistaken for an export label.
+priv fn capture_issue(code: u8, targets: [BodyTarget], mut notice: [u8]) -> bool {
+    if code == 2 {
+        return write_label(mut notice, "Select an installed preset or refresh the Unreal project.")
+    }
+    if code == 65 { return write_label(mut notice, "Choose a short, non-empty name.") }
+    if code < 3 || code > 64 { return false }
+    let slot = (code.to_u64() - 3) / 2
+    if slot >= targets.len() { return false }
+    if code % 2 == 1 { return write_label(mut notice, "Unknown body measurement.") }
+    let target = targets[slot]
+    if target.size == 0 || target.size > 23 { return false }
+    try {
+        let key = std.text.from_utf8_slice(target.key[..target.size.to_u64()])?
+        write_label(mut notice, "Check the target for $key.")
+    } catch {
+        std.Malformed { .. } => false,
+    }
+}
+
+priv fn capture_batch(
+    choices: [InventoryChoice], targets: [BodyTarget], mut requests: [CaptureRow], mut notice: [u8],
+) -> u32 {
+    if choices.len() % 2 != 0 || requests.len() != choices.len() / 2 { return 0 }
+    let first = 0u64
+    for i in 0..requests.len() {
+        let last = first + requests[i].count.to_u64()
+        if last > targets.len() { return 0 }
+        let code = capture_request(choices[2*i], choices[2*i+1], targets[first..last], mut requests[i])
+        if code == 0 { return 0 }
+        requests[i].outcome = code
+        if code != 1 {
+            requests[i].size = 0
+            return if capture_issue(code, targets[first..last], mut notice) { 7u32 } else { 0u32 }
+        }
+        first = last
+    }
+    if first != targets.len() { return 0 }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct SizeCorner {
+    pub frame: [f32; 7]
+    pub uv: [f32; 8]
+}
+
+priv fn shared_uv(a: [SizeCorner], b: [SizeCorner], components: u64) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        for j in 0..components {
+            if a[i].uv[j] != b[i].uv[j] { return false }
+        }
+    }
+    true
+}
+
+priv fn same_faces(first: [Triangle], faces: [Triangle]) -> bool {
+    if faces.len() != first.len() { return false }
+    for i in 0..faces.len() {
+        let a = first[i]
+        let b = faces[i]
+        if a.a != b.a || a.b != b.b || a.c != b.c || a.slot != b.slot { return false }
+    }
+    true
+}
+
+/// Resizing uses the same labelled triangles and all four stored UV pairs.
+/// Body positions and corner shading may change independently.
+priv fn size_surface(
+    vertices: u64, slots: u32, sets: u32, faces: [Triangle], corners: [SizeCorner],
+    other_vertices: u64, other_slots: u32, other_sets: u32, other_faces: [Triangle], other: [SizeCorner],
+) -> u32 {
+    if vertices != other_vertices || slots != other_slots || sets == 0 || sets != other_sets ||
+        corners.len() % 3 != 0 || corners.len() / 3 != faces.len() ||
+        !same_faces(faces, other_faces) || !shared_uv(corners, other, 8) { return 0 }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct SizePair {
+    pub topology: u8
+    pub main: u8
+    pub inputs: u8
+    pub profile: u8
+    pub mesh: u8
+    pub skeleton: u8
+    pub build: u8
+    pub hierarchy: u8
+    pub detail: u8
+    pub finishes: u8
+}
+
+/// The wardrobe mask uses only the first UV channel and may be absent.
+priv fn compare_size(
+    same: SizePair, fabric: [u8], other_fabric: [u8], mask: [u16], other_mask: [u16],
+    body: [SizeCorner], other: [SizeCorner],
+) -> u32 {
+    if same.topology != 1 || same.main != 1 || same.inputs != 1 { return 2 }
+    if same.profile != 0 || same.mesh != 0 { return 3 }
+    if same.skeleton != 1 || same.build != 1 || same.hierarchy != 1 { return 4 }
+    if same.detail != 1 { return 5 }
+    if same.finishes != 1 { return 6 }
+    if !std.bytes.eq(fabric, other_fabric) { return 7 }
+    if mask.len() % 3 != 0 || !std.slice.eq(mask, other_mask) { return 8 }
+    if mask.len() != 0 && !shared_uv(body, other, 2) { return 9 }
+    1
+}
+
+/// Every accepted member is equal to the primary in all shared fields.
+/// Only the profile and source mesh must instead be distinct from *each*
+/// earlier member. Preserve primary errors before diagnosing later duplicates.
+priv fn size_pair(
+    same: SizePair, fabric: [u8], other_fabric: [u8], mask: [u16], other_mask: [u16],
+    body: [SizeCorner], other: [SizeCorner], prior: [u8],
+) -> u32 {
+    if prior.len() > 6 { return 0 }
+    let result = compare_size(same, fabric, other_fabric, mask, other_mask, body, other)
+    if result != 1 { return result }
+    sibling_review(prior)
+}
+
+// Both an independent pair and a row already checked against the primary
+// must remain distinct from all previous secondary bodies.
+priv fn sibling_review(prior: [u8]) -> u32 {
+    for relation in prior {
+        if relation > 3 { return 0 }
+        if relation != 0 { return 3 }
+    }
+    1
+}
+
+priv fn duplicate_size() -> str {
+    "Duplicate Full Body in the size set."
+}
+
+/// Keep the reason beside the ordered comparison. The host still owns
+/// the profile and material identities and all borrowed geometry.
+@export("ad_size_pair")
+pub fn review_size_pair(
+    same: SizePair, fabric: [u8], other_fabric: [u8], mask: [u16], other_mask: [u16],
+    body: [SizeCorner], other: [SizeCorner], prior: [u8], mut detail: [u8],
+) -> u32 {
+    // A seventh prior entry proves that the set exceeds the eight-size
+    // limit. A missing earlier profile precedes any comparison of this pair.
+    let result = if prior.len() > 6 { 10u32 } else {
+        for relation in prior {
+            if relation == 4 { break 11u32 }
+            if relation > 4 { return 0 }
+        } else {
+            size_pair(same, fabric, other_fabric, mask, other_mask, body, other, prior)
+        }
+    }
+    if result == 1 {
+        for byte in mut detail { byte = 0 }
+        return 1
+    }
+    let message = match result {
+        2 => "All sizes must use the same original garment and material inputs."
+        3 => duplicate_size()
+        4 => "Choose sizes from the same working skeleton and engine build."
+        5 => "Use the same triangle detail on every size."
+        6 => "Use matching material settings for each size."
+        7 => "Use the same fabric map for each size of this outfit."
+        8 => "A shared outfit needs the same body mask on each size."
+        9 => "Body UVs differ. Cannot share a body mask."
+        10 => "Up to eight source sizes per outfit."
+        11 => "Missing Full Body"
+        _ => return result
+    }
+    if write_label(mut detail, message) { result } else { 0 }
+}

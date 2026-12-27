@@ -1,0 +1,116 @@
+namespace ad_core
+
+// Stretch only along the bone axis. A shorter forearm should preserve
+// the cuff radius and should not shorten a trim across the sleeve.
+priv struct DressBone {
+    priv start: Position
+    priv to: Position
+    priv rotation: [f64; 4]
+    priv axis: Position
+    priv amend: Position
+    priv scale: f64
+}
+
+priv struct DressArm {
+    priv upper: DressBone
+    priv lower: DressBone
+}
+
+priv fn dress_bone(a: Position, b: Position, c: Position, d: Position, scale: f64) -> Option<DressBone> {
+    let line = sub3(b, a)
+    let goal = sub3(d, c)
+    let .Some(axis) = unit3(line) else { return .None }
+    let .Some(target) = unit3(goal) else { return .None }
+    let rotation = ensemble_arc(axis, target)
+    let amend = divide3(sub3(goal, scale3(rotate_anchor(rotation, line), scale)), pattern_norm(line))
+    .Some(DressBone { start: a, to: c, rotation, axis, amend, scale })
+}
+
+priv fn dress_bone_map(b: DressBone, p: Position) -> Position {
+    let d = sub3(p, b.start)
+    let rotated = scale3(rotate_anchor(b.rotation, d), b.scale)
+    add3(add3(b.to, rotated), scale3(b.amend, dot3(d, b.axis)))
+}
+
+priv fn dress_arm(side: DressSleeve, joints: [Position], height: f64, scale: f64) -> Option<DressArm> {
+    let shoulder = point3(side.top.x * 0.80, -0.058, side.top.z - 0.012)
+    let radial = scale.max((height * 0.022 / side.width).min(scale * 1.23))
+    let wrist = pattern_mix(joints[1], joints[2], 0.91)
+    let .Some(upper) = dress_bone(shoulder, side.elbow, joints[0], joints[1], radial) else { return .None }
+    let .Some(lower) = dress_bone(side.elbow, side.end, joints[1], wrist, radial) else { return .None }
+    .Some(DressArm { upper: move upper, lower: move lower })
+}
+
+priv fn dress_arm_map(a: DressArm, p: Position, torso: Position, outer: bool) -> Position {
+    let bend = dress_ease((a.lower.start.y + 0.05 - p.y) / 0.10)
+    let arm = pattern_mix(dress_bone_map(a.upper, p), dress_bone_map(a.lower, p), bend)
+    let side = dress_ease((p.x.abs() / a.upper.start.x.abs() - 0.52) / 0.67)
+    let under = dress_ease((-p.y - 0.105) / 0.105)
+    let m = side + (if outer { 1.0 - side } else { -side }) * under
+    pattern_mix(torso, arm, m)
+}
+
+@export("ad_dress_sleeve_map")
+pub fn dress_sleeve_map(
+    sleeves: [DressSleeve], mask: [u8], joints: [Position], body: DressBody,
+    scale: f64, mut points: [Position],
+) -> u32 {
+    if sleeves.len() != 2 || mask.len() != points.len() || joints.len() != 6 ||
+        !valid_dress(body) || !scale.is_finite() || scale <= 0.0 { return 0 }
+    for side in sleeves {
+        if !finite3(side.top) || !finite3(side.elbow) || !finite3(side.end) ||
+            !side.width.is_finite() || side.width <= 0.0 { return 0 }
+    }
+    let .Some(left) = dress_arm(sleeves[0], joints[..3], body.height, scale) else { return 2 }
+    let .Some(right) = dress_arm(sleeves[1], joints[3..], body.height, scale) else { return 2 }
+    // A long train can shift the box midpoint well behind the spine.
+    // Use the chest for depth relative to the envelope's upper section.
+    let chest = dress_region()
+    for p in points {
+        if p.x.abs() < 0.063 && p.y >= -0.225 && p.y < -0.10 { dress_include(mut chest, p) }
+    }
+    if chest.count < 12 { return 2 }
+    let origin = body.origin
+    let pivot = point3(origin.x, origin.y + body.height * 0.87, origin.z - dress_panel_mid(chest).z * scale)
+    for i in 0..points.len() {
+        let p = points[i]
+        let torso = add3(pivot, scale3(p, scale))
+        let q = if p.x > 0.0 { dress_arm_map(right, p, torso, mask[i] != 0) }
+            else { dress_arm_map(left, p, torso, mask[i] != 0) }
+        if !finite3(q) { return 0 }
+        points[i] = q
+    }
+    1
+}
+
+/// Add space behind the calves only when a close panel crosses both
+/// legs continuously on both sides. Ease out toward the waist.
+@export("ad_dress_walk")
+pub fn dress_walk(body: DressBody, calf: f64, mut points: [Position]) -> u32 {
+    if !valid_dress(body) { return 0 }
+    if !calf.is_finite() || calf <= 0.0 { return 1 }
+    let bands = [0u64; 2]
+    let back: Vec<f64> = []
+    for p in points {
+        let q = divide3(sub3(p, body.origin), body.height)
+        if q.y < 0.05 || q.y >= 0.23 { continue }
+        if q.x.abs() < 0.025 && q.z.abs() > 0.015 {
+            let band: u64 = std.num.min(((q.y - 0.05) / 0.06).to_u64(), 2u64)
+            let side: u64 = if q.z > 0.0 { 1 } else { 0 }
+            bands[side] |= 1u64 << band
+        }
+        if q.x.abs() >= 0.04 && q.x.abs() < 0.085 && q.z < -0.005 { back.push(-q.z) }
+    }
+    if bands[0] != 7 || bands[1] != 7 || back.len() < 12 { return 1 }
+    let depth = ordered_sample(back, back.len() / 2)
+    let allowance = 0.022 * body.height * dress_ease((calf / body.height + 0.014 - depth) / 0.012)
+    if allowance <= 0.0001 { return 1 }
+    for p in mut points {
+        let q = divide3(sub3(p, body.origin), body.height)
+        let amount = allowance * dress_ease((0.56 - q.y) / 0.23)
+        p.x += amount * 0.35 * (q.x / 0.12).clamp(-1.0, 1.0)
+        p.z += amount * (0.4 - 1.6 * dress_ease((0.08 - q.z) / 0.18))
+        if !finite3(p) { return 0 }
+    }
+    1
+}

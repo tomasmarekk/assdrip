@@ -1,0 +1,173 @@
+namespace ad_core
+
+priv fn spread_fixture() -> SpreadCloud {
+    SpreadCloud {
+        low: panel_zero(), high: panel_zero(), center: panel_zero(), span: 1.0,
+        axis: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) }, count: 0,
+    }
+}
+
+test "spread source preserves interleaved IDs and rejects invalid dimensions" {
+    let source = spread_fixture()
+    let ids = [0u32; 4]
+    let points = [head_axis(0), head_axis(1), head_axis(2), panel_zero()]
+    let sides = [0u8, 1, 0, 1]
+    let sample = [panel_zero(); 2]
+    assert spread_source(points, sides, 1, 0, mut ids, mut source, mut sample[..0]) == 1
+    assert source.count == 2 && ids[0] == 1 && ids[1] == 3
+    assert spread_source(points, sides, 1, 4, mut ids, mut source, mut sample) == 2
+    assert sample[0] == points[1] && sample[1] == points[3]
+    assert spread_source(points, sides, 1, 4, mut ids, mut source, mut sample[..1]) == 0
+    ids[1] = 4
+    assert spread_source(points, sides, 1, 4, mut ids, mut source, mut sample) == 0
+    assert spread_source(points, sides[..3], 1, 4, mut ids, mut source, mut sample) == 0
+    assert spread_source(points, sides, 2, 4, mut ids, mut source, mut sample) == 0
+}
+
+test "spread lattice is immutable during sampling and only writes the selected source IDs" {
+    let source = spread_fixture()
+    let pose = pending_spread()
+    pose.scale = 1.0
+    pose.turn = spread_fixture().axis
+    pose.root = head_axis(1)
+    let p = point3(-0.25, 0.125, 0.25)
+    let points = [head_axis(0), p, point3(5.0, 0.0, 0.0)]
+    let sites = [blank_contour_site(); 8]
+    let buckets = [0u32; 1]
+    let field = [panel_zero(); 8]
+    let rigid = [panel_zero(); 3]
+    let placed = [panel_zero(); 3]
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites[..7], mut buckets,
+        0, [], mut rigid[..0], mut placed[..0]) == 0
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites, mut buckets,
+        0, [], mut rigid[..0], mut placed[..0]) == 9
+    assert std.slice.eq(signed_site(sites[0]), [-1i64, 0, 0])
+    assert std.slice.eq(signed_site(sites[7]), [0i64, 1, 1])
+    field[7] = head_axis(0)
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites, mut buckets,
+        8, field, mut rigid, mut placed) == 9
+    assert rigid[1] == add3(p, pose.root) && placed[1] == point3(-0.1875, 1.125, 0.25)
+    assert rigid[0] == panel_zero() && placed[2] == panel_zero()
+    assert spread_grid(points, [2], source, pose, 0.5, mut sites, mut buckets,
+        8, field, mut rigid, mut placed) == 0
+    assert spread_grid(points, [3], source, pose, 0.5, mut sites, mut buckets,
+        8, field, mut rigid, mut placed) == 0
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites, mut buckets,
+        8, field[..7], mut rigid, mut placed) == 0
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites, mut buckets,
+        8, field, mut rigid, mut placed[..2]) == 0
+    assert spread_grid(points, [1], source, pose, 0.5, mut sites, mut buckets,
+        8, field, mut rigid, mut placed) == 9
+}
+
+test "spread sampling stops after the four ordered cuff rotations" {
+    let source = spread_fixture()
+    source.high = point3(0.5, 1.0, 0.5)
+    source.count = 1
+    let ids = [0u32]
+    let sample = [panel_zero()]
+    let p = point3(0.13, 0.37, 0.04)
+    for expected in [p, point3(-0.13, 0.37, -0.04), point3(0.13, -0.37, -0.04), point3(-0.13, -0.37, 0.04)] {
+        assert spread_source([p], [1], 1, 1, mut ids, mut source, mut sample) == 2
+        assert sample[0] == expected
+    }
+    assert spread_source([p], [1], 1, 1, mut ids, mut source, mut sample) == 0
+}
+
+@tag("native")
+test "glove field yields before the short tail and again before ordered projection" {
+    provide { DressMath } {
+        let zero = panel_zero()
+        let x = head_axis(0)
+        let turn = [spread_fixture().axis]
+        let points = Vec.filled(1025, zero)
+        let field = Vec.filled(1025, x)
+        let links = [GlovePair { a: 0, b: 1024 }]
+        assert glove_field(points, [], 1, [], 0.05, turn, links, 0, mut field) == 2
+        assert field[0] == field[1023] && field[1023] != x && field[1024] == x
+        assert glove_field(points, [], 1, [], 0.05, turn, links, 1, mut field) == 2
+        assert field[1024] == field[0]
+        let solved = Vec.filled(1025, x)
+        assert solve_spread_field(points, [], 1, [], 0.05, turn, links, mut solved, { i => i == 1 }) == 3
+        assert solved[0] == field[0] && solved[1024] == x
+        assert solve_spread_field(points, [], 1, [], 0.05, turn, links, mut solved, { i => i == 2 }) == 3
+        assert solve_spread_field(points, [], 1, [], 0.05, turn, links, mut solved, { i => i == 3 }) == 3
+        assert solve_spread_field(points, [], 1, [], 0.05, turn, links, mut solved, { _ => false }) == 1
+        assert std.slice.eq(solved, field)
+        assert solve_spread_field(points, [], 1, [], 0.05, turn, [GlovePair { a: 0, b: 1025 }],
+            mut solved, { _ => false }) == 0
+        assert glove_field(points, [], 1, [], 0.05, turn, links, 2, mut field) == 1
+        assert glove_field(points, [], 1, [], 0.05, turn, [GlovePair { a: 0, b: 1025 }],
+            2, mut field) == 0
+    }
+}
+
+@tag("native")
+test "glove field caps projection without accepting a rejected final sweep" {
+    provide { DressMath } {
+        let x = head_axis(0)
+        let zero = panel_zero()
+        let turn = [spread_fixture().axis]
+        let links = [GlovePair { a: 0, b: 1 }]
+        let out = [x, zero]
+        let points = [zero, zero]
+        assert glove_field(points, [], 1, [], 0.5, turn, links, 129, mut out) == 0
+        assert glove_field(points, [], 1, [], 0.5, turn, links, 127, mut out) == 2
+        assert out[0].x == 0.5625 && out[1].x == 0.4375
+        out[0] = x
+        out[1] = zero
+        assert glove_field(points, [], 1, [], 0.5, turn, links, 128, mut out) == 1
+        assert out[0].x == 0.5625 && out[1].x == 0.4375
+        assert glove_field(points, [], 1, [], 0.5, turn, [GlovePair { a: 0, b: 2 }],
+            128, mut out) == 0
+        assert glove_field(points, [], 0, [], 0.5, turn, links, 0, mut out) == 0
+        assert glove_field(points, [], 1, [], 0.5, [], links, 0, mut out) == 0
+        assert glove_field(points, [], 1, [], 0.5, [], [], 1, mut out) == 0
+        assert glove_field(points, [], 1, [], 0.0, turn, links, 0, mut out) == 0
+        assert glove_field(points, [], 1, [], 0.5, [turn[0], turn[0]], links, 0, mut out) == 0
+    }
+}
+
+@tag("native")
+test "spread cloud retains source order and all rotations across a short final batch" {
+    let n = 96002u64
+    let points = Vec.filled(n, panel_zero())
+    let sides = Vec.filled(n, 0u8)
+    for i in 0u64..n {
+        points[i] = point3(i.to_f64(), (i % 19).to_f64() * 2048.0, (i % 17).to_f64() * 4096.0)
+        if i % 2 == 0 { sides[i] = 1 }
+    }
+    let ids = Vec.filled(n, 0u32)
+    let s = spread_fixture()
+    let sample = Vec.filled(24001, panel_zero())
+    let first = 0u64
+    while first < n {
+        assert spread_source(points, sides, 1, first, mut ids, mut s, mut sample[..0]) == 2
+        first += 8192
+    }
+    let mid = point3(48000.0, 9.0 * 2048.0, 8.0 * 4096.0)
+    assert s.count == 48001 && s.center == mid
+    assert spread_source(points, sides, 1, n, mut ids, mut s, mut sample) == 2
+    for i in 0u64..sample.len() {
+        let q = sub3(points[4 * i], mid)
+        assert sample[i] == divide3(point3(q.z, q.x, q.y), 96000.0)
+    }
+    let d = sub3(points[0], mid)
+    for p in [point3(-d.z, d.x, -d.y), point3(d.z, -d.x, -d.y), point3(-d.z, -d.x, d.y)] {
+        assert spread_source(points, sides, 1, n, mut ids, mut s, mut sample) == 2
+        assert sample[0] == divide3(p, 96000.0)
+    }
+    assert spread_source(points, sides, 1, n, mut ids, mut s, mut sample) == 0
+    let fit = pending_spread()
+    provide { DressMath } {
+        s = spread_fixture()
+        assert register_cloud(points, sides, 1, mut ids, mut s, [], [], mut fit, { i => i == 8192 }) == 3
+        assert s.count == 4096 && fit.count == 0
+        s = spread_fixture()
+        assert register_cloud(points, sides, 1, mut ids, mut s, [], [], mut fit, { i => i == n + 1 }) == 3
+        assert s.attempt == 1 && fit.count == 0
+        s = spread_fixture()
+        assert register_cloud(points, sides, 1, mut ids, mut s, [], [], mut fit, { _ => false }) == 1
+        assert s.attempt == 4 && fit.count == 0
+    }
+}

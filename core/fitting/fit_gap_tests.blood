@@ -1,0 +1,44 @@
+namespace ad_core
+
+test "placement checks distinguish stale preview from invalid ease and frozen adjustment" {
+    let r = GapRequest { kind: 2, gap: 0.003, current: 8, requested: 7, visible: 1, valid: 1,
+        solved: 1, frozen: 1, explicit: 1, millimeters: 30.01 }
+    assert fit_gap(mut r) == 3
+    r.kind = 3
+    assert fit_gap(mut r) == 4
+    r.millimeters = 30.0
+    assert fit_gap(mut r) == 5
+    r.requested = 8
+    assert fit_gap(mut r) == 6 && r.gap == 0.003
+    r.frozen = 0
+    r.origin = 1
+    r.millimeters = 3.0
+    assert fit_gap(mut r) == 5
+    r.millimeters = 1.0
+    assert fit_gap(mut r) == 1 && r.gap == 0.001
+    r.kind = 2
+    r.recut = 1
+    assert fit_gap(mut r) == 3
+    r.solved = 0
+    assert fit_gap(mut r) == 1
+}
+
+test "clearance limits are inclusive and failure preserves accepted metres" {
+    let r = GapRequest { kind: 0, gap: 0.004 }
+    assert fit_gap(mut r) == 1 && r.gap == 0.004
+    r.explicit = 1
+    for v in [0.99999f64, 30.00001, std.f64.NAN, std.f64.INFINITY] {
+        r.millimeters = v
+        assert fit_gap(mut r) == 4 && r.gap == 0.004
+    }
+    r.kind = 1
+    assert fit_gap(mut r) == 2
+    r.solved = 1
+    r.millimeters = 30.0
+    assert fit_gap(mut r) == 1 && r.gap == 0.03
+    r.visible = 2
+    assert fit_gap(mut r) == 0
+    r.visible = 1
+    r.kind = 4
+    assert fit_gap(mut r) == 0
+}

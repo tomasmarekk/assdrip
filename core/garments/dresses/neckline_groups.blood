@@ -1,0 +1,263 @@
+namespace ad_core
+
+// Run the inexpensive silhouette check first. A plausible collar requests
+// the scratch buffers for the traversal. Validate every face before
+// building or following the sculpt seam map.
+priv fn neck_candidate(points: [Position], faces: [Triangle], mut g: NeckGuide) -> u32 {
+    let (lo, hi) = dress_bounds(points)
+    let h = hi.y - lo.y
+    if !(h > 0.0) { return 2 }
+    let top = empty_band()
+    for p in points {
+        if !finite3(p) { return 0 }
+        if p.y > hi.y - h * 0.035 { include_point(mut top, p) }
+    }
+    let width = top.hi.x - top.lo.x
+    if width > 0.20 * h || top.hi.z - top.lo.z < width * 0.58 { return 2 }
+    for f in faces {
+        if f.a.to_u64() >= points.len() || f.b.to_u64() >= points.len() ||
+            f.c.to_u64() >= points.len() { return 0 }
+    }
+    g = NeckGuide {
+        bottom: lo.y, height: h, center: (top.lo.x + top.hi.x) * 0.5,
+        depth: (top.lo.z + top.hi.z) * 0.5,
+    }
+    3
+}
+
+priv fn neck_edge(a: u64, b: u64, mut offsets: [u32]) -> bool {
+    if a >= offsets.len() - 1 || b >= offsets.len() - 1 { return false }
+    if a != b {
+        offsets[a] += 1
+        offsets[b] += 1
+    }
+    true
+}
+
+// Several small islands can be one setting. Never rigidify an entire
+// panel or a row of unrelated ornaments just because each piece is small.
+priv fn neck_setting(box: PatternBand, count: u64, h: f64, slot: u64) -> NeckPart {
+    let part = NeckPart { low: 0.0, height: 0.0, garment: h, central: if slot == 2 { 1 } else { 0 } }
+    if count < 3 { return part }
+    let size = sub3(box.hi, box.lo)
+    if size.x.max(size.y).max(size.z) > h * 0.10 || size.y < 1e-8 { return part }
+    part.low = box.lo.y
+    part.height = size.y
+    part
+}
+
+// Visit each connected panel once. The existing topology helper prepends
+// edges, so insert welds first and triangles last in reverse source order.
+// This preserves the original BFS order even at a split texture seam.
+priv fn neck_panels(
+    points: [Position], faces: [Triangle], shared: [u64], editing: u32, mut g: NeckGuide,
+    mut ids: [u64], mut tags: [u8], mut parts: [NeckPart],
+) -> u32 {
+    let n = points.len()
+    if n > 0x7fffffffu64 || faces.len() > (0xffffffffu64 - 2 * n) / 6 { return 0 }
+    if editing > 1 || parts.len() != 3 { return 0 }
+    if shared.len() == 0 {
+        if editing == 1 {
+            let outline = DressOutline { flare: 0.0, flared: 0, limbs: 0 }
+            let body = DressBody { origin: panel_zero(), height: 0.0 }
+            if dress_outline(points, body, mut outline) != 1 { return 0 }
+            if outline.flared == 0 { return 2 }
+        }
+        return neck_candidate(points, faces, mut g)
+    }
+    if shared.len() != n || ids.len() != n || tags.len() != n { return 0 }
+    let offsets = Vec.filled<u32>(n + 1, 0)
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if !neck_edge(a, b, mut offsets) || !neck_edge(b, c, mut offsets) ||
+            !neck_edge(c, a, mut offsets) { return 0 }
+    }
+    for i in 0..n {
+        if !neck_edge(i, shared[i], mut offsets) { return 0 }
+        tags[i] = 0
+    }
+    let total = 0u32
+    for i in 0..n {
+        total += offsets[i]
+        offsets[i] = total
+    }
+    offsets[n] = total
+    let edges = Vec.filled<u32>(total.to_u64(), 0)
+    let i = n
+    while i != 0 {
+        i -= 1
+        prepend_edge(mut offsets, mut edges, i, shared[i])
+    }
+    i = faces.len()
+    while i != 0 {
+        i -= 1
+        let a = faces[i].a.to_u64()
+        let b = faces[i].b.to_u64()
+        let c = faces[i].c.to_u64()
+        prepend_edge(mut offsets, mut edges, c, a)
+        prepend_edge(mut offsets, mut edges, b, c)
+        prepend_edge(mut offsets, mut edges, a, b)
+    }
+    let ends: Vec<u64> = Vec.new()
+    let size = 0u64
+    for seed in 0..n {
+        if tags[seed] != 0 { continue }
+        tags[seed] = 1
+        let head = size
+        ids[size] = seed
+        size += 1
+        while head < size {
+            let at = ids[head]
+            head += 1
+            for j in offsets[at].to_u64()..offsets[at + 1].to_u64() {
+                let v = (edges[j] & 0x7fffffff).to_u64()
+                if tags[v] != 0 { continue }
+                tags[v] = 1
+                ids[size] = v
+                size += 1
+            }
+        }
+        ends.push(size)
+    }
+    if size != n { return 0 }
+    let result = neckline_groups(g, points, ids, ends, mut tags[..ends.len()])
+    if result != 1 { return result }
+    // Expand the group tags backwards in the same buffer. Keep the two
+    // straps in discovery order, independent of which one is on the left.
+    let boxes = [empty_band(); 3]
+    let counts = [0u64; 3]
+    i = ends.len()
+    let second = true
+    while i > 0 {
+        i -= 1
+        let start = if i == 0 { 0u64 } else { ends[i - 1] }
+        let tag = tags[i]
+        if tag == 2 && second { tag = 7; second = false }
+        for j in start..ends[i] {
+            tags[j] = tag
+            if tag >= 4 && tag <= 6 {
+                let part = tag.to_u64() - 4
+                include_point(mut boxes[part], points[ids[j]])
+                counts[part] += 1
+            }
+        }
+    }
+    for k in 0..3u64 { parts[k] = neck_setting(boxes[k], counts[k], g.height, k) }
+    // A sculpt edit follows only the rigid upper part of each buckle.
+    // The full fitting pass also needs its flexible tail for interpolation.
+    if editing == 1 {
+        for j in 0..n {
+            if tags[j] != 4 && tags[j] != 5 { continue }
+            let part = parts[tags[j].to_u64() - 4]
+            if !(part.height > 0.0) || (points[ids[j]].y - part.low) / part.height < 0.46 {
+                tags[j] = 3
+            }
+        }
+    }
+    1
+}
+
+// IDs are contiguous in this order: collar, both straps in discovery
+// order, left clasp, right clasp, pendant. Upper cloth has its own order
+// because it includes all six groups plus flexible ornament tails.
+@repr(C)
+pub struct NeckPlan {
+    pub guide: NeckGuide
+    pub parts: [NeckPart; 3]
+    pub ends: [u64; 6]
+    pub upper: u64
+}
+
+priv fn neck_layout(plan: NeckPlan, n: u64, count: u64) -> bool {
+    if !(plan.guide.height > 0.0) || plan.upper > n || count > plan.upper ||
+        plan.ends[5] != count { return false }
+    let previous = 0u64
+    for i in 0..6u64 {
+        let end = plan.ends[i]
+        if end < previous { return false }
+        if i >= 3 && end > previous {
+            let part = plan.parts[i - 3]
+            if end - previous < 3 || !(part.height > 0.0 && part.garment > 0.0) ||
+                part.central != (if i == 5 { 1u32 } else { 0 }) { return false }
+        }
+        previous = end
+    }
+    true
+}
+
+// A document only needs the availability of the edit, never its large
+// control buffers. Use the same silhouette and traversal as the edit.
+// The first pass rejects unsuitable drafts before allocating a seam map.
+priv fn neck_available(points: [Position], faces: [Triangle]) -> bool {
+    let n = points.len()
+    if n == 0 || n > 5_000_000 || faces.len() > 5_000_000 { return false }
+    let g = NeckGuide { bottom: 0.0, height: 0.0, center: 0.0, depth: 0.0 }
+    let parts = [NeckPart { low: 0.0, height: 0.0, garment: 0.0, central: 0 }; 3]
+    let queue: Vec<u64> = []
+    let tags: Vec<u8> = []
+    if neck_panels(points, faces, [], 1, mut g, mut queue, mut tags, mut parts) != 3 { return false }
+    let shared = Vec.filled(n, 0u64)
+    queue = Vec.filled(n, 0u64)
+    if panel_groups(points, faces, mut queue, mut shared) != 1 { return false }
+    tags = Vec.filled(n, 0u8)
+    neck_panels(points, faces, shared, 1, mut g, mut queue, mut tags, mut parts) == 1
+}
+
+// Reuse the primary position IDs as the traversal queue. No source
+// indices have to cross the boundary between grouping and classification.
+@export("ad_neckline_groups")
+pub fn neck_draft(
+    points: [Position], faces: [Triangle], editing: u32, mut plan: NeckPlan,
+    mut upper: [u64], mut ids: [u64], mut tags: [u8],
+) -> u32 {
+    if upper.len() == 0 {
+        if ids.len() != 0 || tags.len() != 0 { return 0 }
+    } else {
+        if tags.len() != points.len() || !(plan.guide.height > 0.0) ||
+            panel_groups(points, faces, mut ids, mut upper) != 1 { return 0 }
+    }
+    neck_classify(points, faces, editing, mut plan, mut upper, mut ids, mut tags)
+}
+
+// Compact the upper list in discovery order before reusing the BFS queue
+// for the six groups. A caller may also supply exact welds for inspection.
+priv fn neck_classify(
+    points: [Position], faces: [Triangle], editing: u32, mut plan: NeckPlan,
+    mut upper: [u64], mut ids: [u64], mut tags: [u8],
+) -> u32 {
+    let result = neck_panels(points, faces, upper, editing, mut plan.guide,
+        mut ids, mut tags, mut plan.parts)
+    if result != 1 { return result }
+    let counts = [0u64; 8]
+    let used = 0u64
+    for i in 0..ids.len() {
+        let tag = tags[i]
+        if tag == 0 { continue }
+        upper[used] = ids[i]
+        tags[used] = tag
+        counts[tag.to_u64()] += 1
+        used += 1
+    }
+    plan.upper = used
+    let at = [0u64; 8]
+    let total = 0u64
+    let labels = [1u64, 2, 7, 4, 5, 6]
+    for k in 0..6u64 {
+        let tag = labels[k]
+        at[tag] = total
+        if k >= 3 && (counts[tag] < 3 || !(plan.parts[k - 3].height > 0.0)) {
+            counts[tag] = 0
+        }
+        total += counts[tag]
+        plan.ends[k] = total
+    }
+    for i in 0..used {
+        let tag = tags[i].to_u64()
+        if tag == 3 || counts[tag] == 0 { continue }
+        ids[at[tag]] = upper[i]
+        at[tag] += 1
+    }
+    1
+}

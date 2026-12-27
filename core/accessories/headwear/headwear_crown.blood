@@ -1,0 +1,122 @@
+namespace ad_core
+
+// The opening has already been measured separately from the outer brim.
+// Keep the original axis and the final yaw separate to preserve rounding.
+@repr(C)
+pub struct CrownPlan {
+    pub turn: [Position; 3]
+    pub center: Position
+    pub span: Position
+    pub top: f64
+    pub height: f64
+    pub yaw: [Position; 3]
+    pub goal: Position
+    pub scale: f64
+    pub extent: f64
+    pub trial: u64
+}
+
+priv fn crown_local(plan: CrownPlan, p: Position) -> Position {
+    columns3(plan.yaw, sub3(columns3(plan.turn, p), plan.center))
+}
+
+// A tall officer's cap rises above the visor. On a shallow cap the peak
+// can be behind the visor. Measure both the top and the upper quarter.
+priv fn crown_yaw(
+    points: [Position], low: Position, high: Position, initial: [Position; 3],
+) -> [Position; 3] needs { DressMath } {
+    let size = sub3(high, low)
+    let upper = high.y - 0.26 * size.y
+    let tip = high.y - 0.045 * size.y
+    let r = high
+    let s = low
+    let u = high
+    let v = low
+    for p in points {
+        if p.y > upper { r = low3(r, p); s = high3(s, p) }
+        if p.y > tip { u = low3(u, p); v = high3(v, p) }
+    }
+    let peak = scale3(sub3(sub3(add3(u, v), high), low), 0.5)
+    let delta = scale3(sub3(sub3(add3(high, low), r), s), 0.5)
+    let flip = 3.141592653589793f64
+    if peak.z.abs() > 0.22 * size.z && peak.x.abs() < 0.05 * size.x && size.y < 0.76 * size.z {
+        if peak.z < 0.0 { return foot_compose(foot_yaw(flip), initial) }
+    } else if size.z > size.x * 1.08 && size.y < 0.59 * size.z && delta.z.abs() > 0.035 * size.z {
+        return foot_compose(foot_yaw(-DressMath.atan2(delta.x, delta.z)), initial)
+    } else if low.z + high.z < -0.08 * size.z && high.y < 0.83 * size.z {
+        return foot_compose(foot_yaw(flip), initial)
+    }
+    initial
+}
+
+priv fn crown_scalp(body: [Position], mut plan: CrownPlan) -> Option<Position> {
+    let seat = plan.top - 0.40 * plan.height
+    let cut = seat - 0.025 * plan.height
+    let a = head_splat(std.f64.INFINITY)
+    let b = head_splat(std.f64.NEG_INFINITY)
+    for p in body {
+        if p.y >= cut { a = low3(a, p); b = high3(b, p) }
+    }
+    let skull = sub3(b, a)
+    plan.goal = scale3(add3(a, b), 0.5)
+    plan.goal.y = seat
+    if !finite3(skull) || !finite3(plan.goal) { return .None }
+    .Some(skull)
+}
+
+priv fn crown_measure(
+    body: [Position], points: [Position], mut plan: CrownPlan, mut scratch: [Position],
+) -> u32 needs { DressMath } {
+    let .Some(skull) = crown_scalp(body, mut plan) else { return 0 }
+    plan.yaw = if plan.span.x > plan.span.z * 1.04 {
+        foot_yaw(1.5707963267948966)
+    } else { [head_axis(0), head_axis(1), head_axis(2)] }
+    let width = columns3(plan.yaw, plan.span)
+    let scale = ((skull.x + 0.004) / width.x.abs()).max((skull.z + 0.004) / width.z.abs())
+    if !scale.is_finite() || scale < 0.25 || scale >= 1.60 { return 1 }
+    let low = head_splat(std.f64.INFINITY)
+    let high = head_splat(std.f64.NEG_INFINITY)
+    for i in 0..points.len() {
+        let q = crown_local(plan, points[i])
+        if !finite3(q) { return 0 }
+        scratch[i] = q
+        low = low3(low, q)
+        high = high3(high, q)
+    }
+    let size = sub3(high, low)
+    plan.extent = size.x.max(size.y).max(size.z)
+    if low.y * scale < -plan.height * 0.95 || plan.extent * scale > 0.63 { return 1 }
+    plan.scale = scale
+    plan.yaw = crown_yaw(scratch, low, high, plan.yaw)
+    2
+}
+
+/// Use one private candidate buffer for measurement and every attempt.
+/// Yield at each collision check or eye-line rejection. The editor publishes
+/// only a proposal with no triangle crossings against the actual wearer.
+/// 0 invalid, 1 exhausted, 2 check collisions, 3 obstructed view.
+@export("ad_head_crown")
+pub fn head_crown(body: [Position], points: [Position], mut plan: CrownPlan, mut candidate: [Position]) -> u32 {
+    if plan.trial > 10 || candidate.len() != points.len() || points.len() == 0 ||
+        !plan.height.is_finite() || plan.height < 0.04 || plan.height >= 0.40 || !plan.top.is_finite() { return 0 }
+    if plan.trial == 10 { return 1 }
+    if plan.trial == 0 {
+        let status = provide { DressMath } { crown_measure(body, points, mut plan, mut candidate) }
+        if status != 2 { return status }
+    }
+    let factor = [1.0f64, 1.035, 1.075, 1.095, 1.115, 1.125, 1.145, 1.2, 1.26, 1.35][plan.trial]
+    let up = [0.0f64, 0.0, 0.015, 0.06, 0.09, 0.13, 0.15, 0.08, 0.14, 0.20][plan.trial]
+    let dst = add3(plan.goal, scale3(head_axis(1), up * plan.height))
+    let scale = plan.scale * factor
+    if plan.extent * scale > 0.625 { return 1 }
+    plan.trial += 1
+    let lower = plan.top - plan.height * 0.60
+    let front = plan.goal.z + plan.height * 0.38
+    for i in 0..points.len() {
+        let p = add3(dst, scale3(crown_local(plan, points[i]), scale))
+        if !finite3(p) { return 0 }
+        if p.y < lower && p.z > front && (p.x - plan.goal.x).abs() < plan.height * 0.34 { return 3 }
+        candidate[i] = p
+    }
+    2
+}

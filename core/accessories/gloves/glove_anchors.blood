@@ -1,0 +1,249 @@
+namespace ad_core
+
+// The four outer tubes and thumb share one wrist frame. Reach and palm
+// bounds accumulate over batches of body vertices, in hand-length units.
+@repr(C)
+pub struct SpreadFit {
+    pub root: Position
+    pub length: f64
+    pub frame: PatternBasis
+    pub pivot: Position
+    pub scale: f64
+    pub turn: PatternBasis
+    pub count: u64
+    pub anchors: [GloveAnchor; 30]
+}
+
+// Only the body traversal needs these bounds. They never cross the ABI.
+priv struct SpreadBounds {
+    pub reach: [f64; 5]
+    pub low: [Position; 4]
+    pub high: [Position; 4]
+}
+
+priv fn spread_bounds() -> SpreadBounds {
+    let band = empty_band()
+    SpreadBounds { reach: [0.0f64; 5], low: [band.lo; 4], high: [band.hi; 4] }
+}
+
+priv const SPREAD_LEVELS: [f64; 4] = [0.2f64, 0.0, -0.25, -0.43]
+
+// Only part of the thumb roll is common to the palm. Retain the matrix
+// product and Windows trigonometry used by the rigid control surface.
+priv fn spread_turn(p: Position, tip: Position) -> PatternBasis needs { DressMath } {
+    let roll = DressMath.atan2(p.z * tip.x - p.x * tip.z, p.x * tip.x + p.z * tip.z)
+    let bend = DressMath.atan2(p.x * tip.y - p.y * tip.x, p.x * tip.x + p.y * tip.y)
+    let z = (0.14 * bend).clamp(-0.06, 0.06)
+    let y = (0.60 * roll).clamp(-0.35, 0.35)
+    let (sz, cz) = (DressMath.sin(z), DressMath.cos(z))
+    let (sy, cy) = (DressMath.sin(y), DressMath.cos(y))
+    let r = [point3(cz, sz, 0.0), point3(-sz, cz, 0.0), head_axis(2)]
+    PatternBasis {
+        x: columns3(r, point3(cy, 0.0, -sy)),
+        y: columns3(r, head_axis(1)),
+        z: columns3(r, point3(sy, 0.0, cy)),
+    }
+}
+
+priv fn spread_splay(outside: Position, tip: Position, gap: f64) -> f64 {
+    if gap <= 1e-8 { return 0.0 }
+    let v = sub3(outside, tip)
+    v.y = 0.0
+    glove_ease((pattern_norm(v) / gap - 1.0) / 0.15)
+}
+
+// The little finger needs extra room along the bend. The index needs
+// lateral clearance at the thumb web, fading out towards its rounded tip.
+priv fn spread_finger(d: u64, y: f64, tip: Position) -> Position {
+    if d == 0 {
+        return scale3(point3(0.018, -0.075, tip.z.clamp(-0.03, 0.03)), glove_ease((-y - 0.53) / 0.31))
+    }
+    if d == 3 { return scale3(head_axis(0), 0.055 * glove_ease((y + 0.98) / 0.30)) }
+    panel_zero()
+}
+
+priv fn spread_target(chain: [Position], y: f64) -> Position {
+    let i = if y > chain[1].y { 0u64 } else if y > chain[2].y { 1u64 } else { 2u64 }
+    let (a, b) = (chain[i], chain[i + 1])
+    pattern_mix(a, b, ((y - a.y) / (b.y - a.y)).clamp(0.0, 1.0))
+}
+
+priv fn spread_slice(points: [Position], y: f64) -> Option<Position> {
+    let band = empty_band()
+    for p in points {
+        if (p.y - y).abs() < 0.025 { include_point(mut band, p) }
+    }
+    band_center(band)
+}
+
+priv fn spread_tubes(
+    samples: [Position], row: [Position], chains: [[Position; 4]], ease: f64,
+    pivot: Position, scale: f64, mut anchors: [GloveAnchor],
+) -> u64 {
+    let n = 0u64
+    for d in 0..4u64 {
+        // The short little finger has fewer distal samples than its neighbour.
+        let gain = if d == 0 { 1.75f64 } else { 1.0 }
+        let branch = row[d]
+        let levels = [0.07f64, 0.14, 0.21]
+        let bands = [empty_band(); 3]
+        for p in samples {
+            if (p.x - branch.x).abs() >= 0.095 { continue }
+            for i in 0..3u64 {
+                if (p.y - branch.y + levels[i]).abs() < 0.025 {
+                    include_point(mut bands[i], p)
+                }
+            }
+        }
+        for i in 0..4u64 {
+            let at = branch
+            if i != 0 {
+                let .Some(mid) = band_center(bands[i - 1]) else { continue }
+                at = mid
+            }
+            let p = scale3(sub3(at, pivot), scale)
+            let delta = sub3(spread_target(chains[d], p.y), p)
+            delta.y = 0.0
+            let extra = spread_finger(d, p.y, chains[d][3])
+            anchors[n] = GloveAnchor { point: p, shift: add3(scale3(delta, gain), scale3(extra, ease)) }
+            n += 1
+        }
+    }
+    n
+}
+
+/// Recognize the row once, on the first batch of each orientation. A caller
+/// can also provide a previously measured row. Only the last batch writes
+/// the placement.
+priv fn glove_anchors(
+    samples: [Position], mut row: [Position], joints: [Position], body: [Position],
+    detect: u32, last: u32, mut fit: SpreadFit, mut bounds: SpreadBounds,
+) -> u32 needs { DressMath } {
+    if body.len() > 8192 || samples.len() > 48000 || row.len() != 5 || last > 1 || detect > 1 { return 0 }
+    if joints.len() != 15 || !fit.length.is_finite() || !(fit.length > 0.0) { return 0 }
+    fit.count = 0
+    if detect == 1 {
+        let status = glove_spread(samples, mut row)
+        if status != 2 { return status }
+    }
+    let inverse = foot_transpose([fit.frame.x, fit.frame.y, fit.frame.z])
+    let chains = [[panel_zero(); 4]; 5]
+    let axes = [panel_zero(); 5]
+    for d in 0..5u64 {
+        for j in 0..3u64 {
+            let p = sub3(joints[3 * d + j], fit.root)
+            chains[d][j] = divide3(columns3(inverse, p), fit.length)
+        }
+        let .Some(axis) = unit3(sub3(chains[d][2], chains[d][1])) else { return 1 }
+        axes[d] = axis
+    }
+    // A single traversal replaces the intermediate cloud and nine scans.
+    for p in body {
+        let q = divide3(columns3(inverse, sub3(p, fit.root)), fit.length)
+        if !(dot3(q, q) < 1.38 * 1.38) { continue }
+        for d in 0..5u64 {
+            let v = sub3(q, chains[d][2])
+            if pattern_norm(cross3(v, axes[d])) < 0.066 {
+                let t = dot3(v, axes[d])
+                if t > bounds.reach[d] && t < 0.24 { bounds.reach[d] = t }
+            }
+        }
+        if q.x.abs() < 0.16 {
+            for i in 0..4u64 {
+                if (q.y - SPREAD_LEVELS[i]).abs() < 0.045 {
+                    bounds.low[i] = low3(bounds.low[i], q)
+                    bounds.high[i] = high3(bounds.high[i], q)
+                }
+            }
+        }
+    }
+    if last == 0 { return 2 }
+    for d in 0..5u64 {
+        if bounds.reach[d] <= 0.0 { return 1 }
+        let c = chains[d][2]
+        let tip = add3(c, scale3(axes[d], bounds.reach[d] + 0.030))
+        if !(chains[d][0].y > chains[d][1].y && chains[d][1].y > c.y && c.y > tip.y) { return 1 }
+        chains[d][3] = tip
+    }
+    let scale = (-chains[2][3].y + 0.038).clamp(1.17, 1.27) / 0.81
+    let .Some(pivot) = spread_slice(samples, 0.31) else { return 1 }
+    pivot.y = 0.31
+    if !finite3(pivot) { return 1 }
+    let thumb = scale3(sub3(row[4], pivot), scale)
+    let tip = chains[4][3]
+    fit.pivot = pivot
+    fit.scale = scale
+    fit.turn = spread_turn(thumb, tip)
+    let gap = pattern_norm(sub3(chains[0][0], chains[1][0]))
+    let ease = spread_splay(scale3(sub3(row[0], pivot), scale), chains[0][3], gap)
+    let n = spread_tubes(samples, row, chains, ease, pivot, scale, mut fit.anchors)
+    // The thumb follows the lateral section, then bends in depth.
+    let end = point3(
+        spread_target(chains[4], thumb.y).x - thumb.x,
+        (tip.y - thumb.y) * 0.90,
+        spread_target(chains[4], thumb.y + 0.65 * (tip.y - thumb.y)).z - thumb.z,
+    )
+    fit.anchors[n] = GloveAnchor { point: thumb, shift: end }
+    let root = scale3(thumb, 0.60)
+    let shift = sub3(spread_target(chains[4], root.y), root)
+    shift.y = 0.0
+    fit.anchors[n + 1] = GloveAnchor { point: root, shift }
+    n += 2
+    // At most 4 × 4 finger anchors, 2 thumb anchors and 4 × 3 palm anchors.
+    for i in 0..4u64 {
+        let .Some(mid) = spread_slice(samples, SPREAD_LEVELS[i] / scale + 0.31) else { continue }
+        let p = scale3(sub3(mid, pivot), scale)
+        let to = scale3(add3(bounds.low[i], bounds.high[i]), 0.5)
+        if !finite3(p) || !finite3(to) { continue }
+        let delta = sub3(to, p)
+        delta.y = 0.0
+        for x in [-0.16f64, 0.0, 0.16] {
+            fit.anchors[n] = GloveAnchor { point: add3(p, scale3(head_axis(0), x)), shift: delta }
+            n += 1
+        }
+    }
+    fit.count = n
+    2
+}
+
+// One normalized orientation, with either a known row or automatic
+// detection. A failed trial must never publish another orientation's anchors.
+priv fn register_spread(
+    samples: [Position], mut row: [Position], joints: [Position], body: [Position],
+    detect: u32, mut fit: SpreadFit, cancelled: u64 -> bool,
+) -> u32 needs { DressMath } {
+    fit.count = 0
+    if row.len() != 5 || detect > 1 { return 0 }
+    if joints.len() == 0 {
+        if detect != 1 || body.len() != 0 { return 0 }
+        return glove_spread(samples, mut row)
+    }
+    if joints.len() != 15 { return 0 }
+    if body.len() == 0 {
+        if detect == 1 && glove_spread(samples, mut row) == 0 { return 0 }
+        return 1
+    }
+    let bounds = spread_bounds()
+    let first = 0u64
+    loop {
+        if cancelled(first) { return 3 }
+        let end = first + std.num.min(8192u64, body.len() - first)
+        let search = first == 0 && detect == 1
+        let code = glove_anchors(samples, mut row, joints, body[first..end],
+            if search { 1u32 } else { 0u32 }, if end == body.len() { 1u32 } else { 0u32 },
+            mut fit, mut bounds)
+        if code == 0 { return 0 }
+        // The first detection commits only after its second stop check.
+        if search && cancelled(end) { fit.count = 0; return 3 }
+        if code == 1 || end == body.len() { return code }
+        first = end
+    }
+}
+
+@export("ad_glove_anchors")
+pub fn match_spread_anchors(
+    samples: [Position], mut row: [Position], joints: [Position], body: [Position],
+    detect: u32, mut fit: SpreadFit, stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    register_spread(samples, mut row, joints, body, detect, mut fit, { _ => stopped(stop) })
+}

@@ -1,0 +1,346 @@
+namespace ad_core
+
+test "slide checks the layout, clearance and preview in order before publishing passes" {
+    let q = GapRequest { kind: 1, gap: 0.002, explicit: 1, millimeters: 30.01 }
+    let points = [point3(0.0, 0.0, 0.0)]
+    let plan = AuthorJob { action: JOB_SLIDE, cached: 2, motion: 1 }
+    assert plan_author(mut q, mut plan, points) == 2
+    q.solved = 1
+    q.frozen = 1
+    assert plan_author(mut q, mut plan, points) == 2
+    q.frozen = 0
+    assert plan_author(mut q, mut plan, points) == 4
+    q.millimeters = 30.0
+    assert plan_author(mut q, mut plan, points) == 7
+    assert q.gap == 0.002 && plan.first == 0 && plan.second == 0
+    plan.cached = 1
+    plan.motion = 2
+    assert plan_author(mut q, mut plan, points) == 0
+    plan.motion = 1
+    assert plan_author(mut q, mut plan, points) == 1
+    assert q.gap == 0.03 && plan.first == FIT_MOTION && plan.second == FIT_REFERENCE
+    plan.motion = 0
+    plan.cached = std.u64.MAX
+    assert plan_author(mut q, mut plan, points) == 1
+    assert plan.first == FIT_SLIDE && plan.second == 0
+}
+
+test "tightening selects the dress operation only for a flared outline" {
+    let q = GapRequest { kind: 0, gap: 0.002, frozen: 1 }
+    let p = [point3(-1.0, 0.0, -0.5), point3(1.0, 0.0, 0.5),
+        point3(-0.2, 1.0, -0.1), point3(0.2, 1.0, 0.1)]
+    let plan = AuthorJob { action: JOB_CONFORM, second: 1 }
+    assert plan_author(mut q, mut plan, p) == 1
+    assert plan.first == FIT_TIGHTEN && plan.second == 0
+    assert plan_author(mut q, mut plan, p[..2]) == 1
+    assert plan.first == FIT_CONFORM && plan.second == 0
+}
+
+test "a motion fallback retains its warning only when the slide was actually accepted" {
+    let before = audit_example()
+    let after = before
+    let x = [point3(0.0, 0.0, -0.0)]
+    let y = [point3(0.0, 0.0, 0.0)]
+    for route in [FIT_CONFORM, FIT_TIGHTEN, FIT_SLIDE, FIT_MOTION, FIT_REFERENCE] {
+        let q = FitReview { route }
+        y[0].z = 0.0
+        after.folds = 0
+        assert author_fit(mut q, before, after, x, y) == (if route <= FIT_TIGHTEN { 2u32 } else { 4u32 })
+        y[0].z = 0.02
+        let expected = if route <= FIT_TIGHTEN { 3u32 } else if route == FIT_REFERENCE { 5u32 } else { 6u32 }
+        assert author_fit(mut q, before, after, x, y) == expected
+        after.folds = 1
+        assert author_fit(mut q, before, after, x, y) == 1
+    }
+}
+
+test "a local correction guards contacts while a global fit restores the original skin" {
+    let a = audit_example()
+    let b = a
+    let p = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0)]
+    let q = FitReview { route: FIT_CORRECT, focus: 0, worst: 1, steps: 20, frozen: 1, locked: 1 }
+    b.depth = 0.10000000000000002
+    assert author_fit(mut q, a, b, p, p) == 1 && q.focus == 0 && q.reason == 0
+    q.route = FIT_ALL
+    assert author_fit(mut q, a, b, p, p) == 7 && q.focus == 1 && q.reason == 1
+    q.route = FIT_REGION
+    q.frozen = 0
+    assert author_fit(mut q, a, b, p, p) == 8 && q.reason == 2
+    q.route = FIT_CORRECT
+    q.locked = 0
+    b.depth = 0.1
+    b.folds = 1
+    assert author_fit(mut q, a, b, p, p) == 10 && q.reason == 3
+    q.steps = 19
+    q.unresolved = 1
+    assert author_fit(mut q, a, b, p, p) == 9 && q.reason == 4
+    q = FitReview { route: FIT_CORRECT, focus: 0 }
+    a.crossings = 1
+    b.crossings = 1
+    assert author_fit(mut q, a, b, p, p) == 9 && q.reason == 0 && q.focus == 0
+    q.worst = p.len()
+    assert author_fit(mut q, a, b, p, p) == 0
+    q = FitReview { route: 9 }
+    assert author_fit(mut q, a, b, p, p) == 0
+}
+
+test "a clearance preflight rejects partial geometry and keeps the accepted gap on error" {
+    let q = GapRequest { kind: 0, gap: 0.004, explicit: 1, millimeters: 15.0 }
+    let job = AuthorJob { cached: 0 }
+    assert plan_author(mut q, mut job, []) == 0
+    job.cached = std.u64.MAX
+    job.motion = 1
+    assert plan_author(mut q, mut job, []) == 0
+    job.motion = 0
+    assert plan_author(mut q, mut job, [point3(0.0, 0.0, 0.0)]) == 0
+    assert q.gap == 0.004
+    assert plan_author(mut q, mut job, []) == 1
+    assert q.gap == 0.015
+    q.millimeters = 31.0
+    assert plan_author(mut q, mut job, []) == 4
+    assert q.gap == 0.015
+}
+
+test "one review retains the neckline tolerance and rejects incomplete or mixed evidence" {
+    let a = audit_example()
+    let b = a
+    let q = FitReview { route: FIT_NECKLINE }
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let text = [17u8; 8]
+    b.depth = 1e-6
+    assert review_fit(mut q, a, b, [], [], faces, [0], [0,0,0], mut text[..0]) == FIT_CONFORMED
+    assert review_fit(mut q, a, b, [], [], faces, [0], [1,0,0], mut text[..0]) == 1
+    assert review_fit(mut q, a, b, [], [], faces, [0], [0,0], mut text[..0]) == 0
+    assert review_fit(mut q, a, b, [], [], faces, [0], [0,0,0], mut text) == 0
+    b.depth = 0.000002
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text[..0]) == 1
+    q.route = FIT_CONFORM
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text[..0]) == FIT_UNCHANGED
+    assert review_fit(mut q, a, b, [], [], faces, [], [], mut text[..0]) == 0
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 0 && text[0] == 17
+}
+
+test "publication uses the chosen skin, reports a partial correction and rounds ties to even" {
+    let a = audit_example()
+    let b = a
+    let p = [point3(0.0, 0.0, 0.0)]
+    let q = FitReview { route: FIT_CORRECT, weighted: 1, unknown: 2, fixed: 1, worst_mm: 0.125,
+        initial_self_pairs: 2, final_self_pairs: 1, ssor_axes: 3, steps: 20, worst: 0, unresolved: 1 }
+    let text = [0u8; 3072]
+    a.depth = 12.25
+    a.crossings = 2
+    b.crossings = 1
+    b.depth = 0.375
+    b.minimum = -0.0
+    assert review_fit(mut q, a, b, p, p, [], [], [], mut text) == FIT_PARTIAL
+    let expected = "Partial fit · 1 body crossings remain. Brush tight spots before testing motion.\n20 steps · 1 vertices short of target (1 locked) · 2 uncertain · maximum deficit 0.12 mm. Worst V0 · iteration limit. Solver retries with SSOR · 3.\nBody crossings 2 to 1\nSample depth 12.25 to 0.38 mm\nMinimum gap 0.50 to -0.00 mm\nBind self-intersections 2 to 1. Weights kept. Check motion again."
+    assert std.bytes.eq(text[..expected.len()], expected) && text[expected.len()] == 0
+    assert q.focus == 0
+    q.route = FIT_ALL
+    let global = fit_message(q, a, b, FIT_RESTORE_SKIN)
+    let suffix = "Transfer weights after fitting."
+    assert std.bytes.eq(global[global.len()-suffix.len()..], suffix)
+    q.route = FIT_MOTION
+    b.depth = 12.75
+    assert review_fit(mut q, a, b, p, p, [], [], [], mut text) == 1
+    let rejection = "Try a smaller move. The previous fit is intact. Body crossings 2 to 1, depth 12.2 to 12.8 mm, self-intersections 0 to 0."
+    assert std.bytes.eq(text[..rejection.len()], rejection) && text[rejection.len()] == 0
+}
+
+test "a pattern distinguishes excess pairs, verified overlaps and the dense mesh fallback" {
+    let a = audit_example()
+    let b = a
+    let text = [0u8; 1024]
+    let q = FitReview { route: FIT_PATTERN, fastening: 1, placement_only: 1 }
+    b.crossings = 25
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_INCOMPLETE
+    let partial = "Placement kept without weight transfer. Auto fit placed a detached detail near the upper edge. Check its position and scale.\nPartial check · 25 triangles cross the body. Too many overlapping faces to verify self-intersections. Inspect folds before export."
+    assert std.bytes.eq(text[..partial.len()], partial) && text[partial.len()] == 0
+    q.measured = 1
+    b.folds = 2
+    q.placement_only = 0
+    q.fastening = 0
+    q.samples = 3
+    q.maximum_mm = 125.5
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_OVERLAP
+    let more = "Partial fit · 25 body crossings. Check seams and closed openings before export.\nSelf-intersections 0 to 2. Some panels overlap. Inspect folds.\nReview loose panels. Auto fit sampled 3 points up to 126 mm from the body."
+    assert std.bytes.eq(text[..more.len()], more) && text[more.len()] == 0
+    b.crossings = 0
+    a.folds = 2
+    q.samples = 0
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_CHECKED
+    let clean = "No body crossings in the reference pose. Check motion next.\nSelf-intersections 2 to 2."
+    assert std.bytes.eq(text[..clean.len()], clean) && text[clean.len()] == 0
+    q.measured = 2
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 0
+}
+
+test "a following transfer is reported only in the complete correction and size results" {
+    let q = FitReview { route: FIT_CORRECT, followed: 1 }
+    let a = audit_example()
+    let text = [0u8; 1024]
+    assert author_fit(mut q, a, a, [], []) == FIT_CORRECTED
+    assert review_fit(mut q, a, a, [], [], [], [], [], mut text) == FIT_TRANSFER
+    let outcome = "Fit applied. Weights applied.\n0 steps · 0 vertices short of target (0 locked) · 0 uncertain · maximum deficit 0.00 mm.\nBody crossings 0 to 0\nSample depth 0.00 to 0.00 mm\nMinimum gap 0.50 to 0.50 mm\nBind self-intersections 0 to 0. Weights applied."
+    assert std.bytes.eq(text[..outcome.len()], outcome) && text[outcome.len()] == 0
+    q.route = FIT_ALL
+    assert author_fit(mut q, a, a, [], []) == FIT_RESTORE_SKIN
+    assert review_fit(mut q, a, a, [], [], [], [], [], mut text) == FIT_REBIND_SIZE
+    let size = "0 steps · 0 vertices short of target (0 locked) · 0 uncertain · maximum deficit 0.00 mm.\nBody crossings 0 to 0\nSample depth 0.00 to 0.00 mm\nMinimum gap 0.50 to 0.50 mm\nBind self-intersections 0 to 0."
+    assert std.bytes.eq(text[..size.len()], size) && text[size.len()] == 0
+    q.source_weighted = 1
+    assert author_fit(mut q, a, a, [], []) == FIT_RESTORE_SKIN
+    assert review_fit(mut q, a, a, [], [], [], [], [], mut text) == FIT_REBIND_SIZE
+    let restored = "$size Weights kept. Check motion again."
+    assert std.bytes.eq(text[..restored.len()], restored) && text[restored.len()] == 0
+}
+
+test "a neckline schedules only the required edits and preserves the exact accepted mm" {
+    let q = GapRequest { kind: 0, gap: 0.003, millimeters: 11.7 }
+    let job = AuthorJob { action: JOB_NECKLINE, accepted_mm: 11.7 }
+    assert plan_author(mut q, mut job, []) == 1
+    assert job.first == FIT_NECKLINE && job.second == 0
+    q.explicit = 1
+    assert plan_author(mut q, mut job, []) == 1
+    assert job.first == FIT_NECKLINE && job.second == 0 && q.gap == 0.003
+    q.millimeters = 31.0
+    assert plan_author(mut q, mut job, []) == 2
+    q.solved = 1
+    q.frozen = 1
+    assert plan_author(mut q, mut job, []) == 2
+    q.frozen = 0
+    assert plan_author(mut q, mut job, []) == 4
+    assert job.first == FIT_NECKLINE && job.second == 0 && q.gap == 0.003
+    q.millimeters = 15.0
+    assert plan_author(mut q, mut job, []) == 1
+    assert job.first == FIT_SLIDE && job.second == FIT_NECKLINE && q.gap == 0.015
+    job.motion = 1
+    assert plan_author(mut q, mut job, []) == 0
+}
+
+test "dress rejects any prior work and binding requires a matching unweighted pose" {
+    for bits in 0u8..32 {
+        let q = GapRequest { kind: 0, gap: 0.005, solved: bits & 1, frozen: (bits >> 1) & 1 }
+        let job = AuthorJob { action: JOB_DRESS, locks: (bits >> 2) & 1,
+            weighted: (bits >> 3) & 1, posed: (bits >> 4) & 1 }
+        assert plan_author(mut q, mut job, []) == (if bits & 7 == 0 { 1u32 } else { 8u32 })
+        job.action = JOB_BIND
+        assert plan_author(mut q, mut job, []) == (if bits & 24 == 16 { 1u32 } else { 9u32 })
+    }
+}
+
+test "smoothing and transfers share the influence cap" {
+    let q = GapRequest { kind: 0, gap: 0.005 }
+    for task in [JOB_DRESS, JOB_BIND, JOB_SMOOTH, JOB_TRANSFER] {
+        for limit in [0u64, 1, 4, 8, 9, std.u64.MAX] {
+            let job = AuthorJob { action: task, maximum: limit, posed: 1, first: 99, second: 99 }
+            assert plan_author(mut q, mut job, []) == 1
+            assert job.maximum == (if limit > 8 { 8u64 } else { limit })
+            assert job.first == 0 && job.second == 0
+        }
+    }
+    for action in [8u8, 255] {
+        let bad = AuthorJob { action }
+        assert plan_author(mut q, mut bad, []) == 0
+    }
+}
+
+test "only accepted corrections without weights and resized garments request another transfer" {
+    let a = audit_example()
+    let b = a
+    let text = [0u8; 1024]
+    for route in [FIT_ALL, FIT_REGION, FIT_CORRECT] {
+        for mask in 0u8..16 {
+            let q = FitReview { route, followed: mask & 1, weighted: (mask >> 1) & 1,
+                source_weighted: (mask >> 2) & 1, unresolved: (mask >> 3).to_u64() }
+            let original = author_fit(mut q, a, b, [], [])
+            assert original > 1
+            let want = if q.followed == 0 { original } else if route == FIT_ALL { FIT_REBIND_SIZE }
+                else if route == FIT_CORRECT && q.weighted == 0 { FIT_TRANSFER } else { original }
+            assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == want
+            if route == FIT_CORRECT {
+                b.crossings = 2
+                assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 1
+                b.crossings = 0
+            }
+        }
+    }
+}
+
+test "pose and size reports distinguish newly affected points at equal crossing counts" {
+    let a = audit_example()
+    let p = [point3(0.0, 0.0, 0.0); 4]
+    let text = [0u8; 1024]
+    let q = FitReview { route: FIT_SIZE, samples: 3, maximum_mm: 0.125, initial_self_pairs: 2, final_self_pairs: 2 }
+    assert review_fit(mut q, a, a, p, p, [], [], [0,1,1,1], mut text) == FIT_CHECKED
+    let size = "3 points adjusted to prevent flipped faces · max 0.12 mm. Self-intersections 2 to 2. New crossings affect 3 points from V1. Review before continuing."
+    assert q.focus == 1 && std.bytes.eq(text[..size.len()], size) && text[size.len()] == 0
+    q.route = FIT_BIND_POSE
+    assert review_fit(mut q, a, a, p, p, [], [], [0,0,0,0], mut text) == FIT_CHECKED
+    let pose = "3 provisional weights interpolated · max replay error 0.125000 mm. Self-intersections 2 to 2."
+    assert q.focus == std.u64.MAX && std.bytes.eq(text[..pose.len()], pose) && text[pose.len()] == 0
+    assert review_fit(mut q, a, a, p, p, [], [], [1,1], mut text) == 0
+    assert review_fit(mut q, a, a, p, p, [], [], [0,1,2,1], mut text) == 0
+    assert review_fit(mut q, a, a, p, p, [], [], [0,1,1,1], mut text[..4]) == 0
+    assert q.focus == std.u64.MAX
+}
+
+test "a chained transfer has the same influence limit as a direct one" {
+    let a = audit_example()
+    let text = [0u8; 1024]
+    for maximum in [0u64, 1, 7, 8, 9, std.u64.MAX] {
+        let job = AuthorJob { action: JOB_TRANSFER, maximum }
+        let gap = GapRequest { kind: 0, gap: 0.006 }
+        assert plan_author(mut gap, mut job, []) == 1
+        for route in [FIT_ALL, FIT_CORRECT] {
+            let q = FitReview { route, followed: 1, maximum }
+            let decision = review_fit(mut q, a, a, [], [], [], [], [], mut text)
+            assert decision == (if route == FIT_ALL { FIT_REBIND_SIZE } else { FIT_TRANSFER })
+            assert q.maximum == job.maximum
+        }
+    }
+}
+
+test "dress publication compares crossings even when a fold scan was incomplete" {
+    let a = audit_example()
+    let b = a
+    let text = [0u8; 1024]
+    let q = FitReview { route: FIT_DRESS, aligned: 1 }
+    a.depth = 0.125
+    b.depth = 0.375
+    a.folds = 4
+    b.folds = 2
+    b.crossings = 1
+    let heading = "Dress fitted and weighted. 1 body crossings remain. Check the hem in motion.\nBody crossings 0 to 1 · "
+    let full = "${heading}sample depth 0.12 to 0.38 mm · self-intersections 4 to 2."
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_CHECKED
+    assert std.bytes.eq(text[..full.len()], full) && text[full.len()] == 0
+    q.comparison = 1
+    let tiny = "${heading}Fitted depth 0.38 mm · 2 self-intersections. The scaled source has details too small for a fold comparison."
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_CHECKED
+    assert std.bytes.eq(text[..tiny.len()], tiny) && text[tiny.len()] == 0
+    q.comparison = 2
+    let dense = "${heading}Self-intersection check incomplete on this dense mesh. Review folds."
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_CHECKED
+    assert std.bytes.eq(text[..dense.len()], dense) && text[dense.len()] == 0
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text[..dense.len()]) == FIT_CHECKED
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text[..dense.len()-1]) == 0
+    for comparison in [0u8, 1, 2] {
+        q.comparison = comparison
+        a.crossings = 1
+        b.crossings = 2
+        assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 1
+        let rejection = "This fit would add crossings. Adjust placement first."
+        assert std.bytes.eq(text[..rejection.len()], rejection) && text[rejection.len()] == 0
+        b.crossings = 1
+        assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == FIT_CHECKED
+    }
+    a.crossings = 0
+    q.aligned = 0
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 0
+    q.comparison = 0
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 1
+    q.comparison = 3
+    q.aligned = 1
+    assert review_fit(mut q, a, b, [], [], [], [], [], mut text) == 0
+}

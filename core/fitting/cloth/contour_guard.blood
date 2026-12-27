@@ -1,0 +1,169 @@
+namespace ad_core
+
+// The strain limiter applies each correction immediately. The next edge
+// (including a duplicate along a seam) sees all previous corrections.
+priv fn placed_edge(start: [Position], a: u64, b: u64, mut trial: [Position]) -> bool {
+    if a >= start.len() || b >= start.len() { return false }
+    let change = sub3(sub3(trial[a], start[a]), sub3(trial[b], start[b]))
+    let cap = panel_norm(sub3(start[a], start[b])) * 0.55 + 0.0005
+    let size = panel_sq(change)
+    if !cap.is_finite() || !size.is_finite() { return false }
+    if size > cap * cap {
+        let direction = scale3(change, 1.0 / size.sqrt())
+        let shift = scale3(sub3(change, scale3(direction, cap)), 0.5)
+        trial[a] = sub3(trial[a], shift)
+        trial[b] = add3(trial[b], shift)
+        if !finite3(trial[a]) || !finite3(trial[b]) { return false }
+    }
+    true
+}
+
+/// Limit the change to 8 mm and make five ordered sweeps. After clearing
+/// shallow contacts again, the second stage permits just 5 mm of movement.
+/// Return zero on error, one on completion or one plus the next cursor.
+priv fn contour_limit(
+    start: [Position], anchor: [Position], faces: [Triangle], final_pass: u32,
+    cursor: u64, mut trial: [Position],
+) -> u64 {
+    let n = trial.len()
+    if anchor.len() != n || start.len() != n || n > 0xffffffff ||
+        faces.len() > 0xffffffff || final_pass > 1 { return 0 }
+    let total = if final_pass == 1 { n } else { n + 5 * faces.len() }
+    if cursor > total { return 0 }
+    let next = cursor
+    if next < n {
+        let limit = if final_pass == 1 { 0.005f64 } else { 0.008f64 }
+        let end = std.num.min(n, next + 4096)
+        for i in next..end {
+            let d = sub3(trial[i], anchor[i])
+            if !panel_sq(d).is_finite() { return 0 }
+            trial[i] = add3(anchor[i], pattern_clamp(d, limit))
+            if !finite3(trial[i]) { return 0 }
+        }
+        next = end
+    } else if next < total {
+        let first = (next - n) % faces.len()
+        let end = std.num.min(faces.len(), first + 2048)
+        for i in first..end {
+            let f = faces[i]
+            let a = f.a.to_u64()
+            let b = f.b.to_u64()
+            let c = f.c.to_u64()
+            if !placed_edge(start, a, b, mut trial) || !placed_edge(start, b, c, mut trial) ||
+                !placed_edge(start, c, a, mut trial) { return 0 }
+        }
+        next += end - first
+    }
+    if next == total { 1 } else { next + 1 }
+}
+
+@repr(C) @derive(Copy)
+pub struct ContourRepair {
+    pub attempt: u64
+    pub crossings: u64
+    pub added: u64
+}
+
+/// Compare the full, 88% and 70% corrections to the original garment.
+/// Minimize crossing count, then extra self-pairs. The earlier fit wins
+/// ties. A clean first trial avoids a second scan and a best-pose copy.
+/// 1 cancels, 2 requests the source scan, 3 requests another fit, 4 and
+/// 5 finish with or without a clear surface. Zero rejects the operation.
+@export("ad_contour_repair")
+pub fn compare_contours(
+    source: [Position], full: [Position], crossings: u64, pairs: u64, initial: u64,
+    mut saved: [Position], mut trial: [Position], mut plan: ContourRepair, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    contour_repair(source, full, crossings, pairs, initial, mut saved, mut trial, mut plan) { _ => stopped(stop) }
+}
+
+priv fn contour_repair(
+    source: [Position], full: [Position], crossings: u64, pairs: u64, initial: u64,
+    mut saved: [Position], mut trial: [Position], mut plan: ContourRepair, cancelled: u64 -> bool,
+) -> u32 {
+    if cancelled(0) { return 1 }
+    let n = source.len()
+    if n != trial.len() || n != full.len() || n > 0xffffffff || plan.attempt > 3 { return 0 }
+    let added = if pairs > initial { pairs - initial } else { 0u64 }
+    if crossings == 0 && added == 0 { return 4 }
+    if plan.attempt == 0 {
+        if saved.len() != 0 { return 0 }
+        plan.attempt = 1
+        return 2
+    }
+    if saved.len() != n { return 0 }
+    let replace = crossings < plan.crossings || (crossings == plan.crossings && added < plan.added)
+    let factor = if plan.attempt == 1 { 0.88f64 } else { 0.70f64 }
+    for i in 0..n {
+        if i != 0 && i % 4096 == 0 && cancelled(i) { return 1 }
+        if replace { saved[i] = trial[i] }
+        if plan.attempt == 3 {
+            trial[i] = saved[i]
+        } else {
+            let a = source[i]
+            let b = full[i]
+            trial[i] = if a == b { b } else { add3(a, scale3(sub3(b, a), factor)) }
+        }
+        if !finite3(trial[i]) { return 0 }
+    }
+    if replace {
+        plan.crossings = crossings
+        plan.added = added
+    }
+    plan.attempt += 1
+    if plan.attempt <= 3 { return 3 }
+    if plan.crossings == 0 { 4 } else { 5 }
+}
+
+@repr(C) @derive(Copy)
+pub struct PanelDepth {
+    pub count: u64
+    pub peak: f64
+    pub energy: f64
+}
+
+/// Reduce every signed gap in source order after parallel queries so the
+/// last bits of the energy cannot drift. A shorter cut cannot justify a
+/// larger number of buried points, a deeper peak or more squared depth.
+priv fn panel_tally(gaps: [f64], mut plan: PanelPlan, cancelled: u64 -> bool) -> u32 {
+    if plan.measured > 1 || plan.hits >= plan.best || gaps.len() == 0 || gaps.len() > 0xffffffff {
+        return 0
+    }
+    // A retry must start with an empty reduction, even if an earlier
+    // request failed or was cancelled after several complete pages.
+    let next = PanelDepth { count: 0, peak: 0.0, energy: 0.0 }
+    let first = 0u64
+    while first < gaps.len() {
+        if cancelled(first) { return 5 }
+        let end = std.num.min(first + 4096, gaps.len())
+        if panel_measure(gaps[first..end], mut next) == 0 { return 0 }
+        first = end
+    }
+    if plan.measured == 0 {
+        plan.original = next
+        plan.measured = 1
+        return 1
+    }
+    let old = plan.original
+    if next.count <= old.count && next.peak <= old.peak && next.energy <= old.energy {
+        plan.best = plan.hits
+        if plan.best == 0 { plan.done = 1 }
+        return 2
+    }
+    1
+}
+
+priv fn panel_measure(gaps: [f64], mut depth: PanelDepth) -> u32 {
+    if depth.count > 0xffffffff { return 0 }
+    for g in gaps {
+        // review_points reserves positive infinity for an uncertain sign.
+        if g == std.f64.INFINITY { continue }
+        if !g.is_finite() { return 0 }
+        if g < -0.0001 {
+            depth.count += 1
+            depth.peak = depth.peak.max(-g)
+            depth.energy += g * g
+        }
+    }
+    if depth.energy.is_finite() { 1 } else { 0 }
+}

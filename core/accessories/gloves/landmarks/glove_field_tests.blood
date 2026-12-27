@@ -1,0 +1,58 @@
+namespace ad_core
+
+test "glove pressure projects repeated nodes in order before relaxing links" {
+    let source = LatticeNode { id: 0, weight: 0.125 }
+    let pressure = GloveForce { weights: [source; 8], normal: head_axis(0), target: 0.02 }
+    let panels: Vec<GlovePanel> = []
+    let limits: Vec<GloveLimit> = []
+    let field = [panel_zero(); 2]
+    assert glove_project(panels, [pressure], limits, [0u64, 1], 0.01, 0.25, mut field) == 1
+    assert (field[0].x - 0.00275).abs() < 1e-14
+    assert (field[1].x - 0.00125).abs() < 1e-14
+    let contacts: Vec<GloveForce> = []
+    let cap = GloveLimit { radius: 0.002, gradient: 0.0 }
+    assert glove_project(panels, contacts, [cap; 2], [0u64, 1], 0.01, 0.25, mut field) == 1
+    assert (field[0].x - 0.001625).abs() < 1e-14
+    assert field[0] == field[1]
+}
+
+test "glove panel projects all three corners and rejects missing nodes" {
+    let row = [LatticeNode { id: 0, weight: 1.0 / 24.0 }; 24]
+    for i in 0..24u64 { row[i].id = i / 8 }
+    let panel = GlovePanel { weights: row, normal: head_axis(2), target: 0.003 }
+    let field = [panel_zero(); 3]
+    let contacts: Vec<GloveForce> = []
+    let limits: Vec<GloveLimit> = []
+    let links: Vec<u64> = []
+    assert glove_project([panel], contacts, limits, links, 0.005, 0.15, mut field) == 1
+    for p in field { assert (p.z - 0.001).abs() < 1e-14 }
+    assert glove_project([], contacts, limits, [0u64, 3], 0.005, 0.15, mut field) == 0
+    let force = GloveForce {
+        weights: [LatticeNode { id: 3, weight: 0.125 }; 8],
+        normal: head_axis(0), target: 0.001,
+    }
+    assert glove_project([], [force], limits, links, 0.005, 0.15, mut field) == 0
+}
+
+test "glove first lift consumes the local edge budget" {
+    let seated = [panel_zero(), head_axis(0), head_axis(1)]
+    let old = [panel_zero(), scale3(head_axis(0), 1.8), head_axis(1)]
+    let f = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let slopes = [0.15f64; 3]
+    assert glove_slopes(seated, old, [f], mut slopes) == 1
+    assert slopes[0] == 0.0 && slopes[1] == 0.0 && slopes[2] > 0.0
+    assert glove_slopes(seated, old, [f], mut slopes[1..3]) == 0
+}
+
+test "glove final release corrects a bevel and damps only the new movement" {
+    let rest = [panel_zero(), point3(0.001, 0.0, 0.0), head_axis(1)]
+    let f = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let gain = 1.0f64
+    let seam = [0u64, 1, 2]
+    let trial = [rest[0], point3(0.001, 0.0, 0.004), rest[2]]
+    assert glove_release(rest, rest, [f], seam, 0, mut trial, mut gain) == 2
+    assert trial[0].z > 0.0 && trial[1].z < 0.004
+    assert glove_release(rest, rest, [f], seam, 3, mut trial, mut gain) == 1
+    assert gain < 1.0 && gain > 0.0
+    assert glove_release(rest, rest, [f], [0u64, 1, 3], 3, mut trial, mut gain) == 0
+}

@@ -1,0 +1,384 @@
+namespace ad_core
+
+priv fn dress_test_body() -> DressBody {
+    DressBody { origin: point3(0.0, 0.0, 0.0), height: 1.75 }
+}
+
+priv fn dress_test_plan() -> DressPlan {
+    DressPlan {
+        body: dress_test_body(), center: dress_axis(0.0, 0.0), collar: dress_axis(0.0, 0.0),
+        bottom: 0.0, highest: 1.0, height: 1.0, top: 0.842, scale: 1.0, length: 0.616,
+        gap: 0.008, hem: 0.226, align: 0, narrow: 0, halter: 0,
+    }
+}
+
+priv fn dress_test_axes() -> Vec<DressAxis> {
+    let axes: Vec<DressAxis> = []
+    for i in 0..DRESS_SIDES {
+        let (z, x) = (DRESS_TAU * i.to_f64() / 48.0).sin_cos()
+        axes.push(dress_axis(x, z))
+    }
+    axes
+}
+
+test "narrow neckline clears shoulders without inverting vertical order" {
+    for narrow in [false, true] {
+        assert neckline_lift(0.0, narrow) == 0.0
+        assert neckline_lift(0.8, narrow) == 0.0
+        assert 0.65 + neckline_lift(1.0, narrow) == (if narrow { 0.638f64 } else { 0.65 })
+        assert (neckline_lift(0.93, narrow) > 0.0) == narrow
+        assert 0.226 + (0.65 + neckline_lift(1.0, narrow)) <= (if narrow { 0.865f64 } else { 0.877 })
+        for i in 1..1001u64 {
+            let t = i.to_f64() / 1000.0
+            let b = t - 0.001
+            assert 0.65 * t + neckline_lift(t, narrow) > 0.65 * b + neckline_lift(b, narrow)
+        }
+    }
+}
+
+test "wide hems follow the pelvis while retaining local knee support" {
+    let (leg, right) = hem_support(0.04, 0.34, 0.115)
+    assert leg > 0.60 && right > 0.99
+    let (train, _) = hem_support(0.18, 0.24, -0.25)
+    assert train < 0.25
+    let (outer, _) = hem_support(0.08, 0.45, 0.14)
+    let (inner, _) = hem_support(0.08, 0.45, 0.07)
+    assert outer < inner
+    for y in [0.2f64, 0.33, 0.4, 0.47, 0.54] {
+        for z in [-0.3f64, 0.0, 0.09, 0.16, 0.35] {
+            let last = 0.0f64
+            for i in 0..601u64 {
+                let x = (i.to_f64() - 300.0) * 0.001
+                let (pull, share) = hem_support(x, y, z)
+                let (opposite, mirror) = hem_support(-x, y, z)
+                assert pull >= 0.18 && pull <= 0.82 && pull == opposite
+                assert (share + mirror - 1.0).abs() < 1e-12
+                assert share >= last && share <= 1.0 && share - last < 0.015
+                last = share
+            }
+        }
+    }
+}
+
+@tag("native")
+test "radial correction preserves detail and rejects points on the axis" {
+    let axes = dress_test_axes()
+    let outline = Vec.filled<f64>(DRESS_CELLS, 0.14)
+    let required = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    let plan = dress_test_plan()
+    let staged = [DressVertex { row: 0.0, col: 0.0, depth: 0.0, offset: dress_axis(0.0, 0.0),
+        y: 1.0, fraction: 0.0 }]
+    assert (provide { DressMath } {
+        dress_project(plan, axes, outline, [point3(0.0, 1.0, 0.0)], 0, mut staged, mut required)
+    }) == 3
+    let s = dress_section(plan.body, 1.0)
+    let mid = dress_mid(s, outline)
+    let center = dress_axis(0.0, mid)
+    let near = dress_axis(0.115, 0.0)
+    let far = dress_axis(0.135, 0.0)
+    let a = radial_point(center, near, dress_radius(axes, outline, s, mid, near, plan.gap))
+    let b = radial_point(center, far, dress_radius(axes, outline, s, mid, far, plan.gap))
+    assert a.x >= 0.148 && b.x > a.x
+    let again = radial_point(center, near, dress_radius(axes, outline, s, mid, near, plan.gap))
+    assert a.x == again.x && a.z == again.z
+    assert (provide { DressMath } {
+        dress_project(plan, axes, outline, [point3(0.115, 1.0, 0.0)], 1, mut staged, mut required)
+    }) == 1
+    let points = [point3(0.0, 0.0, 0.0)]
+    assert dress_apply(plan, axes, outline, required, staged, [], mut points) == 1
+    assert points[0].y == 1.0
+}
+
+@tag("native")
+test "lattice columns use desktop atan2 rounding before contact refinement" {
+    let plan = dress_test_plan()
+    let axes = dress_test_axes()
+    let support = Vec.filled<f64>(DRESS_CELLS, 0.14)
+    let required = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    let staged = [DressVertex { row: 0.0, col: 0.0, depth: 0.0, offset: dress_axis(0.0, 0.0),
+        y: 1.0, fraction: 0.0 }]
+    let p = point3(-0.12, 1.0, 0.05)
+    assert (provide { DressMath } {
+        dress_project(plan, axes, support, [p], 1, mut staged, mut required)
+    }) == 1
+    let angle = provide { DressMath } { DressMath.atan2(p.z, p.x) }
+    assert staged[0].col == angle / DRESS_TAU * 48.0
+}
+
+test "dress envelope keeps the later signed zero and widens exactly one row" {
+    let negative = std.f64.from_bits(0x8000000000000000)
+    let support = Vec.filled<f64>(DRESS_CELLS, std.f64.NEG_INFINITY)
+    let axes = [dress_axis(1.0, 1.0); 48]
+    dress_row(axes, 0.0, 0.0, mut support[..DRESS_SIDES])
+    dress_row(axes, negative, negative, mut support[..DRESS_SIDES])
+    assert support[0].to_bits() == negative.to_bits()
+    support[DRESS_SIDES] = 0.0
+    support[2 * DRESS_SIDES] = negative
+    support[DRESS_CELLS - 1] = 0.17
+    widen_dress(mut support)
+    assert support[0].to_bits() == 0
+    assert support[DRESS_SIDES].to_bits() == negative.to_bits()
+    assert support[2 * DRESS_SIDES].to_bits() == negative.to_bits()
+    assert support[3 * DRESS_SIDES].to_bits() == negative.to_bits()
+    assert support[4 * DRESS_SIDES] == std.f64.NEG_INFINITY
+    assert support[DRESS_CELLS - 1 - DRESS_SIDES] == 0.17
+    assert support[DRESS_CELLS - 1 - 2 * DRESS_SIDES] == std.f64.NEG_INFINITY
+}
+
+priv fn dress_test_scan() -> DressEnvelope {
+    DressEnvelope { body: dress_test_body(), next: 0, guides: DressGuides {},
+        rig: DressRig { side: 0.0, pelvis: 0, left: 0, right: 0, limit: 0 } }
+}
+
+test "torso classification uses ASCII joint fragments only within one rig name" {
+    let points = [point3(0.0, 0.0, 0.0), point3(0.0, 0.7, 0.0),
+        point3(0.0, 0.7, 0.0), point3(0.0, 1.0, 0.0)]
+    let scan = dress_test_scan()
+    let torso = [0u8, 0, 0, 0]
+    let skin = [Influence { bone: 1, weight: 1.0 }]
+    let offsets = [0u32, 0, 0, 1, 1]
+    assert dress_profile(points, offsets, skin, "rootUpperArm", [0, 4, 12], [panel_zero(); 2], 8, mut scan, mut torso) == 1
+    assert torso[0] == 1 && torso[1] == 1 && torso[2] == 0 && torso[3] == 0
+    assert dress_profile(points, offsets, skin, "rootUpperArm", [0, 10, 12], [panel_zero(); 2], 8, mut scan, mut torso) == 1
+    assert torso[2] == 1
+    assert dress_profile(points, offsets, skin, "rootRING_L", [0, 4, 10], [panel_zero(); 2], 8, mut scan, mut torso) == 1
+    assert torso[2] == 0
+    assert dress_profile(points, offsets, skin, "rootRING_L", [0, 4, 11], [panel_zero(); 2], 8, mut scan, mut torso) == 0
+    assert dress_profile(points, offsets, skin, "root", [0, 4], [panel_zero()], 8, mut scan, mut torso) == 0
+}
+
+test "dress rig keeps first exact joints and the original name matching rules" {
+    let points = [panel_zero(), point3(0.0, 1.0, 0.0)]
+    let scan = dress_test_scan()
+    let torso = [0u8; 2]
+    let joints = [panel_zero(); 12]
+    for i in 0..12u64 { joints[i].x = i.to_f64() }
+    let names = "pElVispelvisTHIGH_Lthigh_rthigh_lupperarm_rhand_lhand_rupperarm_llowerarm_llowerarm_rhand_l"
+    let fields = [0u32, 6, 12, 19, 26, 33, 43, 49, 55, 65, 75, 85, 91]
+    assert dress_profile(points, [], [], names, fields, joints, 300, mut scan, mut torso) == 1
+    assert scan.rig.pelvis == 0 && scan.rig.left == 2 && scan.rig.right == 3
+    assert scan.rig.limit == 8 && scan.rig.side == -1.0 && scan.guides.paired == 1
+    let ids = [5u64, 10, 7, 8, 9, 6]
+    for i in 0..6u64 { assert scan.guides.arms[i] == joints[ids[i]] }
+    let wrong = "pElVispelvisTHIGH_Lthigh_rthigh_lupperarm_rhand_lhand_rupperarm_llowerarm_lLOWERARM_Rhand_l"
+    joints[2].x = joints[3].x
+    assert dress_profile(points, [], [], wrong, fields, joints, 0, mut scan, mut torso) == 1
+    assert scan.guides.paired == 0 && scan.rig.side == -1.0 && scan.rig.limit == 0
+    assert dress_profile(points, [], [], "thigh_l", [0, 7], joints[..1], 3, mut scan, mut torso) == 1
+    assert scan.rig.pelvis == DRESS_MISSING && scan.rig.side == 0.0
+    assert scan.rig.left == 0 && scan.rig.right == 0 && scan.rig.limit == 3
+    assert dress_profile(points, [], [], names, fields, joints[..11], 3, mut scan, mut torso) == 0
+}
+
+@tag("native")
+test "dress scan resumes from a checked face cursor before widening the final ring" {
+    let points = [point3(-0.02, 0.0, 0.0), point3(0.02, 0.25, 0.0),
+        point3(0.01, 0.5, 0.0), point3(0.0, 1.0, 0.0)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let faces = Vec.filled<Triangle>(1025, Triangle { a: 3, b: 3, c: 3, slot: 0 })
+    faces[1024] = face
+    let scan = dress_test_scan()
+    let torso = [0u8; 4]
+    let axes = [dress_axis(0.0, 0.0); 48]
+    let grid = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 3
+    assert scan.next == 1 && scan.body.height == 1.0 && axes[0].x == 1.0
+    assert grid[DRESS_CELLS - 1] == std.f64.NEG_INFINITY
+    scan.next = 2
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 0
+    scan.next = 1
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 3
+    assert scan.next == 1025 && grid[81 * 48] == std.f64.NEG_INFINITY
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 1
+    assert scan.next == 1026 && grid[81 * 48] == 0.01
+    assert grid[82 * 48] == std.f64.NEG_INFINITY
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 0
+    scan.next = 1025
+    faces[1024].c = 4
+    assert dress_scan(points, [], [], "", [0], [], 8, faces,
+        mut scan, mut torso, mut axes, mut grid) == 0
+}
+
+test "manual dresses require a high enough neckline while skirts keep a smaller minimum gap" {
+    let plan = dress_test_plan()
+    let body = dress_test_body()
+    body.origin.y = -0.5
+    let top = body.origin.y + body.height * 0.68
+    let points = [point3(0.1, 0.0, 0.0), point3(0.12, top, 0.0)]
+    assert dress_plan(body, points, 0, 0.226, 0.001, 2, mut plan) == 1
+    assert plan.gap == 0.012
+    points[1].y -= 1e-8
+    assert dress_plan(body, points, 0, 0.226, 0.001, 2, mut plan) == 9
+    for cut in [0u32, 1] {
+        assert dress_plan(body, points, 0, 0.226, 0.001, cut, mut plan) == 1
+        assert plan.gap == 0.009
+        assert dress_plan(body, points, 1, 0.226, 0.001, cut, mut plan) == 0
+    }
+    assert dress_plan(body, points, 0, 0.226, 0.001, 3, mut plan) == 0
+    assert dress_plan(body, points, 0, 0.226, 0.03, 1, mut plan) == 1
+    assert plan.gap == 0.03
+}
+
+test "long body edges populate crossed rings and reject out of range indices" {
+    let points = [point3(0.0, 0.0, 0.0), point3(0.1, 0.7, 0.0),
+        point3(-0.1, 0.7, 0.0), point3(0.0, 1.0, 0.0)]
+    let body = dress_test_body()
+    let torso = [0u8, 0, 0, 0]
+    let skin = [Influence { bone: 1, weight: 1.0 }]
+    assert dress_body(points, [0, 0, 0, 1, 1], skin, [0, 1], mut body, mut torso) == 1
+    assert torso[0] == 1 && torso[1] == 0 && torso[2] == 0 && torso[3] == 0
+    assert dress_body(points, [0, 0, 0, 1, 1], skin, [0], mut body, mut torso) == 0
+    let axes = dress_test_axes()
+    let support = Vec.filled<f64>(DRESS_CELLS, std.f64.NEG_INFINITY)
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    assert dress_envelope(body, axes, points, [face], [1, 1, 1, 0], 1, mut support) == 1
+    assert support[56 * 48] > 0.04 && support[56 * 48 + 24] > 0.04
+    face.c = 4
+    assert dress_envelope(body, axes, points, [face], [1, 1, 1, 0], 1, mut support) == 0
+}
+
+@tag("native")
+test "manual two-ring skirts need no bodice and duplicate seam points stay identical" {
+    let plan = dress_test_plan()
+    let body = dress_test_body()
+    let p = point3(0.1, 0.4, 0.0)
+    let cloth = [p, point3(0.12, 0.9, 0.0), p]
+    assert dress_plan(body, cloth, 1, 0.226, 0.008, 2, mut plan) == 2
+    assert dress_plan(body, cloth, 0, 0.226, 0.008, 0, mut plan) == 1
+    let support = Vec.filled<f64>(DRESS_CELLS, 0.14)
+    let required = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    let axes = dress_test_axes()
+    let v = DressVertex { row: 0.0, col: 0.0, depth: 0.0, offset: dress_axis(0.0, 0.0),
+        y: 1.0, fraction: 0.0 }
+    let staged = [v, v, v]
+    assert (provide { DressMath } {
+        dress_project(plan, axes, support, cloth, 1, mut staged, mut required)
+    }) == 1
+    let out = [p, p, p]
+    assert dress_apply(plan, axes, support, required, staged, [], mut out) == 1
+    assert out[0] == out[2] && out[0].x > p.x
+    assert dress_apply(plan, axes, support, required, staged, cloth, mut out) == 1
+    assert out[0] == p && out[2] == p
+    assert dress_resize(body, body, support, support, cloth, mut out) == 1
+    assert out[0] == p && out[1] == cloth[1]
+    assert dress_transport([body, body], support, support, cloth, 0, 0, mut out) == 1
+    assert out[0] == p && out[1] == cloth[1]
+    assert dress_transport([body], [], [], [], 1, 1, mut out[..0]) == 2
+    assert dress_transport([body], [], [], [], 2, 1, mut out) == 3
+    assert out[0].x > p.x && out[0] == out[2]
+    assert dress_transport([body], [], [], [], 3, 0, mut out) == 6
+    assert dress_transport([body], [], [], [], 5, 1, mut out) == 7
+    assert dress_transport([body], [], [], [], 6, 0, mut out) == 0
+    assert dress_transport([body], [], [], cloth, 1, 0, mut out) == 0
+    assert dress_transport([body], support, support, cloth, 0, 0, mut out) == 0
+    body.height = 0.0
+    assert dress_transport([body], [], [], [], 1, 0, mut out) == 0
+}
+
+@tag("native")
+test "dress shape requests storage after planning and yields at each pass boundary" {
+    let task = DressShape { plan: dress_test_plan(), next: 0, phase: 0, cut: 0 }
+    let axes = dress_test_axes()
+    let support = Vec.filled<f64>(DRESS_CELLS, 0.14)
+    let p = point3(0.10, 0.40, 0.0)
+    let cloth = Vec.filled<Position>(1025, p)
+    let out = Vec.filled<Position>(1025, p)
+    let staged = Vec.filled<DressVertex>(1025, DressVertex {
+        row: 0.0, col: 0.0, depth: 0.0, offset: dress_axis(0.0, 0.0), y: 0.0, fraction: 0.0,
+    })
+    let grid = Vec.filled<f64>(DRESS_CELLS, 0.0)
+    assert dress_shape(mut task, axes, support, cloth,
+        mut staged[..0], mut grid[..0], mut out[..0]) == 2
+    cloth[1].y = 0.9
+    assert dress_shape(mut task, axes, support, cloth,
+        mut staged[..0], mut grid[..0], mut out[..0]) == 6
+    assert task.phase == 1 && task.next == 0
+    assert dress_shape(mut task, axes, support, cloth, mut staged[..1024], mut grid, mut out[..0]) == 0
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out[..0]) == 8
+    assert task.phase == 1 && task.next == 1024 && staged[1024].y == 0.0
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out[..0]) == 7
+    assert task.phase == 2 && task.next == 0 && staged[1024].y == p.y
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out[..1024]) == 0
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out) == 8
+    assert task.next == 1024 && out[1023].x > p.x && out[1024] == p
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out) == 1
+    assert out[0] == out[1024] && task.next == 1025
+    assert dress_shape(mut task, axes, support, cloth, mut staged, mut grid, mut out) == 0
+}
+
+test "dress skin combines direct body and thigh support before the final reduction" {
+    let body = DressBody { origin: point3(0.0, 0.0, 0.0), height: 1.0 }
+    let bind = DressBinding { body, flare: 0.0, limbs: 1, bones: 4,
+        rig: DressRig { side: 1.0, pelvis: 0, left: 1, right: 2, limit: 3 } }
+    let m = DressMix { torso: 0.0, pelvis: 0.0, left: 0.0, right: 0.0, direct: 0.0 }
+    let mix = [m, m]
+    assert dress_queries(bind, [point3(0.0, 0.23, 0.0), point3(0.2, 0.62, 0.0)], mut mix) == 1
+    assert mix[0].left == 0.41 && mix[0].right == 0.41 && mix[1].direct == 1.0
+    let f = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let h = DressHit { face: 0, bary: point3(1.0, 0.0, 0.0), distance: 0.01 }
+    let d = DressHit { face: 0, bary: point3(0.0, 1.0, 0.0), distance: 0.01 }
+    let v = Influence { bone: 0, weight: 1.0 }
+    let skin = [v, Influence { bone: 3, weight: 1.0 }]
+    let out = [v, v, v, v]
+    let ends = [0u32, 0]
+    assert dress_weights(bind, mix, [h], [d], [f], [0, 1, 2], skin, mut out, mut ends) == 1
+    assert ends[0] == 3 && ends[1] == 4 && out[3].bone == 3 && out[3].weight == 1.0
+    assert dress_weights(bind, mix, [h], [], [f], [0, 1, 2], skin, mut out, mut ends) == 0
+    assert dress_weights(bind, mix, [h], [d], [f], [0, 1, 2], skin, mut out[..3], mut ends) == 0
+}
+
+test "dress arm and leg bands activate direct body projection independently" {
+    let body = DressBody { origin: panel_zero(), height: 1.0 }
+    let bind = DressBinding { body, flare: 0.0, limbs: 3, bones: 1,
+        rig: DressRig { side: 0.0, pelvis: 0, left: 0, right: 0, limit: 1 } }
+    let mix = [DressMix { torso: 0.0, pelvis: 0.0, left: 0.0, right: 0.0, direct: 0.0 }; 4]
+    let query = [
+        point3(0.2, 0.61, 0.0), point3(0.07, 0.18, 0.0),
+        point3(0.07, 0.63, 0.0), point3(0.2, 0.47, 0.0),
+    ]
+    assert dress_queries(bind, query, mut mix) == 1
+    assert mix[0].direct == 1.0 && mix[1].direct == 1.0
+    assert mix[2].direct == 0.0 && mix[3].direct == 0.0
+}
+
+test "dress binding gathers active torso and limb samples and rejects a bad second tree" {
+    let body = DressBody { origin: panel_zero(), height: 1.0 }
+    let bind = DressBinding { body, flare: 0.0, limbs: 3, bones: 3,
+        rig: DressRig { side: 0.0, pelvis: 0, left: 0, right: 0, limit: 1 } }
+    let points = [
+        point3(0.0, 0.0, -0.2), point3(1.0, 0.0, -0.2), point3(0.0, 1.0, -0.2),
+        panel_zero(), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0),
+    ]
+    let faces = [
+        Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 },
+    ]
+    let nodes = [BvhNode { low: points[0], high: point3(1.0, 1.0, 0.0),
+        start: 0, end: 1, left: 0, right: 0 }]
+    let full = [BvhNode { low: points[0], high: point3(1.0, 1.0, 0.0),
+        start: 0, end: 2, left: 0, right: 0 }]
+    let a = Influence { bone: 1, weight: 1.0 }
+    let b = Influence { bone: 2, weight: 1.0 }
+    let skin = [a, a, a, b, b, b]
+    let offsets = [0u32, 1, 2, 3, 4, 5, 6]
+    let query = [
+        point3(0.2, 0.61, 0.0), point3(0.07, 0.18, 0.0),
+        point3(0.07, 0.63, 0.0), point3(0.2, 0.40, 0.0),
+    ]
+    let out = [a; 4]
+    let ends = [0u32; 4]
+    assert dress_bind(bind, query, points, faces, [0, 0], [0], nodes,
+        [0, 1], full, offsets, skin, mut out, mut ends) == 1
+    assert out[0].bone == 2 && out[1].bone == 2 && out[2].bone == 1 && out[3].bone == 0
+    assert ends[0] == 1 && ends[1] == 2 && ends[2] == 3 && ends[3] == 4
+    assert dress_bind(bind, query, points, faces, [0, 0], [0], nodes,
+        [0, 2], full, offsets, skin, mut out, mut ends) == 0
+    assert dress_bind(bind, query, points, faces, [0, 0], [0], nodes,
+        [0, 1], full, offsets[..4], skin, mut out, mut ends) == 0
+    assert dress_bind(bind, query, points, faces, [0, 0], [0], nodes,
+        [0, 1], full, offsets, skin, mut out, mut ends[..3]) == 0
+}

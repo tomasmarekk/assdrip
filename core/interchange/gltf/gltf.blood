@@ -1,0 +1,252 @@
+namespace ad_core
+
+// Stride zero denotes an absent base (sparse-only). A dense view has the
+// effective stride, including the default tightly packed element size.
+// Sparse locations are relative to their own views, never the main buffer.
+@repr(C)
+pub struct GltfAccessor {
+    pub count: u64
+    pub offset: u64
+    pub stride: u64
+    pub sparse: u64
+    pub ids_offset: u64
+    pub values_offset: u64
+    pub component: u32
+    pub dimensions: u32
+    pub normalized: u32
+    pub id_size: u32
+    pub sparse_stride: u32
+    pub flags: u32
+}
+
+priv const GL_BYTE: u32 = 5120
+priv const GL_UNSIGNED_BYTE: u32 = 5121
+priv const GL_SHORT: u32 = 5122
+priv const GL_UNSIGNED_SHORT: u32 = 5123
+priv const GL_UNSIGNED_INT: u32 = 5125
+priv const GL_FLOAT: u32 = 5126
+
+priv fn component_size(kind: u32) -> u64 {
+    if kind == GL_BYTE || kind == GL_UNSIGNED_BYTE { return 1 }
+    if kind == GL_SHORT || kind == GL_UNSIGNED_SHORT { return 2 }
+    if kind == GL_FLOAT || kind == GL_UNSIGNED_INT { return 4 }
+    0
+}
+
+priv fn gltf_span(offset: u64, n: u64, stride: u64, size: u64, len: u64) -> bool {
+    // Dividing the remaining capacity prevents wrap even for untrusted u64
+    // offsets and strides. The last element doesn't require trailing padding.
+    n > 0 && size > 0 && stride >= size && offset <= len && size <= len - offset &&
+        n - 1 <= (len - offset - size) / stride
+}
+
+priv fn unsigned_value(data: [u8], at: u64, bytes: u64) -> u32 {
+    if bytes == 1 { return data[at].to_u32() }
+    if bytes == 2 { return std.bytes.load_u16_le(data, at).to_u32() }
+    std.bytes.load_u32_le(data, at)
+}
+
+priv fn gltf_ranges(a: GltfAccessor, base: [u8], ids: [u8], values: [u8], size: u64) -> u32 {
+    if a.count == 0 || a.count > 6000000 { return 2 }
+    if a.stride != 0 && !gltf_span(a.offset, a.count, a.stride, size, base.len()) { return 3 }
+    if a.id_size == 0 { return if a.sparse == 0 { 1 } else { 4 } }
+    let bytes = a.id_size.to_u64()
+    if a.sparse > a.count || a.sparse_stride != 0 || !(bytes is 1 | 2 | 4) { return 4 }
+    if !gltf_span(a.ids_offset, a.sparse, bytes, bytes, ids.len()) ||
+        !gltf_span(a.values_offset, a.sparse, size, size, values.len()) {
+        return 3
+    }
+    let last: u32 = 0
+    for i in 0..a.sparse {
+        let id = unsigned_value(ids, a.ids_offset + i * bytes, bytes)
+        if id.to_u64() >= a.count || (i != 0 && id <= last) { return 5 }
+        last = id
+    }
+    1
+}
+
+priv fn attribute_format(a: GltfAccessor, width: u32) -> u32 {
+    let kind = a.component
+    let normalized = a.normalized != 0
+    if width == 1 {
+        if a.dimensions != 1 || normalized ||
+            (kind != GL_UNSIGNED_BYTE && kind != GL_UNSIGNED_SHORT && kind != GL_UNSIGNED_INT) {
+            return 10
+        }
+        return if a.stride == 0 && a.sparse == 0 { 11 } else { 1 }
+    }
+    let quantized = a.flags & 1 != 0
+    let direction = a.flags & 2 != 0
+    let unsigned_uv = width == 2 && normalized && (kind == GL_UNSIGNED_BYTE || kind == GL_UNSIGNED_SHORT)
+    let signed_unit = normalized && (kind == GL_BYTE || kind == GL_SHORT)
+    if a.dimensions != width || a.count > 2000000 ||
+        !((kind == GL_FLOAT && !normalized) ||
+            ((quantized || unsigned_uv) && (!direction || signed_unit))) {
+        return 6
+    }
+    if kind == GL_UNSIGNED_INT { return 7 }
+    if a.stride == 0 && a.sparse == 0 { return 8 }
+    1
+}
+
+priv fn gltf_value(a: GltfAccessor, data: [u8], at: u64) -> u32 {
+    // Preserve all float bits until the final finite check. A sparse value
+    // may replace a non-finite element of the base view.
+    let kind = a.component
+    if kind == GL_FLOAT { return std.bytes.load_u32_le(data, at) }
+    let v: f32 = 0.0
+    let max_value: f32 = 1.0
+    if kind == GL_BYTE {
+        v = data[at].to_i8().to_f32()
+        max_value = 127.0
+    } else if kind == GL_SHORT {
+        v = std.bytes.load_i16_le(data, at).to_f32()
+        max_value = 32767.0
+    } else if kind == GL_UNSIGNED_BYTE {
+        v = data[at].to_f32()
+        max_value = 255.0
+    } else {
+        v = std.bytes.load_u16_le(data, at).to_f32()
+        max_value = 65535.0
+    }
+    if a.normalized != 0 { v = (v / max_value).max(-1.0) }
+    v.to_bits()
+}
+
+priv fn decode_element(
+    a: GltfAccessor, data: [u8], at: u64, bytes: u64, width: u64, dest: u64, mut out: [u32],
+) {
+    if width == 1 {
+        out[dest] = unsigned_value(data, at, bytes)
+    } else {
+        for j in 0..width {
+            out[dest + j] = gltf_value(a, data, at + j * bytes)
+        }
+    }
+}
+
+// Decode into the tail of the final allocation. Expand forward with
+// a rolling pair of vertices. For triangle i, the last write (3*i+2)
+// never exceeds the last read (2*count-6+i+2). The fan centre stays
+// fixed and the strip swaps its first two corners on odd triangles.
+priv fn gltf_expand(mode: u32, count: u64, implicit: bool, mut out: [u32]) -> u32 {
+    if !(mode is 5 | 6) || count < 3 || count > 2000002 ||
+        out.len() != (count - 2) * 3 { return 13 }
+    let base = out.len() - count
+    let a = if implicit { 0u32 } else { out[base] }
+    let b = if implicit { 1u32 } else { out[base + 1] }
+    for i in 0..count - 2 {
+        let c = if implicit { (i + 2).to_u32() } else { out[base + i + 2] }
+        let swap = mode == 5 && i % 2 == 1
+        out[i * 3] = if swap { b } else { a }
+        out[i * 3 + 1] = if swap { a } else { b }
+        out[i * 3 + 2] = c
+        if mode == 5 { a = b }
+        b = c
+    }
+    1
+}
+
+/// Width 0 checks all accessor ranges, including unreferenced streams.
+/// Width 1 reads triangle indices below limit. Widths 2..4 decode vertex
+/// attributes into f32 bits. Vertex flags 1 and 2 mean quantized and
+/// direction. Index flags carry the glTF primitive mode, plus bit 3 for
+/// an implicit sequence. Zero still decodes raw scalar indices.
+/// The caller discards the entire scratch buffer on any status other than 1.
+@export("ad_gltf_accessor")
+pub fn gltf_accessor(
+    a: GltfAccessor, base: [u8], ids: [u8], values: [u8], width: u32, limit: u64, mut out: [u32],
+) -> u32 {
+    if width == 1 && a.flags != 0 {
+        let mode = a.flags & 7
+        if !(mode is 4 | 5 | 6) || a.flags > 14 { return 0 }
+        if a.count > GLTF_MAX_INDICES { return 2 }
+        if out.len() < a.count || (mode == 4 && out.len() != a.count) { return 0 }
+        let implicit = a.flags & 8 != 0
+        if implicit {
+            if a.count != limit || limit > 2000000 || base.len() != 0 ||
+                ids.len() != 0 || values.len() != 0 || a.component != 0 ||
+                a.dimensions != 0 || a.normalized != 0 || a.stride != 0 || a.sparse != 0 ||
+                a.offset != 0 || a.ids_offset != 0 || a.values_offset != 0 ||
+                a.sparse_stride != 0 || a.id_size != 0 { return 0 }
+            if mode == 4 {
+                for i in 0..a.count { out[i] = i.to_u32() }
+            }
+        } else {
+            let start = out.len() - a.count
+            let status = decode_accessor(a, base, ids, values, width, limit, mut out[start..])
+            if status != 1 { return status }
+        }
+        if mode == 4 { return 1 }
+        return gltf_expand(mode, a.count, implicit, mut out)
+    }
+    decode_accessor(a, base, ids, values, width, limit, mut out)
+}
+
+priv fn decode_accessor(
+    a: GltfAccessor, base: [u8], ids: [u8], values: [u8], width: u32, limit: u64, mut out: [u32],
+) -> u32 {
+    let bytes = component_size(a.component)
+    if bytes == 0 || a.dimensions == 0 || a.dimensions > 16 || a.normalized > 1 ||
+        (width != 1 && a.flags > 3) || width > 4 {
+        return 0
+    }
+    let size = a.dimensions.to_u64() * bytes
+    let ranges = gltf_ranges(a, base, ids, values, size)
+    if ranges != 1 || width == 0 { return ranges }
+    let format = attribute_format(a, width)
+    if format != 1 { return format }
+    let lanes = width.to_u64()
+    if out.len() != a.count * lanes { return 0 }
+    // Only sparse accessors can replace out-of-range base indices.
+    // Dense indices are final on first read and need no second scan.
+    if width == 1 && a.sparse == 0 {
+        for i in 0..a.count {
+            let id = unsigned_value(base, a.offset + i * a.stride, bytes)
+            if id.to_u64() >= limit { return 12 }
+            out[i] = id
+        }
+        return 1
+    }
+    if a.stride == 0 {
+        for value in mut out { value = 0 }
+    } else {
+        for i in 0..a.count {
+            decode_element(a, base, a.offset + i * a.stride, bytes, lanes, i * lanes, mut out)
+        }
+    }
+    let step = a.id_size.to_u64()
+    for i in 0..a.sparse {
+        let id = unsigned_value(ids, a.ids_offset + i * step, step)
+        decode_element(a, values, a.values_offset + i * size, bytes, lanes, id.to_u64() * lanes, mut out)
+    }
+    if width == 1 {
+        for id in out {
+            if id.to_u64() >= limit { return 12 }
+        }
+    } else {
+        for bits in out {
+            if !std.f32.from_bits(bits).is_finite() { return 9 }
+        }
+    }
+    1
+}
+
+/// Approximate legacy specular-glossiness as dielectric roughness. With no
+/// texture the factor applies directly. With a texture the factor is baked
+/// into green, so the material must multiply the resulting map by one.
+@export("ad_gltf_gloss")
+pub fn gltf_gloss(factor: f32, rgba: [u8], mut orm: [u8]) -> f32 {
+    if rgba.len() != orm.len() || rgba.len() % 4 != 0 || factor.is_nan() { return -1.0 }
+    let gloss = factor.clamp(0.0, 1.0)
+    if rgba.len() == 0 { return 1.0 - gloss }
+    for pixel in 0..rgba.len() / 4 {
+        let i = pixel * 4
+        let alpha = rgba[i + 3].to_f32()
+        orm[i] = 255
+        orm[i + 1] = (255.0f32 - gloss * alpha).round().to_u8()
+        orm[i + 2] = 0
+        orm[i + 3] = 255
+    }
+    1.0
+}

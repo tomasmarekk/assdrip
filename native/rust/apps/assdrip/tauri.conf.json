@@ -1,0 +1,50 @@
+{
+  "productName": "AssDrip",
+  "version": "0.2.83",
+  "identifier": "com.assdrip.studio",
+  "build": {
+    "frontendDist": "../../../../apps/assdrip/ui/dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "AssDrip",
+        "width": 1440,
+        "height": 910,
+        "minWidth": 970,
+        "minHeight": 640,
+        "center": true,
+        "decorations": false,
+        "backgroundColor": "#171717",
+        "dragDropEnabled": true
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; connect-src ipc: http://ipc.localhost 'self'; img-src 'self' blob: data:; font-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; object-src 'none'; base-uri 'none'",
+      "capabilities": [
+        {
+          "identifier": "studio",
+          "windows": [
+            "main"
+          ],
+          "permissions": [
+            "core:event:default",
+            "core:window:allow-minimize",
+            "core:window:allow-toggle-maximize",
+            "core:window:allow-is-maximized",
+            "core:window:allow-start-dragging",
+            "core:window:allow-close",
+            "core:window:allow-destroy"
+          ]
+        }
+      ]
+    }
+  },
+  "bundle": {
+    "active": false,
+    "icon": [
+      "icon.ico"
+    ]
+  }
+}

@@ -1,0 +1,64 @@
+namespace ad_core
+
+// The parser yields the active scene in reverse sibling order, exactly
+// as the working-copy inspector consumes it. Parent is the index of a
+// preceding row in that stream, not the original document's node ID.
+@repr(C)
+pub struct GltfNode {
+    pub id: u32
+    pub parent: u32
+    pub local: [f32; 16]
+}
+
+@repr(C)
+pub struct GltfFrame {
+    pub world: [f64; 16] = [0.0; 16]
+    pub node: u32 = 0
+    pub forward: u16 = 0
+    pub deep: u16 = 0
+}
+
+/// Produce world matrices and both orders in one pass. Finishing each
+/// branch in reverse postorder gives the forward preorder used to emit
+/// geometry and map openings. Only geometry emission limits depth to 128.
+/// 0 = malformed stream, 1 = complete. On a repeated node or invalid
+/// transform return 2 + prefix or 2 + count + prefix respectively. The
+/// inspector must first check the primitives in all preceding rows.
+@export("ad_gltf_scene")
+pub fn gltf_scene(nodes: [GltfNode], mut frames: [GltfFrame]) -> u32 {
+    let count = nodes.len()
+    if count > 10001 || count != frames.len() { return 0 }
+    let root = 0xffffffffu32
+    let current = root
+    let depth = 0u64
+    let tail = count
+    let seen = [false; 10000]
+    let identity = [
+        1.0f64, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+    for i in 0..count + 1 {
+        let parent = if i == count { root } else { nodes[i].parent }
+        while current != parent {
+            if current == root { return 0 }
+            tail -= 1
+            depth -= 1
+            frames[tail].forward = current.to_u16()
+            current = nodes[current.to_u64()].parent
+        }
+        if i == count { break }
+        let id = nodes[i].id.to_u64()
+        if id >= seen.len() { return 0 }
+        if seen[id] { return 2 + i.to_u32() }
+        seen[id] = true
+        let basis = if parent == root { identity } else { frames[parent.to_u64()].world }
+        if gltf_world(basis, nodes[i].local, mut frames[i].world) != 1 {
+            return 2 + count.to_u32() + i.to_u32()
+        }
+        frames[i].node = nodes[i].id
+        frames[i].deep = if depth > 128 { 1 } else { 0 }
+        current = i.to_u32()
+        depth += 1
+    }
+    1
+}

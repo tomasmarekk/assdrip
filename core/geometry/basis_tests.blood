@@ -1,0 +1,127 @@
+namespace ad_core
+
+priv fn basis_corner() -> SizeCorner {
+    SizeCorner { frame: [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0], uv: [0.0f32; 8] }
+}
+
+test "basis rejects input that cannot reach the tangent generator as finite f32" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [basis_corner(); 3]
+    points[1].x = 1.0e40
+    assert basis_triangles(points, faces, mut corners, 0) == 0
+    points[1].x = 1.0
+    corners[2].uv[0] = std.f32.INFINITY
+    assert basis_triangles(points, faces, mut corners, 1) == 0
+    corners[2].uv[0] = 0.0
+    corners[1].uv[1] = std.f32.NAN
+    assert basis_triangles(points, faces, mut corners, 0) == 0
+}
+
+test "basis triangle batches normalize in f32 and vote before normal fallback" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let flat = Triangle { a: 0, b: 2, c: 2, slot: 0 }
+    let corners = [basis_corner(); 6]
+    corners[0].frame[2] = -3.0
+    corners[1].frame[2] = 0.0
+    assert basis_triangles(points, [face], mut corners[..3], 1) == 4294967297
+    assert corners[0].frame[2] == -1.0 && corners[1].frame[2] == 1.0
+    assert basis_triangles(points, [face, flat], mut corners, 0) == 3
+    assert basis_triangles(points[..2], [face], mut corners[..3], 0) == 0
+    assert basis_triangles(points, [face], mut corners, 0) == 0
+}
+
+test "basis winding checks all ids before changing vertices or signed corner attributes" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 4 }; 2]
+    let corners = [basis_corner(); 6]
+    corners[1].frame[2] = -1.0
+    corners[1].uv[7] = 0.75
+    assert basis_winding(points, mut faces, mut corners, [0u32, 2], 0) == 0
+    assert basis_winding(points, mut faces, mut corners, [0u32, 0], 0) == 0
+    assert basis_winding(points, mut faces, mut corners, [1u32, 0], 0) == 0
+    assert basis_winding(points[..2], mut faces, mut corners, [0u32], 0) == 0
+    assert faces[0].b == 1 && corners[1].uv[7] == 0.75 && corners[0].frame[6] == 1.0
+    assert basis_winding(points, mut faces, mut corners, [0u32], 0) == 1
+    assert faces[0].b == 2 && faces[0].c == 1 && faces[0].slot == 4 && faces[1].b == 1
+    assert corners[2].uv[7] == 0.75 && corners[2].frame[2] == -1.0 && corners[2].frame[6] == 1.0
+    assert corners[0].frame[0].to_bits() == 2147483648u32
+    assert corners[0].frame[2] == -1.0 && corners[0].frame[6] == -1.0
+    assert basis_winding(points, mut faces, mut corners, [0u32][..0], 2) == 1
+    assert faces[1].b == 2 && corners[3].frame[2] == 1.0 && corners[3].frame[6] == 1.0
+}
+
+test "basis rotation distinguishes malformed input from a collapsed fitted or source frame" {
+    let original = [panel_zero(), head_axis(0), head_axis(1)]
+    let moved = [panel_zero(), head_axis(1), head_axis(2)]
+    let edge = [panel_zero(), panel_zero(), head_axis(1)]
+    let flat = [panel_zero(), head_axis(1), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let corners = [basis_corner(); 3]
+    let out = [0.0f32; 9]
+    assert basis_refresh(original, moved, faces, corners, corners, mut out) == 1
+    assert out[0] == 1.0 && out[1] == 0.0 && out[2] == 0.0
+    assert basis_refresh(flat, edge, faces, corners, corners, mut out) == 2
+    assert basis_refresh(edge, flat, faces, corners, corners, mut out) == 3
+    assert basis_refresh(edge, moved, faces, corners, corners, mut out) == 2
+    assert basis_refresh(original, moved[..2], faces, corners, corners, mut out) == 0
+    assert basis_refresh(original, moved, faces, corners[..2], corners, mut out) == 0
+    assert basis_refresh(original, moved, faces, corners, corners, mut out[..8]) == 0
+    corners[2].frame[2] = 0.0
+    assert basis_refresh(original, moved, faces, corners, corners, mut out) == 4
+}
+
+test "basis smooth respects explicit normals and leaves opposite faces separate" {
+    let faces = [tri(0,0,1), tri(2,1,3)]
+    let corners = [basis_corner(); 6]
+    corners[1].frame[2] = -1.0
+    corners[2].frame[2] = 0.0
+    corners[2].frame[1] = 1.0
+    let ids = [0u32,0,0, 1,0,0, 2,1,0, 4,1,0]
+    assert basis_smooth(4, 2, faces, ids[..11], mut corners) == 0
+    assert basis_smooth(4, 1, faces, ids, mut corners) == 0
+    assert basis_smooth(4, 2, faces, ids, mut corners) == 1
+    assert corners[0].frame[2] == 1.0 && corners[1].frame[2] == -1.0
+    assert corners[3].frame[2] == 1.0 && corners[3].frame[1] == 0.0
+    assert corners[2].frame[1] == corners[4].frame[2] && corners[2].frame[1] > 0.707
+}
+
+test "basis smooth combines a returning label only within its vertex and part" {
+    let faces = [tri(0,1,2); 4]
+    let corners = [basis_corner(); 12]
+    corners[6].frame[2] = 0.0
+    corners[6].frame[1] = 1.0
+    let ids = [0u32,0,0, 1,0,0, 3,1,0, 6,0,0, 9,0,3]
+    assert basis_smooth(3, 2, faces, ids, mut corners) == 1
+    assert corners[0].frame[1] == corners[6].frame[2] && corners[0].frame[1] > 0.707
+    for i in [1u64, 3, 9] { assert corners[i].frame[2] == 1.0 && corners[i].frame[1] == 0.0 }
+}
+
+test "basis smooth validates the complete assignment before changing normals" {
+    let faces = [tri(0,1,2); 3]
+    let corners = [basis_corner(); 9]
+    corners[3].frame[1] = 1.0
+    assert basis_smooth(3, 1, faces, [0,0,0, 3,0,0, 9,0,0], mut corners) == 0
+    assert basis_smooth(3, 1, faces, [0,0,0, 3,0,0, 3,0,0], mut corners) == 0
+    assert basis_smooth(3, 1, faces, [0,0,0, 3,0,1, 6,0,0], mut corners) == 0
+    assert basis_smooth(3, 1, faces, [0,0,0, 3,0,2], mut corners) == 0
+    assert basis_smooth(2, 1, faces, [0,0,0, 3,0,0, 8,0,0], mut corners) == 0
+    assert basis_smooth(3, 1, faces, [0,0,0], mut corners[..8]) == 0
+    assert basis_smooth(1_000_001, 1, faces, [0,0,0], mut corners) == 0
+    assert corners[0].frame[1] == 0.0 && corners[3].frame[1] == 1.0
+}
+
+test "FBX winding requires a strict majority separate from manual repairs" {
+    let points = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 4 }; 2]
+    let corners = [basis_corner(); 6]
+    corners[1].uv[0] = 0.75
+    let ids = [0u32]
+    assert basis_winding(points, mut faces, mut corners, ids[..0], 3) == 0
+    assert basis_winding(points, mut faces, mut corners, ids, 1) == 0
+    assert basis_winding(points, mut faces, mut corners, ids[..0], 1) == 1
+    assert faces[0].b == 1 && corners[1].uv[0] == 0.75
+    assert basis_winding(points, mut faces, mut corners, ids[..0], 2) == 1
+    assert faces[0].b == 2 && corners[2].uv[0] == 0.75 && corners[1].frame[2] == 1.0
+}

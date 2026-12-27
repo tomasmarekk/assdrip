@@ -29,6 +29,6 @@ foreach ($file in Get-ChildItem packaging, .github/scripts -File -Filter '*.ps1'
     [void][System.Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$null, [ref]$errors)
     if ($errors) { throw $errors }
 }
-python -m compileall -q apps/assdrip/src/studio crates/ad-project/src "$root/Content/Python"
+python -m compileall -q native/rust/apps/assdrip/src/studio native/rust/crates/ad-project/src "$root/Content/Python"
 if ($LASTEXITCODE) { throw 'Invalid Python source' }
 Write-Output "Validated AssDripEditor $($plugin.VersionName) source and packaging inputs"

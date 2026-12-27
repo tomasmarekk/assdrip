@@ -1,0 +1,114 @@
+namespace ad_core
+
+// Fixed screen coordinates are f32. Only the ray and its intersections
+// use the f64 metric coordinates of the editable mesh.
+@repr(C)
+pub struct PickView {
+    pub matrix: [f32; 16]
+    pub mid: [f32; 2]
+    pub size: [f32; 2]
+    pub cursor: [f32; 2]
+    pub plane: [f32; 4]
+    pub radius: f64
+    pub mode: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct PickHit {
+    pub bary: Position
+    pub vertex: u64 = 0
+    pub pixels: f64
+}
+
+priv fn unproject(
+    inverse: [f64; 16], view: PickView, x: f32, depth: f32,
+) -> Position {
+    let a = (2.0 * (x - view.mid[0]) / view.size[0]).to_f64()
+    let b = (-2.0 * (view.cursor[1] - view.mid[1]) / view.size[1]).to_f64()
+    let p = [0.0f64; 4]
+    for i in 0..4u64 {
+        p[i] = inverse[i] * a + inverse[i+4] * b +
+            inverse[i+8] * depth.to_f64() + inverse[i+12]
+    }
+    point3(p[0] / p[3], p[1] / p[3], p[2] / p[3])
+}
+
+priv fn in_section(point: Position, plane: [f32; 4]) -> bool {
+    if plane[0] != 0.0 { return plane[0] * point.x.to_f32() + plane[3] >= 0.0 }
+    if plane[1] != 0.0 { return plane[1] * point.y.to_f32() + plane[3] >= 0.0 }
+    if plane[2] != 0.0 { return plane[2] * point.z.to_f32() + plane[3] >= 0.0 }
+    true
+}
+
+/// Resolve the pointer with the original face order and strict depth
+/// comparison. The cloth slice may be one isolated part. Only visible
+/// body faces strictly more than one micrometre in front block a hit.
+/// An anchor query uses a single surface and returns barycentric weights.
+/// Zero rejects the request. Otherwise subtract one for the contact count.
+@export("ad_view_pick")
+pub fn view_pick(
+    view: PickView, cloth: [Position], faces: [Triangle], body: [Position],
+    blockers: [Triangle], hidden: [u8], displayed: [Position], mut hits: [BrushContact], mut result: PickHit,
+) -> u32 {
+    // Desktop pointers (0, 1) and explicit metric rays (2..5) resolve
+    // the same ordered triangles. Only a pointer has camera occluders.
+    // Explicit rays carry their input in hits[0]. Modes 2, 3, 4 and 5
+    // select filtered, nearest, reflected and anchored rays respectively.
+    if view.mode > 5 || hits.len() == 0 { return 0 }
+    let bary = [result.bary]
+    if view.mode >= 2 {
+        if body.len() != 0 || blockers.len() != 0 || hidden.len() != 0 || displayed.len() != 0 { return 0 }
+        let anchor = view.mode == 5
+        let query = if anchor { 1u32 } else { view.mode - 2 }
+        let count = brush_contact(cloth, faces, query, view.radius, [0.0; 4], mut hits,
+            mut bary[..layer_flag(anchor).to_u64()])
+        if count == 2 && anchor { result.bary = bary[0] }
+        return count
+    }
+    if hits.len() != 1 || !(view.size[0] > 0.0 && view.size[1] > 0.0) ||
+        !view.size[0].is_finite() || !view.size[1].is_finite() ||
+        !(view.radius >= 0.0 && view.radius.is_finite()) { return 0 }
+    let wide = [0.0f64; 16]
+    for i in 0..16u64 { wide[i] = view.matrix[i].to_f64() }
+    let .Some(inv) = inverse_pose(wide) else { return 0 }
+    let x = view.cursor[0]
+    let near = unproject(inv, view, x, 0.0)
+    let far = unproject(inv, view, x, 0.95)
+    let .Some(dir) = unit3(sub3(far, near)) else { return 0 }
+    hits[0] = BrushContact { face: 0, point: near, normal: dir, depth: 0.0 }
+    let count = brush_contact(cloth, faces, 1, std.f64.INFINITY, view.plane,
+        mut hits, mut bary[..view.mode.to_u64()])
+    if count != 2 { return count }
+    if view.mode == 1 {
+        result.bary = bary[0]
+        return 2
+    }
+    let h = hits[0]
+    for i in 0..blockers.len() {
+        if i < hidden.len() && hidden[i] != 0 { continue }
+        let .Some(t) = load_triangle(body, blockers, i) else { return 0 }
+        let .Some(hit) = brush_intersection(t, i, near, dir, h.depth - 1e-6) else { continue }
+        if in_section(hit.point, view.plane) { return 1 }
+    }
+    // A drag picks the unchanged source, but the nearest corner belongs
+    // to the displayed frame. Keep face order for equal distances.
+    let p = h.point
+    let face = faces[h.face]
+    let rank = std.u64.MAX
+    for id in [face.a, face.b, face.c] {
+        let i = id.to_u64()
+        if i >= displayed.len() { return 0 }
+        let d = signed_rank(brush_squared(displayed[i], p))
+        if i == face.a.to_u64() || d < rank {
+            rank = d
+            result.vertex = i
+        }
+    }
+    let clip = handle_clip(view.matrix, [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()])
+    let depth = clip[2] / clip[3]
+    let a = unproject(inv, view, x, depth)
+    let b = unproject(inv, view, x + 1.0, depth)
+    let pixel_size = brush_squared(a, b).sqrt()
+    result.pixels = if pixel_size > 0.0 { (view.radius / pixel_size).clamp(2.0, 2000.0) } else { 2000.0 }
+    2
+}

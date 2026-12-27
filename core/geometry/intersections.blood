@@ -1,0 +1,301 @@
+namespace ad_core
+
+// Shared by the tree walks and the triangle tests. Distances are in metres.
+priv const TOUCH: f64 = 1e-8
+
+@repr(C)
+@derive(Copy)
+pub struct SelfHit {
+    pub first: u32
+    pub second: u32
+    pub coplanar: u32
+}
+
+priv fn unit3(p: Position) -> Option<Position> {
+    let len = dot3(p, p).sqrt()
+    if !(len > 0.0) || !len.is_finite() { return .None }
+    .Some(scale3(p, 1.0 / len))
+}
+
+priv fn along(v: Position, origin: Position, axis: Position) -> f64 {
+    dot3(sub3(v, origin), axis)
+}
+
+// Intersect a triangle with a plane only if vertices lie strictly beyond
+// the tolerance on both sides. Project its clipped ends onto the common line.
+priv fn plane_segment(t: [Position; 3], d: [f64; 3], line: Position) -> Option<(f64, f64)> {
+    let first = 0.0f64
+    let seen = false
+    for i in 0..3u64 {
+        let j = (i + 1) % 3
+        if (d[i] < 0.0) == (d[j] < 0.0) { continue }
+        let s = d[i] / (d[i] - d[j])
+        let v = dot3(add3(scale3(t[i], 1.0 - s), scale3(t[j], s)), line)
+        if seen { return .Some((first.min(v), first.max(v))) }
+        first = v
+        seen = true
+    }
+    .None
+}
+
+priv fn signed_offsets(t: [Position; 3], origin: Position, normal: Position) -> [f64; 3] {
+    [along(t[0], origin, normal), along(t[1], origin, normal), along(t[2], origin, normal)]
+}
+
+priv fn straddles(d: [f64; 3]) -> bool {
+    (d[0] < -TOUCH || d[1] < -TOUCH || d[2] < -TOUCH) &&
+        (d[0] > TOUCH || d[1] > TOUCH || d[2] > TOUCH)
+}
+
+priv fn lies_on_plane(d: [f64; 3]) -> bool {
+    d[0].abs() <= TOUCH && d[1].abs() <= TOUCH && d[2].abs() <= TOUCH
+}
+
+// A pair is either transverse (1), coplanar (2), or separated (0).
+// Only triangles straddling both planes need a line of intersection.
+priv fn classify(a: [Position; 3], b: [Position; 3], na: Position, nb: Position) -> u32 {
+    let da = signed_offsets(a, b[0], nb)
+    if !straddles(da) {
+        if lies_on_plane(da) && lies_on_plane(signed_offsets(b, a[0], na)) && flat_overlap(a, b, na) {
+            return 2
+        }
+        return 0
+    }
+    if overlapping_cut(a,b,na,nb,da) { 1 } else { 0 }
+}
+
+priv fn overlapping_cut(
+    a: [Position; 3], b: [Position; 3], na: Position, nb: Position, da: [f64; 3],
+) -> bool {
+    let db = signed_offsets(b, a[0], na)
+    if !straddles(db) { return false }
+    let .Some(line) = unit3(cross3(na, nb)) else { return false }
+    let .Some(x) = plane_segment(a, da, line) else { return false }
+    let .Some(y) = plane_segment(b, db, line) else { return false }
+    x.1.min(y.1) - x.0.max(y.0) > TOUCH
+}
+
+// Local edits only ask for transverse cuts. A degenerate candidate or
+// two coincident patches cannot contribute a transverse intersection.
+priv fn transverse(a: [Position; 3], b: [Position; 3]) -> bool {
+    let .Some(nb) = unit3(face_cross(b[0],b[1],b[2])) else { return false }
+    let da = signed_offsets(a,b[0],nb)
+    if !straddles(da) { return false }
+    let .Some(na) = unit3(face_cross(a[0],a[1],a[2])) else { return false }
+    overlapping_cut(a,b,na,nb,da)
+}
+
+priv fn projection_interval(tri: [Position; 3], origin: Position, axis: Position) -> (f64, f64) {
+    let x = along(tri[0], origin, axis)
+    let y = along(tri[1], origin, axis)
+    let z = along(tri[2], origin, axis)
+    (x.min(y).min(z), x.max(y).max(z))
+}
+
+// Apply all six separating axes in the plane. Shared vertices and touching
+// edges are harmless, but an adjacent triangle folded onto another is not.
+priv fn flat_overlap(a: [Position; 3], b: [Position; 3], na: Position) -> bool {
+    for t in [a, b] {
+        for i in 0..3u64 {
+            let edge = sub3(t[(i + 1) % 3], t[i])
+            let .Some(axis) = unit3(cross3(na, edge)) else { continue }
+            let x = projection_interval(a, t[i], axis)
+            let y = projection_interval(b, t[i], axis)
+            if x.1.min(y.1) - x.0.max(y.0) <= TOUCH { return false }
+        }
+    }
+    true
+}
+
+// DVec3 chooses the right component on a tie, including +0.0 versus -0.0.
+@inline(always)
+priv fn low3(a: Position, b: Position) -> Position {
+    point3(
+        if a.x < b.x { a.x } else { b.x },
+        if a.y < b.y { a.y } else { b.y },
+        if a.z < b.z { a.z } else { b.z },
+    )
+}
+
+@inline(always)
+priv fn high3(a: Position, b: Position) -> Position {
+    point3(
+        if a.x > b.x { a.x } else { b.x },
+        if a.y > b.y { a.y } else { b.y },
+        if a.z > b.z { a.z } else { b.z },
+    )
+}
+
+// Keep box arithmetic inside the traversal loop. On Windows x64, passing
+// a triangle and its bounds out of line copies both onto the stack.
+@inline(always)
+priv fn bounds3(t: [Position; 3]) -> (Position, Position) {
+    (low3(low3(t[0], t[1]), t[2]), high3(high3(t[0], t[1]), t[2]))
+}
+
+@inline(always)
+priv fn bounds_gap_sq(a: (Position, Position), b: (Position, Position)) -> f64 {
+    let sep = high3(sub3(a.0, b.1), sub3(b.0, a.1))
+    let gap = high3(sep, point3(0.0, 0.0, 0.0))
+    dot3(gap, gap)
+}
+
+priv fn load_triangle(points: [Position], faces: [Triangle], i: u64) -> Option<[Position; 3]> {
+    if i >= faces.len() { return .None }
+    let f = faces[i]
+    let a = f.a.to_u64()
+    let b = f.b.to_u64()
+    let c = f.c.to_u64()
+    if a >= points.len() || b >= points.len() || c >= points.len() { return .None }
+    .Some([points[a], points[b], points[c]])
+}
+
+priv struct PreparedFace {
+    priv points: [Position; 3]
+    priv bounds: (Position, Position)
+    priv normal: Position
+}
+
+priv fn blank_face() -> PreparedFace {
+    let z = point3(0.0, 0.0, 0.0)
+    PreparedFace { points: [z, z, z], bounds: (z, z), normal: z }
+}
+
+priv fn valid_leaf(start: u64, end: u64, len: u64) -> bool {
+    start < end && end <= len && end - start <= 8
+}
+
+// Only traversal state must survive the callback to the host. Both the
+// partition and the visitors share the bounded, cancellable range walk.
+@repr(C)
+pub struct SelfWalk {
+    pub state: PairTraversal
+    pub stack: [NodePair; 128]
+}
+
+/// For a parallel walk, collect the subtree roots in encounter order
+/// before starting any worker. A worker or serial visitor must yield a
+/// nonempty hit page before it can encounter a later failure.
+@export("ad_self_intersections")
+pub fn collect_intersections(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    workers: u64, budget: u64, mut walk: SelfWalk, mut jobs: [NodePair],
+    mut hits: [SelfHit], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    if workers != 0 {
+        return intersection_range(points, faces, flags, order, nodes, workers, budget,
+            mut walk.state, mut walk.stack, mut jobs, mut hits) { _ => stopped(stop) }
+    }
+    if jobs.len() != 0 { return 0 }
+    let pairs = [NodePair { garment: 0, body: 0 }; 32]
+    intersection_range(points, faces, flags, order, nodes, 0, budget,
+        mut walk.state, mut walk.stack, mut pairs, mut hits) { _ => stopped(stop) }
+}
+
+priv fn intersection_range(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    workers: u64, budget: u64, mut scan: PairTraversal, mut stack: [NodePair], mut pairs: [NodePair],
+    mut hits: [SelfHit], cancelled: u64 -> bool,
+) -> u64 {
+    if scan.pending == 0 || pairs.len() == 0 { return 0 }
+    let cut = 0u64
+    if workers != 0 {
+        if workers < 2 || workers > 8 || faces.len() == 0 || budget != 0 || hits.len() != 0 { return 0 }
+        // A median tree reaches this cut after at most seven levels.
+        // Each unordered pair of its 128 subtrees occurs at most once.
+        cut = (faces.len() - 1) / (16 * workers) + 1
+    }
+    let used = 0u64
+    while scan.pending != 0 && used < pairs.len() {
+        if cancelled(if cut > 0 { used } else { scan.tested }) { return 1 }
+        let start = scan.tested
+        let end = std.num.min(used + 32, pairs.len())
+        let count = self_intersections(points, faces, flags, order, nodes,
+            cut, budget, mut scan, mut stack, mut pairs[used..end], mut hits)
+        if count == 0 || scan.tested < start || scan.tested - start > 32 * 8 * 8 { return 0 }
+        if cut > 0 {
+            // Fill the lent tail directly. The host can grow its allocation
+            // without repeating a split or moving a page of roots.
+            used += count - 1
+        } else if count > 1 || scan.tested > budget { return count + 1 }
+    }
+    used + 2
+}
+
+/// Consume at most 512 nodes and 32 ordered leaf pairs before checking
+/// cancellation. A positive cut returns subtrees for parallel work. At
+/// the leaves, classify them in place and return hits in traversal order.
+/// Return one plus the count, or zero on rejection. Include the first
+/// candidate beyond the budget in tested but never classify it.
+pub fn self_intersections(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cut: u64, budget: u64, mut scan: PairTraversal, mut stack: [NodePair], mut pairs: [NodePair],
+    mut hits: [SelfHit],
+) -> u64 {
+    if faces.len() > 0xffffffff || (flags.len() != 0 && flags.len() != faces.len()) ||
+        scan.tested > budget || budget > 0xffffffff { return 0 }
+    let count = pair_ranges(nodes, cut, mut scan, mut stack, mut pairs)
+    if count <= 1 || cut > 0 { return count }
+    classify_leaves(points, faces, order, nodes, pairs[..count - 1], budget, mut scan, mut hits)
+}
+
+// Every pair was checked against nodes by pair_ranges. Read the spans
+// directly, without copying 32 records across the native boundary.
+priv fn classify_leaves(
+    points: [Position], faces: [Triangle], order: [u64], nodes: [BvhNode],
+    pairs: [NodePair], budget: u64, mut scan: PairTraversal, mut hits: [SelfHit],
+) -> u64 {
+    let written: u64 = 0
+    // Each right-hand triangle participates in up to eight comparisons.
+    // Cache one leaf on the stack, including its box and unit normal.
+    let leaf = [
+        blank_face(), blank_face(), blank_face(), blank_face(),
+        blank_face(), blank_face(), blank_face(), blank_face(),
+    ]
+    let cached_start: u64 = 0
+    let cached_end: u64 = 0
+    for pair in pairs {
+        let a_start = nodes[pair.garment].start
+        let a_end = nodes[pair.garment].end
+        let b_start = nodes[pair.body].start
+        let b_end = nodes[pair.body].end
+        if !valid_leaf(a_start, a_end, order.len()) ||
+            !valid_leaf(b_start, b_end, order.len()) {
+            return 0
+        }
+        let same = a_start == b_start && a_end == b_end
+        if b_start != cached_start || b_end != cached_end {
+            for k in b_start..b_end {
+                let .Some(tri) = load_triangle(points, faces, order[k]) else { return 0 }
+                let .Some(n) = unit3(face_cross(tri[0], tri[1], tri[2])) else { return 0 }
+                leaf[k - b_start] = PreparedFace { points: tri, bounds: bounds3(tri), normal: n }
+            }
+            cached_start = b_start
+            cached_end = b_end
+        }
+        for left in a_start..a_end {
+            let i = order[left]
+            let .Some(a) = load_triangle(points, faces, i) else { return 0 }
+            let bounds = bounds3(a)
+            let .Some(na) = unit3(face_cross(a[0], a[1], a[2])) else { return 0 }
+            for right in b_start..b_end {
+                let j = order[right]
+                if same && i >= j { continue }
+                let k = right - b_start
+                if bounds_gap_sq(bounds, leaf[k].bounds) > TOUCH * TOUCH { continue }
+                scan.tested += 1
+                if scan.tested > budget { return written + 1 }
+                let kind = classify(a, leaf[k].points, na, leaf[k].normal)
+                if kind == 0 { continue }
+                if written >= hits.len() { return 0 }
+                hits[written] = SelfHit {
+                    first: if i < j { i.to_u32() } else { j.to_u32() }
+                    second: if i < j { j.to_u32() } else { i.to_u32() }
+                    coplanar: kind - 1
+                }
+                written += 1
+            }
+        }
+    }
+    written + 1
+}

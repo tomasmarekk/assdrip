@@ -1,0 +1,620 @@
+namespace ad_core
+
+priv fn studio_dab(face: u64) -> StrokeDab {
+    StrokeDab { face, bary: point3(1.0, 0.0, 0.0) }
+}
+
+priv fn studio_path(reach: u32) -> StrokePath {
+    StrokePath { radius: 0.0625, gain: 0.8, reach, weld: 0, delta: point3(0.0, 0.0, 0.0), command: 17 }
+}
+
+priv fn studio_request() -> StrokeInput {
+    StrokeInput {
+        delta: point3(0.5, 0.0, 0.0), radius: 250.0, amount: 0.1, weight: 1.0,
+        bone: 1, bones: 2, hits: 1, through: 0, island: 0,
+    }
+}
+
+test "studio brush chooses welded sculpt, ordinary paint and exact displacement" {
+    let a = studio_request()
+    let path = studio_path(0)
+    assert stroke_plan("move", a, mut path) == 13 && path.radius == 0.25 && path.weld == 1
+    assert stroke_plan("inflate", a, mut path) == 14 && path.gain == 0.0001
+    assert stroke_plan("deflate", a, mut path) == 14 && path.gain == -0.0001
+    assert stroke_plan("smooth", a, mut path) == 15 && path.weld == 1
+    assert stroke_plan("relax", a, mut path) == 16 && path.gain == 1.0
+    assert stroke_plan("freeze", a, mut path) == 7 && path.weld == 1
+    assert stroke_plan("thaw", a, mut path) == 8 && path.weld == 1
+    assert stroke_plan("target", a, mut path) == 9 && path.weld == 0
+    assert stroke_plan("add", a, mut path) == 10 && path.weld == 0
+    assert stroke_plan("subtract", a, mut path) == 11 && path.weld == 0
+    assert stroke_plan("blend", a, mut path) == 12 && path.weld == 0
+    a.bone = 2
+    assert stroke_plan("target", a, mut path) == 4
+    assert stroke_plan("rigid", a, mut path) == 1
+    a.island = 1
+    assert stroke_plan("rigid", a, mut path) == 6 && path.reach == STROKE_ISLAND
+    a.through = 1
+    assert stroke_plan("rigid", a, mut path) == 1
+    a.island = 0
+    a.hits = 0
+    assert stroke_plan("rigidFrozen", a, mut path) == 1
+    a.through = 0
+    assert stroke_plan("rigidFrozen", a, mut path) == 5
+    assert stroke_plan("thaw", a, mut path) == 1
+}
+
+test "studio brush preserves size and anchor error precedence" {
+    let a = studio_request()
+    let path = studio_path(0)
+    assert stroke_plan("pair", a, mut path) == 2
+    assert stroke_plan("pin", a, mut path) == 17 && path.gain == 0.0
+    assert stroke_plan("loosen", a, mut path) == 17 && path.gain == 1.0
+    assert stroke_plan("fixHem", a, mut path) == 17 && path.reach == STROKE_HEM && path.gain == 0.0
+    assert stroke_plan("cord", a, mut path) == 17 && path.reach == STROKE_CORD
+    a.hits = 2
+    a.through = 1
+    assert stroke_plan("fixPair", a, mut path) == 17 && path.reach == STROKE_PAIR && path.gain == 0.0
+    assert stroke_plan("hem", a, mut path) == 2
+    a.bones = 0
+    assert stroke_plan("pair", a, mut path) == 2
+    a.hits = 1024
+    assert stroke_plan("move", a, mut path) == 13 && path.reach == STROKE_THROUGH
+    assert stroke_plan("unknown-long-brush", a, mut path) == 3
+    a.hits = 1025
+    assert stroke_plan("unknown-long-brush", a, mut path) == 1
+    a.hits = 1
+    a.radius = std.f64.NAN
+    assert stroke_plan("move", a, mut path) == 1
+    a.radius = 1.0
+    a.delta.z = 0.00001
+    assert stroke_plan("move", a, mut path) == 1
+    a.delta = panel_zero()
+    a.weight = std.f64.INFINITY
+    assert stroke_plan("freeze", a, mut path) == 1
+}
+
+test "studio brush combines repeated stamps and reaches disconnected vertices only through cloth" {
+    let mask = [0u8; 1]
+    let points = [panel_zero(), point3(0.03125, 0.0, 0.0), point3(0.0, 0.0625, 0.0), panel_zero()]
+    let faces = [tri(0, 1, 2), tri(1, 2, 0)]
+    let rows = [0u64, 2, 4, 6, 6]
+    let links = [1u64, 2, 0, 2, 0, 1]
+    let dabs = [studio_dab(0), studio_dab(1), studio_dab(0)]
+    let out = [0.0f64; 4]
+    let path = studio_path(STROKE_SURFACE)
+    assert stroke_samples(points, faces, [], rows, links, dabs[..1], path, mut mask[..0], [], mut out) == 1
+    assert out[..].eq([1.0, 0.5, -1.0, -1.0])
+    assert stroke_samples(points, faces, [], rows, links, dabs, path, mut mask[..0], [], mut out) == 1
+    assert out[..].eq([1.0, 1.0, -1.0, -1.0])
+    path.reach = STROKE_THROUGH
+    assert stroke_samples(points, faces, [], rows, links, dabs[..1], path, mut mask[..0], [], mut out) == 1
+    assert out[..].eq([1.0, 0.5, -1.0, 1.0])
+    path.weld = 1
+    let leaders = [0u64, 1, 2, 0]
+    assert stroke_samples(points, faces, leaders, rows, links, dabs[..1], path, mut mask[..0], [], mut out) == 1
+    assert out[..].eq([1.0, 0.5, -1.0, -1.0])
+    path.reach = STROKE_ISLAND
+    assert stroke_samples(points, [tri(3, 1, 2)], leaders, rows, links, dabs[..1], path, mut mask[..0], [], mut out) == 1
+    assert out[..].eq([1.0, 1.0, 1.0, -1.0])
+    assert stroke_samples(points, faces, leaders, rows, links, dabs, path, mut mask[..0], [], mut out) == 0
+}
+
+test "through strokes omit adjacency only when neither sampling nor editing uses it" {
+    let request = studio_request()
+    request.through = 1
+    let path = studio_path(STROKE_SURFACE)
+    let points = [panel_zero(), point3(0.125, 0.0, 0.0), point3(0.0, 0.25, 0.0), panel_zero()]
+    let faces = [tri(0, 1, 2), tri(2, 1, 3)]
+    let dabs = [studio_dab(0)]
+    let out = [0.0f64; 4]
+    let mask = [0u8; 1]
+    for tool in ["target", "add", "subtract", "pin", "loosen"] {
+        assert stroke_plan(tool, request, mut path) >= 5 && path.edges == 0
+        assert stroke_samples(points, faces, [], [], [], dabs, path, mut mask[..0], [], mut out) == 1
+        assert out == [1.0, 0.5, -1.0, 1.0]
+    }
+    let leaders = [0u64, 1, 2, 3]
+    for tool in ["freeze", "thaw", "move", "deflate", "inflate"] {
+        assert stroke_plan(tool, request, mut path) >= 5 && path.edges == 0
+        assert stroke_samples(points, faces, leaders, [], [], dabs, path, mut mask[..0], [], mut out) == 1
+        assert out == [1.0, 0.5, -1.0, 1.0]
+    }
+    faces[1].c = 4
+    assert stroke_samples(points, faces, leaders, [], [], dabs, path, mut mask[..0], [], mut out) == 0
+    faces[1].c = 3
+    for tool in ["smooth", "relax", "blend", "cord"] {
+        assert stroke_plan(tool, request, mut path) >= 5 && path.edges == 1
+        path.edges = 0
+        let roots = if path.weld == 0 { leaders[..0] } else { leaders[..] }
+        assert stroke_samples(points, faces, roots, [], [], dabs, path, mut mask[..0], [], mut out) == 0
+    }
+    request.through = 0
+    assert stroke_plan("target", request, mut path) == 9 && path.edges == 1
+    request.island = 1
+    assert stroke_plan("move", request, mut path) == 13 && path.edges == 1
+}
+
+test "studio brush checks each hit before taking the next one" {
+    let mask = [0u8; 1]
+    let points = test_points()
+    let faces = [tri(0, 1, 2)]
+    let rows = [0u64; 6]
+    let path = studio_path(STROKE_SURFACE)
+    let out = [0.0f64; 5]
+    let missing = studio_dab(1)
+    let bad = StrokeDab { face: 0, bary: point3(0.7, 0.4, 0.0) }
+    assert stroke_samples(points, faces, [], rows, [], [bad, missing], path, mut mask[..0], [], mut out) == 3
+    assert stroke_samples(points, faces, [], rows, [], [missing, bad], path, mut mask[..0], [], mut out) == 2
+    let accepted = StrokeDab { face: 0, bary: point3(-0.000001, 1.000001, 0.0) }
+    assert stroke_samples(points, faces, [], rows, [], [accepted], path, mut mask[..0], [], mut out) == 1
+    assert stroke_samples(points, faces, [], rows, [], [accepted, bad], path, mut mask[..0], [], mut out) == 3
+    assert stroke_samples(points, faces, [], rows, [], [accepted], path, mut mask[..0], [], mut out[..4]) == 0
+    points[2].x = std.f64.INFINITY
+    assert stroke_samples(points, faces, [], rows, [], [accepted], path, mut mask[..0], [], mut out) == 0
+}
+
+test "studio brush requires two independent movable straps and retains the pinned zeroes" {
+    let mask = [0u8; 1]
+    let points = [point3(0.0, 0.12, 0.0), point3(0.01, 0.12, 0.0), panel_zero(),
+        point3(0.4, 0.12, 0.0), point3(0.41, 0.12, 0.0), point3(0.4, 0.0, 0.0)]
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let rows = [0u64, 2, 4, 6, 8, 10, 12]
+    let links = [1u64, 2, 0, 2, 0, 1, 4, 5, 3, 5, 3, 4]
+    let pair = [studio_dab(0), studio_dab(1)]
+    let path = studio_path(STROKE_PAIR)
+    let out = [0.0f64; 6]
+    let frozen = [0u8; 6]
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask[..0], frozen, mut out) == 1
+    assert out[..].eq([0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    frozen[5] = 1
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask[..0], frozen, mut out) == 6
+    pair[1] = studio_dab(0)
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask[..0], frozen, mut out) == 7
+    path.reach = STROKE_CORD
+    assert stroke_samples(points, [tri(0, 3, 2)], [], rows, links, pair[..1], path, mut mask[..0], frozen, mut out) == 4
+    let tip = StrokeDab { face: 0, bary: point3(0.0, 0.0, 1.0) }
+    assert stroke_samples(points, faces, [], rows, links, [tip], path, mut mask[..0], frozen, mut out) == 5
+}
+
+test "studio brush disallows reversed or collapsed edits only above the original area threshold" {
+    let before = [panel_zero(), head_axis(0), head_axis(1)]
+    let after = [panel_zero(), head_axis(1), head_axis(0)]
+    assert stroke_winding(before, after, [tri(0, 1, 2)]) == 2
+    after[2] = head_axis(1)
+    assert stroke_winding(before, after, [tri(0, 1, 2)]) == 2
+    before[1].x = 0.9e-14
+    assert stroke_winding(before, after, [tri(0, 1, 2)]) == 1
+    assert stroke_winding(before, after[..2], [tri(0, 1, 2)]) == 0
+    assert stroke_winding(before, after, [tri(0, 1, 3)]) == 0
+}
+
+test "studio brush updates a private movement map only after a complete pair" {
+    let points = [point3(0.0, 0.12, 0.0), point3(0.01, 0.12, 0.0), panel_zero(),
+        point3(0.4, 0.12, 0.0), point3(0.41, 0.12, 0.0), point3(0.4, 0.0, 0.0)]
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let rows = [0u64, 2, 4, 6, 8, 10, 12]
+    let links = [1u64, 2, 0, 2, 0, 1, 4, 5, 3, 5, 3, 4]
+    let pair = [studio_dab(0), studio_dab(1)]
+    let path = studio_path(STROKE_PAIR)
+    let out = [0.0f64; 6]
+    let frozen = [0u8; 6]
+    let mask = [41u8; 6]
+    frozen[5] = 1
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask, frozen, mut out) == 6
+    assert mask[..].eq([41u8; 6])
+    frozen[5] = 0
+    frozen[1] = 1
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask, frozen, mut out) == 13
+    assert mask[..].eq([0, 41, 204, 0, 0, 204])
+    path.gain = 0.0
+    assert stroke_samples(points, faces, [], rows, links, pair, path, mut mask, frozen, mut out) == 10
+    assert mask[..].eq([0, 41, 0, 0, 0, 0])
+    path.reach = STROKE_SURFACE
+    path.gain = 0.5
+    assert stroke_samples(points, faces, [], rows, links, pair[..1], path, mut mask, frozen, mut out) == 9
+    assert mask[..].eq([128, 41, 0, 0, 0, 0])
+}
+
+test "studio brush resolves ordered source IDs before seam welding and keeps the final slot" {
+    let faces = [tri(0, 1, 2), tri(1, 2, 0), tri(3, 1, 2), tri(0, 1, 2), tri(4096, 1, 2)]
+    faces[2].slot = 4
+    faces[3].slot = 9
+    let hits = [
+        StrokeHit { vertices: [0, 1, 2], bary: point3(0.7, 0.4, 0.0) },
+        StrokeHit { vertices: [0, 2, 1], bary: point3(1.0, 0.0, 0.0) },
+        StrokeHit { vertices: [0, 1, 2], bary: point3(0.5, 0.5, 0.0) },
+        StrokeHit { vertices: [3, 1, 2], bary: panel_zero() },
+        StrokeHit { vertices: [4096, 1, 2], bary: panel_zero() },
+    ]
+    let dabs = stroke_dabs(faces, hits)
+    assert dabs.len() == hits.len()
+    assert faces[dabs[0].face].slot == 9
+    assert dabs[0].face == 3 && dabs[1].face == faces.len() && dabs[2].face == 3
+    assert dabs[3].face == 2 && dabs[4].face == 4
+    for i in 0..hits.len() { assert dabs[i].bary == hits[i].bary }
+}
+
+test "studio brush resolves 1024 repeated hits with distinct barycentrics and missing triples" {
+    let faces = Vec.with_capacity<Triangle>(4097)
+    for i in 0u32..4097 {
+        faces.push(tri(0, i % 1031 + 1, i % 1031 + 2))
+    }
+    let hits = Vec.with_capacity<StrokeHit>(1024)
+    for i in 0u64..1024 {
+        let f = faces[(i * 13) % 521]
+        let t = i.to_f64() / 1024.0
+        let ids = if i % 7 == 0 { [0u32, 2, 1] } else { [f.a, f.b, f.c] }
+        hits.push(StrokeHit { vertices: ids, bary: point3(t, -0.0, 1.0 - t) })
+    }
+    let dabs = stroke_dabs(faces, hits)
+    assert dabs.len() == hits.len()
+    for i in 0..hits.len() {
+        let expected = if i % 7 == 0 { faces.len() } else { (i * 13) % 521 + 3 * 1031 }
+        assert dabs[i].face == expected
+        assert dabs[i].bary == hits[i].bary && dabs[i].bary.y.to_bits() == hits[i].bary.y.to_bits()
+    }
+}
+
+test "studio brush retains collapsed edges and rejects nonlocal seam indices" {
+    let faces = [tri(3, 0, 1)]
+    let leaders = [0u64, 1, 2, 0]
+    let rows = [0u64; 5]
+    let links = [0u64; 6]
+    assert brush_edges(faces, leaders, mut rows, mut links) == 4
+    assert rows == [0u64, 2, 3, 3, 3]
+    assert links[..3].eq([0, 1, 0])
+    assert brush_edges(faces, leaders[..3], mut rows, mut links) == 0
+    leaders[3] = 0x100000000
+    assert brush_edges(faces, leaders, mut rows, mut links) == 0
+    assert brush_edges([tri(0, 4, 1)], leaders, mut rows, mut links) == 0
+}
+
+test "dense Studio stroke moves a welded seam once and protects both copies" {
+    let points = [panel_zero(), point3(0.03125, 0.0, 0.0), point3(0.0, 0.0625, 0.0), panel_zero()]
+    let faces = [tri(3, 1, 2)]
+    let leaders = [0u64, 1, 2, 0]
+    let rows = [0u64, 2, 4, 6, 6]
+    let links = [1u64, 2, 0, 2, 0, 1]
+    let hits = [StrokeHit { vertices: [3, 1, 2], bary: point3(1.0, 0.0, 0.0) }]
+    let path = studio_path(0)
+    let request = studio_request()
+    request.island = 1
+    let mask = [0u8; 1]
+    let flags = [0u8; 4]
+    let weights = [0.0f64; 4]
+    let out = [point3(-9.0, 2.0, 0.0); 4]
+    assert stroke_plan("move", request, mut path) == 13
+    let note = [0u8; 96]
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags, mut weights, mut out, mut note) == 1
+    assert out[0] == request.delta && out[3] == out[0]
+    assert out[1].x == 0.53125 && out[2].x == 0.5
+    flags[3] = 1
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags, mut weights, mut out, mut note) == 1
+    assert out[0] == points[0] && out[3] == points[3] && out[1].x == 0.53125
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags, mut weights, mut out[..3], mut note) == 0
+    assert stroke_plan("freeze", request, mut path) == 7
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags[..0], mut weights, mut out[..0], mut note) == 1
+    assert weights == [1.0f64; 4]
+    let pins = [1u8; 4]
+    points[3].x = std.f64.from_bits(0x8000000000000000)
+    assert stroke_plan("relax", request, mut path) == 16
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut pins, mut weights, mut out, mut note) == 1
+    assert out == points && out[3].x.to_bits() == 0x8000000000000000
+    assert path.verdict == STROKE_BORDER
+    assert stroke_plan("freeze", request, mut path) == 7
+    leaders[1] = 3
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags[..0], mut weights, mut out[..0], mut note) == 0
+    leaders[1] = 0
+    leaders[3] = 1
+    assert stroke_apply(points, faces, leaders, hits, rows, links, mut path,
+        mut mask[..0], mut flags[..0], mut weights, mut out[..0], mut note) == 0
+}
+
+test "Studio preserves an empty hit ahead of missing weights and unchanged movement" {
+    let points = [panel_zero(), point3(0.125, 0.0, 0.0), point3(0.0, 0.125, 0.0)]
+    let faces = [tri(0, 1, 2)]
+    let hit = [StrokeHit { vertices: [0, 1, 2], bary: point3(0.5, 0.5, 0.0) }]
+    let request = studio_request()
+    request.radius = 1.0
+    request.through = 1
+    request.bones = 0
+    let path = studio_path(0)
+    let movement = [0u8; 3]
+    let frozen = [0u8; 3]
+    let weights = [0.0f64; 3]
+    let out = [panel_zero(); 3]
+    assert stroke_plan("pin", request, mut path) == 17
+    let note = [0u8; 96]
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 8
+    assert path.verdict == STROKE_EMPTY
+    hit[0].bary = point3(1.0, 0.0, 0.0)
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 8
+    assert path.verdict == STROKE_UNWEIGHTED
+    request.bones = 1
+    assert stroke_plan("pin", request, mut path) == 17
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 8
+    assert path.verdict == STROKE_UNCHANGED
+    assert stroke_plan("loosen", request, mut path) == 17
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 9
+    assert path.verdict == STROKE_ACCEPT && movement[0] == 255
+    assert stroke_plan("pin", request, mut path) == 17
+    movement[1] = 128
+    frozen[1] = 1
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 9
+    assert path.verdict == STROKE_ACCEPT && movement == [0, 128, 0]
+    movement[0] = 255
+    movement[1] = 0
+    frozen[1] = 0
+    assert stroke_apply(points, faces, [], hit, [], [], mut path,
+        mut movement, mut frozen, mut weights, mut out[..0], mut note) == 9
+    assert path.verdict == STROKE_CLEARED && movement == [0, 0, 0]
+    assert stroke_plan("move", request, mut path) == 13
+    let parents = [0u64, 1, 2]
+    assert stroke_apply(points, faces, parents, hit, [], [], mut path,
+        mut movement[..0], mut frozen, mut weights, mut out, mut note) == 1
+    assert path.verdict == STROKE_INVERTED && out[0].x == 0.5
+    frozen[0] = 1
+    assert stroke_apply(points, faces, parents, hit, [], [], mut path,
+        mut movement[..0], mut frozen, mut weights, mut out, mut note) == 1
+    assert path.verdict == STROKE_STILL && out == points
+    hit[0].bary.x = 2.0
+    assert stroke_apply(points, faces, parents, hit, [], [], mut path,
+        mut movement[..0], mut frozen, mut weights, mut out, mut note) == 3
+    assert path.verdict == 0
+}
+
+test "an outdated brush cannot open a transaction even with malformed settings" {
+    let a = studio_request()
+    let path = studio_path(0)
+    a.requested = 0xffffffffffffffff
+    a.radius = std.f64.NAN
+    assert stroke_plan("unknown", a, mut path) == 18
+    a.current = a.requested
+    a.preview = 1
+    assert stroke_plan("move", a, mut path) == 18
+    a.preview = 0
+    a.animated = 1
+    assert stroke_plan("invalid", a, mut path) == 18
+    a.animated = 0
+    assert stroke_plan("move", a, mut path) == 1
+}
+
+test "release checks displacement and winding before requesting a pose or touching history" {
+    let z = panel_zero()
+    let x = head_axis(0)
+    let y = head_axis(1)
+    let points = [z,x,y]
+    let moved = [z,x,scale3(y,0.5)]
+    let faces = [tri(0,1,2)]
+    let different = [tri(0,1,2)]
+    different[0].slot = 1
+    let q = StrokeFinish {
+        tool: 1, hits: 0, animated: 1, paused: 0, profile: 0, matched: 0, frame: 0, weighted: 1, reference: 0,
+    }
+    let note = [0u8;96]
+    assert stroke_finish(q,points,[z,y,x],faces,faces,mut note) == 1
+    q.hits = 1
+    assert stroke_finish(q,points,points,faces,faces,mut note) == 1
+    assert note[..15].eq("No displacement")
+    assert stroke_finish(q,points,[z,y,x],faces,faces,mut note) == 2
+    assert note[..19].eq("Stroke would invert")
+    assert stroke_finish(q,points,moved,faces,faces,mut note) == 2
+    assert note[..12].eq("Missing body")
+    q.paused = 1
+    q.profile = 1
+    q.matched = 1
+    assert stroke_finish(q,points,moved,faces,different,mut note) == 2
+    assert note[..12].eq("Changed body")
+    assert stroke_finish(q,points,moved,faces,faces,mut note) == 2
+    assert note[..13].eq("Missing frame")
+    q.frame = 1
+    assert stroke_finish(q,points,moved,faces,faces,mut note) == 7
+    assert note == [0u8;96]
+    for tool in 5..8 {
+        q.tool = tool.to_u8()
+        note[0] = 65
+        assert stroke_finish(q,points,moved,faces,faces,mut note) != 0
+        assert note == [0u8;96]
+    }
+    q.tool = 1
+    q.reference = 1
+    assert stroke_finish(q,points,[z,y,x],faces,faces,mut note) == 2
+    assert stroke_finish(q,points,points,faces,faces,mut note) == 6
+    assert note[..7].eq("Updated")
+    assert stroke_finish(q,points,moved,faces,faces,mut note[..6]) == 0
+    q.reference = 2
+    assert stroke_finish(q,points,moved,faces,faces,mut note) == 0
+}
+
+test "only unwelded inspection can return a partial graph" {
+    let bad = [tri(0, 1, 3), tri(0, 1, 2)]
+    let roots = [0u64, 1, 2]
+    let offsets = [97u64; 4]
+    let links = [99u64; 12]
+    let path = studio_path(0)
+    path.command = 0
+    path.edges = 0
+    let mask = [0u8; 1]
+    let frozen = [0u8; 1]
+    let field = [0.0f64; 1]
+    let scratch = [panel_zero()]
+    let note = [0u8; 1]
+    assert studio_patch([], bad, mut roots[..0], [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut frozen[..0], mut field[..0], mut scratch[..0], mut note) == 0
+    assert links == [99u64; 12]
+    path.edges = 1
+    assert studio_patch([], bad, mut roots, [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut frozen[..0], mut field[..0], mut scratch[..0], mut note) == 0
+    assert studio_patch([], bad, mut roots[..0], [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut frozen[..0], mut field[..0], mut scratch[..0], mut note) == 7
+    assert path.verdict == 1 && offsets == [0u64, 2, 4, 6]
+    path.edges = 2
+    assert studio_patch([], bad, mut roots[..0], [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut frozen[..0], mut field[..0], mut scratch[..0], mut note) == 0
+}
+
+test "complete patch builds and returns the same adjacency as direct preparation" {
+    let points = [panel_zero(), point3(0.125, 0.0, 0.0), point3(0.0, 0.125, 0.0)]
+    let faces = [tri(0, 1, 2), tri(0, 1, 2)]
+    let hits = [StrokeHit { vertices: [0, 1, 2], bary: point3(1.0, 0.0, 0.0) }]
+    let roots = [0u64; 1]
+    let offsets = [97u64; 4]
+    let links = [99u64; 12]
+    let note = [0u8; 96]
+    let flags = [0u8; 3]
+    let mask = [0u8; 1]
+    let field = [0.0f64; 3]
+    let scratch = [panel_zero()]
+    let path = studio_path(0)
+    path.command = 0
+    path.edges = 0
+    assert studio_patch([], faces, mut roots[..0], [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut flags[..0], mut field[..0], mut scratch[..0], mut note) == 7
+    assert offsets == [0u64, 2, 4, 6] && links[..6].eq([1u64, 2, 0, 2, 0, 1])
+    let request = studio_request()
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links, mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+    assert plan_studio_stroke("blend", request, mut path, mut note) == 12
+    offsets = [97u64; 4]
+    links = [99u64; 12]
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links, mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 1
+    assert offsets == [0u64, 2, 4, 6] && links[..6].eq([1u64, 2, 0, 2, 0, 1])
+    assert field[0] == 1.0 && path.verdict == STROKE_ACCEPT
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links[..11], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+    assert path.verdict == 0
+    path.edges = 2
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links[..6], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 1
+    assert field[0] == 1.0 && path.verdict == STROKE_ACCEPT
+    offsets[1] = 5
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links[..6], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+    offsets[1] = 2
+    links[4] = 3
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets, mut links[..6], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+    path.edges = 0
+    assert studio_patch(points, faces, mut roots[..0], hits, mut offsets[..0], mut links[..0], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+}
+
+test "stroke rejects stale edits before inspecting malformed tools and preserves diagnostics" {
+    let request = studio_request()
+    request.current = 1
+    request.radius = 0.0
+    let path = studio_path(0)
+    let note = [255u8; 96]
+    assert plan_studio_stroke("unknown", request, mut path, mut note) == 18
+    let stale = "The garment changed. Start a new stroke."
+    assert note[..stale.len()].eq(stale) && note[stale.len()] == 0
+    request.requested = 1
+    assert plan_studio_stroke("unknown", request, mut path, mut note) == 1
+    let size = "Invalid brush size or displacement."
+    assert note[..size.len()].eq(size) && note[size.len()] == 0
+    request.radius = 1.0
+    assert plan_studio_stroke("unknown", request, mut path, mut note[..2]) == 0
+    assert plan_studio_stroke("unknown", request, mut path, mut note) == 3
+    let brush = "Choose a brush."
+    assert note[..brush.len()].eq(brush) && note[brush.len()] == 0
+}
+
+test "a Studio stroke builds the same welded patch before and after compacting a graph" {
+    let a = point3(0.125, 0.0, 0.0)
+    let b = point3(0.0, 0.125, 0.0)
+    let points = [panel_zero(), a, b, b, a, point3(0.125, 0.125, 0.0)]
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let hits = [StrokeHit { vertices: [0, 1, 2], bary: point3(1.0, 0.0, 0.0) }]
+    let offsets = [0u64; 7]
+    let links = [0u64; 12]
+    let roots = [99u64; 6]
+    let field = [0.0f64; 6]
+    let scratch = [panel_zero()]
+    let mask = [0u8; 1]
+    let flags = [0u8; 1]
+    let note = [0u8; 96]
+    let request = studio_request()
+    request.island = 1
+    let path = studio_path(0)
+    assert plan_studio_stroke("freeze", request, mut path, mut note) == 7
+    assert studio_patch(points, faces, mut roots, hits, mut offsets, mut links, mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 1
+    assert roots == [0u64, 1, 2, 2, 1, 5] && field == [1.0f64; 6]
+    let expected = offsets
+    path.command = 0
+    path.edges = 0
+    let count = studio_patch([], faces, mut roots, [], mut offsets, mut links, mut path,
+        [], mut mask[..0], mut flags[..0], mut field[..0], mut scratch[..0], mut note)
+    assert count == 11 && expected == offsets && roots == [0u64, 1, 2, 2, 1, 5]
+    path.command = 7
+    path.edges = 2
+    field = [-1.0f64; 6]
+    assert studio_patch(points, faces, mut roots, hits, mut offsets, mut links[..10], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 1
+    assert field == [1.0f64; 6]
+    roots[3] = 4
+    assert studio_patch(points, faces, mut roots, hits, mut offsets, mut links[..10], mut path,
+        [], mut mask[..0], mut flags[..0], mut field, mut scratch[..0], mut note) == 0
+}
+
+test "a Studio stroke cannot reach a hidden layer or a different session" {
+    let labels = [0u8; 64]
+    let note = [0u8; 112]
+    let empty: [u8; 0] = []
+    let batch = [StrokeRequest { input: studio_request(), path: studio_path(0) }]
+    for i in 0u64..32 {
+        let session = i & 1 != 0
+        let absent = i & 2 != 0
+        let hidden = i & 4 != 0
+        let stale = i & 8 != 0
+        let bad = i & 16 != 0
+        let layer = StudioTransaction {
+            count: 1, index: layer_flag(absent).to_u64(), shown: layer_flag(!hidden),
+            session: if session { 2u8 } else { 1u8 },
+        }
+        batch[0].input.current = layer_flag(stale).to_u64()
+        batch[0].input.hits = if bad { 1025u64 } else { 1u64 }
+        batch[0].path.command = 16
+        let code = studio_action("Brush", "", "move", [], mut layer, mut empty,
+            mut labels, mut note, mut batch)
+        let expected = if session { 10u32 } else if absent { 14u32 } else if hidden { 16u32 }
+            else if stale || bad { 37u32 } else { 1u32 }
+        assert code & 255 == expected
+        if expected == 1 {
+            assert code >> 16 == 13 && batch[0].path.command == 13
+            assert layer.effect == 8 && layer.dirty == 2 && batch[0].path.weld == 1
+        } else {
+            assert code >> 16 == 0 && batch[0].path.command == 0
+            assert layer.effect == 0 && layer.dirty == 0
+            if expected == 37 {
+                let reason = if stale { "The garment changed. Start a new stroke." }
+                    else { "Invalid brush size or displacement." }
+                assert std.slice.eq(note[..reason.len()], reason)
+            }
+        }
+    }
+    let layer = StudioTransaction { count: 1, shown: 1 }
+    batch[0].path.command = 16
+    assert studio_action("Show", "", "move", [], mut layer, mut empty, mut labels, mut note, mut batch) == 0
+    assert batch[0].path.command == 0
+    let missing: [StrokeRequest; 0] = []
+    assert studio_action("Brush", "", "move", [], mut layer, mut empty, mut labels, mut note, mut missing) == 0
+    assert layer.effect == 0 && layer.dirty == 0
+    layer.index = 1
+    assert studio_action("Brush", "", "move", [], mut layer, mut empty, mut labels, mut note, mut missing) & 255 == 14
+    layer.queue = 1
+    assert studio_action("Brush", "", "move", [], mut layer, mut empty, mut labels, mut note, mut batch) == 0
+}

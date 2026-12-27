@@ -1,0 +1,413 @@
+namespace ad_core
+
+// Each pair consists of the global bind matrix and its inverse. Angles are
+// sparse, in increasing joint order, and expressed in the joint's local frame.
+@repr(C) @derive(Copy)
+pub struct JointEdit {
+    pub bone: u64
+    pub angles: Position
+}
+
+priv fn joint_rotation(angles: Position) -> Option<[f64; 16]> {
+    if !finite3(angles) || angles.x.abs() > 180.0 ||
+        angles.y.abs() > 180.0 || angles.z.abs() > 180.0 { return .None }
+    // Intrinsic XYZ. Form the quaternion directly from the three half angles.
+    let half = 0.008726646259971648f64
+    let (sx, cx) = (angles.x * half).sin_cos()
+    let (sy, cy) = (angles.y * half).sin_cos()
+    let (sz, cz) = (angles.z * half).sin_cos()
+    .Some(joint_matrix(xyz_half(sx, cx, sy, cy, sz, cz)))
+}
+
+// Keep the outer negation on Y. At exact cancellation it fixes the
+// sign of zero used to resolve the quadrants of an XYZ rotation.
+priv fn xyz_half(sx: f64, cx: f64, sy: f64, cy: f64, sz: f64, cz: f64) -> [f64; 4] {
+    [
+        cy * (sx * cz) + sy * (cx * sz),
+        -(cy * (sx * sz) - sy * (cx * cz)),
+        cy * (cx * sz) + sy * (sx * cz),
+        cy * (cx * cz) - sy * (sx * sz),
+    ]
+}
+
+priv fn joint_matrix(q: [f64; 4]) -> [f64; 16] {
+    compose_pose(LocalPose {
+        scale: [1.0, 1.0, 1.0],
+        rotation: q,
+        translation: [0.0, 0.0, 0.0],
+    })
+}
+
+@export("ad_joint_pose")
+pub fn joint_pose(
+    pairs: [f64], parents: [u64], edits: [JointEdit], mut output: [f64],
+) -> u32 {
+    if pairs.len() % 32 != 0 || pairs.len() / 32 != parents.len() ||
+        output.len() != pairs.len() / 2 { return 0 }
+    let next = 0u64
+    for i in 0..parents.len() {
+        let parent = parents[i]
+        let bind = pairs[i * 32..i * 32 + 16]
+        let at = i * 16
+        if parent == NO_PARENT {
+            for j in 0..16u64 { output[at + j] = bind[j] }
+        } else {
+            if parent >= i { return 0 }
+            let inverse = parent * 32 + 16
+            let delta = multiply_pose(output[parent * 16..parent * 16 + 16], pairs[inverse..inverse + 16])
+            let global = multiply_pose(delta, bind)
+            for j in 0..16u64 { output[at + j] = global[j] }
+        }
+        if next < edits.len() && edits[next].bone == i {
+            let .Some(local) = joint_rotation(edits[next].angles) else { return 0 }
+            let moved = multiply_pose(output[at..at + 16], local)
+            for j in 0..16u64 { output[at + j] = moved[j] }
+            next += 1
+        }
+        for j in 0..16u64 {
+            if !output[at + j].is_finite() { return 0 }
+        }
+    }
+    if next == edits.len() { 1 } else { 0 }
+}
+
+priv fn joint_column(m: [f64], at: u64) -> Position {
+    point3(m[at], m[at + 1], m[at + 2])
+}
+
+priv fn joint_basis(m: [f64]) -> Option<[Position; 3]> {
+    let a = [joint_column(m, 0), joint_column(m, 4), joint_column(m, 8)]
+    for i in 0..3u64 {
+        let n = dot3(a[i], a[i]).sqrt()
+        if n == 0.0 || !n.is_finite() { return .None }
+        a[i] = scale3(a[i], 1.0 / n)
+        if !finite3(a[i]) || (dot3(a[i], a[i]) - 1.0).abs() > 1e-5 { return .None }
+        for j in 0..i {
+            if dot3(a[i], a[j]).abs() > 1e-5 { return .None }
+        }
+    }
+    .Some(a)
+}
+
+priv fn transpose_joint(a: [Position; 3]) -> [Position; 3] {
+    [
+        point3(a[0].x, a[1].x, a[2].x),
+        point3(a[0].y, a[1].y, a[2].y),
+        point3(a[0].z, a[1].z, a[2].z),
+    ]
+}
+
+priv fn joint_product(a: [Position; 3], b: [Position; 3]) -> [Position; 3] {
+    [columns3(a, b[0]), columns3(a, b[1]), columns3(a, b[2])]
+}
+
+priv fn joint_degrees(r: f64) -> f64 {
+    (r * 57.29577951308232).clamp(-180.0, 180.0)
+}
+
+@repr(C) @derive(Copy)
+pub struct JointPair {
+    pub selected: u32 = 0xffffffff
+    pub explicit: u8 = 0
+    pub reselect: u8 = 0
+    pub peer: u32 = 0xffffffff
+    pub angles: Position
+}
+
+priv fn opposite_suffix(name: [u8]) -> u8 {
+    let n = name.len()
+    if n < 2 || name[n - 2] != 95 { return 0 }
+    let side = name[n - 1]
+    if side == 108 { 114 } else if side == 114 { 108 } else { 0 }
+}
+
+priv fn common_joint(stem: [u8]) -> bool {
+    for name in ["clavicle", "upperarm", "lowerarm", "hand", "thigh", "calf", "foot", "ball"] {
+        if std.bytes.eq(stem, name) { return true }
+    }
+    false
+}
+
+/// On a profile or joint change, resolve the selection and menu in rig
+/// order. Reflect edits in that pair of bind frames without traversing
+/// the profile again. A bad first match never falls through to a duplicate.
+@export("ad_joint_mirror")
+pub fn mirror_joints(
+    text: [u8], offsets: [u32], mut preferred: [u8],
+    a: [f64], b: [f64], mut pair: JointPair
+) -> u32 {
+    if offsets.len() == 0 {
+        // A standalone operation has no menu to retain. Resolve one key
+        // without packing the rest of the rig or classifying every joint.
+        if text.len() != 0 {
+            if preferred.len() != text.len() || a.len() != 0 || b.len() != 0 { return 0 }
+            let suffix = opposite_suffix(text)
+            if suffix == 0 { return 0 }
+            let _ = std.slice.copy_bytes(mut preferred, text)
+            preferred[text.len() - 1] = suffix
+            return 1
+        }
+        if preferred.len() != 0 { return 0 }
+        let angles = pair.angles
+        return joint_mirror(a, b, angles, mut pair.angles)
+    }
+    let n = preferred.len()
+    if a.len() != 0 || b.len() != 0 || n == 0 || n > 0xffffffff ||
+        offsets.len() != n + 1 || !proof_table(text, offsets) { return 0 }
+    if pair.explicit > 1 || (pair.explicit == 1 && pair.selected.to_u64() >= n) { return 0 }
+    let first = n
+    for i in 0..n {
+        let name = offset_field(text, offsets, i)
+        let common = opposite_suffix(name) != 0 && common_joint(name[..name.len() - 2])
+        preferred[i] = layer_flag(common)
+        if common && first == n { first = i }
+    }
+    // Zero is a valid explicit choice for this frame. At the next
+    // refresh the editor prefers the first common joint again.
+    if pair.explicit == 0 && (pair.selected == 0 || pair.selected.to_u64() >= n) {
+        pair.selected = if first == n { 0u32 } else { first.to_u32() }
+    }
+    pair.reselect = layer_flag(pair.selected == 0 && first > 0 && first < n)
+    pair.peer = 0xffffffff
+    let selected = offset_field(text, offsets, pair.selected.to_u64())
+    let target = opposite_suffix(selected)
+    if target == 0 { return 1 }
+    let extent = selected.len() - 1
+    for i in 0..n {
+        let name = offset_field(text, offsets, i)
+        if name.len() == selected.len() && name[extent] == target &&
+            std.bytes.eq(name[..extent], selected[..extent]) {
+            pair.peer = i.to_u32()
+            break
+        }
+    }
+    1
+}
+
+/// Reflect the rotation about the world sagittal plane, then express the
+/// result in the paired bone's local bind frame. Retain the XYZ singular case.
+priv fn joint_mirror(a: [f64], b: [f64], angles: Position, mut out: Position) -> u32 {
+    if a.len() != 16 || b.len() != 16 || !(a[12] * b[12] < 0.0) { return 0 }
+    let .Some(src) = joint_basis(a) else { return 0 }
+    let .Some(dst) = joint_basis(b) else { return 0 }
+    let .Some(local) = joint_rotation(angles) else { return 0 }
+    for i in 0..3u64 { src[i].x = -src[i].x }
+    let change = joint_product(transpose_joint(dst), src)
+    let axes = [joint_column(local, 0), joint_column(local, 4), joint_column(local, 8)]
+    let m = joint_product(joint_product(change, axes), transpose_joint(change))
+    let reflected: [f64; 12] = [
+        m[0].x, m[0].y, m[0].z, 0.0,
+        m[1].x, m[1].y, m[1].z, 0.0,
+        m[2].x, m[2].y, m[2].z, 0.0,
+    ]
+    let pairs = xyz_components(unit_quat(rotation_quat(reflected, [1.0, 1.0, 1.0])))
+    out = point3(
+        joint_degrees(-pairs[0].atan2(pairs[1])),
+        joint_degrees(-pairs[2].atan2(pairs[3])),
+        joint_degrees(-pairs[4].atan2(pairs[5])),
+    )
+    if finite3(out) { 1 } else { 0 }
+}
+
+// Three (sine, cosine) pairs. At the pole fold the twist into X
+// and retain a signed zero for the final angle.
+priv fn xyz_components(q: [f64; 4]) -> [f64; 6] {
+    let r = joint_matrix(q)
+    let cy = (r[0] * r[0] + r[4] * r[4]).sqrt()
+    let regular = cy > 16.0 * std.f64.EPSILON
+    if regular { [r[9], r[10], -r[8], cy, r[4], r[0]] }
+    else { [-r[6], r[5], -r[8], cy, 0.0, 1.0] }
+}
+
+// Windows evaluates both steps with UCRT. A one-ulp change in either
+// trigonometric operation can flip a joint at the conditioning threshold.
+priv fn joint_cosines(x: f64) -> (f64, f64) needs { DressMath } {
+    let a = DressMath.acos(x) / 3.0
+    (DressMath.cos(a + 2.0943951023931953), DressMath.cos(a))
+}
+
+// Squared singular values are the eigenvalues of AᵀA. Solve its centred
+// characteristic polynomial, treating the nearly isotropic case separately.
+priv fn stable_joint(a: [Position; 3], cosines: f64 -> (f64, f64)) -> bool {
+    let xy = dot3(a[0], a[1])
+    let xz = dot3(a[0], a[2])
+    let yz = dot3(a[1], a[2])
+    let c = [
+        point3(dot3(a[0], a[0]), xy, xz),
+        point3(xy, dot3(a[1], a[1]), yz),
+        point3(xz, yz, dot3(a[2], a[2])),
+    ]
+    let q = (c[0].x + c[1].y + c[2].z) / 3.0
+    if !q.is_finite() { return false }
+    // Gershgorin intervals prove ordinary blends are safely inside both
+    // limits. Keep a wide margin and use the exact test near the cutoffs.
+    let rx = xy.abs() + xz.abs()
+    let ry = xy.abs() + yz.abs()
+    let rz = xz.abs() + yz.abs()
+    let lower = (c[0].x - rx).min(c[1].y - ry).min(c[2].z - rz)
+    let upper = (c[0].x + rx).max(c[1].y + ry).max(c[2].z + rz)
+    if lower > 0.003 && upper < 1000.0 * lower && upper < 1e100 { return true }
+    c[0].x -= q
+    c[1].y -= q
+    c[2].z -= q
+    let p = ((dot3(c[0], c[0]) + dot3(c[1], c[1]) + dot3(c[2], c[2])) / 6.0).sqrt()
+    let lo = q
+    let hi = q
+    if !(p <= q * 1e-14) {
+        let t = 1.0 / p
+        let det = dot3(scale3(c[0], t), cross3(scale3(c[1], t), scale3(c[2], t)))
+        let (low, high) = cosines((det * 0.5).clamp(-1.0, 1.0))
+        lo += 2.0 * p * low
+        hi += 2.0 * p * high
+    }
+    lo.is_finite() && hi.is_finite() && lo >= 0.05 * 0.05 && hi <= 10000.0 * lo
+}
+
+priv fn solve_joint(a: [Position; 3], rhs: Position) -> Position {
+    let x = cross3(a[1], a[2])
+    let d = 1.0 / dot3(a[0], x)
+    point3(
+        dot3(scale3(x, d), rhs),
+        dot3(scale3(cross3(a[2], a[0]), d), rhs),
+        dot3(scale3(cross3(a[0], a[1]), d), rhs),
+    )
+}
+
+/// Invert a whole gesture or a move to bind space. Read the skin only
+/// where a point actually moved. Preserve absolute CSR indices, the poll
+/// before each page and hard failures ahead of earlier singular rows.
+/// Both inverse paths return 0 for invalid inputs, 1 for a finished pass,
+/// 2 for invalid skin, 3 for cancellation and 4 + vertex for replay errors.
+@export("ad_joint_invert")
+pub fn joint_invert(
+    points: [Position], before: [Position], after: [Position], globals: [f64],
+    mut palette: [f64], offsets: [u32], skin: [Influence], mut output: [Position],
+    mut maximum: f64, mut singular: [u64], stop: StopToken,
+) -> u64 needs { Cancellation, DressMath } {
+    invert_frame(points, before, after, globals, mut palette, offsets, skin, mut output,
+        mut maximum, mut singular, { x => joint_cosines(x) }, { _ => stopped(stop) })
+}
+
+priv fn invert_frame(
+    points: [Position], before: [Position], after: [Position], globals: [f64],
+    mut palette: [f64], offsets: [u32], skin: [Influence], mut output: [Position],
+    mut maximum: f64, mut singular: [u64],
+    cosines: f64 -> (f64, f64), cancelled: u64 -> bool,
+) -> u64 {
+    let n = points.len()
+    let stroke = before.len() != 0
+    if n > 0xffffffff || output.len() != n || singular.len() != (n + 63) / 64 ||
+        before.len() != after.len() || (stroke && before.len() != n) ||
+        !compose_palette(globals, mut palette) { return 0 }
+    maximum = 0.0
+    let errors = [0.0f64; 256]
+    let start = 0u64
+    while start < n {
+        if cancelled(start) { return 3 }
+        let end = std.num.min(start + 256, n)
+        for j in start / 64..(end + 63) / 64 { singular[j] = 0 }
+        let a = if stroke { before[start..end] } else { before }
+        let b = if stroke { after[start..end] } else { after }
+        let page = offsets[std.num.min(start, offsets.len())..]
+        let code = invert_blend(points[start..end], a, b, palette, page, skin,
+            mut output[start..end], mut errors[..end - start], cosines)
+        if code == 0 { return 2 }
+        if code != 1 { return start + code.to_u64() + 2 }
+        for i in start..end {
+            let error = errors[i - start]
+            if error < 0.0 { singular[i / 64] |= 1u64 << (i % 64) }
+            else { maximum = maximum.max(error) }
+        }
+        start = end
+    }
+    1
+}
+
+priv fn invert_blend(
+    points: [Position], before: [Position], after: [Position], transforms: [f64],
+    offsets: [u32], skin: [Influence], mut output: [Position], mut error_mm: [f64],
+    cosines: f64 -> (f64, f64),
+) -> u32 {
+    let stroke = before.len() != 0
+    if points.len() > 256 || transforms.len() % 16 != 0 || output.len() != points.len() ||
+        error_mm.len() != points.len() || before.len() != after.len() ||
+        (stroke && before.len() != points.len()) { return 0 }
+    let zero = point3(0.0, 0.0, 0.0)
+    for i in 0..points.len() {
+        let x = points[i]
+        if stroke && before[i] == after[i] {
+            output[i] = x
+            error_mm[i] = 0.0
+            continue
+        }
+        if offsets.len() <= i + 1 { return 0 }
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > skin.len() { return 0 }
+        let a = [zero, zero, zero]
+        let b = zero
+        for w in skin[start..end] {
+            let at = w.bone.to_u64() * 16
+            if at >= transforms.len() { return 0 }
+            let m = transforms[at..at + 16]
+            let f = w.weight.to_f64()
+            a[0] = add3(a[0], scale3(joint_column(m, 0), f))
+            a[1] = add3(a[1], scale3(joint_column(m, 4), f))
+            a[2] = add3(a[2], scale3(joint_column(m, 8), f))
+            b = add3(b, scale3(joint_column(m, 12), f))
+        }
+        if !stable_joint(a, cosines) {
+            error_mm[i] = -1.0
+            continue
+        }
+        let p = if stroke {
+            add3(x, solve_joint(a, sub3(after[i], before[i])))
+        } else {
+            solve_joint(a, sub3(x, b))
+        }
+        // Check against a true forward LBS replay, including translations,
+        // in source order. Multiplying by the blend here would hide errors.
+        let replay = zero
+        for w in skin[start..end] {
+            let at = w.bone.to_u64() * 16
+            let m = transforms[at..at + 16]
+            let cols = [joint_column(m, 0), joint_column(m, 4),
+                joint_column(m, 8)]
+            let moved = add3(columns3(cols, p), joint_column(m, 12))
+            replay = add3(replay, scale3(moved, w.weight.to_f64()))
+        }
+        let diff = sub3(if stroke { after[i] } else { x }, replay)
+        let error = dot3(diff, diff).sqrt() * 1000.0
+        if !error.is_finite() || error > 0.1 { return 2 + i.to_u32() }
+        output[i] = p
+        error_mm[i] = error
+    }
+    1
+}
+
+/// Keep the bind face orientation when replacing the three corner normals.
+@export("ad_joint_normals")
+pub fn joint_normals(
+    rest: [Position], posed: [Position], faces: [Triangle], mut corners: [SizeCorner],
+) -> u32 {
+    if rest.len() != posed.len() || faces.len() > corners.len() / 3 { return 0 }
+    for i in 0..faces.len() {
+        let a = faces[i].a.to_u64()
+        let b = faces[i].b.to_u64()
+        let c = faces[i].c.to_u64()
+        if a >= rest.len() || b >= rest.len() || c >= rest.len() { return 0 }
+        let flipped = reverse_normal(face_cross(rest[a], rest[b], rest[c]), corners, i)
+        let area = face_cross(posed[a], posed[b], posed[c])
+        let size = dot3(area, area).sqrt()
+        let inv = if size == 0.0 { 0.0 } else { 1.0 / size }
+        let n = if inv.is_finite() && inv > 0.0 { scale3(area, inv) } else { point3(0.0, 0.0, 0.0) }
+        let normal = if flipped { scale3(n, -1.0) } else { n }
+        for j in 0..3u64 {
+            let k = 3 * i + j
+            corners[k].frame[0] = normal.x.to_f32()
+            corners[k].frame[1] = normal.y.to_f32()
+            corners[k].frame[2] = normal.z.to_f32()
+        }
+    }
+    1
+}

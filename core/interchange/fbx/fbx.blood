@@ -1,0 +1,145 @@
+namespace ad_core
+
+// The host packs names in export order. Require exactly one NUL terminator
+// per name before creating the records, so excess separators cannot grow
+// the label table. Existing bone names can be empty, FBX permits that.
+priv fn fbx_names(bytes: [u8], count: u64) -> Vec<str> fails { std.Malformed } {
+    let labels: Vec<str> = Vec.with_capacity(count)
+    let start = 0u64
+    for i in 0..bytes.len() {
+        if bytes[i] != 0 { continue }
+        if labels.len() >= count { return [] }
+        labels.push(std.text.from_utf8_slice(bytes[start..i])?)
+        start = i + 1
+    }
+    if start != bytes.len() { return [] }
+    labels
+}
+
+priv fn fbx_finite(values: [f64]) -> bool {
+    for x in values { if !x.is_finite() { return false } }
+    true
+}
+
+// Build the absolute offsets and compact record stream without allocating
+// any geometry arrays. Small files can be emitted from this plan directly.
+priv fn fbx_plan(
+    mesh: FbxMesh, joints: [FbxJoint], materials: [FbxMaterial], names: [u8],
+) -> Option<Fbx> {
+    if mesh.points < 3 || mesh.points > 5000000 || mesh.faces == 0 || mesh.faces > 5000000 ||
+        mesh.uv_sets > 4 || mesh.edges > 3 * mesh.faces || mesh.weights < mesh.points ||
+        mesh.weights > 64 * mesh.points || materials.len() == 0 || materials.len() > 32 ||
+        joints.len() == 0 || joints.len() > 65535 || names.len() > 16777216 { return .None }
+    let previous = 0u32
+    for i in 0..joints.len() {
+        if joints[i].end < previous || joints[i].end > mesh.weights ||
+            (joints[i].parent != 0xffffffff && joints[i].parent.to_u64() >= i) { return .None }
+        if !fbx_finite(joints[i].position) || !fbx_finite(joints[i].degrees) ||
+            !fbx_finite(joints[i].scale) || !fbx_finite(joints[i].inverse) ||
+            !fbx_finite(joints[i].bind) { return .None }
+        previous = joints[i].end
+    }
+    if previous != mesh.weights { return .None }
+    let maps = 0u32
+    for m in materials {
+        if m.maps > 7 || !m.roughness.is_finite() || !m.metallic.is_finite() { return .None }
+        for value in m.color { if !value.is_finite() { return .None } }
+        for j in 0..3u32 { maps += (m.maps >> j) & 1 }
+    }
+    let expected = 1 + joints.len() + materials.len() + maps.to_u64()
+    try {
+        let labels = fbx_names(names, expected)?
+        if labels.len() != expected { return .None }
+        // Leave room for three UTF-8 labels per joint and its fixed records.
+        // This is a capacity hint. Very long names grow the buffer normally.
+        let b = Fbx {
+            meta: std.bytes.Bytes.with_capacity(8192 + joints.len() * 1600)
+            spans: Vec.with_capacity(14 + joints.len() * 2)
+            bulk: 0
+        }
+        fbx_header(mut b, joints.len().to_u32(), materials.len().to_u32(), maps)
+        let objects = fbx_begin(mut b, "Objects", 0)
+        fbx_geometry(mut b, labels[0], mesh)
+        fbx_rig(mut b, joints, labels[1..1 + joints.len()])
+        fbx_surfaces(mut b, materials, labels[1 + joints.len()..])
+        fbx_end(mut b, objects)
+        fbx_connections(mut b, joints, materials)
+        fbx_footer(mut b)
+        .Some(b)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct FbxWeight {
+    pub point: u32
+    pub weight: f32
+}
+
+// Authoring uses right-handed Y-up metres, the FBX file uses right-handed
+// Z-up centimetres. Normals need only the axis change.
+priv fn fbx_axis(p: Position, component: u64) -> f64 {
+    if component == 0 { p.x } else if component == 1 { -p.z } else { p.y }
+}
+
+/// Each payload consists of scalar elements. A request may split a vector
+/// or triangle across two batches. Reject unused slots and unexpected
+/// lengths before reading any indexed input.
+priv fn fbx_payload(
+    points: [Position], faces: [Triangle], corners: [SizeCorner], edges: [u32],
+    weights: [FbxWeight], kind: u32, start: u64, mut out: [u8],
+) -> u32 {
+    if kind == 0 || kind > 13 || out.len() > 1048576 || start > 0xffffffff ||
+        points.len() > 5000000 || faces.len() > 5000000 || corners.len() != faces.len() * 3 ||
+        edges.len() > corners.len() || weights.len() > 64 * points.len() { return 0 }
+    let width = if fbx_wide(kind) { 8u64 } else { 4u64 }
+    let count = out.len() / width
+    if count * width != out.len() { return 0 }
+    let limit = match kind {
+        1 => points.len() * 3,
+        2 | 11 => corners.len(),
+        3 | 4 => edges.len(),
+        5 => corners.len() * 3,
+        6 => faces.len(),
+        12 | 13 => weights.len(),
+        _ => corners.len() * 2,
+    }
+    if start + count > limit { return 0 }
+    if width == 8 {
+        for i in 0..count {
+            let at = start + i
+            let value = match kind {
+                1 => fbx_axis(points[at / 3], at % 3) * 100.0,
+                5 => fbx_axis(preview_normal(corners[at / 3]), at % 3),
+                13 => weights[at].weight.to_f64(),
+                _ => {
+                    let v = corners[at / 2].uv[(kind.to_u64() - 7) * 2 + at % 2].to_f64()
+                    if at % 2 == 0 { v } else { 1.0 - v }
+                },
+            }
+            if !value.is_finite() { return 0 }
+            std.bytes.store_u64_le_slice(mut out, i * 8, value.to_bits())
+        }
+    } else {
+        for i in 0..count {
+            let at = start + i
+            let value = match kind {
+                2 => {
+                    let id = drawn_point(faces, at)
+                    if id.to_u64() >= points.len() { return 0 }
+                    if at % 3 == 2 { id ^ 0xffffffff } else { id }
+                },
+                3 => edges[at] & 0x7fffffff,
+                4 => edges[at] >> 31,
+                6 => faces[at].slot,
+                12 => weights[at].point,
+                _ => at.to_u32(),
+            }
+            if (kind == 3 && value.to_u64() >= corners.len()) ||
+                (kind == 12 && value.to_u64() >= points.len()) { return 0 }
+            std.bytes.store_u32_le_slice(mut out, i * 4, value)
+        }
+    }
+    1
+}

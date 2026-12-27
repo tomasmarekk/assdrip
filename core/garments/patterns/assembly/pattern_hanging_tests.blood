@@ -1,0 +1,102 @@
+namespace ad_core
+
+priv fn blank_hanging_segment() -> HangingSegment {
+    let v = panel_zero()
+    HangingSegment {
+        source: v, target: v, rotation: PatternBasis { x: v, y: v, z: v }, axis: v, correction: v,
+    }
+}
+
+test "hanging torso centre excludes arms and retains garment length" {
+    let body: Vec<Position> = []
+    for h in [0.62f64, 0.76] {
+        for z in [-0.07f64, 0.07] {
+            body.push(point3(0.0, 2.0 * h, 2.0 * z))
+            body.push(point3(0.45, 2.0 * h, 0.70))
+        }
+    }
+    let fit = HangingFit { pivot: panel_zero(), scale: 0.0, width: 0.0, depth: 0.0, turn: 1.0, pull: 0.0, waist: 0.0 }
+    assert torso_depth(body, 0.0, 2.0, 0.015, mut fit) == 0.03
+    assert fit.width == 1.0 && fit.depth == 1.0 && fit.pull == 0.18
+    for p in mut body { p.z -= 0.075 }
+    assert (torso_depth(body, 0.0, 2.0, 0.015, mut fit) + 0.075).abs() < 1e-10
+    assert fit.width == 1.08 && fit.depth == 1.15 && fit.pull == 0.37
+    assert torso_depth(body[0..4], 0.0, 2.0, 0.015, mut fit) == 0.03
+}
+
+test "hanging vertical sleeves bend without axial changes to cuff width" {
+    let shoulder = point3(0.2, -0.2, 0.0)
+    let cuff = sub3(shoulder, point3(0.0, 0.64, 0.0))
+    let start = point3(0.14, 1.4, -0.02)
+    let end = point3(0.43, 1.0, 0.16)
+    let bend = blank_hanging_segment()
+    assert hanging_segment(shoulder, cuff, start, end, 0.65, mut bend)
+    assert pattern_norm(sub3(hanging_bend(bend, shoulder), start)) < 1e-10
+    assert pattern_norm(sub3(hanging_bend(bend, cuff), end)) < 1e-10
+    for axis in [head_axis(0), head_axis(2)] {
+        let radial = sub3(hanging_bend(bend, add3(cuff, scale3(axis, 0.08))), end)
+        assert (pattern_norm(radial) - 0.052).abs() < 1e-10
+        assert dot3(radial, sub3(end, start)).abs() < 1e-10
+    }
+    assert !hanging_segment(shoulder, cuff, start, start, 0.65, mut bend)
+    assert hanging_amount([0.25f64; 121], point3(0.29, -0.75, 0.0)) > 0.99
+    assert hanging_amount([0.25f64; 121], point3(0.22, -0.75, 0.0)) < 0.01
+}
+
+test "hanging rim sweep travels across UV seams in both directions" {
+    let points = [panel_zero(), point3(0.08, 0.0, 0.0), point3(0.16, 0.0, 0.0), panel_zero()]
+    let seam = [0u64, 1, 2, 0]
+    let edges = [brush_edge(0, 1), brush_edge(1, 2)]
+    let d = [0.20f64, 0.20, 0.0, 0.20]
+    assert hanging_sweep(points, seam, edges, mut d, 0) == 1 && d[0] == 0.16
+    assert hanging_sweep(points, seam, edges, mut d, 0) == 2
+    assert d[0] == pattern_ramp(0.20, 0.038, 0.16) && d[3] == d[0] && d[2] == 1.0
+    let final = [0.20f64, 0.20, 0.0, 0.20]
+    assert hanging_sweep(points, seam, edges, mut final, 1) == 2 && final[0] == d[0]
+    let state = HangingHem { cursor: 0, used: 2, sweep: 24 }
+    let tips = [panel_zero(); 2]
+    let last = [0.20f64, 0.20, 0.0, 0.20]
+    assert hanging_hem(points, seam, [], mut edges, mut state, mut tips, mut last) == 1
+    assert last == final
+    state.sweep = 25
+    assert hanging_hem(points, seam, [], mut edges, mut state, mut tips, mut last) == 0
+    assert hanging_sweep(points, seam, [4u64], mut d, 0) == 0
+    seam[0] = 2
+    assert hanging_sweep(points, seam, edges, mut d, 1) == 0
+}
+
+test "hanging cuffs share the projection window and cannot publish an invalid final point" {
+    let source = HangingSource {
+        origin: panel_zero(), height: 1.0, floor: 0.0, body_height: 1.75, low: 0.45, high: 0.85,
+    }
+    let body = [panel_zero(), point3(0.0, 1.75, 0.0)]
+    let points = [point3(-0.2, 0.4, 0.0), point3(0.2, 0.4, 0.0)]
+    let guide = pending_sleeves(0)
+    guide.chest.radius.x = 0.1
+    guide.waist = 0.2
+    guide.tips[0] = point3(0.24, -0.5, 0.0)
+    guide.tips[1] = guide.tips[0]
+    let root = point3(0.15, 1.40, 0.0)
+    let elbow = point3(0.37, 1.12, -0.03)
+    let wrist = point3(0.50, 0.95, 0.01)
+    let joints = [root, elbow, wrist, root, elbow, wrist]
+    let fit = HangingFit { pivot: panel_zero(), scale: 0.0, width: 0.0, depth: 0.0, turn: 1.0, pull: 0.0, waist: 0.0 }
+    let segments = [blank_hanging_segment(), blank_hanging_segment(), blank_hanging_segment(), blank_hanging_segment()]
+    let cuts = [0.0f64; 242]
+    let weights = [0.4f64; 2]
+    let out = [panel_zero(); 2]
+    let page = PatternPage {}
+    assert hanging_plan(source, body, points, guide, joints, mut fit, mut segments,
+        cuts, [], weights[..1], mut out[..0], mut page) == 0
+    assert hanging_plan(source, body, points, guide, joints, mut fit, mut segments,
+        cuts, [], weights, mut out[..0], mut page) == 4
+    assert page.end == 2 && page.next == 0
+    weights[1] = std.f64.INFINITY
+    assert hanging_plan(source, body, points, guide, joints, mut fit, mut segments,
+        cuts, [], weights, mut out, mut page) == 0
+    assert page.end == 2 && page.next == 0
+    weights[1] = 0.4
+    assert hanging_plan(source, body, points, guide, joints, mut fit, mut segments,
+        cuts, [], weights, mut out, mut page) == 1
+    assert out[0] != panel_zero() && mirrored(out[0]) == out[1] && page.next == 2
+}

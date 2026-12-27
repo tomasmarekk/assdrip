@@ -1,0 +1,4 @@
+# Preserve the published notice bytes and their SHA-256 hashes on Windows.
+* -text
+sources.json text eol=lf
+.gitattributes text eol=lf

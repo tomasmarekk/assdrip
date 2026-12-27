@@ -1,0 +1,11 @@
+namespace ad_core
+
+// Keep this scalar handshake stable. Test-KernelABI checks the first
+// 64 bits of the generated C header digest against both ends of the link.
+// This tag detects accidental mismatches. It does not authenticate code.
+priv const KERNEL_ABI: u64 = 0x23538546E1CD5DFE
+
+@export("ad_kernel_abi")
+pub fn kernel_abi(revision: u64) -> u32 {
+    if revision == KERNEL_ABI { 1 } else { 0 }
+}

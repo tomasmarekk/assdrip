@@ -1,0 +1,180 @@
+namespace ad_core
+
+priv fn copy_plan() -> GltfPlan {
+    GltfPlan { faces: 0, positions: 0, colors: 0, lines: 0, strips: 0, uv: 0, rigged: 0, shared: 0 }
+}
+
+priv fn copy_spec(mode: u8, count: u32) -> GltfPrimitive {
+    GltfPrimitive { positions: 4, count, colors: 0, max_uv: 0, mode, rigged: 0, mismatch: 0, faces: 99 }
+}
+
+test "gltf plan counts shared geometry twice and dropped attributes once" {
+    let parts = [copy_spec(1, 2), copy_spec(4, 6), copy_spec(5, 6), copy_spec(6, 5)]
+    parts[0].colors = 3
+    parts[0].max_uv = 7
+    parts[0].rigged = 1
+    parts[1].max_uv = 3
+    parts[1].colors = 2
+    parts[2].colors = 1
+    parts[3].mismatch = 1
+    let plan = copy_plan()
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 1
+    assert parts[0].faces == 0 && parts[1].faces == 2 && parts[2].faces == 4 && parts[3].faces == 3
+    assert plan.positions == 12 && plan.faces == 9 && plan.colors == 3 && plan.shared == 0
+    assert plan.lines == 1 && plan.strips == 1 && plan.uv == 0 && plan.rigged == 0
+    assert parts[3].mismatch == 1
+    assert gltf_plan(mut plan, mut parts, 1, 0) == 1
+    assert plan.positions == 24 && plan.faces == 18 && plan.colors == 3 && plan.shared == 1
+    parts[1].max_uv = 4
+    parts[2].rigged = 1
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 1
+    assert plan.uv == 1 && plan.rigged == 1
+}
+
+test "gltf plan caps individual shared and unreferenced geometry in traversal order" {
+    let parts = [copy_spec(4, 6000000), copy_spec(4, 3)]
+    let plan = copy_plan()
+    assert gltf_plan(mut plan, mut parts, 0, 1) == 5
+    plan = copy_plan()
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 1
+    assert gltf_plan(mut plan, mut parts, 1, 0) == 6
+    plan = copy_plan()
+    for _ in 0..4 {
+        assert gltf_plan(mut plan, mut parts[..1], 0, 0) == 1
+    }
+    assert plan.faces == 8000000
+    assert gltf_plan(mut plan, mut parts[1..], 0, 0) == 6
+    plan = copy_plan()
+    parts[0].positions = 2000001
+    parts[1].count = 1
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 6
+    plan = copy_plan()
+    parts[0] = copy_spec(5, 2)
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 4
+    plan = copy_plan()
+    parts[0] = copy_spec(4, 4)
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 3
+    plan = copy_plan()
+    parts[0].positions = 0
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 2
+}
+
+test "gltf plan rejects invalid metadata and untrusted running totals" {
+    let parts = [copy_spec(7, 3)]
+    let plan = copy_plan()
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 0
+    plan = copy_plan()
+    parts[0] = copy_spec(4, 3)
+    assert gltf_plan(mut plan, mut parts, 1, 1) == 0
+    plan = copy_plan()
+    parts[0].rigged = 2
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 0
+    plan = copy_plan()
+    parts[0].rigged = 0
+    plan.positions = 0xffffffffffffffff
+    assert gltf_plan(mut plan, mut parts, 0, 0) == 0
+}
+
+test "glTF import keeps the original only inside the hard limits and avoids redundant scans" {
+    let p = copy_plan()
+    let text = [0u8; 1024]
+    p.faces = 250000
+    p.positions = 1000000
+    p.images = 2
+    p.pixels = 134217728
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == 1
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == GLTF_MEASURE
+    p.measured = 1
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 1
+    assert gltf_decide(mut p, false, GLTF_COPY, mut text) == 10
+    p.positions += 1
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 0x103
+    assert std.bytes.eq(text[..p.written.to_u64()], "This mesh has 250000 triangles and 1000001 points.")
+    p.faces = 2000000
+    p.measured = 0
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == 1
+    assert gltf_decide(mut p, false, GLTF_COPY, mut text) == 1 && p.geometry == 1
+    p.faces += 1
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == GLTF_MEASURE
+    p.measured = 1
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == 0x102 && p.dense == 1
+    p.zero = p.faces - 1
+    p.tiny = 1
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == 9
+}
+
+test "glTF image budget preserves openings and the exact MiB ceiling" {
+    let p = copy_plan()
+    let text = [0u8; 1024]
+    p.faces = 1
+    p.positions = 3
+    p.images = 3
+    p.pixels = 134217729
+    assert gltf_decide(mut p, false, GLTF_ORIGINAL, mut text) == GLTF_MEASURE
+    p.measured = 1
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 0x104
+    assert std.bytes.eq(text[..p.written.to_u64()], "Textures need 513 MiB when decoded. Studio will reduce large images to at most 2,048 px per side.")
+    p.faces = 250001
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 0x106
+    p.measured = 0
+    for images in [3u16, 24, 25, 96, 97, 128] {
+        p.images = images
+        assert gltf_decide(mut p, false, GLTF_COPY, mut text) == 1
+        assert p.texture_max == if images <= 24 { 2048u32 } else if images <= 96 { 1024u32 } else { 512u32 }
+        assert gltf_decide(mut p, false, GLTF_OPENING, mut text) == 1
+        assert p.texture_max == std.u32.MAX && p.geometry == 0
+    }
+}
+
+test "glTF repair precedence applies to every shared instance and leaves short buffers intact" {
+    let p = copy_plan()
+    let text = [0u8; 1024]
+    p.faces = 5
+    p.positions = 11
+    p.measured = 1
+    p.zero = 2
+    p.tiny = 1
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 0x108
+    assert std.bytes.eq(text[..p.written.to_u64()], "Remove 2 zero-area triangles and unused points. Remove 1 near-zero-area triangle below the fitting tolerance after scene transforms, and any unused points.")
+    p.faces = 250001
+    p.lines = 1
+    p.strips = 1
+    p.rigged = 1
+    p.uv = 1
+    p.colors = 0xffffffff
+    p.tiny = 2
+    assert gltf_decide(mut p, true, GLTF_PREVIEW, mut text) == 0x102
+    let size = p.written.to_u64()
+    let short = [7u8; 1024]
+    assert size > 500 && gltf_decide(mut p, true, GLTF_PREVIEW, mut short[..size-1]) == 0
+    assert p.written == 0 && short[0] == 7 && short[size-2] == 7
+    p.images = 129
+    assert gltf_decide(mut p, false, GLTF_PREVIEW, mut text) == 0
+    p.images = 0
+    p.zero = std.u64.MAX
+    assert gltf_decide(mut p, true, GLTF_COPY, mut text) == 0
+}
+
+test "copy plan reports visit and decision errors without reusing stale text" {
+    let parts = [copy_spec(4,4)]
+    let p = copy_plan()
+    let message = [0u8; 1024]
+    assert gltf_inspect(mut p, mut parts, 0, mut message) == 3
+    assert std.bytes.eq(message[..p.written.to_u64()], "Invalid triangle count")
+    assert gltf_inspect(mut p, mut parts, 0, mut message[..2]) == 0
+    assert p.written == 0
+    parts[0].count = 3
+    assert gltf_inspect(mut p, mut parts, 0, mut message) == 1 && p.written == 0
+    assert gltf_inspect(mut p, mut parts[..0], GLTF_COPY, mut message) == GLTF_MEASURE
+    p.measured = 1
+    assert gltf_inspect(mut p, mut parts[..0], GLTF_COPY, mut message) == 10
+    assert std.bytes.eq(message[..p.written.to_u64()], "The source changed. Add the garment again.")
+    p.zero = 1
+    assert gltf_inspect(mut p, mut parts[..0], GLTF_COPY, mut message) == 9
+    assert std.bytes.eq(message[..p.written.to_u64()], "No triangles large enough for fitting.")
+    assert gltf_inspect(mut p, mut parts, GLTF_COPY, mut message) == 0 && p.written == 0
+    p.recover = 1
+    assert gltf_inspect(mut p, mut parts, 1, mut message) == 0
+    p.recover = 0
+    assert gltf_inspect(mut p, mut parts, 1, mut message) == 1 && p.shared == 1
+}

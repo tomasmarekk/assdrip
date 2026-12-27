@@ -1,0 +1,228 @@
+namespace ad_core
+
+// Inspect the primary UV channel only. A collapsed face still references
+// its vertices but contributes no edge and does not require valid UVs.
+priv fn inspect_faces(
+    points: [Position], faces: [Triangle], corners: [u8], sets: u32,
+    mut used: [u8], mut classes: [u8],
+) -> u32 {
+    if used.len() != points.len() || classes.len() != faces.len() || sets > 4 ||
+        corners.len() != faces.len() * 3 * CORNER_BYTES { return 0 }
+    for i in 0..faces.len() {
+        let face = faces[i]
+        let a = face.a.to_u64()
+        let b = face.b.to_u64()
+        let c = face.c.to_u64()
+        if a >= points.len() || b >= points.len() || c >= points.len() { return 0 }
+        used[a] = 1
+        used[b] = 1
+        used[c] = 1
+        let normal = face_cross(points[a], points[b], points[c])
+        if dot3(normal, normal) < 1e-28 {
+            classes[i] = 1
+            continue
+        }
+        let at = i * 3 * CORNER_BYTES + 28
+        let first = corners[at..at + 2 * CORNER_BYTES + 8]
+        let ax = scalar(first, 0).to_f64()
+        let ay = scalar(first, 4).to_f64()
+        let bx = scalar(first, CORNER_BYTES).to_f64()
+        let by = scalar(first, CORNER_BYTES + 4).to_f64()
+        let cx = scalar(first, 2 * CORNER_BYTES).to_f64()
+        let cy = scalar(first, 2 * CORNER_BYTES + 4).to_f64()
+        // All finite f32 products and differences fit in f64. Nonfinite
+        // inputs always make this determinant nonfinite as well.
+        let area = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        if !area.is_finite() { return 0 }
+        classes[i] = if sets == 0 || area.abs() < 1e-14 { 2 } else { 0 }
+    }
+    1
+}
+
+@repr(C)
+@derive(Copy)
+pub struct WindingRow {
+    pub a: u32
+    pub b: u32
+    pub c: u32
+    pub count: u8
+    pub same_a: u8
+    pub same_b: u8
+    pub same_c: u8
+}
+
+/// Visit up to a batch of seed faces, finishing each connected component
+/// before returning. State 0 is unseen, 1 keeps the face and 2 reverses it.
+/// A contradiction suppresses the entire repair, including prior batches.
+priv fn inspect_orient(
+    rows: [WindingRow], start: u64, end: u64, mut queue: [u32], mut seen: [u8], cancelled: u64 -> bool,
+) -> u32 {
+    let n = rows.len()
+    if n > 0xffffffff || start > end || end > n || queue.len() != n || seen.len() != n {
+        return 0
+    }
+    for seed in start..end {
+        if seed % 1024 == 0 && cancelled(seed) { return 0 }
+        if seen[seed] != 0 { continue }
+        seen[seed] = 1
+        queue[0] = seed.to_u32()
+        let count = 1u64
+        let head = 0u64
+        let reversed = 0u64
+        while head < count {
+            if head != 0 && head % 1024 == 0 && cancelled(seed) { return 0 }
+            let i = queue[head].to_u64()
+            head += 1
+            let flip = seen[i] == 2
+            if flip { reversed += 1 }
+            let row = rows[i]
+            if row.count > 3 { return 0 }
+            let ids = [row.a, row.b, row.c]
+            let same = [row.same_a, row.same_b, row.same_c]
+            for k in 0..row.count.to_u64() {
+                let j = ids[k].to_u64()
+                if j >= n || same[k] > 1 { return 0 }
+                let expected: u8 = if flip != (same[k] == 1) { 2 } else { 1 }
+                if seen[j] == 0 {
+                    if count >= n { return 0 }
+                    seen[j] = expected
+                    queue[count] = j.to_u32()
+                    count += 1
+                } else if seen[j] != expected {
+                    return 2
+                }
+            }
+        }
+        // Minimize reversals. In a tie the first face keeps its winding.
+        if 2 * reversed > count {
+            for k in 0..count {
+                if k % 1024 == 0 && cancelled(seed) { return 0 }
+                let i = queue[k].to_u64()
+                seen[i] = 3 - seen[i]
+            }
+        }
+    }
+    1
+}
+
+@repr(C)
+@derive(Copy)
+pub struct InspectEdge {
+    pub a: u32
+    pub b: u32
+    pub directed_face: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Connectivity {
+    pub parent: u32
+    pub members: u32
+    pub head: u32
+    pub boundary: u32
+    pub branch: u32
+}
+
+@repr(C)
+@derive(Copy)
+pub struct BoundaryLink {
+    pub vertex: u32
+    pub next: u32
+}
+
+priv fn inspect_root(mut graph: [Connectivity], start: u64) -> u64 {
+    let i = start
+    while graph[i].parent.to_u64() != i {
+        let parent = graph[i].parent.to_u64()
+        graph[i].parent = graph[parent].parent
+        i = graph[i].parent.to_u64()
+    }
+    i
+}
+
+// Keep the lowest vertex as the island representative. Only boundary
+// edges require explicit adjacency. Links use one-based indices.
+priv fn inspect_join(mut graph: [Connectivity], a: u64, b: u64) {
+    let x = inspect_root(mut graph, a)
+    let y = inspect_root(mut graph, b)
+    if x == y { return }
+    let parent = if x < y { x } else { y }
+    let child = if x < y { y } else { x }
+    graph[child].parent = parent.to_u32()
+    graph[parent].members += graph[child].members
+    graph[child].members = 0
+}
+
+/// Group sorted incidences and walk open boundaries. Prepending in reverse
+/// edge order preserves the original DFS tie break for a branched loop.
+priv fn inspect_components(
+    edges: [InspectEdge], mut graph: [Connectivity],
+    mut links: [BoundaryLink], mut stack: [u32], cancelled: u64 -> bool,
+) -> u32 {
+    let n = graph.len()
+    if stack.len() != n || n > 0xffffffff || links.len() > 0xffffffff { return 0 }
+    for i in 0..n {
+        if i % 1024 == 0 && cancelled(i) { return 0 }
+        graph[i] = Connectivity { parent: i.to_u32(), members: 1, head: 0, boundary: 0, branch: 0 }
+    }
+    let cursor = edges.len()
+    let count = 0u64
+    while cursor != 0 {
+        let end = cursor
+        cursor -= 1
+        if cursor % 1024 == 0 && cancelled(cursor) { return 0 }
+        let a = edges[cursor].a.to_u64()
+        let b = edges[cursor].b.to_u64()
+        if a >= n || b >= n { return 0 }
+        while cursor > 0 && edges[cursor - 1].a.to_u64() == a &&
+            edges[cursor - 1].b.to_u64() == b {
+            cursor -= 1
+            if cursor % 1024 == 0 && cancelled(cursor) { return 0 }
+        }
+        inspect_join(mut graph, a, b)
+        if end - cursor == 1 {
+            if count + 2 > links.len() { return 0 }
+            links[count] = BoundaryLink { vertex: b.to_u32(), next: graph[a].head }
+            links[count + 1] = BoundaryLink { vertex: a.to_u32(), next: graph[b].head }
+            graph[a].head = (count + 1).to_u32()
+            graph[b].head = (count + 2).to_u32()
+            count += 2
+        }
+    }
+    if count != links.len() { return 0 }
+    for seed in 0..n {
+        if seed % 1024 == 0 && cancelled(seed) { return 0 }
+        // The branch field doubles as a visited flag while walking the
+        // boundary. A completed seed's value is never consulted again.
+        if graph[seed].head == 0 || graph[seed].branch != 0 { continue }
+        graph[seed].branch = 1
+        stack[0] = seed.to_u32()
+        let size = 1u64
+        let branch = 0xffffffffu32
+        let length = 0u32
+        while size > 0 {
+            size -= 1
+            let i = stack[size].to_u64()
+            length += 1
+            if length % 1024 == 0 && cancelled(seed) { return 0 }
+            let link = graph[i].head.to_u64()
+            let degree = 0u64
+            while link != 0 {
+                let entry = links[link - 1]
+                let j = entry.vertex.to_u64()
+                if graph[j].branch == 0 {
+                    graph[j].branch = 1
+                    stack[size] = entry.vertex
+                    size += 1
+                }
+                link = entry.next.to_u64()
+                degree += 1
+                if degree % 1024 == 0 && cancelled(seed) { return 0 }
+            }
+            if degree != 2 { branch = i.to_u32() }
+        }
+        graph[seed].boundary = length
+        graph[seed].branch = branch
+    }
+    1
+}

@@ -1,0 +1,58 @@
+namespace ad_core
+
+test "only reversed two-face seams with distinct third points weld across an exact split" {
+    let a = tri(0, 1, 2)
+    let b = tri(3, 4, 5)
+    let ids: [u64; 7] = [0, 1, 2, 2, 1, 5, 0]
+    let parent = [88u64; 7]
+    assert brush_seams([a, b], ids, mut parent) == 1
+    assert parent[..].eq([0, 1, 2, 2, 1, 5, 6])
+    for other in [tri(4, 3, 5), tri(3, 4, 6)] {
+        assert brush_seams([a, other], ids, mut parent) == 1
+        for i in 0..7u64 { assert parent[i] == i }
+    }
+    assert brush_seams([a, b, tri(3, 4, 6)], ids, mut parent) == 1
+    for i in 0..7u64 { assert parent[i] == i }
+    assert brush_seams([a, tri(3, 4, 7)], ids, mut parent) == 0
+    assert brush_seams([a, b], ids, mut parent[..6]) == 0
+    ids[6] = 4
+    assert brush_seams([a, b], ids, mut parent) == 0
+}
+
+test "shared seam endpoints form transitive groups without joining an isolated copy" {
+    let ids: [u64; 10] = [0, 1, 2, 1, 0, 5, 5, 0, 8, 0]
+    let faces = [tri(0, 1, 2), tri(3, 4, 5), tri(6, 7, 8)]
+    let parent = [0u64; 10]
+    assert brush_seams(faces, ids, mut parent) == 1
+    assert parent[..].eq([0, 1, 2, 1, 0, 5, 5, 0, 8, 9])
+}
+
+test "brush seam buckets retain split flags at either end of the edge" {
+    let ids = [0u64, 1, 2, 1, 4, 5]
+    let parent = [99u64; 6]
+    for edges in [[tri(0, 1, 2), tri(3, 0, 4)], [tri(1, 2, 0), tri(2, 3, 4)]] {
+        assert brush_seams(edges, ids, mut parent) == 1
+        assert parent == [0u64, 1, 2, 1, 4, 5]
+    }
+    assert brush_seams([], ids, mut parent) == 1
+    assert parent == [0u64, 1, 2, 3, 4, 5]
+    assert brush_seams([tri(0, 1, 2)], [0u64, 1, 2], mut parent[..3]) == 1
+    assert brush_seams([tri(0, 1, 3)], [0u64, 1, 2], mut parent[..3]) == 0
+    assert brush_seams([], [1u64, 1, 2], mut parent[..3]) == 0
+    assert brush_seams([], [0u64, 0, 1], mut parent[..3]) == 0
+    assert brush_seams([], [], mut parent[..0]) == 1
+}
+
+test "brush seams flatten descending ancestors and leave unused copies independent" {
+    let ids = [0u64, 1, 2, 3, 3, 3, 3, 7, 8, 9, 10, 11, 12, 3]
+    let faces = [
+        tri(0, 6, 7), tri(5, 0, 8),
+        tri(1, 5, 9), tri(4, 1, 10),
+        tri(2, 4, 11), tri(3, 2, 12),
+    ]
+    let parent = [99u64; 14]
+    assert brush_seams(faces, ids, mut parent) == 1
+    assert parent == [0u64, 1, 2, 3, 3, 3, 3, 7, 8, 9, 10, 11, 12, 13]
+    assert brush_seams([tri(0, 1, 2)], ids, mut parent) == 1
+    for i in 0..14u64 { assert parent[i] == i }
+}

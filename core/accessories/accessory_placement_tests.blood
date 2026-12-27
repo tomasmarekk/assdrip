@@ -1,0 +1,180 @@
+namespace ad_core
+
+priv fn placement_fixture(kind: u32) -> AccessoryPose {
+    AccessoryPose {
+        turn: [head_axis(0), head_axis(1), head_axis(2)], center: panel_zero(),
+        joint: point3(0.1, 0.1, 0.0), anchor: point3(0.1, 0.1, 0.2),
+        height: 1.8, top: 1.8, waist: 1.1, kind, keep: 0, turns: 0, shaft: 0, collar: 0,
+    }
+}
+
+test "accessory heading uses the heel above dense laces and the lower blade of a tie" {
+    let v = panel_zero()
+    let shoe = [point3(0.0, 0.4, -0.5), point3(0.0, 0.2, 0.45), point3(0.0, 0.2, 0.5)]
+    let span = point3(0.5, 1.0, 1.0)
+    assert accessory_forward(shoe, FIT_SHOE, v, span) == 1
+    assert accessory_forward(shoe, FIT_BELT, v, span) == 2
+    assert accessory_forward(shoe, FIT_HOOD, v, span) == 1
+    let tie = [point3(0.1, -0.1, 0.0), point3(-0.2, 0.1, 0.1)]
+    assert accessory_forward(tie, FIT_TIE, v, span) == 4
+    assert accessory_forward(tie, 90, v, span) == 0
+}
+
+test "accessory knot lift preserves the tail and rear collar" {
+    let neck = point3(0.0, 1.4, -0.01)
+    let points = [point3(0.0, 1.36, 0.065), point3(0.0, 1.42, -0.066), point3(0.0, 1.0, 0.135)]
+    fit_knot(neck, 1.7, mut points)
+    assert points[0].y > 1.39 && points[0].z == 0.065
+    assert points[1].y == 1.42 && points[1].z == -0.066
+    assert points[2].y == 1.0 && points[2].z == 0.135
+}
+
+@tag("native")
+test "accessory placement reports absent landmarks separately from corrupt input" {
+    let unused = [0u32]
+    let missing = [panel_zero(), point3(-0.1, 1.8, 0.0)]
+    let points = [point3(-0.1, 0.0, 0.0), point3(0.1, 0.1, 0.3)]
+    assert accessory_place(placement_fixture(FIT_SHOE), missing, mut points, [], mut unused[..0]) == 2
+    assert accessory_place(placement_fixture(FIT_BELT), missing, mut points, [], mut unused[..0]) == 3
+    assert accessory_place(placement_fixture(FIT_GLASSES), missing, mut points, [], mut unused[..0]) == 4
+    assert accessory_place(placement_fixture(0), missing, mut points, [], mut unused[..0]) == 0
+    points[1].x = std.f64.INFINITY
+    assert accessory_place(placement_fixture(FIT_HAT), missing, mut points, [], mut unused[..0]) == 0
+}
+
+@tag("native")
+test "accessory placement seats a retained belt on the waist without including wrists" {
+    let unused = [0u32]
+    let body = [point3(0.01, 0.1, -0.09), point3(0.19, 0.1, 0.11), point3(0.7, 0.1, 0.03)]
+    let points = [point3(-0.08, -0.02, -0.05), point3(0.08, 0.02, 0.05)]
+    let pose = placement_fixture(FIT_BELT)
+    pose.keep = 1
+    assert accessory_place(pose, body, mut points, [], mut unused[..0]) == 1
+    let center = scale3(add3(points[0], points[1]), 0.5)
+    assert pattern_norm(sub3(center, point3(0.1, 0.1, 0.01))) < 1e-12
+    assert (points[1].x - points[0].x - 0.16).abs() < 1e-12
+}
+
+@tag("native")
+test "accessory placement seats the band solver's knot without a second transform" {
+    let unused = [0u32]
+    let points = [point3(0.0, 1.36, 0.065), point3(0.0, 1.0, 0.135)]
+    let pose = placement_fixture(FIT_TIE)
+    pose.anchor = point3(0.0, 1.4, -0.01)
+    pose.collar = 2
+    assert accessory_place(pose, [], mut points, [], mut unused[..0]) == 1
+    assert points[0].y > 1.39 && points[1].y == 1.0
+}
+
+test "accessory routes keep placement, correction, skeleton and layer pressure in sync" {
+    let p = accessory_route(PROP_TIE, 0, 0, 1, 0)
+    assert p.transfer == 1 && p.contact == 1 && p.outward == 100 && p.collar == 1
+    let hood = accessory_route(PROP_HOOD, 0, 0, 1, 0)
+    assert hood.layout == 1 && hood.transfer == 2 && hood.contact == 2 && hood.outward == 0 && hood.collar == 0
+    let turned = accessory_route(PROP_HOOD, 2, 0, 0, 0)
+    assert turned.layout == 0 && turned.transfer == 3 && turned.contact == 1
+    let shoes = accessory_route(PROP_PAIR, 0, 0, 0, 0)
+    assert shoes.layout == 3 && shoes.separate == 1 && shoes.contact == 3
+    let kept = accessory_route(PROP_PAIR, 0, 1, 0, 0)
+    assert kept.layout == 3 && kept.separate == 0 && kept.contact == 0
+    let hands = accessory_route(PROP_GLOVES, 0, 0, 0, 0)
+    assert hands.layout == 5 && hands.contact == 4 && hands.separate == 0
+    let manual = accessory_route(PROP_GLOVES, 4, 0, 0, 0)
+    assert manual.layout == 4 && manual.contact == 5
+    let hat = accessory_route(PROP_HAT, 0, 0, 0, 2)
+    assert hat.head == 1 && hat.contact == 1 && hat.invalid_mount == 0
+    let fixed = accessory_route(PROP_HAT, 0, 1, 0, 2)
+    assert fixed.head == 0 && fixed.contact == 0
+}
+
+@tag("native")
+test "an unused turn is deferred until the component exists and invalid flags publish nothing" {
+    let v = panel_zero()
+    let text = [0u8]
+    let p = AccessoryPlan { kind: PROP_TIE, mount: 1, turns: 255 }
+    assert accessory_plan(mut p, [], v, v, AccessoryResult {}, mut text[..0]) == 1 && p.invalid_mount == 1
+    assert accessory_plan(mut p, [v], v, v, AccessoryResult {}, mut text[..0]) == 2
+    p.kind = PROP_PACK
+    assert accessory_plan(mut p, [v], v, v, AccessoryResult {}, mut text[..0]) == 3
+    p.kind = PROP_PAIR
+    assert accessory_plan(mut p, [v], v, v, AccessoryResult {}, mut text[..0]) == 4
+    p.kind = 12
+    assert accessory_plan(mut p, [], v, v, AccessoryResult {}, mut text[..0]) == 0
+    p.kind = PROP_PACK
+    p.keep = 2
+    assert accessory_plan(mut p, [], v, v, AccessoryResult {}, mut text[..0]) == 0
+    assert p.shape == FIT_TIE && p.transfer == 1
+}
+
+test "a second shoe mirrors the fitted mesh and inverts the saved winding set" {
+    let source = point3(-2.0, 3.0, 4.0)
+    let target = point3(5.0, 7.0, 11.0)
+    for mask in 0u32..256 {
+        let points = [source, point3(-1.0, 5.0, 0.0)]
+        let reversed = [0u32; 8]
+        let n = 0u64
+        for i in 0u32..8 {
+            if mask & (1u32 << i) != 0 {
+                reversed[n] = i
+                n += 1
+            }
+        }
+        let other = [0u32; 8]
+        let count = mirror_shoe(source, target, mut points, reversed[..n], mut other)
+        assert count == 9 - n.to_u32()
+        assert points[0].x == 5.0 && points[0].y == 7.0 && points[0].z == 11.0
+        assert points[1].x == 4.0 && points[1].y == 9.0 && points[1].z == 7.0
+        let restored = [0u32; 8]
+        assert mirror_shoe(target, source, mut points, other[..8 - n], mut restored) == n.to_u32() + 1
+        assert std.slice.eq(reversed[..n], restored[..n])
+        assert points[1].x == -1.0 && points[1].y == 5.0 && points[1].z == 0.0
+    }
+    let points = [source]
+    let flipped = [0u32; 4]
+    assert mirror_shoe(source, target, mut points, [0, 0], mut flipped) == 0
+    assert mirror_shoe(source, target, mut points, [2, 1], mut flipped) == 0
+    assert mirror_shoe(source, target, mut points, [4], mut flipped) == 0
+}
+
+test "attachment publication distinguishes crossing, glove and mirror outcomes" {
+    let left = accessory_route(0, 0, 1, 0, 0)
+    assert left.peer == 2 && accessory_route(1, 0, 1, 0, 0).peer == 1
+    for kind in 2u8..12 { assert accessory_route(kind, 0, 0, 0, 0).peer == 0 }
+    let hands = accessory_route(PROP_GLOVES, 0, 0, 0, 0)
+    assert accessory_notice(hands, AccessoryResult { articulated: 1 }) ==
+        "Both gloves follow the fingers. Check the thumbs and cuffs in motion."
+    let right = accessory_route(PROP_GLOVE_RIGHT, 0, 0, 0, 0)
+    assert accessory_notice(right, AccessoryResult { opposite: 1, crossings: 12 }) ==
+        "Partial fit · 12 faces cross the body. Thumb looks reversed. Try Left under Hand placement.\nCheck the thumb and cuff in the reference pose before export."
+    let detail = AccessoryResult { mirrored: 1, crossings: 3 }
+    assert accessory_notice(left, detail) ==
+        "Partial fit · 3 faces cross the body in the reference pose. Adjust placement before export.\nBoth shoes attached. Each foot has its own layer."
+    let text = [0u8; 256]
+    assert report_attachment(hands, [], detail, mut text) == 0
+    assert report_attachment(left, [], detail, mut text[..1]) == 0
+    assert report_attachment(left, [], detail, mut text) == 1
+}
+
+@tag("native")
+test "accessory preparation chooses the side mask, transfer radius and rig limit" {
+    let v = panel_zero()
+    let text = [0u8]
+    for kind in 0u8..12 {
+        for limit in [0u64, 1, 7, 8, 9, 0xffffffffffffffff] {
+            let p = AccessoryPlan { kind, limit }
+            assert accessory_plan(mut p, [], v, v, AccessoryResult {}, mut text[..0]) == 1
+            if kind is 3 | 4 | 5 {
+                assert p.hands == kind - 2 && p.layout == 5
+            } else {
+                assert p.hands == 0
+            }
+            if kind == PROP_BELT || kind == PROP_TIE || kind == PROP_HOOD {
+                assert p.radius.to_bits() == 0.085f64.to_bits()
+                assert p.limit == (if limit < 8 { limit } else { 8u64 })
+                assert p.transfer == (if kind == PROP_BELT { 3u8 } else if kind == PROP_HOOD { 2u8 } else { 1u8 })
+            } else {
+                assert p.radius == 0.0 && p.limit == 0 && p.transfer == 0
+            }
+        }
+    }
+}

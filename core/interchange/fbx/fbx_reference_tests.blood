@@ -1,0 +1,55 @@
+namespace ad_core
+
+test "FBX reference merges repeated clusters across pages before normalizing" {
+    let matrix = [
+        0.0f64, 1.0, 0.0, 0.0,
+        -1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        4.0, -2.0, 7.0, 1.0,
+    ]
+    let points = [point3(1.0, 2.0, 3.0), point3(3.0, 1.0, -1.0)]
+    let counts = [1u32, 4]
+    let joints = [7u32, 3, 7]
+    let first = [
+        FbxTerm { cluster: 2, value: 0.1 },
+        FbxTerm { cluster: 0, value: 1.0 },
+        FbxTerm { cluster: 1, value: 6.0 },
+    ]
+    let last = [FbxTerm { cluster: 1, value: -0.0 }, FbxTerm { cluster: 2, value: 1.0 }]
+    let state = FbxRead { offset: 8 }
+    let out = [Influence { bone: 0, weight: 0.0 }; 3]
+    assert fbx_reference(matrix, joints, first, mut points, mut counts, mut state, mut out) == 5
+    assert state.next == 1 && state.offset == 9 && state.consumed == 2 && state.count == 2
+    assert points[0] == point3(2.0, -1.0, 13.0) && points[1] == point3(3.0, 1.0, -1.0)
+    assert out[0].bone == 7 && out[0].weight == 1.0
+    assert fbx_reference(matrix, joints, last, mut points, mut counts, mut state, mut out[1..]) == 1
+    assert points[1] == point3(3.0, 1.0, 5.0)
+    assert out[1].bone == 3 && out[1].weight == 0.75
+    assert out[2].bone == 7 && out[2].weight == 0.25
+    assert counts[0] == 9 && counts[1] == 11 && state.next == 2 && state.offset == 11
+}
+
+test "FBX reference rejects malformed pages and prioritizes term errors" {
+    let matrix = [0.0f64; 16]
+    let points = [panel_zero()]
+    let counts = [1u32]
+    let joints = [0u32]
+    let state = FbxRead {}
+    let out = [Influence { bone: 0, weight: 0.0 }; 1]
+    let terms = [FbxTerm { cluster: 1, value: -1.0 }]
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 2
+    terms[0].cluster = 0
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 3
+    terms[0].value = 0.0
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 4
+    terms[0].value = 1.0
+    state = FbxRead { consumed: 2 }
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 0
+    state = FbxRead { count: 66 }
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 0
+    state = FbxRead {}
+    assert fbx_reference(matrix[..15], joints, terms, mut points, mut counts, mut state, mut out) == 0
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out[..0]) == 0
+    state = FbxRead { offset: 0xffffffff }
+    assert fbx_reference(matrix, joints, terms, mut points, mut counts, mut state, mut out) == 0
+}

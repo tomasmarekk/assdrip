@@ -1,0 +1,77 @@
+namespace ad_core
+
+priv fn outline_camera() -> OutlineView {
+    let v = gizmo_view(HANDLE_MOVE)
+    OutlineView {
+        matrix: v.matrix, mid: [50.0, 50.0], size: [100.0, 100.0],
+        plane: [0.0; 4], first: 0, end: 2, mode: 0,
+        finding: [OUTLINE_NONE; 3], review: [OUTLINE_NONE; 2],
+    }
+}
+
+priv fn outline_output() -> OutlineDrawing {
+    OutlineDrawing {
+        dots: [pixel(0.0, 0.0); 2048], count: 0,
+        paths: [OutlinePath { xy: [pixel(0.0, 0.0); 6], count: 0 }; 4],
+    }
+}
+
+test "overlay samples before isolation and enforces the center limit" {
+    let view = outline_camera()
+    let out = outline_output()
+    let points = [point3(-0.25, 0.5, 0.0), point3(0.5, -0.5, 0.5)]
+    let faces = [tri(0, 0, 0), tri(1, 1, 1)]
+    let hits = [0u32; 2049]
+    hits[1] = 1
+    hits[2048] = 1
+    assert view_outline(view, points, faces, hits[..2048], [], [], mut out) == 1
+    assert out.count == 2048 && out.dots[0].x == 37.5 && out.dots[0].y == 25.0
+    assert view_outline(view, points, faces, hits, [], [], mut out) == 1
+    assert out.count == 1025 && out.dots[1024].x == 75.0
+    view.first = 1
+    assert view_outline(view, points, faces, hits, [], [], mut out) == 1
+    assert out.count == 1 && out.dots[0].x == 75.0 && out.dots[0].y == 75.0
+}
+
+test "overlay clips scan segments but suppresses a partial review triangle" {
+    let view = outline_camera()
+    let out = outline_output()
+    let points = [point3(-1.0, 0.0, 0.0), point3(1.0, 0.0, 0.5), point3(0.0, 1.0, 1.0)]
+    let faces = [tri(0, 1, 2), tri(2, 2, 2)]
+    view.finding = [0, 1, OUTLINE_NONE]
+    view.review = [0, 1]
+    view.plane = [1.0, 0.0, 0.0, 0.0]
+    assert view_outline(view, points, faces, [0, 1], [], [], mut out) == 1
+    assert out.count == 1 && out.paths[0].count == 6 && out.paths[1].count == 6
+    assert out.paths[0].xy[0].x == 50.0 && out.paths[0].xy[1].x == 100.0
+    assert out.paths[2].count == 0 && out.paths[3].count == 3
+    view.mode = OUTLINE_STRETCH
+    view.finding = [0, 1, 0]
+    assert view_outline(view, points, faces, [], [], [], mut out) == 1
+    assert out.count == 0 && out.paths[0].count == 2 && out.paths[1].count == 0
+    assert out.paths[0].xy[0].x == 100.0 && out.paths[0].xy[1].x == 50.0
+    view.matrix[15] = -1.0
+    assert view_outline(view, points, faces, [0], [], [], mut out) == 1
+    assert out.count == 0 && out.paths[0].count == 0 && out.paths[3].count == 0
+}
+
+test "overlay body contact survives garment isolation and rejects broken indices" {
+    let view = outline_camera()
+    let out = outline_output()
+    let points = [point3(0.5, 0.0, 0.1)]
+    let faces = [tri(0, 0, 0)]
+    view.end = 0
+    view.mode = OUTLINE_CONTACT
+    view.finding = [0, 0, OUTLINE_NONE]
+    assert view_outline(view, points, faces, [], points, faces, mut out) == 1
+    assert out.paths[0].count == 0 && out.paths[1].count == 6
+    assert view_outline(view, points, faces, [], [], faces, mut out) == 0
+    view.mode = OUTLINE_STRETCH
+    view.end = 1
+    assert view_outline(view, points, faces, [], [], [], mut out) == 0
+    view.mode = 0
+    assert view_outline(view, points, faces, [1], [], [], mut out) == 0
+    assert view_outline(view, points, [tri(2, 0, 0)], [0], [], [], mut out) == 0
+    view.end = 2
+    assert view_outline(view, points, faces, [], [], [], mut out) == 0
+}

@@ -1,0 +1,400 @@
+namespace ad_core
+
+priv struct CuffScan {
+    next: u64 = 0
+    used: u64 = 0
+    nodes: u64 = 0
+    rows: u64 = 0
+    phase: u64 = 0
+    selected: u64 = 0
+    buckets: u64 = 0
+    reserve: u64 = 0
+    capacity: u64 = 0
+    corners: u64 = 0
+    edges: u64 = 0
+    retained: u64 = 0
+}
+
+@derive(Copy)
+priv struct CuffFace {
+    id: u32 = 0
+    nodes: [u32; 3] = [0; 3]
+}
+
+@derive(Copy)
+priv struct CuffIsland {
+    faces: u32 = 0
+    boundary: u32 = 0
+    blocked: u32 = 0
+    shared: u32 = 0
+}
+
+// A corner carries the point index instead of duplicating three doubles.
+// Lookups compare all 224 bits (three canonical coordinates and a material).
+// One-based links only descend to newer entries, just as in exact_slot.
+@derive(Copy)
+priv struct CuffCorner {
+    point: u32 = 0
+    slot: u32 = 0
+    child: [u32; 2] = [0; 2]
+}
+
+priv fn cuff_corner(
+    points: [Position], point: u32, slot: u32, selected: bool,
+    mut scan: CuffScan, mut corners: [CuffCorner], mut starts: [u32],
+) -> Option<u32> {
+    let key = seam_position(points[point.to_u64()])
+    let branch = seam_bucket(key, slot.to_u64()) & (starts.len() - 1)
+    let parent = scan.nodes
+    let entry = starts[branch]
+    for depth in 0..225u64 {
+        if entry == 0 {
+            if !selected { return .Some(0xffffffff) }
+            let id = scan.nodes
+            if id >= corners.len() || id == 0xffffffff { return .None }
+            corners[id] = CuffCorner { point, slot }
+            scan.nodes += 1
+            if parent == id { starts[branch] = scan.nodes.to_u32() }
+            else { corners[parent].child[branch] = scan.nodes.to_u32() }
+            return .Some(id.to_u32())
+        }
+        let id = entry.to_u64() - 1
+        if id >= scan.nodes || (parent != scan.nodes && id <= parent) { return .None }
+        let saved = corners[id]
+        if saved.point.to_u64() >= points.len() { return .None }
+        if slot == saved.slot && (saved.point == point || seam_position(points[saved.point.to_u64()]) == key) {
+            return .Some(id.to_u32())
+        }
+        if depth == 224 { return .None }
+        // Interleave material and the upper coordinate halves first.
+        // Overlapping garments often share every position bit, and points
+        // widened from f32 share a long prefix of zero low bits.
+        if depth < 128 {
+            let axis = depth % 4
+            branch = if axis == 3 { (slot.to_u64() >> (depth / 4)) & 1 }
+                else { (key[axis] >> (32 + depth / 4)) & 1 }
+        } else {
+            let low = depth - 128
+            branch = (key[low % 3] >> (low / 3)) & 1
+        }
+        parent = id
+        entry = saved.child[branch]
+    }
+    .None
+}
+
+// Each undirected edge packs two separate three-bit records, one per
+// direction. Only a single incidence can qualify, so counts saturate at two.
+priv fn cuff_edges(
+    nodes: [u32; 3], selected: bool, mut scan: CuffScan,
+    mut sites: [ExactSite], mut buckets: [u32], mut values: [u8],
+) -> bool {
+    for j in 0..3u64 {
+        let a = nodes[j].to_u64()
+        let b = nodes[(j + 1) % 3].to_u64()
+        let key = [std.num.min(a, b), std.num.max(a, b), 0u64]
+        let .Some(i) = exact_insert(key, mut sites, mut buckets, scan.used) else { return false }
+        if i == scan.used {
+            scan.used += 1
+            values[i] = 0
+        }
+        let shift = if a < b { 0u8 } else { 4u8 }
+        if ((values[i] >> shift) & 3) < 2 { values[i] += 1u8 << shift }
+        if selected { values[i] |= 4u8 << shift }
+    }
+    true
+}
+
+priv fn cuff_island_valid(s: CuffIsland) -> bool {
+    s.faces <= 9 && s.boundary <= 3 && s.blocked <= 1 && s.shared <= 1 &&
+        (s.faces != 0 || s.boundary == 0)
+}
+
+// Only the first nine faces and three boundary contacts matter for the
+// decision. Merge every connected component before exposing any change.
+priv fn cuff_merge(mut a: CuffIsland, b: CuffIsland) {
+    a.faces = std.num.min(a.faces + b.faces, 9u32)
+    a.boundary = std.num.min(a.boundary + b.boundary, 3u32)
+    a.blocked |= b.blocked
+    a.shared |= b.shared
+}
+
+priv fn cuff_join(
+    points: [Position], faces: [Triangle], row: CuffFace, sites: [ExactSite], buckets: [u32],
+    values: [u8], mut parent: [u64], mut state: [CuffIsland],
+) -> bool {
+    let root = opening_root(mut parent, row.nodes[0].to_u64())
+    if root >= state.len() { return false }
+    let .Some(tri) = load_triangle(points, faces, row.id.to_u64()) else { return false }
+    let island = state[root]
+    if !cuff_island_valid(island) { return false }
+    for j in 1..3u64 {
+        let other = opening_root(mut parent, row.nodes[j].to_u64())
+        if other >= state.len() { return false }
+        if other != root {
+            if !cuff_island_valid(state[other]) { return false }
+            cuff_merge(mut island, state[other])
+            parent[other] = root
+        }
+    }
+    island.faces = std.num.min(island.faces + 1, 9u32)
+    for j in 0..3u64 {
+        let k = (j + 1) % 3
+        let a = row.nodes[j].to_u64()
+        let b = row.nodes[k].to_u64()
+        let key = [std.num.min(a, b), std.num.max(a, b), 0u64]
+        let .Some(f) = exact_lookup(key, sites, buckets) else { return false }
+        if f == sites.len() { return false }
+        let flags = values[f]
+        let reverse = if a < b { flags >> 4 } else { flags }
+        if a == b || (flags & 0x33) != 0x11 ||
+            !(cuff_distance_sq(tri[j], tri[k]) <= 0.005 * 0.005) { island.blocked = 1 }
+        if (reverse & 4) != 0 { island.boundary = std.num.min(island.boundary + 1, 3u32) }
+    }
+    state[root] = island
+    true
+}
+
+// Count and verify in bounded pages before any scratch allocation.
+// An empty cut never inspects the mesh. An all-selected cut still
+// validates every corner. Mixed input advances through four passes.
+priv fn cuff_selection(mut scan: CuffScan, faces: [Triangle], mask: [u8], n: u64) -> u32 {
+    let count = faces.len()
+    let end = std.num.min(count, scan.next + 4096)
+    if scan.phase == 0 {
+        for i in scan.next..end {
+            if mask[i] > 1 { return 0 }
+            scan.selected += mask[i].to_u64()
+        }
+    } else {
+        for i in scan.next..end {
+            let f = faces[i]
+            if f.a.to_u64() >= n || f.b.to_u64() >= n || f.c.to_u64() >= n { return 0 }
+        }
+    }
+    scan.next = end
+    if end < count { return 3 }
+    if scan.phase == 1 || scan.selected == 0 { return 2 }
+    if scan.selected > count { return 0 }
+    scan.next = 0
+    if scan.selected == count {
+        scan.phase = 1
+        return 3
+    }
+    scan.phase = 2
+    let bound = 3 * scan.selected
+    let hint = std.num.min(bound, std.num.clamp(n, 4096, 262144))
+    scan.buckets = 1
+    while scan.buckets < hint { scan.buckets *= 2 }
+    // A repeated triangle may reuse all three corners. New material
+    // slots can still require additional nodes in a later page.
+    let page = std.num.clamp(n, 256, 4096)
+    let initial = std.num.min(4096u64, std.num.min(scan.selected, count - scan.selected))
+    scan.reserve = std.num.min(bound, std.num.clamp(n, 6 * page, 262144))
+    scan.capacity = scan.reserve + 3 * initial
+    3
+}
+
+priv fn cuff_budget(mut scan: CuffScan, n: u64, count: u64) {
+    if scan.phase == 2 {
+        let more = 3 * std.num.min(count - scan.next, std.num.clamp(n, 256, 4096))
+        scan.corners = std.num.min(3 * scan.selected, scan.nodes + more)
+        scan.edges = std.num.min(3 * scan.selected, scan.used + more)
+    } else if scan.phase == 3 {
+        let initial = std.num.min(4096u64, std.num.min(scan.selected, count - scan.selected))
+        let more = std.num.min(count - scan.next, std.num.clamp(scan.rows, initial, 4096))
+        scan.retained = scan.rows + more
+        // Every unordered pair occurs at most once, including self-loops.
+        let pairs = scan.nodes * (scan.nodes + 1) / 2
+        // The remaining page may contain only faces already indexed.
+        // No face can ever introduce more than three distinct edges.
+        scan.edges = std.num.min(3 * count, std.num.min(pairs, scan.used + 3 * more))
+    }
+}
+
+priv fn cuff_grow<T: std.Copy>(mut values: Vec<T>, count: u64, zero: T) {
+    if values.len() < count {
+        values.reserve(count - values.len())
+        while values.len() < count { values.push(zero.clone()) }
+    }
+}
+
+// 1 publishes additions to the mask, 2 finishes unchanged, 3 cancels.
+// The caller owns only the result bitset and discards it on any failure.
+@export("ad_cuff_slivers")
+pub fn cuff_cut(
+    points: [Position], faces: [Triangle], mask: [u8], stop: StopToken, mut out: [u8],
+) -> u32 needs { Cancellation } {
+    let count = faces.len()
+    let n = points.len()
+    if count > 0xffffffff || mask.len() != count || out.len() != (count + 7) / 8 { return 0 }
+    if count == 0 { return 2 }
+    let scan = CuffScan {}
+    while scan.phase < 2 {
+        if stopped(stop) { return 3 }
+        let status = cuff_selection(mut scan, faces, mask, n)
+        if status != 3 { return status }
+    }
+    if stopped(stop) { return 3 }
+    if scan.buckets == 0 || scan.buckets > 262144 || scan.reserve > 262144 ||
+        scan.capacity > 262144 + 3 * 4096 { return 0 }
+    let starts = Vec.filled(scan.buckets, 0u32)
+    let buckets = Vec.filled(scan.buckets, 0u32)
+    let original = Vec.with_capacity<u8>(n)
+    while original.len() < n {
+        if stopped(stop) { return 3 }
+        original.resize_u8(std.num.min(n, original.len() + 4096), 0)
+    }
+    let positions = Vec.with_capacity<CuffCorner>(scan.reserve)
+    let sites = Vec.with_capacity<ExactSite>(scan.capacity)
+    let values = Vec.with_capacity<u8>(scan.capacity)
+    let rows: Vec<CuffFace> = []
+    let parent: Vec<u64> = []
+    let state: Vec<CuffIsland> = []
+    let pending = [0u8; 1024]
+    let changed = false
+    while scan.phase <= 5 {
+        if stopped(stop) { return 3 }
+        if scan.phase < 4 {
+            cuff_budget(mut scan, n, count)
+            if scan.edges > 3 * count || scan.corners > 3 * count || scan.retained > count { return 0 }
+            cuff_grow(mut positions, scan.corners, CuffCorner {})
+            cuff_grow(mut sites, scan.edges, ExactSite { key: [0; 3], child: [0; 2] })
+            values.resize_u8(sites.len(), 0)
+            if rows.len() > scan.retained { rows.truncate(scan.retained) }
+            cuff_grow(mut rows, scan.retained, CuffFace {})
+        }
+        let limit = if scan.phase < 4 { count } else { scan.rows }
+        let start = scan.next
+        // The costly corner walks use at most one quarter of a selection
+        // page before checking cancellation. Keep the smaller mesh bound.
+        let end = if scan.phase < 4 { std.num.min(count, start + std.num.clamp(n, 256, 1024)) } else { count }
+        let page = std.num.min(1024u64, limit - start)
+        if stopped(stop) { return 3 }
+        let status = cuff_slivers((scan.phase - 2).to_u32(), mut scan, points, faces[..end], mask[..end],
+            mut original, mut positions, mut starts, mut sites, mut buckets, mut values,
+            mut rows, mut parent, mut state, mut pending[..page])
+        if status != 1 || scan.next <= start || scan.next > limit || scan.used > sites.len() ||
+            scan.nodes > std.num.min(3 * count, 0xffffffffu64) || scan.rows > rows.len() { return 0 }
+        if scan.phase == 5 {
+            if stopped(stop) { return 3 }
+            for i in start..scan.next {
+                let id = rows[i].id.to_u64()
+                if id >= count || mask[id] != 0 || pending[i - start] > 1 { return 0 }
+                if pending[i - start] != 0 {
+                    out[id / 8] |= 1u8 << (id % 8).to_u8()
+                    changed = true
+                }
+            }
+        }
+        if scan.next < limit { continue }
+        if stopped(stop) { return 3 }
+        if scan.phase == 2 {
+            state.reserve(scan.nodes)
+            for i in 0..scan.nodes {
+                if i % 4096 == 0 && stopped(stop) { return 3 }
+                state.push(CuffIsland {})
+            }
+        } else if scan.phase == 3 {
+            if scan.rows == 0 { return 2 }
+            // Drop both corner tables before constructing the union forest.
+            positions = []
+            starts = []
+            original = []
+            parent.reserve(scan.nodes)
+            for i in 0..scan.nodes {
+                if i % 4096 == 0 && stopped(stop) { return 3 }
+                parent.push(i)
+            }
+        } else if scan.phase == 4 {
+            for i in 0..out.len() {
+                if i % 4096 == 0 && stopped(stop) { return 3 }
+                out[i] = 0
+            }
+        }
+        scan.next = 0
+        scan.phase += 1
+    }
+    if changed { 1 } else { 2 }
+}
+
+/// Index selected faces (0), classify retained faces (1), join complete
+/// islands (2), then write one page of pending decisions (3).
+priv fn cuff_slivers(
+    phase: u32, mut scan: CuffScan, points: [Position], faces: [Triangle], mask: [u8],
+    mut original: [u8], mut positions: [CuffCorner], mut starts: [u32],
+    mut sites: [ExactSite], mut buckets: [u32], mut values: [u8],
+    mut rows: [CuffFace], mut parent: [u64], mut state: [CuffIsland], mut out: [u8],
+) -> u32 {
+    if mask.len() != faces.len() || faces.len() > 0xffffffff || scan.used > sites.len() ||
+        values.len() != sites.len() || scan.rows > rows.len() || scan.nodes > 0xffffffff ||
+        (phase != 0 && scan.nodes != state.len()) { return 0 }
+    let start = scan.next
+    if phase < 2 {
+        if starts.len() == 0 || (starts.len() & (starts.len() - 1)) != 0 ||
+            scan.nodes > positions.len() || original.len() != points.len() || start >= faces.len() {
+            return 0
+        }
+        let selected = phase == 0
+        let end = std.num.min(start + 4096, faces.len())
+        for i in start..end {
+            if !selected && scan.rows == rows.len() { break }
+            scan.next = i + 1
+            if mask[i] > 1 { return 0 }
+            if (mask[i] != 0) != selected { continue }
+            let face = faces[i]
+            let corners = [face.a, face.b, face.c]
+            let nodes = [0u32; 3]
+            let shared = 0u8
+            let full = true
+            for j in 0..3u64 {
+                let v = corners[j].to_u64()
+                if v >= points.len() { return 0 }
+                if selected { original[v] = 1 }
+                shared |= original[v]
+                let .Some(id) = cuff_corner(points, corners[j], face.slot, selected, mut scan,
+                    mut positions, mut starts) else { return 0 }
+                if id == 0xffffffff {
+                    if selected { return 0 }
+                    full = false
+                } else if id.to_u64() >= scan.nodes { return 0 }
+                nodes[j] = id
+            }
+            if !full {
+                // Even one shared corner touching another panel protects
+                // the island. A partial triangle contributes no half-edges.
+                for id in nodes {
+                    if id != 0xffffffff { state[id.to_u64()].blocked = 1 }
+                }
+                continue
+            }
+            if !cuff_edges(nodes, selected, mut scan, mut sites, mut buckets, mut values) { return 0 }
+            if !selected {
+                state[nodes[0].to_u64()].shared |= shared.to_u32()
+                rows[scan.rows] = CuffFace { id: i.to_u32(), nodes }
+                scan.rows += 1
+            }
+        }
+        return if scan.next > start { 1 } else { 0 }
+    }
+    if phase > 3 || start >= scan.rows || parent.len() != state.len() ||
+        (phase == 3 && out.len() != std.num.min(1024u64, scan.rows - start)) { return 0 }
+    let end = std.num.min(start + 1024, scan.rows)
+    for i in start..end {
+        let row = rows[i]
+        if phase == 2 {
+            if !cuff_join(points, faces, row, sites[..scan.used], buckets, values, mut parent, mut state) {
+                return 0
+            }
+        } else {
+            let root = opening_root(mut parent, row.nodes[0].to_u64())
+            if root >= state.len() || row.id.to_u64() >= faces.len() { return 0 }
+            let island = state[root]
+            if !cuff_island_valid(island) || island.faces == 0 { return 0 }
+            let accept = island.blocked == 0 && island.faces <= 8 && island.boundary >= 3 && island.shared != 0
+            out[i - start] = if accept { 1u8 } else { 0u8 }
+        }
+    }
+    scan.next = end
+    1
+}

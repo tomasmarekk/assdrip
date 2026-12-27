@@ -1,0 +1,207 @@
+namespace ad_core
+
+test "armhole selects only a nonlinear apex beyond the exact threshold" {
+    let edge = ArmEdge { edge: 1, fraction: 0.25, threshold: 0.125 }
+    let weights = [Weight { bone: 1, value: 0.375 }, Weight { bone: 0, value: 1.0 },
+                   Weight { bone: 1, value: 1.0 }]
+    let spans = [BoundaryRow { start: 0, end: 1 }, BoundaryRow { start: 1, end: 2 },
+        BoundaryRow { start: 2, end: 3 }]
+    let marked = [0u8; 3]
+    assert armhole_select(edge, [0,1,2], spans, weights, [0,1], mut marked)
+    assert marked == [0u8;3]
+    weights[0].value = 0.5
+    assert armhole_select(edge, [0,1,2], spans, weights, [0,1], mut marked)
+    assert marked == [1u8;3]
+    assert !armhole_select(edge, [0,1,2], spans, weights, [0], mut marked)
+    spans[1].end = 0
+    assert !armhole_select(edge, [0,1,2], spans, weights, [0,1], mut marked)
+}
+
+test "armhole corners preserve signed floors, zero coefficients and panel identity" {
+    let a = ArmPoint { local: point3(-0.25, 0.25, 0.0), mask: 1.0 }
+    let b = ArmPoint { local: point3(0.0, -1.26, 0.0), mask: 0.0 }
+    let sites = [ArmSite { id: 0, amount: 0.0 }; 8]
+    let other = sites
+    let far = sites
+    assert armhole_corners(a.local, 0, mut sites)
+    assert armhole_corners(a.local, 1, mut other)
+    assert armhole_corners(b.local, 0, mut far)
+    let base = 26u64 + 37 * 256 + 32 * 65536
+    assert sites[0].id == base && sites[7].id == base + 1 + 256 + 65536
+    for i in 0..8 {
+        assert sites[i].id > 0 && other[i].id != sites[i].id
+        assert sites[i].amount == (if i < 4 { 0.25f64 } else { 0.0 })
+        assert far[i].id == 0 && far[i].amount == 0.0
+    }
+}
+
+test "armhole scatter keeps zero-coefficient corners private to their panel" {
+    let a = ArmPoint { local: point3(-0.25, 0.25, 0.0), mask: 1.0 }
+    let b = ArmPoint { local: point3(0.0, -1.26, 0.0), mask: 0.0 }
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 16]
+    let buckets = [0u32]
+    let out = [ArmSite { id: 99, amount: 1.0 }; 24]
+    let page = ArmPage {}
+    let local = [65535u16; 16]
+    let keys = [0u32; 16]
+    let active = [0u16; 3]
+    assert armhole_sites([a,a,b], [0,1,1], [1,0,1], mut sites, mut buckets, 0,
+        mut page, mut local[..0], mut keys[..0], mut active[..0], mut out[..0]) == 9
+    assert armhole_sites([a,a,b], [0,1,1], [], mut sites, mut buckets, 8,
+        mut page, mut local[..8], mut keys[..8], mut active, mut out) == 9
+    assert page.active == 1 && active[0] == 0 && page.keys == 4
+    for i in 0..8 {
+        if i < 4 { assert keys[i].to_u64() == i && out[i].id == i + 1 && out[i].amount == 0.25 }
+        else { assert out[i].id == 0 && out[i].amount == 0.0 }
+    }
+    assert armhole_sites([a,a], [0,1], [1,1], mut sites, mut buckets, 8,
+        mut page, mut local[..0], mut keys[..0], mut active[..0], mut out[..0]) == 17
+    assert armhole_sites([a,a,b], [0,1,1], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys, mut active, mut out) == 17
+    assert page.active == 2 && active[1] == 1 && page.keys == 8
+    assert out[8].id == 5 && keys[4] == 8 && out[8].amount == 0.25
+    // Reversing the panel order leaves plausible but stale local ranks.
+    let masked = ArmPoint { local: a.local, mask: -0.0 }
+    page.blend = 1
+    assert armhole_sites([masked,a,a], [0,1,0], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys, mut active, mut out) == 17
+    assert page.active == 2 && active[0] == 1 && active[1] == 2 && page.keys == 8
+    assert out[0].id == 1 && keys[0] == 8 && out[8].id == 5 && keys[4] == 0
+    page.blend = 0
+    assert armhole_sites([masked,a,a], [0,1,0], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys, mut active, mut out) == 17
+    assert page.active == 3 && page.keys == 8 && out[0].id == out[16].id
+    assert armhole_sites([a], [1], [1], mut sites, mut buckets, 16,
+        mut page, mut local[..0], mut keys[..0], mut active[..0], mut out) == 0
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys[..8], mut active[..1], mut out[..7]) == 0
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 17,
+        mut page, mut local, mut keys[..8], mut active[..1], mut out[..8]) == 0
+    assert armhole_sites([a], [2], [1], mut sites, mut buckets, 16,
+        mut page, mut local[..0], mut keys[..0], mut active[..0], mut out[..0]) == 0
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 16,
+        mut page, mut local[..15], mut keys[..8], mut active[..1], mut out[..8]) == 0
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys[..7], mut active[..1], mut out[..8]) == 0
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys[..8], mut active[..0], mut out[..8]) == 0
+    buckets[0] = 17
+    assert armhole_sites([a], [1], [], mut sites, mut buckets, 16,
+        mut page, mut local, mut keys[..8], mut active[..1], mut out[..8]) == 0
+}
+
+test "armhole carries raw sums across batches before the rib correction" {
+    let points = [ArmPoint { local: point3(0.0,0.0,0.0), mask: 1.0 }]
+    let rows = [BoundaryRow { start: 0, end: 1 }]
+    let sites = Vec.filled(8, ArmSite { id: 0, amount: 0.0 })
+    sites[0] = ArmSite { id: 1, amount: 0.5 }
+    let rib = Weight { bone: 0, value: 1.0 }
+    let arm = Weight { bone: 1, value: 1.0 }
+    let sums = [rib]
+    let out = [rib, rib]
+    let ends = [0u64]
+    assert armhole_field(0, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut out) == 1
+    assert ends[0] == 2 && out[0].value == 1.0 && out[1].value == 0.5
+    let adjusted = [rib, rib]
+    points[0].mask = 0.5
+    assert armhole_field(1, sites, points, [0], rows, [arm], [0, 1], [2], mut out, mut ends, mut adjusted) == 1
+    let blend = 0.25f64
+    let mass = (1.0 - 0.70 * blend) + 0.70 * (blend * (0.5 / 1.5))
+    assert ends[0] == 2 && adjusted[0].bone == 0 && adjusted[1].bone == 1
+    assert adjusted[1].value == mass * (1.0 + 0.12 * blend * (mass - 1.0))
+    assert adjusted[0].value == 0.70 * (blend * (1.0 / 1.5)) * (1.0 + 0.12 * blend * mass)
+}
+
+test "armhole rejects missing nodes, bad offsets, zero totals and short outputs" {
+    let points = [ArmPoint { local: point3(0.0,0.0,0.0), mask: 1.0 }]
+    let rows = [BoundaryRow { start: 0, end: 1 }]
+    let sites = Vec.filled(8, ArmSite { id: 0, amount: 0.0 })
+    let rib = Weight { bone: 0, value: 1.0 }
+    let arm = Weight { bone: 1, value: 1.0 }
+    let sums = [rib]
+    let out = [rib]
+    let ends = [0u64]
+    sites[0] = ArmSite { id: 2, amount: 1.0 }
+    assert armhole_field(0, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut out) == 0
+    sites[0].id = 1
+    assert armhole_field(0, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut out) == 2
+    assert ends[0] == 2 && sums[0].value == 1.0 && out[0].bone == 0
+    sums[0].value = 4.0
+    assert armhole_field(1, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut out) == 2
+    assert ends[0] == 2 && sums[0].value == 4.0
+    let full = [rib;2]
+    assert armhole_field(1, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut full) == 1
+    assert ends[0] == 2 && sums[0].value == 1.0
+    assert armhole_field(1, sites, points, [0], rows, [arm], [0, 1], [2], mut sums, mut ends, mut out) == 0
+    sums[0].value = 0.0
+    assert armhole_field(1, sites, points, [0], rows, [arm], [0, 1], [1], mut sums, mut ends, mut out) == 0
+}
+
+test "armhole skips geometric exclusions without consuming weight rows" {
+    let edge = ArmEdge { edge: 1, fraction: 0.25, threshold: 0.125 }
+    let skip = ArmEdge { edge: 3, fraction: 0.0, threshold: 0.0 }
+    let rib = Weight { bone: 0, value: 1.0 }
+    let arm = Weight { bone: 1, value: 1.0 }
+    let rows = [Weight { bone: 1, value: 0.375 }, rib, arm, Weight { bone: 1, value: 0.5 }, rib, arm]
+    let spans = [BoundaryRow { start: 0, end: 0 }; 6]
+    for i in 0..6 { spans[i] = BoundaryRow { start: i, end: i + 1 } }
+    let marked = [0u8;6]
+    assert armhole_select(skip, [6,7,8], spans, rows, [0,1], mut marked)
+    assert armhole_select(edge, [0,1,2], spans, rows, [0,1], mut marked)
+    assert armhole_select(skip, [6,7,8], spans, rows, [0,1], mut marked)
+    assert armhole_select(edge, [3,4,5], spans, rows, [0,1], mut marked)
+    assert marked == [0u8,0,0,1,1,1]
+    assert !armhole_select(edge, [0,1,2], spans[..2], rows, [0,1], mut marked)
+    assert !armhole_select(edge, [3,4,5], spans, rows[..3], [0,1], mut marked)
+    edge.edge = 4
+    assert !armhole_select(edge, [0,1,2], spans, rows[..3], [0,1], mut marked)
+}
+
+test "armhole field rejects stale active IDs and spans before normalization" {
+    let points = [ArmPoint { local: point3(0.0,0.0,0.0), mask: 1.0 }; 2]
+    let spans = [BoundaryRow { start: 0, end: 1 }; 2]
+    let sites = Vec.filled(16, ArmSite { id: 1, amount: 0.125 })
+    let w = Weight { bone: 0, value: 2.0 }
+    let sums = [w]
+    let out = [w;2]
+    let ends = [0u64;2]
+    for ids in [[0u16,2], [1u16,1], [1u16,0]] {
+        assert armhole_field(1, sites, points, ids, spans, [w], [1], [1], mut sums, mut ends, mut out) == 0
+    }
+    spans[1].end = 2
+    assert armhole_field(1, sites, points, [0,1], spans, [w], [1], [1], mut sums, mut ends, mut out) == 0
+    assert sums[0].value == 2.0 && ends == [0u64;2]
+}
+
+test "armhole projection and face selection stop at independent page boundaries" {
+    let n = 1025u64
+    let center = point3(0.0, 0.0, 0.0)
+    let positions = Vec.filled(n, point3(0.58, -0.47, 0.02))
+    positions[1].x += 0.04
+    positions[1024].x += 0.02
+    positions[1024].y += 0.001
+    let faces = Vec.filled(n, tri(0,0,0))
+    faces[1024] = tri(0,1,1024)
+    let source = Vec.filled(n, BoundaryRow { start: 0, end: 1 })
+    source[1024] = BoundaryRow { start: 1, end: 2 }
+    let weights = [Weight { bone: 0, value: 1.0 }, Weight { bone: 1, value: 1.0 }]
+    let points = Vec.filled(n, ArmPoint { local: center, mask: 0.0 })
+    let marked = Vec.filled(n, 9u8)
+    for stop in [0u64, 1024, n, n + 1024] {
+        let status = prepare_armhole(positions, faces, center, 1.0, source, weights,
+            [0,1], mut points, mut marked) { at => at == stop }
+        assert status == 1
+        assert marked[1024] == (if stop < n { 9u8 } else { 0u8 })
+    }
+    let done = prepare_armhole(positions, faces, center, 1.0, source, weights,
+        [0,1], mut points, mut marked) { _ => false }
+    assert done == 3 && marked[0] == 1 && marked[1] == 1 && marked[1024] == 1
+    assert marked[2] == 0 && marked[1023] == 0
+    let clear = prepare_armhole(positions, faces[..1024], center, 1.0, source, weights,
+        [0,1], mut points, mut marked) { _ => false }
+    assert clear == 2 && marked[0] == 0 && marked[1] == 0 && marked[1024] == 0
+    faces[1024] = tri(1025,0,1)
+    let bad = prepare_armhole(positions, faces, center, 1.0, source, weights,
+        [0,1], mut points, mut marked) { _ => false }
+    assert bad == 0
+}

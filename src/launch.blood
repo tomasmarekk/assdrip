@@ -1,0 +1,164 @@
+namespace assdrip
+
+@derive(Copy, Eq)
+priv enum Command {
+    Editor, Studio, ShareWardrobe, ExportFbx, ImportProject, ConnectWardrobe,
+    ExportWardrobe, CreateCharacter, ImportCaptures, InspectMesh, Refine,
+    ScanMotion, Bundle, ReadResult, FitSizes, StageTest,
+}
+
+@derive(Copy, Eq)
+priv struct Launch {
+    priv command: Command
+    priv flags: u8 = 0
+    priv first_value: u8 = 0
+}
+
+@derive(Copy, Eq)
+priv enum Usage { MissingSize, ConflictingTargets }
+
+// Explicit IDs keep the desktop ABI independent of enum layout.
+priv fn command_id(cmd: Command) -> u32 {
+    match cmd {
+        .Editor => 0,
+        .Studio => 1,
+        .ShareWardrobe => 2,
+        .ExportFbx => 3,
+        .ImportProject => 4,
+        .ConnectWardrobe => 5,
+        .ExportWardrobe => 6,
+        .CreateCharacter => 7,
+        .ImportCaptures => 8,
+        .InspectMesh => 9,
+        .Refine => 10,
+        .ScanMotion => 11,
+        .Bundle => 12,
+        .ReadResult => 13,
+        .FitSizes => 14,
+        .StageTest => 15,
+    }
+}
+
+priv fn is_document(path: str) -> bool {
+    let .Some(ext) = std.path.extension_view_in(.Windows, path) else { return false }
+    std.text.eq_ignore_ascii_case(ext, "json")
+}
+
+// The optional switches are ordered. After --sizes every token names a
+// wardrobe, even if the filename starts with two dashes.
+priv fn wardrobe(args: [str], team: bool) -> Launch fails { Usage } {
+    let flags: u8 = if team { 8 } else { 0 }
+    let i: u64 = 0
+    if consume(args, mut i, "--opaque") { flags |= 1 }
+    if consume(args, mut i, "--visible-only") { flags |= 2 }
+    if consume(args, mut i, "--sizes") {
+        if i == args.len() { fail Usage.MissingSize }
+        flags |= 4
+    } else {
+        if args.len() > i + 1 { fail Usage.ConflictingTargets }
+        if consume(args, mut i, "--visible") { flags |= 16 }
+        else if consume(args, mut i, "--all-imported") { flags |= 32 }
+    }
+    // Only the optional preset or the entire size list remains. Pass an
+    // offset into the original OS words, never a reconstructed pathname.
+    Launch { command: .ExportWardrobe, flags, first_value: i.to_u8() }
+}
+
+priv fn parse(args: [str]) -> Launch fails { Usage } {
+    let n = args.len()
+    if n == 0 { return Launch { command: .Studio } }
+    let first = args[0]
+    if (n == 1 || (n == 3 && args[1] == "--clip")) &&
+        !first.starts_with("--") && !is_document(first) {
+        return Launch { command: .Studio }
+    }
+    if n >= 3 && (first == "--export-wardrobe" || first == "--export-team") {
+        return wardrobe(args[3..n], first == "--export-team")?
+    }
+    if first == "--adapt-weights" { return Launch { command: .Refine, flags: 1 } }
+    let command: Command = match first {
+        "--share-wardrobe" if n == 5 || n == 6 => .ShareWardrobe,
+        "--export-fbx" if n == 3 => .ExportFbx,
+        "--import-project" if n == 4 => .ImportProject,
+        "--connect-wardrobe" if n == 5 => .ConnectWardrobe,
+        "--create-character" if n == 4 || n == 5 => .CreateCharacter,
+        "--import-captures" => .ImportCaptures,
+        "--inspect-mesh" => .InspectMesh,
+        "--refine-motion" => .Refine,
+        "--scan-motion" => .ScanMotion,
+        "--check-bundle" | "--new-ue-project" => .Bundle,
+        "--read-result" => .ReadResult,
+        "--fit-sizes" => .FitSizes,
+        "--stage-test" => .StageTest,
+        _ => .Editor,
+    }
+    Launch { command }
+}
+
+
+// Preserve the legacy commands that consume only their first operand.
+// Bundle usage is intentionally reported after verifying the installed
+// files. A syntactically valid size request may still fail in the catalog.
+priv fn operand_error(request: Launch, count: u64) -> str {
+    match request.command {
+        .ImportCaptures if count != 2 => "AD_CAPTURE  Expected --import-captures project.uproject",
+        .InspectMesh if count < 2 => "AD_PATH  Expected an imported garment or project",
+        .Refine if count != 3 => {
+            if request.flags == 1 { "AD_REFINE  Expected --adapt-weights <saved project> <new directory>" }
+            else { "AD_REFINE  Expected --refine-motion <saved project> <new directory>" }
+        },
+        .ScanMotion if count < 2 => "AD_SCAN  Expected project.assdrip or manifest.json",
+        .ReadResult if count < 2 => "AD_PATH  Expected --read-result result.json",
+        .FitSizes if count < 4 => "AD_SIZE  Expected --fit-sizes <project.assdrip> <new directory> <distance mm> <body name or profile hash>…",
+        .StageTest if count < 4 => "AD_EXPORT  Expected --stage-test project.assdrip copy.uproject GarmentName",
+        _ => "",
+    }
+}
+
+// Only the ordered actions cross the boundary. The host checks the
+// authority of the batch and binds the matching Windows operands.
+@repr(C)
+@derive(Copy)
+priv struct DesktopPlan {
+    priv command: u32
+    priv flags: u8 = 0
+    priv first_value: u8 = 0
+    priv actions: [u8; 4] = [0; 4]
+}
+
+priv const INSPECT: u8 = 1
+priv const INDEX: u8 = 2
+priv const BROWSE: u8 = 3
+priv const SHARE: u8 = 4
+priv const PRESETS: u8 = 5
+priv const CAPTURE: u8 = 6
+priv const IMPORT: u8 = 7
+priv const SAVE: u8 = 8
+priv const OPEN: u8 = 9
+priv const RECONNECT: u8 = 10
+
+priv fn desktop_plan(args: [str], request: Launch) -> DesktopPlan {
+    let plan = DesktopPlan {
+        command: command_id(request.command), flags: request.flags, first_value: request.first_value,
+    }
+    match request.command {
+        .ShareWardrobe => {
+            plan.actions = [INSPECT, INDEX, BROWSE, SHARE]
+        },
+        .ImportProject => {
+            plan.actions = [INSPECT, INDEX, IMPORT, SAVE]
+        },
+        .CreateCharacter => {
+            if args.len() == 5 {
+                plan.actions = [INSPECT, INDEX, CAPTURE, SAVE]
+            } else {
+                plan.actions = [PRESETS, CAPTURE, SAVE, 0]
+            }
+        },
+        .ConnectWardrobe => {
+            plan.actions = [OPEN, RECONNECT, SAVE, 0]
+        },
+        _ => {},
+    }
+    plan
+}

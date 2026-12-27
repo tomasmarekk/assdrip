@@ -1,0 +1,234 @@
+namespace ad_core
+
+// Test a strict majority above the binding seam on each independent
+// island. Small folds below the seam must not trigger a new fit.
+priv fn neck_matches(
+    g: NeckGuide, source: [Position], old: [Position], next: [Position], ids: [u64],
+) -> u32 {
+    let count = 0u64
+    let same = 0u64
+    for i in ids {
+        if i >= source.len() { return 0 }
+        if neck_level(g, source[i]) > 0.878 {
+            count += 1
+            let d = sub3(next[i], old[i])
+            if dot3(d, d) < 1e-18 { same += 1 }
+        }
+    }
+    if same > count / 2 { 1 } else { 2 }
+}
+
+// The two shoulder slopes are relative to the original drape, not
+// cumulative. The last trial restores only the detached collar.
+priv fn neck_lift(
+    old: [Position], collar: [u64], trial: u64, mut next: [Position],
+) -> bool {
+    if trial > 2 || old.len() != next.len() { return false }
+    let lift = if trial == 0 { 0.38f64 } else { 0.65 }
+    for i in collar {
+        if i >= old.len() { return false }
+        if trial == 2 {
+            next[i] = old[i]
+        } else {
+            let inward = (old[i].x - next[i].x).abs()
+            next[i].y = old[i].y + inward * lift
+        }
+    }
+    true
+}
+
+// Passes 0..6 fit the straps. The host checks strict crossings on the
+// borrowed placement (3) and again after trimming (4). A raised rim may
+// touch the chin even when the untrimmed band was clear.
+@export("ad_neckline_fit")
+pub fn neck_place_fit(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    plan: NeckPlan, body: DressBody, source: [Position], ids: [u64], old: [Position],
+    offset: f64, crossing: u32, mut step: NeckStep, mut straps: NeckStraps, mut next: [Position],
+) -> u32 {
+    if !neck_layout(plan, source.len(), ids.len()) || old.len() != source.len() ||
+        next.len() != old.len() || !offset.is_finite() || crossing > 1 || step.piece != 0 ||
+        step.pass > 11 || (step.pass >= 7 && step.next != 0) || (step.pass <= 7 && crossing != 0) {
+        return 0
+    }
+    let collar = ids[..plan.ends[0]]
+    if step.pass < 7 {
+        let status = neckline_fit(skin, faces, flags, order, nodes, plan.guide, body, source, collar,
+            ids[plan.ends[0]..plan.ends[1]], ids[plan.ends[1]..plan.ends[2]],
+            offset, mut step, mut straps, mut next)
+        if status == 0 { return 0 }
+        return 2
+    }
+    if step.pass == 11 {
+        step.pass = 12
+        return if crossing == 0 { 1u32 } else { 5u32 }
+    }
+    if step.pass > 7 && crossing == 0 {
+        step.pass = 11
+        return 4
+    }
+    if step.pass == 10 {
+        step.pass = 12
+        return if offset == 0.0 { 6u32 } else { 7u32 }
+    }
+    if !neck_lift(old, collar, step.pass - 7, mut next) { return 0 }
+    step.pass += 1
+    3
+}
+
+// Select a pending edit, then restore unchanged points exactly after the
+// fold guard. Return 1 for an attachment-only refresh or 2 + the edit count.
+priv fn neck_refit(
+    g: NeckGuide, source: [Position], old: [Position], collar: [u64], first: [u64],
+    second: [u64], upper: [u64], phase: u32, mut next: [Position], mut edit: [u8],
+) -> u64 {
+    let n = source.len()
+    if old.len() != n || next.len() != n || phase > 1 || !(g.height > 0.0) { return 0 }
+    if edit.len() != n { return 0 }
+    if phase == 0 {
+        let a = neck_matches(g, source, old, next, collar)
+        let b = neck_matches(g, source, old, next, first)
+        let c = neck_matches(g, source, old, next, second)
+        if a == 0 || b == 0 || c == 0 { return 0 }
+        for flag in mut edit { flag &= 0xfe }
+        if a == 1 && b == 1 && c == 1 { return 1 }
+        for i in upper {
+            if i >= n { return 0 }
+            edit[i] |= NECK_MOVED
+        }
+    }
+    let count = 0u64
+    for i in 0..n {
+        let d = sub3(next[i], old[i])
+        if dot3(d, d) < 1e-18 || (phase == 0 && edit[i] & NECK_MOVED == 0) {
+            next[i] = old[i]
+            edit[i] &= 0xfe
+        } else if edit[i] & NECK_MOVED != 0 { count += 1 }
+    }
+    2 + count
+}
+
+// The low bit belongs to the pending edit. The remaining bits are
+// immutable facts from the same document, captured before the first pass.
+priv const NECK_MOVED: u8 = 1
+priv const NECK_FIXED: u8 = 2
+priv const NECK_MASK: u8 = 4
+priv const NECK_LOCK: u8 = 8
+priv const NECK_LINING: u8 = 16
+
+// Defer the decision until *all* selected vertices have contributed.
+// Frozen points and painted masks have priority over weight locks.
+priv fn neck_permission(edit: [u8]) -> u64 {
+    let count = 0u64
+    let blocked = 0u8
+    for flags in edit {
+        if flags > 31 { return 0 }
+        if flags & NECK_MOVED != 0 {
+            blocked |= flags
+            count += 1
+        }
+    }
+    if count == 0 { return 2 }
+    if blocked & (NECK_FIXED | NECK_MASK) != 0 { return 3 }
+    if blocked & (NECK_LOCK | NECK_LINING) != 0 { return 4 }
+    5 + count
+}
+
+priv fn neck_rows(ends: [u32], count: u64, limit: u64) -> bool {
+    if ends.len() != count + 1 || ends[0] != 0 { return false }
+    let previous = 0u64
+    for end in ends {
+        let next = end.to_u64()
+        if next < previous || next > limit { return false }
+        previous = next
+    }
+    previous == limit
+}
+
+// An existing attachment may differ only in its binding. Compare f32
+// values, including +0 and -0 as equal, without changing their bit patterns.
+priv fn neck_attachment(
+    ids: [u64], prior: [u32], saved: [Influence], ends: [u32], weights: [Influence],
+    mut edit: [u8],
+) -> bool {
+    for i in ids {
+        if i >= edit.len() { return false }
+        let a = saved[prior[i].to_u64()..prior[i+1].to_u64()]
+        let b = weights[ends[i].to_u64()..ends[i+1].to_u64()]
+        if a.len() != b.len() {
+            edit[i] |= NECK_MOVED
+            continue
+        }
+        for j in 0..a.len() {
+            if a[j].bone != b[j].bone || a[j].weight != b[j].weight {
+                edit[i] |= NECK_MOVED
+                break
+            }
+        }
+    }
+    true
+}
+
+// The tentative weights have enough tail space for every original row.
+// Fill backwards so even a longer replacement cannot overwrite unread
+// weights, then return an ordinary zero-based CSR without a third skin.
+priv fn neck_binding(
+    collar: [u64], pendant: [u64], mut edit: [u8], prior: [u32], saved: [Influence],
+    mut ends: [u32], mut weights: [Influence],
+) -> u64 {
+    let n = edit.len()
+    if weights.len() < saved.len() || weights.len() > 0xffffffff ||
+        !neck_rows(prior, n, saved.len()) ||
+        !neck_rows(ends, n, weights.len() - saved.len()) { return 5 }
+    if pendant.len() != 0 {
+        if !neck_attachment(pendant, prior, saved, ends, weights, mut edit) ||
+            !neck_attachment(collar, prior, saved, ends, weights, mut edit) { return 0 }
+    }
+    let decision = neck_permission(edit)
+    if decision <= 5 { return decision }
+    let write = weights.len()
+    let i = n
+    while i != 0 {
+        i -= 1
+        let end = ends[i + 1].to_u64()
+        ends[i + 1] = write.to_u32()
+        if edit[i] & NECK_MOVED != 0 {
+            let j = end
+            if j > write { return 0 }
+            while j > ends[i].to_u64() {
+                j -= 1
+                write -= 1
+                weights[write] = weights[j]
+            }
+        } else {
+            let a = prior[i].to_u64()
+            let len = prior[i+1].to_u64() - a
+            if len > write { return 0 }
+            write -= len
+            for j in 0..len { weights[write+j] = saved[a+j] }
+        }
+    }
+    for j in 0..weights.len()-write { weights[j] = weights[write+j] }
+    for j in 1..ends.len() { ends[j] -= write.to_u32() }
+    decision
+}
+
+@export("ad_neckline_refit")
+pub fn neck_edit(
+    plan: NeckPlan, source: [Position], old: [Position], ids: [u64], upper: [u64],
+    phase: u32, mut next: [Position], mut edit: [u8], prior: [u32], saved: [Influence],
+    mut ends: [u32], mut weights: [Influence],
+) -> u64 {
+    if !neck_layout(plan, source.len(), ids.len()) || upper.len() != plan.upper ||
+        edit.len() != source.len() || old.len() != edit.len() { return 0 }
+    let collar = ids[..plan.ends[0]]
+    if phase == 2 {
+        if next.len() != 0 { return 0 }
+        return neck_binding(collar, ids[plan.ends[4]..], mut edit, prior, saved, mut ends, mut weights)
+    }
+    if prior.len() != 0 || saved.len() != 0 || ends.len() != 0 || weights.len() != 0 { return 0 }
+    let result = neck_refit(plan.guide, source, old, collar, ids[plan.ends[0]..plan.ends[1]],
+        ids[plan.ends[1]..plan.ends[2]], upper, phase, mut next, mut edit)
+    if result <= 2 { return result }
+    neck_permission(edit)
+}

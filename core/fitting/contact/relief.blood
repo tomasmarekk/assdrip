@@ -1,0 +1,523 @@
+namespace ad_core
+
+// A flat centre translates every corner of a bridging fold equally. The
+// cubic falloff carries nearby seams without creating new connectivity.
+@repr(C) @derive(Copy)
+pub struct ReliefPatch {
+    pub centre: Position
+    pub delta: Position
+    pub core: f64
+    pub radius: f64
+}
+
+@repr(C)
+pub struct ReliefSeed {
+    pub patch: ReliefPatch
+    pub rank: f64
+    pub face: u32
+    pub ordinal: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct ReliefChange {
+    pub uncertain: i64
+    pub improved: u64
+    pub stage: u64 = 0
+    pub cursor: u64 = 0
+}
+
+priv fn relief_patch(centre: Position, delta: Position) -> ReliefPatch {
+    // Smoothstep's maximum slope is 1.5. Limit differential motion along
+    // an edge to a third of its length even on a deep collar contact.
+    let d = panel_clamp(delta,0.0,0.026)
+    ReliefPatch { centre, delta: d, core: 0.0, radius: (panel_norm(d)*4.6).max(0.012) }
+}
+
+/// Two denotes a vertex of a crossing face. Only these vertices can seed
+/// the adjacent ring of ones. A single mask never expands beyond one ring.
+priv fn relief_mask(faces: [Triangle], crossings: [u32], mut mask: [u8]) -> u32 {
+    for value in mut mask { value = 0 }
+    for id in crossings {
+        if id.to_u64() >= faces.len() { return 0 }
+        let f = faces[id.to_u64()]
+        for i in [f.a.to_u64(),f.b.to_u64(),f.c.to_u64()] {
+            if i >= mask.len() { return 0 }
+            mask[i] = 2
+        }
+    }
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= mask.len() || b >= mask.len() || c >= mask.len() { return 0 }
+        if mask[a] == 2 || mask[b] == 2 || mask[c] == 2 {
+            if mask[a] == 0 { mask[a] = 1 }
+            if mask[b] == 0 { mask[b] = 1 }
+            if mask[c] == 0 { mask[c] = 1 }
+        }
+    }
+    1
+}
+
+/// Compact nearby candidates in vertex order. A positive return value
+/// encodes one plus the number of records written.
+priv fn relief_vertices(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], mask: [u8], mut output: [ReliefSeed],
+) -> u64 {
+    if cloth.len() != mask.len() { return 0 }
+    let count = 0u64
+    let z = point3(0.0,0.0,0.0)
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for i in 0..cloth.len() {
+        if mask[i] == 0 { continue }
+        let p = cloth[i]
+        if query_surface(points,faces,flags,order,nodes,[p],1,mut hit) != 1 { return 0 }
+        let .Some(gap) = opening_gap(hit[0],p) else { continue }
+        if gap >= -0.0001 { continue }
+        if count >= output.len() { return 0 }
+        let patch = relief_patch(p,scale3(hit[0].normal,0.001-gap))
+        output[count] = ReliefSeed { patch, rank: gap, face: 0 }
+        count += 1
+    }
+    count + 1
+}
+
+/// Sample each confirmed crossing at 45 lattice positions including all
+/// edges. Exclude a broad cap or a cut more than 14 mm inside a limb.
+priv fn relief_folds(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], crossings: [u32], mut output: [ReliefSeed],
+) -> u64 {
+    let count = 0u64
+    let z = point3(0.0,0.0,0.0)
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for id in crossings {
+        let .Some(t) = load_triangle(cloth,panels,id.to_u64()) else { return 0 }
+        let a = t[0]
+        let b = t[1]
+        let c = t[2]
+        let limit = 0.12f64 * 0.12
+        if panel_sq(sub3(a,b)) > limit || panel_sq(sub3(b,c)) > limit ||
+            panel_sq(sub3(c,a)) > limit { continue }
+        let depth = 0.0f64
+        let normal = z
+        for i in 0..9u64 {
+            for j in 0..(9-i) {
+                let x = scale3(scale3(sub3(b,a),i.to_f64()),0.125)
+                let y = scale3(scale3(sub3(c,a),j.to_f64()),0.125)
+                let p = add3(add3(a,x),y)
+                if query_surface(points,faces,flags,order,nodes,[p],1,mut hit) != 1 { return 0 }
+                let .Some(d) = opening_gap(hit[0],p) else { continue }
+                if -d > depth {
+                    depth = -d
+                    normal = hit[0].normal
+                }
+            }
+        }
+        if depth <= 0.0 || depth > 0.014 { continue }
+        if count >= output.len() { return 0 }
+        let centre = divide3(add3(add3(a,b),c),3.0)
+        let core = 0.0f64
+        for v in t { core = core.max(panel_norm(sub3(v,centre))) }
+        let delta = scale3(normal,depth+0.001)
+        let patch = ReliefPatch { centre, delta, core, radius: (6.0*(depth+0.001)).max(0.040) }
+        output[count] = ReliefSeed { patch, rank: -panel_sq(delta), face: id }
+        count += 1
+    }
+    count + 1
+}
+
+priv fn relief_contains(hits: [u32], id: u64) -> bool {
+    for hit in hits { if hit.to_u64() == id { return true } }
+    false
+}
+
+priv fn relief_variant(patch: ReliefPatch, fold: u32, j: u64) -> ReliefPatch {
+    if fold == 0 {
+        let amounts = [1.0f64,0.65,0.39,0.19,0.09]
+        return relief_patch(patch.centre,scale3(patch.delta,amounts[j]))
+    }
+    let widths = [1.0f64,0.4,2.2,0.55]
+    let amount = if j == 3 { 0.5f64 } else { 1.0f64 }
+    ReliefPatch {
+        centre: patch.centre, delta: scale3(patch.delta,amount),
+        core: (patch.core * widths[j]).min(0.080), radius: (patch.radius*amount).max(0.040),
+    }
+}
+
+/// Candidates are stably ordered by rank. Pick the first one outside
+/// earlier supports. Its position determines the full fallback sequence.
+/// Return 1 when no candidate remains, otherwise 2 plus its index.
+priv fn relief_select(
+    seeds: [ReliefSeed], centres: [Position], hits: [u32], fold: u32,
+) -> u64 {
+    if fold > 1 { return 0 }
+    if (fold == 0 && centres.len() >= 6) ||
+        (fold == 1 && (centres.len() >= 24 || hits.len() == 0)) { return 1 }
+    let radius = if fold == 1 { 0.009f64 } else { 0.018f64 }
+    for i in 0..seeds.len() {
+        if fold == 1 && !relief_contains(hits,seeds[i].face.to_u64()) { continue }
+        let patch = seeds[i].patch
+        let near = for p in centres {
+            if panel_sq(sub3(patch.centre,p)) < radius * radius { break true }
+        } else { false }
+        if near { continue }
+        return i+2
+    }
+    1
+}
+
+priv fn relief_map(
+    patch: ReliefPatch, points: [Position], initial: [Position], start: [Position], mut trial: [Position],
+) -> u32 {
+    let n = points.len()
+    if n != initial.len() || n != trial.len() || (start.len() != 0 && start.len() != n) ||
+        !finite3(patch.centre) || !finite3(patch.delta) ||
+        !(patch.radius > 0.0 && patch.radius.is_finite() && patch.core >= 0.0 && patch.core.is_finite()) { return 0 }
+    let bound = patch.core + patch.radius
+    for i in 0..n {
+        let p = points[i]
+        let sq = panel_sq(sub3(p,patch.centre))
+        trial[i] = p
+        if sq >= bound*bound { continue }
+        let t = 1.0 - (sq.sqrt()-patch.core).max(0.0)/patch.radius
+        let moved = add3(p,scale3(patch.delta,t*t*(3.0-2.0*t)))
+        if start.len() == 0 {
+            trial[i] = moved
+        } else if moved != p {
+            let local = add3(start[i],panel_clamp(sub3(moved,start[i]),0.0,0.015))
+            trial[i] = add3(initial[i],panel_clamp(sub3(local,initial[i]),0.0,0.026))
+        }
+        if !finite3(trial[i]) { return 0 }
+    }
+    1
+}
+
+priv fn relief_valid(faces: [Triangle], initial: [Position], trial: [Position], pressure: bool) -> u32 {
+    let fraction = if pressure { 0.36f64 } else { 0.34f64 }
+    if initial.len() != trial.len() { return 0 }
+    for i in 0..faces.len() {
+        let .Some(old) = load_triangle(initial,faces,i) else { return 0 }
+        let .Some(now) = load_triangle(trial,faces,i) else { return 0 }
+        if old[0] == now[0] && old[1] == now[1] && old[2] == now[2] { continue }
+        let a = face_cross(old[0],old[1],old[2])
+        let b = face_cross(now[0],now[1],now[2])
+        if !(dot3(a,b) > 0.0 && (pressure || panel_sq(b) >= 1e-28)) { return 1 }
+        for j in 0..3u64 {
+            let k = (j+1)%3
+            let d = sub3(old[j],old[k])
+            let change = sub3(sub3(now[j],now[k]),d)
+            if panel_sq(change) > fraction*fraction*panel_sq(d) { return 1 }
+        }
+    }
+    2
+}
+
+/// A new crossing can only be an already buried triangle emerging. Never
+/// trade an old cut for one on a previously clear panel.
+priv fn relief_buried(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], prior: [u32], next: [u32],
+) -> u32 {
+    if next.len() >= prior.len() { return 1 }
+    let z = point3(0.0,0.0,0.0)
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for id in next {
+        if relief_contains(prior,id.to_u64()) { continue }
+        let .Some(t) = load_triangle(cloth,panels,id.to_u64()) else { return 0 }
+        let buried = for p in t {
+            if query_surface(points,faces,flags,order,nodes,[p],1,mut hit) != 1 { return 0 }
+            if opening_gap(hit[0],p) is .Some(d) {
+                if d < -0.0001 { break true }
+            }
+        } else { false }
+        if !buried { return 1 }
+    }
+    2
+}
+
+priv fn relief_improves(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    before: [Position], after: [Position], mut change: ReliefChange,
+) -> u32 {
+    if before.len() != after.len() { return 0 }
+    let z = point3(0.0,0.0,0.0)
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for i in 0..before.len() {
+        let p = before[i]
+        let q = after[i]
+        if p == q { continue }
+        let a = 0.0f64
+        let b = 0.0f64
+        if query_surface(points,faces,flags,order,nodes,[p],1,mut hit) != 1 { return 0 }
+        if opening_gap(hit[0],p) is .Some(value) { a = value } else { change.uncertain -= 1 }
+        if query_surface(points,faces,flags,order,nodes,[q],1,mut hit) != 1 { return 0 }
+        if opening_gap(hit[0],q) is .Some(value) {
+            b = value
+        } else {
+            if a < -0.0001 { return 1 }
+            change.uncertain += 1
+        }
+        if b < -0.0001 && (a >= -0.0001 || b < a) { return 1 }
+        if a < -0.0001 && b > a + 0.0001 { change.improved = 1 }
+    }
+    2
+}
+
+// A pressure pass may improve the number of cuts while leaving a shallow
+// contact. A doubtful new sign does not veto it. A doubtful *old* sign
+// counts as zero clearance when testing a known, newly buried vertex.
+priv fn pressure_safe(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    before: [Position], after: [Position],
+) -> u32 {
+    for i in 0..before.len() {
+        let p = before[i]
+        let q = after[i]
+        if p == q { continue }
+        let .Some(now) = opening_hit(points, faces, flags, order, nodes, q) else { return 0 }
+        let .Some(gap) = opening_gap(now, q) else { continue }
+        if !gap.is_finite() { return 0 }
+        if gap >= -0.0001 { continue }
+        let .Some(old) = opening_hit(points, faces, flags, order, nodes, p) else { return 0 }
+        let prior = opening_gap(old, p).unwrap_or(0.0)
+        if !prior.is_finite() { return 0 }
+        if gap < prior - 0.00001 { return 1 }
+    }
+    2
+}
+
+// A hem must preserve its original triangles before a fresh crossing scan.
+// Review the resulting cuts against the current drape. Pressure proposals
+// have already cleared more faces and need both checks in that order.
+priv const HEM_SHAPE: u32 = 0
+priv const HEM_VERTEX: u32 = 1
+priv const HEM_FOLD: u32 = 2
+priv const PANEL_PRESSURE: u32 = 3
+
+/// Return 0 on a bad query, 1 to reject, 2 to accept, or 3 for a
+/// cancellation point before the next page of triangles or signed gaps.
+@export("ad_relief_check")
+pub fn relief_check(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    before: [Position], after: [Position], panels: [Triangle], prior: [u32], next: [u32],
+    mode: u32, mut change: ReliefChange,
+) -> u32 {
+    review_relief(points, faces, flags, order, nodes, before, after, panels, prior, next,
+        mode, mut change)
+}
+
+priv fn review_relief(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    before: [Position], after: [Position], panels: [Triangle], prior: [u32], next: [u32],
+    mode: u32, mut change: ReliefChange,
+) -> u32 {
+    if before.len() != after.len() || mode > PANEL_PRESSURE { return 0 }
+    let pressure = mode == PANEL_PRESSURE
+    let shape = pressure || mode == HEM_SHAPE
+    if shape && (prior.len() != 0 || next.len() != 0) { return 0 }
+    if change.stage == 0 {
+        if change.cursor != 0 || change.improved != 0 || change.uncertain != 0 { return 0 }
+        if mode == HEM_VERTEX && next.len() > prior.len() { return 1 }
+        if mode == HEM_FOLD {
+            let eligible = relief_buried(points,faces,flags,order,nodes,before,panels,prior,next)
+            if eligible != 2 { return eligible }
+        }
+        if shape && panels.len() != 0 {
+            change.stage = 1
+            return 3
+        }
+        if mode == HEM_SHAPE { return 2 }
+        if before.len() == 0 { return if mode == HEM_VERTEX { 1u32 } else { 2u32 } }
+        change.stage = 2
+        return 3
+    }
+    let start = change.cursor
+    if change.stage == 1 {
+        if !shape || start >= panels.len() || start % 2048 != 0 { return 0 }
+        let end = start + std.num.min(panels.len() - start, 2048)
+        let valid = relief_valid(panels[start..end], before, after, pressure)
+        if valid != 2 { return valid }
+        change.cursor = end
+        if end != panels.len() { return 3 }
+        if !pressure || before.len() == 0 { return 2 }
+        change.stage = 2
+        change.cursor = 0
+        return 3
+    }
+    let page = if pressure { 1024u64 } else { 512u64 }
+    if change.stage != 2 || mode == HEM_SHAPE || start >= before.len() || start % page != 0 { return 0 }
+    let end = start + std.num.min(before.len() - start, page)
+    let old = before[start..end]
+    let trial = after[start..end]
+    let valid = if pressure {
+        pressure_safe(points,faces,flags,order,nodes,old,trial)
+    } else {
+        relief_improves(points,faces,flags,order,nodes,old,trial,mut change)
+    }
+    if valid != 2 { return valid }
+    change.cursor = end
+    if end != before.len() { return 3 }
+    if mode == HEM_FOLD && change.uncertain > 0 { return 1 }
+    if mode == HEM_VERTEX && change.improved != 1 { return 1 }
+    2
+}
+
+// The owner keeps the private pose buffers and runs parallel crossing
+// scans. A scan describes exactly the pending variant of the last centre.
+// Seeds are collected once per pass, in the pose that started that pass.
+@repr(C)
+pub struct ReliefRun {
+    pub count: u64 = 0
+    pub cursor: u64 = 0
+    pub needed: u64 = 0
+    pub used: u64 = 0
+    pub stage: u32 = 0
+    pub variant: u32 = 0
+    pub centres: [Position; 24] = [panel_zero(); 24]
+}
+
+priv const HEM_COLLECT: u32 = 0
+priv const HEM_SEARCH: u32 = 1
+priv const FOLD_COLLECT: u32 = 2
+priv const FOLD_SEARCH: u32 = 3
+
+// Keep storage proportional to surviving candidates plus one page.
+// A short buffer yields before the next page, never midway through it.
+priv fn collect_relief(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], hits: [u32], mut mask: [u8],
+    mut seeds: [ReliefSeed], mut run: ReliefRun, cancelled: u64 -> bool,
+) -> u32 {
+    let fold = run.stage == FOLD_COLLECT
+    let limit = if fold { hits.len() } else { cloth.len() }
+    let page = if fold { 8u64 } else { 512u64 }
+    if run.used != 0 || run.variant != 0 || run.cursor > limit || run.count > run.cursor ||
+        run.cursor % page != 0 || (fold && limit > 256) { return 0 }
+    if !fold && run.cursor == 0 && relief_mask(panels,hits,mut mask) != 1 { return 0 }
+    while run.cursor < limit {
+        let start = run.cursor
+        if cancelled(start) { return 6 }
+        let end = std.num.min(start + page, limit)
+        let room = seeds.len() - run.count
+        let bound = end - start
+        if !fold && room < bound {
+            // A mostly clear garment can have a tiny occupied ring. Do
+            // not double the output for pages that cannot fill it.
+            bound = 0
+            for value in mask[start..end] { if value != 0 { bound += 1 } }
+        }
+        if room < bound {
+            run.needed = std.num.min(limit, std.num.max(run.count + bound, seeds.len()*2))
+            return 2
+        }
+        let size = if fold {
+            relief_folds(body, faces, flags, order, nodes, cloth, panels, hits[start..end], mut seeds[run.count..])
+        } else {
+            relief_vertices(body, faces, flags, order, nodes, cloth[start..end], mask[start..end], mut seeds[run.count..])
+        }
+        if size == 0 || size > end - start + 1 { return 0 }
+        run.count += size - 1
+        run.cursor = end
+    }
+    // A total rank plus insertion order matches stable ordering even when
+    // fold identifiers are not sorted. No additional sorting buffer.
+    for i in 0..run.count { seeds[i].ordinal = i.to_u32() }
+    std.slice.sort_unstable_by(mut seeds[..run.count]) { a, b =>
+        signed_rank(a.rank).cmp(signed_rank(b.rank)).then(a.ordinal.cmp(b.ordinal))
+    }
+    run.stage += 1
+    run.cursor = 0
+    1
+}
+
+priv fn check_hem(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], trial: [Position], panels: [Triangle], hits: [u32], next: [u32],
+    mode: u32, cancelled: u64 -> bool,
+) -> u32 {
+    let check = ReliefChange { uncertain: 0, improved: 0 }
+    loop {
+        let value = review_relief(body, faces, flags, order, nodes, base, trial, panels,
+            hits, next, mode, mut check)
+        if value != 3 { return value }
+        if cancelled(check.cursor) { return 6 }
+    }
+}
+
+/// 1 finishes, 2 grows candidate storage, 3 scans a provisional pose,
+/// 4 adopts it with its hits, 5 releases the vertex pass before folds.
+/// Cancellation (6) and invalid input (0) discard the entire search.
+@export("ad_relief_search")
+pub fn relief_search(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    panels: [Triangle], initial: [Position], current: [Position], start: [Position],
+    hits: [u32], next: [u32], mut trial: [Position], mut mask: [u8],
+    mut seeds: [ReliefSeed], mut run: ReliefRun, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    search_hem(body, faces, flags, order, nodes, panels, initial, current, start, hits, next,
+        mut trial, mut mask, mut seeds, mut run) { _ => stopped(stop) }
+}
+
+priv fn search_hem(
+    body: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    panels: [Triangle], initial: [Position], current: [Position], start: [Position],
+    hits: [u32], next: [u32], mut trial: [Position], mut mask: [u8],
+    mut seeds: [ReliefSeed], mut run: ReliefRun, cancelled: u64 -> bool,
+) -> u32 {
+    let n = initial.len()
+    let fold = run.stage >= FOLD_COLLECT
+    let width = if fold { 4u32 } else { 5u32 }
+    let pass = if fold { 1u32 } else { 0u32 }
+    if n > 0xffffffff || panels.len() > 0xffffffff || current.len() != n || trial.len() != n ||
+        run.stage > FOLD_SEARCH || run.variant > width || run.count > seeds.len() ||
+        run.used > (if fold { 24u64 } else { 6u64 }) || hits.len() > panels.len() ||
+        next.len() > panels.len() || (run.variant == 0 && next.len() != 0) { return 0 }
+    if fold {
+        if hits.len() > 256 || start.len() != n || mask.len() != 0 { return 0 }
+    } else if start.len() != 0 || (run.stage == HEM_COLLECT && mask.len() != n) { return 0 }
+    for id in next { if id.to_u64() >= panels.len() { return 0 } }
+    if hits.len() == 0 { return if run.variant == 0 { 1u32 } else { 0u32 } }
+    if run.stage == HEM_COLLECT || run.stage == FOLD_COLLECT {
+        let gathered = collect_relief(body, faces, flags, order, nodes, current, panels,
+            hits, mut mask, mut seeds, mut run, cancelled)
+        if gathered != 1 { return gathered }
+    }
+    if run.cursor > run.count || run.used > run.cursor { return 0 }
+    if run.variant != 0 {
+        if run.used == 0 { return 0 }
+        let mode = if fold { HEM_FOLD } else { HEM_VERTEX }
+        let grade = check_hem(body, faces, flags, order, nodes, current, trial, panels,
+            hits, next, mode, cancelled)
+        if grade == 2 {
+            run.variant = 0
+            return 4
+        }
+        if grade != 1 { return grade }
+    }
+    loop {
+        if run.variant == width { run.variant = 0 }
+        if run.variant == 0 {
+            if run.cursor == run.count { break }
+            if cancelled(run.cursor) { return 6 }
+            let found = relief_select(seeds[run.cursor..run.count], run.centres[..run.used], hits, pass)
+            if found == 0 { return 0 }
+            if found == 1 { break }
+            run.cursor += found - 1
+            run.centres[run.used] = seeds[run.cursor - 1].patch.centre
+            run.used += 1
+        }
+        if cancelled(run.cursor) { return 6 }
+        let patch = relief_variant(seeds[run.cursor - 1].patch, pass, run.variant.to_u64())
+        if relief_map(patch,current,initial,start,mut trial) != 1 { return 0 }
+        run.variant += 1
+        let valid = check_hem(body, faces, flags, order, nodes, initial, trial, panels,
+            [], [], HEM_SHAPE, cancelled)
+        if valid == 2 { return 3 }
+        if valid != 1 { return valid }
+    }
+    if fold || hits.len() > 256 { return 1 }
+    run = ReliefRun { stage: FOLD_COLLECT }
+    5
+}

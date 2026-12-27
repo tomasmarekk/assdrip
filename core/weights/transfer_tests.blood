@@ -1,0 +1,318 @@
+namespace ad_core
+
+test "binding strategy respects manual range, lining precedence, pins and automatic support" {
+    assert transfer_plan(0, 0, 0, 0, 1.0) == 3
+    assert transfer_plan(0, 1, 0, 0, 0.1) == 0
+    assert transfer_plan(1, 1, 0, 0, 0.30001) == 0
+    assert transfer_plan(1, 0, 0, 0, 0.0) == 1
+    assert transfer_plan(4, 0, 0, 0, 0.1) == 0
+    assert transfer_plan(1, 0, 0, 2, 0.1) == 0
+    for cut in 1..4 {
+        for pins in 0..2 {
+            for automatic in 0..2 {
+                let mode = cut.to_u8()
+                let fixed = pins.to_u8()
+                let auto = automatic.to_u8()
+                assert transfer_plan(mode, auto, 1, fixed, 0.3) == 0x102
+                let plan = transfer_plan(mode, auto, 0, fixed, 0.3)
+                assert (plan & 0xff) == 4 + auto.to_u32()
+                assert ((plan & 0x200) != 0) == (cut == 2)
+                assert ((plan & 0x400) != 0) == (cut == 3)
+                assert ((plan & 0x800) != 0) == (pins == 0 && automatic == 1 && cut != 1)
+                assert ((plan & 0x100) != 0) == (pins == 0 && automatic == 1 && cut == 2)
+            }
+        }
+    }
+}
+
+test "transfer pages keep diagnostics, omit pinned and untrusted weights and report the exact capacity" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let nodes = [BvhNode { low: a, high: point3(1.0, 1.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let skin = [Influence { bone: 1, weight: 1.0 }, Influence { bone: 3, weight: 1.0 }, Influence { bone: 1, weight: 1.0 }]
+    let p = point3(0.25, 0.25, 0.002)
+    let cloth = [p, p, point3(0.25, 0.25, 0.1), p]
+    let normals = [point3(0.0, 0.0, 1.0); 4]
+    let hits = [motion_hit(0.0, 1), motion_hit(0.0, 1), motion_hit(0.0, 1), motion_hit(0.0, 1)]
+    let plans: [SeamPlan; 0] = []
+    let queries: [SeamQuery; 0] = []
+    let ok = [0u8; 4]
+    let ends = [0u64; 4]
+    let limit = 0.01
+    let row = [Weight { bone: 0, value: 0.0 }; 4]
+    for cap in 0..5 {
+        let status = transfer_samples([a,b,c], faces, [7], [0], nodes, [0,1,2,3], skin, cloth, normals,
+            [], mut limit, 0, [0,1,0,0], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row[..cap])
+        assert status == (if cap < 4 { 2u32 } else { 1u32 })
+        assert ok == [1u8, 1, 0, 1]
+        assert ends == [2u64, 2, 2, 4]
+        assert hits[1].distance == p.z
+    }
+    // A wide primary page keeps its pin even during a mask-only refill.
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        [], mut limit, 4, [0,1,0,0], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 1
+    assert ends == [2u64, 2, 2, 4]
+    assert row[0].bone == 1 && row[0].value == 0.75
+    assert row[3].bone == 3 && row[3].value == 0.25
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 0, [1,1,0,1], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 1
+    assert ends == [0u64; 4]
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 0, [1,0,0,1], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 0
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 0, [1,1,2,1], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 0
+}
+
+test "recovered pages preserve accepted probes on wide skin retries and share one island threshold" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let nodes = [BvhNode { low: a, high: add3(b,c), start: 0, end: 1, left: 0, right: 0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let skin = [Influence { bone: 1, weight: 1.0 }, Influence { bone: 3, weight: 1.0 }, Influence { bone: 1, weight: 1.0 }]
+    let p = point3(0.25, 0.0, 0.004)
+    let hits = [motion_hit(0.004, 1), motion_hit(0.125, 0), motion_hit(0.15, 0), motion_hit(0.151, 0)]
+    let plans: [SeamPlan; 0] = []
+    let queries: [SeamQuery; 0] = []
+    let ok = [1u8; 4]
+    let ends = [0u64; 4]
+    let limit = 0.01
+    let row = [Weight { bone: 0, value: 0.0 }; 4]
+    let ids = [0u64,1,2,3]
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [0,1,2,3], skin, [p;4], [],
+        ids, mut limit, 2, [], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row[..1]) == 2
+    assert ok == [1u8,0,0,0] && ends == [2u64; 4] && hits[0].ambiguous == 0
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        ids, mut limit, 4, [], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 1
+    assert ends == [2u64; 4] && row[1].bone == 3 && row[1].value == 0.25
+    hits[0] = motion_hit(0.004, 1)
+    limit = 0.0
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        ids, mut limit, 3, [], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 1
+    assert ok == [0u8,1,1,0] && ends == [0u64,2,4,4]
+    // The closest valid hit is outside the first page. Refilling a short
+    // write must use page IDs in the original order, without re-probing.
+    limit = 0.0
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        [3,2,0,1], mut limit, 3, [], [], mut plans, mut queries, mut hits, mut ok[..2], mut ends[..2], mut row[..1]) == 2
+    assert limit == 0.15 && ok[0] == 0 && ok[1] == 1 && ends[1] == 2
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        [3,2], mut limit, 4, [], [], mut plans, mut queries, mut hits, mut ok[..2], mut ends[..2], mut row) == 1
+    assert ends[0] == 0 && ends[1] == 2
+    assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+        [0,1], mut limit, 3, [], [], mut plans, mut queries, mut hits, mut ok[..2], mut ends[..2], mut row) == 1
+    assert ok[0] == 0 && ok[1] == 1 && ends[1] == 2
+    for pass in [3u32,4u32] {
+        assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+            [0,4], mut limit, pass, [], [], mut plans, mut queries, mut hits, mut ok[..2], mut ends[..2], mut row) == 0
+        assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+            [1], mut limit, pass, [], [], mut plans, mut queries, mut hits, mut ok[..2], mut ends[..2], mut row) == 0
+    }
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [0,1,2,3], skin, [p;4], [],
+        [4], mut limit, 2, [], [], mut plans, mut queries, mut hits, mut ok[..1], mut ends[..1], mut row) == 0
+    for v in [1u8, 2u8] {
+        ok[0] = v
+        assert transfer_samples([], faces, [], [], [], [0,1,2,3], skin, [], [],
+            ids, mut limit, 4, [], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 0
+    }
+    assert transfer_samples([], faces, [], [], [], [], [], [], [],
+        ids, mut limit, 3, [], [], mut plans, mut queries, mut hits, mut ok[..3], mut ends, mut row) == 0
+    assert transfer_samples([], faces, [], [], [], [], [], [], [],
+        [], mut limit, 5, [], [], mut plans, mut queries, mut hits, mut ok, mut ends, mut row) == 0
+}
+
+test "inseam pages keep trusted pinned contacts but generate probes only for free supported vertices" {
+    let a = point3(-1.0, -1.0, 0.0)
+    let b = point3(1.0, -1.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let nodes = [BvhNode { low: a, high: point3(1.0, 1.0, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let p = point3(0.002, -0.088, 0.001)
+    let cloth = [p, p, point3(0.002, -0.088, 0.2), p]
+    let normals = [point3(0.0, 0.0, 1.0); 4]
+    let hits = [motion_hit(0.0, 1), motion_hit(0.0, 1), motion_hit(0.0, 1), motion_hit(0.0, 1)]
+    let trusted = [0u8; 4]
+    let ends = [0u64; 4]
+    let limit = 0.1f64
+    let row = [Weight { bone: 0, value: 0.0 }; 4]
+    let plans = [SeamPlan { support: 0.0, field: 0.0, end: 0 }; 4]
+    let queries = [SeamQuery { point: a, basis: 0.0, node: 0 }; 130]
+    let seam = motion_spec()
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 1, [0,1,0,0], [seam], mut plans, mut queries, mut hits, mut trusted, mut ends, mut row) == 3
+    assert trusted == [1u8,1,0,1] && hits[1].distance == p.z
+    assert plans[0].end == 65 && plans[0].skip == 0
+    assert plans[1].end == 65 && plans[1].skip == 1
+    assert plans[2].end == 65 && plans[2].skip == 1
+    assert plans[3].end == 130 && plans[3].skip == 0
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 1, [0,1,0,0], [seam], mut plans, mut queries[..129], mut hits, mut trusted, mut ends, mut row) == 0
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 1, [1,1,0,1], [seam], mut plans, mut queries[..0], mut hits, mut trusted, mut ends, mut row) == 1
+    assert plans[3].end == 0 && ends == [0u64; 4]
+    assert motion_mix(seam, cloth, plans, [], [], [], [], hits, faces, [], [], mut ends, mut row) == 1
+    plans[0].skip = 2
+    assert motion_mix(seam, cloth, plans, [], [], [], [], hits, faces, [], [], mut ends, mut row) == 0
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 1, [1,2,0,1], [seam], mut plans, mut queries, mut hits, mut trusted, mut ends, mut row) == 0
+    assert transfer_samples([a,b,c], faces, [7], [0], nodes, [], [], cloth, normals,
+        [], mut limit, 1, [1,1,0,1], [seam,seam], mut plans, mut queries, mut hits, mut trusted, mut ends, mut row) == 0
+}
+
+priv fn test_island_pass(phase: u64) -> IslandPass {
+    IslandPass { phase: phase, next: 0, first: 0, group: 0, missing: 0,
+        used: 0, largest: 0, begin: 0, source: 0, band: 0.0 }
+}
+
+test "partial components still solve after a missing prefix and buffer growth" {
+    let absent = BoundaryRow { start: 0, end: 0 }
+    let rows = [absent, BoundaryRow { start: 0, end: 1 }, absent, absent, absent]
+    let order = [4u32, 0x80000002, 0, 1, 0x80000003]
+    let targets: [u32; 0] = []
+    let ids = [0u64; 5]
+    let page = test_island_pass(3)
+    assert transfer_islands(mut page, order, rows, mut ids[..3], [], mut targets, []) == 2
+    assert page.next == 4 && page.missing == 2 && page.used == 3
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 3
+    assert page.begin == 2 && page.used == 4 && ids[2] == 0 && ids[3] == 3
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 9
+    assert page.used == 2 && ids[0] == 4 && ids[1] == 2
+}
+
+test "paired lining requires its source, then projects only unpinned vertices" {
+    let order = [0x80000001u32, 2, 0x80000000]
+    let rows = [BoundaryRow { start: 0, end: 0 }; 3]
+    let ids = [0u64; 3]
+    let targets = [0u32; 2]
+    let init = test_island_pass(0)
+    assert transfer_islands(mut init, [], [], mut ids[..0], [1,0], mut targets, []) == 1
+    let blocked = test_island_pass(2)
+    assert transfer_islands(mut blocked, order, rows, mut ids, [], mut targets, []) == 9
+    assert blocked.used == 3 && ids == [1u64, 2, 0]
+    for row in mut rows { row.end = 1 }
+    let page = test_island_pass(2)
+    let flags = [2u8, 0, 0]
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 4
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 4
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 5
+    assert page.source == 0
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 6
+    assert page.used == 1 && ids[0] == 2
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 10
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, flags) == 1
+}
+
+test "trim needs a supported panel and rejects the entire retry over 2048 points" {
+    let rows = [BoundaryRow { start: 0, end: 0 }; 2050]
+    let order = [0u32; 2050]
+    let ids = [0u64; 2050]
+    let targets: [u32; 0] = []
+    for i in 0..2050 { order[i] = i.to_u32() }
+    order[2049] |= 0x80000000
+    order[2048] |= 0x80000000
+    rows[2049].end = 1
+    let large = test_island_pass(7)
+    assert transfer_islands(mut large, order, rows, mut ids, [], mut targets, []) == 9
+    assert large.used == 2049 && ids[2048] == 2048
+    order[2047] |= 0x80000000
+    let small = test_island_pass(7)
+    assert transfer_islands(mut small, order, rows, mut ids, [], mut targets, []) == 5
+    assert small.source == 0xffffffff
+    assert transfer_islands(mut small, order, rows, mut ids, [], mut targets, []) == 6
+    assert small.begin == 0 && small.used == 2048 && ids[2047] == 2047
+    assert transfer_islands(mut small, order, rows, mut ids, [], mut targets, []) == 6
+    assert small.begin == 2048 && small.used == 2049 && ids[2048] == 2048
+    rows[2049].end = 0
+    let all = test_island_pass(7)
+    assert transfer_islands(mut all, order, rows, mut ids, [], mut targets, []) == 9
+    assert all.used == 2050 && ids[2047] == 2047 && ids[2049] == 2049
+}
+
+test "rejected transfer cursors, malformed row spans and truncated component boundaries" {
+    let rows = [BoundaryRow { start: 1, end: 0 }]
+    let targets: [u32; 0] = []
+    let ids = [0u64]
+    let page = test_island_pass(3)
+    assert transfer_islands(mut page, [0x80000000], rows, mut ids, [], mut targets, []) == 0
+    rows[0].start = 0
+    assert transfer_islands(mut page, [0x80000001], rows, mut ids, [], mut targets, []) == 0
+    assert transfer_islands(mut page, [0], rows, mut ids, [], mut targets, []) == 0
+    page.next = 2
+    assert transfer_islands(mut page, [0x80000000], rows, mut ids, [], mut targets, []) == 0
+}
+
+test "a long unsupported island keeps one cutoff over all pages then starts a new band" {
+    let order = [0u32; 4098]
+    let ids = [0u64; 4098]
+    let rows = [BoundaryRow { start: 0, end: 0 }; 4098]
+    let targets: [u32; 0] = []
+    for i in 0..4098 { order[i] = i.to_u32() }
+    order[4096] |= 0x80000000
+    order[4097] |= 0x80000000
+    let page = test_island_pass(6)
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 4
+    assert page.next == 4096 && page.first == 0 && page.used == 4096
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 4
+    assert page.phase == 11 && page.next == 0
+    for i in 0..9 {
+        assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 8
+        assert page.begin == 512 * i && page.used == 4097 && ids[4096] == 4096
+        if i == 0 { assert page.band == 0.0 } else { assert page.band == 0.06 }
+        page.band = 0.06
+    }
+    assert transfer_islands(mut page, order, rows, mut ids, [], mut targets, []) == 8
+    assert page.begin == 4097 && page.used == 4098 && page.band == 0.0
+}
+
+priv fn idle_sleeve_scan() -> SleeveScan {
+    let zero = point3(0.0,0.0,0.0)
+    SleeveScan {
+        joints: [zero; 5], range: 0.1, present: 0,
+        ready: 0, flags: 0, passes: 0, relax: 0,
+    }
+}
+
+test "transfer landmarks preserve first matches and distinguish missing and invalid seams" {
+    let scan = idle_sleeve_scan()
+    let seam = motion_spec()
+    let arms: [u8; 0] = []
+    let names = "THIGH_Lthigh_lthigh_rcalf_lCALF_R"
+    let ends = [0u32,7,14,21,27,33]
+    let a = point3(-0.1,0.0,0.0)
+    let b = point3(0.1,0.0,0.0)
+    let c = point3(-0.1,-0.4,0.0)
+    let rest = [a,b,b,c,c]
+    assert plan_weights(3,1,0,0,0.1,names,ends,rest,mut arms,mut seam,mut scan) == 0xc05
+    assert seam.width == 0.2 && seam.phases == 8
+    assert plan_weights(3,1,0,1,0.1,names,ends,rest,mut arms,mut seam,mut scan) == 0x405
+    assert seam.phases == 4 && scan.ready == 0
+    assert plan_weights(3,1,0,0,0.1,names[..27],ends[..5],rest[..4],mut arms,mut seam,mut scan) == 5
+    rest[0].x = std.f64.INFINITY
+    assert plan_weights(3,1,0,0,0.1,names,ends,rest,mut arms,mut seam,mut scan) == 1
+    assert plan_weights(3,1,1,0,0.1,names,ends,rest,mut arms,mut seam,mut scan) == 0x102
+    ends[2] = 6
+    assert plan_weights(3,1,0,0,0.1,names,ends,rest,mut arms,mut seam,mut scan) == 0
+}
+
+test "sleeve routing detects helper names anywhere and does not invent a shoulder" {
+    let scan = idle_sleeve_scan()
+    let seam = motion_spec()
+    let arm = [0u8; 4]
+    let names = "hipUPPERARM_LUpperArm_Lleft_HaNdFK"
+    let ends = [0u32,3,13,23,34]
+    let a = point3(-0.1,0.0,0.0)
+    let b = point3(0.1,0.0,0.0)
+    let rest = [a,a,b,b]
+    assert plan_weights(2,1,0,0,0.1,names,ends,rest,mut arm,mut seam,mut scan) == 0xb05
+    assert arm[0] == 0 && arm[1] == 1 && arm[2] == 1 && arm[3] == 1
+    assert scan.present == 1 && scan.joints[0] == a && scan.ready == 1 && scan.relax == 1
+    assert plan_weights(2,1,0,1,0.1,names,ends,rest,mut arm,mut seam,mut scan) == 0x205
+    assert scan.relax == 0
+    assert plan_weights(2,1,0,0,0.1,names,ends,rest,mut arm[..3],mut seam,mut scan) == 0
+    assert plan_weights(2,0,0,0,0.1,"Arm", [0,3],rest[..1],mut arm[..1],mut seam,mut scan) == 0x204
+    assert scan.ready == 0
+    assert arm_influence("přeDloktí_ARM")
+    assert !arm_influence("HÄnd")
+}

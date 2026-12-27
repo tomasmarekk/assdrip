@@ -1,0 +1,266 @@
+namespace ad_core
+
+test "skip narrow spans before cancellation but stop before querying the affected knee" {
+    let a = panel_zero()
+    let b = point3(0.12,0.0,0.0)
+    let p = [a]
+    assert contour_allowance([],[],[],[],[],[a,a],1.0,0.016,1,mut p) == 2
+    assert contour_allowance([],[],[],[],[],[a,b],1.0,0.016,1,mut p) == 3
+    assert contour_allowance([],[],[],[],[],[a,b,a],0.0,0.0,1,mut p) == 2
+    let knee = [a,b,point3(0.0,0.01,0.0)]
+    assert contour_allowance([],[],[],[],[],knee,0.0,0.0,1,mut p) == 3
+    assert contour_allowance([],[],[],[],[],knee,0.0,0.0,0,mut p) == 0
+    assert contour_allowance([],[],[],[],[],[a],1.0,0.016,0,mut p) == 0
+    assert contour_allowance([],[],[],[],[],knee,1.0,0.0,0,mut p) == 0
+    assert p[0] == a
+}
+
+priv fn across_x(p: Position) -> Position {
+    point3(-p.x, p.y, p.z)
+}
+
+// Port of the original contour shoulder regression, including its
+// reflected and scaled cases and the three unaffected landmarks.
+test "ease follows the shoulders without moving the neck or cuff" {
+    let h = 1.68f64
+    let arm = point3(0.142, 1.35, -0.01)
+    let point = add3(arm, point3(0.01, -0.11, 0.02))
+    let result = armhole_ease(point, arm, h)
+    let back = sub3(point, point3(0.0, 0.0, 0.045))
+    let fold = rear_fold(back, arm, h)
+    assert fold.y < 0.0 && fold.z < 0.0 && panel_norm(fold) < 0.012
+    assert rear_fold(across_x(back), across_x(arm), h) == across_x(fold)
+    assert rear_fold(add3(point, point3(0.0, 0.0, 0.03)), arm, h) == panel_zero()
+    assert result.y < point.y - 0.02 && result.y > point.y - 0.035
+    assert result.z > point.z && result.x == point.x
+    assert armhole_ease(across_x(point), across_x(arm), h) == across_x(result)
+    let scaled = armhole_ease(scale3(point, 1.2), scale3(arm, 1.2), h * 1.2)
+    assert panel_norm(sub3(scaled, scale3(result, 1.2))) < 1e-10
+    for p in [point3(0.0,1.4,0.0),point3(0.47,1.0,0.05),point3(0.15,0.87,0.0)] {
+        assert armhole_ease(p, arm, h) == p
+    }
+    let points = [point, across_x(point)]
+    assert contour_allowance([], [], [], [], [], [arm, across_x(arm)], h, 0.016, 0, mut points) == 1
+    assert points[1] == across_x(points[0])
+}
+
+test "fold transform respects a lock, an untouched singleton and arbitrary root order" {
+    let z = panel_zero()
+    let x = point3(1.0,0.0,0.0)
+    let y = point3(0.0,1.0,0.0)
+    let source = [x, y, z, z, x, y]
+    let desired = [add3(x,y), scale3(y,2.0), y, x, scale3(x,2.0), z]
+    let parent = [1u64, 2, 2, 4, 4, 5]
+    let next = [0u64; 6]
+    let points = [z; 6]
+    assert shape_folds(source, desired, [0,0,0,1], mut parent, mut next, mut points) == 1
+    assert next[2] == 0 && next[0] == 1 && next[1] == 6
+    assert points[0] == desired[0] && points[1] == desired[1] && points[2] == y
+    assert points[3] == z && points[4] == x && points[5] == z
+    parent[4] = 6
+    assert shape_folds(source, desired, [], mut parent, mut next, mut points) == 0
+}
+
+test "fold repair delays writes until the last page and gives missing trim the last vote" {
+    let z = panel_zero()
+    let x = point3(1.0,0.0,0.0)
+    let y = point3(0.0,1.0,0.0)
+    let source = [x, y, z, z, x, y, z]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 },
+        Triangle { a: 6, b: 1, c: 2, slot: 0 }, Triangle { a: 1, b: 2, c: 3, slot: 0 }]
+    let old = [FacePair { first: 0, second: 2 }, FacePair { first: 2, second: 3 }]
+    let parent = [0u64, 1, 2, 3, 4, 5, 6]
+    let next = [0u64; 7]
+    let points = [y; 7]
+    let seen = [0u8; 2]
+    let plan = FoldPass { attempts: 0, phase: 0 }
+    let empty: Vec<u64> = []
+    let no_points: Vec<Position> = []
+    let unchanged = [SelfHit { first: 0, second: 2, coplanar: 1 }]
+    let added = [SelfHit { first: 0, second: 1, coplanar: 0 }]
+    assert fold_pass(source,faces,[],old,unchanged,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 1
+    assert seen == [1u8, 0] && plan.phase == 0
+    assert fold_pass(source,faces,[],old,added,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 1
+    assert parent[3] == 0 && parent[0] == 0 && plan.phase == 1
+    assert fold_pass(source,faces,[],old,[],mut seen,mut parent,[],mut empty,mut points,mut plan) == 2
+    assert parent[0] == 6 && seen == [0u8; 2] && points == [y; 7]
+    assert fold_pass(source,faces,[],old,added,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 0
+    assert fold_pass(source,faces,[1],old,[],mut seen,mut parent,source,mut next,mut points,mut plan) == 3
+    assert points == source && plan.attempts == 1
+    // A masked edit ignores missing pairs. The registered contact alone is clean.
+    let masked: Vec<u8> = []
+    assert fold_pass(source,faces,[],old,unchanged,mut masked,mut parent,[],mut empty,mut no_points,mut plan) == 1
+    assert fold_pass(source,faces,[],old,[],mut masked,mut parent,[],mut empty,mut points,mut plan) == 4
+    assert fold_pass(source,faces,[],old,[],mut masked,mut parent,[],mut empty,mut points,mut plan) == 0
+}
+
+test "fold repair stops after exactly twelve failed inspections" {
+    let source = [panel_zero(),point3(0.0,1.0,0.0),point3(1.0,0.0,0.0)]
+    let points = source
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }; 2]
+    let parent = [0u64, 1, 2]
+    let next = [0u64; 3]
+    let plan = FoldPass { attempts: 0, phase: 0 }
+    let empty: Vec<u64> = []
+    let no_points: Vec<Position> = []
+    let seen: Vec<u8> = []
+    let hits = [SelfHit { first: 0, second: 1, coplanar: 0 }]
+    let bad = [SelfHit { first: 0, second: 2, coplanar: 0 }]
+    assert fold_pass(source,faces,[],[],bad,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 0
+    for i in 0..12u64 {
+        assert fold_pass(source,faces,[],[],hits,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 1
+        let expected = if i == 11 { 5u32 } else { 3u32 }
+        assert fold_pass(source,faces,[],[],[],mut seen,mut parent,source,mut next,mut points,mut plan) == expected
+    }
+    assert fold_pass(source,faces,[],[],hits,mut seen,mut parent,[],mut empty,mut no_points,mut plan) == 0
+}
+
+test "sleeve model reproduces a single vertex and rejects unknown nodes" {
+    let p = point3(0.42, 0.18, 0.2)
+    let z = panel_zero()
+    let nodes = [LatticeNode { id: 0, weight: 0.125 }; 8]
+    let cells: Vec<SleeveCell> = []
+    let points = [p]
+    assert shape_cells([p], points, nodes, z, 0.1, mut cells, 1, { _ => false }) == 1
+    assert shape_sleeve([p], nodes, z, 0.1, cells, 0.0, 1.5, mut points) == 1
+    assert panel_norm(sub3(points[0], p)) < 1e-12
+    nodes[5].id = 1
+    assert shape_cells([p], points, nodes, z, 0.1, mut cells, 1, { _ => false }) == 0
+}
+
+test "knee allowance increases exterior separation only inside the knee band" {
+    let z = panel_zero()
+    let b = point3(1.0,0.0,0.0)
+    let c = point3(0.0,1.0,0.0)
+    let root = BvhNode { low: z, high: add3(b,c), start: 0, end: 1, left: 0, right: 0 }
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let p = point3(0.1, 0.09, 0.01)
+    let far = point3(0.1, 0.8, 0.01)
+    let points = [p, far]
+    assert contour_allowance([z,b,c], tri, [0], [0], [root], [z,b,point3(0.0,1.0,0.0)], 0.0, 0.0, 0, mut points) == 1
+    assert (points[0].z - 0.034).abs() < 1e-14 && points[1] == far
+}
+
+priv fn empty_sleeve() -> SleevePass {
+    SleevePass {
+        origin: panel_zero(), pitch: 1.0, center: 0.0, height: 1.0,
+        before: 0.0, after: 0.0, totals: [0.0; 2], count: 0, cursor: 0, used: 0, stage: 0,
+    }
+}
+
+test "sleeve grids detach only beyond the pocket boundary" {
+    let source = [panel_zero(); 3]
+    let fit = [point3(-0.117, 0.0, 0.0), point3(0.117, 0.0, 0.0), point3(-0.117000001, 0.0, 0.0)]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 24]
+    let nodes = Vec.with_capacity<LatticeNode>(24)
+    let buckets = [0u32; 8]
+    let pass = empty_sleeve()
+    pass.stage = 2
+    assert sleeve_stencils(source, fit, mut sites[..23], mut buckets, mut nodes, mut pass) == 0
+    assert sleeve_stencils(source, fit, mut sites, mut buckets, mut nodes, mut pass) == 3
+    assert pass.stage == 3 && pass.used == 16 && pass.cursor == 0
+    for i in 0..8u64 {
+        assert nodes[i].id == nodes[i + 8].id
+        assert nodes[i].id != nodes[i + 16].id
+        assert sites[nodes[i + 16].id].key[1] == sites[nodes[i].id].key[1] + 32
+    }
+}
+
+test "sleeve percentile preserves rank and strict improvement" {
+    let z = panel_zero()
+    let x = point3(0.2, 0.0, 0.0)
+    let y = point3(0.2, 1.0, 0.0)
+    let faces = [Triangle { a: 0, b: 1, c: 1, slot: 0 }; 1025]
+    let ratios: Vec<f64> = []
+    let pass = empty_sleeve()
+    pass.stage = 1
+    assert sleeve_measure([x, y], [x, y], faces, mut ratios, 3072, mut pass) == 3
+    assert pass.cursor == 1024 && pass.count == 2048
+    assert sleeve_measure([x, y], [x, y], faces, mut ratios, 3072, mut pass) == 1
+    assert pass.before == 1.0 && pass.count == 2050
+    pass.stage = 5
+    pass.before = 2.0
+    // At 2050 edges the high 20 are outside the 99th percentile.
+    for i in 0..20u64 { ratios[i] = 3.0 }
+    ratios[20] = 1.96
+    assert sleeve_measure([x, y], [x, y], faces, mut ratios, 3072, mut pass) == 1
+    assert pass.after == 1.96
+    pass.before = 2.00001
+    assert sleeve_measure([x, y], [x, y], faces, mut ratios, 3072, mut pass) == 2
+    pass = empty_sleeve()
+    pass.stage = 1
+    ratios.clear()
+    assert sleeve_measure([x, y], [x, y], faces, mut ratios, 3071, mut pass) == 0
+    assert sleeve_measure([z, z], [z, z], faces[..1], mut ratios, 3, mut pass) == 1
+    assert pass.before == 1.0
+}
+
+test "sleeve rank is exact above, below and at the sampled pivot" {
+    let v = [0.0f64; 2047]
+    for i in 0..v.len() { v[i] = i.to_f64() }
+    assert sleeve_peak(mut v) == 2026.0
+    for i in 0..v.len() { v[i] = (2046 - i).to_f64() }
+    assert sleeve_peak(mut v) == 2026.0
+    for i in 0..v.len() { v[i] = ((i * 13) % 17).to_f64() }
+    assert sleeve_peak(mut v) == 16.0
+}
+
+test "sleeve fit keeps strain exactly at the lower threshold" {
+    let points = [point3(0.2, 0.0, 0.0), point3(0.2, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 1, slot: 0 }]
+    let pass = empty_sleeve()
+    pass.stage = 1
+    pass.cursor = 1
+    pass.count = 2
+    pass.totals = [2.0, 2.0]
+    let ratios: Vec<f64> = [0.4, 1.6]
+    assert sleeve_measure(points, points, faces, mut ratios, 2, mut pass) == 1
+    ratios[1] = 1.600000000000001
+    assert sleeve_measure(points, points, faces, mut ratios, 2, mut pass) == 3
+    assert pass.stage == 2 && pass.cursor == 0 && pass.count == 0
+}
+
+test "cancellation after the last stencil stops before cells" {
+    let source = [point3(1.0,0.0,0.0), point3(1.0,1.0,0.0), point3(1.0,0.001,0.0)]
+    let points = source
+    points[2].z = 0.2
+    let original = points
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let strain = [-1.0f64; 2]
+    let stages: Vec<u64> = []
+    let result = sleeve_fit(source, mut points, faces, 0.0, 1.0, mut strain) { stage =>
+        stages.push(stage)
+        stage == 3
+    }
+    assert result == 3
+    assert stages.len() == 3 && stages[0] == 1 && stages[1] == 2 && stages[2] == 3
+    assert points == original && strain == [-1.0f64; 2]
+}
+
+test "every cancellation point including final publication is atomic" {
+    let source = [point3(1.0,0.0,0.0), point3(1.0,1.0,0.0), point3(1.0,0.001,0.0)]
+    let original = source
+    original[2].z = 0.2
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let points = original
+    let strain = [-1.0f64; 2]
+    let calls = 0u64
+    let ok = sleeve_fit(source, mut points, faces, 0.0, 1.0, mut strain) { _ =>
+        calls += 1
+        false
+    }
+    assert ok == 2 && strain[1] < strain[0] * 0.98 && points != original
+    for target in 1..calls + 1 {
+        points = original
+        strain = [-1.0f64; 2]
+        let step = 0u64
+        let result = sleeve_fit(source, mut points, faces, 0.0, 1.0, mut strain) { _ =>
+            step += 1
+            step == target
+        }
+        assert result == 3 && step == target
+        assert points == original && strain == [-1.0f64; 2]
+    }
+    assert sleeve_fit(source, mut points, faces, 0.0, 1.0, mut strain[..1], { _ => false }) == 0
+    assert points == original && strain == [-1.0f64; 2]
+}

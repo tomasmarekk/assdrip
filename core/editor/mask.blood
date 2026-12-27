@@ -1,0 +1,494 @@
+namespace ad_core
+
+// The project persists canonical half-open black runs in the body tile.
+// Full Body UV0 has its own tile. Pixels outside it never enter this kernel.
+priv const SIDE: u64 = 1024
+priv const PIXELS: u64 = 1048576
+priv const STRIDE: u64 = 1025
+priv const TABLE: u64 = 1050625
+priv const RUN_LIMIT: u64 = 32768
+
+@repr(C) @derive(Copy, Eq)
+pub struct MaskRun {
+    pub row: u16
+    pub first: u16
+    pub end: u16
+}
+
+// A single projected triangle, never stored for the whole body.
+@derive(Copy)
+priv struct MaskTriangle {
+    xs: [u64; 3]
+    ys: [u64; 3]
+}
+
+priv fn valid_mask(runs: [MaskRun], limit: u64) -> bool {
+    if runs.len() > limit { return false }
+    for i in 0..runs.len() {
+        let span = runs[i]
+        if span.row >= 1024 || span.first >= span.end || span.end > 1024 { return false }
+        if i > 0 {
+            let prev = runs[i - 1]
+            if prev.row > span.row || (prev.row == span.row && prev.end >= span.first) { return false }
+        }
+    }
+    true
+}
+
+/// Empty output requests only the project validation pass.
+priv fn read_mask(runs: [MaskRun], mut pixels: [u8]) -> u32 {
+    // The limit on a single saved layout does not apply to the temporary
+    // union of multiple garments during export. With one white pixel
+    // between black runs, a row can contain at most SIDE / 2 runs.
+    let limit = if pixels.len() == 0 { RUN_LIMIT } else { PIXELS / 2 }
+    if (pixels.len() != 0 && pixels.len() != PIXELS) || !valid_mask(runs, limit) { return 0 }
+    if pixels.len() != 0 {
+        for p in mut pixels { p = 255 }
+        for span in runs {
+            let base = span.row.to_u64() * SIDE
+            for i in base + span.first.to_u64()..base + span.end.to_u64() { pixels[i] = 0 }
+        }
+    }
+    1
+}
+
+/// Scan each pixel once, including rows after the run limit. A gray
+/// pixel takes precedence over an otherwise too complex binary image.
+priv fn pack_mask(pixels: [u8], mut runs: [MaskRun]) -> u32 {
+    if pixels.len() != PIXELS { return 0 }
+    let count = 0u64
+    for y in 0..SIDE {
+        let row = pixels[y * SIDE..(y + 1) * SIDE]
+        let x: u64 = 0
+        while x < SIDE {
+            if row[x] == 255 {
+                x += 1
+                continue
+            }
+            if row[x] != 0 { return 0 }
+            let start = x
+            while x < SIDE && row[x] == 0 { x += 1 }
+            if count >= RUN_LIMIT { count += 1; continue }
+            if count == runs.len() { return 0 }
+            runs[count] = MaskRun { row: y.to_u16(), first: start.to_u16(), end: x.to_u16() }
+            count += 1
+        }
+    }
+    if count > RUN_LIMIT { 0xffffffffu32 } else { count.to_u32() + 1 }
+}
+
+// Require all three UV0 corners inside the Full Body tile. Shading,
+// other UV sets and even triangles spanning a tile edge are irrelevant.
+@inline(always)
+priv fn body_uv(corner: SizeCorner) -> bool {
+    let (u, v) = (corner.uv[0], corner.uv[1])
+    u >= 1.0 && u < 2.0 && v >= 0.0 && v < 1.0
+}
+
+@inline(always)
+priv fn mask_selected(corners: [SizeCorner], start: u64) -> bool {
+    body_uv(corners[start]) && body_uv(corners[start + 1]) && body_uv(corners[start + 2])
+}
+
+// Keep the offset in binary32. Scaling a nonnegative coordinate by
+// 1024 is exact. Discard its integer tile only after the shift, since
+// rounding can carry a point just inside the boundary onto the next tile.
+@inline(always)
+priv fn mask_pixel(v: f32) -> u64 {
+    ((v + 0.0001f32) * 1024.0f32).to_u64() % SIDE
+}
+
+@inline(always)
+priv fn mask_triangle(corners: [SizeCorner], start: u64) -> MaskTriangle {
+    let xs = [0u64; 3]
+    let ys = [0u64; 3]
+    for j in 0..3u64 {
+        xs[j] = mask_pixel(corners[start + j].uv[0])
+        ys[j] = mask_pixel(corners[start + j].uv[1])
+    }
+    MaskTriangle { xs, ys }
+}
+
+priv fn interval(a: u64, b: u64, c: u64, padding: u64) -> [u64; 2] {
+    let lo = if a < b { a } else { b }
+    let hi = if a > b { a } else { b }
+    if c < lo { lo = c }
+    if c > hi { hi = c }
+    [lo.saturating_sub(padding), if hi + padding >= SIDE { SIDE } else { hi + padding + 1 }]
+}
+
+// Four corner updates per face, even when every triangle spans the entire
+// tile. A second pass gives exposed skin priority over overlapping islands.
+priv fn cover_rectangles(corners: [SizeCorner], covered: [u8], mut pixels: [u8]) -> bool {
+    let n = covered.len()
+    if pixels.len() != PIXELS || n > 5_000_000 || corners.len() != n * 3 { return false }
+    let diff = Vec.filled<i32>(TABLE, 0)
+    for hide in [1u8, 0] {
+        let pad: u64 = if hide == 1 { 0 } else { 2 }
+        for i in 0..n {
+            if covered[i] > 1 { return false }
+            if covered[i] != hide || !mask_selected(corners, 3 * i) { continue }
+            let f = mask_triangle(corners, 3 * i)
+            let x = interval(f.xs[0], f.xs[1], f.xs[2], pad)
+            let y = interval(f.ys[0], f.ys[1], f.ys[2], pad)
+            diff[y[0] * STRIDE + x[0]] += 1
+            diff[y[0] * STRIDE + x[1]] -= 1
+            diff[y[1] * STRIDE + x[0]] -= 1
+            diff[y[1] * STRIDE + x[1]] += 1
+        }
+        let columns = Vec.filled<i32>(SIDE, 0)
+        for y in 0..SIDE {
+            let active: i32 = 0
+            for x in 0..SIDE {
+                let i = y * STRIDE + x
+                active += diff[i]
+                diff[i] = 0
+                columns[x] += active
+                if hide == 1 {
+                    pixels[y * SIDE + x] = if columns[x] > 0 { 0 } else { 255 }
+                } else if columns[x] > 0 {
+                    pixels[y * SIDE + x] = 255
+                }
+            }
+        }
+    }
+    true
+}
+
+// A proposed mask may cover every selected face. Only an export needs
+// a visible face as well. Release the difference table before classification.
+priv fn propose_mask(corners: [SizeCorner], covered: [u8], mut pixels: [u8]) -> u32 {
+    if !cover_rectangles(corners, covered, mut pixels) { return 0 }
+    let empty: Vec<u8> = []
+    classify_mask(corners, [], pixels, mut empty)
+}
+
+// Import and painting pass one tile. For a fitted layer the final input
+// is the per-face coverage, so keep its raster private through packing.
+// Resolve visibility before counting regions, even if the mask is large.
+priv fn build_mask(
+    pixels: [u8], corners: [SizeCorner], covered: [u8], mut runs: [MaskRun],
+) -> u32 {
+    if corners.len() == 0 && covered.len() == 0 { return pack_mask(pixels, mut runs) }
+    if pixels.len() != 0 || covered.len() > 5_000_000 ||
+        corners.len() != 3 * covered.len() { return 0 }
+    let proposal = Vec.filled<u8>(PIXELS, 0)
+    match propose_mask(corners, covered, mut proposal) {
+        1 | 4 => pack_mask(proposal, mut runs),
+        2 => 0xfffffffeu32,
+        3 => 0xfffffffdu32,
+        _ => 0u32,
+    }
+}
+
+// Editor loads draw the original runs. A supplied body also requires
+// partial visibility, for either a committed mask or a PNG export.
+// The same capture supplies the editable canvas, coverage review and PNG.
+// Read order matters. Malformed stored runs win over missing metadata,
+// while review must validate the tile before inspecting a clip or binding.
+@repr(C) @derive(Copy)
+pub struct MaskRequest {
+    pub faces: u64 = 0
+    pub channel: u64 = 0
+    pub frames: u64 = 0
+    pub sets: u32 = 0
+    pub automatic: u8 = 0
+    pub fitted: u8 = 0
+    pub weighted: u8 = 0
+    pub clip: u8 = 0
+}
+
+priv fn mask_review(r: MaskRequest) -> u32 {
+    if (r.automatic | r.fitted | r.weighted | r.clip) > 1 || (r.clip == 0 && r.frames != 0) { return 0 }
+    // A fitted review always uses the reference pose, even with both
+    // switches on. Missing motion precedes binding, empty motion follows it.
+    if r.fitted != 0 { return if r.weighted != 0 { 8 } else { 10 } }
+    if r.automatic == 0 { return 1 }
+    if r.clip == 0 { return 11 }
+    if r.weighted == 0 { return 12 }
+    if r.frames == 0 { return 13 }
+    9
+}
+
+priv fn mask_tile(
+    mode: u8, input: MaskRequest, origin: [u8], source: [u8], corners: [SizeCorner],
+    runs: [MaskRun], mut pixels: [u8], mut boxes: [u16], mut stage: [u8], mut notice: [u8],
+) -> u32 {
+    if mode == 3 {
+        if stage.len() != 64 || notice.len() != 96 { return 0 }
+    } else if stage.len() != 0 || notice.len() != 0 { return 0 }
+    let review = mode == 3
+    let draw = mode == 2
+    if mode > 3 || (!draw && boxes.len() != 0) ||
+        (review && pixels.len() != 0) || (!review && pixels.len() != PIXELS) { return 0 }
+    if (review || draw) && runs.len() != 0 { return 0 }
+    if !review && !draw && read_mask(runs, mut pixels) == 0 { return 0 }
+    // A standalone painting canvas decodes without a capture. A missing
+    // profile on a checked read must never fall back to that operation.
+    if mode == 0 {
+        return if corners.len() == 0 && origin.len() == 0 && source.len() == 0 && input.faces == 0 { 1 } else { 0 }
+    }
+    let end = std.bytes.find_byte(source, 0, source.len(), '.')
+    if !std.bytes.eq(origin, "ue") || input.channel != 0 || input.sets == 0 ||
+        end < 9 || !std.bytes.eq(source[end - 9..end], "_FullBody") { return 6 }
+    if input.faces == 0 || corners.len() % 3 != 0 || input.faces != corners.len() / 3 { return 2 }
+    if review || draw {
+        let status = mask_wire(corners, mut pixels, mut boxes)
+        if status != 1 { return if status == 2 { 2 } else { 7 } }
+        if !review { return 1 }
+        let decision = mask_review(input)
+        let frames = input.frames
+        let label = match decision {
+            8 | 10 => "Checking fitted panels and openings",
+            9 => "Checking coverage across $frames frames",
+            _ => "",
+        }
+        let error = match decision {
+            10 | 12 => "Fit and weight this garment first.",
+            11 => "Choose a motion to check coverage across the clip, or paint manually.",
+            13 => "The current clip has no poses.",
+            _ => "",
+        }
+        if !write_label(mut stage, label) || !write_label(mut notice, error) { return 0 }
+        if error.len() != 0 { return 10 }
+        return decision
+    }
+    checked_visibility(corners, pixels)
+}
+
+priv const MASK_TILE_ERROR: str = "Cannot isolate the body UV tile."
+priv const MASK_PARTIAL_ERROR: str = "Mask must hide part of the body and leave part visible."
+priv const MASK_PREVIEW_ERROR: str = "Cannot compute mask visibility."
+
+priv fn mask_issue(mut notice: [u8], reason: str) -> u32 {
+    let _ = write_label(mut notice, reason)
+    0
+}
+
+@export("ad_mask_tile")
+pub fn open_mask(
+    mode: u8, input: MaskRequest, origin: [u8], source: [u8], corners: [SizeCorner],
+    runs: [MaskRun], mut pixels: [u8], mut boxes: [u16], mut stage: [u8], mut notice: [u8],
+) -> u32 {
+    if notice.len() != 96 || stage.len() != 64 { return 0 }
+    let size = if mode == 3 { notice.len() } else { 0u64 }
+    let length = if mode == 3 { stage.len() } else { 0u64 }
+    let status = mask_tile(mode, input, origin, source, corners, runs,
+        mut pixels, mut boxes, mut stage[..length], mut notice[..size])
+    if status is 1 | 8 | 9 | 10 { return status }
+    mask_issue(mut notice, mask_problem(mode, status))
+}
+
+priv fn mask_problem(mode: u8, status: u32) -> str {
+    match status {
+        2 => MASK_TILE_ERROR,
+        3 | 4 => MASK_PARTIAL_ERROR,
+        6 => "Use a Full Body capture with native UV0.",
+        0 => if mode < 2 { "Invalid body mask." } else { "Cannot draw the UV tile." },
+        _ => if mode < 2 { MASK_PREVIEW_ERROR } else { "Cannot draw the UV tile." },
+    }
+}
+
+priv fn checked_visibility(corners: [SizeCorner], pixels: [u8]) -> u32 {
+    let empty: Vec<u8> = []
+    let status = classify_mask(corners, [], pixels, mut empty)
+    if status == 0 { 5 } else { status }
+}
+
+priv fn black_rectangle(x: [u64; 2], y: [u64; 2], pixels: [u8]) -> bool {
+    for row in y[0]..y[1] {
+        let base = row * SIDE
+        for value in pixels[base + x[0]..base + x[1]] {
+            if value != 0 { return false }
+        }
+    }
+    true
+}
+
+priv fn mask_prefix(pixels: [u8]) -> Vec<i32> {
+    let prefix = Vec.filled<i32>(TABLE, 0)
+    for y in 0..SIDE {
+        let row: i32 = 0
+        for x in 0..SIDE {
+            if pixels[y * SIDE + x] != 0 { row += 1 }
+            let i = y * STRIDE + x + 1
+            prefix[i + STRIDE] = prefix[i] + row
+        }
+    }
+    prefix
+}
+
+/// An exact snapshot can publish the binary runs, the per-face preview,
+/// or both. Preserve the encoded edit even if its cached UV bounds are
+/// stale. A nonempty diagnostic tells the caller to discard the preview
+/// and retry visibility separately. No partial flags leave the adapter.
+@export("ad_mask_pack")
+pub fn mask_snapshot(
+    pixels: [u8], corners: [SizeCorner], covered: [u8], boxes: [u16],
+    mut runs: [MaskRun], mut hidden: [u8], mut notice: [u8],
+) -> u32 {
+    if notice.len() != 96 { return 0 }
+    notice[0] = 0
+    let save = runs.len() != 0
+    let encoded = 1u32
+    if save {
+        let manual = corners.len() == 0 && covered.len() == 0
+        if !manual && (boxes.len() != 0 || hidden.len() != 0) { return 0 }
+        encoded = build_mask(pixels, corners, covered, mut runs)
+        match encoded {
+            0 => return mask_issue(mut notice, if manual { "Use a black and white 1024 × 1024 mask." } else { "Cannot compute body mask." }),
+            0xffffffff => return mask_issue(mut notice, "Too many disconnected regions. Simplify the mask."),
+            0xfffffffe => return mask_issue(mut notice, MASK_TILE_ERROR),
+            0xfffffffd => return mask_issue(mut notice, "No consistently covered skin found. Try painting the mask manually."),
+            _ => (),
+        }
+        if encoded == 1 || boxes.len() == 0 { return encoded }
+    } else if covered.len() != 0 { return 0 }
+
+    let status = classify_mask(corners, boxes, pixels, mut hidden)
+    let issue = match status {
+        1 => return encoded,
+        2 => MASK_TILE_ERROR,
+        3 | 4 => if hidden.len() == 0 { MASK_PARTIAL_ERROR } else { return encoded },
+        _ => MASK_PREVIEW_ERROR,
+    }
+    if !write_label(mut notice, issue) || !save { return 0 }
+    encoded
+}
+
+// A single white pixel keeps a triangle visible, including the boundary.
+// Switch to a summed area table only when direct scans exceed one tile.
+// An empty output requests classification only. 1 = partial, 2 = cannot
+// isolate the tile, 3 = all visible, 4 = all selected body faces hidden.
+priv fn classify_mask(
+    corners: [SizeCorner], boxes: [u16], pixels: [u8], mut hidden: [u8],
+) -> u32 {
+    let cached = boxes.len() != 0
+    let n = if cached { boxes.len() / 4 } else { corners.len() / 3 }
+    if pixels.len() != PIXELS || corners.len() % 3 != 0 || boxes.len() % 4 != 0 ||
+        (cached && corners.len() != 0) || n > 5_000_000 ||
+        (hidden.len() != 0 && hidden.len() != n) { return 0 }
+    let area = 0u64
+    let selected = 0u64
+    let count = 0u64
+    let prefix: Vec<i32> = []
+    for i in 0..n {
+        if hidden.len() != 0 { hidden[i] = 0 }
+        let x = [0u64; 2]
+        let y = [0u64; 2]
+        if cached {
+            x = [boxes[4*i].to_u64(), boxes[4*i+1].to_u64()]
+            y = [boxes[4*i+2].to_u64(), boxes[4*i+3].to_u64()]
+            if x == [0, 0] && y == [0, 0] { continue }
+            if x[0] >= x[1] || x[1] > SIDE || y[0] >= y[1] || y[1] > SIDE { return 0 }
+        } else {
+            if !mask_selected(corners, 3 * i) { continue }
+            let f = mask_triangle(corners, 3 * i)
+            x = interval(f.xs[0], f.xs[1], f.xs[2], 0)
+            y = interval(f.ys[0], f.ys[1], f.ys[2], 0)
+        }
+        selected += 1
+        area += (x[1] - x[0]) * (y[1] - y[0])
+        let black = if area <= PIXELS {
+            black_rectangle(x, y, pixels)
+        } else {
+            if prefix.len() == 0 { prefix = mask_prefix(pixels) }
+            let white = prefix[y[1] * STRIDE + x[1]] - prefix[y[1] * STRIDE + x[0]] -
+                prefix[y[0] * STRIDE + x[1]] + prefix[y[0] * STRIDE + x[0]]
+            white == 0
+        }
+        if black { count += 1 }
+        if hidden.len() != 0 { hidden[i] = if black { 1 } else { 0 } }
+    }
+    if selected == 0 || selected == n { return 2 }
+    if count == 0 { return 3 }
+    if count == selected { return 4 }
+    1
+}
+
+priv fn separation(a: u64, b: u64) -> u64 {
+    if a > b { a - b } else { b - a }
+}
+
+// Reject a single tile before touching the canvas. A large invalid profile
+// could otherwise trace thousands of pixels per face on every editor frame.
+priv fn isolated_body_tile(corners: [SizeCorner]) -> bool {
+    let n = corners.len() / 3
+    if n < 2 { return false }
+    let first = mask_selected(corners, 0)
+    for face in 1..n {
+        if mask_selected(corners, 3 * face) != first { return true }
+    }
+    false
+}
+
+/// Trace the three edges of each UV triangle, including coincident points.
+priv fn mask_wire(corners: [SizeCorner], mut wire: [u8], mut boxes: [u16]) -> u32 {
+    let n = corners.len() / 3
+    if (wire.len() != PIXELS && wire.len() != 0) || corners.len() % 3 != 0 || n > 5_000_000 { return 0 }
+    if boxes.len() != 0 && (boxes.len() != 4 * n || wire.len() == 0) { return 0 }
+    if !isolated_body_tile(corners) { return 2 }
+    if wire.len() == 0 { return 1 }
+    for pixel in mut wire { pixel = 0 }
+    for edge in mut boxes { edge = 0 }
+    for face in 0..n {
+        if !mask_selected(corners, 3 * face) { continue }
+        let f = mask_triangle(corners, 3 * face)
+        let xs = f.xs
+        let ys = f.ys
+        // Only the interactive canvas keeps these half-open bounds for
+        // repeated strokes. A zero rectangle belongs to another tile.
+        if boxes.len() != 0 {
+            let x = interval(xs[0], xs[1], xs[2], 0)
+            let y = interval(ys[0], ys[1], ys[2], 0)
+            boxes[4*face] = x[0].to_u16()
+            boxes[4*face+1] = x[1].to_u16()
+            boxes[4*face+2] = y[0].to_u16()
+            boxes[4*face+3] = y[1].to_u16()
+        }
+        for i in 0..3u64 {
+            let j = (i + 1) % 3
+            let dx = separation(xs[i], xs[j])
+            let dy = separation(ys[i], ys[j])
+            let steps = if dx > dy { dx } else if dy > 0 { dy } else { 1u64 }
+            for k in 0..steps + 1 {
+                let x = ((steps - k) * xs[i] + k * xs[j]) / steps
+                let y = ((steps - k) * ys[i] + k * ys[j]) / steps
+                wire[y * SIDE + x] = 1
+            }
+        }
+    }
+    1
+}
+
+/// Use the same binary32 interpolation as the cursor overlay. Endpoints
+/// are clamped to the tile by the UI. A stationary click makes one disk.
+@export("ad_mask_stroke")
+pub fn mask_stroke(
+    mut pixels: [u8], ax: f32, ay: f32, bx: f32, by: f32, radius: u64, value: u8,
+) -> u32 {
+    if pixels.len() != PIXELS || radius == 0 || radius > 120 || (value != 0 && value != 255) {
+        return 0
+    }
+    for v in [ax, ay, bx, by] {
+        if !v.is_finite() || v < 0.0 || v > 1023.0 { return 0 }
+    }
+    let dx = bx - ax
+    let dy = by - ay
+    let count = ((dx * dx + dy * dy).sqrt() / (0.45f32 * radius.to_f32())).ceil().to_u64()
+    let steps = if count == 0 { 1u64 } else { count }
+    for k in 1..steps + 1 {
+        let t = k.to_f32() / steps.to_f32()
+        let x = ((1.0f32 - t) * ax + t * bx).to_u64()
+        let y = ((1.0f32 - t) * ay + t * by).to_u64()
+        let rows = interval(y, y, y, radius)
+        for row in rows[0]..rows[1] {
+            let d = separation(y, row)
+            let width = (radius * radius - d * d).to_f64().sqrt().to_u64()
+            let span = interval(x, x, x, width)
+            let base = row * SIDE
+            for i in base + span[0]..base + span[1] { pixels[i] = value }
+        }
+    }
+    1
+}

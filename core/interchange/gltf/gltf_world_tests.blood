@@ -1,0 +1,84 @@
+namespace ad_core
+
+test "gltf world composes parent translation and rejects perspective or singular matrices" {
+    let a: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 3.0, 0.0,
+        1.0, 2.0, 3.0, 1.0,
+    ]
+    let b: [f32; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        1.0, 1.0, 1.0, 1.0,
+    ]
+    let world = Vec.filled<f64>(16, 0.0)
+    assert gltf_world(a, b, mut world) == 1
+    assert world[12..].eq([2.0, 4.0, 6.0, 1.0])
+    assert gltf_world(a, b, mut world[..15]) == 0
+    b[3] = 0.1
+    assert gltf_world(a, b, mut world) == 0
+    b[3] = 0.0
+    b[5] = 0.0
+    assert gltf_world(a, b, mut world) == 0
+    b[5] = std.f32.NAN
+    assert gltf_world(a, b, mut world) == 0
+}
+
+test "gltf mirrored nonuniform scale transforms normals tangents and winding" {
+    let world: [f64; 16] = [
+        -2.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 4.0, 0.0,
+        1.0, 2.0, 3.0, 1.0,
+    ]
+    let p: [f32; 6] = [1.0, 2.0, 3.0, 0.0, 0.0, 0.0]
+    let normals: [f32; 6] = [2.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let tangents: [f32; 8] = [0.0, 0.0, 2.0, -1.0, 0.0, 1.0, 0.0, 1.0]
+    let out = [point3(0.0, 0.0, 0.0), point3(0.0, 0.0, 0.0)]
+    assert gltf_transform(world, p, mut normals, mut tangents, mut out) == 2
+    assert out[0] == point3(-1.0, 4.0, 15.0) && out[1] == point3(1.0, 2.0, 3.0)
+    assert normals[0] == -1.0f32 / 2.0f32.sqrt() && normals[1] == -normals[0]
+    assert tangents[..].eq([0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, -1.0])
+    assert gltf_transform(world, p, mut normals[..3], mut tangents, mut out) == 0
+    assert gltf_transform(world, p, mut normals, mut tangents[..4], mut out) == 0
+    world[0] = 1.0
+    assert gltf_transform(world, p, mut normals[..0], mut tangents[..0], mut out) == 1
+    world[0] = 1e-20
+    assert gltf_transform(world, p, mut normals, mut tangents, mut out) == 0
+}
+
+test "gltf primitive reorders all channels without rebasing source IDs" {
+    let world: [f64; 16] = [
+        -2.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 4.0, 0.0,
+        1.0, 2.0, 3.0, 1.0,
+    ]
+    let p: [f32; 9] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    let normals: [f32; 9] = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0]
+    let tangents: [f32; 12] = [
+        1.0, 0.0, 0.0, -1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0,
+    ]
+    let uv: [f32; 6] = [0.0, 0.5, 0.25, 1.0, 0.75, 0.125]
+    let points = [panel_zero(); 3]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 0 }]
+    let corners = [SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }; 3]
+    let source = [Provenance { polygon: 55, corners: [7u32; 3] }]
+    assert gltf_primitive(world, p, mut normals, mut tangents, uv, uv[..0], uv, uv,
+        [2u32, 0, 1], 17, 31, mut points, mut faces, mut corners, mut source) == 1
+    assert faces[0].a == 19 && faces[0].b == 18 && faces[0].c == 17 && faces[0].slot == 31
+    assert source[0].polygon == 0 && source[0].corners[..].eq([0u32, 2, 1])
+    assert corners[1].uv[..].eq([0.25f32, 1.0, 0.0, 0.0, 0.25, 1.0, 0.25, 1.0])
+    assert corners[1].frame[2] == 1.0 && corners[1].frame[6] == -1.0
+    assert corners[2].frame[3] == -1.0 && corners[2].frame[6] == 1.0
+    assert gltf_primitive(world, p, mut normals, mut tangents, uv, uv[..0], uv, uv[..5],
+        [0u32, 1, 2], 0, 1, mut points, mut faces, mut corners, mut source) == 0
+    assert gltf_primitive(world, p, mut normals, mut tangents, uv, uv[..0], uv, uv,
+        [0u32, 3, 2], 0, 1, mut points, mut faces, mut corners, mut source) == 0
+    assert gltf_primitive(world, p, mut normals, mut tangents, uv, uv[..0], uv, uv,
+        [0u32, 1, 2], 1_999_998, 1, mut points, mut faces, mut corners, mut source) == 0
+    assert gltf_primitive(world, p, mut normals, mut tangents, uv, uv[..0], uv, uv,
+        [0u32, 1, 2], 0, 1, mut points, mut faces, mut corners[..2], mut source) == 0
+}

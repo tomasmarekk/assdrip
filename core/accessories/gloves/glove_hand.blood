@@ -1,0 +1,119 @@
+namespace ad_core
+
+// The palm, shell, digit solver and long cuff use different subsets of the
+// same bind pose. Missing tips must not disable a shell or a palm proposal.
+@repr(C)
+pub struct GloveHandFrame {
+    pub root: Position
+    pub frame: PatternBasis
+    pub length: f64
+    pub proper: PatternBasis
+    pub seat: PatternBasis
+    pub hand: u32
+    pub fingers: u16
+    pub cuff: u16
+    pub joints: [Position; 15]
+    pub gauntlet: [Position; 10]
+    pub digits: DigitRig
+    pub shell: GloveShell
+    pub room: PalmRoom
+}
+
+priv const NO_JOINT: u32 = 0xffffffff
+
+// The first four entries are the wrist, elbow and optional twist pair.
+// Three world positions per finger follow, from pinky through thumb.
+@export("ad_glove_hand")
+pub fn glove_hand(
+    ids: [u32], pose: [Position], left: u32, matched: u32, mut h: GloveHandFrame,
+) -> u32 {
+    if ids.len() != 19 || pose.len() != 19 || left > 1 || matched > 1 { return 0 }
+    let fingers = ids[4..]
+    let joints = pose[4..]
+    if ids[0] == NO_JOINT || fingers[8] == NO_JOINT ||
+        fingers[9] == NO_JOINT || fingers[0] == NO_JOINT { return 1 }
+    let root = pose[0]
+    let down = sub3(root, joints[8])
+    let .Some(y) = unit3(down) else { return 1 }
+    let .Some(z) = unit3(cross3(sub3(joints[9], joints[0]), y)) else { return 1 }
+    let x = cross3(y, z)
+    let axes = [x, y, if left == 1 { z } else { scale3(z, -1.0) }]
+    h.root = root
+    h.hand = ids[0]
+    h.length = pattern_norm(down)
+    h.frame = PatternBasis { x, y, z: axes[2] }
+    // Initial placement takes the measured normal on either side. Preserve
+    // the separately reconstructed third axis for registration.
+    h.proper = PatternBasis { x, y, z: cross3(x, y) }
+    h.seat = PatternBasis { x, y, z }
+    h.digits.length = 0.0
+    h.shell.mode = 0
+    h.room.length = 0.0
+    h.fingers = 0
+    h.cuff = 0
+    let knuckles = true
+    let complete = true
+    for i in 0..15u64 {
+        h.joints[i] = joints[i]
+        if fingers[i] == NO_JOINT {
+            complete = false
+            if i % 3 != 2 { knuckles = false }
+        }
+        if i == 11 && complete { h.fingers = 12 }
+    }
+    if complete { h.fingers = 15 }
+    if ids[1] == NO_JOINT { return 2 }
+    let elbow = sub3(pose[1], root)
+    let inverse = foot_transpose(axes)
+    if fingers[6] != NO_JOINT {
+        let arm = layer_div(columns3(inverse, elbow), h.length)
+        let middle = layer_div(columns3(inverse, sub3(joints[6], root)), h.length)
+        if arm.y > 0.5 && middle.y < -0.10 {
+            h.room = PalmRoom { frame: axes, root, arm, middle, length: h.length }
+        }
+    }
+    // A long cuff uses only the arm, middle base, and the two distal
+    // positions of the four outer digits, in index-to-pinky order.
+    h.gauntlet[0] = pose[1]
+    let order = [6u64, 10, 11, 7, 8, 4, 5, 1, 2]
+    let cuff = true
+    for j in 0..9u64 {
+        if fingers[order[j]] == NO_JOINT { cuff = false }
+        h.gauntlet[j + 1] = joints[order[j]]
+    }
+    if cuff { h.cuff = 1 }
+    if !knuckles { return 2 }
+    let .Some(axis) = unit3(elbow) else { return 2 }
+    h.shell.mode = 1 + matched
+    h.shell.root = root
+    h.shell.frame = PatternBasis { x, y, z: axes[2] }
+    h.shell.length = h.length
+    h.shell.forearm = scale3(sub3(root, pose[1]), 1.0 / pattern_norm(elbow))
+    h.shell.joints[0] = ids[0]
+    for i in 1..3u64 {
+        let twist = ids[i + 1]
+        h.shell.joints[i] = if twist == NO_JOINT { ids[1] } else { twist }
+    }
+    h.shell.joints[3] = fingers[12]
+    h.shell.joints[4] = fingers[13]
+    for d in 0..4u64 {
+        h.shell.joints[5 + 2 * d] = fingers[3 * d]
+        h.shell.joints[6 + 2 * d] = fingers[3 * d + 1]
+        h.shell.fingers[d] = 1.25 * dot3(sub3(joints[3 * d + 1], root), x) / h.length
+    }
+    if complete {
+        h.digits.root = root
+        h.digits.frame = PatternBasis { x, y, z: axes[2] }
+        h.digits.length = h.length
+        h.digits.forearm = columns3(inverse, axis)
+        for i in 0..3u64 { h.digits.bones[i] = h.shell.joints[i] }
+        for d in 0..5u64 {
+            for j in 0..3u64 {
+                let i = (4 - d) * 3 + j
+                h.digits.joints[d * 3 + j] = columns3(inverse, sub3(joints[i], root))
+                h.digits.bones[3 + d * 3 + j] = fingers[i]
+            }
+        }
+    }
+    2
+}

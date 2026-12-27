@@ -1,0 +1,101 @@
+namespace ad_core
+
+test "normal spread leaves the original registration intact" {
+    let tip = point3(-0.31, -0.84, 0.11)
+    assert spread_splay(sub3(tip, point3(0.10, 0.0, 0.0)), tip, 0.13) == 0.0
+    assert spread_splay(add3(tip, point3(0.0, 0.2, 0.0)), tip, 0.13) == 0.0
+    assert spread_splay(sub3(tip, point3(0.18, 0.0, 0.0)), tip, 0.13) == 1.0
+    let partial = spread_splay(sub3(tip, point3(0.14, 0.0, 0.0)), tip, 0.13)
+    assert partial > 0.0 && partial < 1.0
+    assert spread_splay(sub3(tip, point3(0.18, 0.0, 0.0)), tip, 0.0) == 0.0
+}
+
+test "spread little finger ease follows both palms and leaves the web in place" {
+    for side in [-1.0f64, 1.0] {
+        let tip = point3(-0.32, -0.87, side * 0.11)
+        let end = spread_finger(0, tip.y, tip)
+        assert end.y < 0.0 && end.z * side > 0.0
+        assert pattern_norm(spread_finger(0, -0.5, tip)) == 0.0
+        assert pattern_norm(spread_finger(1, -0.8, tip)) == 0.0
+        assert pattern_norm(spread_finger(3, -1.0, tip)) == 0.0
+        assert spread_finger(3, -0.65, tip).x > 0.0
+    }
+}
+
+@tag("native")
+test "spread thumb roll is a rigid turn on both hands" {
+    for side in [-1.0f64, 1.0] {
+        let src = point3(0.60, -0.62, side * 0.06)
+        let tip = point3(0.37, -0.80, side * 0.30)
+        let turn = provide { DressMath } { spread_turn(src, tip) }
+        let rolled = pattern_rotate(turn, src)
+        assert pattern_norm(sub3(rolled, tip)) < pattern_norm(sub3(src, tip))
+        assert rolled.z * side > 0.20
+        assert (dot3(turn.x, cross3(turn.y, turn.z)) - 1.0).abs() < 1e-12
+        let bevel = add3(src, point3(0.0002, 0.0, 0.0))
+        let moved = pattern_norm(sub3(rolled, pattern_rotate(turn, bevel)))
+        assert (moved - pattern_norm(sub3(src, bevel))).abs() < 1e-12
+        let same = provide { DressMath } { spread_turn(src, src) }
+        assert pattern_norm(sub3(same.x, head_axis(0))) == 0.0
+        assert pattern_norm(sub3(same.y, head_axis(1))) == 0.0
+        assert pattern_norm(sub3(same.z, head_axis(2))) == 0.0
+    }
+}
+
+priv fn pending_spread() -> SpreadFit {
+    let zero = panel_zero()
+    SpreadFit {
+        root: zero, length: 1.0,
+        frame: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        pivot: zero, scale: 0.0, turn: PatternBasis { x: zero, y: zero, z: zero },
+        count: 0, anchors: [GloveAnchor { point: zero, shift: zero }; 30],
+    }
+}
+
+@tag("native")
+test "spread anchors keep the farthest fingertip across batches and reject incomplete data" {
+    provide { DressMath } {
+        let fit = pending_spread()
+        let bounds = spread_bounds()
+        let row = [panel_zero(); 5]
+        let body = [panel_zero(); 6]
+        let joints = [panel_zero(); 15]
+        for i in 0..5u64 {
+            let x = -0.32 + i.to_f64() * 0.16
+            row[i] = point3(x, -0.23, 0.0)
+            for j in 0..3u64 { joints[3 * i + j] = point3(x, -0.4 - 0.3 * j.to_f64(), 0.0) }
+            body[i] = point3(x, -1.1, 0.0)
+        }
+        body[5] = point3(0.0, -1.20, 0.0)
+        let wrist = [point3(0.0, 0.31, 0.0)]
+        assert glove_anchors(wrist, mut row, joints, body[..4], 0, 0, mut fit, mut bounds) == 2 && fit.count == 0
+        assert glove_anchors(wrist, mut row, joints, body[4..], 0, 1, mut fit, mut bounds) == 2
+        assert fit.count == 6 && (bounds.reach[2] - 0.2).abs() < 1e-12
+        assert (fit.scale - 1.268 / 0.81).abs() < 1e-12
+        let dense = Vec.filled(8194, panel_zero())
+        for i in 0..5u64 { dense[i] = body[i] }
+        dense[8193] = body[5]
+        assert register_spread(wrist, mut row, joints, dense, 0, mut fit, { cursor => cursor == 8192 }) == 3
+        assert fit.count == 0
+        assert register_spread(wrist, mut row, joints, dense, 0, mut fit, { _ => false }) == 2
+        // Origin samples supply all three palm anchors at y = 0.
+        assert fit.count == 9 && (fit.scale - 1.268 / 0.81).abs() < 1e-12
+        for i in 5u64..8193 { dense[i] = body[0] }
+        assert register_spread(wrist, mut row, joints, dense, 0, mut fit, { _ => false }) == 2
+        assert fit.count == 6 && (fit.scale - 1.268 / 0.81).abs() < 1e-12
+        assert register_spread(wrist, mut row, joints, body, 1, mut fit, { cursor => cursor == 6 }) == 3
+        assert fit.count == 0
+        assert register_spread(wrist, mut row, joints, [], 1, mut fit, { _ => true }) == 1
+        assert register_spread(wrist, mut row, joints, body, 0, mut fit, { _ => true }) == 3
+        let short = row
+        assert glove_anchors(short, mut row, joints, body, 0, 1, mut fit, mut bounds) == 1 && fit.count == 0
+        fit = pending_spread()
+        bounds = spread_bounds()
+        assert glove_anchors(wrist, mut row, joints, body[..4], 0, 1, mut fit, mut bounds) == 1
+        assert glove_anchors(wrist, mut row[..4], joints, body, 0, 1, mut fit, mut bounds) == 0
+        assert glove_anchors(wrist, mut row, joints[..14], body, 0, 1, mut fit, mut bounds) == 0
+        assert glove_anchors(wrist, mut row, joints, body, 0, 2, mut fit, mut bounds) == 0
+        joints[1] = joints[2]
+        assert glove_anchors(wrist, mut row, joints, body, 0, 1, mut fit, mut bounds) == 1
+    }
+}

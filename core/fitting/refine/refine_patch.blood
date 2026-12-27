@@ -1,0 +1,336 @@
+namespace ad_core
+
+// Each sampled pose stores all garment points and only the incident stars
+// of the ordered active vertices. Body triangles stay in metres. Cloth
+// neighbours remain 32-bit IDs so edits earlier in a pass are visible.
+@repr(C)
+pub struct PatchVertex {
+    pub x: Position
+    pub y: Position
+    pub z: Position
+    pub normal: Position
+    pub gap: f64
+    pub first: u64
+    pub end: u64
+}
+
+// A weight search retains the original point and each bone's unweighted
+// transform in skin order. Tracks have exactly the same indices as vertices.
+@repr(C)
+pub struct PatchTrack {
+    pub origin: Position
+    pub bones: [Position; 8]
+    pub count: u64
+}
+
+@repr(C) @derive(Copy)
+pub struct PatchRing {
+    pub a: u64
+    pub b: u64
+    pub c: u64
+    pub body_first: u64
+    pub body_end: u64
+    pub cloth_first: u64
+    pub cloth_end: u64
+}
+
+@derive(Copy)
+priv struct PatchQuery {
+    priv vertex: u64
+    priv key: u64
+    priv stride: u64
+    priv count: u64
+    priv reach: f64
+    priv step: f64
+    priv gap: f64
+}
+
+@derive(Copy)
+priv struct PatchCost {
+    priv skin: u64
+    priv folds: u64
+    priv depth: f64
+    priv edit: Position
+}
+
+priv fn empty_cost() -> PatchCost {
+    PatchCost { skin: 0, folds: 0, depth: 0.0, edit: point3(0.0,0.0,0.0) }
+}
+
+priv fn patch_better(cost: PatchCost, best: PatchCost) -> bool {
+    if cost.depth > best.depth + 1e-8 { return false }
+    if cost.skin != best.skin { return cost.skin < best.skin }
+    if cost.folds != best.folds { return cost.folds < best.folds }
+    cost.depth + 1e-8 < best.depth || ((cost.depth - best.depth).abs() <= 1e-8 &&
+        dot3(cost.edit, cost.edit) < dot3(best.edit, best.edit))
+}
+
+priv fn patch_apply(v: PatchVertex, d: Position) -> Position {
+    add3(add3(scale3(v.x, d.x), scale3(v.y, d.y)), scale3(v.z, d.z))
+}
+
+priv fn patch_gradient(v: PatchVertex) -> Position {
+    point3(dot3(v.x,v.normal), dot3(v.y,v.normal), dot3(v.z,v.normal))
+}
+
+// Build the tangent plane once per active vertex. Retain the same
+// palette products for weight exchanges only when that search is enabled.
+priv fn patch_vertex(
+    offsets: [u32], skin: [Influence], palette: [f64], i: u64, cloth: [Position],
+    hit: SurfaceHit, mut vertex: PatchVertex, bind: [Position], mut tracks: [PatchTrack], k: u64,
+) -> bool {
+    if i >= cloth.len() || i + 1 >= offsets.len() { return false }
+    let first = offsets[i].to_u64()
+    let end = offsets[i + 1].to_u64()
+    if first > end || end > skin.len() { return false }
+    let record = bind.len() != 0 && end - first >= 2 && end - first <= 8
+    if bind.len() != 0 {
+        tracks[k].origin = cloth[i]
+        tracks[k].count = end - first
+    }
+    let zero = point3(0.0,0.0,0.0)
+    let x = zero
+    let y = zero
+    let z = zero
+    for j in first..end {
+        let at = skin[j].bone.to_u64() * 16
+        if at + 16 > palette.len() { return false }
+        let w = skin[j].weight.to_f64()
+        x = add3(x, scale3(point3(palette[at], palette[at + 1], palette[at + 2]), w))
+        y = add3(y, scale3(point3(palette[at + 4], palette[at + 5], palette[at + 6]), w))
+        z = add3(z, scale3(point3(palette[at + 8], palette[at + 9], palette[at + 10]), w))
+        if record { tracks[k].bones[j-first] = skin_point(palette[at..at+16],bind[i]) }
+    }
+    if !finite3(x) || !finite3(y) || !finite3(z) { return false }
+    let gap = std.f64.INFINITY
+    if opening_gap(hit, cloth[i]) is .Some(d) { gap = d }
+    vertex = PatchVertex { x, y, z, normal: hit.normal, gap, first: 0, end: 0 }
+    true
+}
+
+priv fn patch_shape(q: PatchQuery, vertices: [PatchVertex], points: [Position]) -> bool {
+    q.vertex < q.count && q.count <= 150000 && q.key < q.stride && q.stride <= 384 &&
+        vertices.len() > 0 && vertices.len() % q.stride == 0 && vertices.len() / q.stride <= 27 &&
+        points.len() == q.count * (vertices.len() / q.stride) &&
+        q.reach > 0.0 && q.reach.is_finite() && q.step > 0.0 && q.step.is_finite() && q.gap.is_finite()
+}
+
+priv fn patch_triangle(
+    points: [Position], a: u64, b: u64, c: u64, v: u64, shifted: Position,
+) -> Option<[Position; 3]> {
+    if a >= points.len() || b >= points.len() || c >= points.len() { return .None }
+    let p = if a == v { shifted } else { points[a] }
+    let q = if b == v { shifted } else { points[b] }
+    let r = if c == v { shifted } else { points[c] }
+    .Some([p,q,r])
+}
+
+priv fn patch_preserves(old: [Position; 3], proposed: [Position; 3]) -> bool {
+    patch_orientation(face_cross(old[0], old[1], old[2]), proposed)
+}
+
+priv fn patch_orientation(a: Position, proposed: [Position; 3]) -> bool {
+    let b = face_cross(proposed[0], proposed[1], proposed[2])
+    dot3(b,a) >= 0.08 * dot3(a,a)
+}
+
+priv fn patch_crossing(a: [Position; 3], bounds: (Position, Position), b: [Position; 3]) -> bool {
+    let rhs = bounds3(b)
+    if rhs.1.x < bounds.0.x || rhs.1.y < bounds.0.y || rhs.1.z < bounds.0.z ||
+        rhs.0.x > bounds.1.x || rhs.0.y > bounds.1.y || rhs.0.z > bounds.1.z { return false }
+    transverse(a,b)
+}
+
+// Count only transverse cuts. Every incident and neighbour face uses the
+// moving endpoint, including a cloth face shared by two affected triangles.
+priv fn patch_count(
+    v: u64, shifted: Position, points: [Position], vertex: PatchVertex,
+    rings: [PatchRing], body: [Position], cloth: [u32], mut cost: PatchCost,
+) -> bool {
+    if vertex.first > vertex.end || vertex.end > rings.len() { return false }
+    for k in vertex.first..vertex.end {
+        let ring = rings[k]
+        if ring.body_first > ring.body_end || ring.body_end > body.len() / 3 ||
+            ring.cloth_first > ring.cloth_end || ring.cloth_end > cloth.len() / 3 { return false }
+        let .Some(t) = patch_triangle(points,ring.a,ring.b,ring.c,v,shifted) else { return false }
+        let bounds = bounds3(t)
+        for i in ring.body_first..ring.body_end {
+            let j = 3 * i
+            if patch_crossing(t,bounds,[body[j],body[j + 1],body[j + 2]]) { cost.skin += 1 }
+        }
+        for i in ring.cloth_first..ring.cloth_end {
+            let j = 3 * i
+            let .Some(other) = patch_triangle(points,cloth[j].to_u64(),cloth[j+1].to_u64(),
+                cloth[j+2].to_u64(),v,shifted) else { return false }
+            if patch_crossing(t,bounds,other) { cost.folds += 1 }
+        }
+    }
+    true
+}
+
+@derive(Copy)
+priv struct PatchPlane {
+    priv normal: Position
+    priv gap: f64
+    priv squared: f64
+}
+
+priv fn patch_depth(walls: [PatchPlane], d: Position) -> f64 {
+    let depth = 0.0f64
+    for wall in walls {
+        depth = depth.max(-(wall.gap + dot3(d,wall.normal)))
+    }
+    depth
+}
+
+priv fn patch_steps(
+    q: PatchQuery, walls: [PatchPlane], start: Position, origin: Position, hit: SurfaceHit,
+    minimum: f64, mut steps: [Position],
+) -> u64 {
+    let offset = sub3(start,origin)
+    let end = 1u64
+    for i in 0..27u64 {
+        let d = point3((i / 9).to_f64() - 1.0, ((i / 3) % 3).to_f64() - 1.0, (i % 3).to_f64() - 1.0)
+        let raw = point3(0.0,0.0,0.0)
+        if unit3(d) is .Some(dir) { raw = scale3(dir,q.step) }
+        steps[end] = raw
+        end += 1
+        let step = raw
+        for _ in 0..3 {
+            for wall in walls {
+                let deficit = -wall.gap - dot3(add3(offset,step),wall.normal)
+                if deficit > 0.0 {
+                    step = add3(step,scale3(wall.normal,(deficit+1e-6) / wall.squared))
+                }
+            }
+            let rest = minimum - dot3(hit.normal,sub3(add3(start,step),hit.point))
+            if rest > 0.0 { step = add3(step,scale3(hit.normal,rest+0.00002)) }
+        }
+        if step != raw {
+            steps[end] = step
+            end += 1
+        }
+    }
+    end
+}
+
+priv fn patch_shape_ok(
+    initial: [Position], trial: [Position], vertex: PatchVertex, rings: [PatchRing],
+    v: u64, point: Position,
+) -> bool {
+    for k in vertex.first..vertex.end {
+        let ring = rings[k]
+        let .Some(old) = patch_triangle(initial,ring.a,ring.b,ring.c,v,initial[v]) else { return false }
+        let .Some(now) = patch_triangle(trial,ring.a,ring.b,ring.c,v,point) else { return false }
+        if !patch_preserves(old,now) { return false }
+    }
+    true
+}
+
+/// Evaluate all 55 candidate directions in one call. The edit becomes
+/// visible to the next active point only after visiting every sampled pose.
+priv fn patch_search(
+    q: PatchQuery, points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    original: [Position], offsets: [Position], mut trial: [Position],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32], mut posed: [Position],
+) -> u32 {
+    if !patch_shape(q,vertices,posed) || original.len() != q.count || offsets.len() != q.count ||
+        trial.len() != q.count { return 0 }
+    let v = q.vertex
+    let frames = vertices.len() / q.stride
+    let zero = point3(0.0,0.0,0.0)
+    let best = empty_cost()
+    for f in 0..frames {
+        let k = f * q.stride + q.key
+        let start = f * q.count
+        let shifted = add3(posed[start+v],patch_apply(vertices[k],zero))
+        if !patch_count(v,shifted,posed[start..start+q.count],vertices[k],rings,body,cloth,mut best) { return 0 }
+    }
+    if best.skin == 0 && best.folds == 0 { return 1 }
+    let allowed = best.folds
+    let origin = original[v]
+    let start = trial[v]
+    let hit = [SurfaceHit { point: zero, normal: zero, bary: zero, face: 0, distance: 0.0, ambiguous: 1 }]
+    if query_surface(points,faces,flags,order,nodes,[origin],1,mut hit) != 1 { return 0 }
+    let .Some(gap) = opening_gap(hit[0],origin) else { return 1 }
+    let minimum = gap.min(q.gap)
+    // Each of the 27 directions gets three constraint projections. The
+    // Jacobian and normal depend only on the sampled pose and point.
+    let planes = [PatchPlane { normal: zero, gap: 0.0, squared: 0.0 };27]
+    let used = 0u64
+    for f in 0..frames {
+        let k = f * q.stride + q.key
+        if vertices[k].gap >= q.reach { continue }
+        let normal = patch_gradient(vertices[k])
+        planes[used] = PatchPlane {
+            normal, gap: vertices[k].gap, squared: dot3(normal,normal).max(0.1),
+        }
+        used += 1
+    }
+    let walls = planes[..used]
+    best.depth = patch_depth(walls,sub3(start,origin))
+    let steps = [zero;55]
+    steps[0] = panel_clamp(offsets[v],0.0,q.step)
+    let count = patch_steps(q,walls,start,origin,hit[0],minimum,mut steps)
+    for i in 0..count {
+        let edit = sub3(add3(panel_clamp(sub3(add3(start,steps[i]),origin),0.0,q.reach),origin),start)
+        let point = add3(start,edit)
+        if query_surface(points,faces,flags,order,nodes,[point],1,mut hit) != 1 { return 0 }
+        let .Some(d) = opening_gap(hit[0],point) else { continue }
+        if d + 1e-8 < minimum || !patch_shape_ok(original,trial,vertices[q.key],rings,v,point) { continue }
+        let cost = empty_cost()
+        cost.edit = edit
+        cost.depth = patch_depth(walls,sub3(point,origin))
+        if cost.depth > best.depth + 1e-8 { continue }
+        for f in 0..frames {
+            let k = f * q.stride + q.key
+            let at = f * q.count
+            let moved = add3(posed[at+v],patch_apply(vertices[k],edit))
+            if !patch_count(v,moved,posed[at..at+q.count],vertices[k],rings,body,cloth,mut cost) { return 0 }
+            if cost.skin > best.skin || cost.folds > allowed { break }
+        }
+        if cost.folds <= allowed && patch_better(cost,best) { best = cost }
+    }
+    trial[v] = add3(start,best.edit)
+    for f in 0..frames {
+        let k = f * q.stride + q.key
+        let at = f * q.count + v
+        posed[at] = add3(posed[at],patch_apply(vertices[k],best.edit))
+    }
+    1
+}
+
+// Later visits read both the accepted point and its posed positions from
+// all earlier visits. Preserve the order of the five decreasing radii.
+priv fn patch_displace(
+    ids: [u64], reach: f64, gap: f64, points: [Position], faces: [Triangle], flags: [u8],
+    order: [u64], nodes: [BvhNode], original: [Position], offsets: [Position], mut trial: [Position],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    if ids.len() == 0 || ids.len() > 384 { return 0 }
+    for step in [0.003f64, 0.0015, 0.0006, 0.00025, 0.0001] {
+        for key in 0..ids.len() {
+            if cancelled(key) { return 2 }
+            let q = PatchQuery {
+                vertex: ids[key], key, stride: ids.len(), count: original.len(), reach, step, gap,
+            }
+            if patch_search(q, points, faces, flags, order, nodes, original, offsets, mut trial,
+                vertices, rings, body, cloth, mut posed) != 1 { return 0 }
+        }
+    }
+    1
+}
+
+/// Visit the complete bind patch. The host discards both writable buffers
+/// on an invalid proposal (0) or cancellation (2).
+@export("ad_patch_search")
+pub fn patch_search_all(
+    ids: [u64], reach: f64, gap: f64, points: [Position], faces: [Triangle], flags: [u8],
+    order: [u64], nodes: [BvhNode], original: [Position], offsets: [Position], mut trial: [Position],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    patch_displace(ids, reach, gap, points, faces, flags, order, nodes, original, offsets, mut trial,
+        vertices, rings, body, cloth, mut posed) { _ => stopped(stop) }
+}

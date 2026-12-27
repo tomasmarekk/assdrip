@@ -1,0 +1,47 @@
+namespace ad_core
+
+priv fn scene_fixture(id: u32, parent: u32) -> GltfNode {
+    let local = [0.0f32; 16]
+    for i in 0..4u64 { local[5 * i] = 1.0 }
+    local[12] = id.to_f32()
+    GltfNode { id, parent, local }
+}
+
+test "gltf scene reverse siblings become forward preorder at each level" {
+    let root = 0xffffffffu32
+    let nodes = [
+        scene_fixture(9, root), scene_fixture(7, 0), scene_fixture(8, 0),
+        scene_fixture(4, root), scene_fixture(1, 3),
+    ]
+    let frames = [GltfFrame {}, GltfFrame {}, GltfFrame {}, GltfFrame {}, GltfFrame {}]
+    assert gltf_scene(nodes, mut frames) == 1
+    let order = [3u16, 4, 0, 2, 1]
+    let shifts = [9.0f64, 16.0, 17.0, 4.0, 5.0]
+    for i in 0..5u64 {
+        assert frames[i].forward == order[i]
+        assert frames[i].world[12] == shifts[i]
+        assert frames[i].node == nodes[i].id
+        assert frames[i].deep == 0
+    }
+    nodes[4].parent = 0
+    assert gltf_scene(nodes, mut frames) == 0
+    nodes[4].parent = 4
+    assert gltf_scene(nodes, mut frames) == 0
+    nodes[4].parent = 3
+    nodes[4].id = 10000
+    assert gltf_scene(nodes, mut frames) == 0
+    assert gltf_scene(nodes, mut frames[..4]) == 0
+}
+
+test "gltf scene exposes primitive prefix before duplicate and singular node" {
+    let nodes = [scene_fixture(0, 0xffffffff), scene_fixture(1, 0), scene_fixture(0, 1)]
+    let frames = [GltfFrame {}, GltfFrame {}, GltfFrame {}]
+    nodes[2].local[0] = 0.0
+    assert gltf_scene(nodes, mut frames) == 4
+    assert frames[1].world[12] == 1.0
+    nodes[2].id = 2
+    assert gltf_scene(nodes, mut frames) == 7
+    nodes[0].local[15] = std.f32.NAN
+    assert gltf_scene(nodes, mut frames) == 5
+    assert gltf_scene(nodes[..0], mut frames[..0]) == 1
+}

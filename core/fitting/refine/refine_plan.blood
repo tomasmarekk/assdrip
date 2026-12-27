@@ -1,0 +1,130 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct PatchExtent {
+    pub active: u64
+    pub frames: u64
+    pub reach: f64
+}
+
+priv fn patch_radius(vertices: u64, active: u64) -> f64 {
+    if active == 0 || active > 384 || vertices > 150000 { return 0.0 }
+    // Dense trim needs a smaller step to bound both displacement and
+    // the number of nearby panels retained for the sampled poses.
+    if active > 192 || vertices > 65536 { 0.0025 } else { 0.005 }
+}
+
+// Quantiles of distinct first cuts are interleaved with uniform samples.
+// Deduplicate *before* selecting quantiles so simultaneous cuts do not
+// disproportionately affect the search. Include the peak pose if supplied.
+priv fn patch_samples(seen: [u8], cuts: u64, peak: u64, mut poses: [u64]) -> u64 {
+    let count = seen.len()
+    let rank = 0u64
+    let pick = 0u64
+    for frame in 0..count {
+        if seen[frame] == 0 { continue }
+        while pick < 13 && rank == pick * (cuts - 1) / 12 {
+            poses[pick] = pick * (count - 1) / 12
+            poses[13 + pick] = frame
+            pick += 1
+        }
+        rank += 1
+    }
+    let n = 26u64
+    if peak < count {
+        poses[n] = peak
+        n += 1
+    }
+    std.slice.sort_unstable(mut poses[..n])
+    let used = 0u64
+    for i in 0..n {
+        let pose = poses[i]
+        if used == 0 || poses[used-1] != pose {
+            poses[used] = pose
+            used += 1
+        }
+    }
+    used
+}
+
+/// Build ordered one-rings once for all poses. A zero reach means the
+/// search does not fit its budget. Return 2 for a larger adjacency buffer.
+/// The first-cut table is borrowed across retries. starts[active] is exact.
+@export("ad_patch_plan")
+pub fn patch_plan(
+    faces: [Triangle], fixed: [u8], first: [u16], count: u64, peak: u64,
+    mut ids: [u64], mut poses: [u64], mut starts: [u64], mut adjacent: [u32],
+    mut extent: PatchExtent,
+) -> u32 {
+    extent = PatchExtent { active: 0, frames: 0, reach: 0.0 }
+    let capacity = std.num.min(fixed.len(), 384)
+    if count == 0 || count > REFINE_LAST || peak > count || faces.len() > 0xffffffff ||
+        ids.len() < capacity || poses.len() < 27 || starts.len() <= capacity { return 0 }
+    if first.len() == 0 || fixed.len() > 150000 { return 1 }
+    if first.len() != faces.len() { return 0 }
+    // Zero is inactive. A small dense inverse avoids three binary searches
+    // per triangle. Its largest allocation is 300,000 bytes.
+    let key = Vec.filled(fixed.len(), 0u16)
+    let active = 0u64
+    // Marker storage is bounded by the clip length, not the face count.
+    let seen = Vec.filled(count, 0u8)
+    let cuts = 0u64
+    for face in 0..first.len() {
+        let sample = first[face].to_u64()
+        if sample == 0 { continue }
+        if sample > count { return 0 }
+        if seen[sample - 1] == 0 {
+            seen[sample - 1] = 1
+            cuts += 1
+        }
+        let f = faces[face]
+        for v in [f.a, f.b, f.c] {
+            let i = v.to_u64()
+            if i >= fixed.len() { return 0 }
+            if fixed[i] == 0 && key[i] == 0 {
+                active += 1
+                if active > 384 { return 1 }
+                key[i] = 1
+            }
+        }
+    }
+    extent.reach = patch_radius(fixed.len(), active)
+    if extent.reach == 0.0 { return 1 }
+    let n = 0u64
+    for i in 0..key.len() {
+        if key[i] != 0 {
+            ids[n] = i
+            starts[n] = 0
+            n += 1
+            key[i] = n.to_u16()
+        }
+    }
+    extent.active = n
+    for f in faces {
+        for v in [f.a, f.b, f.c] {
+            let i = v.to_u64()
+            if i >= key.len() { return 0 }
+            let k = key[i].to_u64()
+            if k != 0 { starts[k-1] += 1 }
+        }
+    }
+    for k in 1..n { starts[k] += starts[k-1] }
+    starts[n] = starts[n-1]
+    if starts[n] > adjacent.len() { return 2 }
+    // Fill backwards from cumulative ends. This leaves the row starts
+    // in place and retains the original face order within each row.
+    let j = faces.len()
+    while j > 0 {
+        j -= 1
+        let f = faces[j]
+        for v in [f.a, f.b, f.c] {
+            let k = key[v.to_u64()].to_u64()
+            if k != 0 {
+                starts[k-1] -= 1
+                adjacent[starts[k-1]] = j.to_u32()
+            }
+        }
+    }
+    extent.frames = patch_samples(seen, cuts, peak, mut poses)
+    1
+}

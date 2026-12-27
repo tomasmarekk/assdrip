@@ -1,0 +1,188 @@
+namespace ad_core
+
+priv fn open_project_frame() -> ProjectFrame {
+    ProjectFrame {
+        editing: 1, profile: 1, poll: 0, saving: 0, loading: 0, staged: 0,
+        exporting: 0, preview: 0, capturing: 0, incoming: 1,
+        imported: 0, garment: 0, synthetic: 0, same: 0,
+    }
+}
+
+test "switching bodies never detaches a dirty garment or a pending write" {
+    let f = open_project_frame()
+    let dirty = true
+    f.same = 1
+    assert project_frame(f, dirty) & 15 == KEEP_SCENE
+    f.same = 0
+    assert project_frame(f, dirty) & 15 == SAVE_BEFORE_FIT
+    f.staged = 1
+    f.saving = 1
+    assert project_frame(f, dirty) == (WAIT_BEFORE_FIT | 64 | 256 | 512)
+    dirty = false
+    assert project_frame(f, dirty) & 15 == WAIT_BEFORE_FIT
+    f.saving = 0
+    assert project_frame(f, dirty) == (SEPARATE_FIT | 64)
+    f.profile = 0
+    assert project_frame(f, dirty) & 15 == ATTACH_GARMENT
+}
+
+test "incoming jobs imports and synthetic bodies respect review order" {
+    let f = open_project_frame()
+    let dirty = false
+    f.synthetic = 1
+    assert project_frame(f, dirty) & 15 == INSTALL_SCENE
+    dirty = true
+    assert project_frame(f, dirty) & 15 == REVIEW_SCENE
+    f.synthetic = 0
+    f.garment = 1
+    assert project_frame(f, dirty) & 15 == REVIEW_SCENE
+    dirty = false
+    f.imported = 1
+    assert project_frame(f, dirty) & 15 == REVIEW_SCENE
+    f.garment = 0
+    assert project_frame(f, dirty) == 0
+    f.imported = 0
+    f.capturing = 2
+    assert project_frame(f, dirty) == 0
+}
+
+test "preview capture and export block different project operations" {
+    let f = open_project_frame()
+    let dirty = true
+    f.incoming = 0
+    f.exporting = 1
+    assert project_frame(f, dirty) == (INSTALL_SCENE | 16 | 32 | 256)
+    f.exporting = 0
+    f.capturing = 1
+    assert project_frame(f, dirty) == (INSTALL_SCENE | 16 | 32 | 64 | 128)
+    f.capturing = 0
+    f.preview = 1
+    assert project_frame(f, dirty) == (INSTALL_SCENE | 16 | 32 | 64 | 128)
+    f.preview = 0
+    f.loading = 1
+    assert project_frame(f, dirty) == (INSTALL_SCENE | 64 | 128)
+}
+
+test "a close-dialog save cannot lose its result when import review resumes" {
+    let f = open_project_frame()
+    let dirty = true
+    f.garment = 1
+    f.imported = 1
+    f.loading = 1
+    f.saving = 1
+    assert project_frame(f, dirty) & 512 != 0
+    f.loading = 0
+    f.staged = 1
+    assert project_frame(f, dirty) & 512 != 0
+    f.saving = 0
+    assert project_frame(f, dirty) == (REVIEW_SCENE | 64 | 128)
+    dirty = false
+    f.exporting = 1
+    assert project_frame(f, dirty) == (REVIEW_SCENE | 64 | 256)
+}
+
+test "only a manual receipt for this revision lets the editor discard the document" {
+    let frame = open_project_frame()
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 5, now: 3000000000, completed: 4, writer: 0, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    let fresh = project_update(frame, tick, mut state)
+    assert fresh & 15 == (SAVE_BEFORE_FIT | 8)
+    assert fresh & 128 != 0 && state[0].previous == 0
+    tick.writer = 2
+    assert project_update(frame, tick, mut state) == 0
+    assert state[0].has_saved == 0
+    frame.poll = 1
+    let late = project_update(frame, tick, mut state)
+    assert late & 15 == (SAVE_BEFORE_FIT | 8)
+    assert state[0].saved == 4 && state[0].previous == 5
+    tick.completed = 5
+    tick.recovery = 1
+    let recovered = project_update(frame, tick, mut state)
+    assert recovered & 15 == (SAVE_BEFORE_FIT | 8)
+    assert (recovered >> 10) & 3 == 1
+    tick.recovery = 0
+    let saved = project_update(frame, tick, mut state)
+    assert saved & 15 == SEPARATE_FIT && saved & 128 == 0
+    frame.poll = 0
+    tick.writer = 0
+    tick.now = 0
+    tick.revision = 6
+    let preview = project_update(frame, tick, mut state)
+    assert preview & 15 == (SAVE_BEFORE_FIT | 8)
+    assert state[0].previous == 5 && state[0].first == 3000000000
+    state[0].has_saved = 2
+    assert project_update(frame, tick, mut state) == 0
+    frame.poll = 2
+    state[0].has_saved = 1
+    assert project_update(frame, tick, mut state) == 0
+}
+
+test "arrival waits for confirmation and only attachment consumes a revision" {
+    let f = open_project_frame()
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 2147483646, now: 0, completed: 0, writer: 0, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    assert project_arrival(f, tick, mut state) & 7 == 2
+    f.profile = 0
+    let next = project_arrival(f, tick, mut state)
+    assert next & 7 == 4 && next >> 32 == 2147483647
+    tick.revision += 1
+    let limit = project_arrival(f, tick, mut state)
+    assert limit & 7 == 4 && limit >> 32 == 0
+    f.staged = 1
+    f.profile = 1
+    assert project_arrival(f, tick, mut state) & 7 == 6
+    f.saving = 1
+    assert project_arrival(f, tick, mut state) & 7 == 7
+    f.saving = 0
+    state[0].has_saved = 1
+    state[0].saved = tick.revision
+    let separate = project_arrival(f, tick, mut state)
+    assert separate & 7 == 5 && separate >> 32 == 0
+    f.imported = 1
+    f.garment = 1
+    assert project_arrival(f, tick, mut state) & 7 == 1
+    f.garment = 0
+    assert project_arrival(f, tick, mut state) == 0
+}
+
+test "close sees the current writer and a finished backup never redirects manual save" {
+    let frame = open_project_frame()
+    frame.incoming = 0
+    frame.poll = 1
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 0, now: 3000000000, completed: 0, writer: 0, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    let started = project_update(frame, tick, mut state)
+    assert started >> 14 == PROJECT_NEW_BACKUP
+    assert started & 384 == 256 && started & 48 == 0
+    tick.writer = 1
+    frame.loading = 1
+    frame.saving = 2
+    assert project_update(frame, tick, mut state) == 0
+    frame.saving = 0
+    let running = project_update(frame, tick, mut state)
+    assert running & 384 == 256 && running & 512 == 0
+    tick.writer = 2
+    tick.recovery = 1
+    let completed = project_update(frame, tick, mut state)
+    assert completed & 384 == 128 && completed & 512 != 0
+    assert completed >> 14 == PROJECT_CHOOSE
+    frame.saving = 1
+    tick.recovery = 0
+    let saved = project_update(frame, tick, mut state)
+    assert saved >> 14 == PROJECT_PRIMARY
+    assert saved & 384 == 256 && saved & 8 == 0
+    tick.writer = 0
+    frame.saving = 0
+    let idle = project_update(frame, tick, mut state)
+    assert idle & 384 == 0 && idle & 512 == 0
+}
+
+test "a rejected observation cannot publish a receipt or advance the clock" {
+    let frame = open_project_frame()
+    frame.poll = 1
+    frame.profile = 3
+    let state = [recovery_document()]
+    let tick = ProjectTick { revision: 6, now: 20, completed: 6, writer: 2, primary: 0, backup: 0, copy: 0, recovery: 0 }
+    assert project_update(frame, tick, mut state) == 0
+    assert state[0].has_saved == 0 && state[0].previous == 0 && state[0].first == 0
+}

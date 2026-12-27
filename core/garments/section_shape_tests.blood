@@ -1,0 +1,92 @@
+namespace ad_core
+
+priv fn section_example(cut: u32, body: u32) -> SectionFit {
+    SectionFit {
+        extent: [0.31f64; 2], pit: [0.0f64; 2], end: [0.0f64; 2],
+        split: 0.0, cut, body, cursor: 0, padding: 0,
+    }
+}
+
+test "sleeve measurements fill both sides before separating the trunk" {
+    let fit = section_example(GRADE_SLEEVES, 1)
+    let rows = Vec.filled(605, no_section())
+    let edge = [0.0f64; 242]
+    let row = [dress_axis(-0.31, -0.02), dress_axis(-0.23, 0.02),
+        dress_axis(-0.07, 0.04), dress_axis(-0.01, -0.03), dress_axis(0.01, -0.03),
+        dress_axis(0.07, 0.04), dress_axis(0.23, 0.02), dress_axis(0.31, -0.02)]
+    for i in 0..242u64 {
+        let state = section_step(row, mut fit, mut edge, mut rows)
+        assert state == (if i == 241 { 2u32 } else { 1u32 })
+    }
+    for i in 0..2u64 {
+        assert fit.end[i] == 0.55 && fit.pit[i] == 91.0 / 120.0
+        assert (edge[i * 121] - 0.15).abs() < 1e-14
+        assert (rows[363 + 121 * i].mid.x - 0.27).abs() < 1e-14
+    }
+    assert rows[0].radius.x == 0.07 && rows[0].mid.x == 0.0
+    assert section_step(row, mut fit, mut edge, mut rows) == 0
+}
+
+test "trouser split follows the gap only within the cut limits" {
+    let row = [dress_axis(-0.07, 0.04), dress_axis(-0.01, -0.03),
+        dress_axis(0.01, -0.03), dress_axis(0.02, 0.03), dress_axis(0.07, 0.04)]
+    for body in 0..2u32 {
+        let rows = Vec.filled(605, no_section())
+        let edge = [0.0f64; 242]
+        let fit = section_example(GRADE_LEGS, body)
+        for i in 0..121u64 {
+            let state = section_step(row, mut fit, mut edge, mut rows)
+            assert state == (if i == 120 { 2u32 } else { 1u32 })
+        }
+        assert fit.split == (if body == 1 { 0.493f64 } else { 0.88f64 })
+    }
+}
+
+test "invalid sections do not advance and empty rows are not an inferred sleeve" {
+    let fit = section_example(GRADE_SLEEVES, 0)
+    let rows = Vec.filled(605, no_section())
+    let edge = [0.0f64; 242]
+    let wrong = [dress_axis(0.1, 0.0), dress_axis(-0.3, 0.0)]
+    assert section_step(wrong, mut fit, mut edge, mut rows) == 0
+    assert section_step([dress_axis(0.0, std.f64.INFINITY)], mut fit, mut edge, mut rows) == 0
+    assert section_step(wrong[..1], mut fit, mut edge[..241], mut rows) == 0
+    assert fit.cursor == 0
+    fit.cursor = 120
+    assert section_step(wrong[..0], mut fit, mut edge, mut rows) == 3
+    fit.cut = GRADE_UPPER
+    fit.cursor = 120
+    assert section_step(wrong[..0], mut fit, mut edge, mut rows) == 4
+}
+
+test "ordered sections infer their outer extents and reject malformed rows" {
+    let fit = section_example(GRADE_LEGS, 0)
+    let rows = Vec.filled(605, no_section())
+    let edge = [0.0f64; 242]
+    let offsets = [0u64; 122]
+    let points = Vec.filled(484, dress_axis(0.0, 0.0))
+    for i in 0..121u64 {
+        offsets[i + 1] = i * 4 + 4
+        points[4 * i] = dress_axis(-0.25, 0.06)
+        points[4 * i + 1] = dress_axis(-0.125, -0.06)
+        points[4 * i + 2] = dress_axis(0.0625, 0.06)
+        points[4 * i + 3] = dress_axis(0.125, -0.06)
+    }
+    points[0].x = -0.9
+    points[483].x = 0.8
+    assert section_shape(points, offsets, mut fit, mut edge, mut rows) == 2
+    assert fit.cursor == 121 && fit.extent[0] == 0.9 && fit.extent[1] == 0.8
+    assert rows[0].radius.x == 0.25 && rows[120].radius.x == 0.25
+    fit = section_example(GRADE_UPPER, 0)
+    // The first and last rows affect only the outer extent. Neither
+    // is passed to the row measurement that checks the interior rows.
+    for i in [0u64, 3, 480, 483] {
+        let x = points[i].x
+        points[i].x = std.f64.NAN
+        assert section_shape(points, offsets, mut fit, mut edge, mut rows) == 0
+        assert fit.cursor == 0
+        points[i].x = x
+    }
+    offsets[14] = 9999
+    assert section_shape(points, offsets, mut fit, mut edge, mut rows) == 0
+    assert fit.cursor == 0
+}

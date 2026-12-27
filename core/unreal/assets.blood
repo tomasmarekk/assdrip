@@ -1,0 +1,338 @@
+namespace ad_core
+
+// A label holds 32 ASCII characters, an optional alphabetic prefix of
+// up to ten bytes and, for Wardrobe Items, a decimal collision suffix.
+@repr(C) @derive(Copy)
+pub struct AssetLabel {
+    pub bytes: [u8; 63]
+    pub count: u8
+}
+
+priv fn empty_label() -> AssetLabel {
+    AssetLabel { bytes: [0u8; 63], count: 0 }
+}
+
+priv fn filtered_label(input: [u8]) -> AssetLabel {
+    let out = empty_label()
+    let n = 0u64
+    for ch in input {
+        if lower(std.text.ascii_lower(ch)) || digit(ch) || ch == '_' {
+            out.bytes[n] = ch
+            n += 1
+            if n == 32 { break }
+        }
+    }
+    out.count = n.to_u8()
+    out
+}
+
+/// Filter before truncating. UTF-8 bytes outside ASCII never become part
+/// of the engine identifier and do not consume its length allowance.
+@export("ad_asset_label")
+pub fn asset_label(input: [u8], fallback: [u8], mut out: AssetLabel) -> u32 {
+    format_label(input, fallback, mut out)
+}
+
+priv fn format_label(input: [u8], fallback: [u8], mut out: AssetLabel) -> u32 {
+    if fallback.len() == 0 || fallback.len() > 10 { return 0 }
+    for ch in fallback {
+        if !lower(std.text.ascii_lower(ch)) { return 0 }
+    }
+    out = filtered_label(input)
+    let n = out.count.to_u64()
+    if n == 0 || !lower(std.text.ascii_lower(out.bytes[0])) {
+        let i = n
+        while i > 0 {
+            i -= 1
+            out.bytes[i + fallback.len()] = out.bytes[i]
+        }
+        for j in 0..fallback.len() { out.bytes[j] = fallback[j] }
+        n += fallback.len()
+    }
+    out.count = n.to_u8()
+    1
+}
+
+priv struct AssetKey {
+    folded: [u8; 63]
+    next: u64
+}
+
+priv fn folded_label(s: AssetLabel) -> [u8; 63] {
+    let key = [0u8; 63]
+    for i in 0..s.count.to_u64() { key[i] = std.text.ascii_lower(s.bytes[i]) }
+    key
+}
+
+// Duplicate labels share the counter of their first sorted entry.
+priv fn find_label(keys: [AssetKey], s: AssetLabel) -> u64 {
+    let needle = folded_label(s)
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if std.bytes.cmp(keys[mid].folded, needle) is .Less {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < keys.len() && std.bytes.eq(keys[lo].folded, needle) { lo } else { keys.len() }
+}
+
+/// Reserve the pieces first, then the outfits. An existing literal "Coat_2"
+/// can claim the next generated suffix, or have been claimed by an earlier
+/// duplicate "Coat". A generated name has only one possible base before
+/// the last underscore. Its counter never needs to scan the same suffix twice.
+pub fn asset_names(
+    labels: [u8], offsets: [u32], pieces: u64, mut out: [AssetLabel],
+) -> u32 {
+    if pieces > out.len() || offsets.len() != out.len() + 1 ||
+        offsets[0] != 0 || offsets[out.len()].to_u64() != labels.len() { return 0 }
+    let keys: Vec<AssetKey> = Vec.with_capacity(out.len())
+    for i in 0..out.len() {
+        if offsets[i] > offsets[i + 1] || offsets[i + 1].to_u64() > labels.len() { return 0 }
+        let text = offset_field(labels, offsets, i)
+        let start = if text.len() >= 3 && std.bytes.eq(text[..3], "WI_") { 3u64 } else { 0u64 }
+        let prefix = if i < pieces { "Item" } else { "Outfit" }
+        if format_label(text[start..], prefix, mut out[i]) != 1 { return 0 }
+        keys.push(AssetKey { folded: folded_label(out[i]), next: 1 })
+    }
+    keys.sort_unstable_by { a, b => std.bytes.cmp(a.folded, b.folded) }
+    let digits: Vec<u8> = Vec.with_capacity(20)
+    for label in mut out {
+        let original = label
+        let index = find_label(keys, original)
+        if index == keys.len() { return 0 }
+        if keys[index].next == 1 {
+            keys[index].next = 2
+            continue
+        }
+        loop {
+            let suffix = keys[index].next
+            keys[index].next += 1
+            digits.clear()
+            digits.push_u64(suffix)
+            let n = original.count.to_u64()
+            let candidate = original
+            candidate.bytes[n] = '_'
+            for j in 0..digits.len() { candidate.bytes[n + 1 + j] = digits[j] }
+            candidate.count = (n + 1 + digits.len()).to_u8()
+            let literal = find_label(keys, candidate)
+            if literal < keys.len() {
+                if keys[literal].next > 1 { continue }
+                keys[literal].next = 2
+            }
+            label = candidate
+            break
+        }
+    }
+    1
+}
+
+// The host interns exact, case-sensitive registry keys. Only entries whose
+// path was requested cross the boundary, in their original inventory order.
+@repr(C) @derive(Copy)
+pub struct InventoryHit {
+    pub key: u32
+    pub index: u32
+    pub size: u8
+    pub kind: [u8; 23]
+}
+
+// A single path may support several roles, including entries appearing
+// in different places in the registry. A profile is a separate choice.
+priv const CLASS_CHARACTER: u8 = 1
+priv const CLASS_SKELETAL: u8 = 2
+priv const CLASS_MOTION: u8 = 4
+priv const CLASS_GARMENT: u8 = 8
+
+@repr(C) @derive(Copy)
+pub struct InventoryChoice {
+    pub entry: u32
+    pub classes: u8
+    // Open the first available capture or first occurrence of a mesh.
+    pub activate: u8 = 0
+    // Claimed is temporary, indexed by mesh. Decoded is in selection
+    // order: zero skipped or failed, one unweighted, two weighted.
+    pub claimed: u8 = 0
+    pub decoded: u8 = 0
+}
+
+// The first display name need not come from the highest-priority class.
+// Both classes may occur under the same key. A SkeletalMesh is also a garment.
+priv fn inventory_class(mut row: InventoryChoice, hit: InventoryHit) {
+    let kind = hit.kind[..hit.size.to_u64()]
+    if std.bytes.eq(kind, "MetaHumanCharacter") { row.classes |= CLASS_CHARACTER }
+    else if std.bytes.eq(kind, "SkeletalMesh") {
+        row.classes |= CLASS_SKELETAL | CLASS_GARMENT
+    } else if std.bytes.eq(kind, "AnimSequence") { row.classes |= CLASS_MOTION }
+    else if std.bytes.eq(kind, "StaticMesh") || std.bytes.eq(kind, "ChaosClothAsset") ||
+        std.bytes.eq(kind, "ChaosOutfitAsset") || std.bytes.eq(kind, "MetaHumanWardrobeItem") {
+        row.classes |= CLASS_GARMENT
+    }
+    if row.entry == 0 && row.classes & (CLASS_SKELETAL | CLASS_CHARACTER) != 0 { row.entry = hit.index + 1 }
+}
+
+/// Capture lookup, distinct characters, single reference, garments, exact
+/// registry selection, dependency closure, reconnect and profile registration. Queries 4 and 5 receive
+/// registry hits already restricted to the requested class. Their entry
+/// field counts the sources confirmed per key and never leaves the adapter.
+@export("ad_inventory")
+pub fn inventory_plan(
+    mode: u8, aliases: [u32], hits: [InventoryHit], packages: [u32], mut choices: [InventoryChoice],
+    targets: [BodyTarget], mut requests: [CaptureRow], simplified: [u64], mut notice: [u8],
+) -> u32 {
+    if mode == 3 && aliases.len() == 0 && choices.len() != 0 {
+        if hits.len() != 0 || packages.len() != 0 || targets.len() != 0 || requests.len() != 0 { return 0 }
+        return garment_delivery(mut choices, simplified, mut notice)
+    }
+    if simplified.len() != 0 { return 0 }
+    let capture = requests.len() != 0
+    if (mode != 0 && capture) || (!capture && targets.len() != 0) { return 0 }
+    let status = inventory(mode, aliases, hits, packages, mut choices, capture)
+    if status != 1 {
+        let issue = match status {
+            2 => "Select one or more distinct characters."
+            3 => "Refresh the character list."
+            4 => "Select one skeletal mesh for a reference body."
+            5 => "Select garments from the current project inventory."
+            6 => "The exported character was not found in this collection."
+            _ => ""
+        }
+        if issue.len() == 0 || !write_label(mut notice, issue) { return 0 }
+        return status
+    }
+    if capture { return capture_batch(choices, targets, mut requests, mut notice) }
+    if mode != 7 { return 1 }
+
+    // All aliases were resolved before this pass. Register repeated hashes
+    // but open only the first available character, in request order.
+    let count = 0u64
+    for row in mut choices {
+        if row.entry != 0 {
+            if count == 0 { row.activate = 1 }
+            count += 1
+        }
+    }
+    let total = choices.len()
+    let message = if total > 1 && count > 0 {
+        "Imported $count of $total characters. Use Change body to try this wardrobe on the others."
+    } else { "" }
+    if write_label(mut notice, message) { 1u32 } else { 0u32 }
+}
+
+// Reuse the authorized selection. After extraction, entry is the
+// one-based mesh index, or zero when there is no usable mesh. Claim it
+// before decoding: a duplicate cannot replace a failed decode. Only
+// accepted pieces provide a simplified-slot count, in their original order.
+priv fn garment_delivery(mut rows: [InventoryChoice], slots: [u64], mut notice: [u8]) -> u32 {
+    let commit = notice.len() != 0
+    let count = 0u64
+    let weighted = 0u64
+    let simplified = 0u64
+    for row in mut rows { row.claimed = 0 }
+    for i in 0..rows.len() {
+        let row = rows[i]
+        let entry = row.entry.to_u64()
+        if row.classes & CLASS_GARMENT == 0 || entry > rows.len() || row.decoded > 2 { return 0 }
+        let read = 0u8
+        if entry != 0 && rows[entry - 1].claimed == 0 {
+            rows[entry - 1].claimed = 1
+            read = 1
+        }
+        if !commit {
+            if row.decoded != 0 { return 0 }
+            rows[i].activate = read
+            continue
+        }
+        if row.activate != read { return 0 }
+        if row.decoded != 0 {
+            if read == 0 || count >= slots.len() || slots[count] > 0xffffffffffffffffu64 - simplified { return 0 }
+            simplified += slots[count]
+            count += 1
+            if row.decoded == 2 { weighted += 1 }
+        }
+    }
+    if count != slots.len() { return 0 }
+    if !commit { return 1 }
+    if count == 0 { return if write_label(mut notice, "") { 1u32 } else { 0u32 } }
+    let rest = count - weighted
+    let kept = if weighted != 0 { " Kept original weights on $weighted." } else { "" }
+    let fit = if rest != 0 { " Fit and transfer weights to animate the remaining $rest." } else { "" }
+    let palette = if simplified != 0 { " $simplified material slots use base colors without vertex shading." } else { "" }
+    if write_label(mut notice, "Added $count garment(s) from Unreal LOD0.$kept$fit$palette") { 1u32 } else { 0u32 }
+}
+
+priv fn inventory(
+    mode: u8, aliases: [u32], hits: [InventoryHit], packages: [u32], mut choices: [InventoryChoice],
+    capture: bool,
+) -> u32 {
+    if mode > 8 || aliases.len() != choices.len() || aliases.len() > 0xffffffff ||
+        (mode == 5) != (packages.len() != 0) { return 0 }
+    let distinct = true
+    for i in 0..aliases.len() {
+        let key = aliases[i].to_u64()
+        if key > i || aliases[key].to_u64() != key { return 0 }
+        if key != i { distinct = false }
+        choices[i] = InventoryChoice { entry: 0, classes: 0 }
+    }
+    let next = 0u32
+    for hit in hits {
+        let key = hit.key.to_u64()
+        if key >= aliases.len() || aliases[key] != hit.key || hit.size > 23 ||
+            hit.index < next || hit.index == 0xffffffff { return 0 }
+        next = hit.index + 1
+        if mode == 7 {
+            // Discovery is sorted independently from the replies. Resolve
+            // each hash to the first validated profile in discovery order.
+            // A missing entry is reported at its own turn, after earlier
+            // registrations and their cancellation checks.
+            if !std.bytes.eq(hit.kind[..hit.size.to_u64()], "Profile") { return 0 }
+            if choices[key].entry == 0 { choices[key].entry = next }
+        } else if mode < 4 || mode == 6 {
+            // The thumbnail comes from the first exact path (any class).
+            // Import labels still use the first eligible body.
+            if capture && choices[key].entry == 0 { choices[key].entry = next }
+            inventory_class(mut choices[key], hit)
+        }
+        else {
+            if hit.size != 0 { return 0 }
+            choices[key].entry = 1
+        }
+    }
+    if mode == 8 {
+        // Editable exports provide the captured source asset, the returned
+        // asset and the requested clip (the asset again when no clip was
+        // requested). Every other key is a forbidden Wardrobe Item.
+        if aliases.len() < 3 || aliases[1] != 0 || choices[0].entry == 0 ||
+            choices[aliases[2].to_u64()].entry == 0 { return 0 }
+        for id in aliases[3..] {
+            if choices[id.to_u64()].entry != 0 { return 0 }
+        }
+        return 1
+    }
+    if mode == 4 || mode == 5 {
+        if choices.len() == 0 || (mode == 4 && !distinct) { return 0 }
+        for id in packages {
+            let key = id.to_u64()
+            if key >= aliases.len() || aliases[key] != id || choices[key].entry == 0 { return 0 }
+            choices[key].entry = 2
+        }
+        let required = if mode == 4 { 1u32 } else { 2u32 }
+        for id in aliases { if choices[id.to_u64()].entry != required { return 0 } }
+    } else if mode == 6 {
+        if choices.len() != 1 || choices[0].classes & CLASS_CHARACTER == 0 { return 6 }
+    } else if mode == 1 || mode == 2 {
+        if choices.len() == 0 || !distinct { return 2 }
+        for row in choices { if row.entry == 0 { return 3 } }
+        if mode == 2 && (choices.len() != 1 || choices[0].classes & CLASS_SKELETAL == 0) { return 4 }
+    } else {
+        if mode == 3 && choices.len() == 0 { return 5 }
+        for i in 0..choices.len() {
+            choices[i] = choices[aliases[i].to_u64()]
+            if mode == 3 && choices[i].classes & CLASS_GARMENT == 0 { return 5 }
+        }
+    }
+    1
+}

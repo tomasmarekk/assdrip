@@ -1,0 +1,192 @@
+namespace ad_core
+
+// Count each row first so the caller can allocate one exact sample buffer.
+// Both passes visit the same edges in the same order. Equal x coordinates
+// must enter the host's unstable sort in their original encounter order.
+priv const SECTION_LIMIT: u64 = 8_000_000
+
+priv struct SectionScan {
+    space: DressBody
+    cursor: [u64; 121]
+    total: u64
+}
+
+priv fn section_layout(offsets: [u64], size: u64) -> bool {
+    if size > SECTION_LIMIT || offsets.len() != 122 || offsets[0] != 0 ||
+        offsets[121] != size { return false }
+    for i in 0..121u64 {
+        if offsets[i] > offsets[i + 1] { return false }
+    }
+    true
+}
+
+// A plane through two equal endpoints still contributes both corners.
+// Reuse the first intersection for every further crossing of that plane.
+// The face stamp avoids clearing 121 entries on every narrow triangle.
+@inline(always)
+priv fn section_face(
+    t: [Position; 3], stamp: u64, mut seen: [u64; 121], mut first: [DressAxis; 121],
+    mut scan: SectionScan, offsets: [u64], mut values: [DressAxis],
+) -> bool {
+    let count = offsets.len() == 0
+    for j in 0..3u64 {
+        let a = t[j]
+        let b = t[(j + 1) % 3]
+        if a.y > b.y {
+            let swap = a
+            a = b
+            b = swap
+        }
+        let span = b.y - a.y
+        if span < 1e-9 { continue }
+        // Both edges include an endpoint exactly on a plane.
+        let to = (b.y * 120.0).clamp(0.0, 120.0).to_u64()
+        let low = (a.y * 120.0).max(0.0)
+        if low > to.to_f64() { continue }
+        let k = low.to_u64()
+        let from = if k.to_f64() < low { k + 1 } else { k }
+        for i in from..to + 1 {
+            let fraction = (i.to_f64() / 120.0 - a.y) / span
+            let z = if count { 0.0f64 } else { dress_mix(a.z, b.z, fraction) }
+            let v = dress_axis(dress_mix(a.x, b.x, fraction), z)
+            let n = 1u64
+            if seen[i] == stamp {
+                let width = (first[i].x - v.x).abs()
+                if width > 0.008 {
+                    n = (width / 0.008).ceil().min(128.0).to_u64()
+                }
+            } else {
+                first[i] = v
+                seen[i] = stamp
+            }
+            let at = scan.cursor[i]
+            if !count {
+                if at < offsets[i] || at + n > offsets[i + 1] { return false }
+                for k in 1..n {
+                    values[at + k - 1] = skirt_mix(first[i], v, k.to_f64() / n.to_f64())
+                }
+                values[at + n - 1] = v
+            }
+            scan.cursor[i] += n
+            scan.total += n
+        }
+    }
+    true
+}
+
+/// Empty faces initialize the space before the first cancellation check.
+/// With no offsets count the samples. With offsets write directly to the
+/// final rows. Stop on complete triangles, checking cancellation every
+/// 512 faces or at most 32768 emitted samples. Return 0 on malformed data,
+/// 1 on an invalid height and 2 on overflow. Other values are 3 + faces.
+priv fn section_rows(
+    mut scan: SectionScan, points: [Position], faces: [Triangle], offsets: [u64], mut values: [DressAxis],
+) -> u32 {
+    if faces.len() == 0 {
+        if points.len() == 0 { return 0 }
+        let (lo, hi) = dress_bounds(points)
+        let h = hi.y - lo.y
+        if h < 1e-8 || !h.is_finite() { return 1 }
+        let origin = sub3(scale3(add3(lo, hi), 0.5), point3(0.0, 0.5 * h, 0.0))
+        scan = SectionScan { space: DressBody { origin, height: h }, cursor: [0u64; 121], total: 0 }
+        return 3
+    }
+    let space = scan.space
+    if faces.len() > 512 || !(space.height >= 1e-8 && space.height.is_finite()) ||
+        !finite3(space.origin) || scan.total > SECTION_LIMIT { return 0 }
+    let counting = offsets.len() == 0
+    if counting {
+        if values.len() != 0 { return 0 }
+    } else if !section_layout(offsets, values.len()) { return 0 }
+    for v in scan.cursor { if v > SECTION_LIMIT { return 0 } }
+    let seen = [0u64; 121]
+    let first = [dress_axis(0.0, 0.0); 121]
+    let start = scan.total
+    let saved = [0u64; 121]
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        let normalized = [panel_zero(); 3]
+        for j in 0..3u64 {
+            let q = divide3(sub3(tri[j], space.origin), space.height)
+            if !finite3(q) { return 0 }
+            normalized[j] = q
+        }
+        // A face can emit at most 1 + 2*128 samples per intersected
+        // row. Only checkpoint near the end of the original 32K page.
+        let lo = normalized[0].y.min(normalized[1].y).min(normalized[2].y)
+        let hi = normalized[0].y.max(normalized[1].y).max(normalized[2].y)
+        if hi - lo < 1e-9 { continue }
+        if lo > 0.0 && lo * 120.0 > (hi * 120.0).min(120.0).to_u64().to_f64() { continue }
+        let rows = ((hi - lo) * 120.0 + 2.0).min(121.0).to_u64()
+        let before = scan.total
+        let checkpoint = before - start + 257 * rows > 32768
+        if checkpoint { saved = scan.cursor }
+        if !section_face(normalized, i + 1, mut seen, mut first, mut scan, offsets, mut values) { return 0 }
+        if scan.total - start > 32768 {
+            if !checkpoint || i == 0 { return 0 }
+            scan.cursor = saved
+            scan.total = before
+            if before > SECTION_LIMIT { return 2 }
+            return 3 + i.to_u32()
+        }
+    }
+    if scan.total > SECTION_LIMIT { 2 } else { 3 + faces.len().to_u32() }
+}
+
+// Build the layout before allocating samples. For the second pass copy
+// the approved starts into private cursors, then prove each end was reached.
+// Preserve the original 512-face pages even when a page needs several
+// complete-triangle batches to respect its 32K sample allowance.
+priv fn cut_rows(
+    points: [Position], faces: [Triangle], mut space: DressBody,
+    mut offsets: [u64], mut values: [DressAxis], cancelled: u64 -> bool,
+) -> u32 {
+    if offsets.len() != 122 { return 0 }
+    let scan = SectionScan { space, cursor: [0u64; 121], total: 0 }
+    let counting = values.len() == 0
+    if counting {
+        let start = section_rows(mut scan, points, [], [], mut values)
+        if start != 3 { return start }
+        // Height errors take precedence even when cancelled.
+        if cancelled(0) { return 3 }
+    } else {
+        if points.len() == 0 || !section_layout(offsets, values.len()) { return 0 }
+        for i in 0..121u64 { scan.cursor[i] = offsets[i] }
+    }
+    let at = 0u64
+    let ends = if counting { 0u64 } else { 122u64 }
+    while at < faces.len() {
+        let end = at + std.num.min(faces.len() - at, 512u64)
+        while at < end {
+            if cancelled(at) { return 3 }
+            let code = section_rows(mut scan, points, faces[at..end], offsets[..ends], mut values)
+            if code == 2 { return 2 }
+            if code <= 3 || code.to_u64() - 3 > end - at { return 0 }
+            at += code.to_u64() - 3
+        }
+    }
+    if scan.total > SECTION_LIMIT { return 0 }
+    if counting {
+        offsets[0] = 0
+        for i in 0..121u64 { offsets[i + 1] = offsets[i] + scan.cursor[i] }
+        if offsets[121] != scan.total { return 0 }
+        space = scan.space
+    } else {
+        if scan.total != values.len() { return 0 }
+        for i in 0..121u64 {
+            if scan.cursor[i] != offsets[i + 1] { return 0 }
+        }
+    }
+    4 + scan.total.to_u32()
+}
+
+/// An empty sample buffer requests counts and the normalized body frame.
+/// Status 1 rejects height, 2 exceeds the sample budget, 3 is cancellation.
+/// On success return 4 plus the independently verified total sample count.
+@export("ad_section_rows")
+pub fn pattern_sections(
+    points: [Position], faces: [Triangle], mut space: DressBody,
+    mut offsets: [u64], mut values: [DressAxis], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    cut_rows(points, faces, mut space, mut offsets, mut values) { _ => stopped(stop) }
+}

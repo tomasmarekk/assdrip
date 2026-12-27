@@ -1,0 +1,248 @@
+namespace ad_core
+
+// Host records are padding-free little-endian arrays on Windows x64. A
+// native Corner always has four UV pairs, but ADM1 stores only active sets.
+priv const CORNER_BYTES: u64 = 60
+priv const BAD_POSITION: u64 = 16
+priv const BAD_CORNER_COUNT: u64 = 17
+priv const BAD_UV: u64 = 18
+priv const BAD_BODY_DIMENSIONS: u64 = 22
+priv const BAD_DECLARATION_NUMBER: u64 = 23
+priv const BAD_GARMENT_MODE: u64 = 24
+priv const BAD_GARMENT_SKIN: u64 = 25
+priv const BAD_GARMENT_SLOTS: u64 = 26
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct MeshLayout {
+    pub vertices: u32
+    pub faces: u32
+    pub sets: u32
+    pub slots: u32
+    pub bones: u32
+    pub influences: u32
+}
+
+priv fn packet_dimensions(data: [u8]) -> MeshLayout {
+    MeshLayout {
+        vertices: word(data, 4).to_u32()
+        faces: word(data, 8).to_u32()
+        sets: word(data, 12).to_u32()
+        slots: word(data, 16).to_u32()
+        bones: word(data, 20).to_u32()
+        influences: word(data, 24).to_u32()
+    }
+}
+
+/// Validate before allocating the five host arrays. Only expose dimensions
+/// after the complete packet has passed all structural and semantic checks.
+priv fn mesh_layout(data: [u8], body: [u64], lod: [u64], mut layout: MeshLayout) -> u64 {
+    let widest: u64 = 0
+    let bad = validate_mesh_input(data, mut widest)
+    if bad != 0 { return bad }
+
+    // Standalone packets omit both declarations. JSON numbers without an
+    // unsigned representation use MAX, outside either schema's valid range.
+    let bones = word(data, 20)
+    if body.len() != 0 {
+        if body.len() != 2 || lod.len() != 0 { return BAD_LENGTH }
+        let count = body[0]
+        let mask = body[1]
+        if count != bones || bones == 0 { return BAD_BODY_DIMENSIONS }
+        if mask == 0xffffffffffffffff { return BAD_DECLARATION_NUMBER }
+        if mask >= word(data, 12) { return BAD_BODY_DIMENSIONS }
+    } else if lod.len() != 0 {
+        if lod.len() != 4 || lod[0] > 1 { return BAD_LENGTH }
+        let fixed = lod[0] == 1
+        if fixed != (bones != 0) { return BAD_GARMENT_MODE }
+        if fixed {
+            let limit = lod[2]
+            if limit == 0xffffffffffffffff { return BAD_DECLARATION_NUMBER }
+            if bones != lod[1] || widest > limit { return BAD_GARMENT_SKIN }
+        }
+        if word(data, 16) != lod[3] { return BAD_GARMENT_SLOTS }
+    }
+    layout = packet_dimensions(data)
+    0
+}
+
+priv fn copy_records(src: [u8], mut dst: [u8]) {
+    let _ = std.slice.copy_bytes(mut dst, src)
+}
+
+// Compact or expand one row at a time. Both widths are bounded by 60 bytes.
+priv fn resize_corners(src: [u8], from: u64, mut dst: [u8], to: u64, count: u64) {
+    if from == to {
+        copy_records(src, mut dst)
+        return
+    }
+    let active = if from < to { from } else { to }
+    for i in 0..count {
+        let s = i * from
+        let d = i * to
+        copy_records(src[s..s + active], mut dst[d..d + active])
+        if active < to { std.slice.fill(mut dst[d + active..d + to], 0) }
+    }
+}
+
+/// Copy the immutable input accepted by mesh_layout into its final storage.
+/// Check the header and every destination length again at this ABI boundary.
+priv fn mesh_unpack(
+    data: [u8], mut positions: [u8], mut faces: [u8], mut corners: [u8],
+    mut offsets: [u8], mut influences: [u8],
+) -> u64 {
+    let bad = mesh_header(data)
+    if bad != 0 { return bad }
+    let v = word(data, 4)
+    let f = word(data, 8)
+    let stride = 28 + 8 * word(data, 12)
+    if positions.len() != v * 24 || faces.len() != f * 16 ||
+        corners.len() != 3 * f * CORNER_BYTES || offsets.len() != 4 * (v + 1) ||
+        influences.len() != 8 * word(data, 24) {
+        return BAD_LENGTH
+    }
+    let triangles = 32 + positions.len()
+    let attributes = triangles + faces.len()
+    let rows = attributes + 3 * f * stride
+    let weights = rows + offsets.len()
+    copy_records(data[32..triangles], mut positions)
+    copy_records(data[triangles..attributes], mut faces)
+    resize_corners(data[attributes..rows], stride, mut corners, CORNER_BYTES, 3 * f)
+    copy_records(data[rows..weights], mut offsets)
+    copy_records(data[weights..], mut influences)
+    0
+}
+
+/// The same immutable packet is borrowed for both calls. Empty storage
+/// requests the validated layout, including any external declaration.
+/// On transfer verify the accepted dimensions before copying a single row.
+@export("ad_mesh_read")
+pub fn mesh_read(
+    data: [u8], body: [u64], lod: [u64], mut layout: MeshLayout,
+    mut positions: [u8], mut faces: [u8], mut corners: [u8], mut offsets: [u8], mut influences: [u8],
+) -> u64 {
+    if layout.vertices == 0 {
+        if positions.len() != 0 || faces.len() != 0 || corners.len() != 0 ||
+            offsets.len() != 0 || influences.len() != 0 { return BAD_LENGTH }
+        return mesh_layout(data, body, lod, mut layout)
+    }
+    if data.len() < 32 || packet_dimensions(data) != layout { return BAD_LENGTH }
+    mesh_unpack(data, mut positions, mut faces, mut corners, mut offsets, mut influences)
+}
+
+// Both IEEE-754 binary32 components must have a non-reserved exponent.
+priv fn finite_uv(row: [u8], at: u64) -> bool {
+    let bits = std.bytes.load_u64_le(row, at)
+    (bits & 0x7f800000) != 0x7f800000 && (bits & 0x7f80000000000000) != 0x7f80000000000000
+}
+
+/// Validate an in-memory mesh and build its header. A malformed record must
+/// not publish any output. In-memory errors have their own detail and order.
+priv fn mesh_output(
+    positions: [u8], faces: [u8], corners: [u8], offsets: [u8], influences: [u8],
+    sets: u32, slots: u32, bones: u32, mut header: [u8],
+) -> u64 {
+    if header.len() != 32 || positions.len() % 24 != 0 ||
+        faces.len() % 16 != 0 || influences.len() % 8 != 0 {
+        return BAD_LENGTH
+    }
+    let v = positions.len() / 24
+    let f = faces.len() / 16
+    let k = influences.len() / 8
+    let bad = mesh_shape(v, f, sets.to_u64(), slots.to_u64(), bones.to_u64(), k)
+    if bad != 0 { return bad }
+    if !finite_positions(positions) { return BAD_POSITION }
+    if corners.len() != 3 * f * CORNER_BYTES { return BAD_CORNER_COUNT }
+    let invalid = check_faces(faces, v, slots.to_u64())
+    if invalid != 0 { return invalid }
+    for i in 0..3 * f {
+        let at = i * CORNER_BYTES
+        let row = corners[at..at + CORNER_BYTES]
+        if !valid_basis(row, 0) { return invalid_row(BAD_TANGENT, i) }
+        if !finite_uv(row, 28) || (sets > 1 && !finite_uv(row, 36)) ||
+            (sets > 2 && !finite_uv(row, 44)) || (sets > 3 && !finite_uv(row, 52)) {
+            return invalid_row(BAD_UV, i)
+        }
+    }
+    let widest: u64 = 0
+    let skin = check_skin(offsets, influences, v, bones.to_u64(), k, mut widest)
+    if skin != 0 { return skin }
+    copy_records("ADM1", mut header[..4])
+    std.bytes.store_u32_le_slice(mut header, 4, v.to_u32())
+    std.bytes.store_u32_le_slice(mut header, 8, f.to_u32())
+    std.bytes.store_u32_le_slice(mut header, 12, sets)
+    std.bytes.store_u32_le_slice(mut header, 16, slots)
+    std.bytes.store_u32_le_slice(mut header, 20, bones)
+    std.bytes.store_u32_le_slice(mut header, 24, k.to_u32())
+    std.bytes.store_u32_le_slice(mut header, 28, 0)
+    0
+}
+
+/// Pack a bounded batch of native records. Only the returned prefix may be
+/// forwarded to the writer. Zero signals a rejected or empty batch.
+@export("ad_pack_corners")
+pub fn pack_corners(corners: [u8], sets: u32, mut dst: [u8]) -> u64 {
+    if sets == 0 || sets > 4 || corners.len() % CORNER_BYTES != 0 { return 0 }
+    let count = corners.len() / CORNER_BYTES
+    let stride = 28 + 8 * sets.to_u64()
+    let len = count * stride
+    if len > dst.len() { return 0 }
+    resize_corners(corners, CORNER_BYTES, mut dst[..len], stride, count)
+    len
+}
+
+/// Produce the static LOD from the same immutable rows accepted by
+/// mesh_output. A sizing call uses an empty destination. Recheck all byte
+/// lengths before copying, including the zero CSR required on static meshes.
+priv fn mesh_lod(header: [u8], positions: [u8], faces: [u8], corners: [u8], mut dst: [u8]) -> u64 {
+    if header.len() != 32 || !header[..4].eq("ADM1") || word(header, 28) != 0 { return 0 }
+    let v = word(header, 4)
+    let f = word(header, 8)
+    let sets = word(header, 12)
+    if mesh_shape(v, f, sets, word(header, 16), word(header, 20), word(header, 24)) != 0 ||
+        positions.len() != v * 24 || faces.len() != f * 16 || corners.len() != 3 * f * CORNER_BYTES {
+        return 0
+    }
+    let triangles = 32 + positions.len()
+    let attributes = triangles + faces.len()
+    let stride = 28 + 8 * sets
+    let offsets = attributes + 3 * f * stride
+    let size = offsets + 4 * (v + 1)
+    if dst.len() == 0 { return size }
+    if dst.len() != size { return 0 }
+    copy_records(header[..20], mut dst[..20])
+    std.slice.fill(mut dst[20..32], 0)
+    copy_records(positions, mut dst[32..triangles])
+    copy_records(faces, mut dst[triangles..attributes])
+    resize_corners(corners, CORNER_BYTES, mut dst[attributes..offsets], stride, 3 * f)
+    std.slice.fill(mut dst[offsets..], 0)
+    size
+}
+
+
+@repr(C) @derive(Copy)
+pub struct MeshHeader {
+    pub bytes: [u8; 32]
+    pub static_size: u64
+}
+
+/// Prepare the reusable ADM1 header and the exact size of its static
+/// counterpart together. Supplying storage materializes that counterpart
+/// without an intermediate weighted packet or a separate sizing query.
+@export("ad_mesh_output")
+pub fn encode_mesh(
+    positions: [u8], faces: [u8], corners: [u8], offsets: [u8], influences: [u8],
+    sets: u32, slots: u32, bones: u32, mut header: MeshHeader, mut dst: [u8],
+) -> u64 {
+    if dst.len() == 0 {
+        let bad = mesh_output(positions, faces, corners, offsets, influences, sets, slots, bones, mut header.bytes)
+        if bad != 0 { return bad }
+        header.static_size = mesh_lod(header.bytes, positions, faces, corners, mut dst)
+        return if header.static_size != 0 { 0u64 } else { BAD_LENGTH }
+    }
+    if header.static_size != dst.len() || word(header.bytes, 12) != sets.to_u64() ||
+        word(header.bytes, 16) != slots.to_u64() || word(header.bytes, 20) != bones.to_u64() ||
+        offsets.len() != 4 * (word(header.bytes, 4) + 1) || influences.len() != 8 * word(header.bytes, 24) ||
+        mesh_lod(header.bytes, positions, faces, corners, mut dst) != dst.len() { return BAD_LENGTH }
+    0
+}

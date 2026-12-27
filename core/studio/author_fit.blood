@@ -1,0 +1,376 @@
+namespace ad_core
+
+// The host owns the geometry and clip. Each planned pass returns either a
+// checked mesh, an unsafe trim, or an error. Only unsafe trim may advance
+// to the next pass. An error (including cancellation) ends the operation.
+priv const FIT_ALL: u8 = 1
+priv const FIT_REGION: u8 = 2
+priv const FIT_CORRECT: u8 = 3
+priv const FIT_CONFORM: u8 = 4
+priv const FIT_TIGHTEN: u8 = 5
+priv const FIT_SLIDE: u8 = 6
+priv const FIT_MOTION: u8 = 7
+priv const FIT_REFERENCE: u8 = 8
+priv const FIT_NECKLINE: u8 = 9
+priv const FIT_PATTERN: u8 = 10
+priv const FIT_BIND_POSE: u8 = 11
+priv const FIT_SIZE: u8 = 12
+priv const FIT_DRESS: u8 = 13
+
+// A proposal borrows the current garment for one admission. Raw mm are
+// retained separately so a no-op neckline edit never needs a unit round trip.
+@repr(C) @derive(Copy)
+pub struct AuthorJob {
+    pub accepted_mm: f64 = 0.0
+    pub cached: u64 = std.u64.MAX
+    pub maximum: u64 = 8
+    pub action: u8 = 0
+    pub motion: u8 = 0
+    pub locks: u8 = 0
+    pub posed: u8 = 0
+    pub weighted: u8 = 0
+    pub first: u8 = 0
+    pub second: u8 = 0
+}
+
+priv const JOB_CHECK: u8 = 0
+priv const JOB_CONFORM: u8 = 1
+priv const JOB_SLIDE: u8 = 2
+priv const JOB_NECKLINE: u8 = 3
+priv const JOB_DRESS: u8 = 4
+priv const JOB_BIND: u8 = 5
+priv const JOB_SMOOTH: u8 = 6
+priv const JOB_TRANSFER: u8 = 7
+
+// Both an explicit transfer and a continuation must honour the same
+// profile limit. A missing limit reaches the kernel as MAX.
+priv fn author_limit(maximum: u64) -> u64 { std.num.min(maximum, 8u64) }
+
+/// Preflight, placement and skin operations share the same snapshot. A
+/// neckline may require a clearance pass before the strap adjustment.
+/// A motion proposal may fall back to reference placement only on unsafe
+/// trim. Both sequences remain private until the last step succeeds.
+@export("ad_author_place")
+pub fn plan_author(mut request: GapRequest, mut job: AuthorJob, points: [Position]) -> u32 {
+    let action = job.action
+    if action > JOB_TRANSFER || (job.motion | job.locks | job.posed | job.weighted |
+        request.explicit | request.solved | request.frozen) > 1 { return 0 }
+    if action != JOB_SLIDE && (job.cached != std.u64.MAX || job.motion != 0) { return 0 }
+    if action == JOB_CHECK {
+        if points.len() != 0 { return 0 }
+        return fit_gap(mut request)
+    }
+    let first = 0u8
+    let second = 0u8
+    if action == JOB_CONFORM {
+        first = if flared_layer(points) { FIT_TIGHTEN } else { FIT_CONFORM }
+    } else if action == JOB_SLIDE || action == JOB_NECKLINE {
+        let adjust = action == JOB_SLIDE ||
+            (request.explicit == 1 && request.millimeters != job.accepted_mm)
+        if adjust {
+            let candidate = request
+            candidate.kind = 1
+            let status = fit_gap(mut candidate)
+            if status != 1 { return status }
+            if job.cached != std.u64.MAX && job.cached != points.len() { return 7 }
+            request.gap = candidate.gap
+            first = if job.motion == 1 { FIT_MOTION } else { FIT_SLIDE }
+            if job.motion == 1 { second = FIT_REFERENCE }
+        }
+        if action == JOB_NECKLINE {
+            if adjust { second = FIT_NECKLINE } else { first = FIT_NECKLINE }
+        }
+    } else if action == JOB_DRESS {
+        if (request.frozen | job.locks | request.solved) != 0 { return 8 }
+    } else {
+        if action == JOB_BIND && (job.weighted == 1 || job.posed == 0) { return 9 }
+    }
+    if action >= JOB_DRESS { job.maximum = author_limit(job.maximum) }
+    job.first = first
+    job.second = second
+    1
+}
+
+// Vertex IDs are zero-based, with MAX for no vertex. Focus starts at the
+// contact scan's finding and may be superseded by the worst fit deficit.
+@repr(C)
+pub struct FitReview {
+    pub steps: u64 = 0
+    pub unresolved: u64 = 0
+    pub worst: u64 = std.u64.MAX
+    pub focus: u64 = std.u64.MAX
+    pub route: u8
+    pub frozen: u8 = 0
+    pub locked: u8 = 0
+    pub reason: u8 = 0
+    pub weighted: u8 = 0
+    pub source_weighted: u8 = 0
+    pub followed: u8 = 0
+    pub fastening: u8 = 0
+    pub unknown: u64 = 0
+    pub fixed: u64 = 0
+    pub worst_mm: f64 = 0.0
+    pub ssor_axes: u64 = 0
+    pub initial_self_pairs: u64 = 0
+    pub final_self_pairs: u64 = 0
+    // Pattern sampling, pose replay and resizing each report a count
+    // and maximum distance. Pass the original distance in millimetres.
+    pub samples: u64 = 0
+    pub maximum_mm: f64 = 0.0
+    pub measured: u8 = 0
+    pub placement_only: u8 = 0
+    pub aligned: u8 = 0
+    // Full comparison, collapsed scaled source or exhausted pair budget.
+    pub comparison: u8 = 0
+    pub maximum: u64 = 8
+}
+
+// The two rejection paths share the contact audit's result 1. Distinguish
+// unchanged tightening (valid proposal) from unchanged slide (no commit).
+priv const FIT_UNCHANGED: u32 = 2
+priv const FIT_CONFORMED: u32 = 3
+priv const FIT_NO_MOVE: u32 = 4
+priv const FIT_REFERENCE_ONLY: u32 = 5
+priv const FIT_MOVED: u32 = 6
+priv const FIT_RESTORE_SKIN: u32 = 7
+priv const FIT_KEEP_SKIN: u32 = 8
+priv const FIT_PARTIAL: u32 = 9
+priv const FIT_CORRECTED: u32 = 10
+
+/// Return one complete publication decision after the two contact scans.
+/// A fresh global or regional fit is descriptive. Only corrections and
+/// placement changes veto on regressions relative to the accepted surface.
+priv fn author_fit(
+    mut q: FitReview, before: AuditFrame, after: AuditFrame,
+    previous: [Position], proposal: [Position],
+) -> u32 {
+    if q.route < FIT_ALL || q.route > FIT_REFERENCE || (q.frozen | q.locked) > 1 ||
+        previous.len() != proposal.len() { return 0 }
+    if q.route >= FIT_CONFORM {
+        let placement = audit_adjust(before, after, CHECK_PLACEMENT, 0, previous, proposal, [], [], [])
+        if placement <= 1 { return placement }
+        if q.route <= FIT_TIGHTEN {
+            return if placement == 3 { FIT_UNCHANGED } else { FIT_CONFORMED }
+        }
+        if placement == 3 { return FIT_NO_MOVE }
+        return if q.route == FIT_REFERENCE { FIT_REFERENCE_ONLY } else { FIT_MOVED }
+    }
+    let verdict = if q.route == FIT_ALL { FIT_RESTORE_SKIN } else { FIT_KEEP_SKIN }
+    if q.route == FIT_CORRECT {
+        let correction = audit_adjust(before, after, CHECK_CORRECTION, q.unresolved, [], [], [], [], [])
+        if correction <= 1 { return correction }
+        verdict = if correction == 4 { FIT_PARTIAL } else { FIT_CORRECTED }
+    }
+    q.reason = 0
+    if q.worst != std.u64.MAX {
+        if q.worst >= proposal.len() { return 0 }
+        q.focus = q.worst
+        q.reason = if q.frozen == 1 { 1 } else if q.locked == 1 { 2 }
+            else if q.steps == 20 { 3 } else { 4 }
+    }
+    verdict
+}
+
+// Format in the same round-to-even mode as the desktop. Counts and fixed
+// decimals are bounded. The host retains any variable-length region name.
+priv fn fit_message(q: FitReview, a: AuditFrame, b: AuditFrame, decision: u32) -> str {
+    let count = a.crossings
+    let remaining = b.crossings
+    let initial = a.folds
+    let final = b.folds
+    if decision == 1 {
+        if q.route == FIT_CONFORM || q.route == FIT_TIGHTEN {
+            return "Tightening would add intersections. Kept the previous shape."
+        }
+        let start = std.text.fmt_f64_fixed_ties_even(a.depth, 1)
+        let end = std.text.fmt_f64_fixed_ties_even(b.depth, 1)
+        if q.route == FIT_CORRECT {
+            return "This correction would make clipping worse ($count to $remaining crossings, $start to $end mm deep). Kept your previous shape. Adjust placement or brush the tight spots."
+        }
+        return "Try a smaller move. The previous fit is intact. Body crossings $count to $remaining, depth $start to $end mm, self-intersections $initial to $final."
+    }
+    if decision == FIT_NO_MOVE { return "No change to the fit. Try moving along the surface." }
+    if q.route >= FIT_CONFORM {
+        let note = match decision {
+            FIT_REFERENCE_ONLY => "Placement updated in the reference pose only. Sampled poses would separate trim. Check the motion."
+            FIT_MOVED => "Placement updated. Weights and fabric preserved. Check the motion and body mask."
+            FIT_CONFORMED => "Fitted to the body. Existing weights kept."
+            FIT_UNCHANGED => "No safe change found. Try the sculpt brush."
+            _ => { return "" }
+        }
+        return "$note\nBody crossings $count to $remaining · self-intersections $initial to $final."
+    }
+
+    let weighted = if decision == FIT_RESTORE_SKIN { q.source_weighted } else { q.weighted }
+    // A chained transfer must succeed before the host can publish this result.
+    let next = if weighted == 1 { " Weights kept. Check motion again." }
+        else if q.followed == 0 { " Transfer weights after fitting." }
+        else if decision == FIT_RESTORE_SKIN { "" } else { " Weights applied." }
+    let heading = if decision == FIT_PARTIAL {
+        "Partial fit · $remaining body crossings remain. Brush tight spots before testing motion.\n"
+    } else if decision == FIT_CORRECTED { "Fit applied.$next\n" } else { "" }
+    let worst = q.worst
+    let deficit = if q.reason == 0 { "" } else {
+        let why = match q.reason {
+            1 => "frozen"
+            2 => "outside region"
+            3 => "iteration limit"
+            _ => "correction stalled or blocked by shape constraints"
+        }
+        " Worst V$worst · $why."
+    }
+    let axes = q.ssor_axes
+    let retry = if axes != 0 { " Solver retries with SSOR · $axes." } else { "" }
+    let steps = q.steps
+    let unresolved = q.unresolved
+    let fixed = q.fixed
+    let unknown = q.unknown
+    let mm = std.text.fmt_f64_fixed_ties_even(q.worst_mm, 2)
+    let from = std.text.fmt_f64_fixed_ties_even(a.depth, 2)
+    let to = std.text.fmt_f64_fixed_ties_even(b.depth, 2)
+    let start = std.text.fmt_f64_fixed_ties_even(a.minimum, 2)
+    let end = std.text.fmt_f64_fixed_ties_even(b.minimum, 2)
+    let first = q.initial_self_pairs
+    let last = q.final_self_pairs
+    "$heading$steps steps · $unresolved vertices short of target ($fixed locked) · $unknown uncertain · maximum deficit $mm mm.$deficit$retry\nBody crossings $count to $remaining\nSample depth $from to $to mm\nMinimum gap $start to $end mm\nBind self-intersections $first to $last.$next"
+}
+
+priv const FIT_CHECKED: u32 = 11
+priv const FIT_OVERLAP: u32 = 12
+priv const FIT_INCOMPLETE: u32 = 13
+priv const FIT_TRANSFER: u32 = 14
+priv const FIT_REBIND_SIZE: u32 = 15
+
+// A failed self-pair budget leaves the independently measured crossings
+// useful. It can never produce a clean self-intersection verdict.
+priv fn review_pattern(q: FitReview, a: AuditFrame, b: AuditFrame, mut text: [u8]) -> u32 {
+    if (q.measured | q.placement_only | q.fastening) > 1 { return 0 }
+    let count = b.crossings
+    let initial = a.folds
+    let current = b.folds
+    let verdict = if q.measured == 0 { FIT_INCOMPLETE }
+        else if current > initial { FIT_OVERLAP } else { FIT_CHECKED }
+    let prefix = if q.placement_only == 1 { "Placement kept without weight transfer. " } else { "" }
+    let detail = if q.fastening == 1 {
+        "Auto fit placed a detached detail near the upper edge. Check its position and scale.\n"
+    } else { "" }
+    let body = if verdict == FIT_INCOMPLETE {
+        "Partial check · $count triangles cross the body. Too many overlapping faces to verify self-intersections. Inspect folds before export."
+    } else {
+        let lead = if count > 0 {
+            "Partial fit · $count body crossings. Check seams and closed openings before export."
+        } else { "No body crossings in the reference pose. Check motion next." }
+        let note = if verdict == FIT_OVERLAP { " Some panels overlap. Inspect folds." } else { "" }
+        "$lead\nSelf-intersections $initial to $current.$note"
+    }
+    let samples = q.samples
+    let loose = if samples > 0 {
+        if q.placement_only == 1 { return 0 }
+        let mm = std.text.fmt_f64_fixed_ties_even(q.maximum_mm, 0)
+        "\nReview loose panels. Auto fit sampled $samples points up to $mm mm from the body."
+    } else { "" }
+    if !write_label(mut text, "$prefix$detail$body$loose") { return 0 }
+    verdict
+}
+
+// Both conversions compare identities, not just totals. The guard has
+// marked vertices of *new* intersections even if old ones also vanished.
+priv fn review_projection(mut q: FitReview, changed: [u8], mut text: [u8]) -> u32 {
+    let first = std.u64.MAX
+    let affected = 0u64
+    for i in 0..changed.len() {
+        if changed[i] > 1 { return 0 }
+        if changed[i] == 1 {
+            if affected == 0 { first = i }
+            affected += 1
+        }
+    }
+    let count = q.samples
+    let summary = if q.route == FIT_SIZE {
+        let mm = std.text.fmt_f64_fixed_ties_even(q.maximum_mm, 2)
+        "$count points adjusted to prevent flipped faces · max $mm mm."
+    } else {
+        let mm = std.text.fmt_f64_fixed_ties_even(q.maximum_mm, 6)
+        "$count provisional weights interpolated · max replay error $mm mm."
+    }
+    let before = q.initial_self_pairs
+    let after = q.final_self_pairs
+    let notice = if affected == 0 { "" } else {
+        " New crossings affect $affected points from V$first. Review before continuing."
+    }
+    if !write_label(mut text, "$summary Self-intersections $before to $after.$notice") { return 0 }
+    q.focus = first
+    FIT_CHECKED
+}
+
+// Both the scaled-source fallback and the pair budget preserve the
+// independent crossing measurement. Neither reports an unmeasured fold.
+priv fn review_dress(q: FitReview, a: AuditFrame, b: AuditFrame, mut text: [u8]) -> u32 {
+    if q.aligned > 1 || q.comparison > 2 || (q.comparison != 0 && q.aligned == 0) { return 0 }
+    let before = a.crossings
+    let after = b.crossings
+    if after > before && (q.aligned == 0 || before != 0) {
+        let message = "This fit would add crossings. Adjust placement first."
+        if !write_label(mut text, message) { return 0 }
+        return 1
+    }
+    let detail = if q.comparison == 2 {
+        "Self-intersection check incomplete on this dense mesh. Review folds."
+    } else {
+        let last = b.folds
+        let fitted = std.text.fmt_f64_fixed_ties_even(b.depth, 2)
+        if q.comparison == 1 {
+            "Fitted depth $fitted mm · $last self-intersections. The scaled source has details too small for a fold comparison."
+        } else {
+            let first = a.folds
+            let source = std.text.fmt_f64_fixed_ties_even(a.depth, 2)
+            "sample depth $source to $fitted mm · self-intersections $first to $last."
+        }
+    }
+    let heading = "Dress fitted and weighted. $after body crossings remain. Check the hem in motion."
+    if write_label(mut text, "$heading\nBody crossings $before to $after · $detail") { FIT_CHECKED } else { 0 }
+}
+
+/// The contact library can request a verdict alone. Publishing a proposal
+/// also returns its explanation and focus from that same pair of scans.
+@export("ad_author_fit")
+pub fn review_fit(
+    mut q: FitReview, before: AuditFrame, after: AuditFrame,
+    previous: [Position], proposal: [Position], faces: [Triangle], crossings: [u32],
+    changed: [u8], mut text: [u8],
+) -> u32 {
+    if q.route == FIT_SIZE || q.route == FIT_BIND_POSE {
+        if changed.len() != previous.len() || previous.len() != proposal.len() ||
+            faces.len() != 0 || crossings.len() != 0 || !q.maximum_mm.is_finite() ||
+            q.maximum_mm < 0.0 || q.followed != 0 { return 0 }
+        return review_projection(mut q, changed, mut text)
+    }
+    if q.route == FIT_NECKLINE {
+        if previous.len() != 0 || proposal.len() != 0 || text.len() != 0 { return 0 }
+        let guard = audit_adjust(before, after, CHECK_NECKLINE, 0, [], [], faces, crossings, changed)
+        return if guard == 2 { FIT_CONFORMED } else { guard }
+    }
+    if faces.len() != 0 || crossings.len() != 0 || changed.len() != 0 ||
+        (q.weighted | q.source_weighted | q.followed) > 1 { return 0 }
+    if q.route == FIT_DRESS {
+        if previous.len() != 0 || proposal.len() != 0 || q.followed != 0 { return 0 }
+        return review_dress(q, before, after, mut text)
+    }
+    if q.route == FIT_PATTERN {
+        if previous.len() != 0 || proposal.len() != 0 { return 0 }
+        return review_pattern(q, before, after, mut text)
+    }
+    let result = author_fit(mut q, before, after, previous, proposal)
+    if result == 0 || text.len() == 0 { return result }
+    let note = fit_message(q, before, after, result)
+    if note.len() == 0 || !write_label(mut text, note) { return 0 }
+    // A correction can retain its current binding. A different body
+    // always needs its own, even if the source garment had weights.
+    // Finish the contact report before requesting the second operation.
+    if q.followed == 1 && result != 1 {
+        q.maximum = author_limit(q.maximum)
+        if result == FIT_RESTORE_SKIN { return FIT_REBIND_SIZE }
+        if q.route == FIT_CORRECT && q.weighted == 0 { return FIT_TRANSFER }
+    }
+    result
+}

@@ -1,0 +1,172 @@
+namespace ad_core
+
+// A detached chain needs a brooch at each end. Group by first vertex,
+// using two compact index tables instead of per-panel vertex allocations.
+priv fn suit_chain(roots: [u64], mut points: [Position]) {
+    let n = points.len()
+    let first = Vec.filled(n, n.to_u32())
+    let next = Vec.filled(n, n.to_u32())
+    let at = n
+    while at > 0 {
+        at -= 1
+        let key = roots[at]
+        next[at] = first[key]
+        first[key] = at.to_u32()
+    }
+    let links: Vec<u32> = Vec.new()
+    let ends = [point3(0.0, 0.0, 0.0); 2]
+    let seen = [false; 2]
+    let band = empty_band()
+    for seed in 0..n {
+        if first[roots[seed]].to_u64() != seed { continue }
+        let piece = empty_band()
+        let count = 0u64
+        let i = seed
+        while i < n {
+            include_point(mut piece, points[i])
+            count += 1
+            i = next[i].to_u64()
+        }
+        let a = piece.lo
+        let b = piece.hi
+        let p = scale3(add3(a, b), 0.5)
+        let w = sub3(b, a)
+        if count >= 96 && p.y >= 0.7 && p.y < 0.83 && p.x.abs() >= 0.04 && p.x.abs() < 0.09 &&
+            p.z > 0.0 && w.x.min(w.y).min(w.z) > 0.014 && w.x.max(w.y).max(w.z) < 0.04 {
+            let k = if p.x > 0.0 { 1u64 } else { 0 }
+            if seen[k] && pattern_norm(sub3(ends[k], p)) > 0.01 { return }
+            ends[k] = p
+            seen[k] = true
+        }
+        if a.y > -0.035 && b.y < 0.01 && a.x > -0.01 && b.x < 0.18 && a.z > -0.12 && b.z < 0.01 {
+            include_point(mut band, a)
+            include_point(mut band, b)
+            i = seed
+            while i < n {
+                links.push(i.to_u32())
+                i = next[i].to_u64()
+            }
+        }
+    }
+    if !seen[0] || !seen[1] || links.len() == 0 { return }
+    let delta = sub3(ends[1], ends[0])
+    let size = sub3(band.hi, band.lo)
+    if (delta.y * delta.y + delta.z * delta.z).sqrt() > 0.01 ||
+        (size.x / delta.x - 1.0).abs() > 0.18 || size.z < 0.04 || size.z >= 0.12 { return }
+    let start = point3((band.lo.x + band.hi.x) * 0.5, band.hi.y, band.hi.z)
+    let mid = scale3(add3(ends[0], ends[1]), 0.5)
+    for raw in links {
+        let i = raw.to_u64()
+        let d = sub3(points[i], start)
+        points[i] = add3(mid, point3(d.x, d.z, -d.y + 0.012))
+    }
+}
+
+// Trim one percent at each end of each axis, then test the largest
+// clear opening near that centre. A pouch must not define the axis.
+priv fn suit_opening(points: [Position], ids: [u32]) -> Position {
+    let trim = ids.len() / 100
+    let values = Vec.filled(ids.len(), 0.0f64)
+    let center = [0.0f64; 3]
+    for k in 0..3u64 {
+        for j in 0..ids.len() {
+            let p = points[ids[j].to_u64()]
+            values[j] = [p.x, p.y, p.z][k]
+        }
+        center[k] = (ordered_sample(values, trim) + ordered_sample(values, ids.len() - trim - 1)) * 0.5
+    }
+    let origin = point3(center[0], center[1], center[2])
+    let clearance = 0.0f64
+    for x in 0..5u64 {
+        for y in 0..5u64 {
+            let axis = point3(center[0] + (x.to_f64() - 2.0) * 0.01,
+                center[1] + (y.to_f64() - 2.0) * 0.01, center[2])
+            let radius = std.f64.INFINITY
+            for raw in ids {
+                let d = sub3(points[raw.to_u64()], axis)
+                radius = radius.min(d.x * d.x + d.y * d.y)
+                if radius <= clearance { break }
+            }
+            if radius > clearance {
+                origin = axis
+                clearance = radius
+            }
+        }
+    }
+    origin
+}
+
+// Keep each whole band and all attached trim in its local frame.
+priv fn suit_bands(source: [Position], roots: [u64], mut points: [Position]) needs { DressMath } {
+    let excluded = Vec.filled(points.len(), false)
+    for i in 0..points.len() {
+        let p = points[i]
+        if suit_extent(source[i]) >= 3.0 || p.y >= 0.145 || p.x.abs() >= 0.2 { excluded[roots[i]] = true }
+    }
+    let ids: Vec<u32> = Vec.new()
+    let low = false
+    for i in 0..points.len() {
+        if excluded[roots[i]] { continue }
+        if points[i].y < -0.02 { low = true }
+        ids.push(i.to_u32())
+    }
+    if ids.len() < 100 || !low { return }
+    let origin = suit_opening(points, ids)
+    let counts = [0u64; 2]
+    let sides = [0u32; 2]
+    for raw in ids {
+        let d = sub3(points[raw.to_u64()], origin)
+        if d.z.abs() < 0.02 { return }
+        let radius = DressMath.hypot(d.x, d.y)
+        if radius < 0.035 || radius >= 0.18 { return }
+        if radius < 0.055 || radius >= 0.12 { continue }
+        let k = if d.z > 0.0 { 1u64 } else { 0 }
+        counts[k] += 1
+        if d.x < -0.065 { sides[k] |= 1 }
+        if d.x > 0.065 { sides[k] |= 2 }
+    }
+    for k in 0..2u64 { if counts[k] * 5 < ids.len() || sides[k] != 3 { return } }
+    for raw in ids {
+        let i = raw.to_u64()
+        let d = sub3(points[i], origin)
+        points[i] = point3(d.x, 0.605 - d.z, d.y)
+    }
+}
+
+/// Preserve hand indices before correcting loose bands and the boot stance.
+/// The caller may discard the entire candidate after either rejection.
+priv fn ensemble_details(
+    source: [Position], roots: [u64], mode: u32, mut points: [Position], mut gloves: [u64],
+) -> u32 needs { DressMath } {
+    if source.len() != points.len() || points.len() > 5_000_000 || mode < 3 || mode > 5 { return 0 }
+    if (mode == 4 && roots.len() != 0) || (mode != 4 && roots.len() != points.len()) { return 0 }
+    for root in roots { if root >= points.len() || roots[root] != root { return 0 } }
+    let n = 0u64
+    for i in 0..points.len() {
+        if !finite3(points[i]) || !finite3(source[i]) { return 0 }
+        if mode != 3 && suit_cuff(points[i]) {
+            if n >= gloves.len() { return 0 }
+            gloves[n] = i
+            n += 1
+        }
+    }
+    if n != gloves.len() { return 0 }
+    if mode == 3 {
+        suit_chain(roots, mut points)
+        return 1
+    }
+    if mode == 5 { suit_bands(source, roots, mut points) }
+    let shin = empty_band()
+    for p in points {
+        if p.y >= 0.075 && p.y < 0.14 && p.x.abs() > 0.04 && p.z.abs() < 0.08 {
+            include_point(mut shin, mirrored(p))
+        }
+    }
+    let .Some(mid) = band_center(shin) else { return 2 }
+    let offset = pattern_clamp(point3(0.078 - mid.x, 0.0, -0.02 - mid.z), 0.05)
+    for p in mut points {
+        let mix = pattern_ramp(0.31, 0.18, p.y) * pattern_ramp(0.0, 0.045, p.x.abs())
+        p = add3(p, scale3(point3(offset.x * p.x.signum(), 0.0, offset.z), mix))
+    }
+    1
+}

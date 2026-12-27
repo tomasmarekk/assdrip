@@ -1,0 +1,134 @@
+namespace ad_core
+
+// Portability is evaluated only after schema and result checks. References
+// must match the exact asset kind and spelling. Character names are ASCII
+// Unreal paths, but body shape IDs are opaque, case-sensitive UTF-8.
+@repr(C) @derive(Copy)
+pub struct ProofTarget {
+    pub selected: u64
+    pub before: f64
+    pub after: f64
+    pub measures: u64
+}
+
+priv fn proof_table(data: [u8], offsets: [u32]) -> bool {
+    if offsets.len() == 0 || offsets[0] != 0 ||
+        offsets[offsets.len() - 1].to_u64() != data.len() { return false }
+    for i in 1..offsets.len() {
+        if offsets[i] < offsets[i - 1] { return false }
+    }
+    true
+}
+
+priv fn proof_asset(data: [u8], offsets: [u32], kind: [u8], path: [u8]) -> bool {
+    for i in 0..offsets.len() / 2 {
+        if std.bytes.eq(offset_field(data, offsets, 2 * i), kind) &&
+            std.bytes.eq(offset_field(data, offsets, 2 * i + 1), path) { return true }
+    }
+    false
+}
+
+priv fn proof_same_path(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if std.text.ascii_lower(a[i]) != std.text.ascii_lower(b[i]) { return false }
+    }
+    true
+}
+
+// Ordered name/value pairs. Numeric identity includes the JSON number
+// kind, so an integer and its floating-point spelling remain distinct.
+priv fn distinct_measures(data: [u8], fields: [u32], a: u64, b: u64, count: u64) -> bool {
+    let different = false
+    for i in 0..count {
+        let k = 2 * i
+        if !std.bytes.eq(offset_field(data, fields, a + k),
+            offset_field(data, fields, b + k)) { return false }
+        if !std.bytes.eq(offset_field(data, fields, a + k + 1),
+            offset_field(data, fields, b + k + 1)) { different = true }
+    }
+    different
+}
+
+/// The two isolation files precede B, C and D. A target requires three
+/// files only if its own identity, selected size and resize checks passed.
+@export("ad_job_portability")
+pub fn job_portability(
+    assets: [u8], offsets: [u32], data: [u8], fields: [u32], expected: u64, matches: [u8],
+    targets: [ProofTarget], mut note: [u8],
+) -> u32 {
+    if matches.len() != 7 { return 0 }
+    let conflict = job_mismatch(matches)
+    if conflict == u32.MAX { return 0 }
+    if conflict != 0 {
+        let keys = ["project_id", "job_id", "build_id", "engine_build", "mode", "origin", "manifest_sha256"]
+        return publication_review(5, 0, keys[conflict.to_u64() - 1], mut note)
+    }
+    if offsets.len() > 511 || offsets.len() % 2 == 0 || assets.len() > 255 * 245 ||
+        targets.len() != 3 || fields.len() > 130 ||
+        data.len() > 16384 || !proof_table(assets, offsets) || !proof_table(data, fields) { return 0 }
+    // The target tail is self-describing. Its exact start determines the
+    // number of five-field sources after the wardrobe and outfit labels.
+    let starts = [0u64; 3]
+    let end = fields.len() - 1
+    for index in 0..3u64 {
+        let i = 2 - index
+        let t = targets[i]
+        if t.measures < 2 || t.measures > 12 || !t.before.is_finite() || !t.after.is_finite() { return 0 }
+        let width = 5 + t.measures * 2
+        if width > end { return 0 }
+        end -= width
+        starts[i] = end
+    }
+    if end < 7 || end > 42 || (end - 2) % 5 != 0 { return 0 }
+    let count = (end - 2) / 5
+    let item = offset_field(data, fields, 0)
+    if !proof_asset(assets, offsets, "WI", item) ||
+        !proof_asset(assets, offsets, "OA", offset_field(data, fields, 1)) {
+        return publication_review(7, 0, "Wardrobe references", mut note)
+    }
+    if count != expected { return publication_review(7, 0, "Source count", mut note) }
+    for i in 0..count {
+        let base = 2 + 5 * i
+        let cloth = offset_field(data, fields, base + 4)
+        if !std.bytes.eq(offset_field(data, fields, base), offset_field(data, fields, base + 2)) ||
+            !std.bytes.eq(offset_field(data, fields, base + 1), offset_field(data, fields, base + 3)) ||
+            !proof_asset(assets, offsets, "CA", cloth) {
+            return publication_review(7, 0, "Source mismatch", mut note)
+        }
+        for j in 0..i {
+            if proof_same_path(cloth, offset_field(data, fields, 6 + 5 * j)) {
+                return publication_review(7, 0, "Source mismatch", mut note)
+            }
+        }
+    }
+    for i in 0..3u64 {
+        let at = starts[i]
+        let t = targets[i]
+        let before = (2 + 3 * i).to_u8()
+        let role = ["B", "C", "D"][i]
+        let character = offset_field(data, fields, at)
+        for j in 0..count {
+            if proof_same_path(character, offset_field(data, fields, 3 + 5 * j)) { return publication_review(7, before, role, mut note) }
+        }
+        for j in 0..i {
+            let prev = starts[j]
+            if proof_same_path(character, offset_field(data, fields, prev)) ||
+                std.bytes.eq(offset_field(data, fields, at + 1), offset_field(data, fields, prev + 1)) ||
+                targets[j].measures != t.measures ||
+                !distinct_measures(data, fields, at + 5, prev + 5, t.measures) {
+                return publication_review(7, before, role, mut note)
+            }
+        }
+        if !std.bytes.eq(item, offset_field(data, fields, at + 2)) { return publication_review(7, before, role, mut note) }
+        if t.selected == 0xffffffffffffffff {
+            return publication_review(6, before, "Expected unsigned integer", mut note)
+        }
+        if t.selected >= count { return publication_review(7, before, role, mut note) }
+        if t.before == t.after ||
+            std.bytes.eq(offset_field(data, fields, at + 3), offset_field(data, fields, at + 4)) {
+            return publication_review(7, before, "No resize evidence", mut note)
+        }
+    }
+    publication_review(1, 11, "", mut note)
+}

@@ -1,0 +1,225 @@
+namespace ad_core
+
+// The same limits apply when opening a saved layout and when editing
+// individual properties. Never accept a stale edit, even a no-op.
+@repr(C) @derive(Copy)
+pub struct EditSettings {
+    pub layer: StackLayer
+    pub fabric: [u8; 3]
+    pub gravity: u8
+    pub detail: u8
+}
+
+// The format omits unchanged wardrobe properties. Resolve them identically
+// on read and write, independent of the host and the most recent document.
+priv fn wardrobe_defaults() -> EditSettings {
+    EditSettings {
+        layer: StackLayer {
+            enabled: 1, thickness: 3, push: 1, tuck: 0,
+            strength: 100, collar: 0, outward: 100, inward: 100,
+        },
+        fabric: [50, 50, 100], gravity: 100, detail: 100,
+    }
+}
+
+priv fn valid_gravity(value: u8) -> bool { value <= 200 }
+priv fn valid_detail(value: u8) -> bool { value > 0 && value <= 100 }
+
+priv fn valid_fabric(fabric: [u8; 3]) -> bool {
+    fabric[0] <= 100 && fabric[1] <= 100 && fabric[2] <= 100
+}
+
+priv fn same_layer(a: StackLayer, b: StackLayer) -> bool {
+    a.enabled == b.enabled && a.thickness == b.thickness && a.push == b.push &&
+        a.tuck == b.tuck && a.strength == b.strength && a.collar == b.collar &&
+        a.outward == b.outward && a.inward == b.inward
+}
+
+priv fn valid_edit_settings(v: EditSettings) -> bool {
+    valid_detail(v.detail) && valid_gravity(v.gravity) &&
+        valid_fabric(v.fabric) && valid_layer(v.layer)
+}
+
+priv fn valid_factor(v: f32) -> bool { v >= 0.0 && v <= 1.0 }
+
+priv fn setting_edit(valid: bool, equal: bool) -> u32 {
+    if !valid { 2 } else if equal { 3 } else { 4 }
+}
+
+/// Kind zero validates a snapshot. Other operations either return a
+/// rejection, leave history untouched, or submit one new revision.
+/// Material and coverage commands validate their separate variable data
+/// only after the visibility, preview and revision gates succeed.
+priv fn edit_settings(
+    kind: u8, current: u64, requested: u64, visible: u8, preview: u8, solved: u8,
+    previous: EditSettings, next: EditSettings,
+) -> u32 {
+    if kind > 6 || (visible | preview | solved) > 1 { return 0 }
+    if kind == 0 {
+        return setting_edit(valid_edit_settings(next), true)
+    }
+    if visible == 0 || preview == 1 || current != requested || (kind == 4 && solved == 0) { return 1 }
+    match kind {
+        1 => setting_edit(valid_gravity(next.gravity), previous.gravity == next.gravity),
+        2 => setting_edit(valid_detail(next.detail), previous.detail == next.detail),
+        3 => setting_edit(valid_fabric(next.fabric), std.slice.eq(previous.fabric, next.fabric)),
+        4 => setting_edit(valid_layer(next.layer), same_layer(previous.layer, next.layer)),
+        _ => 4,
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct MaterialEdit {
+    pub slot: u64
+    pub value: [f32; 5]
+    pub base: [f32; 5]
+    pub unchanged: u8 = 0
+    // Output for live edits only. It occupies padding in the same record.
+    pub keep: u8 = 0
+}
+
+// Validate every row even after detecting a change. Saved overrides must
+// be checked without normalizing them or opening a new edit. The scratch
+// rows belong to the caller and are discarded on any rejection.
+priv fn material_settings(mut edits: [MaterialEdit], access: EditAccess, live: bool) -> u32 {
+    if edits.len() > 4096 { return 2 }
+    let changed = false
+    let retained = 0u64
+    for i in 0..edits.len() {
+        let row = edits[i]
+        if row.slot >= access.slots || row.unchanged > 1 ||
+            (i > 0 && row.slot <= edits[i - 1].slot) { return 2 }
+        let keep = false
+        for k in 0..5u64 {
+            let v = row.value[k]
+            if !valid_factor(v) { return 2 }
+            if v != row.base[k] { keep = true }
+        }
+        if live {
+            edits[i].keep = layer_flag(keep)
+            if keep {
+                if row.unchanged == 0 { changed = true }
+                retained += 1
+            }
+        }
+    }
+    setting_edit(true, !live || (!changed && retained == access.saved))
+}
+
+// The caller holds the borrowed history and compares original map values
+// by slot. Both the accepted length and equality of each retained entry
+// matter. An omitted previous override removes it, even with no new rows.
+@repr(C) @derive(Copy)
+pub struct EditAccess {
+    pub current: u64 = 0
+    pub requested: u64 = 0
+    pub slots: u64 = 0
+    pub saved: u64 = 0
+    pub visible: u8 = 0
+    pub preview: u8 = 0
+    pub solved: u8 = 0
+    pub frozen: u8 = 0
+    pub locked: u8 = 0
+    pub reversed: u8 = 0
+    pub posed: u8 = 0
+    pub lined: u8 = 0
+    pub moved: u8 = 0
+    pub shape: u8 = 0
+    pub turns: u8 = 0
+    pub preserve: u8 = 0
+    pub cached: u8 = 0
+}
+
+// Both interactive edits and restored manifests are sparse. Only the
+// selected properties can replace values from the accepted document.
+priv fn merge_settings(base: EditSettings, patch: EditSettings, fields: u8) -> EditSettings {
+    let next = base
+    if fields & 1 != 0 { next.gravity = patch.gravity }
+    if fields & 2 != 0 { next.detail = patch.detail }
+    if fields & 4 != 0 { next.fabric = patch.fabric }
+    if fields & 8 != 0 { next.layer = patch.layer }
+    next
+}
+
+// Layer replacement uses the same revision and lock rules as attachment.
+// A garment opening is different. It reads a matching preview, so a
+// pending placement is allowed. Check the source before that preview.
+priv fn edit_source(kind: u8, a: EditAccess, name: [u8]) -> u32 {
+    if (a.visible | a.preview | a.solved | a.frozen | a.locked | a.reversed |
+        a.posed | a.lined | a.moved | a.preserve | a.cached) > 1 { return 0 }
+    let editable = a.visible != 0 && a.current == a.requested &&
+        a.solved == 0 && a.frozen == 0 && a.locked == 0
+    if kind != 10 {
+        if !editable || a.preview != 0 { return 9 }
+        if kind == 7 { return 3 }
+        if kind == 12 { return if a.moved != 0 { 12 } else { 3 } }
+    }
+    let format = input_kind(name, true)
+    let static_source = editable && (format == 4 || format == 7) &&
+        a.reversed == 0 && a.posed == 0 && a.lined == 0 && a.preserve == 0
+    if kind == 10 {
+        // Placed, Outfit, Upper, Sleeves, Legs. Exact and Skirt do not
+        // have a compatible opening proposal.
+        if !static_source || !(a.shape is 0 | 2 | 3 | 4 | 5) { return 10 }
+        return if a.cached == 0 { 13 } else { 3 }
+    }
+    // Left, Right, Pair and Gloves, before rotation or manual adjustment.
+    if static_source && a.shape <= 3 && a.turns == 0 { 3 } else { 11 }
+}
+
+/// Detached snapshots, material rows and source checks have no authority
+/// to publish a property change. Live updates require Studio admission.
+@export("ad_edit_settings")
+pub fn check_settings(
+    kind: u8, access: EditAccess, values: EditSettings, mut edits: [MaterialEdit], name: [u8],
+) -> u32 {
+    if kind >= 1 && kind <= 4 { return 0 }
+    let patch = values
+    update_settings(kind, access, values, mut patch, mut edits, name)
+}
+
+priv fn update_settings(
+    kind: u8, access: EditAccess, previous: EditSettings, mut patch: EditSettings,
+    mut edits: [MaterialEdit], name: [u8],
+) -> u32 {
+    if kind is 7 | 10 | 11 {
+        if edits.len() != 0 { return 0 }
+        return edit_source(kind, access, name)
+    }
+    if name.len() != 0 { return 0 }
+    let status = decide_settings(kind, access, previous, patch, mut edits)
+    if status == 4 && kind >= 1 && kind <= 4 {
+        patch = merge_settings(previous, patch, 1u8 << (kind - 1))
+    }
+    status
+}
+
+priv fn decide_settings(
+    kind: u8, access: EditAccess, previous: EditSettings, next: EditSettings,
+    mut edits: [MaterialEdit],
+) -> u32 {
+    // Persisted settings belong to a verified snapshot, without a live
+    // revision or any visibility requirement. They still obey slot limits.
+    if kind == 8 { return material_settings(mut edits, access, false) }
+    if kind >= 6 { return 0 }
+    let gate = edit_settings(kind, access.current, access.requested, access.visible,
+        access.preview, access.solved, previous, next)
+    // Resolve the user-facing reason here too. The host only owns the
+    // localized text. Stale spacing and materials outrank bad values.
+    if gate == 0 { return 0 }
+    if gate < 3 {
+        return match kind {
+            1 => 5u32,
+            2 => 5u32,
+            3 => 6u32,
+            4 => if gate == 1 { 7u32 } else { 8u32 },
+            5 => 1u32,
+            _ => 0u32,
+        }
+    }
+    if kind != 5 {
+        if edits.len() != 0 { return 0 }
+        return gate
+    }
+    material_settings(mut edits, access, true)
+}

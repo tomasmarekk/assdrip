@@ -1,0 +1,376 @@
+namespace ad_core
+
+priv fn digit(c: u8) -> bool { c >= '0' && c <= '9' }
+priv fn lower(c: u8) -> bool { c >= 'a' && c <= 'z' }
+
+// A device stem also reserves every extension. Match ASCII case only,
+// without allocating or changing the spelling of a user's filename.
+priv fn device(part: [u8]) -> bool {
+    if part.len() < 3 { return false }
+    let a = std.text.ascii_lower(part[0])
+    let b = std.text.ascii_lower(part[1])
+    let c = std.text.ascii_lower(part[2])
+    if part.len() == 3 || part[3] == '.' {
+        return (a == 'c' && b == 'o' && c == 'n') ||
+            (a == 'p' && b == 'r' && c == 'n') ||
+            (a == 'a' && b == 'u' && c == 'x') ||
+            (a == 'n' && b == 'u' && c == 'l')
+    }
+    digit(part[3]) && (part.len() == 4 || part[4] == '.') &&
+        ((a == 'c' && b == 'o' && c == 'm') || (a == 'l' && b == 'p' && c == 't'))
+}
+
+priv fn source_path(name: [u8]) -> bool {
+    if name.len() == 0 || name.len() > 1024 { return false }
+    let start: u64 = 0
+    for i in 0..name.len() + 1 {
+        if i == name.len() || name[i] == '/' {
+            if i == start || name[i - 1] == '.' || name[i - 1] == ' ' ||
+                device(name[start..i]) {
+                return false
+            }
+            start = i + 1
+        } else if name[i] is ':' | '?' | '#' | '\\' | 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn garment_input(tag: u32) -> bool { tag is 1 | 3 | 4 | 7 }
+
+// Both editors send only an OS basename, in its original encoding. Never
+// normalize the stem. An initial dot without any second dot is a filename,
+// not an extension. In contrast a managed source may be just "OBJ".
+priv fn input_kind(name: [u8], managed: bool) -> u32 {
+    if !managed && std.bytes.eq(name, "profile.json") { return 9 }
+    let n = name.len()
+    let start = n
+    while start > 0 && name[start - 1] != '.' {
+        if n - start == 10 { return 12 }
+        start -= 1
+    }
+    if !managed && start <= 1 { return 12 }
+    let suffix = name[start..]
+    let tag = input_suffix(suffix)
+    if garment_input(tag.to_u32()) { return tag.to_u32() }
+    if !managed {
+        if ascii_extension(suffix, "assdrip") { return 10 }
+        if ascii_extension(suffix, "adwardrobe") { return 11 }
+        if ascii_extension(suffix, "uproject") { return 13 }
+    }
+    12
+}
+
+// A document can be opened as a single scene, a whole wardrobe,
+// or by the interactive desktop. Only an explicit launch may inspect
+// an Unreal project. Other unknown documents use the job reader.
+priv fn document_input(name: [u8], wardrobe: bool, inspect: bool) -> u32 {
+    let source = input_kind(name, false)
+    if (source == 11 && !wardrobe) || (source == 13 && !inspect) { return 12 }
+    source
+}
+
+priv fn ascii_extension(ext: [u8], expected: [u8]) -> bool {
+    if ext.len() != expected.len() { return false }
+    for i in 0..ext.len() {
+        if std.text.ascii_lower(ext[i]) != expected[i] { return false }
+    }
+    true
+}
+
+// A library key is case preserving. Profile hashes and capture directory
+// names are canonical lowercase. Studio projects have their own prefix.
+priv fn library_id(name: [u8], policy: u32) -> bool {
+    if policy == 10 {
+        if !capture_path(name, "5.") { return false }
+        for b in name {
+            if b != '.' && !digit(b) { return false }
+        }
+        return true
+    }
+    let lower_only = policy == 7 || policy == 8
+    let token = name
+    if policy == 9 {
+        if !capture_path(name, "Studio_") { return false }
+        token = name[7..]
+    }
+    let width = if policy == 9 { 12u64 } else if policy == 8 { 64u64 } else { 32u64 }
+    if token.len() != width { return false }
+    for b in token {
+        if lower_only && std.text.ascii_lower(b) != b { return false }
+        if std.enc.hex_nibble(b) is .None { return false }
+    }
+    true
+}
+
+/// Policy 0 is an already slash-normalized source path.
+/// Policies 1 and 2 count accepted leading manifest or storage components.
+/// The host still checks each entry in order, even before a bad suffix.
+/// Policy 3 is an Unreal garment slug. Policies 4 and 5 classify an OS
+/// filename or logical input for dispatch, without granting file access.
+/// Policies 6 to 10 check a key, capture folder, profile, studio or engine.
+priv fn valid_path(name: [u8], policy: u32) -> u32 {
+    if policy >= 6 && policy <= 10 { return if library_id(name, policy) { 1 } else { 0 } }
+    if policy == 4 || policy == 5 { return input_kind(name, policy == 5) }
+    if policy == 0 { return if source_path(name) { 1 } else { 0 } }
+    if name.len() == 0 || name[0] == '.' || policy > 3 { return 0 }
+    if policy == 3 {
+        if name.len() > 40 || !lower(std.text.ascii_lower(name[0])) { return 0 }
+        for b in name {
+            if !lower(std.text.ascii_lower(b)) && !digit(b) && b != '_' { return 0 }
+        }
+        return 1
+    }
+    if name.len() > 0xffffffff { return 0 }
+    let accepted: u32 = 0
+    let start: u64 = 0
+    for i in 0..name.len() + 1 {
+        if i == name.len() || name[i] == '/' {
+            if i == start || (policy == 1 && device(name[start..i])) { break }
+            accepted += 1
+            start = i + 1
+        } else {
+            let b = name[i]
+            if (i == start && b == '.') ||
+                (!lower(b) && !digit(b) && b != '_' && b != '.' && b != '-') { break }
+        }
+    }
+    accepted
+}
+
+// Paths themselves stay with the native file chooser. Only the request name
+// enters the core. The two sets of requests have separate trust boundaries.
+@repr(C)
+pub struct FilePicker {
+    pub title: [u8; 64]
+    pub suggested: [u8; 24]
+    pub filter: [u8; 40]
+    pub extensions: [u8; 48]
+}
+
+priv fn empty_picker() -> FilePicker {
+    FilePicker { title: [0u8; 64], suggested: [0u8; 24], filter: [0u8; 40], extensions: [0u8; 48] }
+}
+
+priv fn write_label(mut field: [u8], text: str) -> bool {
+    if text.len() > field.len() { return false }
+    for i in text.len()..field.len() { field[i] = 0 }
+    let _ = std.slice.copy_bytes(mut field[..text.len()], text)
+    true
+}
+
+priv fn choose_dialog(kind: str, studio: bool, mut out: FilePicker) -> u32 {
+    let (mode, title, suggested, filter, extensions) = if studio {
+        match kind {
+            "projectParent" => (3u32, "Choose a parent folder for a new Unreal project", "", "", ""),
+            "engine" => (3u32, "Select the matching Unreal Engine installation", "", "", ""),
+            "wardrobe" => (2u32, "Choose a new wardrobe folder", "MyWardrobe", "", ""),
+            "exchange" => (2u32, "Create a new folder for skeletal meshes", "SkeletalMeshes", "", ""),
+            "size" => (1u32, "Choose another fitted size", "", "Fitted wardrobe", "adwardrobe"),
+            "export" => (2u32, "Create an independent Unreal project", "MyCollection", "", ""),
+            "studio" => (2u32, "Create an Unreal authoring project", "AssDripStudio", "", ""),
+            "project" => (1u32, "", "", "Unreal project", "uproject"),
+            "browse" => (1u32, "", "", "Garment, wardrobe or Unreal project",
+                "glb gltf obj fbx adwardrobe assdrip uproject"),
+            "open" => (1u32, "", "", "AssDrip wardrobe or project", "adwardrobe assdrip uproject"),
+            "garment" => (1u32, "", "", "Garment", "glb gltf obj fbx assdrip"),
+            "motion" | "report" => (1u32, "", "", "Unreal capture or result", "json"),
+            _ => return 0,
+        }
+    } else {
+        match kind {
+            "repair" => (3u32, "Choose a parent folder for a separate repaired project", "", "", ""),
+            "sizes" => (3u32, "Choose a parent folder for a new set of fitted projects", "", "", ""),
+            "authoring" => (1u32, "Choose your AssDrip authoring project", "", "Unreal project", "uproject"),
+            "engine" => (3u32, "Select the Unreal Engine 5.9 installation folder", "", "", ""),
+            "studio" => (2u32, "Choose a name and location for the new project folder", "AssDripStudio", "", ""),
+            "pose" => (1u32, "", "", "AssDrip pose", "adpose"),
+            "savePose" => (2u32, "", "Match.adpose", "AssDrip pose", "adpose"),
+            "json" => (1u32, "", "", "AssDrip JSON", "json"),
+            "projectParent" => (3u32, "Choose the parent folder for a new AssDrip project", "", "", ""),
+            "open" => (1u32, "", "", "AssDrip, Unreal project or job", "assdrip uproject json"),
+            "recovery" => (1u32, "", "", "Recovery document", "assdrip"),
+            "report" => (1u32, "", "", "UE job result", "json"),
+            "size" => (1u32, "", "", "Fitted size set", "adsizes"),
+            "project" => (1u32, "", "", "AssDrip project", "assdrip"),
+            "projectCopy" => (1u32, "", "", "Unreal project copy", "uproject"),
+            "mask" => (1u32, "", "", "Grayscale mask", "png"),
+            "saveMask" => (2u32, "", "Body-mask.png", "Grayscale mask", "png"),
+            "garment" => (1u32, "", "", "Static garments", "glb gltf obj fbx"),
+            _ => return 0,
+        }
+    }
+    let form = empty_picker()
+    if !write_label(mut form.title, title) || !write_label(mut form.suggested, suggested) ||
+        !write_label(mut form.filter, filter) || !write_label(mut form.extensions, extensions) { return 0 }
+    out = form
+    mode
+}
+
+/// Queries 0..10 never request a dialog. For 11 (Studio) or 12 (desktop)
+/// return 1 to open, 2 to save or 3 for a directory. Zero cancels the request.
+/// Policies 13..15 select the scene, wardrobe and desktop readers.
+@export("ad_path")
+pub fn path_request(name: [u8], policy: u32, mut form: [FilePicker]) -> u32 {
+    if policy <= 10 && form.len() == 0 { return valid_path(name, policy) }
+    if policy >= 13 && policy <= 15 && form.len() == 0 {
+        return document_input(name, policy == 14, policy == 15)
+    }
+    if (policy != 11 && policy != 12) || form.len() != 1 || name.len() > 13 { return 0 }
+    try {
+        choose_dialog(std.text.from_utf8_slice(name)?, policy == 11, mut form[0])
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+// A path in glTF is not a form. Keep '+' and incomplete escape sequences
+// verbatim, then let the host verify UTF-8 before resolving any component.
+priv fn percent_bytes(input: [u8], mut out: [u8]) -> u64 {
+    let i: u64 = 0
+    let written: u64 = 0
+    while i < input.len() {
+        if written == out.len() { return 0 }
+        if input[i] == '%' && input.len() - i >= 3 {
+            if std.enc.hex_nibble(input[i + 1]) is .Some(hi) {
+                if std.enc.hex_nibble(input[i + 2]) is .Some(lo) {
+                    out[written] = (hi << 4) | lo
+                    written += 1
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out[written] = input[i]
+        written += 1
+        i += 1
+    }
+    (1u64 << 32) | written
+}
+
+priv fn alphabet(b: u8) -> bool {
+    lower(std.text.ascii_lower(b)) || digit(b) || b == '+' || b == '/'
+}
+
+// The standard decoder exposes a single Malformed error. Preserve the
+// more specific diagnostics of the desktop importer on the error path.
+priv fn base64_error(input: [u8]) -> u64 {
+    let n = input.len()
+    if n == 0 { return 0 }
+    let last = input[n - 1]
+    if n % 4 == 1 && last != '=' && !alphabet(last) {
+        return (2u64 << 32) | (n - 1)
+    }
+    let tail = ((n - 1) / 4) * 4
+    let end = n
+    for i in 0..n {
+        if input[i] == '=' && i >= tail + 2 {
+            if end == n { end = i }
+        } else if end != n {
+            return (2u64 << 32) | end
+        } else if !alphabet(input[i]) {
+            return (2u64 << 32) | i
+        }
+    }
+    if n % 4 == 1 { return (3u64 << 32) | n }
+    if n % 4 != 0 { return 4u64 << 32 }
+    if end != n { return (5u64 << 32) | (end - 1) }
+    0
+}
+
+/// High word is status, low word is length on success or the error offset.
+/// Zero is reserved for a rejected ABI call. Both buffers are host-owned.
+priv fn decode_uri(input: [u8], kind: u32, mut out: [u8]) -> u64 {
+    if input.len() > 536870912 { return 0 }
+    if kind == 0 { return percent_bytes(input, mut out) }
+    if kind != 1 || out.len() < (input.len() / 4) * 3 { return 0 }
+    try {
+        let written = std.enc.base64_decode_into(input, .Standard, mut out)?
+        (1u64 << 32) | written
+    } catch {
+        std.Malformed { .. } => base64_error(input),
+    }
+}
+
+// Resource resolution is a two-phase borrow. Direct file names need no
+// temporary storage. A data URI is charged by encoded size, even if the
+// decoder later rejects it. Only a verified header yields a nonzero offset.
+// Status 7 asks the host for output capacity, then the same immutable
+// input and original budget are presented again with that capacity.
+priv fn resolve_uri(input: [u8], used: u64, mut start: u64, mut out: [u8]) -> u64 {
+    start = 0
+    let n = input.len()
+    let limit = 512u64 << 20
+    if used > limit { return 0 }
+    if n < 5 || !std.bytes.eq(input[..5], "data:") {
+        if std.bytes.find_byte(input, 0, n, '%') == n { return 6u64 << 32 }
+        if n > limit { return 0 }
+        if out.len() < n { return (7u64 << 32) | n }
+        return decode_uri(input, 0, mut out)
+    }
+    let split = std.bytes.find(input, 5, n, ";base64,")
+    if split == n { return 8u64 << 32 }
+    let mime = input[5..split]
+    if !std.bytes.eq(mime, "image/png") && !std.bytes.eq(mime, "image/jpeg") &&
+        !std.bytes.eq(mime, "application/octet-stream") && !std.bytes.eq(mime, "application/gltf-buffer") {
+        return 9u64 << 32
+    }
+    let payload = input[split + 8..]
+    if payload.len() > limit - used { return 10u64 << 32 }
+    start = split + 8
+    let capacity = (payload.len() / 4) * 3
+    if out.len() < capacity { return (7u64 << 32) | capacity }
+    decode_uri(payload, 1, mut out)
+}
+
+// Preserve the importer's original diagnostics, including the numeric
+// value of a valid final symbol with nonzero unused bits. The decoder
+// remains std.enc. Only malformed input needs this formatting step.
+priv fn symbol_detail(byte: u8, offset: u64) -> str {
+    let symbols = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let value = std.bytes.find_byte(symbols, 0, 64, byte)
+    if value == 64 { return "" }
+    let hex = [std.enc.hex_digit_lower(byte.to_u64() >> 4), std.enc.hex_digit_lower(byte.to_u64() & 15)]
+    let digits: [u8; 8] = ['0'; 8]
+    for i in 0..6u64 {
+        if value & (1u64 << i) != 0 { digits[7 - i] = '1' }
+    }
+    try {
+        let c = std.text.from_utf8_slice([byte])?
+        let code = std.text.from_utf8_slice(hex)?
+        let bits = std.text.from_utf8_slice(digits)?
+        "Invalid last symbol 0x$code ('$c') at offset $offset, decoded as 0b$bits."
+    } catch {
+        std.Malformed { .. } => "Invalid base64 symbol",
+    }
+}
+
+priv fn uri_error(status: u64, pos: u64, data: [u8]) -> str {
+    match status {
+        2 => {
+            if pos >= data.len() { return "" }
+            let byte = data[pos].to_u64()
+            "Invalid symbol $byte, offset $pos."
+        },
+        3 => "Invalid input length: $pos",
+        4 => "Invalid padding",
+        5 => if pos < data.len() { symbol_detail(data[pos], pos) } else { "" },
+        8 => "Expected base64 data URI",
+        9 => "Unknown data URI",
+        10 => "Data URI too large",
+        _ => "",
+    }
+}
+
+// One borrowed result for file names, inline data, buffer requests and
+// diagnostics. start also records the charged payload on decoder failure.
+@export("ad_decode_uri")
+pub fn import_uri(input: [u8], used: u64, mut start: u64, mut out: [u8], mut note: [u8]) -> u64 {
+    let result = resolve_uri(input, used, mut start, mut out)
+    let status = result >> 32
+    if status == 0 || status == 1 || status == 6 || status == 7 { return result }
+    let message = uri_error(status, result & 0xffffffff, input[start..])
+    if message.len() == 0 || !write_label(mut note, message) { return 0 }
+    2u64 << 32
+}

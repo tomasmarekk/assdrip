@@ -1,0 +1,177 @@
+namespace ad_core
+
+priv fn foot_interval(points: [Position], axis: Position) -> (f64, f64) {
+    let a = std.f64.INFINITY
+    let b = std.f64.NEG_INFINITY
+    for p in points {
+        let v = dot3(p, axis)
+        a = a.min(v)
+        b = b.max(v)
+    }
+    (a, b)
+}
+
+priv fn foot_balanced(a: Position, b: Position) -> bool {
+    let ratio = panel_norm(a) / panel_norm(b)
+    ratio >= 0.77 && ratio <= 1.30
+}
+
+// Rank oblique gaps on a sample, then verify every point and triangle
+// before accepting any of the six best candidates.
+priv fn foot_oblique(points: [Position], faces: [Triangle]) -> Option<(Position, f64)> needs { DressMath } {
+    let sample: Vec<Position> = []
+    let step = (points.len() + 511) / 512
+    let at: u64 = 0
+    while at < points.len() {
+        sample.push(points[at])
+        at += step
+    }
+    let ranks = [0.008f64; 6]
+    let axes = [panel_zero(); 6]
+    for i in 0..3u32 {
+        for j in 0..45u64 {
+            let angle = 4.0 * j.to_f64() * FOOT_RAD
+            let axis = add3(scale3(head_axis(i), DressMath.cos(angle)),
+                scale3(head_axis((i + 1) % 3), DressMath.sin(angle)))
+            let (a, b) = foot_interval(sample, axis)
+            if b <= a { continue }
+            let mid = (a + b) * 0.5
+            let gap = std.f64.INFINITY
+            for p in sample { gap = gap.min((dot3(p, axis) - mid).abs()) }
+            gap /= b - a
+            if gap <= ranks[5] { continue }
+            let k: u64 = 5
+            while k > 0 && gap > ranks[k - 1] {
+                axes[k] = axes[k - 1]
+                ranks[k] = ranks[k - 1]
+                k -= 1
+            }
+            axes[k] = axis
+            ranks[k] = gap
+        }
+    }
+    for i in 0..6u64 {
+        if ranks[i] <= 0.008 { break }
+        let axis = axes[i]
+        let (a, b) = foot_interval(points, axis)
+        let mid = (a + b) * 0.5
+        let gap = (b - a) * 0.003
+        let low = [head_splat(std.f64.INFINITY); 2]
+        let high = [head_splat(std.f64.NEG_INFINITY); 2]
+        let open = for p in points {
+            let d = dot3(p, axis) - mid
+            if d.abs() <= gap {
+                break false
+            }
+            let side: u64 = if d > 0.0 { 1 } else { 0 }
+            low[side] = low3(low[side], p)
+            high[side] = high3(high[side], p)
+        } else { true }
+        if !open || !foot_balanced(sub3(high[0], low[0]), sub3(high[1], low[1])) { continue }
+        let count = [0u64; 2]
+        let intact = for face in faces {
+            let positive = dot3(points[face.a.to_u64()], axis) > mid
+            if positive != (dot3(points[face.b.to_u64()], axis) > mid) ||
+                positive != (dot3(points[face.c.to_u64()], axis) > mid) {
+                break false
+            }
+            let side: u64 = if positive { 1 } else { 0 }
+            count[side] += 1
+        } else { true }
+        if intact && count[0] * 3 >= faces.len() && count[1] * 3 >= faces.len() {
+            return .Some((axis, mid))
+        }
+    }
+    .None
+}
+
+// Close pairs may have a narrow, off-centre gap. Mark the projected
+// interval of each whole triangle so no empty bin can split a face.
+priv fn foot_close(points: [Position], faces: [Triangle]) -> Option<(Position, f64)> {
+    let (a, b) = foot_bounds(points)
+    let size = sub3(b, a)
+    for axis in [0u32, 2u32, 1u32] {
+        let length = component3(size, axis)
+        if length < 0.35 * head_extent(size) || length <= 0.0 { continue }
+        let step = 0.32 * length / 1024.0
+        let origin = component3(a, axis) + 0.34 * length
+        let delta = [0i64; 1025]
+        for f in faces {
+            let x = component3(points[f.a.to_u64()], axis)
+            let y = component3(points[f.b.to_u64()], axis)
+            let z = component3(points[f.c.to_u64()], axis)
+            let lo = ((x.min(y).min(z) - origin) / step).floor()
+            let hi = ((x.max(y).max(z) - origin) / step).floor()
+            if lo < 1024.0 && hi >= 0.0 {
+                delta[lo.max(0.0).to_u64()] += 1
+                delta[(hi + 1.0).min(1024.0).to_u64()] -= 1
+            }
+        }
+        let depth: i64 = 0
+        let run: u64 = 0
+        let longest: u64 = 0
+        let center = 0.0f64
+        for i in 0..1024u64 {
+            depth += delta[i]
+            run = if depth == 0 { run + 1 } else { 0 }
+            if run > longest {
+                longest = run
+                center = origin + (i.to_f64() + 1.0 - 0.5 * run.to_f64()) * step
+            }
+        }
+        if longest == 0 { continue }
+        let low = [head_splat(std.f64.INFINITY); 2]
+        let high = [head_splat(std.f64.NEG_INFINITY); 2]
+        let count = [0u64; 2]
+        for f in faces {
+            let first = points[f.a.to_u64()]
+            let side: u64 = if component3(first, axis) > center { 1 } else { 0 }
+            for p in [first, points[f.b.to_u64()], points[f.c.to_u64()]] {
+                low[side] = low3(low[side], p)
+                high[side] = high3(high[side], p)
+            }
+            count[side] += 1
+        }
+        let left = sub3(high[0], low[0])
+        let right = sub3(high[1], low[1])
+        if count[0] * 3 < faces.len() || count[1] * 3 < faces.len() ||
+            component3(high[0], axis) >= center || component3(low[1], axis) <= center ||
+            !foot_balanced(left, right) { continue }
+        let overlap = sub3(low3(high[0], high[1]), high3(low[0], low[1]))
+        let minimum = scale3(high3(left, right), 0.60)
+        let aligned = true
+        for j in 0..3u32 {
+            if j != axis && component3(overlap, j) < component3(minimum, j) { aligned = false }
+        }
+        if aligned { return .Some((head_axis(axis), center)) }
+    }
+    .None
+}
+
+/// Return 1 when no safe split exists. A malformed mesh or a failed
+/// computation must not trigger the fallback to a pair of named parts.
+priv fn foot_split(points: [Position], faces: [Triangle], mut axis: [Position], mut mid: [f64]) -> u32 needs { DressMath } {
+    if axis.len() != 1 || mid.len() != 1 { return 0 }
+    for p in points { if !finite3(p) { return 0 } }
+    for f in faces {
+        if f.a.to_u64() >= points.len() || f.b.to_u64() >= points.len() ||
+            f.c.to_u64() >= points.len() { return 0 }
+    }
+    shoe_gap(points, faces, mut axis, mut mid)
+}
+
+priv fn shoe_gap(
+    points: [Position], faces: [Triangle], mut axis: [Position], mut mid: [f64],
+) -> u32 needs { DressMath } {
+    if points.len() < 12 { return 1 }
+    let found = foot_oblique(points, faces)
+    if found is .Some(pair) {
+        axis[0] = pair.0
+        mid[0] = pair.1
+    } else {
+        let .Some(pair) = foot_close(points, faces) else { return 1 }
+        axis[0] = pair.0
+        mid[0] = pair.1
+    }
+    if finite3(axis[0]) && mid[0].is_finite() { 2 } else { 0 }
+}

@@ -1,0 +1,192 @@
+namespace ad_core
+
+// Combine separately editable garments without welding seams or changing
+// local bone IDs. Prefix sizes and limits use widened arithmetic, even if a
+// caller supplies corrupt counts from a saved item.
+priv fn join_limits(base: MeshLayout, item: MeshLayout) -> u32 {
+    if base.bones != item.bones || item.bones == 0 { return 2 }
+    if base.slots.to_u64() + item.slots.to_u64() > 32 ||
+        base.vertices.to_u64() + item.vertices.to_u64() > 5000000 ||
+        base.faces.to_u64() + item.faces.to_u64() > 5000000 ||
+        base.influences.to_u64() + item.influences.to_u64() > 0xffffffff {
+        return 3
+    }
+    1
+}
+
+/// Check the active rig and interchange envelope before growing host buffers.
+priv fn combine_plan(base: MeshLayout, item: MeshLayout, movement: u64, mut next: MeshLayout) -> u32 {
+    let status = join_limits(base, item)
+    if status != 1 { return status }
+    if movement != 0 && movement != item.vertices.to_u64() { return 4 }
+    next = MeshLayout {
+        vertices: base.vertices + item.vertices
+        faces: base.faces + item.faces
+        sets: if item.sets > base.sets { item.sets } else { base.sets }
+        slots: base.slots + item.slots
+        bones: base.bones
+        influences: base.influences + item.influences
+    }
+    1
+}
+
+/// Only the appended suffix is mutable. Its first skin offset is the
+/// existing boundary of the prefix and therefore omitted from this slice.
+/// On failure the host drops the whole suffix, including any updated rows.
+priv fn combine_indices(
+    base: MeshLayout, item: MeshLayout, mut faces: [Triangle], mut ends: [u32],
+) -> u32 {
+    if join_limits(base, item) != 1 || faces.len() != item.faces.to_u64() ||
+        ends.len() != item.vertices.to_u64() { return 0 }
+    let previous = 0u32
+    for end in mut ends {
+        if end < previous || end > item.influences { return 0 }
+        previous = end
+        end += base.influences
+    }
+    if previous != item.influences { return 0 }
+    for f in mut faces {
+        if f.a >= item.vertices || f.b >= item.vertices ||
+            f.c >= item.vertices || f.slot >= item.slots { return 0 }
+        f.a += base.vertices
+        f.b += base.vertices
+        f.c += base.vertices
+        f.slot += base.slots
+    }
+    1
+}
+
+/// Admit a complete layer before the host grows any output. An empty
+/// destination asks for the required shape. The fill call receives only
+/// the newly owned suffix and the same immutable prefix as the query.
+/// A rejected suffix can never overwrite the existing skin boundary.
+/// A request for storage returns 5 for fixed fabric or 6 if this layer
+/// contributes paint. Skip all-zero maps completely, including their
+/// leading fixed layers, until an active layer needs the prefix.
+@export("ad_combine_layer")
+pub fn combine_layer(
+    base: MeshLayout, item: MeshLayout, movement: [u8], corners: u64,
+    prefix: [u32], offsets: [u32], mut faces: [Triangle], mut ends: [u32], mut next: MeshLayout,
+) -> u32 {
+    let candidate = base
+    let status = combine_plan(base, item, movement.len(), mut candidate)
+    if status != 1 { return status }
+    if prefix.len() != base.vertices.to_u64() + 1 || prefix[prefix.len() - 1] != base.influences ||
+        offsets.len() != item.vertices.to_u64() + 1 || offsets[0] != 0 ||
+        offsets[offsets.len() - 1] != item.influences || corners != 3 * item.faces.to_u64() { return 0 }
+    if faces.len() == 0 && ends.len() == 0 && (item.faces != 0 || item.vertices != 0) {
+        next = candidate
+        for value in movement {
+            if value != 0 { return 6 }
+        }
+        return 5
+    }
+    if combine_indices(base, item, mut faces, mut ends) != 1 { return 0 }
+    next = candidate
+    1
+}
+
+/// Compact the union of individually validated UV masks in their existing
+/// allocation. Overlaps and touching spans merge only on the same row.
+@export("ad_combine_mask")
+pub fn combine_mask(mut spans: [MaskRun]) -> u64 {
+    spans.sort_unstable_by { a, b =>
+        a.row.cmp(b.row).then(a.first.cmp(b.first))
+    }
+    let n = 0u64
+    for i in 0..spans.len() {
+        let span = spans[i]
+        if span.row >= 1024 || span.first >= span.end || span.end > 1024 { return 0 }
+        if n > 0 && span.row == spans[n - 1].row && span.first <= spans[n - 1].end {
+            if span.end > spans[n - 1].end { spans[n - 1].end = span.end }
+        } else {
+            spans[n] = span
+            n += 1
+        }
+    }
+    n + 1
+}
+
+@repr(C) @derive(Copy)
+pub struct Provenance {
+    pub polygon: u32
+    pub corners: [u32; 3]
+}
+
+/// Emit the eight little-endian words of each topology row. Imported
+/// polygons keep their original winding. Combined outfits number triangles
+/// and corners globally, even when only a fitted size needs the digest.
+priv fn combine_topology(
+    faces: [Triangle], source: [Provenance], first: u64,
+    mut generated: [Provenance], mut words: [u32],
+) -> u32 {
+    let n = faces.len()
+    if n > 1024 || words.len() != 8 * n { return 0 }
+    let synthetic = source.len() == 0
+    if synthetic {
+        // The last corner of a nonempty page is 3*(first+n)-1.
+        let limit = 0x100000000u64 / 3
+        if first > limit || n > limit - first ||
+            (generated.len() != 0 && generated.len() != n) { return 0 }
+    } else if source.len() != n || generated.len() != 0 || first != 0 { return 0 }
+    for i in 0..n {
+        let face = faces[i]
+        let origin = if synthetic {
+            let polygon = (first + i).to_u32()
+            let c = 3u32 * polygon
+            Provenance { polygon, corners: [c, c + 1, c + 2] }
+        } else { source[i] }
+        if generated.len() != 0 { generated[i] = origin }
+        let base = i * 8
+        words[base] = face.a
+        words[base + 1] = face.b
+        words[base + 2] = face.c
+        words[base + 3] = face.slot
+        words[base + 4] = origin.polygon
+        words[base + 5] = origin.corners[0]
+        words[base + 6] = origin.corners[1]
+        words[base + 7] = origin.corners[2]
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct OutfitCheck {
+    pub pending: u8
+    pub profile: u8
+    pub detail: u8
+    pub solved: u8
+    pub slots: u32
+    pub materials: u64
+}
+
+// Check the selected fit against the complete imported triangle stream,
+// even the rows outside the zip with imported provenance. Numbering and
+// per-face material assignments must survive fitting unchanged.
+priv fn combine_source(faces: [Triangle], fitted: [Triangle], m: OutfitCheck) -> u32 {
+    if (m.pending | m.solved | m.profile) > 1 { return 0 }
+    if m.pending == 1 { return 2 }
+    if m.solved == 0 { return 3 }
+    if m.profile == 0 || m.slots.to_u64() != m.materials || faces.len() != fitted.len() { return 0 }
+    for i in 0..faces.len() {
+        let a = faces[i]
+        let b = fitted[i]
+        if a.a != b.a || a.b != b.b || a.c != b.c || a.slot != b.slot { return 0 }
+    }
+    if m.detail < 100 { 4 } else { 1 }
+}
+
+@export("ad_combine_topology")
+pub fn outfit_topology(
+    faces: [Triangle], source: [Provenance], first: u64,
+    mut generated: [Provenance], mut words: [u32],
+    selection: [OutfitCheck], fitted: [Triangle],
+) -> u32 {
+    if selection.len() == 0 {
+        if fitted.len() != 0 { return 0 }
+        return combine_topology(faces, source, first, mut generated, mut words)
+    }
+    if selection.len() != 1 || first != 0 || generated.len() != 0 ||
+        words.len() != 0 || source.len() != 0 { return 0 }
+    combine_source(faces, fitted, selection[0])
+}

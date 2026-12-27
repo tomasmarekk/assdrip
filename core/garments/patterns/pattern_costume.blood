@@ -1,0 +1,317 @@
+namespace ad_core
+
+// Input is normalized by garment height, with Y = 0 at the neck. Floating
+// skirts and detached pieces must never move a measured cuff sideways.
+@repr(C) @derive(Copy)
+pub struct CostumeSource {
+    pub scale: f64
+    pub high: f64
+    pub ground: f64
+    pub height: f64
+    pub cuff: f64
+    pub head: u32
+    pub brim: u32
+    pub narrow: u32
+    pub grounded: u32
+    pub off_center: u32
+}
+
+@repr(C)
+pub struct CostumeFit {
+    pub shoulder: Position
+    pub pivot: Position
+    pub collar: f64
+    pub pair: u32
+    pub hanging: u32
+    pub panels: u32
+}
+
+@repr(C)
+pub struct CostumeHand {
+    pub origin: Position
+    pub rotation: PatternBasis
+    pub target: Position
+}
+
+priv fn smooth_offsets(mut offsets: [Position], passes: u64) {
+    for _ in 0..passes {
+        let prev = offsets[0]
+        for j in 1..offsets.len() - 1 {
+            let v = offsets[j]
+            offsets[j] = scale3(add3(add3(prev, scale3(v, 2.0)), offsets[j + 1]), 0.25)
+            prev = v
+        }
+    }
+}
+
+// The 13 rows have half-width 0.025 and spacing 0.04, so only the
+// two centres bracketing the point can contain it. The coarse interval
+// rejects distant and non-finite heights before converting to an index.
+// Use the original distance test at each centre, including the overlap.
+priv fn costume_rows(p: Position, mut rows: [PatternBand]) {
+    if !(p.y >= -1.03 && p.y <= -0.49) { return }
+    let lower = ((-p.y - 0.52) / 0.04).clamp(0.0, 11.0).to_u64()
+    for i in lower..lower + 2 {
+        let t = 0.52 + i.to_f64() * 0.04
+        if (p.y + t).abs() < 0.025 { include_point(mut rows[i], mirrored(p)) }
+    }
+}
+
+// Measure both legs together. Correct the lower half only where a persistent
+// opening separates two narrow panels.
+priv fn costume_offsets(
+    rows: [PatternBand], body: [Position], pivot: Position, scale: f64, height: f64,
+    mut offsets: [Position],
+) {
+    for i in 0..offsets.len() {
+        let t = 0.52 + i.to_f64() * 0.04
+        let y = pivot.y - t * scale
+        let row = rows[i]
+        offsets[i] = point3(0.0, 0.0, 0.0)
+        if !(row.lo.x > 0.004 && row.hi.x >= row.lo.x && row.hi.x - row.lo.x < 0.13) { continue }
+        let target = empty_band()
+        for p in body {
+            if (p.y - y).abs() < 0.02 * height { include_point(mut target, mirrored(p)) }
+        }
+        let .Some(mid) = band_center(target) else { continue }
+        let d = sub3(sub3(mid, pivot), scale3(add3(row.lo, row.hi), 0.5 * scale))
+        d.y = 0.0
+        offsets[i] = pattern_clamp(d, 0.135)
+    }
+    smooth_offsets(mut offsets, 2)
+}
+
+priv fn costume_arm(
+    s: CostumeSource, points: [Position], joints: [Position], sign: f64, cuff: f64, origin: Position,
+) -> Option<PatternArm> {
+    let x = -std.f64.INFINITY
+    for p in points {
+        if p.y > -cuff && p.x * sign > 0.0 { x = x.max(p.x.abs()) }
+    }
+    if !(x >= 0.205 && x < 0.68) { return .None }
+    let ends = empty_band()
+    for p in points {
+        if p.y > -cuff && p.x * sign > x - 0.058 { include_point(mut ends, mirrored(p)) }
+    }
+    let .Some(end) = band_center(ends) else { return .None }
+    if end.y > -0.18 && x < (if s.off_center != 0 { 0.25f64 } else { 0.30 }) { return .None }
+    let horizontal = s.grounded != 0 && s.head == 0 && s.off_center == 0 &&
+        end.y > -0.15 && x >= 0.34 && x < 0.485
+    let shoulder = origin
+    if horizontal {
+        let caps = empty_band()
+        for p in points {
+            if p.y > -cuff && (p.x * sign - 0.155).abs() < 0.035 && (p.y - end.y).abs() < 0.07 {
+                include_point(mut caps, mirrored(p))
+            }
+        }
+        let .Some(cap) = band_center(caps) else { return .None }
+        shoulder = point3(0.094, cap.y, cap.z)
+    }
+    let .Some(axis) = unit3(sub3(end, shoulder)) else { return .None }
+    let reach = -std.f64.INFINITY
+    let min_x = (x - 0.068).max(0.15)
+    for p in points {
+        if p.y > -cuff && p.x * sign > min_x { reach = reach.max(along(mirrored(p), shoulder, axis)) }
+    }
+    let tips = empty_band()
+    for p in points {
+        if p.y > -cuff && p.x * sign > min_x && along(mirrored(p), shoulder, axis) > reach - 0.044 {
+            include_point(mut tips, mirrored(p))
+        }
+    }
+    let .Some(tip) = band_center(tips) else { return .None }
+    let delta = sub3(tip, shoulder)
+    let length = pattern_norm(delta)
+    let shortest = if s.off_center != 0 { 0.14f64 } else { 0.18 }
+    if !(length >= shortest && length < 0.60) { return .None }
+    let dir = divide3(delta, length)
+    let mids = empty_band()
+    for p in points {
+        if p.y <= -cuff || p.x * sign <= 0.14 { continue }
+        let q = mirrored(p)
+        let v = sub3(q, shoulder)
+        let d = dot3(v, dir)
+        if (d - length * 0.50).abs() < 0.025 && pattern_norm(sub3(v, scale3(dir, d))) < 0.088 {
+            include_point(mut mids, q)
+        }
+    }
+    let mid = add3(shoulder, scale3(delta, 0.5))
+    if band_center(mids) is .Some(m) { mid = m } else if s.brim == 0 { return .None }
+    let v = sub3(mid, shoulder)
+    let bow = pattern_clamp(sub3(v, scale3(dir, dot3(v, dir))), 0.065)
+    let wrist = if (length > 0.42 || tip.x > 0.415) && s.narrow == 0 { joints[3] } else { joints[2] }
+    let .Some(a) = pattern_arm(shoulder, dir, length, bow, joints[0], joints[1],
+        wrist, s.scale, s.height, s.cuff, false) else { return .None }
+    a.tip = tip.y
+    a.horizontal = if horizontal { 1 } else { 0 }
+    .Some(a)
+}
+
+// Align the neck before the nearest-surface solver can pull opposite edges
+// of a horizontal sleeve through the neck in opposite directions.
+priv fn costume_collar(
+    points: [Position], body: [Position], pivot: Position, scale: f64, height: f64,
+) -> f64 {
+    let row = empty_band()
+    for p in points {
+        if p.x.abs() < 0.064 && p.y >= -0.036 && p.y < -0.012 { include_point(mut row, p) }
+    }
+    let depth = (row.hi.z - row.lo.z) * scale
+    if !(depth >= 0.045 * height && depth < 0.115 * height && row.lo.x <= -0.024 && row.hi.x >= 0.024) {
+        return 0.0
+    }
+    let source = add3(pivot, scale3(add3(row.lo, row.hi), 0.5 * scale))
+    let neck = empty_band()
+    for p in body {
+        if (p.y - source.y).abs() < 0.009 * height && p.x.abs() < 0.034 * height {
+            include_point(mut neck, p)
+        }
+    }
+    let .Some(center) = band_center(neck) else { return 0.0 }
+    let offset = center.z - source.z
+    if offset >= 0.020 * height && offset < 0.053 * height { offset } else { 0.0 }
+}
+
+priv fn costume_plan(
+    s: CostumeSource, points: [Position], body: [Position], joints: [Position],
+    mut arms: [PatternArm], mut offsets: [Position], mut fit: CostumeFit,
+) -> u32 {
+    if (joints.len() != 0 && joints.len() != 8) || arms.len() != 2 || offsets.len() != 13 ||
+        !s.scale.is_finite() || !s.height.is_finite() { return 0 }
+    let width = if s.head != 0 { 0.087f64 } else if s.narrow != 0 { 0.147 } else { 0.103 }
+    let pit = if s.head != 0 { 0.19f64 } else if s.narrow != 0 { 0.145 } else { 0.082 }
+    let cuff = if s.head != 0 {
+        if s.brim != 0 { 0.64f64 } else { 0.53 }
+    } else if s.narrow != 0 { 0.75 } else { 0.46 }
+    let chest = empty_band()
+    let reach = 0.0f64
+    let rows = [empty_band(); 13]
+    for p in points {
+        costume_rows(p, mut rows)
+        let band = if s.head != 0 { (p.y + pit).abs() < 0.08 } else { p.y > -0.145 }
+        if band && p.x.abs() >= 0.065 && p.x.abs() < 0.12 { include_point(mut chest, p) }
+        if p.y > -cuff { reach = reach.max(p.x.abs()) }
+    }
+    let z = 0.0f64
+    if band_center(chest) is .Some(mid) { z = mid.z }
+    let shoulder = point3(width, -pit, z)
+    let pivot = point3(0.0, s.ground + s.high * s.height, -0.01 - s.scale * z)
+    if !finite3(pivot) { return 0 }
+    costume_offsets(rows, body, pivot, s.scale, s.height, mut offsets)
+    let grounded = s.grounded != 0 && s.head == 0
+    fit = CostumeFit {
+        shoulder, pivot, collar: 0.0, pair: 0, hanging: if grounded && reach < 0.32 { 1 } else { 0 }, panels: 0,
+    }
+    if joints.len() == 0 { return 1 }
+    let .Some(a) = costume_arm(s, points, joints[0..4], -1.0, cuff, shoulder) else { return 1 }
+    let .Some(b) = costume_arm(s, points, joints[4..8], 1.0, cuff, shoulder) else { return 1 }
+    if !((a.length - b.length).abs() < 0.075 ||
+        (s.off_center != 0 && a.tip > -0.145 && b.tip > -0.145 && (a.tip - b.tip).abs() < 0.035)) {
+        return 1
+    }
+    fit.pair = 1
+    if s.narrow != 0 || (grounded && reach < 0.24) { fit.panels = 1 }
+    if a.horizontal != 0 && b.horizontal != 0 {
+        fit.collar = costume_collar(points, body, pivot, s.scale, s.height)
+    }
+    arms[0] = a
+    arms[1] = b
+    1
+}
+
+priv fn costume_weight(
+    s: CostumeSource, fit: CostumeFit, a: PatternArm, q: Position, panels: bool,
+) -> f64 {
+    if s.grounded != 0 && s.head == 0 && s.off_center == 0 && a.tip > -0.15 &&
+        a.length >= 0.21 && a.length < 0.37 {
+        return pattern_ramp(0.053, 0.129, q.x) * pattern_ramp(a.tip - 0.164, a.tip - 0.067, q.y)
+    }
+    if panels {
+        if s.narrow != 0 { return pattern_ramp(0.10, 0.34, -q.y) }
+        return pattern_ramp(0.09, 0.24, -q.y)
+    }
+    let band = if a.tip > -0.18 { 0.15f64 } else if fit.hanging != 0 && a.tip < -0.35 && a.length > 0.30 {
+        0.085 + 0.075 * pattern_ramp(0.19, 0.22, q.x)
+    } else { 0.085 }
+    let x = if s.narrow != 0 { pattern_ramp(0.172, 0.216, q.x) } else { pattern_ramp(0.098, 0.158, q.x) }
+    let v = add3(fit.shoulder, scale3(a.direction, along(q, fit.shoulder, a.direction)))
+    let d = pattern_norm(sub3(q, v))
+    let radial = if s.narrow != 0 { pattern_ramp(0.23, 0.125, d) } else { pattern_ramp(0.16, 0.085, d) }
+    x * pattern_ramp(a.tip - band, a.tip - band + 0.066, q.y) * radial
+}
+
+priv fn costume_map(
+    s: CostumeSource, fit: CostumeFit, arms: [PatternArm], offsets: [Position],
+    hands: [CostumeHand], fixed: [u8], mut points: [Position],
+) -> u32 {
+    if arms.len() != 2 || offsets.len() != 13 || (hands.len() != 0 && hands.len() != 2) ||
+        (fixed.len() != 0 && fixed.len() != points.len()) { return 0 }
+    for i in 0..points.len() {
+        let p = points[i]
+        if !finite3(p) { return 0 }
+        let core = add3(fit.pivot, scale3(p, s.scale))
+        core.z += fit.collar * pattern_ramp(-0.15, -0.032, p.y) * pattern_ramp(0.13, 0.048, p.x.abs())
+        if p.y < -0.49 {
+            let t = ((-p.y - 0.52) / 0.04).clamp(0.0, 12.0)
+            let j = t.min(11.0).to_u64()
+            let d = scale3(pattern_mix(offsets[j], offsets[j + 1], t - j.to_f64()),
+                pattern_ramp(0.49, 0.625, -p.y))
+            core.x += d.x * (p.x.signum() * pattern_ramp(0.0, 0.018, p.x.abs()))
+            core.y += d.y
+            core.z += d.z
+        }
+        let side = if p.x > 0.0 { 1u64 } else { 0 }
+        if hands.len() != 0 && p.x.abs() > 0.21 {
+            let hand = hands[side]
+            core = add3(hand.target, scale3(pattern_rotate(hand.rotation, sub3(p, hand.origin)), s.scale))
+        } else if fit.pair != 0 && !(s.brim != 0 && p.y >= -0.10) && (fixed.len() == 0 || fixed[i] == 0) {
+            let a = arms[side]
+            let q = mirrored(p)
+            let weight = costume_weight(s, fit, a, q, fixed.len() != 0)
+            let ease = if a.horizontal != 0 && a.length >= 0.21 && a.length < 0.37 {
+                1.0 + 0.18 * pattern_ramp(0.06, 0.19, q.x)
+            } else { 1.0 }
+            let dst = map_sleeve(a, q, s.scale * ease)
+            if side == 0 { dst.x = -dst.x }
+            core = pattern_mix(core, dst, weight)
+        }
+        if !finite3(core) { return 0 }
+        points[i] = core
+    }
+    1
+}
+
+@repr(C)
+pub struct CostumeState {
+    pub fit: CostumeFit
+    pub arms: [PatternArm; 2]
+    pub offsets: [Position; 13]
+    pub next: u64 = 0
+}
+
+/// Measure an entire suit once. Request panel protection (3) only for
+/// paired sleeves that need it. Otherwise resume directly (4) after the
+/// cancellation check. The last page reports whether to consider trim.
+@export("ad_costume_fit")
+pub fn costume_fit(
+    s: CostumeSource, body: [Position], joints: [Position], hands: [CostumeHand],
+    fixed: [u8], mut points: [Position], mut state: CostumeState,
+) -> u32 {
+    if state.next == 0 {
+        if fixed.len() != 0 || costume_plan(s, points, body, joints, mut state.arms,
+            mut state.offsets, mut state.fit) != 1 { return 0 }
+        state.next = 1
+        if points.len() == 0 { return 1 }
+        return if state.fit.panels != 0 { 3u32 } else { 4u32 }
+    }
+    let start = state.next - 1
+    let protect = fixed.len() != 0
+    if start >= points.len() || start % 1024 != 0 ||
+        (protect && (state.fit.panels == 0 || fixed.len() != points.len())) { return 0 }
+    let end = std.num.min(start + 1024, points.len())
+    let mask = if protect { fixed[start..end] } else { fixed }
+    if costume_map(s, state.fit, state.arms, state.offsets, hands, mask, mut points[start..end]) != 1 { return 0 }
+    state.next = end + 1
+    if end != points.len() { 4u32 } else if protect { 2u32 } else { 1u32 }
+}

@@ -1,0 +1,158 @@
+namespace ad_core
+
+// Resume either obstacle tree in the middle of a ring. The counts below
+// refer to complete triangles in the atlas, across all sampled poses.
+// The budget includes cloth neighbours even when their shared vertex
+// makes a second self-intersection test unnecessary.
+@repr(C)
+pub struct PatchWalk {
+    pub key: u64
+    pub next: u64
+    pub pending: u64
+    pub side: u64
+    pub ring_base: u64
+    pub body_first: u64
+    pub cloth_first: u64
+    pub body: u64
+    pub cloth: u64
+    pub bytes: u64
+}
+
+priv const PATCH_BUDGET: u64 = 128 * 1024 * 1024
+
+priv fn patch_gather_skin(
+    points: [Position], faces: [Triangle], ids: [u32], mut out: [Position],
+) -> bool {
+    if ids.len() > out.len() / 3 { return false }
+    for i in 0..ids.len() {
+        let .Some(tri) = load_triangle(points,faces,ids[i].to_u64()) else { return false }
+        for j in 0..3u64 { out[3*i+j] = tri[j] }
+    }
+    true
+}
+
+priv fn patch_gather_cloth(
+    faces: [Triangle], ids: [u32], vertex: u64, current: u64, mut out: [u32],
+) -> u64 {
+    let n = 0u64
+    for id in ids {
+        let f = faces[id.to_u64()]
+        if id.to_u64() <= current && (f.a.to_u64() == vertex ||
+            f.b.to_u64() == vertex || f.c.to_u64() == vertex) { continue }
+        out[3*n] = f.a
+        out[3*n+1] = f.b
+        out[3*n+2] = f.c
+        n += 1
+    }
+    n
+}
+
+/// Write complete rings and the two flat streams in bounded pages. Stop
+/// between BVH traversals for host cancellation. Return 1 when complete,
+/// 2 for another page, 3 when the patch exceeds the neighbourhood budget.
+/// A weight search supplies bind points, one track per active vertex and
+/// an area vector for every ring on the current page. Otherwise pass empty slices.
+@export("ad_patch_frame")
+pub fn patch_frame(
+    offsets: [u32], skin: [Influence], palette: [f64], ids: [u64], starts: [u64],
+    adjacent: [u32], reach: f64, cloth: [Position], faces: [Triangle],
+    order: [u64], nodes: [BvhNode], target: [Position], body: [Triangle], flags: [u8],
+    body_order: [u64], body_nodes: [BvhNode], mut task: PatchWalk, mut stack: [u64],
+    mut vertices: [PatchVertex], mut rings: [PatchRing], mut shapes: [Position], mut panels: [u32],
+    bind: [Position], mut tracks: [PatchTrack], mut initial: [Position],
+) -> u32 {
+    if bind.len() == 0 {
+        if tracks.len() != 0 || initial.len() != 0 { return 0 }
+    } else if bind.len() != cloth.len() || tracks.len() != ids.len() || initial.len() != rings.len() {
+        return 0
+    }
+    if ids.len() == 0 || ids.len() > 384 || vertices.len() != ids.len() ||
+        starts.len() != ids.len()+1 || starts[0] != 0 || starts[ids.len()] != adjacent.len() ||
+        task.key > ids.len() || task.next > adjacent.len() || task.pending > stack.len() ||
+        task.side > 2 || task.bytes > PATCH_BUDGET || task.body > task.bytes/72 ||
+        task.cloth > task.bytes/12 || task.body_first > task.body || task.cloth_first > task.cloth ||
+        task.ring_base > 0xffffffff || adjacent.len() > 0xffffffff ||
+        !(reach > 0.0 && reach <= 0.005) || rings.len() == 0 ||
+        shapes.len() < 24 || panels.len() < 24 { return 0 }
+    let base = task.next
+    let body_base = task.body
+    let cloth_base = task.cloth
+    let neighbours = [0u32;128]
+    let cache: [FaceWork;0] = []
+    let visited = 0u64
+    while task.key < ids.len() {
+        let k = task.key
+        let v = ids[k]
+        let i = task.next
+        if i >= adjacent.len() || i < starts[k] || i >= starts[k+1] || v >= cloth.len() { return 0 }
+        let id = adjacent[i].to_u64()
+        if id >= faces.len() { return 0 }
+        if i - base == rings.len() || visited >= 512 { return 2 }
+        if task.side == 0 {
+            if task.pending != 0 { return 0 }
+            if i == starts[k] {
+                let zero = point3(0.0,0.0,0.0)
+                let hit = [SurfaceHit { point: zero, normal: zero, bary: zero,
+                    face: 0, distance: 0.0, ambiguous: 1 }]
+                if query_surface(target,body,flags,body_order,body_nodes,[cloth[v]],1,mut hit) != 1 ||
+                    !patch_vertex(offsets,skin,palette,v,cloth,hit[0],mut vertices[k],bind,mut tracks,k) {
+                    return 0
+                }
+                vertices[k].first = task.ring_base + i
+            }
+            task.body_first = task.body
+            task.cloth_first = task.cloth
+            task.side = 1
+        }
+        let scan = ProbeState {
+            next: 0, pending: task.pending, visited: 0, tested: 0, node_start: 0, test_start: 0,
+        }
+        let on_body = task.side == 1
+        let used = if on_body { task.body - body_base } else { task.cloth - cloth_base }
+        let size = if on_body { shapes.len() } else { panels.len() }
+        let room = std.num.min(size / 3 - used,neighbours.len())
+        if room < 8 { return 2 }
+        let written = if on_body {
+            probe_faces(target,body,body_order,body_nodes,cloth,faces[id..id+1],[],0,reach*1.1,
+                mut cache,mut stack,mut neighbours[..room],mut scan)
+        } else {
+            probe_faces(cloth,faces,order,nodes,cloth,faces[id..id+1],[],0,reach*2.2,
+                mut cache,mut stack,mut neighbours[..room],mut scan)
+        }
+        if written == 0 || written > room + 1 || scan.visited == 0 { return 0 }
+        let n = written - 1
+        visited += scan.visited
+        task.pending = scan.pending
+        task.bytes += n * (if on_body { 72u64 } else { 12u64 })
+        if task.bytes > PATCH_BUDGET { return 3 }
+        if on_body {
+            if !patch_gather_skin(target,body,neighbours[..n],mut shapes[3*used..]) { return 0 }
+            task.body += n
+            if task.pending == 0 { task.side = 2 }
+        } else {
+            task.cloth += patch_gather_cloth(faces,neighbours[..n],v,id,mut panels[3*used..])
+            if task.pending == 0 {
+                let face = faces[id]
+                // Cache the area vector before an exchange can move a
+                // neighbouring vertex of this face.
+                if bind.len() != 0 {
+                    let .Some(tri) = load_triangle(cloth,faces,id) else { return 0 }
+                    initial[i-base] = face_cross(tri[0],tri[1],tri[2])
+                }
+                rings[i-base] = PatchRing {
+                    a: face.a.to_u64(), b: face.b.to_u64(), c: face.c.to_u64(),
+                    body_first: task.body_first, body_end: task.body,
+                    cloth_first: task.cloth_first, cloth_end: task.cloth,
+                }
+                task.next += 1
+                task.side = 0
+                if task.next == starts[k+1] {
+                    vertices[k].end = task.ring_base + task.next
+                    task.key += 1
+                }
+            }
+        }
+        if task.pending != 0 { return 2 }
+    }
+    if task.next == adjacent.len() && task.side == 0 && task.pending == 0 { 1 } else { 0 }
+}

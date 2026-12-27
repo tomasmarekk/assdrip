@@ -1,0 +1,320 @@
+namespace ad_core
+
+// Normalized to wearer height and centered between the two thigh joints.
+priv const HEM_HALF: f64 = 0.021
+
+priv fn hem_include(mut band: DressAxis, value: f64) {
+    band.x = band.x.min(value)
+    band.z = band.z.max(value)
+}
+
+priv fn hem_train(bands: [DressAxis]) -> u32 {
+    if bands[0].x > -0.25 || bands[0].z < 0.25 || bands[1].x > -0.30 { return 0 }
+    for width in bands[2..] {
+        if width.x > -0.12 || width.z < 0.12 { return 0 }
+    }
+    if bands[1].z > 0.21 { 1 } else { 2 }
+}
+
+// A train needs real width at three levels behind the wearer. A single
+// hanging ornament cannot transfer the pelvis load to a boot.
+priv fn hem_landmarks(
+    points: [Position], labels: [u64], mut sides: [u8], mut bands: [DressAxis], mut train: u32,
+) -> u32 {
+    if labels.len() != points.len() || bands.len() != 5 { return 0 }
+    let heights = [0.08f64, 0.16, 0.24]
+    for i in 0..points.len() {
+        let p = points[i]
+        let label = labels[i]
+        if label >= sides.len() || !finite3(p) { return 0 }
+        if p.y < 0.415 {
+            if p.x < -HEM_HALF { sides[label] |= 1 }
+            if p.x > HEM_HALF { sides[label] |= 2 }
+        }
+        if p.y < 0.36 {
+            hem_include(mut bands[0], p.x)
+            hem_include(mut bands[1], p.z)
+        }
+        if p.z < -0.11 {
+            for j in 0..3u64 {
+                if (p.y - heights[j]).abs() < 0.04 { hem_include(mut bands[2 + j], p.x) }
+            }
+        }
+    }
+    train = hem_train(bands)
+    1
+}
+
+// Intersect sewn panels with the central vertical plane. A full skirt
+// crosses it in front and behind the legs at three consecutive heights.
+priv fn hem_crossings(
+    points: [Position], labels: [u64], sides: [u8], faces: [Triangle], mut depth: [DressAxis],
+) -> u32 {
+    if labels.len() != points.len() || sides.len() != points.len() || depth.len() != 12 { return 0 }
+    for f in faces {
+        let ids = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        for i in ids { if i >= labels.len() || labels[i] >= sides.len() { return 0 } }
+        let label = labels[ids[0]]
+        if sides[label] != 3 || labels[ids[1]] != label || labels[ids[2]] != label { continue }
+        let cut = [panel_zero(); 2]
+        let count = 0u64
+        for j in 0..3u64 {
+            let p = points[ids[j]]
+            let q = points[ids[(j + 1) % 3]]
+            if (p.x < 0.0) != (q.x < 0.0) {
+                cut[count] = pattern_mix(p, q, p.x / (p.x - q.x))
+                count += 1
+            }
+        }
+        let p = cut[0]
+        let q = cut[1]
+        if count == 0 || p.y == q.y { continue }
+        for k in 0..12u64 {
+            let y = 0.075 + 0.03 * k.to_f64()
+            let t = (y - p.y) / (q.y - p.y)
+            if t >= 0.0 && t <= 1.0 { hem_include(mut depth[k], p.z + t * (q.z - p.z)) }
+        }
+    }
+    let run = 0u32
+    for d in depth {
+        run = if d.z - d.x > 0.09 { run + 1 } else { 0 }
+        if run >= 3 { return 1 }
+    }
+    2
+}
+
+@repr(C) @derive(Copy)
+pub struct HemPair {
+    pub left: u32
+    pub right: u32
+}
+
+@repr(C)
+pub struct HemScan {
+    pub frame: DressBody
+    pub support: [u32; 3] = [0xffffffff; 3]
+    pub train: u32 = 0
+    pub next: u64 = 0
+    pub pass: u32 = 0
+    pub bands: [DressAxis; 5] = [dress_axis(std.f64.INFINITY, std.f64.NEG_INFINITY); 5]
+    pub depth: [DressAxis; 12] = [dress_axis(std.f64.INFINITY, std.f64.NEG_INFINITY); 12]
+}
+
+priv fn hem_limb(name: [u8]) -> bool {
+    if opposite_suffix(name) == 0 { return false }
+    let base = name[..std.bytes.find(name, 0, name.len(), "_")]
+    for limb in ["thigh", "calf", "knee", "foot", "ball", "ankle"] {
+        if std.bytes.eq(base, limb) { return true }
+    }
+    false
+}
+
+// Sort by stem with right joints first and original order within each side.
+// Each left joint uses the first right match. A duplicate left overwrites
+// that right entry but never changes the original thigh support.
+@export("ad_hem_rig")
+pub fn hem_rig(
+    names: [u8], offsets: [u32], x: [f64], body: [Position],
+    mut pairs: [HemPair], mut scan: HemScan,
+) -> u32 {
+    let n = x.len()
+    if n > 0xffffffff || pairs.len() != n ||
+        offsets.len() != n + 1 || !proof_table(names, offsets) { return 0 }
+    let left = n
+    let right = n
+    let pelvis = n
+    let order: Vec<u64> = []
+    for i in 0..n {
+        let name = offset_field(names, offsets, i)
+        if left == n && std.bytes.eq(name, "thigh_l") { left = i }
+        if right == n && std.bytes.eq(name, "thigh_r") { right = i }
+        if pelvis == n && std.bytes.eq(name, "pelvis") { pelvis = i }
+        if hem_limb(name) { order.push(i) }
+        pairs[i] = HemPair { left: 0xffffffff, right: 0xffffffff }
+    }
+    if left == n || right == n || (x[left] - x[right]).abs() < 1e-6 || body.len() == 0 { return 2 }
+    let bottom = body[0].y
+    let top = bottom
+    for p in body[1..] {
+        bottom = bottom.min(p.y)
+        top = top.max(p.y)
+    }
+    let height = top - bottom
+    if !(height >= 0.5 && height <= 3.0) { return 2 }
+    scan = HemScan { frame: DressBody { origin: point3((x[left] + x[right]) * 0.5, bottom, 0.0), height } }
+    order.sort_unstable_by { a, b =>
+        let u = offset_field(names, offsets, a)
+        let v = offset_field(names, offsets, b)
+        std.bytes.cmp(u[..u.len() - 1], v[..v.len() - 1])
+            .then(v[v.len() - 1].cmp(u[u.len() - 1])).then(a.cmp(b))
+    }
+    let start = 0u64
+    for k in 0..order.len() {
+        let i = order[k]
+        let j = order[start]
+        let a = offset_field(names, offsets, i)
+        let b = offset_field(names, offsets, j)
+        if !std.bytes.eq(a[..a.len() - 1], b[..b.len() - 1]) {
+            start = k
+        } else if a[a.len() - 1] == 'l' && b[b.len() - 1] == 'r' {
+            let pair = if x[left] < x[right] {
+                HemPair { left: i.to_u32(), right: j.to_u32() }
+            } else {
+                HemPair { left: j.to_u32(), right: i.to_u32() }
+            }
+            pairs[i] = pair
+            pairs[j] = pair
+        }
+    }
+    scan.support[0] = pairs[left].left
+    scan.support[1] = pairs[left].right
+    if pelvis != n { scan.support[2] = pelvis.to_u32() }
+    1
+}
+
+// Resolve UV seams in the original coordinates before transforming the points.
+// Keep face and vertex cancellation boundaries, including the complete cut
+// before evaluating a crossing. This keeps late malformed faces observable.
+@export("ad_hem_crossings")
+pub fn hem_panels(
+    source: [Position], faces: [Triangle], mut labels: [u64],
+    mut points: [Position], mut sides: [u8], mut scan: HemScan,
+) -> u32 {
+    let n = source.len()
+    let frame = scan.frame
+    let count = if scan.pass == 1 || scan.pass == 3 { faces.len() } else { n }
+    let start = scan.next
+    if points.len() != n || labels.len() != n || sides.len() != n || start > count ||
+        (start == count && count != 0) ||
+        !(frame.height >= 0.5 && frame.height <= 3.0) { return 0 }
+    let page = if scan.pass == 1 || scan.pass == 3 { 2048u64 } else { 4096u64 }
+    let end = std.num.min(start + page, count)
+    match scan.pass {
+        0 => {
+            for i in start..end {
+                let p = sub3(source[i], frame.origin)
+                points[i] = point3(p.x / frame.height, p.y / frame.height, p.z / frame.height)
+                sides[i] = 0
+            }
+        },
+        1 => {
+            if contour_panels(points, faces[start..end], -0.5, layer_flag(end == count), mut labels) != 1 {
+                return 0
+            }
+        },
+        2 => {
+            if hem_landmarks(points[start..end], labels[start..end], mut sides, mut scan.bands, mut scan.train) != 1 {
+                return 0
+            }
+        },
+        3 => {
+            let status = hem_crossings(points, labels, sides, faces[start..end], mut scan.depth)
+            if status == 0 { return 0 }
+            if status == 1 {
+                // A missing pelvis still permits left/right weight sharing.
+                if scan.support[2] == 0xffffffff { scan.train = 0 }
+                // Both the first duplicate and every contour union select
+                // the smaller root. Resolve backwards to reuse this byte.
+                let i = n
+                while i != 0 {
+                    i -= 1
+                    let root = labels[i]
+                    if root > i { return 0 }
+                    sides[i] = layer_flag(sides[root] == 3)
+                }
+                return 1
+            }
+        },
+        _ => { return 0 },
+    }
+    scan.next = end
+    if end == count {
+        if scan.pass == 3 || (scan.pass == 2 && faces.len() == 0) { return 2 }
+        scan.pass += 1
+        if scan.pass == 1 && faces.len() == 0 { scan.pass = 2 }
+        scan.next = 0
+    }
+    3
+}
+
+priv fn hem_load(train: u32, p: Position) -> f64 needs { DressMath } {
+    if train == 0 { return 0.0 }
+    let reach = if train == 1 { DressMath.hypot(p.x, p.z) } else { -p.z }
+    pattern_ramp(0.105, 0.175, reach) * pattern_ramp(0.50, 0.405, p.y)
+}
+
+priv fn hem_share(
+    row: [Influence], pairs: [HemPair], p: Position, center: bool, mut weights: Vec<Weight>,
+) -> bool {
+    let right = pattern_ramp(-HEM_HALF, HEM_HALF, p.x)
+    let mix = pattern_ramp(0.5, 0.42, p.y)
+    weights.clear()
+    for w in row {
+        if w.bone.to_u64() >= pairs.len() { return false }
+        let amount = w.weight.to_f64()
+        let pair = pairs[w.bone.to_u64()]
+        if center && pair.left != 0xffffffff {
+            if pair.left.to_u64() >= pairs.len() || pair.right.to_u64() >= pairs.len() { return false }
+            sparse_add(mut weights, pair.left, amount * mix * (1.0 - right))
+            sparse_add(mut weights, pair.right, amount * mix * right)
+            sparse_add(mut weights, w.bone, amount * (1.0 - mix))
+        } else {
+            sparse_add(mut weights, w.bone, amount)
+        }
+    }
+    true
+}
+
+// Offsets into the immutable input remain global. Each output batch starts
+// at zero. Keep the existing loss, then add only the newly discarded mass.
+@export("ad_hem_weights")
+pub fn hem_weights(
+    points: [Position], joined: [u8], train: u32, pairs: [HemPair], support: [u32],
+    offsets: [u32], skin: [Influence], limit: u64,
+    mut output: [Influence], mut ends: [u32], mut loss: [f64],
+) -> u32 {
+    if train > 2 || limit == 0 || limit > 64 || points.len() != joined.len() ||
+        offsets.len() != points.len() + 1 || ends.len() != points.len() || loss.len() != points.len() {
+        return 0
+    }
+    if train != 0 {
+        if support.len() != 3 { return 0 }
+        for bone in support { if bone.to_u64() >= pairs.len() { return 0 } }
+    }
+    let weights: Vec<Weight> = []
+    let written = 0u64
+    let capacity = output.len()
+    for i in 0..points.len() {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        let p = points[i]
+        if start > end || end > skin.len() || !finite3(p) || joined[i] > 1 || !loss[i].is_finite() {
+            return 0
+        }
+        let center = p.x.abs() < HEM_HALF && p.y < 0.5
+        let load = provide { DressMath } { hem_load(train, p) }
+        if joined[i] != 0 && (center || load > 0.0) {
+            if !hem_share(skin[start..end], pairs, p, center, mut weights) { return 0 }
+            if load > 0.0 {
+                for w in mut weights { w.value *= 1.0 - load }
+                let right = pattern_ramp(-0.16, 0.16, p.x)
+                sparse_add(mut weights, support[0], load * 0.45 * (1.0 - right))
+                sparse_add(mut weights, support[1], load * 0.45 * right)
+                sparse_add(mut weights, support[2], load * 0.55)
+            }
+            let (n, lost) = budget(mut weights, [], limit, false, mut output[written..capacity])
+            if n == 0 { return 0 }
+            written += n
+            loss[i] += (1.0 - loss[i]) * lost
+        } else {
+            if end - start > capacity - written { return 0 }
+            for j in start..end {
+                output[written] = skin[j]
+                written += 1
+            }
+        }
+        if written > 0xffffffff { return 0 }
+        ends[i] = written.to_u32()
+    }
+    1
+}

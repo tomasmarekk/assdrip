@@ -1,0 +1,180 @@
+namespace ad_core
+
+priv fn gltf_axis(m: [f64], j: u64) -> Position {
+    point3(m[j], m[j + 1], m[j + 2])
+}
+
+priv fn gltf_determinant(m: [f64]) -> f64 {
+    for x in m {
+        if !x.is_finite() { return 0.0 }
+    }
+    if m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0 { return 0.0 }
+    dot3(gltf_axis(m, 0), cross3(gltf_axis(m, 4), gltf_axis(m, 8)))
+}
+
+/// Compose the node transform in the same precision as pose evaluation.
+/// Both import preflight and triangulation must reject invalid scene nodes.
+priv fn gltf_world(parent: [f64], local: [f32], mut world: [f64]) -> u32 {
+    if parent.len() != 16 || local.len() != 16 || world.len() != 16 { return 0 }
+    for i in 0..16u64 { world[i] = local[i].to_f64() }
+    let product = multiply_pose(parent, world)
+    if !(gltf_determinant(product).abs() > 1e-18) { return 0 }
+    for i in 0..16u64 { world[i] = product[i] }
+    1
+}
+
+priv struct GltfBasis {
+    priv x: Position
+    priv y: Position
+    priv z: Position
+}
+
+priv fn direction(basis: GltfBasis, data: [f32], i: u64) -> Position {
+    let a = scale3(basis.x, data[i].to_f64())
+    let b = scale3(basis.y, data[i + 1].to_f64())
+    let c = scale3(basis.z, data[i + 2].to_f64())
+    add3(add3(a, b), c)
+}
+
+priv fn gltf_normal(basis: GltfBasis, mut data: [f32], i: u64) -> Position {
+    let n = direction(basis, data, i)
+    let x = n.x.to_f32()
+    let y = n.y.to_f32()
+    let z = n.z.to_f32()
+    let len = (x * x + y * y + z * z).sqrt()
+    if len.is_finite() && len > 0.0 {
+        let scale = 1.0f32 / len
+        data[i] = x * scale
+        data[i + 1] = y * scale
+        data[i + 2] = z * scale
+    } else {
+        for j in i..i + 3 { data[j] = 0.0 }
+    }
+    point3(data[i].to_f64(), data[i + 1].to_f64(), data[i + 2].to_f64())
+}
+
+priv fn gltf_tangent(basis: GltfBasis, n: Position, mut data: [f32], i: u64, mirror: bool) {
+    let v = direction(basis, data, i)
+    // Project in f64 after the original f32 direction rounding. The double
+    // cross keeps nearly parallel tangents orthogonal to the vertex normal.
+    let d = point3(v.x.to_f32().to_f64(), v.y.to_f32().to_f64(), v.z.to_f32().to_f64())
+    let t = cross3(cross3(n, d), n)
+    let len = dot3(t, t).sqrt()
+    if len.is_finite() && len > 0.0 {
+        let u = scale3(t, 1.0 / len)
+        data[i] = u.x.to_f32()
+        data[i + 1] = u.y.to_f32()
+        data[i + 2] = u.z.to_f32()
+    } else {
+        for j in i..i + 3 { data[j] = 0.0 }
+    }
+    if mirror { data[i + 3] = -data[i + 3] }
+}
+
+/// Transform each vertex once, including split normals and tangent signs.
+/// Position output is in metres. A reflected node reverses the winding.
+priv fn gltf_transform(
+    world: [f64], local: [f32], mut normals: [f32], mut tangents: [f32], mut out: [Position],
+) -> u32 {
+    let n = out.len()
+    if world.len() != 16 || n > 2000000 || local.len() != n * 3 ||
+        (normals.len() != 0 && normals.len() != n * 3) ||
+        (tangents.len() != 0 && tangents.len() != n * 4) {
+        return 0
+    }
+    let det = gltf_determinant(world)
+    if !(det.abs() > 1e-18) { return 0 }
+    let x = gltf_axis(world, 0)
+    let y = gltf_axis(world, 4)
+    let z = gltf_axis(world, 8)
+    let translation = gltf_axis(world, 12)
+    let linear = GltfBasis { x, y, z }
+    let reciprocal = 1.0 / det
+    let inverse_transpose = GltfBasis {
+        x: scale3(cross3(y, z), reciprocal),
+        y: scale3(cross3(z, x), reciprocal),
+        z: scale3(cross3(x, y), reciprocal),
+    }
+    for i in 0..n {
+        out[i] = add3(direction(linear, local, i * 3), translation)
+        let normal = if normals.len() == 0 { point3(0.0, 0.0, 0.0) } else {
+            gltf_normal(inverse_transpose, mut normals, i * 3)
+        }
+        if tangents.len() != 0 {
+            gltf_tangent(linear, normal, mut tangents, i * 4, det < 0.0)
+        }
+    }
+    if det < 0.0 { 2 } else { 1 }
+}
+
+priv fn gltf_coord(data: [f32], index: u64, mut uv: [f32], at: u64) {
+    if data.len() > 0 {
+        uv[at] = data[2 * index]
+        uv[at + 1] = data[2 * index + 1]
+    }
+}
+
+/// Emit an indexed primitive directly into the reserved tail of the private
+/// draft. Preserve primitive-local corner IDs even for mirrored instances.
+/// Normalize in cache-sized batches before rebasing to global vertex IDs.
+@export("ad_gltf_primitive")
+pub fn gltf_primitive(
+    world: [f64], local: [f32], mut normals: [f32], mut tangents: [f32],
+    uv0: [f32], uv1: [f32], uv2: [f32], uv3: [f32], indices: [u32],
+    first: u32, slot: u32, mut points: [Position], mut faces: [Triangle],
+    mut corners: [SizeCorner], mut source: [Provenance],
+) -> u32 {
+    let n = points.len()
+    let count = faces.len()
+    if n == 0 || n > 2_000_000 || first.to_u64() + n > 2_000_000 || count > 2_000_000 ||
+        source.len() != count || corners.len() != 3 * count || indices.len() != 3 * count ||
+        slot >= 32 { return 0 }
+    for size in [uv0.len(), uv1.len(), uv2.len(), uv3.len()] {
+        if size != 0 && size != 2 * n { return 0 }
+    }
+    let order = gltf_transform(world, local, mut normals, mut tangents, mut points)
+    if order == 0 { return 0xFFFFFFFFu32 }
+    let start = 0u64
+    while start < count {
+        let end = if count - start > 4096 { start + 4096 } else { count }
+        for i in start..end {
+            let ids = [0u32; 3]
+            let original = [0u32; 3]
+            for j in 0..3u64 {
+                let k = 3 * i + if order == 2 && j > 0 { 3 - j } else { j }
+                let id = indices[k]
+                let v = id.to_u64()
+                if v >= n { return 0 }
+                ids[j] = id
+                original[j] = k.to_u32()
+                let c = SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }
+                c.frame[6] = 1.0
+                if normals.len() != 0 {
+                    for a in 0..3u64 { c.frame[a] = normals[3 * v + a] }
+                }
+                if tangents.len() != 0 {
+                    for a in 0..4u64 { c.frame[3 + a] = tangents[4 * v + a] }
+                }
+                gltf_coord(uv0, v, mut c.uv, 0)
+                gltf_coord(uv1, v, mut c.uv, 2)
+                gltf_coord(uv2, v, mut c.uv, 4)
+                gltf_coord(uv3, v, mut c.uv, 6)
+                corners[3 * i + j] = c
+            }
+            faces[i] = Triangle { a: ids[0], b: ids[1], c: ids[2], slot }
+            source[i] = Provenance { polygon: i.to_u32(), corners: original }
+        }
+        let status = basis_triangles(points, faces[start..end], mut corners[3 * start..3 * end], 0)
+        if status == 0 { return 0 }
+        if status != 1 { return (start + status).to_u32() }
+        if first != 0 {
+            for i in start..end {
+                faces[i].a += first
+                faces[i].b += first
+                faces[i].c += first
+            }
+        }
+        start = end
+    }
+    1
+}

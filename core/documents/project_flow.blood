@@ -1,0 +1,191 @@
+namespace ad_core
+
+// A completed read, a pending confirmation and an export are distinct.
+// For example, an export holds the close request but does not stop recovery.
+@repr(C) @derive(Copy)
+pub struct ProjectFrame {
+    pub editing: u8
+    pub profile: u8
+    pub poll: u8
+    // A query observes all writers. During a poll the document writer
+    // reports separately via ProjectTick, leaving only other writers here.
+    pub saving: u8
+    pub loading: u8
+    pub staged: u8
+    pub exporting: u8
+    pub preview: u8
+    pub capturing: u8
+    pub incoming: u8
+    pub imported: u8
+    pub garment: u8
+    pub synthetic: u8
+    pub same: u8
+}
+
+priv const INSTALL_SCENE: u32 = 1
+priv const REVIEW_SCENE: u32 = 2
+priv const KEEP_SCENE: u32 = 3
+priv const ATTACH_GARMENT: u32 = 4
+priv const SEPARATE_FIT: u32 = 5
+priv const SAVE_BEFORE_FIT: u32 = 6
+priv const WAIT_BEFORE_FIT: u32 = 7
+
+priv fn scene_transition(frame: ProjectFrame, dirty: bool) -> u32 {
+    if frame.incoming == 0 { return INSTALL_SCENE }
+    if frame.imported != 0 { return REVIEW_SCENE }
+    if frame.garment != 0 || frame.synthetic != 0 {
+        return if dirty { REVIEW_SCENE } else { INSTALL_SCENE }
+    }
+    if frame.editing == 0 { return INSTALL_SCENE }
+    if frame.profile == 0 { return ATTACH_GARMENT }
+    if frame.same != 0 && frame.staged == 0 { return KEEP_SCENE }
+    if frame.saving != 0 { return WAIT_BEFORE_FIT }
+    if dirty { return SAVE_BEFORE_FIT }
+    SEPARATE_FIT
+}
+
+priv fn recovery_blocked(frame: ProjectFrame) -> u8 {
+    frame.loading | frame.staged | frame.preview | frame.capturing
+}
+
+/// Plan the editor actions from one observation. The low nibble selects
+/// the scene transition. Bits 4 and 5 permit open and save. Bit 6 blocks
+/// timed recovery. Bits 7 and 8 request a save prompt or a wait on close.
+/// Bit 9 holds a loaded or staged scene while its predecessor owns a writer.
+priv fn project_frame(frame: ProjectFrame, dirty: bool) -> u32 {
+    if (frame.editing | frame.profile | frame.poll | frame.saving | frame.loading |
+        frame.staged | frame.exporting | frame.preview | frame.capturing |
+        frame.incoming | frame.imported | frame.garment | frame.synthetic | frame.same) > 1 {
+        return 0
+    }
+    if frame.imported > frame.garment || frame.same > frame.profile ||
+        (frame.garment | frame.synthetic | frame.same) > frame.incoming { return 0 }
+    let plan = scene_transition(frame, dirty)
+    let reading = frame.loading != 0 || frame.staged != 0
+    if !reading && frame.saving == 0 {
+        plan |= 16
+        if frame.editing != 0 { plan |= 32 }
+    }
+    if reading && frame.saving != 0 { plan |= 512 }
+    if recovery_blocked(frame) != 0 { plan |= 64 }
+    if frame.saving != 0 || frame.exporting != 0 { plan |= 256 }
+    else if dirty { plan |= 128 }
+    plan
+}
+
+// The editor may ask for a frame without a writer observation. A writer
+// completion and its lease disposition must come from the same observation.
+@repr(C) @derive(Copy)
+pub struct ProjectTick {
+    pub revision: u64
+    pub now: u64
+    pub completed: u64
+    pub writer: u8
+    pub primary: u8
+    pub backup: u8
+    pub copy: u8
+    pub recovery: u8
+}
+
+priv const PROJECT_CHOOSE: u32 = 1
+priv const PROJECT_PRIMARY: u32 = 2
+priv const PROJECT_BACKUP: u32 = 3
+priv const PROJECT_NEW_BACKUP: u32 = 4
+priv const PROJECT_RECOVER_PRIMARY: u32 = 5
+
+priv fn write_target(primary: bool, backup: bool, copy: bool, recovery: bool) -> u32 {
+    // A primary lease authorizes two different files. A recovery in that
+    // folder must never publish over the manually saved document.
+    if !copy && primary { if recovery { PROJECT_RECOVER_PRIMARY } else { PROJECT_PRIMARY } }
+    else if !recovery { PROJECT_CHOOSE }
+    else if !copy && backup { PROJECT_BACKUP }
+    else { PROJECT_NEW_BACKUP }
+}
+
+// Writer 0 is idle, 1 running, 2 successful, 3 failed. Recovery is the
+// requested destination on a manual query, or the completed writer's kind
+// on a clock observation. Compute any new automatic target after adopting
+// the receipt. Bits 10..11 are the schedule, 12..13 identify the lease
+// to adopt, 14..16 the write target. On a tick bit 9 wakes a held import.
+// The low three bits select a transition and bit 3 reports unsaved work.
+// A query inspects the last receipt without advancing recovery deadlines.
+priv fn project_update(
+    frame: ProjectFrame, tick: ProjectTick, mut state: [Autosave],
+) -> u32 {
+    if state.len() > 1 || tick.writer > 3 ||
+        (tick.primary | tick.backup | tick.recovery | tick.copy) > 1 { return 0 }
+    let primary = tick.primary != 0
+    let backup = tick.backup != 0
+    let recovery = tick.recovery != 0
+    if state.len() == 0 && (frame.editing != 0 || frame.poll != 0) { return 0 }
+    if frame.poll == 0 {
+        if tick.writer != 0 { return 0 }
+        let dirty = false
+        if state.len() != 0 {
+            if (state[0].has_saved | state[0].has_recovered | state[0].has_failed) > 1 { return 0 }
+            dirty = !saved_revision(state[0], tick.revision)
+        }
+        let plan = project_frame(frame, dirty)
+        if plan == 0 { return 0 }
+        if dirty { plan |= 8 }
+        return plan | (write_target(primary, backup, tick.copy != 0, recovery) << 14)
+    }
+
+    // Settle the writer before deciding whether to save, open or close.
+    // Publish the receipt only once the entire frame has been validated.
+    let next = state[0]
+    let event = if tick.writer == 2 { if recovery { 3u8 } else { 2u8 } }
+        else if tick.writer == 3 { if recovery { 4u8 } else { 0u8 } }
+        else { tick.writer }
+    let schedule = recovery_tick(mut next, tick.revision, tick.now, event, tick.completed, recovery_blocked(frame))
+    if schedule == 0 { return 0 }
+    let observed = frame
+    if tick.writer == 1 || schedule == 3 { observed.saving |= 1 }
+    let dirty = !saved_revision(next, tick.revision)
+    let plan = project_frame(observed, dirty)
+    if plan == 0 { return 0 }
+    if dirty { plan |= 8 }
+
+    // On a tick wake a waiting reader once, even if the write failed.
+    plan &= ~512u32
+    if tick.writer >= 2 && (frame.loading != 0 || frame.staged != 0) { plan |= 512 }
+    let lease = if event == 2 { 1u32 }
+        else if event == 3 && !primary { 2u32 }
+        else { 0u32 }
+    // Keep the destination of the writer being settled. A newly scheduled
+    // recovery takes precedence. A reader woken to confirm a switch needs
+    // the manual Save destination instead of the completed backup.
+    let automatic = schedule == 3 || (recovery && plan & 512 == 0)
+    let target = write_target(primary || lease == 1, backup || lease == 2, tick.copy != 0, automatic)
+    state[0] = next
+    plan | (schedule << 10) | (lease << 12) | (target << 14)
+}
+
+// A loaded scene can only propose a switch. Once staged, the action is
+// the result of confirming that very review. The high word is the next
+// revision for a first attachment. Zero there rejects an exhausted revision
+// before touching either scene, even if a gesture is still pending.
+@export("ad_project_frame")
+pub fn project_arrival(
+    frame: ProjectFrame, tick: ProjectTick, mut state: [Autosave],
+) -> u64 {
+    let plan = project_update(frame, tick, mut state)
+    if plan == 0 { return 0 }
+    // Only a scheduled recovery can grant a recovery write to the host.
+    // On any other clock tick the UI may use this field for Save on close.
+    // Preserve the writer's lease and receipt, never its recovery filename.
+    if frame.poll != 0 && (plan >> 10) & 3 != 3 && tick.recovery != 0 {
+        let manual = write_target(tick.primary != 0, false, tick.copy != 0, false)
+        plan = (plan & 0x3fff) | (manual << 14)
+    }
+    let action = plan & 7
+    if frame.staged == 0 {
+        if action >= SEPARATE_FIT { plan = (plan & ~7u32) | REVIEW_SCENE }
+        else if action == ATTACH_GARMENT && tick.revision < 2147483647 {
+            return ((tick.revision + 1) << 32) | plan.to_u64()
+        }
+    } else if action == REVIEW_SCENE || action == ATTACH_GARMENT {
+        plan = (plan & ~7u32) | INSTALL_SCENE
+    }
+    plan.to_u64()
+}

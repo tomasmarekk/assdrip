@@ -1,0 +1,100 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct BrushContact {
+    pub face: u64
+    pub point: Position
+    pub normal: Position
+    pub depth: f64
+}
+
+priv fn brush_contains(t: [Position; 3], n: Position, p: Position) -> bool {
+    let bound = -1e-10 * dot3(n, n)
+    for k in 0..3u64 {
+        let edge = sub3(t[(k + 1) % 3], t[k])
+        if !(dot3(cross3(edge, sub3(p, t[k])), n) >= bound) { return false }
+    }
+    true
+}
+
+@inline(always)
+priv fn brush_intersection(
+    t: [Position; 3], i: u64, origin: Position, dir: Position, best: f64,
+) -> Option<BrushContact> {
+    let n = face_cross(t[0], t[1], t[2])
+    let signed = dot3(n, dir)
+    if signed.abs() <= 1e-14 { return .None }
+    let depth = dot3(n, sub3(t[0], origin)) / signed
+    if !(depth >= 0.0 && depth < best) { return .None }
+    let point = add3(origin, scale3(dir, depth))
+    if !brush_contains(t, n, point) { return .None }
+    // The signed area check excludes zero. Preserve the reference
+    // ray's zero normal when a finite cross product squares to infinity.
+    let normal = scale3(n, 1.0 / dot3(n, n).sqrt())
+    .Some(BrushContact { face: i, point, normal, depth })
+}
+
+priv fn brush_reflected(
+    points: [Position], faces: [Triangle], tolerance: f64, mut hit: BrushContact,
+) -> u32 {
+    let target = point3(-hit.point.x, hit.point.y, hit.point.z)
+    let facing = point3(-hit.normal.x, hit.normal.y, hit.normal.z)
+    let best = tolerance * tolerance
+    let found = 1u32
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return 0 }
+        let .Some(n) = unit3(face_cross(t[0], t[1], t[2])) else { continue }
+        if dot3(n, facing) < 0.4 { continue }
+        let w = closest_bary(t, target)
+        let q = add3(add3(scale3(t[0], w.x), scale3(t[1], w.y)), scale3(t[2], w.z))
+        let d = brush_squared(q, target)
+        if d < best {
+            best = d
+            hit.face = i
+            hit.point = q
+            hit.normal = n
+            found = 2
+        }
+    }
+    found
+}
+
+/// The first slot supplies the ray or contact. For a filtered query (0)
+/// emit candidates in face order up to the capacity of the caller's batch.
+/// Only the host knows which of these occlude later hits. Nearest (1) and
+/// reflection (2) return at most one. Zero signals a rejected request,
+/// otherwise the result is one plus the number of initialized contacts.
+/// For a nearest query a single optional slot receives the winning face's
+/// clamped barycentric coordinates, in its original winding order.
+priv fn brush_contact(
+    points: [Position], faces: [Triangle], mode: u32, limit: f64, plane: [f32; 4], mut hits: [BrushContact],
+    mut bary: [Position],
+) -> u32 {
+    if hits.len() == 0 || hits.len() > 64 || mode > 2 { return 0 }
+    if bary.len() != 0 && (bary.len() != 1 || mode != 1) { return 0 }
+    let origin = hits[0].point
+    let dir = hits[0].normal
+    if !finite3(origin) || !finite3(dir) { return 0 }
+    if mode == 2 { return brush_reflected(points, faces, limit, mut hits[0]) }
+    let found = 1u32
+    let best = limit
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(points, faces, i) else { return 0 }
+        let .Some(contact) = brush_intersection(t, i, origin, dir, best) else { continue }
+        if !in_section(contact.point, plane) { continue }
+        if mode == 0 {
+            hits[found.to_u64() - 1] = contact
+            found += 1
+            if found.to_u64() > hits.len() { break }
+        } else {
+            hits[0] = contact
+            best = contact.depth
+            found = 2
+        }
+    }
+    if found == 2 && bary.len() == 1 {
+        let .Some(t) = load_triangle(points, faces, hits[0].face) else { return 0 }
+        bary[0] = closest_bary(t, hits[0].point)
+    }
+    found
+}

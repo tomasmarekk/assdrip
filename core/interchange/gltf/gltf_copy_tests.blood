@@ -1,0 +1,209 @@
+namespace ad_core
+
+test "gltf copy fan and strip preserve original winding and close only the fan" {
+    let ids: [u32; 9] = [0, 0, 0, 0, 4, 3, 2, 1, 0]
+    let out = ids
+    assert gltf_expand(5, 5, false, mut out) == 1
+    assert out[..].eq([4, 3, 2, 2, 3, 1, 2, 1, 0])
+    out = ids
+    assert gltf_expand(6, 5, false, mut out) == 1
+    assert out[..].eq([4, 3, 2, 4, 2, 1, 4, 1, 0])
+    assert gltf_expand(4, 5, false, mut out) == 13
+    assert gltf_expand(5, 2, false, mut out) == 13
+    assert gltf_expand(6, 5, false, mut out[..6]) == 13
+    assert gltf_expand(5, 2000003, false, mut out) == 13
+}
+
+test "gltf copy deduplicates cyclic permutations only and keeps first corners" {
+    let ids: [u32; 21] = [2, 0, 1, 1, 2, 0, 0, 1, 2, 0, 2, 1, 1, 2, 3, 1, 1, 0, 0, 1, 1]
+    assert gltf_unique(mut ids) == 13
+    assert ids[..12].eq([2, 0, 1, 0, 2, 1, 1, 2, 3, 1, 1, 0])
+    assert gltf_unique(mut ids[..0]) == 1
+    assert gltf_unique(mut ids[..2]) == 0
+}
+
+test "gltf copy rejects bad area ranges and filters only below the world threshold" {
+    let world: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let points: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1e-16, 0.0]
+    let ids: [u32; 9] = [0, 0, 1, 0, 1, 3, 0, 1, 2]
+    let mask: [u8; 3] = [99, 99, 99]
+    let stats = GltfSurface { area: 2.5, valid: 0, zero: 0, tiny: 0 }
+    assert gltf_surface(world, points, ids, mut stats, mut mask) == 1
+    assert stats.area == 3.5 && stats.zero == 1 && stats.tiny == 1 && stats.valid == 1
+    assert mask[..].eq([1, 1, 0])
+    world[5] = 1000.0
+    assert gltf_surface(world, points, ids, mut stats, mut mask) == 1
+    assert stats.zero == 2 && stats.tiny == 1 && stats.valid == 2
+    assert mask[..].eq([1, 0, 0])
+    assert gltf_surface(world, points, ids, mut stats, mut mask[..2]) == 0
+    let repeated: [u32; 12] = [0, 1, 2, 1, 2, 0, 2, 1, 0, 0, 0, 1]
+    let kept: u64 = 88
+    assert gltf_prepare([], [], [], 1, 1, mut repeated, mut kept) == 2
+    assert gltf_prepare([], [], [1,1,1,1], 1, 1, mut repeated, mut kept) == 3
+    assert gltf_prepare(world, points, [0,1,1,0], 0, 1, mut repeated, mut kept) == 0
+    assert gltf_prepare(world, points, [], 0, 2, mut repeated, mut kept) == 0
+    assert kept == 88
+    let original = repeated
+    assert gltf_prepare(world, points, [], 0, 0, mut original, mut kept) == 1 && kept == 9
+    assert gltf_prepare(world, points, [], 0, 1, mut repeated, mut kept) == 1 && kept == 6
+    assert repeated[..kept].eq([0, 1, 2, 2, 1, 0])
+    assert gltf_prepare(world, points, [1,0], 1, 0, mut repeated[..kept], mut kept) == 1 && kept == 3
+    assert repeated[..kept].eq([2, 1, 0])
+    let cut = ids
+    assert gltf_compact(world, points, [0, 1, 0], mut cut) == 4
+    assert cut[..3].eq([0, 1, 2])
+    assert gltf_compact(world, points, [0, 1], mut cut) == 0
+    assert gltf_compact(world, points, [0, 2, 1], mut cut) == 0
+    assert gltf_compact(world, points, [], mut ids) == 7
+    assert ids[..6].eq([0, 1, 3, 0, 1, 2])
+    ids[2] = 4
+    assert gltf_surface(world, points, ids, mut stats, mut mask) == 0
+    assert gltf_compact(world, points, [], mut ids) == 0
+    assert gltf_compact(world, points, [1, 0, 0], mut ids) == 0
+}
+
+test "gltf instance pages preserve threshold masks, largest panel and sequential area" {
+    let identity: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let worlds = [0.0f64; 48]
+    for i in 0..worlds.len() { worlds[i] = identity[i % 16] }
+    worlds[16 + 5] = 1000.0
+    worlds[32 + 12] = 1e30
+    let points: [f32; 12] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1e-16, 0.0]
+    let ids: [u32; 9] = [0, 0, 1, 0, 1, 3, 0, 1, 2]
+    let mask = [99u8; 9]
+    let stats = GltfSurface { area: 0.25, valid: 0, zero: 0, tiny: 0 }
+    let split = stats
+    assert gltf_surface(worlds, points, ids, mut stats, mut mask) == 1
+    assert stats.valid == 2 && stats.zero == 5 && stats.tiny == 1
+    assert mask[..].eq([1, 1, 0, 1, 0, 0, 1, 1, 1])
+    assert gltf_surface(worlds[..16], points, ids, mut split, mut mask[..0]) == 1
+    assert gltf_surface(worlds[16..], points, ids, mut split, mut mask[..0]) == 1
+    assert split.area == stats.area && split.valid == stats.valid
+    assert split.zero == stats.zero && split.tiny == stats.tiny
+    assert gltf_surface([], points, ids, mut stats, mut mask[..0]) == 0
+    assert gltf_surface(worlds[..47], points, ids, mut stats, mut mask[..0]) == 0
+    assert gltf_surface(worlds, points, ids, mut stats, mut mask[..8]) == 0
+    stats.zero = 0xffffffffffffffff
+    assert gltf_surface(worlds, points, ids, mut stats, mut mask) == 0
+}
+
+test "gltf copy distributes the global budget among instances before simplifying" {
+    let parts = [
+        GltfPart { indices: 1350000, area: 0.01, instances: 2 },
+        GltfPart { indices: 120000, area: 1.0, instances: 1 },
+        GltfPart { indices: 450, area: 0.004, instances: 1 },
+    ]
+    assert gltf_panels(mut parts, 150000, []) == 1
+    assert parts[0].goal == 54925 && parts[1].goal == 40000 && parts[2].goal == 150
+    assert gltf_panels(mut parts, 1000000, []) == 1
+    assert parts[0].goal == 450000 && parts[1].goal == 40000 && parts[2].goal == 150
+    let expanded = [parts[0], GltfPart { indices: 0, area: 0.0, instances: 8000 }, parts[1], parts[2]]
+    assert gltf_panels(mut expanded, 150000, []) == 1
+    assert expanded[0].goal == 54925 && expanded[1].goal == 0 && expanded[2].goal == 40000 && expanded[3].goal == 150
+    parts[0].instances = 0
+    assert gltf_panels(mut parts, 150000, []) == 0
+}
+
+test "opening targets cover exactly the source and reject shared or truncated panels" {
+    let source = GltfPart { area: 0.0, instances: 1, indices: 6 }
+    let parts = [source; 3]
+    let mask = [0u8,0,1,1,0,1]
+    assert gltf_panels(mut parts, 0, mask) == 1
+    assert parts[0].goal == 2 && parts[0].first == 0 && parts[0].indices == 6
+    assert parts[1].goal == 0 && parts[1].first == 0 && parts[1].indices == 6
+    assert parts[2].goal == 1 && parts[2].first == 5 && parts[2].indices == 6
+    assert gltf_panels(mut parts, 50, mask) == 0
+    assert gltf_panels(mut parts, 0, mask[..5]) == 2
+    assert gltf_panels(mut parts[..2], 0, mask) == 3
+    assert gltf_panels(mut parts, 0, [0,0,1,1,0,2]) == 0
+    parts[2].indices = 5
+    assert gltf_panels(mut parts, 0, mask) == 2
+    parts[2].indices = 6
+    parts[1].instances = 2
+    assert gltf_panels(mut parts, 0, mask) == 2
+}
+
+test "gltf copy scans anchor candidates only at the dense panel threshold" {
+    let points: [f32; 3] = [0.0, 0.0, 0.0]
+    let out: [u8; 1] = [0]
+    let source = Vec.filled<u32>(90000, 0)
+    source[0] = 1
+    assert gltf_anchors(points, source[..89997], [], 1, mut out) == 1
+    assert gltf_anchors(points, source, [], 1, mut out) == 0
+    assert gltf_anchors(points, source, source, 1, mut out) == 1
+}
+
+test "gltf copy anchors the first sample in each cell after a stretched reduction" {
+    let points: [f32; 9] = [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.001, 0.0, 0.0]
+    let out: [u8; 3] = [0, 0, 0]
+    let source = Vec.filled<u32>(30, 0)
+    let reduced = Vec.filled<u32>(24, 0)
+    for i in 0..3u64 {
+        source[i] = 1
+        source[i + 3] = 2
+    }
+    for i in 0..8u64 { reduced[3 * i + 1] = 1 }
+    assert panel_locks(points, source, reduced, 1, mut out) == 2
+    assert out[..].eq([0, 1, 1])
+    assert panel_locks(points, source, reduced[..21], 1, mut out) == 1
+    source[5] = 1
+    assert panel_locks(points, source, reduced, 1, mut out) == 1
+    source[5] = 3
+    assert panel_locks(points, source, reduced, 1, mut out) == 0
+}
+
+test "working panel masks precede geometry and only the retained source can request simplification" {
+    let identity: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+    let points = [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+    let source = [0u32, 1, 2, 1, 2, 0, 0, 2, 1]
+    let anchors: [u8; 0] = []
+    let panel = GltfPanel { goal: 1, used: 0, anchors: 0, masked: 1, lock: 1, attempt: 0 }
+    assert gltf_panel([], [], [], [], mut source, mut anchors, mut panel) == 2
+    assert gltf_panel([], [], [1,1,1], [], mut source, mut anchors, mut panel) == 3
+    assert gltf_panel(identity, points, [0,0,0], [], mut source, mut anchors, mut panel) == 1
+    assert panel.used == 6 && panel.attempt == 0
+    panel.goal = 0xffffffffffffffff
+    panel.masked = 0
+    assert gltf_panel(identity, points, [], [], mut source, mut anchors, mut panel) == 1
+    assert panel.used == 9 && panel.attempt == 0
+}
+
+test "working panel preserves the 32 triangle floor and rechecks the reduced mesh" {
+    let identity: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+    ]
+    let points = [0.0f32; 105]
+    points[3] = 1.0
+    let ids = [0u32; 99]
+    for i in 0..33 {
+        points[(i + 2) * 3 + 1] = 1.0
+        ids[3 * i + 1] = 1
+        ids[3 * i + 2] = (i + 2).to_u32()
+    }
+    let anchors: [u8; 0] = []
+    let panel = GltfPanel { goal: 0, used: 0, anchors: 0, masked: 0, lock: 1, attempt: 0 }
+    assert gltf_panel(identity, points, [], [], mut ids[..96], mut anchors, mut panel) == 1
+    assert panel.used == 96
+    assert gltf_panel(identity, points, [], [], mut ids, mut anchors, mut panel) == 4
+    assert panel.goal == 96 && panel.used == 99 && panel.attempt == 1 && panel.anchors == 0
+    let result = [0u32, 1, 0, 0, 1, 2]
+    assert gltf_panel(identity, points, [], ids, mut result[..3], mut anchors, mut panel) == 7
+    assert gltf_panel(identity, points, [], ids, mut result[..4], mut anchors, mut panel) == 0
+    assert gltf_panel(identity, points, [], ids[..96], mut result, mut anchors, mut panel) == 0
+    assert gltf_panel(identity, points, [], ids, mut result, mut anchors, mut panel) == 1
+    assert panel.used == 3 && result[..3].eq([0,1,2])
+}

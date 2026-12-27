@@ -1,0 +1,293 @@
+namespace ad_core
+
+test "sleeve labels retain strict f32 threshold, absolute offsets and cumulative bounds" {
+    let a = point3(-0.2, 0.1, 0.4)
+    let b = point3(0.7, 0.5, 0.2)
+    let bounds = [point3(0.0, 0.0, 0.0), point3(0.0, 0.9, 0.2)]
+    let labels = [5u8; 2]
+    let skin = [
+        Influence { bone: 1, weight: 1.0 }, Influence { bone: 1, weight: 0.48 },
+        Influence { bone: 0, weight: 0.52 }, Influence { bone: 1, weight: 0.481 },
+    ]
+    assert sleeve_region([a,b], [1,3,4], skin, [0,1], mut bounds, mut labels) == 1
+    assert labels[0] == 0 && labels[1] == 1
+    assert bounds[0] == point3(-0.2, 0.0, 0.0) && bounds[1] == point3(0.7, 0.9, 0.4)
+    assert sleeve_region([a,b], [1,3,5], skin, [0,1], mut bounds, mut labels) == 0
+    assert sleeve_region([a,b], [1,3,4], skin, [0], mut bounds, mut labels) == 0
+}
+
+test "sleeve grids require both shoulders and gate loose passes on the correct elbow" {
+    let origin = point3(0.0, 0.0, 0.0)
+    let bounds = [point3(-0.3, 0.0, 0.0), point3(0.3, 1.0, 0.04)]
+    let a = point3(-0.17, 0.72, 0.02)
+    let b = point3(0.17, 0.72, 0.02)
+    let joints = [point3(-0.1, 0.825, 0.02), point3(0.1, 0.825, 0.02), origin, a, b]
+    let out = [test_sleeve_grid(), test_sleeve_grid(), test_sleeve_grid()]
+    assert sleeve_grid(bounds, joints, 31, 0.024, [a,b], mut out) == 7
+    assert sleeve_grid(bounds, joints, 31, 0.023, [a,b], mut out) == 1
+    assert out[0].origin == origin && out[0].span == 0.2 && out[0].has_neck == 1
+    assert out[0].cell == 0.019 && out[1].cell == 0.0385 && out[2].cell == 0.024
+    assert sleeve_grid(bounds, joints, 31, 0.024, [b,origin], mut out) == 13
+    assert sleeve_grid(bounds, joints, 11, 0.024, [a,b], mut out) == 3 && out[0].has_neck == 0
+    assert sleeve_grid(bounds, joints, 30, 0.024, [a,b], mut out) == 1 && out[0].span == 0.0
+    assert sleeve_grid(bounds, joints, 31, 0.024, [a,b], mut out[0..2]) == 0
+}
+
+test "sleeve grid samples both sides of each axis in order and leaves close points in place" {
+    let g = test_sleeve_grid()
+    let o = g.origin
+    let d = 0.8 * g.cell
+    let queries = [o; 6]
+    assert sleeve_probes(g, o, mut queries)
+    assert queries[0].x == -d && queries[1].x == d
+    assert queries[2].y == -d && queries[3].y == d
+    assert queries[4].z == -d && queries[5].z == d
+    assert !sleeve_probes(g, o, mut queries[0..5])
+    assert !sleeve_probes(g, o, mut queries[0..2])
+    let plans = [empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan()]
+    for p in mut plans {
+        p.amount = 0.8
+        p.across = 0.5
+    }
+    assert sleeve_loose(1.0, [-1.0, 0.0012, 0.02], mut plans) == 1
+    assert plans[0].amount == 0.0 && plans[1].amount == 0.0 && plans[2].amount == 0.4
+    assert sleeve_loose(1.0, [], mut plans) == 0
+}
+
+test "sleeve blend applies the field before arm and rib weights and reports short output" {
+    let p = point3(0.0, 0.0, 0.0)
+    let plans = [empty_sleeve_plan()]
+    let axis = point3(0.0, 1.0, 0.0)
+    plans[0].x = axis
+    plans[0].y = axis
+    plans[0].z = axis
+    plans[0].amount = 0.5
+    let contacts = [SleeveContact { arm: 0.02, ribs: 0.01, amount: 0.5, share: 0.75 }]
+    let ids = [0u64; 27]
+    let cache = [
+        Weight { bone: 1, value: 1.0 }, Weight { bone: 2, value: 1.0 }, Weight { bone: 3, value: 1.0 },
+    ]
+    let src = [Weight { bone: 0, value: 1.0 }]
+    let end = [0u64]
+    let result = [Weight { bone: 0, value: 0.0 }; 4]
+    assert sleeve_mix(0.02, 0.05, 1, [p], plans, contacts, ids, [p], [1,2,3], cache,
+        [BoundaryRow { start: 0, end: 1 }], src, mut end, mut result[0..2]) == 2 && end[0] == 4
+    assert sleeve_mix(0.02, 0.05, 1, [p], plans, contacts, ids, [p], [1,2,3], cache,
+        [BoundaryRow { start: 0, end: 1 }], src, mut end, mut result) == 1
+    assert result[0].value == 0.25 && result[1].value == 0.25
+    assert result[2].value == 0.375 && result[3].value == 0.125
+    assert sleeve_mix(0.02, 0.05, 1, [p], plans, contacts, ids, [p], [1,2], cache,
+        [BoundaryRow { start: 0, end: 1 }], src, mut end, mut result) == 0
+    ids[13] = 1
+    assert sleeve_mix(0.02, 0.05, 1, [p], plans, contacts, ids, [p], [1,2,3], cache,
+        [BoundaryRow { start: 0, end: 1 }], src, mut end, mut result) == 0
+}
+
+test "sleeve mix retries a sparse page with an inactive tail and rejects bad active spans" {
+    let p = point3(0.0, 0.0, 0.0)
+    let plans = [empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan()]
+    plans[1].mask = 1.0
+    let spans = [BoundaryRow { start: 0, end: 0 }; 3]
+    spans[1] = BoundaryRow { start: 1, end: 3 }
+    let source = [Weight { bone: 1, value: 0.0 }, Weight { bone: 2, value: 0.25 }, Weight { bone: 4, value: 0.75 }]
+    let out = [source[0]; 2]
+    let ends = [0u64; 3]
+    assert sleeve_mix(0.02, 0.05, 1, [p;3], plans, [], [], [], [], [],
+        spans, source, mut ends, mut out[..1]) == 2 && ends[2] == 2
+    assert sleeve_mix(0.02, 0.05, 1, [p;3], plans, [], [], [], [], [],
+        spans, source, mut ends, mut out) == 1
+    assert ends == [u64.MAX, 2, u64.MAX] && out[0].bone == 2 && out[1].value == 0.75
+    spans[1].start = 4
+    assert sleeve_mix(0.02, 0.05, 1, [p;3], plans, [], [], [], [], [],
+        spans, source, mut ends, mut out) == 0
+}
+
+test "sleeve targets compact near arm and rib pairs after pin and range filtering" {
+    let grid = test_sleeve_grid()
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(1.0, 0.0, 0.0)
+    let c = point3(0.0, 1.0, 0.0)
+    let offset = point3(0.0, 0.0, 0.01)
+    let body = [a,b,c,offset,add3(b, offset),add3(c, offset)]
+    let faces = [
+        Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 },
+    ]
+    let nodes = [BvhNode { low: a, high: point3(1.0, 1.0, 0.01),
+        start: 0, end: 1, left: 0, right: 0 }]
+    let near = point3(0.125, 0.75, 0.005)
+    let far = point3(0.1, 0.7, 0.10)
+    let points = [far, near, near]
+    let plans = [empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan()]
+    let contacts = [SleeveContact { arm: 0.0, ribs: 0.0, amount: 1.0, share: 1.0 }; 3]
+    let requests: Vec<SurfaceHit> = []
+    for i in 0..6u64 { requests.push(drape_hit()) }
+    assert sleeve_targets(grid, 0, 0.015, 0, points, [0,2,1], body, faces, [0,0], [0], nodes,
+        [1], nodes, mut plans, mut contacts, mut requests) == 3
+    assert plans[1].mask == 0.0 && plans[2].amount == 0.0
+    assert contacts[0].amount == 0.0 && contacts[1].amount == 0.0
+    assert contacts[2].amount == 1.0 && contacts[2].share == 0.5
+    assert requests[0].face == 0 && requests[1].face == 1
+    assert requests[0].bary == point3(0.125, 0.125, 0.75) && requests[1].bary == requests[0].bary
+    assert sleeve_targets(grid, 0, 0.015, 0, points, [0,2,1], body, faces, [0,0], [0], nodes,
+        [2], nodes, mut plans, mut contacts, mut requests) == 0
+    assert sleeve_targets(grid, 0, 0.015, 0, points, [2,2,2], body, faces, [0,0], [0], nodes,
+        [2], nodes, mut plans, mut contacts, mut requests) == 1
+    assert sleeve_targets(grid, 0, 0.015, 0, points, [0,2,1], body, faces, [0,0], [0], nodes,
+        [1], nodes, mut plans, mut contacts, mut requests[..5]) == 0
+}
+
+test "sleeve targets probe only loose points on a covered side" {
+    let grid = test_sleeve_grid()
+    let body = [panel_zero(), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let nodes = [BvhNode { low: body[0], high: point3(1.0, 1.0, 0.0),
+        start: 0, end: 1, left: 0, right: 0 }]
+    let p = point3(0.112, 0.737, 0.034)
+    let points = [point3(-p.x, p.y, p.z), p, p]
+    let plans = [empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan()]
+    let contacts: [SleeveContact; 0] = []
+    let requests: [SurfaceHit; 0] = []
+    assert sleeve_targets(grid, 2, grid.cell, 2, points, [0,2,1], body, faces, [0], [0], nodes,
+        [], [], mut plans, mut contacts, mut requests) == 2
+    assert plans[0].amount == 0.0 && plans[1].amount == 0.0 && plans[2].amount > 0.0
+    assert sleeve_targets(grid, 2, grid.cell, 0, points, [0,2,1], body, faces, [0], [7], nodes,
+        [], [], mut plans, mut contacts, mut requests) == 1
+    assert sleeve_targets(grid, 2, 0.01, 3, points, [0,2,1], body, faces, [0], [7], nodes,
+        [], [], mut plans, mut contacts, mut requests) == 1
+    assert sleeve_targets(grid, 2, grid.cell, 2, points, [0,3,0], body, faces, [0], [0], nodes,
+        [], [], mut plans, mut contacts, mut requests) == 0
+    assert sleeve_targets(grid, 2, grid.cell, 2, points, [0,2,1], body, faces, [0], [7], nodes,
+        [], [], mut plans, mut contacts, mut requests) == 0
+}
+
+test "sleeve neighborhoods preserve mix order and guard the signed cell range" {
+    let bases = [point3(-0.0, 2.0, -3.0), point3(2147483646.0, -2147483646.0, 0.0)]
+    let out = [panel_zero(); 54]
+    assert sleeve_stencil(bases[0], mut out[..27])
+    assert sleeve_stencil(bases[1], mut out[27..])
+    for i in 0..54u64 {
+        let x = (i / 9 % 3).to_f64() - 1.0
+        let y = (i / 3 % 3).to_f64() - 1.0
+        let z = (i % 3).to_f64() - 1.0
+        assert out[i] == add3(bases[i / 27], point3(x, y, z))
+    }
+    assert out[13].x.to_bits() == 0
+    assert !sleeve_stencil(bases[1], mut out[27..53])
+    for p in [point3(0.1, 0.0, 0.0), point3(0.0, 2147483647.0, 0.0), point3(0.0, 0.0, -2147483647.0)] {
+        assert !sleeve_stencil(p, mut out[..27])
+    }
+}
+
+test "sleeve cache resumes at complete stencils and samples only first occurrences" {
+    let grid = test_sleeve_grid()
+    let origin = panel_zero()
+    let body = [origin, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0)]
+    let faces = [tri(0, 1, 2)]
+    let nodes = [BvhNode { low: origin, high: point3(1.0, 1.0, 0.0),
+        start: 0, end: 1, left: 0, right: 0 }]
+    let plans = [empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan(), empty_sleeve_plan()]
+    plans[0].amount = 1.0
+    plans[0].base = point3(-0.0, 0.0, 0.0)
+    plans[2].amount = 0.2
+    plans[3].amount = 1.0
+    plans[3].base.x = 1.0
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 36]
+    let buckets = [0u32; 1]
+    let ids = [999u64; 108]
+    let page = MotionPage { used: 0, next: 0, pending: 0 }
+    let hits: Vec<SurfaceHit> = []
+    for i in 0..162u64 { hits.push(drape_hit()) }
+    assert sleeve_nodes(grid, 6, plans, body, faces, [0], [0], nodes,
+        mut sites, mut buckets, mut ids, mut page, mut hits) == 163
+    assert page.next == 3 && page.pending == 54 && page.used == 27
+    assert sleeve_nodes(grid, 6, plans, body, faces, [0], [0], nodes,
+        mut sites, mut buckets, mut ids, mut page, mut hits) == 55
+    assert page.next == 4 && page.pending == 81 && page.used == 36
+    for i in 0..27u64 {
+        assert ids[i] == 6 * i && ids[i + 27] == ids[i] && ids[i + 54] == 6 * (i + 9)
+    }
+    // A completely full table still satisfies an all-hit page. An invalid
+    // surface cannot be queried on this path.
+    page.next = 0
+    page.pending = 0
+    assert sleeve_nodes(grid, 6, plans, [], [], [], [], [],
+        mut sites, mut buckets, mut ids, mut page, mut hits) == 1
+    assert page.next == 4 && page.used == 36 && page.pending == 81
+    page.next = 0
+    page.pending = 0
+    assert sleeve_nodes(grid, 6, plans, body, faces, [0], [0], nodes,
+        mut sites, mut buckets, mut ids, mut page, mut hits[..161]) == 0
+    let many: Vec<SleevePlan> = []
+    for i in 0..129u64 { many.push(empty_sleeve_plan()) }
+    let full = Vec.filled(3483, 0u64)
+    assert sleeve_nodes(grid, 1, many, body, faces, [0], [0], nodes,
+        mut sites, mut buckets, mut full, mut page, mut hits) == 0
+    plans[0].base.y = 3.0
+    assert sleeve_nodes(grid, 1, plans, body, faces, [0], [0], nodes,
+        mut sites, mut buckets, mut ids, mut page, mut hits) == 0
+}
+
+test "sleeve preparation requires two entire regions and checks offsets before reading skin" {
+    let a = point3(-0.1,0.0,0.0)
+    let b = point3(0.1,1.0,0.0)
+    let body = [a,b]
+    let offsets = [0u32,1,2]
+    let skin = [Influence { bone: 1, weight: 1.0 }, Influence { bone: 0, weight: 1.0 }]
+    let faces = [Triangle { a: 0, b: 0, c: 0, slot: 1 }, Triangle { a: 1, b: 1, c: 1, slot: 0 }]
+    let labels = [5u8; 2]
+    let grids = [test_sleeve_grid(), test_sleeve_grid(), test_sleeve_grid()]
+    let scan = idle_sleeve_scan()
+    scan.ready = 1
+    assert scan_sleeves(body,offsets[..2],skin,faces,[0,1],body,mut scan,mut labels,mut grids,{ _ => false }) == 0
+    assert labels[0] == 5 && labels[1] == 5 && scan.ready == 0
+    scan.ready = 1
+    assert scan_sleeves(body,offsets,skin,faces[..1],[0,1],body,mut scan,mut labels,mut grids,{ _ => false }) == 2
+    assert scan.ready == 0 && labels[0] == 1 && labels[1] == 0
+    scan.ready = 1
+    assert scan_sleeves(body,offsets,skin,faces,[0,1],body,mut scan,mut labels,mut grids,{ _ => false }) == 3
+    assert scan.ready == 0 && scan.passes == 1 && scan.relax == 0
+    assert scan_sleeves(body,offsets,skin,faces,[0,1],body,mut scan,mut labels,mut grids,{ _ => false }) == 0
+    faces[1].c = 0xffffffff
+    assert !sleeve_surfaces(faces, labels)
+    faces[1].c = 0
+    assert !sleeve_surfaces(faces, labels)
+}
+
+test "cancel before every sleeve page and validate a later malformed row only after polling" {
+    let n = 1025u64
+    let body = Vec.filled(n, panel_zero())
+    body[n-1] = point3(0.0, 1.0, 0.0)
+    let offsets = Vec.filled(n + 1, 0u32)
+    let skin = Vec.filled(n, Influence { bone: 0, weight: 1.0 })
+    for i in 0..n { offsets[i+1] = (i+1).to_u32() }
+    skin[n-1].bone = 1
+    let faces = [tri(0,0,0), tri(1024,1024,1024)]
+    let labels = Vec.filled(n, 5u8)
+    let grids = [test_sleeve_grid(), test_sleeve_grid(), test_sleeve_grid()]
+    for short in [false, true] {
+        let size = if short { n } else { n + 1 }
+        for cancel in 1..6u64 {
+            let scan = idle_sleeve_scan()
+            scan.ready = 1
+            let calls = 0u64
+            let positions = [9u64; 4]
+            let status = scan_sleeves(body, offsets[..size], skin, faces, [0,1], body,
+                mut scan, mut labels, mut grids) { at =>
+                positions[calls] = at
+                calls += 1
+                calls == cancel
+            }
+            assert scan.ready == 0
+            let expected = [0u64, 1024, 0, 1024]
+            assert positions[..calls].eq(expected[..calls])
+            if short && cancel > 2 {
+                assert status == 0 && calls == 2
+            } else if cancel <= 4 {
+                assert status == 1 && calls == cancel
+            } else {
+                assert status == 3 && calls == 4 && scan.passes == 1
+            }
+            if status != 3 { assert scan.passes == 0 }
+        }
+    }
+}

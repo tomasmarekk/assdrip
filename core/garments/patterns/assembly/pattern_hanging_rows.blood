@@ -1,0 +1,242 @@
+namespace ad_core
+
+// Garment height is one. Depth increases down from the collar, whereas
+// the sorted source sections run in the opposite direction from the hem.
+@repr(C)
+pub struct HangingGuide {
+    pub tips: [Position; 4]
+    pub waist: f64
+    pub tail: f64
+    pub yaw: f64
+    pub collar: f64
+    pub channels: u32
+    pub kind: u32
+    pub chest: PatternOval
+    pub padded: PatternOval
+}
+
+// Section heights 0.62 and 0.66 round to rows 74 and 79. Exclude the
+// sleeves before measuring the chest with the same radius cutoff as grading.
+priv fn hanging_chest(row: [DressAxis]) -> PatternOval {
+    let box = section_bounds()
+    for p in row {
+        if p.x.abs() < 0.16 { include_section(mut box, p.x, p.z) }
+    }
+    measured_oval(box)
+}
+
+priv fn hanging_band(row: [DressAxis], sign: f64, depth: f64, mut center: Position) -> f64 {
+    let (cut, gap, _) = section_gap(row, sign, 0.175, 0.46)
+    if gap < 0.010 || cut - gap * 0.5 < 0.145 { return 0.0 }
+    let box = section_bounds()
+    for p in row {
+        let x = sign * p.x
+        if x > cut { include_section(mut box, x, p.z) }
+    }
+    let oval = measured_oval(box)
+    if oval.radius.x < 0.032 || oval.radius.x >= 0.130 || oval.radius.z < 0.034 ||
+        oval.radius.z >= 0.16 || oval.mid.x < 0.25 || oval.mid.x >= 0.67 { return 0.0 }
+    center = point3(oval.mid.x, -depth, oval.mid.z)
+    cut
+}
+
+priv fn hanging_mean(bands: [Position], at: f64) -> Option<Position> {
+    let sum = panel_zero()
+    let count = 0.0f64
+    for p in bands {
+        if p.x != 0.0 && (p.y - at).abs() <= 0.045 {
+            sum = add3(sum, p)
+            count += 1.0
+        }
+    }
+    if count < 3.0 { return .None }
+    .Some(divide3(sum, count))
+}
+
+// Only an elbow-to-wrist span can identify a sleeve. Interpolate the
+// measured divisions through gaps after finding both endpoint means.
+priv fn hanging_channel(bands: [Position], mut cuts: [f64], mut tips: [Position]) -> bool {
+    let count = 0u64
+    let first = 0u64
+    let last = 0u64
+    for i in 0..bands.len() {
+        if cuts[i] == 0.0 { continue }
+        if count == 0 { first = i }
+        last = i
+        count += 1
+    }
+    let start = bands[first].y
+    let end = bands[last].y
+    if count < 15 || end > -0.69 || start < -0.65 || start - end < 0.13 { return false }
+    let .Some(elbow) = hanging_mean(bands, start.min(-0.56)) else { return false }
+    let .Some(cuff) = hanging_mean(bands, end + 0.030) else { return false }
+    if elbow.y - cuff.y <= 0.080 { return false }
+    tips[0] = elbow
+    tips[1] = cuff
+    let previous = first
+    let a = cuts[first]
+    std.slice.fill(mut cuts[..first], a)
+    for i in first + 1..last + 1 {
+        let b = cuts[i]
+        if b == 0.0 { continue }
+        for j in previous..i { cuts[j] = a + (b - a) * ((j - previous).to_f64() / (i - previous).to_f64()) }
+        previous = i
+        a = b
+    }
+    std.slice.fill(mut cuts[last..], a)
+    true
+}
+
+/// Consume one borrowed section at a time. Row 113 is the collar at
+/// 94% height and finalizes both channels. A short selection skips them.
+priv fn hanging_row(
+    row: [DressAxis], index: u64, mut guide: HangingGuide, mut cuts: [f64], mut bands: [Position],
+) -> u32 {
+    if row.len() > 8_000_000 || cuts.len() != 242 || bands.len() != 242 ||
+        index >= 121 || guide.kind > 1 { return 0 }
+    if index == 18 || index == 41 || index == 49 || index == 113 {
+        let extent = 0.0f64
+        for p in row { extent = extent.max(p.x.abs()) }
+        if index == 18 { guide.tail = extent }
+        if index == 41 || index == 49 { guide.waist = guide.waist.max(extent) }
+        if index == 113 { guide.collar = extent }
+    }
+    if guide.kind == 0 { return 1 }
+    if index >= 8 && index <= 81 {
+        let i = 120 - index
+        let depth = i.to_f64() / 120.0
+        cuts[i] = hanging_band(row, -1.0, depth, mut bands[i])
+        cuts[121 + i] = hanging_band(row, 1.0, depth, mut bands[121 + i])
+    }
+    if index == 113 {
+        guide.kind = 0
+        if guide.collar >= 0.255 { return 1 }
+        if hanging_channel(bands[..121], mut cuts[..121], mut guide.tips[..2]) { guide.channels |= 1 }
+        if hanging_channel(bands[121..], mut cuts[121..], mut guide.tips[2..]) { guide.channels |= 2 }
+        if guide.channels == 3 && (guide.tips[1].y - guide.tips[3].y).abs() < 0.095 {
+            guide.kind = 1
+            guide.waist = 0.0
+        } else if guide.collar < 0.205 {
+            guide.kind = 2
+        }
+    }
+    1
+}
+
+priv fn hanging_center(box: PatternBand) -> Option<Position> {
+    let .Some(p) = band_center(box) else { return .None }
+    let d = sub3(box.hi, box.lo)
+    if d.y <= 0.06 || d.x < 0.08 || d.x >= 0.25 || d.z < 0.07 || d.z >= 0.30 || p.x <= 0.24 {
+        return .None
+    }
+    .Some(p)
+}
+
+// Padded lining can overlap the torso on every horizontal section.
+// Select complete panels below the armpits, including their trim.
+priv fn hanging_padded(
+    points: [Position], labels: [u64], mut guide: HangingGuide, mut cuts: [f64], mut arms: [u8],
+) -> u32 {
+    if points.len() != labels.len() || points.len() != arms.len() || points.len() > 5_000_000 { return 0 }
+    let widths = Vec.filled(points.len(), dress_axis(std.f64.INFINITY, 0.0))
+    for i in 0..points.len() {
+        let id = labels[i]
+        if id >= points.len() { return 0 }
+        let x = points[i].x.abs()
+        widths[id].x = widths[id].x.min(x)
+        widths[id].z = widths[id].z.max(x)
+    }
+    let sections = [empty_band(); 4]
+    for i in 0..points.len() {
+        let w = widths[labels[i]]
+        let arm = w.x > 0.116 && w.z > 0.31 && w.x + w.z > 0.526
+        arms[i] = if arm { 1 } else { 0 }
+        if !arm { continue }
+        let p = mirrored(points[i])
+        let at: u64 = if points[i].x > 0.0 { 2 } else { 0 }
+        if (p.y + 0.61).abs() < 0.042 { include_point(mut sections[at], p) }
+        if (p.y + 0.887).abs() < 0.042 { include_point(mut sections[at + 1], p) }
+    }
+    for i in 0..4u64 {
+        let .Some(center) = hanging_center(sections[i]) else { return 2 }
+        guide.tips[i] = center
+    }
+    if pattern_norm(sub3(guide.tips[0], guide.tips[2])) > 0.08 ||
+        pattern_norm(sub3(guide.tips[1], guide.tips[3])) > 0.11 { return 2 }
+    for side in 0..2u64 {
+        let elbow = guide.tips[2 * side]
+        if guide.tips[2 * side + 1].x <= elbow.x - 0.045 { return 2 }
+        let at = 121 * side
+        std.slice.fill(mut cuts[at..at + 121], (elbow.x - 0.079).max(0.175))
+    }
+    guide.waist = 0.0
+    guide.chest = guide.padded
+    guide.kind = 1
+    1
+}
+
+/// After a failed long registration, locate both sleeve caps at their
+/// outer edge. Return 3 for a single yaw correction, 4 to inspect open hems.
+@export("ad_hanging_style")
+pub fn hanging_style(
+    points: [Position], labels: [u64], align: u32, mut guide: HangingGuide,
+    mut cuts: [f64], mut arms: [u8],
+) -> u32 needs { DressMath } {
+    if cuts.len() != 242 || align > 1 { return 0 }
+    if guide.kind == 2 {
+        let code = hanging_padded(points, labels, mut guide, mut cuts, mut arms)
+        if code != 2 { return code }
+        guide.kind = 0
+    } else if guide.kind != 0 || labels.len() != 0 || arms.len() != 0 { return 0 }
+    if guide.waist < 0.145 || guide.waist >= 0.39 { return 2 }
+    let outer = 0.0f64
+    for p in points { outer = outer.max(p.x.abs()) }
+    if outer < guide.waist * 1.28 || guide.tail > outer * 0.815 { return 2 }
+    let caps = [empty_band(); 2]
+    for p in points {
+        if p.x.abs() <= 0.85 * outer { continue }
+        let side: u64 = if p.x > 0.0 { 1 } else { 0 }
+        include_point(mut caps[side], mirrored(p))
+    }
+    for side in 0..2u64 {
+        let box = caps[side]
+        let size = sub3(box.hi, box.lo)
+        if box.lo.y <= -0.56 || box.hi.y >= -0.01 || size.y <= 0.055 || size.z <= 0.063 { return 2 }
+        guide.tips[side] = scale3(add3(box.lo, box.hi), 0.5)
+    }
+    let a = guide.tips[0]
+    let b = guide.tips[1]
+    if align == 1 && (a.z - b.z).abs() > 0.10 && (a.y - b.y).abs() < 0.060 {
+        let angle = DressMath.atan2(b.z - a.z, a.x + b.x)
+        if angle.abs() < 0.52 {
+            guide.yaw = angle
+            return 3
+        }
+    }
+    if pattern_norm(sub3(a, b)) > 0.115 { return 2 }
+    if a.y.min(b.y) < -0.24 { 4 } else { 1 }
+}
+
+/// Measure both sides with one borrowed set of sections. The collar at
+/// 94% height finishes both channels, after the last sleeve sample.
+@export("ad_hanging_rows")
+pub fn hanging_rows(
+    points: [DressAxis], offsets: [u64], mut guide: HangingGuide, mut cuts: [f64],
+) -> u32 {
+    if !section_layout(offsets, points.len()) { return 0 }
+    let bands = [panel_zero(); 242]
+    for i in 8..114u64 {
+        if i != 113 && (i > 81 || (guide.kind == 0 && i != 18 && i != 41 && i != 49)) { continue }
+        let row = points[offsets[i]..offsets[i + 1]]
+        if hanging_row(row, i, mut guide, mut cuts, mut bands) != 1 { return 0 }
+    }
+    // Keep both alternatives only when the lining needs a panel test.
+    // A missing chest stops the selected fit, never changes the sleeve kind.
+    if guide.kind == 1 {
+        guide.chest = hanging_chest(points[offsets[79]..offsets[80]])
+    } else {
+        guide.chest = hanging_chest(points[offsets[74]..offsets[75]])
+        if guide.kind == 2 { guide.padded = hanging_chest(points[offsets[79]..offsets[80]]) }
+    }
+    1
+}

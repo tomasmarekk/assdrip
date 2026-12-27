@@ -1,0 +1,154 @@
+namespace ad_core
+
+// The prefix before cursor contains undo. Redo starts at cursor and
+// ends at the number of retained snapshots. The host can resolve that
+// upper bound with a single checked lookup in its snapshot deque.
+priv const HISTORY_LIMIT: u64 = 100
+priv const NO_SNAPSHOT: u8 = 255
+
+@repr(C) @derive(Copy)
+pub struct HistoryStep {
+    pub destination: u8
+    pub cursor: u8
+    pub advance: u8
+}
+
+// The oldest entry is dropped only on a full prefix. After discarding
+// the redo suffix, appending advances to the same cursor as a redo.
+@repr(C) @derive(Copy)
+pub struct HistorySlot {
+    pub step: [HistoryStep; 2]
+    pub first: u8
+}
+
+// Group changes restore the dirty state from before the session unless
+// the working layout is adopted. Returning to a pending baseline closes
+// the preview without cutting redo. Discard advances only a changed group.
+priv const HISTORY_ADOPT: u8 = 1
+priv const HISTORY_ADVANCE: u8 = 2
+priv const HISTORY_DIRTY: u8 = 4
+
+priv fn history_action(flags: u64) -> u8 {
+    let before = if flags & 8 != 0 { HISTORY_DIRTY } else { 0u8 }
+    if flags & 2 == 0 { return before }
+    if flags & 4 != 0 { return before | HISTORY_ADVANCE }
+    let adopted = HISTORY_ADOPT | HISTORY_DIRTY
+    if flags & 1 != 0 { adopted } else { adopted | HISTORY_ADVANCE }
+}
+
+// The UI requests both directions together. Explicit replay instead
+// cancels the gesture, even when neither destination exists.
+priv fn history_navigation(facts: u64) -> u8 {
+    if facts & 1 != 0 { return 0 }
+    let idle = 1u8
+    let undo = if facts & 2 != 0 { 2u8 } else { 0u8 }
+    let redo = if facts & 4 != 0 { 4u8 } else { 0u8 }
+    idle | undo | redo
+}
+
+// Only idle, reachable snapshots supply evidence. A mask change is
+// independent of the paused clip, which requires an exact binding.
+// Request face order first and the full skin only on a match.
+priv fn history_probes(facts: u64) -> u8 {
+    let result = layer_flag(facts & 1 != 0)
+    if facts & 2 != 0 {
+        result |= 2
+        if facts & 4 != 0 {
+            result |= 4
+            if facts & 8 != 0 { result |= 8 }
+        }
+    }
+    result
+}
+
+// The numeric editor cannot release or overwrite a pending handle drag.
+priv fn numeric_event(facts: u64) -> u8 {
+    let typing = facts & 1 != 0
+    let held = facts & 2 != 0
+    let escape = facts & 4 != 0
+    let drag = facts & 8 != 0
+    if drag { return 0 }
+    if escape { return 2 }
+    if typing || held { 3 } else { 4 }
+}
+
+// Consequences of each accepted document change. A numeric gap preserves
+// the fit. A local move invalidates only the solution. A Studio reset
+// also clears movement and coverage, but not the user's locked weights.
+// Refitting without a transfer drops both maps. A separate document
+// keeps movement in garment point order but never the old body's mask.
+@repr(C) @derive(Copy)
+pub struct EditImpact {
+    pub stage: u8 = 0
+    pub solution: u8 = 0
+    pub movement: u8 = 0
+    pub mask: u8 = 0
+    pub locks: u8 = 0
+    pub pose: u8 = 0
+    // Detaching uses the accepted garment. A refit was prepared from
+    // the displayed one, including a live draft. Both close the gesture.
+    pub restore: u8 = 0
+}
+
+@repr(C)
+pub struct HistoryPolicy {
+    pub impacts: [EditImpact; 7]
+    pub views: [u8; 32]
+    pub navigation: [u8; 8]
+    pub probes: [u8; 16]
+    // [dirty before group][discard][changed][restores], independent of cursor.
+    pub changes: [u8; 16]
+    pub numeric: [u8; 16]
+}
+
+// A clip owns both displays. A proposal owns only the garment. On
+// leaving the pose, restore only those buffers that still belong to it.
+priv fn pose_view(flags: u64) -> u8 {
+    if flags & 1 != 0 { return 2 } // Clip
+    let enabled = flags & 2 != 0
+    let applied = flags & 4 != 0
+    let dirty = flags & 8 != 0
+    let proposal = flags & 16 != 0
+    if !enabled || proposal {
+        if !applied { return 1 } // Idle
+        return if proposal { 3u8 } else { 4u8 } // Body only or both
+    }
+    if applied && !dirty { 1 } else { 5 } // Idle or pose
+}
+
+/// Produce the whole bounded timeline once at application startup.
+/// Undo/redo must not depend on registering a second call after the
+/// destination has already been rendered. An explicit replay first
+/// cancels any preview, whereas command availability respects it.
+@export("ad_history")
+pub fn history_rules(mut slots: [HistorySlot], mut policy: HistoryPolicy) -> u32 {
+    if slots.len() != HISTORY_LIMIT + 1 { return 0 }
+    for i in 0..policy.views.len() { policy.views[i] = pose_view(i) }
+    for i in 0..policy.navigation.len() { policy.navigation[i] = history_navigation(i) }
+    for i in 0..policy.probes.len() { policy.probes[i] = history_probes(i) }
+    for i in 0..policy.changes.len() { policy.changes[i] = history_action(i) }
+    for i in 0..policy.numeric.len() { policy.numeric[i] = numeric_event(i) }
+    for i in 0..slots.len() {
+        let full = i == HISTORY_LIMIT
+        let back = if i == 0 { NO_SNAPSHOT } else { (i - 1).to_u8() }
+        let next = if full { NO_SNAPSHOT } else { i.to_u8() }
+        let forward = std.num.min(i + 1, HISTORY_LIMIT).to_u8()
+        let undo = HistoryStep {
+            destination: back, cursor: if i == 0 { 0u8 } else { back },
+            advance: layer_flag(i != 0),
+        }
+        let redo = HistoryStep {
+            destination: next, cursor: forward, advance: layer_flag(!full),
+        }
+        slots[i] = HistorySlot { step: [undo, redo], first: layer_flag(full) }
+    }
+    // Placement codes 1..4 from review_layout, then refit without/with a transfer.
+    policy.impacts[0] = EditImpact {}
+    policy.impacts[1] = EditImpact { stage: 1 }
+    policy.impacts[2] = EditImpact { stage: 1, solution: 1 }
+    policy.impacts[3] = EditImpact { stage: 1, solution: 1, movement: 1, mask: 1 }
+    policy.impacts[4] = EditImpact { pose: 1, movement: 1, mask: 1, locks: 1 }
+    policy.impacts[5] = EditImpact { pose: 1 }
+    policy.impacts[6] = EditImpact { solution: 1, mask: 1, locks: 1, pose: 1, restore: 1 }
+    1
+}

@@ -1,0 +1,228 @@
+namespace ad_core
+
+priv fn gizmo_view(mode: u32) -> HandleView {
+    let identity = [
+        1.0f32, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    HandleView {
+        matrix: identity,
+        mid: [300.0, 300.0], size: [600.0, 600.0], cursor: [340.0, 300.0], mode,
+    }
+}
+
+priv fn gizmo_pick() -> HandlePick {
+    HandlePick { origin: pixel(0.0, 0.0), rate: pixel(0.0, 0.0), distance: 0.0, axis: 0, visible: 0 }
+}
+
+test "gizmo projection keeps viewport origin and y direction" {
+    let view = gizmo_view(HANDLE_MOVE)
+    let pt = handle_clip(view.matrix, [0.25, 0.75, 0.4])
+    let screen = handle_screen(view, pt)
+    assert screen.x == 375.0 && screen.y == 75.0
+    assert (handle_radius(view, [0.0, 0.0, 0.5], handle_clip(view.matrix, [0.0, 0.0, 0.5])) - 152.0 / 600.0).abs() < 1e-6
+}
+
+@tag("native")
+test "gizmo move draws only long axes and picks the first equal distance" {
+    let view = gizmo_view(HANDLE_MOVE)
+    let center = [0.0f32, 0.0, 0.5]
+    let axes = [head_axis(0), head_axis(1), head_axis(2)]
+    let path = [pixel(0.0, 0.0); 9]
+    let hit = gizmo_pick()
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == 0 && hit.visible == 3 && hit.distance == 0.0
+    assert path[0].x == 307.0 && path[1].x == 376.0 && path[2].x == 389.0
+    assert path[3].y == 293.0 && path[4].y == 224.0 && path[5].y == 211.0
+    assert (hit.rate.x - 1.0 / 300.0).abs() < 1e-7 && hit.rate.y == 0.0
+    view.cursor = [300.0, 300.0]
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == 0 && hit.distance == 7.0
+    view.cursor = [340.0, 309.0]
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == HANDLE_MISS
+}
+
+@tag("native")
+test "gizmo scale picks centre strictly inside ten pixels" {
+    let view = gizmo_view(HANDLE_SCALE)
+    let center = [0.0f32, 0.0, 0.5]
+    let axes = [head_axis(1), head_axis(0), head_axis(2)]
+    let path = [pixel(0.0, 0.0); 9]
+    let hit = gizmo_pick()
+    view.cursor = [309.999, 300.0]
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == HANDLE_CENTER && hit.rate.x == 0.01 && hit.rate.y == -0.01
+    view.cursor = [310.0, 300.0]
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == 1 && hit.rate.x == 0.01 && hit.rate.y == 0.0
+}
+
+@tag("native")
+test "gizmo ring closes at the initial point and uses projected tangents" {
+    let view = gizmo_view(HANDLE_ROTATE)
+    let center = [0.0f32, 0.0, 0.5]
+    let axes = [head_axis(0), head_axis(1), head_axis(2)]
+    let path = [pixel(0.0, 0.0); 243]
+    let hit = gizmo_pick()
+    view.cursor = [354.0, 246.0]
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 1
+    assert hit.axis == 2 && hit.visible == 7 && hit.distance < 1.0
+    assert hit.rate.x < 0.0 && hit.rate.y < 0.0
+    assert path[162].x == 376.0 && path[162].y == 300.0
+    assert path[242].x == path[162].x && path[242].y == path[162].y
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path[..242], mut hit) }) == 0
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes[..2], mut path, mut hit) }) == 0
+    center[2] = 1.0
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 2
+    center[2] = -0.001
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 2
+    view.mode = 0
+    assert (provide { HandleMath, DressMath } { handle_paths(view, center, axes, mut path, mut hit) }) == 0
+}
+
+priv fn no_press() -> HandleGesture {
+    HandleGesture {
+        target: drag_test_frame(), axis: head_axis(0),
+        start: [0.0, 0.0], rate: pixel(0.0, 0.0), mode: 0,
+    }
+}
+
+priv fn handle_result() -> HandleResult {
+    HandleResult {
+        next: drag_test_placement(), amount: 0.0, position: [0.0, 0.0],
+        origin: pixel(0.0, 0.0), visible: 0, draw: 0, begin: 0,
+    }
+}
+
+test "capture state validates every input bit before selecting a tool" {
+    let v = gizmo_view(HANDLE_MOVE)
+    let press = no_press()
+    for i in 0..256u64 {
+        v.alt = i.to_u8()
+        assert valid_handle_controls(v, press) == (i <= 1)
+        v.alt = 0
+        press.mode = i.to_u32()
+        assert valid_handle_controls(v, press) == (i <= 3)
+        press.mode = 0
+    }
+}
+
+@tag("native")
+test "a malformed gesture cannot replace the original press" {
+    let v = gizmo_view(HANDLE_MOVE)
+    let target = drag_test_frame()
+    target.center = point3(0.0, 0.0, 0.5)
+    let press = no_press()
+    let paths = [pixel(2.0, 2.0); 9]
+    let result = handle_result()
+    v.started = 2
+    assert handle_frame(v, [], [], [], [], mut target, mut press, mut paths, mut result) == 0
+    assert press.mode == 0 && result.begin == 0 && paths[0].x == 2.0
+    v.started = 1
+    press.mode = 4
+    assert handle_frame(v, [], [], [], [], mut target, mut press, mut paths, mut result) == 0
+    assert press.mode == 4 && result.begin == 0 && paths[0].x == 2.0
+}
+
+@tag("native")
+test "the pressed axis and placement survive a clipped or moved preview" {
+    let v = gizmo_view(HANDLE_MOVE)
+    let target = drag_test_frame()
+    target.center = point3(0.0, 0.0, 0.5)
+    let press = no_press()
+    let paths = [pixel(0.0, 0.0); 9]
+    let frame = handle_result()
+    v.hover = 1
+    v.down = 1
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_HOVER
+    assert frame.draw == 1 && frame.begin == 0 && press.mode == 0
+    v.started = 1
+    v.preview = 1
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_IDLE
+    v.preview = 0
+    v.alt = 1
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_IDLE
+    v.alt = 0
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_RESTART
+    assert frame.begin == 1 && press.mode == HANDLE_MOVE
+    target.original.mm.x = 999.0
+    v.preview = 1
+    v.alt = 1
+    v.local = 1
+    v.started = 0
+    v.present = 1
+    target.center.z = -1.0
+    v.position = [370.0, 300.0]
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_STAGE
+    assert frame.begin == 0 && frame.draw == 0
+    assert (frame.next.mm.x - 100.0).abs() < 0.0001 && frame.next.mm.y == 0.0
+    v.down = 0
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_COMMIT
+    v.position = v.cursor
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_RESTORE
+    press.rate.x = std.f32.NAN
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_FAILED
+}
+
+@tag("native")
+test "a local centre drag scales uniformly from the first press" {
+    let v = gizmo_view(HANDLE_SCALE)
+    let target = drag_test_frame()
+    target.center = point3(0.0, 0.0, 0.5)
+    target.axes[0] = head_axis(2)
+    let press = no_press()
+    let paths = [pixel(0.0, 0.0); 9]
+    let frame = handle_result()
+    v.started = 1
+    v.local = 1
+    v.cursor = v.mid
+    v.present = 1
+    v.position = [316.0, 300.0]
+    assert (provide { HandleMath, DressMath } { handle_gesture(v, target, mut press, mut paths, mut frame) }) == HANDLE_COMMIT
+    assert frame.begin == 1 && press.axis == head_axis(0)
+    assert frame.next.scale > 1.17 && frame.next.scale < 1.18
+}
+
+@tag("native")
+test "one handle operation projects a live placement and restores before reading lost geometry" {
+    let v = gizmo_view(HANDLE_MOVE)
+    let target = drag_test_frame()
+    target.center = point3(0.0, 0.0, 0.5)
+    let press = no_press()
+    let paths = [pixel(2.0, 2.0); 9]
+    let result = handle_result()
+    let global = [identity_placement()]
+    let points = [point3(-1.0, -1.0, 0.5), point3(1.0, 1.0, 0.5)]
+    target.center = point3(8.0, 3.0, 9.0)
+    v.started = 1
+    v.down = 1
+    v.present = 1
+    v.position = v.cursor
+    assert handle_frame(v, global, [], points, [], mut target, mut press, mut paths, mut result) == HANDLE_RESTART
+    assert press.mode == HANDLE_MOVE && result.begin == 1
+    assert press.target.center == point3(0.0, 0.0, 0.5) && target.center == press.target.center
+    assert handle_frame(v, global, [], [], [], mut target, mut press, mut paths, mut result) == 0
+    for i in 0..16u64 {
+        v.blocked = (i & 1).to_u8()
+        v.escape = ((i >> 1) & 1).to_u8()
+        v.unfocused = ((i >> 2) & 1).to_u8()
+        v.present = ((i >> 3) & 1).to_u8()
+        let status = handle_frame(v, global, [], [], [], mut target, mut press, mut paths, mut result)
+        assert status == if i == 8 { 0u32 } else { HANDLE_CANCEL }
+        assert press.mode == HANDLE_MOVE
+        assert result.draw == 0 && result.begin == 0 && result.visible == 0
+    }
+    press.mode = 0
+    assert handle_frame(v, global, [], [], [], mut target, mut press, mut paths, mut result) == HANDLE_SELECT
+    v.escape = 0
+    assert handle_frame(v, global, [], [], [], mut target, mut press, mut paths, mut result) == HANDLE_IDLE
+    v.blocked = 0
+    v.unfocused = 0
+    target.original.scale = 0.0
+    assert handle_frame(v, [], [], [], [], mut target, mut press, mut paths, mut result) == 0
+    v.blocked = 2
+    assert handle_frame(v, global, [], [], [], mut target, mut press, mut paths, mut result) == 0
+}

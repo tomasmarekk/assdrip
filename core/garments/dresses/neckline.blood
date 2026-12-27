@@ -1,0 +1,281 @@
+namespace ad_core
+
+// Classify entire panels so a clasp touching a strap cannot divide the strap.
+@repr(C) @derive(Copy)
+pub struct NeckGuide {
+    pub bottom: f64
+    pub height: f64
+    pub center: f64
+    pub depth: f64
+}
+
+@repr(C) @derive(Copy)
+pub struct NeckPart {
+    pub low: f64
+    pub height: f64
+    pub garment: f64
+    pub central: u32
+}
+
+priv fn neck_level(g: NeckGuide, p: Position) -> f64 { (p.y - g.bottom) / g.height }
+
+priv fn neckline_groups(
+    g: NeckGuide, points: [Position], ids: [u64], ends: [u64], mut tags: [u8],
+) -> u32 {
+    if ends.len() != tags.len() || !(g.height > 0.0) { return 0 }
+    let from = 0u64
+    let collar = false
+    let left = false
+    let right = false
+    for i in 0..ends.len() {
+        let end = ends[i]
+        if end <= from || end > ids.len() { return 0 }
+        let .Some(box) = pattern_bounds(points, ids[from..end]) else { return 0 }
+        let a = box.lo
+        let b = box.hi
+        let low = neck_level(g, a)
+        let high = neck_level(g, b)
+        let size = sub3(b, a)
+        let span = (a.x - g.center).abs().max((b.x - g.center).abs())
+        tags[i] = 0
+        if high > 0.98 && low > 0.8 && a.x < g.center && b.x > g.center {
+            collar = true
+            tags[i] = 1
+        } else if high > 0.875 && low >= 0.65 && low < 0.86 && size.x < 0.091 * g.height &&
+            size.z > 0.075 * g.height && (a.x - g.center) * (b.x - g.center) > 0.0 {
+            if a.x > g.center {
+                if right { return 2 }
+                right = true
+            } else {
+                if left { return 2 }
+                left = true
+            }
+            tags[i] = 2
+        } else if low > 0.79 && high > 0.83 && span < 0.17 * g.height {
+            tags[i] = 3
+            if size.x.max(size.y).max(size.z) < 0.08 * g.height && a.z > g.depth {
+                tags[i] = if span < 0.046 * g.height { 6 } else if a.x > g.center { 5 } else { 4 }
+            }
+        }
+        from = end
+    }
+    if from != ids.len() { return 0 }
+    if collar && left && right { 1 } else { 2 }
+}
+
+// A caller may cancel between batches. Keep the order of every reduction
+// and wait for both attachments before modifying the first fitted point.
+@repr(C) @derive(Copy)
+pub struct NeckStep {
+    pub piece: u64 = 0
+    pub pass: u64
+    pub next: u64
+}
+
+@repr(C)
+pub struct NeckStraps {
+    pub left: f64
+    pub right: f64
+    pub depth: f64
+    pub anchor: f64
+    pub low: Position
+    pub high: Position
+}
+
+priv fn neck_measure(
+    pass: u64, g: NeckGuide, body: DressBody, source: [Position], fitted: [Position],
+    ids: [u64], first: bool, last: bool, mut plan: NeckStraps,
+) -> bool {
+    let band = if first { empty_band() } else { PatternBand { lo: plan.low, hi: plan.high } }
+    let top = pass == 0 || pass == 2
+    for i in ids {
+        if i >= source.len() || !finite3(source[i]) || !finite3(fitted[i]) { return false }
+        let p = source[i]
+        let t = neck_level(g, p)
+        if top {
+            // Depth uses the whole strap. Width is measured only above the seam.
+            band.lo.z = band.lo.z.min(p.z)
+            band.hi.z = band.hi.z.max(p.z)
+            if t > 0.864 {
+                band.lo.x = band.lo.x.min(p.x)
+                band.hi.x = band.hi.x.max(p.x)
+            }
+        } else if t >= 0.846 && t < 0.875 && p.z > plan.depth {
+            include_point(mut band, fitted[i])
+        }
+    }
+    plan.low = band.lo
+    plan.high = band.hi
+    if !last { return true }
+    let mid = if band.lo.x <= band.hi.x { (band.lo.x + band.hi.x) * 0.5 } else { 0.0 }
+    if top {
+        if band.lo.x > band.hi.x || !mid.is_finite() { return false }
+        plan.depth = (band.lo.z + band.hi.z) * 0.5
+        if pass == 0 { plan.left = mid } else { plan.right = mid }
+    } else {
+        let span = if band.lo.x <= band.hi.x { (mid - body.origin.x).abs() } else { -1.0 }
+        if pass == 1 { plan.anchor = span }
+        else if plan.anchor >= 0.0 && span >= 0.0 {
+            plan.anchor = ((plan.anchor + span) * 0.515).clamp(body.height * 0.058, body.height * 0.09)
+        } else { plan.anchor = body.height * 0.0725 }
+    }
+    true
+}
+
+priv fn neck_strap(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    g: NeckGuide, body: DressBody, source: [Position], ids: [u64], mid: f64,
+    anchor: f64, offset: f64, mut fitted: [Position],
+) -> bool {
+    let side = (mid - g.center).signum()
+    for i in ids {
+        if i >= source.len() { return false }
+        let p = source[i]
+        let t = neck_level(g, p)
+        let u = dress_ease((t - 0.862) / 0.016)
+        if u == 0.0 { continue }
+        let axis = anchor * (1.0 - 0.08 * dress_ease((t - 0.847) / 0.08)) + offset
+        let goal = body.origin.x + side * axis + (p.x - mid) * body.height / g.height * 0.565
+        let v = fitted[i]
+        v.x += (goal - v.x) * u
+        // Search the sagittal plane without changing the new spacing.
+        for _ in 0..3 {
+            let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, v) else { return false }
+            let .Some(d) = opening_gap(hit, v) else { break }
+            if d >= 0.0058 { break }
+            let n = point3(0.0, hit.normal.y, hit.normal.z)
+            v = add3(v, scale3(n, (0.0058 - d) / dot3(n, n).max(0.25)))
+        }
+        if !finite3(v) { return false }
+        fitted[i] = v
+    }
+    true
+}
+
+priv fn neckline_fit(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    g: NeckGuide, body: DressBody, source: [Position], collar: [u64], first: [u64], second: [u64],
+    offset: f64, mut step: NeckStep, mut plan: NeckStraps, mut fitted: [Position],
+) -> u32 {
+    if !valid_dress(body) || !(g.height > 0.0) || !offset.is_finite() ||
+        source.len() != fitted.len() || step.pass > 6 { return 0 }
+    // Two measurements per strap, then collar adjustment and two contact passes.
+    let pass = step.pass
+    let ids = if pass == 4 { collar } else if pass < 2 || pass == 5 { first } else { second }
+    let start = step.next
+    if start > ids.len() { return 0 }
+    let limit = if pass < 5 { 4096u64 } else { 256 }
+    let end = start + std.num.min(limit, ids.len() - start)
+    let batch = ids[start..end]
+    if pass < 4 {
+        if !neck_measure(pass, g, body, source, fitted, batch, start == 0, end == ids.len(), mut plan) {
+            return 0
+        }
+    } else if pass == 4 {
+        for i in batch {
+            if i >= fitted.len() { return 0 }
+            let d = fitted[i].x - body.origin.x
+            let inward = (d.abs() - body.height * 0.042).max(0.0) * (0.44 - 20.0 * offset.min(0.0))
+            fitted[i].x -= d.signum() * inward
+            if !finite3(fitted[i]) { return 0 }
+        }
+    } else {
+        let mid = if pass == 5 { plan.left } else { plan.right }
+        if !neck_strap(skin, faces, flags, order, nodes, g, body, source, batch,
+            mid, plan.anchor, offset, mut fitted) { return 0 }
+    }
+    if end == ids.len() { step.pass += 1; step.next = 0 } else { step.next = end }
+    if step.pass == 7 { 1 } else { 2 }
+}
+
+priv fn neck_grip(part: NeckPart, p: Position) -> f64 {
+    if part.central != 0 { return 1.0 }
+    dress_ease(((p.y - part.low) / part.height - 0.18) / 0.28)
+}
+
+priv fn neck_distance(source: [Position], ids: [u64], p: Position, limit: u64) -> f64 {
+    let step = (ids.len() - 1) / limit + 1
+    let i = 0u64
+    let best = std.f64.INFINITY
+    while i < ids.len() {
+        if ids[i] >= source.len() { return std.f64.NEG_INFINITY }
+        let d = sub3(source[ids[i]], p)
+        best = best.min(dot3(d, d))
+        i += step
+    }
+    best.sqrt()
+}
+
+// A pendant follows its top fastening. The surrounding fabric receives
+// the same sample, with a limited radius and a free lower tail on buckles.
+priv fn neckline_samples(
+    part: NeckPart, source: [Position], fitted: [Position], ids: [u64], support: [u64],
+    first: u32, last: u32, mut anchor: Position, mut samples: [Position],
+) -> u32 {
+    if source.len() != samples.len() || fitted.len() != source.len() || ids.len() < 3 ||
+        !(part.height > 0.0 && part.garment > 0.0) { return 0 }
+    if first != 0 {
+        anchor = panel_zero()
+        let weight = 0.0f64
+        for i in ids {
+            if i >= source.len() { return 0 }
+            let w = dress_ease(((source[i].y - part.low) / part.height - 0.75) / 0.24)
+            anchor = add3(anchor, scale3(fitted[i], w))
+            weight += w
+        }
+        if weight <= 0.0 { return 2 }
+        anchor = divide3(anchor, weight)
+    }
+    if !finite3(anchor) { return 0 }
+    let size = part.height.min(part.garment * 0.08)
+    let radius = if part.central != 0 { 0.32 * size } else { 0.01 * part.garment }
+    let fade = if part.central != 0 { 0.70 * size } else { 0.025 * part.garment }
+    for i in support {
+        if i >= source.len() { return 0 }
+        let d = neck_distance(source, ids, source[i], 96)
+        if d < 0.0 { return 0 }
+        let amount = (1.0 - dress_ease((d - radius) / fade)) * neck_grip(part, source[i])
+        if amount > 0.0 { samples[i] = pattern_mix(fitted[i], anchor, amount) }
+    }
+    if last != 0 {
+        for i in ids {
+            if i >= source.len() { return 0 }
+            samples[i] = pattern_mix(fitted[i], anchor, neck_grip(part, source[i]))
+        }
+    }
+    1
+}
+
+// Sample the rigid settings in placement order. Each setting retains its
+// own anchor across all support pages, even if a neighbour has no grip.
+@export("ad_neckline_samples")
+pub fn neck_samples(
+    plan: NeckPlan, source: [Position], fitted: [Position], ids: [u64], upper: [u64],
+    mut step: NeckStep, mut anchor: Position, mut samples: [Position],
+) -> u32 {
+    if !neck_layout(plan, source.len(), ids.len()) || upper.len() != plan.upper ||
+        fitted.len() != source.len() || samples.len() != source.len() ||
+        step.piece >= 3 || step.pass != 0 { return 0 }
+    while step.piece < 3 {
+        let k = step.piece
+        let setting = ids[plan.ends[k + 2]..plan.ends[k + 3]]
+        if setting.len() != 0 {
+            let support = if plan.parts[k].central != 0 { ids[..plan.ends[0]] } else { upper }
+            if (step.next != 0 && step.next >= support.len()) || step.next % 512 != 0 { return 0 }
+            let end = std.num.min(step.next + 512, support.len())
+            let status = neckline_samples(plan.parts[k], source, fitted, setting, support[step.next..end],
+                if step.next == 0 { 1u32 } else { 0 }, if end == support.len() { 1u32 } else { 0 },
+                mut anchor, mut samples)
+            if status == 0 { return 0 }
+            if status == 1 && end < support.len() { step.next = end; return 2 }
+            step.piece += 1
+            step.next = 0
+            if plan.ends[k + 3] < ids.len() { return 2 }
+            step.piece = 3
+            return 1
+        }
+        if step.next != 0 { return 0 }
+        step.piece += 1
+    }
+    1
+}

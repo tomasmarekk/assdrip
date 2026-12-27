@@ -1,0 +1,81 @@
+namespace ad_core
+
+test "panel seams retain distinct zero signs and chain consecutive panels" {
+    let a = point3(0.0, 1.0, 2.0)
+    let b = point3(-0.0, 1.0, 2.0)
+    let points = [a, b, a]
+    let ids = [2u64, 0, 1, 0, 2, 1, 0]
+    let ends = [2u64, 3, 5, 7]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }; 2]
+    let buckets = [0u32; 1]
+    let latest = [0u32; 2]
+    let pairs = [0u32; 14]
+    let cursor = ChartCursor {}
+    assert ground_seams(points, ids, ends, mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 7
+    assert cursor.next == 7 && cursor.used == 2 && cursor.panel == 4
+    assert pairs[..6].eq([2, 0, 3, 1, 3, 2])
+}
+
+test "a repeated panel key crosses two full seam batches without adding self edges" {
+    let points = [point3(0.0, 0.0, 0.0)]
+    let ids = Vec.filled<u64>(8193, 0)
+    let ends = [1u64, 8192, 8193]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let buckets = [0u32; 1]
+    let latest = [0u32; 1]
+    let pairs = Vec.filled<u32>(8192, 0)
+    let cursor = ChartCursor {}
+    for expected in [3u64, 1, 3] {
+        assert ground_seams(points, ids, ends, mut sites, mut buckets, mut latest,
+            mut pairs, mut cursor) == expected
+    }
+    assert pairs[..2].eq([2, 1])
+    assert cursor.panel == 3 && cursor.next == 8193 && cursor.used == 1
+}
+
+test "panel seam rejects stale cursors incomplete rows and bad point IDs" {
+    let points = [point3(0.0, 0.0, 0.0)]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let buckets = [0u32; 1]
+    let latest = [0u32; 1]
+    let pairs = [0u32; 2]
+    let cursor = ChartCursor {}
+    assert ground_seams(points, [0], [1], mut sites, mut buckets, mut latest,
+        mut pairs[..1], mut cursor) == 0
+    assert ground_seams(points, [1], [1], mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 0
+    assert ground_seams(points, [0], [1, 0, 1], mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 0
+    cursor.panel = 1
+    assert ground_seams(points, [0], [1], mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 0
+}
+
+test "empty charts keep the original seam indices across bounded pages" {
+    let points = [point3(0.0, 0.0, 0.0)]
+    let sites = [ExactSite { key: [0; 3], child: [0; 2] }]
+    let buckets = [0u32; 1]
+    let latest = [0u32; 1]
+    let pairs = [0u32; 4]
+    let cursor = ChartCursor {}
+    assert ground_seams(points, [0], [0, 1], mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 1
+    assert cursor.next == 1 && cursor.panel == 2 && latest[0] == 1
+
+    cursor = ChartCursor {}
+    buckets[0] = 0
+    let ends = Vec.filled<u64>(8195, 1)
+    ends[0] = 0
+    ends[8193] = 2
+    ends[8194] = 2
+    for done in [4096u64, 8192] {
+        assert ground_seams(points, [0,0], ends, mut sites, mut buckets, mut latest,
+            mut pairs, mut cursor) == 1
+        assert cursor.next == 1 && cursor.panel == done && cursor.used == 1
+    }
+    assert ground_seams(points, [0,0], ends, mut sites, mut buckets, mut latest,
+        mut pairs, mut cursor) == 3
+    assert pairs[..2].eq([8193,1])
+    assert cursor.next == 2 && cursor.panel == ends.len()
+}

@@ -1,0 +1,282 @@
+namespace ad_core
+
+// Boundary edges are sorted pairs of original vertex IDs. Store the two
+// neighbours in encounter order and reserve zero for an absent link.
+priv fn cuff_link(mut links: [u64], a: u64, b: u64) -> bool {
+    if links[a] >> 32 != 0 { return false }
+    links[a] = (links[a] << 32) | (b + 1)
+    true
+}
+
+priv fn cuff_distance_sq(a: Position, b: Position) -> f64 {
+    let v = sub3(a, b)
+    dot3(v, v)
+}
+
+// Stable insertion order resolves ties in wrist size and finger distance.
+priv fn cuff_rank(mut points: [Position], origin: Position, farthest: bool) {
+    for i in 1..points.len() {
+        let v = points[i]
+        let d = cuff_distance_sq(v, origin)
+        let j = i
+        while j > 0 {
+            let other = cuff_distance_sq(points[j - 1], origin)
+            if (farthest && d <= other) || (!farthest && d >= other) { break }
+            points[j] = points[j - 1]
+            j -= 1
+        }
+        points[j] = v
+    }
+}
+
+/// A detached fingerless glove has one large wrist and five finger holes.
+/// Reject a torn or branched boundary before fitting either hand.
+priv fn cuff_openings(points: [Position], edges: [u64], mut links: [u64], mut holes: [Position]) -> u32 {
+    if holes.len() != 6 || points.len() > 0xffffffff { return 0 }
+    if edges.len() < 30 || edges.len() > points.len() { return 2 }
+    if links.len() != points.len() { return 0 }
+    for link in mut links { link = 0 }
+    for edge in edges {
+        let a = edge >> 32
+        let b = edge & 0xffffffff
+        if a >= points.len() || b >= points.len() { return 0 }
+        if !cuff_link(mut links, a, b) || !cuff_link(mut links, b, a) { return 2 }
+    }
+    let radii = [0.0f64; 6]
+    let ring = Vec.filled(edges.len(), 0u32)
+    let count = 0u64
+    for start in 0..links.len() {
+        if links[start] == 0 { continue }
+        if count == 6 { return 2 }
+        let current = start
+        let previous = start
+        let sum = panel_zero()
+        let n = 0u64
+        while n < ring.len() {
+            let pair = links[current]
+            if pair >> 32 == 0 { return 2 }
+            links[current] = 0
+            let a = (pair >> 32) - 1
+            let b = (pair & 0xffffffff) - 1
+            ring[n] = current.to_u32()
+            n += 1
+            sum = add3(sum, points[current])
+            let next = if a == previous { b } else { a }
+            previous = current
+            current = next
+            if current == start { break }
+        }
+        if current != start || n < 5 { return 2 }
+        let center = divide3(sum, n.to_f64())
+        let radius = 0.0f64
+        for i in 0..n { radius += cuff_distance_sq(points[ring[i].to_u64()], center).sqrt() }
+        radius = radius / n.to_f64()
+        if !radius.is_finite() { return 0 }
+        let at = count
+        while at > 0 && radius > radii[at - 1] {
+            radii[at] = radii[at - 1]
+            holes[at] = holes[at - 1]
+            at -= 1
+        }
+        radii[at] = radius
+        holes[at] = center
+        count += 1
+    }
+    if count != 6 || radii[0] < 1.6 * radii[1] || radii[5] < 0.002 { return 2 }
+    let sum = panel_zero()
+    for i in 1..6u64 { sum = add3(sum, holes[i]) }
+    let center = divide3(sum, 5.0)
+    cuff_rank(mut holes[1..], center, true)
+    let thumb = holes[1]
+    if cuff_distance_sq(thumb, center).sqrt() < 1.25 * cuff_distance_sq(holes[2], center).sqrt() {
+        return 2
+    }
+    cuff_rank(mut holes[2..], thumb, false)
+    1
+}
+
+priv fn cuff_frame(p: [Position]) -> Option<[Position; 3]> {
+    let sum = panel_zero()
+    for i in 2..6u64 { sum = add3(sum, p[i]) }
+    let .Some(forward) = unit3(sub3(divide3(sum, 4.0), p[0])) else { return .None }
+    let .Some(normal) = unit3(cross3(sub3(p[2], p[5]), forward)) else { return .None }
+    .Some([cross3(forward, normal), forward, normal])
+}
+
+priv fn cuff_pose(p: Position, src: Position, dst: Position, r: [Position; 3], height: f64) -> Position {
+    add3(dst, scale3(columns3(r, sub3(p, src)), height))
+}
+
+/// The first joint pair defines the wrist. The following five are finger
+/// segments ordered from thumb to pinky. Weight residuals by opening distance.
+priv fn cuff_map(
+    points: [Position], ids: [u64], src: [Position], bones: [Position], height: f64, mut out: [Position],
+) -> u32 {
+    if ids.len() != out.len() || src.len() != 6 || bones.len() != 12 || !height.is_finite() { return 0 }
+    let dst = [panel_zero(); 6]
+    for i in 0..6u64 {
+        let t = if i == 0 { 0.17f64 } else { 0.55f64 }
+        dst[i] = pattern_mix(bones[2 * i], bones[2 * i + 1], t)
+    }
+    let .Some(a) = cuff_frame(src) else { return 2 }
+    let .Some(b) = cuff_frame(dst) else { return 2 }
+    let r = joint_product(b, transpose_joint(a))
+    let correction = [panel_zero(); 6]
+    for i in 0..6u64 {
+        correction[i] = sub3(dst[i], cuff_pose(src[i], src[0], dst[0], r, height))
+        if pattern_norm(correction[i]) > 0.02 * height { return 2 }
+    }
+    for i in 0..ids.len() {
+        if ids[i] >= points.len() { return 0 }
+        let p = points[ids[i]]
+        let sum = panel_zero()
+        let total = 0.0f64
+        for j in 0..6u64 {
+            let d = cuff_distance_sq(p, src[j]) + 0.000025
+            let w = 1.0 / (d * d)
+            sum = add3(sum, scale3(correction[j], w))
+            total += w
+        }
+        if !(total > 0.0) { return 0 }
+        let result = add3(cuff_pose(p, src[0], dst[0], r, height), divide3(sum, total))
+        if !finite3(result) { return 0 }
+        out[i] = result
+    }
+    1
+}
+
+// Keep the first selected index for bitwise-coincident vertices. Here a
+// signed zero separates a seam, while a material cut may join those copies.
+priv fn cuff_order(a: Position, b: Position) -> Ordering {
+    a.x.to_bits().cmp(b.x.to_bits())
+        .then(a.y.to_bits().cmp(b.y.to_bits()))
+        .then(a.z.to_bits().cmp(b.z.to_bits()))
+}
+
+priv fn cuff_weld(points: [Position], ids: [u64], mut links: [u64]) -> bool {
+    let order = Vec.with_capacity<u32>(ids.len())
+    for i in 0..ids.len() {
+        if ids[i] >= points.len() { return false }
+        order.push(i.to_u32())
+    }
+    order.sort_unstable_by { a, b =>
+        cuff_order(points[ids[a.to_u64()]], points[ids[b.to_u64()]]).then(a.cmp(b))
+    }
+    let first = ids[order[0].to_u64()]
+    for k in order {
+        let id = ids[k.to_u64()]
+        if !(cuff_order(points[first], points[id]) is .Equal) { first = id }
+        links[id] = first + 1
+    }
+    true
+}
+
+priv fn cuff_node(links: [u64], id: u32) -> u64 {
+    if id.to_u64() < links.len() { links[id.to_u64()] } else { 0 }
+}
+
+// Sort by (min, max) vertex ID to recover the original rim traversal.
+// Reuse the edge storage, retaining only edges incident to one face.
+priv fn cuff_rim(
+    points: [Position], mut edges: [u64], mut links: [u64], mut holes: [Position],
+) -> u32 {
+    std.slice.sort_unstable(mut edges)
+    let n = 0u64
+    let i = 0u64
+    while i < edges.len() {
+        let key = edges[i]
+        i += 1
+        if i < edges.len() && edges[i] == key {
+            i += 1
+            if i < edges.len() && edges[i] == key { return 2 }
+        } else {
+            edges[n] = key
+            n += 1
+        }
+    }
+    cuff_openings(points, edges[..n], mut links, mut holes)
+}
+
+@repr(C)
+pub struct CuffFit {
+    pub holes: [Position; 6]
+    pub height: f64
+    pub count: u64
+    pub next: u64
+    pub used: u64
+    pub required: u64
+    pub side: u32
+    pub phase: u32
+}
+
+/// The original ID order stays in the prefix. The tail grows by at most
+/// one face batch beyond the selected edges, even for a whole costume.
+/// Return 3 to supply scratch for another batch, 4 for the hand landmarks,
+/// 5 between output batches, 1 on success, 2 for a rejected hand.
+@export("ad_cuff_place")
+pub fn cuff_place(
+    mut task: CuffFit, points: [Position], faces: [Triangle], mut ids: [u64],
+    mut links: [u64], bones: [Position], mut out: [Position],
+) -> u32 {
+    if task.side > 1 || task.phase > 3 || points.len() > 0xffffffff { return 0 }
+    let start = task.next
+    if task.phase == 0 {
+        if ids.len() > 0xffffffff || task.count != 0 || task.used != 0 || start != 0 { return 0 }
+        let sign = if task.side == 0 { -1.0f64 } else { 1.0f64 }
+        let band = empty_band()
+        for i in 0..ids.len() {
+            let id = ids[i]
+            if id >= points.len() { return 0 }
+            let p = points[id]
+            if p.x * sign > 0.0 {
+                include_point(mut band, p)
+                ids[task.count] = id
+                task.count += 1
+            }
+        }
+        let size = sub3(band.hi, band.lo)
+        if task.count == 0 || size.x.max(size.y).max(size.z) > 0.13 { return 2 }
+        task.phase = 1
+        task.required = task.count + 3 * std.num.min(faces.len(), 4096)
+        return 3
+    }
+    let n = task.count
+    if n == 0 || n > 0xffffffff || n > ids.len() { return 0 }
+    if task.phase == 3 {
+        if start >= n || out.len() != n { return 0 }
+        let end = start + std.num.min(n - start, 2048)
+        let status = cuff_map(points, ids[start..end], task.holes, bones, task.height, mut out[start..end])
+        if status != 1 { return status }
+        task.next = end
+        return if end == n { 1 } else { 5 }
+    }
+    if links.len() != points.len() || task.used > ids.len() - n || start > faces.len() { return 0 }
+    if task.phase == 2 {
+        if start != faces.len() { return 0 }
+        let status = cuff_rim(points, mut ids[n..n+task.used], mut links, mut task.holes)
+        if status != 1 { return status }
+        task.phase = 3
+        task.next = 0
+        return 4
+    }
+    let end = start + std.num.min(faces.len() - start, 4096)
+    if ids.len() - n - task.used < 3 * (end - start) { return 0 }
+    if start == 0 && !cuff_weld(points, ids[..n], mut links) { return 0 }
+    for f in faces[start..end] {
+        let a = cuff_node(links, f.a)
+        let b = cuff_node(links, f.b)
+        let c = cuff_node(links, f.c)
+        if a == 0 && b == 0 && c == 0 { continue }
+        if a == 0 || b == 0 || c == 0 { return 2 }
+        if a > points.len() || b > points.len() || c > points.len() { return 0 }
+        let k = n + task.used
+        ids[k] = brush_edge(a - 1, b - 1)
+        ids[k + 1] = brush_edge(b - 1, c - 1)
+        ids[k + 2] = brush_edge(c - 1, a - 1)
+        task.used += 3
+    }
+    task.next = end
+    task.required = n + task.used + 3 * std.num.min(faces.len() - end, 4096)
+    if end == faces.len() { task.phase = 2 }
+    3
+}

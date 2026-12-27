@@ -1,0 +1,173 @@
+namespace ad_core
+
+priv fn skin_transforms() -> [f64; 32] {
+    [
+        0.0, 1.0, 0.0, 0.0,
+        -1.0, 0.0, 0.0, 0.0,
+        0.0, 0.0, 2.0, 0.0,
+        4.0, -2.0, 7.0, 1.0,
+
+        0.0, 0.0, 1.0, 0.0,
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        -3.0, 1.0, 0.0, 1.0,
+    ]
+}
+
+test "deform blends column-major transforms in separate CSR rows" {
+    let positions = [point3(1.0, 2.0, 3.0), point3(-2.0, 1.0, -1.0)]
+    let pairs = [Influence { bone: 0, weight: 0.25 }, Influence { bone: 1, weight: 0.75 },
+        Influence { bone: 1, weight: 1.0 }]
+    let output = [point3(0.0, 0.0, 0.0); 2]
+    assert deform(positions, skin_transforms(), [0, 2, 3], pairs, mut output) == 1
+    assert output[0] == point3(-0.25, 2.75, 4.0)
+    assert output[1] == point3(-2.0, 0.0, -2.0)
+}
+
+test "deform agrees with analytic affine blends" (seed: u64) {
+    let a = (seed % 257).to_f64() / 256.0
+    let b = 1.0 - a
+    let x = (seed % 47).to_f64() - 23.0
+    let y = (seed % 79).to_f64() - 39.0
+    let z = (seed % 31).to_f64() - 15.0
+    let output = [point3(0.0, 0.0, 0.0)]
+    let pairs = [Influence { bone: 0, weight: a.to_f32() }, Influence { bone: 1, weight: b.to_f32() }]
+    assert deform([point3(x, y, z)], skin_transforms(), [0, 2], pairs, mut output) == 1
+    assert output[0].x == a * (4.0 - y) + b * (y - 3.0)
+    assert output[0].y == a * (x - 2.0) + b * (1.0 + z)
+    assert output[0].z == a * (7.0 + 2.0 * z) + b * x
+}
+
+test "deform rejects malformed array lengths and absent bones" {
+    let t = skin_transforms()
+    let p = [point3(1.0, 2.0, 3.0)]
+    let pair = [Influence { bone: 0, weight: 1.0 }]
+    let output = [point3(0.0, 0.0, 0.0)]
+    assert deform(p, t[0..0], [0, 1], pair, mut output) == 0
+    assert deform(p, t[0..31], [0, 1], pair, mut output) == 0
+    assert deform(p, t, [0, 1], pair[0..0], mut output) == 0
+    assert deform(p, t, [0, 1], pair, mut output[0..0]) == 0
+    assert deform(p[0..0], t, [0, 1], pair, mut output) == 0
+    assert deform(p[0..0], t, [0], pair[0..0], mut output[0..0]) == 1
+}
+
+test "deform rejects missing, empty, decreasing and oversized CSR ranges" {
+    let t = skin_transforms()
+    let p = [point3(1.0, 2.0, 3.0)]
+    let pair = [Influence { bone: 0, weight: 1.0 }]
+    let output = [point3(0.0, 0.0, 0.0)]
+    assert deform(p, t, [0], pair, mut output) == 0
+    assert deform(p, t, [0, 0], pair, mut output) == 0
+    assert deform(p, t, [1, 0], pair, mut output) == 0
+    assert deform(p, t, [0, 0xffffffff], pair, mut output) == 0
+    assert deform(p, t, [0, 1], [Influence { bone: 2, weight: std.f32.from_bits(0x3f800000) }], mut output) == 0
+    assert deform(p, t, [0, 1], [Influence { bone: 0xffffffff, weight: std.f32.from_bits(0x3f800000) }], mut output) == 0
+}
+
+test "deform rejects nonfinite results and overflow" {
+    let t = skin_transforms()
+    let p = [point3(1.0, 2.0, 3.0)]
+    let pair = [Influence { bone: 0, weight: 1.0 }]
+    let output = [point3(0.0, 0.0, 0.0)]
+    assert deform(p, t, [0, 1], [Influence { bone: 0, weight: std.f32.from_bits(0x7fc00000) }], mut output) == 0
+    assert deform(p, t, [0, 1], [Influence { bone: 0, weight: std.f32.from_bits(0x7f800000) }], mut output) == 0
+    p[0].z = std.f64.from_bits(0x7fefffffffffffff)
+    assert deform(p, t, [0, 1], pair, mut output) == 0
+    p[0].z = std.f64.from_bits(0x7ff0000000000000)
+    assert deform(p, t, [0, 1], pair, mut output) == 0
+    p[0].z = 3.0
+    t[12] = std.f64.from_bits(0x7ff8000000000000)
+    assert deform(p, t, [0, 1], pair, mut output) == 0
+}
+
+test "deform bind review measures original height and checks the entire skin" {
+    let positions = [point3(1.0, 2.0, 3.0), point3(-2.0, 1.0, -1.0)]
+    let pairs = [Influence { bone: 0, weight: 0.25 }, Influence { bone: 1, weight: 0.75 },
+        Influence { bone: 1, weight: 1.0 }]
+    let metrics = BindMetrics { error_m: 0.0, height_cm: 0.0 }
+    let t = skin_transforms()
+    assert profile_bind(positions, t, [0, 2, 3], pairs, mut metrics) == 2
+    assert metrics.error_m == 3.125f64.sqrt() && metrics.height_cm == 100.0
+    // Neither malformed final row may be overlooked after the first mismatch.
+    assert profile_bind(positions, t, [0, 2, 2], pairs, mut metrics) == 0
+    pairs[2].bone = 2
+    assert profile_bind(positions, t, [0, 2, 3], pairs, mut metrics) == 0
+    assert profile_bind(positions, t[0..31], [0, 2, 3], pairs, mut metrics) == 0
+    assert profile_bind(positions[0..0], t, [0], pairs, mut metrics) == 1
+    assert metrics.error_m == 0.0 && metrics.height_cm == -std.f64.INFINITY
+}
+
+test "deform bind review includes the exact tolerance" {
+    let positions = [point3(0.0, 0.0, 0.0)]
+    let pairs = [Influence { bone: 0, weight: 1.0 }]
+    let metrics = BindMetrics { error_m: 0.0, height_cm: 0.0 }
+    let t = skin_transforms()
+    t[12] = 1e-6
+    t[13] = 0.0
+    t[14] = 0.0
+    assert profile_bind(positions, t, [0, 1], pairs, mut metrics) == 1
+    assert metrics.error_m == 1e-6 && metrics.height_cm == 0.0
+    t[12] = std.f64.from_bits(t[12].to_bits() + 1)
+    assert profile_bind(positions, t, [0, 1], pairs, mut metrics) == 2
+    assert metrics.error_m == t[12]
+}
+
+test "one sample supplies both layers, without publishing an invalid second skin" {
+    let identity: [f64; 32] = [
+        1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0,
+        1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0,
+    ]
+    let p = [point3(1.0, 2.0, 3.0)]
+    let a = [Influence { bone: 0, weight: 1.0 }]
+    let b = [Influence { bone: 1, weight: 1.0 }]
+    let body = [point3(0.0, 0.0, 0.0)]
+    let cloth = [point3(0.0, 0.0, 0.0)]
+    let none: [BindMetrics; 0] = []
+    let m = identity
+    m[12] = 4.0
+    m[29] = -2.0
+    let globals = skin_transforms()
+    assert deform_frame(globals, mut m, p, [0,1], a, mut body, p, [0,1], b, mut cloth, mut none) == 1
+    assert body[0] == point3(2.0, 3.0, 13.0) && cloth[0] == point3(-3.0, 4.0, 1.0)
+    assert deform_frame(m, mut identity[0..0], p, [0,1], a, mut cloth, p, [0,1], b, mut body, mut none) == 1
+    assert cloth[0] == point3(2.0, 3.0, 13.0) && body[0] == point3(-3.0, 4.0, 1.0)
+    assert deform_frame(m, mut identity[0..0], p, [0,1], a, mut body, p, [0,0], b, mut cloth, mut none) == 0
+    assert deform_frame(m, mut identity[0..0], p, [0,1], a, mut body, p, [0,1], b, mut cloth[0..0], mut none) == 0
+    assert deform_frame(m, mut identity[0..16], p, [0,1], a, mut body, p, [0,1], b, mut cloth, mut none) == 0
+    assert deform_frame(m, mut identity[0..0], p, [0,1], a, mut body, [], [], [], mut cloth[0..0], mut none) == 1
+}
+
+test "deform can return just the palette or measure a complete reference pose" {
+    let identity: [f64; 16] = [
+        1.0,0.0,0.0,0.0, 0.0,1.0,0.0,0.0, 0.0,0.0,1.0,0.0, 0.0,0.0,0.0,1.0,
+    ]
+    let bind = identity
+    bind[12] = 4.0
+    let inverse = identity
+    inverse[12] = -4.0
+    let p = [point3(0.0, 1.0, 0.0), point3(0.0, 2.0, 0.0)]
+    let pairs = [Influence { bone: 0, weight: 1.0 }; 2]
+    let none: [Position; 0] = []
+    let garment: [Position; 0] = []
+    let review = [BindMetrics { error_m: 9.0, height_cm: 9.0 }; 2]
+    let palette = inverse
+    assert deform_frame(bind, mut palette, [], [], [], mut none, [], [], [], mut garment, mut review[0..0]) == 1
+    assert palette == identity
+    assert deform_frame(bind, mut inverse, p, [0,1,2], pairs, mut none,
+        [], [], [], mut garment, mut review[0..1]) == 1
+    assert review[0].error_m == 0.0 && review[0].height_cm == 100.0
+    assert deform_frame(bind, mut palette, p, [0,1,2], pairs, mut none,
+        [], [], [], mut garment, mut review[0..1]) == 2
+    assert review[0].error_m == 4.0
+    assert deform_frame(bind, mut palette, p, [0,1,1], pairs, mut none,
+        [], [], [], mut garment, mut review[0..1]) == 0
+    assert review[0].error_m == 4.0
+    let out = p
+    assert deform_frame(bind, mut palette, p, [0,1,2], pairs, mut out,
+        [], [], [], mut garment, mut review[0..1]) == 0
+    assert deform_frame(bind, mut palette, p, [0,1,2], pairs, mut none,
+        p, [0,1,2], pairs, mut out, mut review[0..1]) == 0
+    assert deform_frame(bind, mut palette, p, [0,1,2], pairs, mut none,
+        [], [], [], mut garment, mut review) == 0
+    assert review[1].error_m == 9.0 && out == p
+}

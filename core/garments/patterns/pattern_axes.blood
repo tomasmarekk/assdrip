@@ -1,0 +1,541 @@
+namespace ad_core
+
+// The first four codes are the same cuts as the grading tables.
+priv const AXIS_OUTFIT: u32 = 4
+priv const AXIS_GROUND: u32 = 5
+priv const AXIS_RAISED: u32 = 6
+priv const AXIS_SHOULDERS: u32 = 7
+
+// Negating an entire column, including its zero components, matches
+// a signed coordinate axis from the source application's rest frame.
+priv fn negative_axis(i: u32) -> Position { scale3(head_axis(i), -1.0) }
+
+priv fn axis_flip(basis: [Position; 3], signs: Position) -> [Position; 3] {
+    let flip = [point3(signs.x, 0.0, 0.0), point3(0.0, signs.y, 0.0), point3(0.0, 0.0, signs.z)]
+    [columns3(flip, basis[0]), columns3(flip, basis[1]), columns3(flip, basis[2])]
+}
+
+// Wide trousers can touch at the ankles, leaving no gap to resolve
+// the sign. Use the ground only when both horizontal axes cross zero.
+priv fn ground_legs(lo: Position, hi: Position, mid: Position, size: Position) -> bool {
+    hi.z <= 0.0 && size.z > size.x.max(size.y) * 0.9 && hi.z > -1.65 * size.z &&
+        mid.x.abs().max(mid.y.abs()) < size.x.max(size.y) * 0.16 &&
+        lo.x < 0.0 && hi.x > 0.0 && lo.y < 0.0 && hi.y > 0.0
+}
+
+// A rest-pose top can remain at chest height above an isolated ground
+// origin. On a long-sleeved shirt the cuff span can instead run along Z.
+priv fn raised_axis(
+    lo: Position, hi: Position, mid: Position, size: Position, shoulders: bool,
+) -> Option<[Position; 3]> {
+    if shoulders && lo.x > head_extent(size) * 0.55 && mid.x < 6.0 * size.x &&
+        mid.y.abs().max(mid.z.abs()) < 0.18 * size.z && size.z > size.y * 1.35 &&
+        size.x > size.y && lo.z < 0.0 && hi.z > 0.0 {
+        return .Some([head_axis(1), head_axis(2), head_axis(0)])
+    }
+    let width = size.x.max(size.y)
+    if hi.z >= -width * 0.44 || -mid.z < head_extent(size) * 0.85 ||
+        -mid.z > width * 8.0 || size.z < width * 0.20 ||
+        !(lo.x <= 0.0 && hi.x > 0.0 && lo.y <= 0.0 && hi.y > 0.0) ||
+        mid.x.abs().max(mid.y.abs()) > width * 0.16 { return .None }
+    let up = if size.y > size.x * 1.05 {
+        [head_axis(2), negative_axis(0), negative_axis(1)]
+    } else {
+        [head_axis(0), head_axis(2), negative_axis(1)]
+    }
+    if columns3(up, mid).z < -0.035 * width {
+        up = axis_flip(up, point3(-1.0, 1.0, -1.0))
+    }
+    .Some(up)
+}
+
+// A broad hem and fasteners repeated down one side of the chest and
+// waist distinguish a thick Z-up waistcoat from a short sideways shirt.
+priv fn waistcoat_axis(size: Position, mid: Position, points: [Position]) -> Option<[Position; 3]> {
+    if !(size.x >= 0.0 && size.y > 0.0) { return .None }
+    let ratio = size.x / size.y
+    if ratio < 1.12 || ratio >= 1.32 || size.z / size.x < 1.12 || size.z / size.x >= 2.1 { return .None }
+    let width = [0.0f64; 2]
+    let front = [[0u64; 4]; 2]
+    for p in points {
+        let q = hood_local(p, mid, size)
+        if q.z.abs() >= 0.3 {
+            let side = if q.z > 0.0 { 1u64 } else { 0u64 }
+            width[side] = width[side].max(q.x.abs())
+        }
+        if q.x.abs() < 0.22 && q.y.abs() > 0.2 && q.z.abs() < 0.36 {
+            let band = std.num.min(((q.z + 0.36) / 0.18).to_u64(), 3u64)
+            let face = if q.y > 0.0 { 1u64 } else { 0u64 }
+            front[face][band] += 1
+        }
+    }
+    if width[0] < 0.45 || width[1] < 0.30 || width[0] < width[1] + 0.035 { return .None }
+    for i in 0..2u64 {
+        let votes = 0u32
+        for j in 0..4u64 {
+            let n = front[i][j]
+            if n >= 24 && n >= 3 * front[1 - i][j] { votes += 1 }
+        }
+        if votes < 3 { continue }
+        let basis = if i == 1 {
+            [negative_axis(0), head_axis(2), head_axis(1)]
+        } else {
+            [head_axis(0), negative_axis(2), head_axis(1)]
+        }
+        // Broad shoulders can exceed even the hem width. Look for an
+        // inset neckline before choosing which end belongs at the top.
+        let extent = [-1.0f64; 2]
+        for p in points {
+            let q = columns3(basis, hood_local(p, mid, size))
+            if q.y.abs() > 0.36 {
+                let end = if q.y > 0.0 { 1u64 } else { 0u64 }
+                extent[end] = extent[end].max(q.z)
+            }
+        }
+        if extent[0] > -1.0 && extent[0] < 0.18 && extent[1] > 0.35 {
+            return .Some(axis_flip(basis, point3(-1.0, -1.0, 1.0)))
+        }
+        return .Some(basis)
+    }
+    .None
+}
+
+// Use extents instead of vertex counts so decorative seams do not choose
+// the orientation. A T-pose takes precedence over a small collar gap.
+priv fn reverse_axis(
+    cut: u32, up: [Position; 3], size: Position, mid: Position, points: [Position],
+) -> bool {
+    let v = columns3(up, size)
+    let span = point3(v.x.abs(), v.y.abs(), v.z.abs())
+    let range = high3(span, head_splat(1e-12))
+    let middle = [1.0f64; 2]
+    let width = [0.0f64; 2]
+    let low = [1.0f64; 4]
+    let high = [-1.0f64; 4]
+    for p in points {
+        let local = columns3(up, sub3(p, mid))
+        let x = local.x / range.x
+        let y = local.y / range.y
+        let d = x.abs()
+        if y.abs() >= 0.25 {
+            let end = if y > 0.0 { 1u64 } else { 0u64 }
+            middle[end] = middle[end].min(d)
+            width[end] = width[end].max(d)
+        }
+        if (d >= 0.2 && d < 0.28) || d > 0.42 {
+            let side = if x > 0.0 { 2u64 } else { 0u64 }
+            let band = if d > 0.42 { side + 1 } else { side }
+            low[band] = low[band].min(y)
+            high[band] = high[band].max(y)
+        }
+    }
+    if cut == AXIS_OUTFIT && (width[1] - width[0]).abs() > 0.15 { return width[1] < width[0] }
+    if (cut == GRADE_LEGS || cut == AXIS_OUTFIT) && middle[0] < 1.0 && middle[1] < 1.0 &&
+        (middle[1] - middle[0]).abs() > 0.035 { return middle[1] > middle[0] }
+    if cut == GRADE_SLEEVES && span.x > 1.3 * span.y {
+        for k in 0..4u64 { if high[k] < low[k] { return false } }
+        for k in [0u64, 2] {
+            if low[k + 1] + high[k + 1] <= low[k] + high[k] + 0.16 { return false }
+        }
+        return true
+    }
+    cut == GRADE_SKIRT && (width[1] - width[0]).abs() > 0.05 && width[1] > width[0]
+}
+
+priv fn source_axis(
+    cut: u32, lo: Position, hi: Position, points: [Position],
+) -> Option<[Position; 3]> {
+    let size = sub3(hi, lo)
+    let mid = scale3(add3(lo, hi), 0.5)
+    if cut == AXIS_GROUND {
+        if !ground_legs(lo, hi, mid, size) { return .None }
+        return .Some([head_axis(0), head_axis(2), negative_axis(1)])
+    }
+    if cut == AXIS_RAISED || cut == AXIS_SHOULDERS || cut == GRADE_UPPER {
+        let raised = raised_axis(lo, hi, mid, size, cut == AXIS_SHOULDERS)
+        if cut != GRADE_UPPER { return raised }
+        if raised is .Some(axis) { return .Some(axis) }
+    }
+    // A wide, short shirt should never be tipped onto one cuff.
+    let tall = cut == GRADE_LEGS || cut == AXIS_OUTFIT
+    let up = [head_axis(0), head_axis(1), head_axis(2)]
+    if tall && size.x > size.z.max(size.y) * 1.42 {
+        up = [head_axis(1), negative_axis(2), negative_axis(0)]
+    } else if (tall && size.z > size.y * 1.32 && size.z > size.x * 0.94) ||
+        (!tall && size.y * 1.32 < size.x.min(size.z)) {
+        up = [head_axis(0), negative_axis(2), head_axis(1)]
+    } else {
+        if cut == GRADE_UPPER {
+            if waistcoat_axis(size, mid, points) is .Some(axis) { return .Some(axis) }
+        }
+        return .Some(up)
+    }
+    if reverse_axis(cut, up, size, mid, points) {
+        up = axis_flip(up, point3(1.0, -1.0, -1.0))
+    }
+    .Some(up)
+}
+
+/// Return 1 with three matrix columns, 2 for an inconclusive origin
+/// probe or 0 on invalid input. A complete cut always has an axis.
+priv fn pattern_orient(
+    cut: u32, lo: Position, hi: Position, points: [Position], mut axis: [Position],
+) -> u32 {
+    if cut > AXIS_SHOULDERS || !finite3(lo) || !finite3(hi) || axis.len() != 3 { return 0 }
+    let .Some(basis) = source_axis(cut, lo, hi, points) else { return 2 }
+    for i in 0..3u64 { axis[i] = basis[i] }
+    1
+}
+
+priv const AXIS_TRIAL: u32 = 8
+priv const AXIS_EXTENDED: u32 = 9
+
+// Retain the chosen columns across pages. A skirt uses the same cursor
+// for four sweeps of the source. A sleeve uses it for both cuff bands.
+priv struct FrameScan {
+    bands: [SkirtBand; 10]
+    score: f64
+    taper: f64
+    pass: u64
+    next: u64
+    cuffs: CuffExtents
+    axis: [Position; 3]
+}
+
+priv fn empty_frame() -> FrameScan {
+    let zero = dress_axis(0.0, 0.0)
+    let empty = SkirtBand { low: zero, high: zero, count: 0, written: 0, sectors: 0 }
+    let cuffs = CuffExtents { low: [0.0; 4], high: [0.0; 4] }
+    FrameScan { bands: [empty; 10], score: 0.0, taper: 0.0, pass: 0, next: 0,
+        cuffs, axis: [panel_zero(); 3] }
+}
+
+priv fn shoulder_axis(
+    fallback: u32, lo: Position, hi: Position, points: [Position], mut axis: [Position],
+) -> u32 {
+    let status = pattern_orient(AXIS_SHOULDERS, lo, hi, [], mut axis)
+    if status != 2 { return status }
+    pattern_orient(fallback, lo, hi, points, mut axis)
+}
+
+// The shoulder trial tests the cuffs in the selected vertical frame.
+// A partial or one-sided signal must never invert the whole garment.
+priv fn trial_axis(lo: Position, hi: Position, points: [Position], mut axis: [Position]) -> u32 {
+    let v = columns3([axis[0], axis[1], axis[2]], sub3(hi, lo))
+    let span = point3(v.x.abs(), v.y.abs(), v.z.abs())
+    if span.x > 1e-9 && span.y / span.x >= 1.04 && span.y / span.x < 1.58 &&
+        span.z / span.x >= 0.37 && span.z / span.x < 0.73 {
+        let basis = PatternBasis { x: axis[0], y: axis[1], z: axis[2] }
+        let status = dropped_reverse(basis, scale3(add3(lo, hi), 0.5), span, points)
+        if status == 0 { return 0 }
+        if status == 1 {
+            let up = axis_flip([axis[0], axis[1], axis[2]], point3(1.0, -1.0, -1.0))
+            for i in 0..3u64 { axis[i] = up[i] }
+        }
+    }
+    1
+}
+
+// Long sleeves are a candidate only after both sides have been inspected.
+// Reuse the orientation cursor, without allocating skirt distances.
+priv fn extended_axis(
+    lo: Position, hi: Position, points: [Position], mut scan: FrameScan,
+) -> u32 {
+    if scan.pass == 0 {
+        if scan.next != 0 || shoulder_axis(GRADE_UPPER, lo, hi, points, mut scan.axis) != 1 { return 0 }
+        scan.cuffs = CuffExtents { low: [std.f64.INFINITY; 4], high: [-std.f64.INFINITY; 4] }
+        // Preserve the cancellation boundary between inference and the first band.
+        scan.pass = 1
+        return 3
+    }
+    if scan.pass != 1 || scan.next > points.len() || scan.next % 2048 != 0 { return 0 }
+    let limit = scan.next + std.num.min(points.len() - scan.next, 2048)
+    let up = PatternBasis { x: scan.axis[0], y: scan.axis[1], z: scan.axis[2] }
+    let status = retention_cuffs(Bounds { low: lo, high: hi }, up, points[scan.next..limit], mut scan.cuffs)
+    if status == 0 { return 0 }
+    if status == 3 { return 2 }
+    scan.next = limit
+    if scan.next < points.len() { 3 } else { status }
+}
+
+/// Resolve a source frame before cutting sections. Return 1 for upright,
+/// 4 for sideways, 2 for an inconclusive probe, 3 to resume and 0 on failure.
+/// The final requested yaw is deferred until leg sections are available.
+priv fn source_frame(
+    cut: u32, turns: u8, source: Bounds, points: [Position],
+    mut scan: FrameScan, mut distances: [f64],
+) -> u32 needs { DressMath } {
+    let lo = source.low
+    let hi = source.high
+    if cut > AXIS_EXTENDED || !finite3(lo) || !finite3(hi) { return 0 }
+    if cut == AXIS_EXTENDED {
+        return extended_axis(lo, hi, points, mut scan)
+    }
+    if cut >= AXIS_GROUND && cut <= AXIS_SHOULDERS {
+        return pattern_orient(cut, lo, hi, points, mut scan.axis)
+    }
+    if turns >= 4 {
+        for i in 0..3u64 { scan.axis[i] = head_axis(i.to_u32()) }
+        return 1
+    }
+    if cut == GRADE_SKIRT {
+        let up = PatternBasis { x: panel_zero(), y: panel_zero(), z: panel_zero() }
+        let status = skirt_upright(lo, hi, points, mut scan, mut distances, mut up)
+        if status == 1 {
+            scan.axis[0] = up.x
+            scan.axis[1] = up.y
+            scan.axis[2] = up.z
+            return 1
+        }
+        if status != 2 { return status }
+    }
+    if cut == GRADE_LEGS && turns == 0 {
+        let status = pattern_orient(AXIS_GROUND, lo, hi, [], mut scan.axis)
+        if status != 2 { return status }
+    }
+    if cut == AXIS_TRIAL {
+        if shoulder_axis(GRADE_SLEEVES, lo, hi, points, mut scan.axis) != 1 { return 0 }
+        if trial_axis(lo, hi, points, mut scan.axis) != 1 { return 0 }
+    } else if pattern_orient(cut, lo, hi, points, mut scan.axis) != 1 { return 0 }
+    if turns == 0 && (cut == GRADE_UPPER || cut == GRADE_SLEEVES || cut == AXIS_OUTFIT || cut == AXIS_TRIAL) {
+        let span = columns3([scan.axis[0], scan.axis[1], scan.axis[2]], sub3(hi, lo))
+        if span.z.abs() > span.x.abs() * 1.35 { return 4 }
+    }
+    1
+}
+
+// All scan state stays inside this operation. Only automatic skirts
+// and extended sleeves used cancellable sweeps in the original fit.
+priv fn orient_pattern_frame(
+    cut: u32, turns: u8, source: Bounds, points: [Position],
+    mut axis: [Position], mut distances: [f64], cancelled: u64 -> bool,
+) -> u32 needs { DressMath } {
+    if axis.len() != 3 { return 0 }
+    let skirt = cut == GRADE_SKIRT && turns < 4
+    let scan = empty_frame()
+    loop {
+        if (skirt || cut == AXIS_EXTENDED) && cancelled(scan.next) { return 3 }
+        let pass = scan.pass
+        let first = scan.next
+        let status = source_frame(cut, turns, source, points, mut scan, mut distances)
+        if status != 3 {
+            if status == 1 || status == 4 {
+                for i in 0..3u64 { axis[i] = scan.axis[i] }
+            }
+            return status
+        }
+        if scan.next > points.len() || scan.pass < pass || (scan.pass == pass && scan.next <= first) { return 0 }
+        if skirt {
+            if scan.pass > 4 || scan.next % 8192 != 0 { return 0 }
+        } else if cut != AXIS_EXTENDED || scan.pass != 1 || scan.next % 2048 != 0 { return 0 }
+    }
+}
+
+/// Return 3 for cancellation. Intermediate sweep statuses never cross the ABI.
+@export("ad_pattern_orient")
+pub fn orient_pattern(
+    cut: u32, turns: u8, source: Bounds, points: [Position],
+    mut axis: [Position], mut distances: [f64], stop: StopToken,
+) -> u32 needs { DressMath, Cancellation } {
+    orient_pattern_frame(cut, turns, source, points, mut axis, mut distances) { _ => stopped(stop) }
+}
+
+// The depth axis may separate two legs on side-facing exports. Require
+// two broad lobes with a central gap on three of five horizontal slices.
+priv fn side_gap(row: [DressAxis], mut depth: [f64]) -> bool {
+    let n = row.len()
+    if n < 4 { return false }
+    let width = row[n - 1].x - row[0].x
+    for i in 0..n { depth[i] = row[i].z }
+    std.slice.sort_unstable_by(mut depth[..n]) { a, b => a.cmp(b) }
+    let lo = depth[0]
+    let hi = depth[n - 1]
+    let span = hi - lo
+    if span <= width * 1.25 { return false }
+    for i in 1..n {
+        let a = depth[i - 1]
+        let b = depth[i]
+        if b - a > (span * 0.05).max(0.012) && a - lo > 0.18 * span &&
+            hi - b > 0.18 * span && (a + b - lo - hi).abs() < 0.34 * span { return true }
+    }
+    false
+}
+
+priv fn pattern_sideways(
+    a: [DressAxis], b: [DressAxis], c: [DressAxis], d: [DressAxis], e: [DressAxis], mut depth: [f64],
+) -> u32 {
+    let votes = 0u32
+    for row in [a, b, c, d, e] {
+        if row.len() > depth.len() { return 0 }
+        if side_gap(row, mut depth) { votes += 1 }
+    }
+    if votes >= 3 { 2 } else { 1 }
+}
+
+// The opening inspector and the editor use the same cut identities.
+// Keep the original cut separate from the coarser fitting and binding routes.
+priv const CUT_PLACED: u8 = 0
+priv const CUT_EXACT: u8 = 1
+priv const CUT_OUTFIT: u8 = 2
+priv const CUT_UPPER: u8 = 3
+priv const CUT_SLEEVES: u8 = 4
+priv const CUT_LEGS: u8 = 5
+priv const CUT_SKIRT: u8 = 6
+
+@repr(C)
+pub struct PatternRoute {
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    pub cuff: f64 = 0.0
+    pub straighten: f64 = 0.0
+    pub points: u64 = 0
+    pub cut: u8 = 0
+    pub posed: u8 = 0
+    pub skip: u8 = 0
+    pub sleeves: u8 = 0
+    pub valid: u8 = 0
+    pub manual: u8 = 0
+    pub exact: u8 = 0
+    pub outfit: u8 = 0
+    pub stockings: u8 = 0
+    pub fastening: u8 = 0
+    pub refine: u8 = 0
+    pub correct: u8 = 0
+    pub compare: u8 = 0
+    pub relief: u8 = 0
+    pub probe: u8 = 0
+    pub armholes: u8 = 0
+    pub maximum: u64 = 0
+    pub lined: u8 = 0
+    pub balance: u8 = 0
+}
+
+// A single loose trim or a single sleeve is insufficient. Rig joints
+// use the positive local X axis on both sides. Match in garment space,
+// keeping the same interpolation order as the reference pose.
+priv fn covered_arms(points: [Position], arms: [Position]) -> bool {
+    if arms.len() != 6 || points.len() < 6 { return false }
+    for i in [1u64, 4] {
+        let elbow = arms[i]
+        let wrist = arms[i + 1]
+        let v = sub3(elbow, wrist)
+        let radius2 = 0.16 * dot3(v, v)
+        let center = add3(scale3(elbow, 1.0 - 0.42), scale3(wrist, 0.42))
+        if i == 1 { center.x = -center.x }
+        let count = 0u8
+        for p in points {
+            let d = sub3(p, center)
+            if dot3(d, d) < radius2 {
+                count += 1
+                if count == 6 { break }
+            }
+        }
+        if count < 6 { return false }
+    }
+    true
+}
+
+// Decide once before opening private work meshes. Zone validation is
+// consumed at registration, after the stocking and mixed-frame shortcuts.
+// A manual placement can still require armhole weights during animation.
+priv fn cut_route(turns: u8, mut p: PatternRoute, fitted: [Position], arms: [Position]) -> bool {
+    if p.cut > CUT_SKIRT || (p.posed | p.skip | p.sleeves | p.lined) > 1 { return false }
+    let automatic = turns == 0 && p.posed == 0 && p.skip == 0
+    let straight = automatic && p.straighten == 0.0
+    let skirt = p.cut == CUT_SKIRT
+    let manual = p.cut == CUT_PLACED || p.cut == CUT_EXACT
+    let outfit = p.cut == CUT_OUTFIT && straight && p.low == 0.052 && p.high == 0.879 &&
+        p.cuff == 0.58 && p.sleeves == 0
+    let compare = straight && (p.cut == CUT_UPPER || p.cut == CUT_SLEEVES)
+    p.valid = layer_flag(p.low >= 0.0 && p.low < 0.9 && p.high >= p.low + 0.02 &&
+        p.high <= 0.95 && p.cuff >= 0.4 && p.cuff <= 0.73 && p.straighten >= -10.0 && p.straighten <= 10.0)
+    p.manual = layer_flag(manual)
+    p.exact = layer_flag(p.cut == CUT_EXACT)
+    p.outfit = layer_flag(outfit)
+    p.stockings = layer_flag(skirt && automatic)
+    p.fastening = layer_flag(straight && p.points >= 100 && (skirt || p.cut == CUT_LEGS || p.cut == CUT_UPPER))
+    p.refine = layer_flag(skirt && straight && p.low == 0.226 && p.high == 0.57)
+    p.correct = layer_flag(!manual && !skirt && p.skip == 0)
+    p.compare = layer_flag(compare)
+    p.relief = layer_flag(outfit || compare || (straight && p.cut == CUT_LEGS))
+    p.probe = layer_flag(outfit || (compare && p.cut == CUT_UPPER))
+    p.armholes = layer_flag(p.cut == CUT_SLEEVES || (manual && (p.sleeves == 1 || p.posed == 1)) ||
+        (p.probe == 1 && covered_arms(fitted, arms)))
+    // Hem weighting follows the same automatic full-length preset as
+    // registration. Never disturb a lining or exceed its profile's cap.
+    p.maximum = author_limit(p.maximum)
+    p.balance = layer_flag(outfit && p.lined == 0 && p.maximum >= 4)
+    true
+}
+
+/// The initial request returns the fitting route before any geometric
+/// inference. Once upright, resolve the same direction with the measured
+/// yaw or leg sections. Keep invalid direction distinct from a bad layout.
+@export("ad_pattern_plan")
+pub fn pattern_plan(
+    requested: u8, automatic: u8, rows: [DressAxis], ends: [u64], mut route: [PatternRoute],
+    fitted: [Position], arms: [Position],
+) -> u32 {
+    if route.len() > 1 || (arms.len() != 0 && arms.len() != 6) ||
+        (route.len() == 0 && (arms.len() != 0 || fitted.len() != 0)) { return 0 }
+    let status = pattern_yaw(requested, automatic, rows, ends)
+    if status == 0 || (route.len() == 1 && !cut_route(requested, mut route[0], fitted, arms)) { return 0 }
+    status
+}
+
+/// The five leg votes use the accepted upright mesh, before any yaw.
+/// Return 1..4 for quarter turns or 5 for a bad direction. Validate the
+/// full bounded grid before reserving only the longest selected row.
+priv fn pattern_yaw(requested: u8, automatic: u8, rows: [DressAxis], ends: [u64]) -> u32 {
+    if automatic > 3 { return 0 }
+    let detected = automatic
+    if ends.len() != 0 {
+        if automatic != 0 || !section_layout(ends, rows.len()) { return 0 }
+        // The 120-section grid rounds 8, 14, 20, 26 and 32 percent to these rows.
+        let need = 0u64
+        for i in [10u64, 17, 24, 31, 38] {
+            need = std.num.max(need, ends[i + 1] - ends[i])
+        }
+        let depth = Vec.filled<f64>(need, 0.0)
+        let vote = pattern_sideways(rows[ends[10]..ends[11]], rows[ends[17]..ends[18]],
+            rows[ends[24]..ends[25]], rows[ends[31]..ends[32]], rows[ends[38]..ends[39]], mut depth)
+        if vote == 0 { return 0 }
+        detected = (vote - 1).to_u8()
+    } else if rows.len() != 0 { return 0 }
+    if requested > 7 { return 5 }
+    1 + accessory_turns(requested, detected).to_u32()
+}
+
+/// The host applies the vertical frame before estimating yaw. A yaw-only
+/// pass must skip the matrix to preserve the sign of zero coordinates.
+priv fn pattern_apply(axis: [Position], turns: u32, mut points: [Position]) -> u32 {
+    if axis.len() != 0 && axis.len() != 3 { return 0 }
+    for p in mut points {
+        let q = if axis.len() == 0 { p } else { columns3([axis[0], axis[1], axis[2]], p) }
+        p = match turns % 4 {
+            1 => point3(-q.z, q.y, q.x),
+            2 => point3(-q.x, q.y, -q.z),
+            3 => point3(q.z, q.y, -q.x),
+            _ => q,
+        }
+    }
+    1
+}
+
+priv fn rotate_pattern(
+    axis: [Position], turns: u32, mut points: [Position], cancelled: u64 -> bool,
+) -> u32 {
+    let first = 0u64
+    while first < points.len() {
+        if cancelled(first) { return 3 }
+        let end = first + std.num.min(points.len() - first, 8192u64)
+        if pattern_apply(axis, turns, mut points[first..end]) != 1 { return 0 }
+        first = end
+    }
+    1
+}
+
+@export("ad_pattern_apply")
+pub fn apply_pattern(axis: [Position], turns: u32, mut points: [Position], stop: StopToken) -> u32 needs { Cancellation } {
+    rotate_pattern(axis, turns, mut points) { _ => stopped(stop) }
+}

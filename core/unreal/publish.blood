@@ -1,0 +1,692 @@
+namespace ad_core
+
+// The primary size is implicit for loose projects, wardrobes and fitting.
+// Only the portable index already counts it. Preserve the empty Studio case
+// where a character is exported without additional sizes or garments.
+priv fn size_count(mode: u32, count: u64, fields: u64, distance: f64, format: [u8]) -> u32 {
+    let valid = match mode {
+        1 => count < 8,
+        2 => count < 8 && (count == 0 || fields != 0),
+        3 => count > 0 && count < 8 && fields == 0 && distance >= 1.0 && distance <= 300.0,
+        4 => count >= 2 && count <= 8 && fields == 2 && std.bytes.eq(format, "assdrip.sizes/1"),
+        _ => false,
+    }
+    if valid { 1 } else { 0 }
+}
+
+@repr(C) @derive(Copy)
+pub struct PublishSource {
+    pub profile: u8
+    pub captured: u8
+    pub clip: u8
+    pub fit: u8
+    pub linked: u8
+    pub weighted: u8
+    pub layout: u8
+    // A standalone snapshot has no corresponding wardrobe layer.
+    pub name: u8 = 0
+    pub visible: u8 = 0
+    pub active: u8 = 0
+    pub ready: u8 = 0
+    // An index or fitted wardrobe has already passed every comparison
+    // with the primary. Retain the six possible secondary relationships.
+    pub prior: [u8; 6] = [0u8; 6]
+}
+
+// Codes 1 and 7 permit checking the host's immutable topology digest.
+// A stale digest must override 7. Earlier failures skip hashing entirely.
+priv fn publish_source(s: PublishSource) -> u8 {
+    if s.profile != 1 { return 2 }
+    if s.captured != 1 { return 3 }
+    if s.clip != 1 { return 4 }
+    if s.fit != 1 { return 5 }
+    if s.linked != 1 || s.weighted != 1 { return 6 }
+    if s.layout != 1 { return 7 }
+    1
+}
+
+// The target profile is the first field. The rest are the active profile
+// and earlier accepted profiles in file order. A missing target has no
+// fields. Empty hashes are still present values, compared byte for byte.
+priv fn fitted_layers(text: [u8], offsets: [u32], original: u64, other: u64) -> u32 {
+    if offsets.len() > 9 || !proof_table(text, offsets) { return 0 }
+    if offsets.len() == 1 { return 2 }
+    let target = offset_field(text, offsets, 0)
+    for i in 1..offsets.len() - 1 {
+        if std.bytes.eq(target, offset_field(text, offsets, i)) { return 2 }
+    }
+    if original != other { 3 } else { 1 }
+}
+
+// Failures are consumed only after all earlier rows have passed the
+// deferred pair and topology checks. A standalone row checks its own
+// source first. A wardrobe row checks the layer and pair before its source.
+// 2 = source, 3 = synthetic, 4 = after topology, 5 = name, 6 = live edit.
+priv fn size_rejection(issue: u8, wardrobe: bool, mut note: [u8]) -> bool {
+    let (phase, message) = match issue {
+        2 => (2u8, "Choose a captured Full Body")
+        3 => (3u8, "Native output disabled for test data")
+        4 => (2u8, "Preview a compatible captured clip before staging")
+        5 => (2u8, "Accept a fit and transfer weights first")
+        6 => (2u8, "Stale profile, weights or topology")
+        7 => (4u8, "Unsupported body capture layout")
+        8 => if wardrobe {
+            (5u8, "Match the layer order, names and combined outfit selection at")
+        } else {
+            (4u8, "Up to eight source sizes per outfit.")
+        }
+        9 => (6u8, "Complete the active edit.")
+        10 => (6u8, "Complete the size edit.")
+        11 => (4u8, duplicate_size())
+        _ => return false
+    }
+    if note.len() < 2 || !write_label(mut note[1..], message) { return false }
+    note[0] = phase
+    true
+}
+
+// 0 invalid, 1 accepted, 2/3 wardrobe file failures, 4 + first rejected
+// row otherwise. No user text or row matrix is copied into the response.
+@export("ad_publish_sizes")
+pub fn publish_sizes(
+    mode: u32, count: u64, fields: u64, distance: f64, text: [u8],
+    sources: [PublishSource], offsets: [u32], combined: u8, mut note: [u8],
+) -> u64 {
+    let wardrobe = mode == 2
+    if wardrobe {
+        let status = fitted_layers(text, offsets, count, fields)
+        if status != 1 { return status.to_u64() }
+        if combined > 1 || sources.len() != count { return 0 }
+    } else {
+        if offsets.len() != 0 || combined != 0 { return 0 }
+        if mode != 1 {
+            if sources.len() != 0 || note.len() != 0 { return 0 }
+            return size_count(mode, count, fields, distance, text).to_u64()
+        }
+        if sources.len() == 0 || sources.len() > 8 ||
+            (sources.len() > 1 && count != sources.len() - 1) { return 0 }
+    }
+    if note.len() != 64 { return 0 }
+    let excess = !wardrobe && size_count(1, count, 0, 0.0, "") == 0
+    let blocked = sources.len()
+    for i in 0..sources.len() {
+        let s = sources[i]
+        if (s.name | s.visible | s.active | s.ready) > 1 { return 0 }
+        let n = if wardrobe || i == 0 { 0u64 } else { i - 1 }
+        for j in 0..6u64 {
+            if s.prior[j] > 3 || (j >= n && s.prior[j] != 0) { return 0 }
+        }
+        if blocked != sources.len() { continue }
+        let issue = if wardrobe && (s.name == 0 || (combined == 1 && s.visible == 0)) { 8u8 }
+            else if wardrobe && s.active == 0 { 9u8 }
+            else if wardrobe && s.ready == 0 { 10u8 }
+            else {
+                let status = publish_source(s)
+                if status != 1 { status }
+                else if excess { 8u8 }
+                else if sibling_review(s.prior[..n]) != 1 { 11u8 }
+                else { 1u8 }
+            }
+        if issue != 1 {
+            if !size_rejection(issue, wardrobe, mut note) { return 0 }
+            blocked = i
+        }
+    }
+    if blocked != sources.len() { return 4 + blocked }
+    for i in 1..note.len() { note[i] = 0 }
+    note[0] = 1
+    1
+}
+
+// Fabric uses the same editor versions at both stages. Check the
+// complete version string to exclude unknown patch releases.
+priv fn supports_fabric(version: [u8]) -> bool {
+    version.len() == 5 && std.bytes.eq(version[0..4], "1.3.") &&
+        version[4] >= '0' && version[4] <= '6'
+}
+
+// The same editor build has to satisfy the distribution manifest, its
+// editor module and a live probe. Only the complete pinned file sets
+// from the original UE 5.9.0 distribution can be reused by an old studio.
+// SHA-256, JSON type checks and Windows file identity stay with the host.
+priv fn legacy_studio(version: [u8], changelist: u64, digest: [u8]) -> bool {
+    if changelist != 61469031 || !std.bytes.eq(version, "5.9.0") || digest.len() != 64 { return false }
+    for known in [
+        "66b0fe9e2395d284448dde6be4dc2e70a942f8cc84106d38712d7810df2ff6a9",
+        "ca5614238efc13a4db396815026eb54fa27fd7be7919417352b3bbdbb5ebebd7",
+        "f489ad9f00efd7caa2310288c7280dbb0013241285ff2d22ab7e09e1d764cab7",
+        "c2f53b55dbdf70ae2ad08219842243b326f755355095eec6545cc987b4de5af3",
+        "c2815d5a6f6af02389774365bafcca208b67d95ee8b532caac4fc1914cc8e955",
+        "506a30cd574e00cb98675134490c07675b30eed519e4154f19d289733e17ed0b",
+        "c8deea986cedbf495195028775a9eef3adc00b74a21de486fc112c3566294c1d",
+        "773abc467c435ca664748974608de1f713b29059d852f191a9a7e3e31d989430",
+    ] {
+        if std.bytes.eq(digest, known) { return true }
+    }
+    false
+}
+
+priv fn unreal_build(stage: u8, version: [u8], evidence: [u8], number: u64) -> u32 {
+    if stage == 3 { return if legacy_studio(version, number, evidence) { 1 } else { 0 } }
+    if evidence.len() > 7 { return 0 }
+    for v in evidence { if v > 1 { return 0 } }
+    match stage {
+        // Live probe. Last two flags request fabric and a body mask.
+        0 => {
+            if evidence.len() != 7 { return 0 }
+            publish_probe(version, evidence[..5], evidence[5], evidence[6], number)
+        },
+        // Manifest format, desktop version, build ID, exact file count.
+        1 => {
+            if evidence.len() != 4 || number == 0 || version.len() < 4 ||
+                !std.bytes.eq(version[..4], "5.9.") || evidence[0] == 0 ||
+                evidence[1] == 0 || evidence[2] == 0 { return 0 }
+            if evidence[3] == 1 { 1 } else { 2 }
+        },
+        // Module build ID, binary name, target, module name and engine version.
+        2 => {
+            if evidence.len() != 5 || number != 0 || !std.bytes.eq(version, "1.3.6") { return 0 }
+            for matched in evidence { if matched == 0 { return 0 } }
+            1
+        },
+        _ => 0,
+    }
+}
+
+// Capabilities are in probe order: parametric WI, profile, dataflow,
+// wardrobe and mask. Code 8 is deferred until the body mask is encoded.
+priv fn publish_probe(version: [u8], caps: [u8], fabric: u8, mask: u8, sizes: u64) -> u32 {
+    if caps.len() != 5 || fabric > 1 || mask > 1 { return 0 }
+    for i in 0..4u64 {
+        if caps[i] != 1 { return 2 + i.to_u32() }
+    }
+    let current = supports_fabric(version)
+    if fabric == 1 && !current { return 6 }
+    if mask == 1 && caps[4] != 1 { return 7 }
+    if sizes > 1 && !current && !std.bytes.eq(version, "1.1.0") &&
+        !std.bytes.eq(version, "1.1.1") && !std.bytes.eq(version, "1.2.0") { return 8 }
+    1
+}
+
+// Only a pending parametric manifest may use an available but unproven
+// adapter. Native output always requires a proof for its own mode.
+// Text fields: mode, fixed WI, parametric WI, then source and clip hashes.
+// The job schema bounds matching to at most eight sources and 32 clips.
+priv fn publish_preflight(
+    version: [u8], text: [u8], offsets: [u32], sizes: u64, fabric: u8, pending: u8,
+) -> u32 {
+    if fabric > 1 || pending > 1 || sizes == 0 || sizes > 8 ||
+        offsets.len() < 4 + sizes || offsets.len() > 4 + sizes + 32 ||
+        !proof_table(text, offsets) { return 0 }
+    let mode = offset_field(text, offsets, 0)
+    let fixed = std.bytes.eq(mode, "fixed")
+    if fixed {
+        if sizes != 1 { return 0 }
+    } else if !std.bytes.eq(mode, "parametric") { return 0 }
+    let clips = 3 + sizes
+    for i in 3..clips {
+        let hash = offset_field(text, offsets, i)
+        let found = for j in clips..offsets.len() - 1 {
+            if std.bytes.eq(hash, offset_field(text, offsets, j)) { break true }
+        } else { false }
+        if !found { return 2 }
+    }
+    if fabric == 1 && !supports_fabric(version) { return 3 }
+    if fixed {
+        return if std.bytes.eq(offset_field(text, offsets, 1), "proven") { 1 } else { 4 }
+    }
+    let capability = offset_field(text, offsets, 2)
+    if std.bytes.eq(capability, "proven") { return 1 }
+    if pending == 1 && std.bytes.eq(capability, "available") { return 1 }
+    5
+}
+
+// Approval of the live project and approval of its saved job are different
+// phases. Only the first phase can defer a version failure until after mask
+// encoding. In both phases, return the category and text as one decision.
+priv fn probe_detail(code: u32) -> str {
+    match code {
+        2 => "parametric_wi"
+        3 => "profile"
+        4 => "dataflow"
+        5 => "wardrobe"
+        6 => "Fabric needs AssDripEditor 1.3. Install the bundled plugin and check the project again."
+        7 => "The paired editor cannot apply a body mask. Use the matching plugin and refresh the project check."
+        8 => "Use a matching AssDripEditor 1.1 plugin and run Check project settings again."
+        _ => ""
+    }
+}
+
+priv fn preflight_detail(code: u32) -> str {
+    match code {
+        0 => "Invalid job mode or source/clip count"
+        2 => "Each size needs a clip"
+        3 => "Movement maps require the AssDripEditor 1.3 plugin"
+        4 => "fixed_wi"
+        5 => "parametric_wi"
+        _ => ""
+    }
+}
+
+// Only native work that precedes the first error may run. For a live
+// probe this is zero or one mask, for a saved job none, and for a
+// portability proof a prefix of its eleven ordered attachments.
+// The first byte is the length of that prefix. No field crosses the ABI
+// on a trap or an incomplete diagnostic.
+priv fn publication_review(category: u32, before: u8, message: str, mut note: [u8]) -> u32 {
+    if note.len() != 128 || category == 0 || (category == 1) != (message.len() == 0) { return 0 }
+    if !write_label(mut note[1..], message) { return 0 }
+    note[0] = before
+    category
+}
+
+@export("ad_unreal_build")
+pub fn check_unreal_build(
+    stage: u8, version: [u8], evidence: [u8], number: u64,
+    text: [u8], offsets: [u32], mut detail: [u8],
+) -> u32 {
+    if stage >= 1 && stage <= 3 {
+        if text.len() != 0 || offsets.len() != 0 || detail.len() != 0 { return 0 }
+        return unreal_build(stage, version, evidence, number)
+    }
+    if !((stage == 0 && evidence.len() == 2) || (stage == 4 && evidence.len() == 6)) { return 0 }
+    for flag in evidence { if flag > 1 { return 0 } }
+    if stage == 0 {
+        if offsets.len() != 6 || !proof_table(text, offsets) { return 0 }
+        let caps = [0u8; 7]
+        for i in 0..5u64 {
+            let item = offset_field(text, offsets, i)
+            if std.bytes.eq(item, "available") || std.bytes.eq(item, "proven") { caps[i] = 1 }
+        }
+        caps[5] = evidence[0]
+        caps[6] = evidence[1]
+        let status = unreal_build(0, version, caps, number)
+        let encode = if status == 1 || status == 8 { evidence[1] } else { 0u8 }
+        let category = match status {
+            1 => 1u32
+            6 => 3u32
+            2 | 3 | 4 | 5 | 7 | 8 => 2u32
+            _ => 0u32
+        }
+        return publication_review(category, encode, probe_detail(status), mut detail)
+    }
+    // A validated probe must be bound to this manifest before considering
+    // mode, counts, clip coverage, fabric or release proof.
+    for flag in evidence[2..] {
+        if flag == 0 { return publication_review(5, 0, "Probe", mut detail) }
+    }
+    let status = publish_preflight(version, text, offsets, number, evidence[0], evidence[1])
+    let category = match status {
+        0 => 6u32
+        1 => 1u32
+        2 => 4u32
+        3 => 3u32
+        4 | 5 => 2u32
+        _ => 0u32
+    }
+    publication_review(category, 0, preflight_detail(status), mut detail)
+}
+
+// Valid slot names are ASCII. Case folding is therefore identical to
+// lowercasing them in the desktop. Each earlier slot can reserve only one
+// candidate, so at most 31 underscores follow the eight-byte fallback.
+priv fn occupied_slot(prior: [AssetLabel], label: AssetLabel) -> bool {
+    let key = folded_label(label)
+    for old in prior {
+        if old.count == label.count && std.bytes.eq(folded_label(old), key) { return true }
+    }
+    false
+}
+
+priv fn material_slot(name: [u8], prior: [AssetLabel]) -> AssetLabel {
+    let label = empty_label()
+    if valid_path(name, 3) == 1 {
+        for j in 0..name.len() { label.bytes[j] = name[j] }
+        label.count = name.len().to_u8()
+        if !occupied_slot(prior, label) { return label }
+    }
+    label = empty_label()
+    let fabric: [u8] = "Fabric"
+    for j in 0..fabric.len() { label.bytes[j] = fabric[j] }
+    let i = prior.len()
+    let n = fabric.len()
+    if i >= 10 {
+        label.bytes[n] = '0' + (i / 10).to_u8()
+        n += 1
+    }
+    label.bytes[n] = '0' + (i % 10).to_u8()
+    label.count = (n + 1).to_u8()
+    while occupied_slot(prior, label) {
+        label.bytes[label.count.to_u64()] = '_'
+        label.count += 1
+    }
+    label
+}
+
+/// The first byte of each row indicates weight transfer. Remaining bytes
+/// identify importer notices. Replace them with the decision and blocking
+/// mask. Approve all rows before checking a staging slug. Return 1 on
+/// success, 3 for a bad slug, 4 + first failed row or 0 on malformed data.
+pub fn publish_materials(
+    mut rows: [u8], ends: [u64], opaque: u8, clip: u8,
+    text: [u8], offsets: [u32], mut slots: [AssetLabel],
+) -> u64 {
+    if !proof_table(text, offsets) || opaque > 1 || clip > 1 { return 0 }
+    if offsets.len() == 1 {
+        if slots.len() != 0 { return 0 }
+    } else if ends.len() != 1 || slots.len() > 32 || offsets.len() != slots.len() + 2 { return 0 }
+
+    let start = 0u64
+    let first = 1u64
+    for i in 0..ends.len() {
+        let end = ends[i]
+        if start >= end || end > rows.len() || rows[start] > 1 { return 0 }
+        let weighted = rows[start]
+        let status = piece_materials(mut rows[start + 1..end], opaque, weighted, clip)
+        if status == 0 { return 0 }
+        rows[start] = status
+        if status > 2 && first == 1 { first = 4 + i }
+        start = end
+    }
+    if start != rows.len() { return 0 }
+    if first != 1 || offsets.len() == 1 { return first }
+    if valid_path(offset_field(text, offsets, 0), 3) == 0 { return 3 }
+    for i in 0..slots.len() {
+        let slot = material_slot(offset_field(text, offsets, i + 1), slots[..i])
+        slots[i] = slot
+    }
+    1
+}
+
+// Input warning classes are other, OBJ units, working copy, transparency.
+priv fn piece_materials(mut warnings: [u8], opaque: u8, weighted: u8, clip: u8) -> u8 {
+    let converted = false
+    let blocked = false
+    for warning in mut warnings {
+        if warning > 3 { return 0 }
+        if warning == 3 && opaque == 1 { converted = true }
+        if warning == 0 || (warning == 3 && opaque == 0) {
+            blocked = true
+            warning = 1
+        } else {
+            warning = 0
+        }
+    }
+    if blocked { return 3 }
+    if weighted == 0 || clip == 0 { return 4 }
+    if converted { 2 } else { 1 }
+}
+
+priv fn capture_path(value: [u8], prefix: [u8]) -> bool {
+    value.len() >= prefix.len() && std.bytes.eq(value[..prefix.len()], prefix)
+}
+
+priv fn character_base(path: [u8]) -> [u8] {
+    let start = path.len()
+    while start > 0 && path[start - 1] != '/' { start -= 1 }
+    while capture_path(path[start..], "MH_") { start += 3 }
+    path[start..]
+}
+
+/// The first output is the unique active capture. Remaining slots hold
+/// the catalogue in import order, or the selected wearers in request order.
+/// Each row is (hash, asset, working) and requested hashes follow the rows.
+/// The active character needs only a hash. Incomplete captures with a hash
+/// still count towards ambiguity, regardless of eligibility as wearers.
+/// Return the number of used slots, 0 for invalid input, or capacity + 1
+/// for ambiguity and + 2 for missing, repeated or ineligible requests.
+priv fn publish_wearers(
+    active: [u8], text: [u8], table: [u32], first: u64, catalogue: u8,
+    mut output: [u64], mut labels: [AssetLabel],
+) -> u64 {
+    if first >= table.len() || !proof_table(text, table) { return 0 }
+    let offsets = table[first..]
+    let requests = labels.len()
+    if catalogue > 1 || (catalogue == 1 && requests > 0) || requests >= offsets.len() { return 0 }
+    let base = offsets.len() - 1 - requests
+    let rows = base / 3
+    let capacity = if catalogue == 1 { rows } else { requests }
+    if base % 3 != 0 || output.len() != capacity + 1 { return 0 }
+    let order: Vec<u64> = Vec.with_capacity(requests)
+    for i in 0..requests {
+        order.push(i)
+        output[i + 1] = rows
+    }
+    order.sort_unstable_by { a, b =>
+        std.bytes.cmp(offset_field(text, offsets, base + a), offset_field(text, offsets, base + b)).then(a.cmp(b))
+    }
+    let matches = Vec.filled(requests, 0u8)
+    let owner = rows
+    let count = 1u64
+    for i in 0..rows {
+        let hash = offset_field(text, offsets, 3 * i)
+        if std.bytes.eq(active, hash) {
+            owner = if owner == rows { i } else { rows + 1 }
+            continue
+        }
+        let asset = offset_field(text, offsets, 3 * i + 1)
+        let working = offset_field(text, offsets, 3 * i + 2)
+        let valid = capture_path(asset, "/Game/") && capture_path(working, "/Game/AssDripLab/Profiles/")
+        if catalogue == 1 {
+            if valid {
+                output[count] = i
+                count += 1
+            }
+            continue
+        }
+        let at = std.slice.partition_point(order[..]) { id =>
+            std.bytes.cmp(offset_field(text, offsets, base + id), hash) is .Less
+        }
+        if at == requests { continue }
+        let id = order[at]
+        if !std.bytes.eq(offset_field(text, offsets, base + id), hash) { continue }
+        if matches[id] < 2 { matches[id] += 1 }
+        if valid && output[id + 1] == rows { output[id + 1] = i }
+    }
+    // A bad extra wearer has precedence over a stale active capture.
+    for i in 0..requests {
+        let row = output[i + 1]
+        if row == rows { return output.len() + 2 }
+        if matches[i] != 1 { return output.len() + 1 }
+        let asset = offset_field(text, offsets, row * 3 + 1)
+        if format_label(character_base(asset), "Character", mut labels[i]) != 1 { return 0 }
+        count += 1
+    }
+    if owner >= rows { return output.len() + 1 }
+    output[0] = owner
+    count
+}
+
+// Reserve one candidate label after the piece and outfit names. Piece
+// identifiers follow the names. An optional final field selects the active
+// slot (an absent key and the empty key are deliberately different).
+// The host lends the piece visibility bits as scratch. Only a temporary
+// combination needs the compacted layer IDs after this call.
+priv fn wardrobe_items(
+    text: [u8], offsets: [u32], mut visible: [u64], groups: [u64], sizes: u64,
+    mut labels: [AssetLabel], mut plan: PublishedItems,
+) -> u64 {
+    let pieces = visible.len()
+    if labels.len() <= pieces || !proof_table(text, offsets) { return 0 }
+    let count = labels.len() - 1
+    let fields = labels.len() + pieces
+    if offsets.len() < fields + 1 || offsets.len() > fields + 2 ||
+        offsets[count] != offsets[count + 1] { return 0 }
+    let slot = 1u64
+    if offsets.len() == fields + 2 {
+        let key = offset_field(text, offsets, fields)
+        if std.bytes.eq(key, "combined") {
+            plan.combined = 1
+            let n = collect_slots(mut visible, false)
+            if n > pieces { return 0 }
+            if n < 2 { return 3 }
+            slot = count + 5
+            // Only equal-length candidates can match. The first entry in
+            // each fixed-width row is the original saved outfit ordinal.
+            let stride = n + 1
+            if groups.len() % stride != 0 { return 0 }
+            let previous = 0u64
+            for row in 0..groups.len() / stride {
+                let base = row * stride
+                let ordinal = groups[base]
+                if ordinal >= count - pieces || (row > 0 && ordinal <= previous) { return 0 }
+                previous = ordinal
+                if slot == count + 5 && std.slice.eq(visible[..n], groups[base + 1..base + stride]) {
+                    slot = pieces + ordinal + 5
+                }
+            }
+            if slot == count + 5 { plan.temporary = n }
+        } else if capture_path(key, "outfit:") {
+            for i in pieces..count {
+                if std.bytes.eq(offset_field(text, offsets, i), key[7..]) {
+                    slot = i + 5
+                    break
+                }
+            }
+        } else {
+            for i in 0..pieces {
+                if std.bytes.eq(offset_field(text, offsets, labels.len() + i), key) {
+                    slot = i + 5
+                    break
+                }
+            }
+        }
+        if slot == 1 { return 2 }
+    }
+    // Preserve the first failure: outfit selection precedes size admission.
+    if size_count(2, sizes, pieces, 0.0, "") == 0 { return 4 }
+    let end = if slot == count + 5 { labels.len() } else { count }
+    if asset_names(text[..offsets[end].to_u64()], offsets[..end + 1], pieces, mut labels[..end]) != 1 { return 0 }
+    slot
+}
+
+@repr(C) @derive(Copy)
+pub struct PublishedItems {
+    pub sizes: u64 = 0
+    pub slot: u64 = 0
+    pub temporary: u64 = 0
+    pub characters: u64 = 0
+    pub catalogue: u8 = 0
+    pub selected: u8 = 0
+    pub second: u8 = 0
+    pub combined: u8 = 0
+}
+
+/// Select the active capture and all additional wearers before resolving
+/// the wardrobe. A successful capture count deliberately does not imply
+/// a valid outfit. The installed second preset must be checked in between.
+/// The primary name drops one MH_ prefix, imported assets drop all of them.
+/// The common text table begins with the Wardrobe Item fields, followed
+/// by the profile key and name, capture triples and requested hashes.
+/// Output order is reserved item slots, primary character, then wearers.
+/// Each table always has a spare item slot for a temporary combination.
+@export("ad_publish_collection")
+pub fn publish_collection(
+    text: [u8], offsets: [u32], mut visible: [u64], groups: [u64],
+    mut output: [u64], mut labels: [AssetLabel], mut plan: PublishedItems,
+) -> u64 {
+    plan.slot = 0
+    plan.temporary = 0
+    plan.characters = 0
+    plan.combined = 0
+    if output.len() == 0 || (plan.catalogue | plan.second | plan.selected) > 1 { return 0 }
+    let names = if plan.catalogue == 1 { 1u64 } else { output.len() }
+    if labels.len() <= names { return 0 }
+    let items = labels.len() - names
+    let first = items + visible.len() + plan.selected.to_u64()
+    if items <= visible.len() || first + 2 >= offsets.len() { return 0 }
+    let a = offsets[first].to_u64()
+    let b = offsets[first + 1].to_u64()
+    if a > b || b > text.len() { return 0 }
+    let count = publish_wearers(text[a..b], text, offsets, first + 2, plan.catalogue,
+        mut output, mut labels[items + 1..])
+    if count == 0 || count > output.len() || plan.catalogue == 1 { return count }
+
+    let character = offset_field(text, offsets, first + 1)
+    let start = if capture_path(character, "MH_") { 3u64 } else { 0u64 }
+    if format_label(character[start..], "Character", mut labels[items]) != 1 { return 0 }
+    plan.characters = count + plan.second.to_u64()
+    let sizes = plan.sizes
+    let slot = wardrobe_items(text[..a], offsets[..first + 1], mut visible, groups, sizes,
+        mut labels[..items], mut plan)
+    plan.slot = slot
+    count
+}
+
+// The same table carries bounded staging labels first, then one title
+// and its original warnings per piece. Each flag holds weighted and named
+// on entry. Return the conversion decisions or one length-delimited error.
+// Keep the original warning bytes, including NULs and non-ASCII text.
+priv fn warning_class(warning: [u8]) -> u8 {
+    if std.bytes.eq(warning, "Working copy. Check fine details, seams and textures before fitting.") { return 2 }
+    if std.bytes.eq(warning, "The preview treats transparent materials as opaque.") { return 3 }
+    let units = "OBJ has no units"
+    if warning.len() >= units.len() && std.bytes.eq(warning[..units.len()], units) { return 1 }
+    0
+}
+
+@export("ad_publish_materials")
+pub fn review_publication(
+    mut flags: [u8], ends: [u64], opaque: u8, clip: u8,
+    mut text: [u8], offsets: [u32], mut slots: [AssetLabel],
+) -> u64 {
+    if offsets.len() == 0 || ends.len() != flags.len() { return 0 }
+    let used = offsets[offsets.len() - 1].to_u64()
+    if used > text.len() || !proof_table(text[..used], offsets) { return 0 }
+    let fields = if ends.len() == 0 { 0u64 } else { ends[ends.len() - 1] }
+    if fields >= offsets.len() { return 0 }
+    let labels = offsets.len() - fields - 1
+    let rows = Vec.filled(fields, 0u8)
+    let start = 0u64
+    for i in 0..ends.len() {
+        let end = ends[i]
+        if end <= start || end > fields || flags[i] > 3 { return 0 }
+        rows[start] = flags[i] & 1
+        for j in start + 1..end {
+            rows[j] = warning_class(offset_field(text, offsets, labels + j))
+        }
+        start = end
+    }
+    let code = publish_materials(mut rows, ends, opaque, clip, text[..offsets[labels].to_u64()],
+        offsets[..labels + 1], mut slots)
+    if code == 0 { return 0 }
+    if code == 1 {
+        for i in 0..ends.len() {
+            let at = if i == 0 { 0u64 } else { ends[i - 1] }
+            // Input flags use bits 0 and 1 only. A missing write cannot
+            // masquerade as an approval, even for an anonymous garment.
+            flags[i] = rows[at] | 4
+        }
+        return 1
+    }
+    let message = std.bytes.Bytes.with_capacity(128)
+    if code == 3 {
+        message.push_str("Use a garment name beginning with a letter, up to 40 ASCII letters, numbers or underscores")
+    } else {
+        if code < 4 || code - 4 >= ends.len() { return 0 }
+        let i = code - 4
+        let at = if i == 0 { 0u64 } else { ends[i - 1] }
+        let named = flags[i] & 2 != 0
+        let title = offset_field(text, offsets, labels + at)
+        if rows[at] == 3 {
+            if named {
+                message.push_bytes(title)
+                message.push_str(" · ")
+            }
+            message.push_str("Resolve material or geometry warnings before staging.")
+            for j in at + 1..ends[i] {
+                if rows[j] == 1 {
+                    message.push_byte(' ')
+                    message.push_bytes(offset_field(text, offsets, labels + j))
+                }
+            }
+        } else if rows[at] == 4 && named {
+            message.push_str("Finish weight transfer and choose a clip for ")
+            message.push_bytes(title)
+            message.push_byte('.')
+        } else { return 0 }
+    }
+    if message.len() > text.len() { return 0 }
+    let _ = std.slice.copy_bytes(mut text[..message.len()], message.view_of())
+    message.len()
+}

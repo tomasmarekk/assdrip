@@ -1,0 +1,131 @@
+namespace ad_core
+
+// Fused fingers have no stable correspondence with individual bones.
+// Compare rigid placements against the body in the wearer's wrist frame.
+@repr(C)
+pub struct WristFrame {
+    pub root: Position
+    pub frame: [Position; 3]
+    pub mid: Position
+    pub size: Position
+    pub span: f64
+    pub length: f64
+}
+
+@repr(C)
+pub struct WristFit {
+    pub turn: [Position; 3]
+    pub pivot: Position
+    pub shift: Position
+    pub best: f64
+    pub step: u64
+}
+
+priv fn wrist_pivot(
+    points: [Position], hand: WristFrame, up: [Position; 3], scale: f64,
+) -> Option<Position> {
+    let y = 1.25 / scale - 0.5
+    let lo = head_splat(std.f64.INFINITY)
+    let hi = head_splat(std.f64.NEG_INFINITY)
+    for p in points {
+        let q = layer_div(columns3(up, sub3(p, hand.mid)), hand.span)
+        if (q.y - y).abs() < 0.065 {
+            lo = low3(lo, q)
+            hi = high3(hi, q)
+        }
+    }
+    let cuff = scale3(add3(lo, hi), 0.5)
+    if !finite3(cuff) { return .None }
+    cuff.y = y
+    .Some(add3(hand.mid, scale3(columns3(foot_transpose(up), cuff), hand.span)))
+}
+
+priv fn wrist_point(hand: WristFrame, fit: WristFit, p: Position) -> Position {
+    let local = add3(columns3(fit.turn, sub3(p, fit.pivot)), fit.shift)
+    add3(hand.root, columns3(hand.frame, local))
+}
+
+// Each term is non-negative. Stop on equality, since ties always retain
+// the earlier trial. An invalid query must never be treated as a match.
+priv fn wrist_trial(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], hand: WristFrame, turn: [Position; 3], pivot: Position, shift: Position,
+    mut fit: WristFit,
+) -> bool {
+    let trial = WristFit { turn, pivot, shift, best: 0.0, step: fit.step }
+    let stride = (points.len() + 191) / 192
+    let i = 0u64
+    while i < points.len() {
+        let q = wrist_point(hand, trial, points[i])
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, q) else { return false }
+        let gap = dot3(sub3(q, hit.point), hit.normal) - 0.004
+        let outer = (hit.distance - 0.004).min(0.045)
+        trial.best += if gap < 0.0 { 72.0 * (gap * gap) } else { outer * outer }
+        if trial.best >= fit.best { return true }
+        i += stride
+    }
+    if !trial.best.is_finite() { return false }
+    fit = trial
+    true
+}
+
+/// Four widths and three refinement sweeps precede materialization.
+/// Return 0 for invalid input, 1 for no cuff, 2 for a complete fit and
+/// 3 for a cancellation point. Allocate output only after step seven.
+@export("ad_glove_seat")
+pub fn glove_seat(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    points: [Position], hand: WristFrame, mut fit: WristFit, mut output: [Position],
+) -> u32 {
+    if points.len() == 0 || points.len() > INCOMING.to_u64() || fit.step > 7 + (points.len() - 1) / 8192 ||
+        hand.span < 1e-8 || hand.length <= 0.0 || !hand.span.is_finite() || !hand.length.is_finite() ||
+        !finite3(hand.root) || !finite3(hand.mid) || !finite3(hand.size) { return 0 }
+    let step = fit.step
+    if step == 0 { fit.best = std.f64.INFINITY }
+    fit.step += 1
+    if step >= 7 {
+        if output.len() != points.len() || !fit.best.is_finite() { return 0 }
+        let start = (step - 7) * 8192
+        let end = std.num.min(start + 8192, points.len())
+        for i in start..end {
+            let p = wrist_point(hand, fit, points[i])
+            if !finite3(p) { return 0 }
+            output[i] = p
+        }
+        return if end == points.len() { 2u32 } else { 3u32 }
+    }
+    if step < 4 {
+        let up = digit_orientation(hand.size, step >= 2)
+        let width = columns3(up, hand.size).x.abs() / hand.span
+        if width <= 0.0 { return 0 }
+        let scale = (0.94 / width).clamp(1.6, 2.45) * (if step % 2 == 0 { 1.0f64 } else { 1.12 })
+        let .Some(pivot) = wrist_pivot(points, hand, up, scale) else { return 3 }
+        let factor = hand.length * scale / hand.span
+        for quarter in 0..4 {
+            let yaw = provide { DressMath } { foot_yaw(quarter.to_f64() * 1.5707963267948966) }
+            let r = foot_compose(yaw, up)
+            let turn = [scale3(r[0], factor), scale3(r[1], factor), scale3(r[2], factor)]
+            if !wrist_trial(skin, faces, flags, order, nodes, points, hand, turn, pivot, panel_zero(), mut fit) {
+                return 0
+            }
+        }
+        return 3
+    }
+    if !fit.best.is_finite() { return 1 }
+    let amount = [0.065f64, 0.032, 0.016][step - 4]
+    for axis in [head_axis(0), head_axis(2), head_axis(1)] {
+        let base = fit.turn
+        let pivot = fit.pivot
+        let offset = fit.shift
+        for d in [-amount, amount] {
+            let rot = provide { DressMath } { outline_rotation(axis, d) }
+            let turn = foot_compose(rot, base)
+            let shift = add3(offset, scale3(scale3(axis, d), hand.length))
+            if !wrist_trial(skin, faces, flags, order, nodes, points, hand, turn, pivot, offset, mut fit) ||
+                !wrist_trial(skin, faces, flags, order, nodes, points, hand, base, pivot, shift, mut fit) {
+                return 0
+            }
+        }
+    }
+    3
+}

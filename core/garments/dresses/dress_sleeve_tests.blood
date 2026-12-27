@@ -1,0 +1,100 @@
+namespace ad_core
+
+test "dress sleeve mapping follows the wrist without lengthening the cuff radius" {
+    let shoulder = point3(0.13, -0.07, 0.0)
+    let end = sub3(shoulder, point3(0.0, 0.27, 0.0))
+    let elbow = point3(0.24, 1.31, 0.01)
+    let wrist = point3(0.46, 1.08, 0.13)
+    let .Some(bone) = dress_bone(shoulder, end, elbow, wrist, 1.5) else { assert false; return }
+    assert pattern_norm(sub3(dress_bone_map(bone, shoulder), elbow)) < 1e-10
+    assert pattern_norm(sub3(dress_bone_map(bone, end), wrist)) < 1e-10
+    for axis in [point3(0.03, 0.0, 0.0), point3(0.0, 0.0, 0.03)] {
+        let ray = sub3(dress_bone_map(bone, add3(end, axis)), wrist)
+        assert (pattern_norm(ray) - 0.045).abs() < 1e-10
+        assert dot3(ray, sub3(wrist, elbow)).abs() < 1e-10
+    }
+    assert dress_bone(shoulder, end, elbow, elbow, 1.5) is .None
+    assert dress_bone(shoulder, shoulder, elbow, wrist, 1.5) is .None
+}
+
+test "dress sleeve source retains a known floor and checks garment proportions" {
+    let scale = 0.0f64
+    let points = [point3(-0.2, 0.0, -0.1), point3(0.2, 1.0, 0.1)]
+    let output = [panel_zero(); 2]
+    assert dress_sleeve_source(points, 1.7, mut scale, mut output) == 1
+    assert scale == 1.7 * 0.837 && output[0] == point3(-0.2, -1.0, -0.1)
+    points[0].y = -1.0
+    points[1].y = 0.0
+    assert dress_sleeve_source(points, 1.7, mut scale, mut output) == 1
+    assert scale == 1.7 * 0.66
+    points[1].x = 0.55
+    assert dress_sleeve_source(points, 1.7, mut scale, mut output) == 2
+    assert dress_sleeve_source(points, 1.7, mut scale, mut output[..1]) == 0
+}
+
+priv fn dress_test_side() -> DressSleeve {
+    DressSleeve { top: panel_zero(), elbow: panel_zero(), end: panel_zero(), width: 0.0 }
+}
+
+test "dress sleeve tracing includes separate trim and respects label order and batch boundaries" {
+    let points: Vec<Position> = []
+    let labels: Vec<u64> = []
+    for side in 0..3u64 {
+        let x = if side == 0 { -0.15f64 } else { 0.15 }
+        let z = if side == 2 { 0.003f64 } else { 0.0 }
+        for y in [-0.196f64, -0.25, -0.43] {
+            for j in 0..8u64 {
+                let dx = if j % 2 == 0 { -0.038f64 } else { 0.038 }
+                let dz = if j % 4 < 2 { -0.035f64 } else { 0.035 }
+                points.push(point3(x + dx, y, z + dz))
+                labels.push(side)
+            }
+        }
+    }
+    points.push(point3(0.161, -0.4, -0.009))
+    labels.push(3)
+    points.push(point3(0.155, -0.93, 0.0))
+    labels.push(4)
+    let n = points.len()
+    let regions = Vec.filled<DressRegion>(n, dress_region())
+    let mask = Vec.filled<u8>(n, 0)
+    let sleeves = [dress_test_side(), dress_test_side()]
+    assert dress_sleeve_trace(points, labels, 0, 47, mut regions, mut sleeves, mut mask) == 1
+    assert regions[1].count == 23 && regions[2].count == 0
+    assert dress_sleeve_trace(points, labels, 47, n, mut regions, mut sleeves, mut mask) == 1
+    assert (sleeves[1].end.z - 0.003).abs() < 1e-12
+    assert mask[72] == 1 && mask[73] == 0
+    // The host normally labels each connected panel by its first
+    // vertex. Those compact lookups must match arbitrary label IDs.
+    let roots = Vec.filled<DressRegion>(n, dress_region())
+    let cached = Vec.filled<u8>(n, 2)
+    for i in 0..72u64 { labels[i] = (i / 24) * 24 }
+    labels[72] = 72
+    labels[73] = 73
+    assert dress_sleeve_trace(points, labels, 0, n, mut roots, mut sleeves, mut cached) == 1
+    for i in 0..n { assert cached[i] == mask[i] }
+    assert dress_sleeve_trace(points, labels, 0, n + 1, mut regions, mut sleeves, mut mask) == 0
+    labels[0] = n
+    assert dress_sleeve_trace(points, labels, 0, n, mut regions, mut sleeves, mut mask) == 0
+    assert dress_sleeve_trace(points, labels[..5], 0, n, mut regions, mut sleeves, mut mask) == 0
+    let joints = [panel_zero(); 6]
+    assert dress_sleeve_map(sleeves, mask, joints, dress_test_body(), 1.4, mut points) == 2
+    assert dress_sleeve_map(sleeves, mask, joints[..5], dress_test_body(), 1.4, mut points) == 0
+}
+
+test "dress sleeve walking allowance uses upper median over all qualifying depths" {
+    let body = DressBody { origin: panel_zero(), height: 1.0 }
+    let points: Vec<Position> = []
+    for y in [0.05f64, 0.135, 0.2] {
+        points.push(point3(0.0, y, 0.07))
+        points.push(point3(0.0, y, -0.05))
+        for x in [0.04f64, -0.08] {
+            points.push(point3(x, y, -0.02))
+            points.push(point3(x, y, -0.08))
+        }
+    }
+    let p = points[1]
+    assert dress_walk(body, 0.04, mut points) == 1 && points[1] == p
+    points.push(point3(0.046, 0.1, -0.025))
+    assert dress_walk(body, 0.04, mut points) == 1 && points[1].z < p.z - 0.01
+}

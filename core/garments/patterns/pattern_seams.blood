@@ -1,0 +1,60 @@
+namespace ad_core
+
+// Both the point stream and panel stream can span multiple pages.
+// Empty panels retain their original numbers and cost one panel slot.
+@repr(C) @derive(Copy)
+pub struct ChartCursor {
+    pub next: u64 = 0
+    pub panel: u64 = 0
+    pub used: u64 = 0
+}
+
+/// Join charts in their original traversal order. The position identity
+/// here includes the sign of zero. Replacing the links with a star would
+/// change the order in which the subsequent breadth-first search visits
+/// neighbouring charts. Return the number of written words plus one.
+priv fn ground_seams(
+    points: [Position], ids: [u64], ends: [u64],
+    mut sites: [ExactSite], mut buckets: [u32], mut latest: [u32],
+    mut pairs: [u32], mut cursor: ChartCursor,
+) -> u64 {
+    if ends.len() > 0x80000000 || cursor.next > ids.len() ||
+        cursor.panel > ends.len() || cursor.used > sites.len() ||
+        latest.len() != sites.len() || (ends.len() == 0 && ids.len() != 0) ||
+        (ends.len() > 0 && ends[ends.len() - 1] != ids.len()) { return 0 }
+    let end = std.num.min(cursor.next + 4096, ids.len())
+    if pairs.len() < 2 * (end - cursor.next) { return 0 }
+    let out = 0u64
+    let panel = cursor.panel
+    let used = cursor.used
+    if panel > 0 && ends[panel - 1] > cursor.next { return 0 }
+    let limit = std.num.min(panel + 4096, ends.len())
+    let i = cursor.next
+    while panel < limit {
+        if ends[panel] == i { panel += 1; continue }
+        if ends[panel] < i || ends[panel] > ids.len() { return 0 }
+        if i == end { break }
+        let id = ids[i]
+        if id >= points.len() { return 0 }
+        let p = points[id]
+        let key = [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]
+        let .Some(slot) = exact_insert(key, mut sites, mut buckets, used) else { return 0 }
+        if slot == used {
+            used += 1
+        } else {
+            let previous = latest[slot]
+            if previous.to_u64() > panel { return 0 }
+            if previous.to_u64() != panel {
+                pairs[out] = panel.to_u32()
+                pairs[out + 1] = previous
+                out += 2
+            }
+        }
+        latest[slot] = panel.to_u32()
+        i += 1
+        if i == ends[panel] { panel += 1 }
+    }
+    if panel == ends.len() && i != ids.len() { return 0 }
+    cursor = ChartCursor { next: i, panel, used }
+    out + 1
+}

@@ -1,0 +1,143 @@
+namespace ad_core
+
+test "opening component roots follow the first corner across chunks" {
+    let ids: [u64; 7] = [0, 1, 2, 3, 4, 5, 6]
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 0 }
+    let b = Triangle { a: 5, b: 3, c: 4, slot: 0 }
+    let bridge = Triangle { a: 3, b: 1, c: 0, slot: 0 }
+    assert opening_islands([a, b], 0, mut ids) == 1
+    assert ids[0] == 2 && ids[4] == 5
+    assert opening_islands([bridge], 1, mut ids) == 1
+    for i in 0..6u64 { assert ids[i] == 5 }
+    assert ids[6] == 6
+    assert opening_islands([b], 0, mut ids[..4]) == 0
+}
+
+test "opening components require repeated hits on a small detached patch" {
+    let sheet = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let faces = Vec.filled<Triangle>(236, sheet)
+    for i in 230..236u64 { faces[i] = Triangle { a: 3, b: 4, c: 5, slot: 0 } }
+    let parent: [u64; 6] = [0, 0, 0, 3, 3, 3]
+    let mask = [0u8; 236]
+    let ids: [u32; 10] = [0, 1, 2, 3, 4, 230, 231, 232, 233, 235]
+    assert opening_components(faces, parent, ids[..9], mut mask) == 1
+    for selected in mask { assert selected == 0 }
+    assert opening_components(faces, parent, ids, mut mask) == 1
+    for i in 0..236u64 { assert (mask[i] != 0) == (i >= 230) }
+    assert opening_components(faces, parent, [236], mut mask) == 0
+    assert opening_components(faces, parent[..3], ids, mut mask) == 0
+}
+
+test "opening area compares surface area independently of triangle count" (seed: u64) {
+    let h = (seed % 1024 + 1).to_f64() / 1024.0
+    let points = [
+        point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0),
+        point3(0.0, 1.0, 0.0), point3(0.0, -h, 0.0),
+    ]
+    let tri = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 0, b: 3, c: 1, slot: 0 }]
+    assert opening_area(points, tri, [0, 1]) == h / (1.0 + h)
+    assert opening_area(points, tri, []) == 0.0
+    assert opening_area(points, tri, [1]) < 0.0
+    assert opening_area(points[..3], tri, [0, 1]) < 0.0
+}
+
+test "opening split finds an off-centre gap and checks every full-precision edge" {
+    let points = [
+        point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0),
+        point3(0.0, 3.0, 0.0), point3(1.0, 3.0, 0.0), point3(0.0, 10.0, 0.0),
+    ]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 }]
+    let edges = [0i64; 257]
+    let skip = [0u8; 2]
+    let infinity = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let scan = OpeningScan {
+        low: infinity, high: scale3(infinity, -1.0), center: 0.0,
+        centered: 1, axis: 1, positive: 1,
+    }
+    for stage in 0..4u32 {
+        assert opening_split(points, faces, stage, mut scan, mut edges, mut skip) == 1
+    }
+    assert scan.center > 1.0 && scan.center < 3.0 && scan.centered == 0
+    assert skip[0] == 1 && skip[1] == 0
+    scan.positive = 0
+    assert opening_split(points, faces, 3, mut scan, mut edges, mut skip) == 1
+    assert skip[0] == 0 && skip[1] == 1
+    points[2].y = scan.center
+    assert opening_split(points, faces, 3, mut scan, mut edges, mut skip) == 2
+    points[2].y = scan.center + 1e-12
+    assert opening_split(points, faces, 3, mut scan, mut edges, mut skip) == 2
+    assert opening_split(points, faces, 3, mut scan, mut edges[..256], mut skip) == 0
+}
+
+test "opening fan crosses a buried chord and rejects repeated or flipped skins" {
+    let body = [point3(-0.03, -0.03, 0.0), point3(0.03, -0.03, 0.0), point3(0.0, 0.03, 0.0)]
+    let skin = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let tree = [BvhNode { low: body[0], high: point3(0.03, 0.03, 0.0), start: 0, end: 1, left: 0, right: 0 }]
+    let garment = [
+        point3(-0.1, -0.1, -0.02), point3(0.1, -0.1, -0.02),
+        point3(0.1, 0.1, -0.02), point3(-0.1, 0.1, -0.02),
+    ]
+    let first = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let other = Triangle { a: 0, b: 2, c: 3, slot: 0 }
+    let cloth = [first, other, first]
+    let from = point3(0.005, -0.005, -0.1)
+    let to = point3(0.005, -0.005, 0.1)
+    let panel = [0u32; 64]
+    assert opening_cap(body, skin, [0], [0], tree, garment, garment, cloth,
+        [0, 1], from, to, 0, mut panel) == 3
+    assert panel[0] == 0 && panel[1] == 1
+    assert opening_cap(body, skin, [8], [0], tree, garment, garment, cloth,
+        [0, 1], from, to, 0, mut panel) == 1
+    assert opening_cap(body, skin, [0], [0], tree, garment, garment, cloth,
+        [0, 1, 2], from, to, 0, mut panel) == 1
+    assert opening_cap(body, skin, [0], [0], tree, garment, garment, cloth,
+        [0, 3], from, to, 0, mut panel) == 0
+    assert opening_cap(body, skin, [0], [1], tree, garment, garment, cloth,
+        [0, 1], from, to, 0, mut panel) == 0
+}
+
+test "island pages classify detached faces only when the forest is complete" {
+    let a = Triangle { a: 2, b: 0, c: 1, slot: 0 }
+    let b = Triangle { a: 5, b: 3, c: 4, slot: 0 }
+    let faces = Vec.filled<Triangle>(2053, a)
+    for i in 2048..2053u64 { faces[i] = b }
+    let crossings: [u32; 5] = [2048, 2049, 2050, 2051, 2052]
+    let mask = Vec.filled<u8>(2053, 7)
+    let parent: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    let points = [panel_zero(); 6]
+    assert opening_island_page(points, faces, [], 0, mut parent, crossings, mut mask) == 1
+    assert mask[0] == 7 && mask[2052] == 7 && parent[3] == 3
+    assert opening_island_page(points, faces, [], 1, mut parent, crossings, mut mask) == 0
+    assert opening_island_page(points, faces, [], 2048, mut parent, crossings, mut mask) == 1
+    assert parent[0] == 2 && parent[3] == 5
+    for i in 0..2053u64 { assert (mask[i] != 0) == (i >= 2048) }
+    assert opening_island_page(points, faces, [], 2048, mut parent, crossings, mut mask[..0]) == 0
+    assert opening_island_page(points, faces, [], 2048, mut parent, [2053], mut mask) == 0
+    assert opening_island_page(points, faces, [], 4096, mut parent, [], mut mask) == 0
+    mask[0] = 7
+    parent = [0u64,1,2,3,4,5]
+    assert connected_panels(points, faces, [], mut parent, crossings, mut mask, { i => i == 2048 }) == 3
+    assert mask[0] == 7 && parent[0] == 2 && parent[3] == 3
+    assert connected_panels(points, faces, [0.0], mut parent, [], mut mask, { _ => false }) == 0
+    assert connected_panels(points, faces, [0.0,0.0], mut parent, [], mut mask[..0], { _ => false }) == 0
+    assert connected_panels(points[..2], faces, [], mut parent, [], mut mask[..0], { _ => false }) == 0
+}
+
+test "all seven cuts select the original probes in presentation order" {
+    let expect: [u32; 7] = [2047, 415, 959, 1503, 1503, 548, 415]
+    let first: [u64; 11] = [0, 1, 3, 5, 6, 8, 9, 11, 12, 14, 15]
+    let zones: [u32; 11] = [0, 0, 1, 2, 3, 4, 5, 2, 3, 4, 5]
+    for cut in 0..7u64 {
+        let bits = 0u32
+        for slot in 0..11u64 {
+            let .Some(p) = opening_probe(cut.to_u8(), slot) else { continue }
+            assert p.first == first[slot] && p.second == first[slot] + 1
+            assert p.zone == zones[slot]
+            assert p.side == (if slot < 3 { 0i32 } else if slot < 7 { 1i32 } else { -1i32 })
+            bits |= 1u32 << slot.to_u32()
+        }
+        assert bits == expect[cut]
+    }
+    assert opening_probe(7, 2) is .None
+    assert opening_probe(1, 11) is .None
+}

@@ -1,0 +1,237 @@
+namespace ad_core
+
+// Scans normalized independently on each axis lose their original proportions.
+// A broad sole and a narrower off-centre cuff still identify a boot.
+priv fn foot_cube(points: [Position]) -> Option<[Position; 3]> {
+    let (a, b) = foot_bounds(points)
+    let size = sub3(b, a)
+    let extent = head_extent(size)
+    if extent <= 0.0 || size.x.min(size.y).min(size.z) < 0.9999 * extent { return .None }
+    let area = 0.67f64
+    let best: Option<[Position; 3]> = .None
+    for i in 0..3u32 {
+        for sign in [1.0f64, -1.0] {
+            let up = scale3(head_axis(i), sign)
+            let lo = head_splat(std.f64.INFINITY)
+            let hi = head_splat(std.f64.NEG_INFINITY)
+            let c = lo
+            let d = hi
+            for p in points {
+                let v = sub3(p, a)
+                let q = point3(v.x / size.x - 0.5, v.y / size.y - 0.5, v.z / size.z - 0.5)
+                let h = dot3(q, up)
+                if h < -0.38 {
+                    lo = low3(lo, q)
+                    hi = high3(hi, q)
+                }
+                if h > 0.36 {
+                    c = low3(c, q)
+                    d = high3(d, q)
+                }
+            }
+            if !finite3(lo) || !finite3(c) { continue }
+            let x = (i + 1) % 3
+            let z = (i + 2) % 3
+            let span = sub3(hi, lo)
+            let cuff = sub3(d, c)
+            let coverage = component3(span, x) * component3(span, z)
+            let j = if component3(cuff, x) < component3(cuff, z) { x } else { z }
+            let width = component3(cuff, j)
+            let delta = component3(add3(c, d), j)
+            if coverage <= area || width < 0.18 || width > 0.75 || delta.abs() < 0.12 { continue }
+            let front = scale3(head_axis(j), -delta.signum())
+            best = .Some(foot_transpose([cross3(up, front), up, front]))
+            area = coverage
+        }
+    }
+    best
+}
+
+// A large bow at the toe can be mistaken for a heel. Require a missing
+// rear support and a broad, flat ceiling before flipping the entire shoe.
+priv fn foot_inverted(local: [Position]) -> bool {
+    let (a, b) = foot_bounds(local)
+    let length = b.z - a.z
+    if length <= 0.0 { return false }
+    let height = (b.y - a.y) / length
+    if height < 0.26 || height >= 0.64 { return false }
+    let back = std.f64.INFINITY
+    let low = head_splat(std.f64.INFINITY)
+    let high = head_splat(std.f64.NEG_INFINITY)
+    let toe = low
+    let tip = high
+    for p in local {
+        let q = divide3(sub3(p, a), length)
+        if q.z >= -0.01 && q.z < 0.12 { back = back.min(q.y) }
+        if q.z >= 0.15 && q.z < 0.4 {
+            low = low3(low, q)
+            high = high3(high, q)
+        }
+        if q.z >= 0.60 && q.z < 0.85 {
+            toe = low3(toe, q)
+            tip = high3(tip, q)
+        }
+    }
+    back.is_finite() && back > 0.17 && finite3(low) && finite3(toe) &&
+        high.x - low.x > 1.24 * (tip.x - toe.x) && high.y > height - 0.04 &&
+        low.y < 0.08 && high.y - tip.y > 0.07
+}
+
+priv fn foot_lower(a: f64, b: f64) -> bool {
+    a < b || (a == b && a == 0.0 && a.to_bits() > b.to_bits())
+}
+
+// Match the lowest samples at the heel and ball. The top of a turned
+// sandal is not necessarily parallel to the ground.
+priv fn foot_level(local: [Position], turn: [Position; 3]) -> [Position; 3] needs { DressMath } {
+    let (lo, hi) = foot_bounds(local)
+    let length = hi.z - lo.z
+    if length <= 0.0 { return turn }
+    let heel = head_splat(std.f64.INFINITY)
+    let toe = heel
+    for p in local {
+        let z = (p.z - lo.z) / length
+        if z >= 0.0 && z < 0.24 && foot_lower(p.y, heel.y) { heel = p }
+        if z >= 0.55 && z < 0.92 && foot_lower(p.y, toe.y) { toe = p }
+    }
+    if !finite3(heel) || !finite3(toe) { return turn }
+    let axis = sub3(toe, heel)
+    foot_compose(foot_pitch(DressMath.atan2(axis.y, axis.z).clamp(-0.3, 0.3)), turn)
+}
+
+// Require two adjacent slices with clearance. An empty slice could be a
+// gap in the scan, so it must not increase the measured arch.
+priv fn foot_arch(profile: [f64; 20]) -> f64 {
+    let rear = std.f64.INFINITY
+    let toe = std.f64.INFINITY
+    for i in 0..5u64 { rear = rear.min(profile[i]) }
+    for i in 11..17u64 { toe = toe.min(profile[i]) }
+    if rear > 0.1 || toe > 0.1 { return 0.0 }
+    let rise = 0.0f64
+    for i in 3..9u64 {
+        let a = profile[i]
+        let b = profile[i + 1]
+        if a.is_finite() && b.is_finite() { rise = rise.max(a.min(b)) }
+    }
+    rise -= toe
+    if rise < 0.1 { 0.0 } else { (rise + 0.04).min(0.39) }
+}
+
+// A sole is measured in mesh order. Only allocate an alternative pose
+// after finding a supported arch or a raised toe on at least one foot.
+@repr(C)
+@derive(Copy)
+pub struct SoleSupport {
+    pub low: Position
+    pub length: f64 = 0.0
+    pub tip: f64 = 0.0
+    pub rise: f64 = 0.0
+}
+
+priv fn foot_profile(
+    points: [Position], sides: [u8], left: u32, origin: Position, inverse: [Position; 3], mut plan: SoleSupport,
+) -> u32 {
+    let lo = head_splat(std.f64.INFINITY)
+    let hi = head_splat(std.f64.NEG_INFINITY)
+    for i in 0..points.len() {
+        if sides.len() > 0 {
+            if sides[i] > 1 { return 0 }
+            if sides[i].to_u32() != left { continue }
+        }
+        let p = points[i]
+        let q = columns3(inverse, sub3(p, origin))
+        if !finite3(q) { return 0 }
+        lo = low3(lo, q)
+        hi = high3(hi, q)
+    }
+    let length = hi.z - lo.z
+    if length <= 0.01 || hi.x - lo.x > length * 1.25 { return 1 }
+    if !length.is_finite() { return 0 }
+    let profile = [std.f64.INFINITY; 20]
+    let tip = std.f64.INFINITY
+    for i in 0..points.len() {
+        if sides.len() > 0 && sides[i].to_u32() != left { continue }
+        let p = points[i]
+        let q = columns3(inverse, sub3(p, origin))
+        let u = divide3(sub3(q, lo), length)
+        let bin = (20.0 * u.z).clamp(0.0, 19.0).to_u64()
+        profile[bin] = profile[bin].min(u.y)
+        if q.z > lo.z + length * 0.81 { tip = tip.min(u.y) }
+    }
+    let rise = foot_arch(profile)
+    if rise <= 0.0 && (tip < 0.048 || tip >= 0.17) { return 1 }
+    plan.low = lo
+    plan.length = length
+    plan.tip = tip
+    plan.rise = rise
+    2
+}
+
+// An empty side mask selects the entire shoe. Keep opposite vertices in
+// place, including a previous correction on the same pair.
+@export("ad_foot_support")
+pub fn foot_support(
+    points: [Position], sides: [u8], left: u32, origin: Position, toe: Position,
+    mut plan: SoleSupport, mut out: [Position],
+) -> u32 {
+    if !finite3(origin) || !finite3(toe) || left > 1 ||
+        (sides.len() != 0 && sides.len() != points.len()) { return 0 }
+    let basis = provide { DressMath } { foot_yaw(DressMath.atan2(toe.x, toe.z)) }
+    let inverse = foot_transpose(basis)
+    if out.len() == 0 { return foot_profile(points, sides, left, origin, inverse, mut plan) }
+    let (lo, length) = (plan.low, plan.length)
+    let (rise, tip) = (plan.rise, plan.tip)
+    if out.len() != points.len() || !finite3(lo) || !(length > 0.01 && length.is_finite()) ||
+        !rise.is_finite() || (rise <= 0.0 && !(tip >= 0.048 && tip < 0.17)) { return 0 }
+    let toe_drop = length * tip.min(0.066)
+    let index = 0u64
+    for p in mut out {
+        if sides.len() > 0 {
+            let side = sides[index]
+            index += 1
+            if side > 1 { return 0 }
+            if side.to_u32() != left { continue }
+        }
+        let q = columns3(inverse, sub3(p, origin))
+        let u = divide3(sub3(q, lo), length)
+        if rise <= 0.0 {
+            // The heel is outside the toe blend. Its displacement is
+            // exactly +0.0, including for points on the cutoff.
+            if u.z > 0.4 {
+                p.y -= toe_drop * band_ease((u.z - 0.4) / 0.42) *
+                    (1.0 - band_ease((u.y - 0.1) / 0.27))
+            }
+        } else {
+            let shift = rise * (1.0 - band_ease((u.z - 0.09) / 0.61))
+            let lift = 1.0 - band_ease((u.y - 0.48) / 0.80)
+            q.y -= length * (shift + 0.026) * lift
+            q.x += 0.1 * q.x * lift
+            p = add3(origin, columns3(basis, q))
+        }
+        if !finite3(p) { return 0 }
+    }
+    2
+}
+
+// Conformation can push an insole through the ground. Limit the initial
+// shift in registered metres, then reapply only the floor after refining.
+@export("ad_foot_limit")
+pub fn foot_limit(rest: [Position], mut points: [Position], mut floor: f64) -> u32 {
+    if rest.len() != 0 {
+        if points.len() != rest.len() { return 0 }
+        let (low, _) = foot_bounds(rest)
+        floor = low.y - 0.004
+        for i in 0..points.len() {
+            let start = rest[i]
+            let delta = sub3(points[i], start)
+            let p = add3(start, pattern_clamp(delta, 0.025))
+            if p.y < floor { p.y = floor }
+            points[i] = p
+        }
+    } else {
+        for p in mut points {
+            if p.y < floor { p.y = floor }
+        }
+    }
+    1
+}

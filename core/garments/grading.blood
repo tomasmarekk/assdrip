@@ -1,0 +1,222 @@
+namespace ad_core
+
+// The two trunk tables and each optional side table contain 121 horizontal
+// sections. Coordinates remain normalized until the complete pose is known.
+@repr(C)
+pub struct GradePlan {
+    pub range: SkirtRange
+    pub split: f64
+    pub pit: f64
+    pub cuff: f64
+    pub slope: f64
+    pub cut: u32
+    pub upper: u32
+    pub match_rise: u64
+}
+
+@repr(C)
+pub struct GradeArm {
+    pub end: f64
+    pub pit: f64
+    pub body_pit: f64
+    pub upper: UpperArm
+    pub lower: ObliqueArm
+}
+
+priv const GRADE_UPPER: u32 = 0
+priv const GRADE_SKIRT: u32 = 1
+priv const GRADE_LEGS: u32 = 2
+priv const GRADE_SLEEVES: u32 = 3
+
+priv fn grade_height(t: f64, split: f64, low: f64, pit: f64, high: f64) -> f64 {
+    if t <= split { return low + (pit - low) * t / split }
+    pit + (high - pit) * (t - split) / (1.0 - split)
+}
+
+// A high rise can lift the waistband at most 4.5% of body height.
+// The requested level remains the lower bound. Keep the inseam fixed.
+priv fn grade_waist(
+    source: [PatternOval], body: [PatternOval], split: f64, rise: f64, requested: f64,
+) -> f64 {
+    let seat = pattern_oval(source,split + 0.22 * (1.0 - split))
+    let hips = pattern_oval(body,rise + 0.06)
+    let pitch = (hips.radius.x + 0.003) / seat.radius.x.max(0.02)
+    let natural = rise + (1.0 - split) * pitch
+    natural.min(requested + 0.045).min(0.62).max(requested)
+}
+
+priv fn grade_y(plan: GradePlan, top: f64, t: f64) -> f64 {
+    let low = plan.range.low
+    if plan.upper == 1 {
+        let span = top + 0.024 - low
+        return low + span * t + span * 0.087 * pattern_ramp(0.26,0.74,t) * pattern_ramp(1.0,0.79,t)
+    }
+    if plan.cut >= GRADE_LEGS && low < plan.pit && plan.pit < top {
+        return grade_height(t,plan.split,low,plan.pit,top)
+    }
+    low + (plan.range.high - low) * t
+}
+
+priv fn grade_oval(a: PatternOval, b: PatternOval, p: DressAxis, extra: f64) -> DressAxis {
+    let x = (b.radius.x + extra) / a.radius.x.max(0.02)
+    let z = (b.radius.z + extra) / a.radius.z.max(0.02)
+    dress_axis(b.mid.x + (p.x - a.mid.x) * x, b.mid.z + (p.z - a.mid.z) * z)
+}
+
+priv fn grade_share(pit: f64, boundary: [f64], p: Position) -> f64 {
+    let k = p.y.clamp(0.0,1.0) * 120.0
+    let i = std.num.min(k.to_u64(),119)
+    let c = boundary[i] + (boundary[i + 1] - boundary[i]) * (k - i.to_f64())
+    let width = 0.002 + 0.044 * pattern_ramp(pit - 0.085,pit + 0.07,p.y)
+    pattern_ramp(c - width,c + width,p.x.abs()) * pattern_ramp(pit + 0.26,pit + 0.013,p.y)
+}
+
+priv fn grade_bend(
+    arm: GradeArm, rows: [PatternOval], p: Position, base: Position, mix: f64,
+) -> Position {
+    if mix <= 0.0 || arm.lower.span <= 0.0 { return base }
+    let v = sub3(p,arm.lower.source)
+    let t = dot3(arm.lower.frame.y,v) / arm.lower.span
+    let strength = mix * pattern_ramp(-0.15,0.42,t)
+    if strength <= 0.0 { return base }
+    let row = pattern_oval(rows,t.clamp(0.03,0.845))
+    let blend = pattern_ramp(0.18,0.91,t)
+    let x = (dot3(arm.lower.frame.x,v) - row.mid.x) * dress_mix(0.035,0.023,blend) / row.radius.x.max(0.01)
+    let z = (dot3(arm.lower.frame.z,v) - row.mid.z) * dress_mix(0.032,0.021,blend) / row.radius.z.max(0.01)
+    let dst = add3(arm.lower.target,pattern_rotate(arm.lower.limb,point3(x,t * arm.lower.reach,z)))
+    pattern_mix(base,dst,strength)
+}
+
+// Blend into the upper arm in the source panel frame. Lift the inner arc
+// at the elbow but leave the outside of the shoulder cap in the panel.
+priv fn grade_shoulder(
+    arm: GradeArm, rows: [PatternOval], p: Position, base: Position, share: f64,
+) -> Position {
+    let width = (arm.upper.shoulder.x - arm.upper.seam).max(0.055)
+    let over = pattern_ramp(arm.pit - 0.065,arm.pit + 0.095,p.y)
+    let cap = pattern_ramp(arm.upper.seam - width,arm.upper.seam + width * 1.55,p.x)
+    let roll = pattern_ramp(arm.upper.shoulder.y - 0.18,arm.upper.shoulder.y + 0.085,p.y)
+    let amount = (share + (cap - share) * over) * (1.0 - roll)
+    let placed = add3(arm.upper.target,pattern_rotate(arm.upper.map,sub3(p,arm.upper.shoulder)))
+    let next = pattern_mix(base,placed,amount)
+    let offset = point3((p.x - arm.upper.seam) / 0.13,(p.y - arm.pit) / 0.22,(p.z - arm.upper.shoulder.z) / 0.16)
+    let f = (1.0 - dot3(offset,offset)).max(0.0)
+    next.y += (f * f) * (arm.upper.target.y - arm.lower.target.y) * 0.15
+    grade_bend(arm,rows,p,next,amount)
+}
+
+priv fn grade_sleeve(
+    plan: GradePlan, arm: GradeArm, rows: [PatternOval], body: [PatternOval],
+    lower: [PatternOval], boundary: [f64],
+    q: Position, core: Position, sign: f64,
+) -> Position {
+    let p = point3(q.x * sign,q.y,q.z)
+    let share = grade_share(arm.pit,boundary,p)
+    let base = point3(core.x * sign,core.y,core.z)
+    if plan.upper == 1 {
+        let r = grade_shoulder(arm,lower,p,base,share)
+        return point3(r.x * sign,r.y,r.z)
+    }
+    let fraction = (q.y - arm.end) / (arm.pit - arm.end)
+    let arm_y = if fraction > 1.0 {
+        core.y
+    } else {
+        plan.cuff + (arm.body_pit - plan.cuff) * fraction
+    }
+    arm_y = arm_y.max(plan.cuff - 0.019)
+    let src = pattern_oval(rows,q.y.clamp(arm.end + 0.015,arm.pit))
+    let tip = pattern_oval(rows,(arm.end + 0.055).min(arm.pit))
+    src.radius.x = src.radius.x.max(tip.radius.x * 0.85)
+    src.radius.z = src.radius.z.max(tip.radius.z * 0.85)
+    let dst = pattern_oval(body,arm_y)
+    let sleeve = grade_oval(src,dst,dress_axis(p.x,p.z),0.009)
+    let next = point3(dress_mix(base.x,sleeve.x,share),core.y + (arm_y - core.y) * share,
+        dress_mix(core.z,sleeve.z,share))
+    let r = grade_bend(arm,lower,p,next,share)
+    point3(r.x * sign,r.y,r.z)
+}
+
+priv fn grade_position(
+    plan: GradePlan, top: f64, rows: [PatternOval], body: [PatternOval],
+    arm: GradeArm, lower: [PatternOval], boundary: [f64], q: Position, side: u64,
+) -> Position {
+    let t = q.y
+    let y = grade_y(plan,top,t)
+    let sign = if side == 1 { 1.0f64 } else { -1.0f64 }
+    let p = dress_axis(q.x,q.z)
+    let src = pattern_oval(rows,t.clamp(0.28,0.82))
+    let dst = pattern_oval(body,y.min(0.806))
+    if plan.upper == 1 {
+        src.radius.x = pattern_oval(rows,(plan.split - 0.085).clamp(0.25,0.57)).radius.x
+        dst.radius.x = 0.077 + 0.003 * pattern_ramp(0.68,0.825,y) + 0.024 * pattern_ramp(0.675,0.52,y)
+    } else if plan.cut == GRADE_SLEEVES {
+        dst.radius.x = 0.082 + 0.046 * pattern_ramp(0.741,0.779,y) -
+            0.019 * pattern_ramp(0.782,0.815,y) + 0.028 * pattern_ramp(0.668,0.52,y)
+    }
+    let next = grade_oval(src,dst,p,0.017)
+    if plan.cut == GRADE_LEGS {
+        let leg = 121 + side * 121
+        let a = pattern_oval(rows[leg..],t.clamp(0.045,plan.split - 0.015))
+        let b = pattern_oval(body[leg..],y.min(plan.pit - 0.012))
+        let v = grade_oval(a,b,dress_axis(p.x * sign,p.z),0.011)
+        v.x = v.x.max(((b.mid.x - b.radius.x) * 0.45).max(0.001)) * sign
+        next = skirt_mix(next,v,pattern_ramp(plan.split,plan.split - 0.075,t))
+    } else if plan.cut == GRADE_SKIRT {
+        let rim = pattern_oval(rows,0.87)
+        rim.mid = pattern_oval(rows,t.clamp(0.13,0.87)).mid
+        let band = pattern_oval(body,plan.range.high)
+        band.mid = dst.mid
+        let loose = grade_oval(rim,band,p,0.01)
+        next = skirt_mix(loose,next,pattern_ramp(0.38,0.9,t))
+    } else if plan.cut == GRADE_SLEEVES {
+        next.x += plan.slope * (y - 0.706) * pattern_ramp(0.106,0.036,next.x.abs()) *
+            pattern_ramp(-0.02,0.035,next.z - dst.mid.z)
+        let sleeve = 363 + side * 121
+        return grade_sleeve(plan,arm,rows[sleeve..],body[sleeve..],lower,boundary[side * 121..],
+            q,point3(next.x,y,next.z),sign)
+    }
+    point3(next.x,y,next.z)
+}
+
+@export("ad_grade_pattern")
+pub fn grade_pattern(
+    plan: GradePlan, rows: [PatternOval], body: [PatternOval], arms: [GradeArm],
+    boundary: [f64], right: [PatternOval], left: [PatternOval],
+    points: [Position], mut output: [Position],
+) -> u32 {
+    if plan.cut > GRADE_SLEEVES || plan.upper > 1 || points.len() != output.len() ||
+        points.len() > 1024 || !(plan.range.source.height > 0.0 && plan.range.body.height > 0.0) {
+        return 0
+    }
+    if rows.len() != 605 || body.len() != 605 || boundary.len() != 242 ||
+        arms.len() != 2 || plan.match_rise > 1 { return 0 }
+    let top = plan.range.high
+    if plan.cut == GRADE_SLEEVES {
+        for side in 0..2u64 {
+            let arm = arms[side]
+            let count = if side == 0 { right.len() } else { left.len() }
+            if !(arm.end + 0.015 <= arm.pit) || !(arm.lower.span >= 0.0) ||
+                (plan.upper == 1 && arm.lower.span == 0.0) ||
+                count != (if arm.lower.span > 0.0 { 121u64 } else { 0u64 }) { return 0 }
+        }
+    } else {
+        if right.len() != 0 || left.len() != 0 || plan.upper != 0 { return 0 }
+        if plan.cut == GRADE_LEGS {
+            if !(plan.split >= 0.06 && plan.split < 1.0) { return 0 }
+            if plan.match_rise == 1 && plan.range.low < plan.pit && top > plan.pit {
+                top = grade_waist(rows,body,plan.split,plan.pit,top)
+            }
+        }
+    }
+    for i in 0..points.len() {
+        let q = divide3(sub3(points[i],plan.range.source.origin),plan.range.source.height)
+        if !finite3(q) { return 0 }
+        let side = if q.x > 0.0 { 1u64 } else { 0u64 }
+        let lower = if side == 0 { right } else { left }
+        let r = grade_position(plan,top,rows,body,arms[side],lower,boundary,q,side)
+        let result = add3(plan.range.body.origin,scale3(r,plan.range.body.height))
+        if !finite3(result) { return 0 }
+        output[i] = result
+    }
+    1
+}

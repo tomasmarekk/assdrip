@@ -1,0 +1,202 @@
+namespace ad_core
+
+// Activate each upper endpoint once, in height order. The first path
+// between both lower legs determines the rise, even on overlapping panels.
+@repr(C) @derive(Copy)
+pub struct RiseScan {
+    pub at: u64 = 0
+    pub used: u64 = 0
+    pub need: u64 = 0
+    pub pending: u64 = 0
+    pub height: f64 = 0.0
+    pub phase: u32 = 0
+    pub early: u32 = 0
+}
+
+// Reuse the weld table for per-vertex lists. A value of 0 is below the
+// accepted range, 1 above it, 2 in range but without an incident edge.
+// Each representative precedes its copies, including at a page boundary.
+priv fn rise_labels(
+    space: DressBody, points: [Position], first: u64, roots: [u64], low: f64, high: f64,
+    mut sides: [u8], mut levels: [u64],
+) -> bool {
+    if !(space.height > 0.0 && space.height.is_finite()) { return false }
+    for j in 0..points.len() {
+        let i = first + j
+        let root = roots[i]
+        if root > i || roots[root] != root { return false }
+        let p = divide3(sub3(points[j], space.origin), space.height)
+        if !finite3(p) { return false }
+        levels[i] = if p.y < low { 0 } else if p.y > high { 1 } else { 2 }
+        sides[i] = 0
+        if p.y >= 0.12 && p.y < 0.36 && p.x.abs() > 0.035 {
+            sides[root] |= if p.x < 0.0 { 1u8 } else { 2u8 }
+        }
+    }
+    true
+}
+
+// 0 rejects malformed scratch, 1 continues, 2 joins both lower legs.
+priv fn rise_union(a: u64, b: u64, mut roots: [u64], mut sides: [u8]) -> u32 {
+    let l = opening_root(mut roots, a)
+    let r = opening_root(mut roots, b)
+    if l >= roots.len() || r >= roots.len() { return 0 }
+    if l == r { return 1 }
+    let first = std.num.min(l, r)
+    roots[std.num.max(l, r)] = first
+    let mask = sides[l] | sides[r]
+    sides[first] = mask
+    if mask == 3 { 2 } else { 1 }
+}
+
+// Any connection strictly below the accepted range disqualifies the
+// junction, independent of edge order. Contract that subgraph directly
+// and sort only endpoints in the admissible height range. Even after
+// an early junction, validate all remaining faces before reporting it.
+priv fn rise_edges(
+    faces: [Triangle], points: [Position], mut levels: [u64], mut roots: [u64],
+    mut sides: [u8], mut links: [u64], mut scan: RiseScan,
+) -> bool {
+    for f in faces {
+        let b = f.a.to_u64()
+        let x = f.b.to_u64()
+        let y = f.c.to_u64()
+        if b >= points.len() || x >= points.len() || y >= points.len() { return false }
+        if scan.early != 0 { continue }
+        // Connect both other corners to the lowest. At every threshold
+        // the omitted edge is either inactive or already connected via b.
+        // Positive normalization preserves this order.
+        if points[x].y < points[b].y { let t = b; b = x; x = t }
+        if points[y].y < points[b].y { let t = b; b = y; y = t }
+        for a in [x, y] {
+            if a == b { continue }
+            let head = levels[a]
+            if head == 0 {
+                let status = rise_union(a, b, mut roots, mut sides)
+                if status == 0 { return false }
+                if status == 2 { scan.early = 1; break }
+            } else if head >= 2 {
+                if head - 2 > scan.used { return false }
+                // A vertex index and a one-based link offset fit in two
+                // 32-bit words even at the five million triangle limit.
+                links[scan.used] = (b << 32) | (head - 2)
+                scan.used += 1
+                levels[a] = 2 + scan.used
+            }
+        }
+    }
+    true
+}
+
+// The host checks cancellation after welding, every page and immediately
+// before and after the sort. 1 requests another call, 2 has no usable
+// junction, 3 publishes the exact normalized height of the first join.
+@export("ad_rise_join")
+pub fn rise_sweep(
+    space: DressBody, body: u32, points: [Position], faces: [Triangle], mut scan: RiseScan,
+    mut roots: [u64], mut levels: [u64], mut sides: [u8], mut links: [u64],
+) -> u32 {
+    let n = points.len()
+    if body > 1 || n > 5_000_000 || faces.len() > 5_000_000 ||
+        roots.len() != n || levels.len() != n || sides.len() != n ||
+        scan.pending > n || scan.early > 1 || scan.used > links.len() ||
+        scan.used > 2 * faces.len() || scan.need > links.len() { return 0 }
+    if scan.phase == 0 {
+        if scan.at != 0 || scan.used != 0 || scan.early != 0 || scan.pending != 0 ||
+            panel_groups(points, faces, mut levels, mut roots) != 1 { return 0 }
+        if n == 0 {
+            if faces.len() != 0 { return 0 }
+            scan.phase = 6
+            return 2
+        }
+        for i in 0..n {
+            if levels[i] > i || levels[levels[i]] != levels[i] { return 0 }
+        }
+        scan.phase = 1
+        return 1
+    }
+    let low = if body == 1 { 0.435f64 } else { 0.53f64 }
+    let high = if body == 1 { 0.493f64 } else { 0.88f64 }
+    if scan.phase == 1 {
+        if scan.at > n || scan.used != 0 || scan.early != 0 { return 0 }
+        let end = std.num.min(n, scan.at + 8192)
+        if !rise_labels(space, points[scan.at..end], scan.at, roots, low, high, mut sides, mut levels) { return 0 }
+        if end < n { scan.at = end; return 1 }
+        scan.at = 0
+        scan.phase = 2
+        scan.need = 2 * std.num.min(faces.len(), 4096u64)
+        return 1
+    }
+    if scan.phase == 2 {
+        if scan.at > faces.len() || scan.used > 2 * scan.at { return 0 }
+        let end = std.num.min(faces.len(), scan.at + 4096)
+        if links.len() - scan.used < 2 * (end - scan.at) ||
+            !rise_edges(faces[scan.at..end], points, mut levels, mut roots, mut sides, mut links, mut scan) { return 0 }
+        if end < faces.len() {
+            scan.at = end
+            scan.need = scan.used + 2 * std.num.min(faces.len() - end, 4096u64)
+            return 1
+        }
+        scan.phase = 3
+        scan.at = 0
+        return 1
+    }
+    if scan.phase == 3 {
+        if scan.at > n || scan.pending > scan.at { return 0 }
+        if scan.early != 0 || scan.used == 0 { scan.phase = 6; return 2 }
+        // Compact in place. A record stores the upper vertex in the high
+        // word and the first one-based link in the low word.
+        let end = std.num.min(n, scan.at + 8192)
+        for i in scan.at..end {
+            let head = levels[i]
+            if head <= 2 { continue }
+            if head - 2 > scan.used { return 0 }
+            levels[scan.pending] = (i << 32) | (head - 2)
+            scan.pending += 1
+        }
+        if end < n { scan.at = end; return 1 }
+        scan.phase = 4
+        scan.at = 0
+        return 1
+    }
+    if scan.phase == 4 {
+        if scan.at != 0 || scan.pending == 0 || scan.pending > scan.used { return 0 }
+        // Pop from the end. Ties form one connectivity threshold and have
+        // exactly the same normalized result in any internal order.
+        std.slice.sort_unstable_by(mut levels[..scan.pending]) { a, b =>
+            let x = a >> 32
+            let y = b >> 32
+            if x >= n || y >= n { x.cmp(y) } else { points[y].y.cmp(points[x].y) }
+        }
+        scan.phase = 5
+        return 1
+    }
+    if scan.phase != 5 || scan.at >= scan.used || scan.pending == 0 { return 0 }
+    let end = std.num.min(scan.used, scan.at + 16384)
+    while scan.at < end {
+        if scan.pending == 0 { return 0 }
+        let k = scan.pending - 1
+        let a = levels[k] >> 32
+        let first = levels[k] & 0xffffffff
+        if a >= n || first == 0 || first > scan.used { return 0 }
+        let link = links[first - 1]
+        let next = link & 0xffffffff
+        if next >= first { return 0 }
+        let status = rise_union(a, link >> 32, mut roots, mut sides)
+        if status == 0 { return 0 }
+        if status == 2 {
+            let y = (points[a].y - space.origin.y) / space.height
+            if !(y >= low && y <= high) { return 0 }
+            scan.phase = 6
+            scan.height = y
+            return 3
+        }
+        if next == 0 { scan.pending = k }
+        else { levels[k] = (a << 32) | next }
+        scan.at += 1
+    }
+    if end < scan.used { return 1 }
+    if scan.pending != 0 { return 0 }
+    scan.phase = 6
+    2
+}

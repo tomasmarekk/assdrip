@@ -1,0 +1,112 @@
+namespace ad_core
+
+// The source name is a logical identifier. Only a fixed, lower-case
+// extension may appear after the content hash in managed storage.
+priv fn input_suffix(suffix: [u8]) -> u8 {
+    if suffix.len() == 3 {
+        if ascii_extension(suffix, "obj") { return 1 }
+        if ascii_extension(suffix, "mtl") { return 2 }
+        if ascii_extension(suffix, "fbx") { return 3 }
+        if ascii_extension(suffix, "glb") { return 4 }
+        if ascii_extension(suffix, "png") { return 5 }
+        if ascii_extension(suffix, "jpg") { return 6 }
+    } else if suffix.len() == 4 {
+        if ascii_extension(suffix, "gltf") { return 7 }
+        if ascii_extension(suffix, "jpeg") { return 8 }
+    }
+    0
+}
+
+priv fn storage_suffix(name: [u8]) -> u8 {
+    let n = name.len()
+    if n >= 4 && name[n - 4] == '.' { return input_suffix(name[n - 3..]) }
+    if n >= 5 && name[n - 5] == '.' { return input_suffix(name[n - 4..]) }
+    0
+}
+
+// Truncate only the project title. All identity checks and dependency
+// lookups use the complete logical source name. Inputs are UTF-8 bytes.
+priv fn project_title(name: [u8]) -> u64 {
+    let count = 0u64
+    for i in 0..name.len() {
+        if name[i] & 192 != 128 {
+            if count == 200 { return i }
+            count += 1
+        }
+    }
+    name.len()
+}
+
+/// Use the same limits on open and save. Check the original spelling
+/// for duplicate identities and the main source, ignoring case only
+/// for the storage suffix. The host supplies verified lengths on read.
+/// Return 1 on success, 2 for a missing main source, 3 for the file
+/// count, 4 for duplicate or oversized data and 0 for an invalid table.
+/// During a save each tag names an entry in the closed storage extension
+/// table. During a restore the manifest has already bound each disk path.
+/// The source names remain opaque logical keys in both directions.
+priv fn managed_sources(
+    main: [u8], names: [u8], offsets: [u32], sizes: [u64], mut tags: [u8], mut primary: u32,
+) -> u32 {
+    let count = sizes.len()
+    if count > 256 { return 3 }
+    if offsets.len() != count + 1 || (tags.len() != 0 && tags.len() != count) || offsets[0] != 0 ||
+        offsets[count].to_u64() != names.len() { return 0 }
+    let budget = 512u64 << 20
+    let sorted = [0u64; 256]
+    primary = 256
+    for i in 0..count {
+        if offsets[i] > offsets[i + 1] || offsets[i + 1].to_u64() > names.len() { return 0 }
+        if sizes[i] > budget { return 4 }
+        budget -= sizes[i]
+        let name = offset_field(names, offsets, i)
+        // Writers supply sorted names. On reopen the main source moves
+        // to the front, and older documents may use an arbitrary order.
+        let at = i
+        if i > 0 && !(std.bytes.cmp(offset_field(names, offsets, sorted[i - 1]), name) is .Less) {
+            at = 0
+            if i > 1 && std.bytes.cmp(offset_field(names, offsets, sorted[0]), name) is .Less {
+                // Both endpoints are known. Only the interior can still
+                // contain a smaller name, even in a reversed manifest.
+                at = 1 + std.slice.partition_point(sorted[1..i - 1]) { id =>
+                    std.bytes.cmp(offset_field(names, offsets, id), name) is .Less
+                }
+            }
+            if at >= i || std.bytes.eq(offset_field(names, offsets, sorted[at]), name) { return 4 }
+            let j = i
+            while j > at {
+                sorted[j] = sorted[j - 1]
+                j -= 1
+            }
+        }
+        sorted[at] = i
+        let selected = std.bytes.eq(name, main)
+        if selected { primary = i.to_u32() }
+        if tags.len() != 0 {
+            tags[i] = storage_suffix(name) | (if selected { 128u8 } else { 0u8 })
+        }
+    }
+    if primary < count.to_u32() { 1 } else { 2 }
+}
+
+// A v1 document has one edit, with either no payload or one checkpoint.
+// Share the exact row-major placement on save and reopen. A project has
+// no pivot offset, unlike a panel manipulated in the editor.
+priv fn project_edit(
+    global: Placement, revision: u64, blobs: u64, mut world: [f64],
+) -> u32 needs { DressMath } {
+    if world.len() != 16 || blobs > 1 { return 0 }
+    if revision > 0x7fffffffu64 { return 3 }
+    let axes = placement_axes(global)
+    let t = placement_shift(global)
+    let (x, y, z) = (axes[0], axes[1], axes[2])
+    if !finite3(x) || !finite3(y) || !finite3(z) || !finite3(t) { return 0 }
+    let rows = [
+        x.x, y.x, z.x, t.x,
+        x.y, y.y, z.y, t.y,
+        x.z, y.z, z.z, t.z,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    for i in 0..16u64 { world[i] = rows[i] }
+    if blobs == 0 { 1u32 } else { 2u32 }
+}

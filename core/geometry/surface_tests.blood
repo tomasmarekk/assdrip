@@ -1,0 +1,142 @@
+namespace ad_core
+
+priv fn index_face(a: u32, b: u32, c: u32) -> Triangle {
+    Triangle { a, b, c, slot: 0 }
+}
+
+test "surface indexing preserves original face order and missing corner semantics" {
+    let v = [point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), point3(1.0, 1.0, 0.0)]
+    let faces = [index_face(0, 1, 2), index_face(0, 0, 2), index_face(2, 1, 3)]
+    let corner = SizeCorner { frame: [0.0f32, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0], uv: [0.0f32; 8] }
+    let corners = [corner; 3]
+    let order = [0u64, 1, 2]
+    let flags = [0u8; 3]
+    let ends = [0u32; 5]
+    assert surface_faces(v, faces, corners, mut order, mut flags, mut ends) == 3
+    assert order[0] == 0 && order[1] == 2 && flags == [15u8, 0, 23]
+    let state = SurfacePass { stage: 0, next: 0, total: 0 }
+    let edges = [0u32; 6]
+    let seen = [0u8; 4]
+    for i in 0..3 {
+        let status = surface_connect(faces, order[..2], mut flags, mut ends, mut edges, mut seen, mut state)
+        let expected = if i == 2 { 1u32 } else { 2u32 }
+        assert status == expected
+    }
+    assert flags == [14u8, 0, 19] && seen == [0u8; 4]
+    assert surface_faces(v, faces, corners, mut order[..2], mut flags, mut ends[..0]) == 3
+    assert flags == [24u8, 0, 16]
+    order[0] = 3
+    assert surface_faces(v, faces, corners, mut order, mut flags, mut ends) == 0
+}
+
+test "surface pairs must have exactly two opposite incident directions" {
+    let f = index_face(0, 1, 2)
+    let g = index_face(2, 1, 0)
+    let faces = [f, f, g]
+    let order = [0u64, 1, 2]
+    for count in 2u64..4 {
+        let state = SurfacePass { stage: 1, next: 0, total: 0 }
+        let ends = [(count * 2).to_u32(), (count * 3).to_u32(), (count * 3).to_u32(), (count * 3).to_u32()]
+        let flags = [7u8; 3]
+        let edges = [0u32; 9]
+        let seen = [0u8; 3]
+        assert surface_connect(faces, order[..count], mut flags, mut ends, mut edges[..count * 3], mut seen, mut state) == 2
+        assert surface_connect(faces, order[..count], mut flags, mut ends, mut edges[..count * 3], mut seen, mut state) == 1
+        assert flags == [7u8; 3] && seen == [0u8; 3]
+    }
+}
+
+test "surface connectivity rejects malformed scratch dimensions, IDs and offsets" {
+    let f = [index_face(0, 1, 2)]
+    let state = SurfacePass { stage: 0, next: 0, total: 0 }
+    let flags = [7u8]
+    let ends = [0u32; 4]
+    let edges = [0u32; 3]
+    let seen = [0u8; 3]
+    assert surface_connect(f, [0], mut flags, mut ends, mut edges, mut seen, mut state) == 0
+    state.stage = 1
+    assert surface_connect(f, [1], mut flags, mut ends, mut edges, mut seen, mut state) == 0
+    assert surface_connect(f, [0], mut flags, mut ends, mut edges, mut seen[..2], mut state) == 0
+    state.stage = 2
+    ends[1] = 4
+    assert surface_connect(f, [0], mut flags, mut ends, mut edges, mut seen, mut state) == 0
+}
+
+test "surface partition sizes cover uneven last levels and preserve the first maximum axis" {
+    assert surface_nodes(1) == 1 && surface_nodes(8) == 1
+    assert surface_nodes(9) == 3 && surface_nodes(16) == 3
+    assert surface_nodes(17) == 5 && surface_nodes(18) == 7
+    assert surface_nodes(32) == 7 && surface_nodes(33) == 9
+    for n in 9..4098u64 {
+        assert surface_nodes(n) == 1 + surface_nodes(n / 2) + surface_nodes(n - n / 2)
+    }
+    let z = point3(0.0, 0.0, 0.0)
+    assert surface_axis(z, point3(2.0,2.0,2.0)) == 0
+    assert surface_axis(z, point3(1.0,2.0,2.0)) == 1
+    assert surface_axis(z, point3(1.0,2.0,3.0)) == 2
+}
+
+test "surface partition stages a single split before exposing final leaf bounds" {
+    let v = [point3(-0.0, 0.0, -0.0), point3(2.0,0.0,0.0), point3(0.0,1.0,-0.0)]
+    let faces = [index_face(0,1,2);9]
+    let order = [0u64,1,2,3,4,5,6,7,8]
+    let nodes = [pending_node(0,0,0),pending_node(0,0,0),pending_node(0,0,0)]
+    let splits = [99u64;2]
+    let sums = [0.0f64;9]
+    let state = SurfaceTree {}
+    assert surface_partition(v,faces,order,mut nodes[..0],mut sums,mut splits,mut state) == 3
+    assert surface_partition(v,faces,order,mut nodes[..2],mut sums,mut splits,mut state) == 0
+    assert surface_partition(v,faces,order,mut nodes,mut sums,mut splits[..1],mut state) == 0
+    assert surface_partition(v,faces,order,mut nodes,mut sums,mut splits,mut state) == 2
+    assert state.at == 1 && state.next == 0 && state.remaining == 2
+    assert nodes[0].left == 1 && nodes[0].right == 2 && splits == [0u64,3]
+    assert sums == [2.0f64;9]
+    assert nodes[0].low.z.to_bits() == 0x8000000000000000
+    assert nodes[0].high.z.to_bits() == 0x8000000000000000
+    assert surface_partition(v,faces,order,mut nodes,mut sums,mut splits,mut state) == 1
+    assert state.remaining == 0
+    assert nodes[1].start == 0 && nodes[1].end == 4 && nodes[1].left == 0
+    assert nodes[2].start == 4 && nodes[2].end == 9 && nodes[2].left == 0
+    assert nodes[2].high == point3(2.0,1.0,-0.0)
+    assert surface_partition(v,faces,order,mut nodes,mut sums[..3],mut splits,mut state) == 0
+    assert surface_partition(v,faces,order,mut nodes,mut sums[..0],mut splits,mut state) == 2
+    assert splits == [0u64,0]
+    state = SurfaceTree {}
+    v[1].x = std.f64.INFINITY
+    assert surface_partition(v,faces,order,mut nodes,mut sums,mut splits,mut state) == 2
+    assert splits == [0u64,0]
+    state = SurfaceTree {}
+    order[8] = 9
+    assert surface_partition(v,faces,order,mut nodes,mut sums,mut splits,mut state) == 0
+}
+
+test "surface key cache respects the density bound and checks across cancellation pages" {
+    let order = Vec.filled(8194, 0u64)
+    for i in 0..order.len() { order[i] = i }
+    let next = 0u64
+    assert surface_keys(order[..8], 8, mut next) == 0
+    assert surface_keys(order[..9], 72, mut next) == 72
+    assert surface_keys(order[..9], 73, mut next) == 0
+    assert surface_keys(order[..8193], 8194, mut next) == 8194 && next == 0
+    let faces = Vec.filled(order.len(), index_face(0, 1, 2))
+    let state = SurfaceTree {}
+    let capacity = [99u64]
+    let empty = Vec.filled(0, pending_node(0, 0, 0))
+    let sums = [0.0f64]
+    let count = surface_nodes(order.len())
+    assert surface_partition([], faces, order, mut empty[..], mut sums[..0], mut capacity[..0], mut state) == count
+    assert state.next == 0
+    assert surface_partition([], faces, order, mut empty[..], mut sums[..0], mut capacity, mut state) == count
+    assert capacity[0] == 0 && state.next == 8192
+    assert surface_partition([], faces, order, mut empty[..], mut sums[..0], mut capacity, mut state) == count
+    assert capacity[0] == faces.len() && state.next == 0
+    for last in [8191u64, 8192] {
+        order[8193] = last
+        assert surface_partition([], faces, order, mut empty[..], mut sums[..0], mut capacity, mut state) == count
+        assert state.next == 8192 && capacity[0] == 0
+        assert surface_partition([], faces, order, mut empty[..], mut sums[..0], mut capacity, mut state) == count
+        assert state.next == 0 && capacity[0] == 0
+    }
+    order[8192] = 8191
+    assert surface_keys(order, 8194, mut next) == 0 && next == 0
+}

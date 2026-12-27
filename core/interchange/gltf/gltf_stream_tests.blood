@@ -1,0 +1,49 @@
+namespace ad_core
+
+test "meshopt validates lengths before mode and stride without overflowing" {
+    let empty: [u32;0] = []
+    let max = 0xffffffffffffffffu64
+    assert gltf_stream("UNKNOWN","UNKNOWN",0,4,0,mut empty) == 8
+    assert gltf_stream("BAD","NONE",max,2,max-1,mut empty) == 8
+    assert gltf_stream("INDICES","NONE",max,max,1,mut empty) == 8
+    assert gltf_stream("ATTRIBUTES","NONE",2,4,9,mut empty) == 8
+    assert gltf_stream("ATTRIBUTES","NONE",1048576,256,268435456,mut empty) == 1
+    assert gltf_stream("ATTRIBUTES","NONE",1048577,256,268435712,mut empty) == 8
+    assert gltf_stream("BAD","NONE",1,2,2,mut empty) == 13
+    assert gltf_stream("ATTRIBUTES","UNKNOWN",1,0,0,mut empty) == 9
+    assert gltf_stream("ATTRIBUTES","NONE",2,6,12,mut empty) == 9
+    assert gltf_stream("ATTRIBUTES","NONE",2,260,520,mut empty) == 9
+}
+
+test "meshopt filter rejection is deferred only for vertex decoding" {
+    let empty: [u32;0] = []
+    assert gltf_stream("ATTRIBUTES","EXPONENTIAL",1,256,256,mut empty) == 2
+    assert gltf_stream("ATTRIBUTES","OCTAHEDRAL",1,4,4,mut empty) == 3
+    assert gltf_stream("ATTRIBUTES","OCTAHEDRAL",1,8,8,mut empty) == 3
+    assert gltf_stream("ATTRIBUTES","QUATERNION",1,8,8,mut empty) == 4
+    assert gltf_stream("ATTRIBUTES","QUATERNION",1,4,4,mut empty) == 5
+    assert gltf_stream("ATTRIBUTES","OCTAHEDRAL",1,12,12,mut empty) == 5
+    assert gltf_stream("ATTRIBUTES","",1,4,4,mut empty) == 5
+    assert gltf_stream("TRIANGLES","OCTAHEDRAL",1,4,4,mut empty) == 10
+    assert gltf_stream("TRIANGLES","NONE",1,4,4,mut empty) == 11
+    assert gltf_stream("TRIANGLES","NONE",3,1,3,mut empty) == 10
+    assert gltf_stream("TRIANGLES","NONE",6000000,4,24000000,mut empty) == 6
+    assert gltf_stream("TRIANGLES","NONE",6000001,2,12000002,mut empty) == 10
+    assert gltf_stream("INDICES","NONE",1,2,2,mut empty) == 7
+}
+
+test "meshopt checks both halves and an odd tail before narrowing" {
+    let ids = [0x1234u32,0xffff,0,1,0xabcd]
+    assert gltf_stream("INDICES","NONE",5,2,10,mut ids) == 7
+    assert ids[0] == 0xffff1234 && ids[1] == 0x10000 && ids[2] == 0xabcd
+    for i in 0..5u64 {
+        let over = [0u32;5]
+        over[i] = 65536
+        assert gltf_stream("INDICES","NONE",5,2,10,mut over) == 12
+    }
+    let full = [0xffffffffu32,0x10000,0]
+    assert gltf_stream("TRIANGLES","NONE",3,4,12,mut full) == 6
+    assert full[0] == 0xffffffff && full[1] == 65536 && full[2] == 0
+    assert gltf_stream("INDICES","NONE",2,2,4,mut full) == 0
+    assert gltf_stream("ATTRIBUTES","NONE",3,4,12,mut full) == 0
+}

@@ -1,0 +1,193 @@
+namespace ad_core
+
+priv fn author_fixture(revision: u64) -> AuthorFrame {
+    AuthorFrame {
+        revision, worker: revision, preview: revision, inspection: revision, review: revision,
+        editing: 0, playing: 0, matching: 0, profile: 1, weighted: 0, posed: 0,
+    }
+}
+
+test "all stale results expire independently at both revision limits" {
+    for rev in [0u64, 0xFFFFFFFFFFFFFFFF] {
+        let f = author_fixture(rev)
+        for mask in 0..16u16 {
+            f.worker = rev ^ (mask & 1).to_u64()
+            f.preview = rev ^ (mask & 8).to_u64()
+            f.inspection = rev ^ (mask & 2).to_u64()
+            f.review = rev ^ (mask & 4).to_u64()
+            assert author_frame(f) == 3 + mask * 16
+            f.editing = 1
+            assert author_frame(f) == ((3 + mask * 16) | 144)
+            f.playing = 1
+            assert author_frame(f) == ((8 + mask * 16) | 144)
+            f.editing = 0
+            assert author_frame(f) == ((8 + mask * 16) | 144)
+            f.playing = 0
+        }
+    }
+}
+
+test "matching a pose replaces fit and weight tools but keeps bind eligibility" {
+    let f = author_fixture(1)
+    f.profile = 0
+    assert author_frame(f) == 2
+    f.matching = 1
+    assert author_frame(f) == 1
+    f.profile = 1
+    assert author_frame(f) == 5
+    f.posed = 1
+    assert author_frame(f) == 6
+    f.weighted = 1
+    assert author_frame(f) == 7
+    f.matching = 0
+    assert author_frame(f) == 4
+    f.profile = 2
+    assert author_frame(f) == 0
+}
+
+test "worker delivery and proposal controls ignore stale or superseded results" {
+    for rev in [0u64, std.u64.MAX] {
+        let f = author_fixture(rev)
+        f.inbox = 1
+        assert author_frame(f) == 9
+        f.inbox = 2
+        assert author_frame(f) == 3 + AUTHOR_RECEIVE
+        f.inbox = 3
+        assert author_frame(f) == AUTHOR_COMPARE + AUTHOR_RECEIVE + AUTHOR_SHOW + AUTHOR_DIRTY
+        f.worker = rev ^ 1
+        assert author_frame(f) == 3 + AUTHOR_CANCEL
+        f.worker = rev
+        f.editing = 1
+        assert author_frame(f) == 3 + AUTHOR_CANCEL + AUTHOR_DISCARD
+        f.playing = 1
+        assert author_frame(f) == 8 + AUTHOR_CANCEL + AUTHOR_DISCARD
+        f.inbox = 0
+        f.proposal = 1
+        f.action = 2
+        assert author_frame(f) == 8 + AUTHOR_CANCEL + AUTHOR_DISCARD
+        f.playing = 0
+        let expired = AUTHOR_DISCARD + AUTHOR_RESTORE + AUTHOR_DIRTY +
+                      AUTHOR_DISCARD_ON_ERROR + AUTHOR_DIRTY_ON_ERROR
+        assert author_frame(f) == 3 + AUTHOR_CANCEL + expired
+        f.editing = 0
+        f.preview = rev ^ 1
+        assert author_frame(f) == 3 + expired
+        f.preview = rev
+        assert author_frame(f) == AUTHOR_COMPARE + AUTHOR_ACCEPT
+    }
+}
+
+test "comparison and dismissal restore only the view that needs changing" {
+    let f = author_fixture(2)
+    for before in 0..2u8 {
+        f.proposal = 1
+        f.before = before
+        f.action = 0
+        assert author_frame(f) == AUTHOR_COMPARE
+        f.action = 1
+        let swap = if before == 1 { AUTHOR_SHOW } else {
+            AUTHOR_RESTORE + AUTHOR_BEFORE + AUTHOR_DIRTY_ON_ERROR
+        }
+        assert author_frame(f) == AUTHOR_COMPARE + AUTHOR_DIRTY + swap
+        f.action = 2
+        assert author_frame(f) == AUTHOR_COMPARE + AUTHOR_ACCEPT
+        f.action = 3
+        let restore = if before == 1 { 0u16 } else { AUTHOR_RESTORE }
+        assert author_frame(f) == AUTHOR_COMPARE + AUTHOR_DISCARD + AUTHOR_DIRTY + restore
+        f.proposal = 0
+        for action in 1..4u8 {
+            f.action = action
+            assert author_frame(f) == 3
+        }
+    }
+    f.action = 4
+    assert author_frame(f) == 0
+    f.action = 0
+    f.inbox = 4
+    assert author_frame(f) == 0
+    f.inbox = 1
+    f.proposal = 1
+    assert author_frame(f) == 0
+}
+
+test "expiry takes precedence over every command and the worker cannot overwrite playback" {
+    let f = author_fixture(42)
+    f.proposal = 1
+    f.preview = 41
+    for action in 0..4u8 {
+        f.action = action
+        for before in 0..2u8 {
+            f.before = before
+            f.playing = 0
+            let expired = author_frame(f)
+            assert expired == 3 + AUTHOR_DISCARD + AUTHOR_DIRTY + AUTHOR_RESTORE +
+                AUTHOR_DISCARD_ON_ERROR + AUTHOR_DIRTY_ON_ERROR
+            f.playing = 1
+            assert author_frame(f) == 8 + AUTHOR_DISCARD + AUTHOR_CANCEL
+        }
+    }
+    f.proposal = 0
+    f.preview = 42
+    for inbox in 1..4u8 {
+        f.inbox = inbox
+        assert author_frame(f) == 8 + AUTHOR_DISCARD + AUTHOR_CANCEL
+    }
+}
+
+priv const AUTHOR_CANCEL: u16 = 16
+priv const AUTHOR_CLEAR_INSPECTION: u16 = 32
+priv const AUTHOR_CLEAR_REVIEW: u16 = 64
+priv const AUTHOR_DISCARD: u16 = 128
+priv const AUTHOR_RECEIVE: u16 = 256
+priv const AUTHOR_RESTORE: u16 = 512
+priv const AUTHOR_SHOW: u16 = 1024
+priv const AUTHOR_ACCEPT: u16 = 2048
+priv const AUTHOR_DIRTY: u16 = 4096
+priv const AUTHOR_BEFORE: u16 = 8192
+priv const AUTHOR_DISCARD_ON_ERROR: u16 = 16384
+priv const AUTHOR_DIRTY_ON_ERROR: u16 = 32768
+
+
+// Preserve the original complete decision table, including each independent
+// invalidation and both failure continuations, without exposing a bitset via C.
+priv fn author_frame(f: AuthorFrame) -> u16 {
+    let p = AuthorUpdate {}
+    let tools = update_author(f, mut p)
+    if tools == 0 { return 0 }
+    let before = if p.before[0] == 1 && f.before == 0 { AUTHOR_BEFORE } else { 0u16 }
+    tools | p.cancel.to_u16() * AUTHOR_CANCEL |
+        p.expire_inspection.to_u16() * AUTHOR_CLEAR_INSPECTION |
+        p.expire_review.to_u16() * AUTHOR_CLEAR_REVIEW |
+        p.receive.to_u16() * AUTHOR_RECEIVE | p.show.to_u16() * AUTHOR_SHOW |
+        p.restore.to_u16() * AUTHOR_RESTORE | p.accept.to_u16() * AUTHOR_ACCEPT |
+        p.discard[0].to_u16() * AUTHOR_DISCARD | p.dirty[0].to_u16() * AUTHOR_DIRTY |
+        before | p.discard[1].to_u16() * AUTHOR_DISCARD_ON_ERROR |
+        p.dirty[1].to_u16() * AUTHOR_DIRTY_ON_ERROR
+}
+
+test "the proposed and original views follow both paths of a failed restore" {
+    let f = author_fixture(9)
+    let p = AuthorUpdate {}
+    f.proposal = 1
+    f.action = 1
+    assert update_author(f, mut p) == AUTHOR_COMPARE
+    assert p.before[0] == 1 && p.before[1] == 0 && p.dirty[1] == 1
+    assert p.discard[0] == 0 && p.discard[1] == 0
+    f.action = 3
+    assert update_author(f, mut p) == AUTHOR_COMPARE
+    assert p.before[0] == 0 && p.before[1] == 0 && p.dirty[1] == 0
+    assert p.discard[0] == 1 && p.discard[1] == 0
+    f.before = 1
+    f.preview = 8
+    assert update_author(f, mut p) == 3
+    assert p.before[0] == 1 && p.before[1] == 1 && p.restore == 1
+    assert p.discard[0] == 1 && p.discard[1] == 1 && p.dirty[1] == 1
+    f.preview = 9
+    f.proposal = 0
+    f.inbox = 3
+    assert update_author(f, mut p) == AUTHOR_COMPARE
+    assert p.show == 1 && p.before[0] == 0 && p.receive == 1 && p.accept == 0
+    f.proposal = 1
+    assert update_author(f, mut p) == 0
+    assert p.show == 0 && p.receive == 0 && p.accept == 0 && p.discard[0] == 0
+}

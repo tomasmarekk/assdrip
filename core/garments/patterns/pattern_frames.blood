@@ -1,0 +1,280 @@
+namespace ad_core
+
+// Mixed exports are recognized only as complete disconnected islands.
+// The inexpensive bounds test precedes the host's topology construction.
+priv const ASSEMBLY_HAT: u64 = 1
+priv const ASSEMBLY_CUFF: u64 = 2
+priv const ASSEMBLY_RISE: u64 = 3
+priv const ASSEMBLY_COAT: u64 = 4
+
+@repr(C)
+pub struct AssemblyFit {
+    pub rotation: PatternBasis
+    pub center: Position
+    pub height: f64
+    pub bottom: f64
+    pub lift: f64
+    pub mode: u64
+}
+
+@export("ad_assembly_plan")
+pub fn assembly_plan(lo: Position, hi: Position, mut fit: AssemblyFit) -> u32 {
+    if !finite3(lo) || !finite3(hi) || lo.x > hi.x || lo.y > hi.y || lo.z > hi.z { return 0 }
+    let h = -lo.y
+    let size = sub3(hi, lo)
+    if h > 1e-8 && hi.y.abs() < 0.02 * h && size.x / h >= 0.33 && size.x / h < 0.55 &&
+        (hi.x + lo.x).abs() < 0.04 * h && size.z / h >= 0.16 && size.z / h < 0.36 {
+        fit.height = h
+        fit.mode = ASSEMBLY_RISE
+        return 1
+    }
+    let waist = -lo.z
+    if waist > 1e-8 && hi.z / waist >= 0.12 && hi.z / waist < 0.34 &&
+        size.x / waist >= 0.30 && size.x / waist < 0.56 &&
+        size.y / waist >= 0.25 && size.y / waist < 0.50 {
+        fit.height = waist
+        fit.mode = ASSEMBLY_COAT
+        return 1
+    }
+    if hi.y < 1e-8 { return 2 }
+    let a = divide3(lo, hi.y)
+    let b = divide3(hi, hi.y)
+    let width = b.x - a.x
+    let hat = a.y >= -0.15 && a.y < 0.0 && a.z >= -0.96 && a.z < -0.74 &&
+        b.z >= 0.07 && b.z < 0.22 && width >= 0.42 && width < 0.85 && (a.x + b.x).abs() < 0.04
+    let gloves = a.y >= -0.40 && a.y < -0.20 && width >= 0.46 && width < 0.76 &&
+        (a.x + b.x).abs() < 0.025 && b.z - a.z < 0.30
+    if !hat && !gloves { return 2 }
+    fit.mode = if hat { ASSEMBLY_HAT } else { ASSEMBLY_CUFF }
+    fit.height = hi.y
+    fit.bottom = lo.y
+    1
+}
+
+priv fn assembly_far(points: [Position], ids: [u64], origin: Position) -> Position {
+    let best = -1.0f64
+    let far = origin
+    for i in ids {
+        let d = panel_sq(sub3(points[i], origin))
+        if d >= best {
+            far = points[i]
+            best = d
+        }
+    }
+    far
+}
+
+priv fn coat_radial(p: Position, center: Position, axis: Position) -> Position {
+    let v = sub3(p, center)
+    sub3(v, scale3(axis, dot3(v, axis)))
+}
+
+// The longest chord locates the cuffs. Measure the tail perpendicular
+// to this chord, then use the chest to resolve the final facing direction.
+priv fn flat_coat(points: [Position], ids: [u64], mut fit: AssemblyFit) -> bool {
+    if ids.len() == 0 { return false }
+    let a = assembly_far(points, ids, points[ids[0]])
+    let b = assembly_far(points, ids, a)
+    a = assembly_far(points, ids, b)
+    b = assembly_far(points, ids, a)
+    for _ in 0..2u64 {
+        let span = sub3(b, a)
+        let sq = panel_sq(span)
+        let low = empty_band()
+        let high = empty_band()
+        for i in ids {
+            let p = points[i]
+            let t = dot3(span, sub3(p, a))
+            if t < 0.06 * sq { include_point(mut low, p) }
+            if t > 0.94 * sq { include_point(mut high, p) }
+        }
+        let .Some(left) = band_center(low) else { return false }
+        let .Some(right) = band_center(high) else { return false }
+        a = left
+        b = right
+    }
+    let center = scale3(add3(a, b), 0.5)
+    let .Some(x) = unit3(sub3(b, a)) else { return false }
+    let y = panel_zero()
+    let maximum = -1.0f64
+    for i in ids {
+        let v = coat_radial(points[i], center, x)
+        let sq = panel_sq(v)
+        if sq >= maximum {
+            maximum = sq
+            y = scale3(v, -1.0)
+        }
+    }
+    for _ in 0..3u64 {
+        let .Some(axis) = unit3(y) else { return false }
+        let limit = std.f64.INFINITY
+        for i in ids { limit = limit.min(dot3(coat_radial(points[i], center, x), axis)) }
+        let tail = empty_band()
+        for i in ids {
+            let v = coat_radial(points[i], center, x)
+            if dot3(v, axis) < limit * 0.88 { include_point(mut tail, v) }
+        }
+        let .Some(mid) = band_center(tail) else { return false }
+        y = scale3(mid, -1.0)
+    }
+    let .Some(up) = unit3(y) else { return false }
+    let axes = foot_transpose([x, up, cross3(x, up)])
+    let width = pattern_norm(sub3(b, a)) / 0.94
+    let range = empty_band()
+    let chest = empty_band()
+    for i in ids {
+        let q = divide3(columns3(axes, sub3(points[i], center)), width)
+        include_point(mut range, q)
+        if q.y >= -0.23 && q.y < -0.12 { include_point(mut chest, q) }
+    }
+    let depth = range.hi.z - range.lo.z
+    if range.lo.y < -0.88 || range.lo.y >= -0.50 || range.hi.y < 0.045 || range.hi.y >= 0.16 ||
+        depth < 0.12 || depth >= 0.32 { return false }
+    let .Some(mid) = band_center(chest) else { return false }
+    if mid.z < 0.0 {
+        axes = foot_compose([point3(-1.0, 0.0, 0.0), head_axis(1), point3(0.0, 0.0, -1.0)], axes)
+    }
+    fit.rotation = PatternBasis { x: axes[0], y: axes[1], z: axes[2] }
+    fit.center = center
+    fit.lift = 0.81 / width
+    true
+}
+
+priv fn assembly_upright(p: Position) -> Position { point3(p.x, -p.z, p.y) }
+
+priv fn assembly_rise(p: Position) -> Position { point3(p.x, -p.y, -p.z) }
+
+// Labels 1 and 2 choose the lower and upper transforms. Label 0 defers
+// the whole piece of trim to one nearest-surface query on the host.
+@export("ad_assembly_scan")
+pub fn assembly_scan(
+    points: [Position], ids: [u64], ends: [u64], mut fit: AssemblyFit, mut labels: [u8],
+) -> u32 {
+    let mode = fit.mode
+    let h = fit.height
+    if labels.len() != points.len() || ids.len() != points.len() || mode < 1 || mode > 4 ||
+        !(h >= 1e-8) || !h.is_finite() { return 0 }
+    let lower = [false; 2]
+    let sleeves = [false; 2]
+    let bottom = 1.0f64
+    let belt = 0.0f64
+    let start: u64 = 0
+    let fabric: u64 = 0
+    let last: u64 = 0
+    let cap = empty_band()
+    let waist = empty_band()
+    for end in ends {
+        if end < start || end > ids.len() { return 0 }
+        if end == start { continue }
+        let group = ids[start..end]
+        let extent = empty_band()
+        for id in group {
+            if id >= points.len() || !finite3(points[id]) { return 0 }
+            let p = points[id]
+            include_point(mut extent, divide3(if mode == ASSEMBLY_RISE { assembly_rise(p) } else { p }, h))
+        }
+        let a = extent.lo
+        let b = extent.hi
+        let size = sub3(b, a)
+        let mid = scale3(add3(a, b), 0.5)
+        let side: u64 = if mid.x > 0.0 { 1 } else { 0 }
+        let label: u8 = 1
+        if mode == ASSEMBLY_HAT {
+            if !(a.y > 0.86 && a.z > -0.17 && mid.x.abs() < 0.16) {
+                if b.y > 0.18 { return 2 }
+                if a.z < -0.20 {
+                    if b.z > -0.025 { return 2 }
+                    label = 2
+                } else if a.y >= -0.012 && a.z > -0.12 && a.x * b.x > 0.0 {
+                    if size.z > 0.115 && a.y.abs() < 0.025 { lower[side] = true }
+                } else { return 2 }
+            }
+        } else if mode == ASSEMBLY_CUFF {
+            let floor = fit.bottom / h
+            if a.y < -0.01 {
+                if !(a.y - floor < 0.024 && b.y < 0.025 && size.y > 0.18 &&
+                    a.x * b.x > 0.0 && mid.x.abs() < 0.123) { return 2 }
+                lower[side] = true
+                label = 2
+            } else if mid.x.abs() > 0.18 && b.y < 0.45 && (b.y + floor).abs() < 0.024 && size.y > 0.055 {
+                sleeves[side] = true
+                label = 2
+            }
+        } else if mode == ASSEMBLY_COAT {
+            if head_extent(size) < 0.10 { label = 0 }
+            else if b.z > 0.075 {
+                if last != 0 || a.z < -0.31 || size.x.min(size.y) < 0.20 || size.z < 0.24 { return 2 }
+                fabric = start
+                last = end
+                label = 2
+            } else if a.z < -0.30 && b.z > -0.05 && a.x * b.x > 0.0 && size.y > 0.13 {
+                lower[side] = true
+            }
+        } else {
+            if a.y > 0.045 { bottom = bottom.min(a.y) }
+            let leg = a.y < 0.24 && b.y > 0.835 && size.x < 0.25 && mid.x.abs() > 0.034
+            let arm = a.y > 0.46 && size.y >= 0.245 && size.y < 0.44 &&
+                a.x * b.x > 0.0 && mid.x.abs() > 0.125 && size.z > 0.062
+            let back = a.y > 0.50 && size.y > 0.235 && b.y > 0.925
+            if leg {
+                lower[side] = true
+                belt = belt.max(b.y)
+            }
+            if arm { sleeves[side] = true }
+            if !leg { label = if arm || back { 2 } else { 0 } }
+        }
+        for id in group {
+            labels[id] = label
+            if mode == ASSEMBLY_HAT {
+                let p = points[id]
+                let q = divide3(if label == 2 { assembly_upright(p) } else { p }, h)
+                if q.y > 0.89 { include_point(mut cap, q) }
+                if q.y >= 0.51 && q.y < 0.57 { include_point(mut waist, q) }
+            }
+        }
+        start = end
+    }
+    if start != ids.len() { return 0 }
+    if !lower[0] || !lower[1] { return 2 }
+    if mode == ASSEMBLY_HAT {
+        if !(cap.hi.z - cap.lo.z > 0.17 && (cap.lo.x + cap.hi.x).abs() < 0.04 &&
+            waist.lo.x < -0.07 && waist.hi.x > 0.07 && (waist.lo.z + waist.hi.z).abs() < 0.07) { return 2 }
+    } else if mode == ASSEMBLY_COAT {
+        if last == 0 || !flat_coat(points, ids[fabric..last], mut fit) { return 2 }
+    } else {
+        if !sleeves[0] || !sleeves[1] { return 2 }
+        if mode == ASSEMBLY_RISE {
+            if bottom < 0.05 || bottom >= 0.20 { return 2 }
+            fit.lift = belt * 0.342
+            fit.bottom = bottom
+        }
+    }
+    1
+}
+
+@export("ad_assembly_apply")
+pub fn assembly_apply(fit: AssemblyFit, labels: [u8], mut points: [Position]) -> u32 {
+    if fit.mode < 1 || fit.mode > 4 || labels.len() != points.len() { return 0 }
+    for i in 0..points.len() {
+        if labels[i] != 1 && labels[i] != 2 { return 0 }
+        let upper = labels[i] == 2
+        let p = points[i]
+        if fit.mode == ASSEMBLY_HAT {
+            if upper { p = assembly_upright(p) }
+        } else if fit.mode == ASSEMBLY_CUFF {
+            if upper { p.y -= fit.bottom }
+        } else if fit.mode == ASSEMBLY_COAT {
+            if upper {
+                let q = pattern_rotate(fit.rotation, sub3(p, fit.center))
+                p = scale3(add3(point3(0.0, 0.815, -0.068), scale3(q, fit.lift)), fit.height / 0.64)
+            } else { p = assembly_upright(p) }
+        } else {
+            if pattern_norm(p) < 0.023 * fit.height { p.y -= fit.bottom * fit.height }
+            p = assembly_rise(p)
+            if upper { p.y += fit.lift * fit.height }
+        }
+        if !finite3(p) { return 0 }
+        points[i] = p
+    }
+    1
+}

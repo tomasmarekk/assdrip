@@ -1,0 +1,259 @@
+namespace ad_core
+
+priv fn audit(folds: u64, crossings: u64, unknown: u64, depth: f64, stretch: f64) -> SmoothAudit {
+    SmoothAudit { folds, crossings, unknown, depth, stretch }
+}
+
+priv fn stroke(i: u64, end: u32, alpha: f64) -> Stroke {
+    Stroke { vertex: i, end, alpha }
+}
+
+test "fold audit accumulates only flagged vertices and rejects overflow" {
+    let report = audit(0, 0, 0, 0.0, 0.0)
+    let seeds: [u8; 3] = [0, 0, 0]
+    assert smooth_frame(mut report, audit(2, 1, 0, 0.3, 1.5), 1.5,
+        mut seeds, [1, 0, 0], [0, 1, 0]) == 1
+    assert seeds[0] == 1 && seeds[1] == 0
+    assert smooth_frame(mut report, audit(0, 1, 2, 0.2, 1.51), 1.5,
+        mut seeds, [0, 1, 0], [0, 0, 1]) == 1
+    assert report.folds == 2 && report.crossings == 2 && report.unknown == 2
+    assert report.depth == 0.3 && report.stretch == 1.51
+    assert seeds[0] == 1 && seeds[1] == 0 && seeds[2] == 1
+    assert smooth_frame(mut report, audit(0xffffffffffffffff, 0, 0, 0.0, 0.0), 1.5,
+        mut seeds, [0, 0, 0], [0, 0, 0]) == 0
+    assert report.folds == 2
+    assert smooth_frame(mut report, audit(0, 0, 0, 0.0, std.f64.NAN), 1.5,
+        mut seeds, [0, 0, 0], [0, 0, 0]) == 0
+    assert smooth_frame(mut report, audit(0, 0, 0, 0.0, 0.0), 1.5, mut seeds, [], []) == 0
+}
+
+test "fewer folds cannot hide new contacts, depth, unknown vertices or stretch" {
+    let before = audit(5, 2, 1, 0.5, 1.3)
+    assert smooth_improves(before, audit(4, 2, 1, 0.5, 1.3)) == 1
+    assert smooth_improves(before, audit(5, 2, 1, 0.5, 1.2)) == 1
+    for bad in [before, audit(6, 2, 1, 0.5, 1.2), audit(4, 3, 1, 0.5, 1.2),
+        audit(4, 2, 2, 0.5, 1.2), audit(4, 2, 1, 0.50001, 1.2), audit(4, 2, 1, 0.5, 1.31)] {
+        assert smooth_improves(before, bad) == 0
+    }
+}
+
+test "fold influence traverses six rings and cannot pass through a frozen point" {
+    let faces: Vec<Triangle> = []
+    for i in 0..8u32 { faces.push(Triangle { a: i, b: i + 1, c: i + 10, slot: 0 }) }
+    let seeds = Vec.filled<u8>(20, 0)
+    seeds[0] = 1
+    let strokes = Vec.filled<Stroke>(20, stroke(0, 0, 0.0))
+    let links = Vec.filled<u64>(48, 0)
+    let count = smooth_select(faces, 0, 8, [], seeds, 1.0, mut strokes, mut links)
+    assert count == 14 && strokes[3].alpha == 1.0 && strokes[6].alpha == 0.25
+    assert strokes[4].alpha == 0.75 && strokes[5].alpha == 0.5 && strokes[7].vertex == 10
+    assert smooth_select(faces, 0, 8, [3], seeds, 1.0, mut strokes, mut links) == 7
+    assert strokes[2].vertex == 2 && strokes[3].vertex == 10
+}
+
+test "selection protects a shared panel and keeps its neighbors sorted without duplicates" {
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 0 }, Triangle { a: 2, b: 1, c: 3, slot: 0 },
+        Triangle { a: 4, b: 3, c: 5, slot: 0 }]
+    let strokes = Vec.filled<Stroke>(6, stroke(0, 0, 0.0))
+    let links = Vec.filled<u64>(12, 0)
+    assert smooth_select(faces, 0, 2, [0], [], 0.65, mut strokes, mut links) == 3
+    assert strokes[0].vertex == 1 && strokes[0].end == 3 && strokes[0].alpha == 0.65
+    assert strokes[1].vertex == 2 && strokes[1].end == 6
+    assert links[0] == 0 && links[1] == 2 && links[2] == 3
+    assert links[3] == 0 && links[4] == 1 && links[5] == 3
+    assert smooth_select(faces, 0, 3, [], [], 0.65, mut strokes, mut links) == 0
+    assert smooth_select(faces, 0, 2, [6], [], 0.65, mut strokes, mut links) == 0
+    assert smooth_select(faces, 1, 1, [], [], 0.65, mut strokes, mut links) == 0
+    assert smooth_select(faces, 0, 2, [], [1], 0.65, mut strokes, mut links) == 0
+}
+
+test "weight change report keeps first peak and tracks deleted and reordered bones" {
+    let rows = [stroke(0, 0, 0.0), stroke(1, 0, 0.0)]
+    let old = [inf(0, 1.0), inf(3, 1.0)]
+    let next = [inf(1, 1.0), inf(0, 1.0)]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0 }
+    assert smooth_delta(rows, [0, 1, 2], old, [0, 1, 2], next, mut report) == 1
+    assert report.changed == 2 && report.peak == 1.0 && report.worst == 0
+    assert smooth_delta(rows, [0, 2, 2], old, [0, 2, 2], [old[1], old[0]], mut report) == 1
+    assert report.changed == 1 && report.peak == 0.0 && report.worst == 0xffffffffffffffff
+    assert smooth_delta(rows, [0, 2, 1], old, [0, 2, 2], next, mut report) == 0
+}
+
+test "set add subtract and smooth share falloff, preserve pins and leave no-op strokes alone" {
+    let skin = [inf(0, 0.25), inf(1, 0.75), inf(1, 1.0)]
+    let out = Vec.filled<Influence>(4, inf(0, 0.0))
+    let offsets: [u32; 3] = [0, 0, 0]
+    let rows = [stroke(0, 1, 0.5), stroke(1, 2, 0.5)]
+    let locks = [span(1, 1)]
+    let pins = [mass(0, 0.25)]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0 }
+    for mode in 0..3u32 {
+        report.remaining = 1
+        let brush = WeightBrush { mode, bone: 0, amount: 0.5 }
+        assert weight_brush(brush, 2, 2, [0, 2, 3], skin, locks, pins,
+            rows, [], [], [0, 2, 3], skin, mut offsets, mut out, mut report) == 1
+        assert report.changed == 1 && report.remaining == 0
+        if mode == 0 { assert out[0].weight == 0.375 }
+        if mode == 1 { assert out[0].weight == 0.5 }
+        if mode == 2 { assert out[0].weight == 1.0 && out[0].bone == 1 }
+        assert out[offsets[1].to_u64()].weight == 1.0 && out[offsets[1].to_u64()].bone == 1
+    }
+    report.remaining = 1
+    assert weight_brush(WeightBrush { mode: 0, bone: 0, amount: 0.25 }, 2, 2, [0, 2, 3],
+        skin, locks, pins, rows, [], [], [0, 2, 3], skin, mut offsets, mut out, mut report) == 1
+    assert report.changed == 0 && report.remaining == 0
+    report.remaining = 1
+    assert weight_brush(WeightBrush { mode: 3, bone: 0, amount: 0.5 }, 2, 2, [0, 2, 3],
+        skin, [], [], rows, [1, 0], [], [0, 2, 3], skin, mut offsets, mut out, mut report) == 1
+    assert report.changed == 2 && report.remaining == 0
+    assert out[0].weight == 0.1875 && out[2].weight == 0.0625
+    report.remaining = 1
+    assert weight_brush(WeightBrush { mode: 4, bone: 0, amount: 0.5 }, 2, 2, [0, 2, 3],
+        skin, [], [], rows, [], [], [0, 2, 3], skin, mut offsets, mut out, mut report) == 0
+}
+
+test "smooth passes compare against the original skin even when the last pass changes every row" {
+    let source = [inf(0, 1.0), inf(1, 1.0)]
+    let input = [0u32, 1, 2]
+    let brush = WeightBrush { mode: 3, bone: 0, amount: 1.0 }
+    let rows = [stroke(0, 1, 1.0), stroke(1, 2, 1.0)]
+    let links = [1u64, 0]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0, remaining: 2 }
+    let a = [0u32; 3]
+    let b = [0u32; 3]
+    let first = [inf(0, 0.0); 2]
+    let last = [inf(0, 0.0); 2]
+    assert weight_brush(brush, 2, 1, input, source, [], [], rows, links, [],
+        input, source, mut a, mut first, mut report) == 1
+    assert report.remaining == 1 && first[0].bone == 1 && first[1].bone == 0
+    assert weight_brush(brush, 2, 1, a, first, [], [], rows, links, [],
+        input, source, mut b, mut last, mut report) == 1
+    assert report.remaining == 0 && report.changed == 0 && report.worst == 0xffffffffffffffff
+    assert last[0].bone == 0 && last[1].bone == 1
+    assert weight_brush(brush, 2, 1, input, source, [], [], rows, links, [],
+        input, source, mut b, mut last, mut report) == 0
+    report.remaining = 17
+    assert weight_brush(brush, 2, 1, input, source, [], [], rows, links, [],
+        input, source, mut b, mut last, mut report) == 0
+    report.remaining = 1
+    assert weight_brush(brush, 2, 1, input, source, [], [], rows, links, [],
+        [0, 1], source, mut b, mut last, mut report) == 0
+    assert weight_brush(brush, 2, 1, input, source, [], [], rows, links, [],
+        [0, 1, 3], source, mut b, mut last, mut report) == 0
+}
+
+test "weight brush reports no change when locks leave only the original weight available" {
+    let input = [0u32, 2]
+    let skin = [inf(0, 0.25), inf(1, 0.75)]
+    let brush = WeightBrush { mode: 1, bone: 0, amount: 0.1 }
+    let offsets = [0u32; 2]
+    let output = [inf(0, 0.0); 2]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0 }
+    assert weight_brush(brush, 2, 2, input, skin, [span(0, 1)], [mass(1, 0.75)], [stroke(0, 0, 1.0)], [], [],
+        input, skin, mut offsets, mut output, mut report) == 1
+    assert report.changed == 0 && offsets[1] == 2
+    assert output[0].bone == 0 && output[0].weight == 0.25 && output[1].weight == 0.75
+}
+
+test "a second fold scan compares only the complete motion and needs no seed bitmap" {
+    let before = audit(3, 1, 0, 0.3, 1.5)
+    let initial = audit(1, 0, 0, 0.1, 1.2)
+    let last = audit(1, 1, 0, 0.2, 1.4)
+    let total = audit(0, 0, 0, 0.0, 0.0)
+    let empty: Vec<u8> = []
+    assert smooth_audit(mut total, initial, 0.0, mut empty, [], [], []) == 1
+    assert smooth_audit(mut total, last, 0.0, mut empty, [], [], [before]) == 2
+    assert total.folds == 2 && total.crossings == 1 && total.depth == 0.2 && total.stretch == 1.4
+    assert smooth_audit(mut total, last, 0.0, mut empty, [], [], [before]) == 3
+    let seeds = [0u8]
+    assert smooth_audit(mut total, last, 0.0, mut seeds, [1], [1], [before]) == 0
+    assert smooth_audit(mut total, last, 0.0, mut empty, [], [], [before, before]) == 0
+}
+
+test "sparse corrections and strokes are mutually exclusive and only corrections reapply all locks" {
+    let values = [inf(0, 0.5), inf(1, 0.5)]
+    let out = Vec.filled<Influence>(4, inf(0, 0.0))
+    let ids = [0u32, 2]
+    let offsets = [0u32; 2]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0 }
+    let locks = [span(0, 1)]
+    let pins = [mass(0, 0.25)]
+    let brush = WeightBrush { mode: 0, bone: 1, amount: 0.75 }
+    assert weight_edit([], 2, 2, ids, values, locks, pins, [], [], [], [], [],
+        mut offsets, mut out, mut report) == 1
+    assert report.remaining == 0 && offsets == ids && out[0].weight == 0.25 && out[1].weight == 0.75
+    report.remaining = 1
+    assert weight_edit([brush], 2, 2, ids, values, [], [], [], [], [], locks, pins,
+        mut offsets, mut out, mut report) == 0
+    assert weight_edit([], 2, 2, ids, values, [], [], [stroke(0, 0, 1.0)], [], [], [], [],
+        mut offsets, mut out, mut report) == 0
+    assert weight_edit([brush], 2, 2, ids, values, [], [], [stroke(0, 0, 1.0)], [], [], [], [],
+        mut offsets, mut out, mut report) == 1
+    assert report.remaining == 0 && report.changed == 1 && out[1].weight == 0.75
+}
+
+test "a complete smoothing request can stop at every pass boundary and never writes to the original" {
+    let source = [inf(0, 1.0), inf(1, 1.0)]
+    let input = [0u32, 1, 2]
+    let brush = WeightBrush { mode: 3, bone: 0, amount: 1.0 }
+    let rows = [stroke(0, 1, 1.0), stroke(1, 2, 1.0)]
+    let links = [1u64, 0]
+    for passes in 1u32..17 {
+        for at in 0u32..passes + 2 {
+            let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0, remaining: passes }
+            let a = [0u32; 3]
+            let b = [0u32; 3]
+            let first = [inf(9, 0.0); 4]
+            let last = [inf(9, 0.0); 4]
+            let polls = 0u32
+            let swap = passes > 1
+            let status = edit_passes([brush], 2, 1, input, source, [], [], rows, links, [],
+                [], [], mut a[..if swap { 3u64 } else { 0u64 }], mut first[..if swap { 4u64 } else { 0u64 }],
+                mut b, mut last, mut report) { index =>
+                    assert index == polls
+                    polls += 1
+                    index == at
+                }
+            assert polls == std.num.min(at, passes) + 1
+            assert input == [0u32, 1, 2] && source[0].bone == 0 && source[1].bone == 1
+            if at <= passes {
+                assert status == 2 && report.remaining == passes - at
+            } else {
+                assert status == 1 && report.remaining == 0
+                assert report.changed == (passes % 2).to_u64() * 2
+                assert b == input && last[0].bone == passes % 2 && last[1].bone == 1 - passes % 2
+                assert last[2].bone == 9 && first[2].bone == 9
+            }
+        }
+    }
+}
+
+test "weight edit borrows sparse stars and keeps frozen vertices as donors only" {
+    let source = [inf(0, 1.0), inf(1, 1.0), inf(2, 1.0), inf(3, 1.0)]
+    let input = [0u32, 1, 2, 3, 4]
+    let links = [1u64, 0, 2, 1]
+    let graph = [0u64, 1, 3, 4, 4]
+    let brush = WeightBrush { mode: 3, bone: 0, amount: 1.0 }
+    let frozen = Stroke { vertex: 0, alpha: std.f64.NAN, end: 0, frozen: 1 }
+    let rows = [frozen, stroke(1, 0, 1.0), stroke(3, 0, 1.0)]
+    let result = [0u32; 5]
+    let out = [inf(9, 0.0); 8]
+    let report = SmoothDelta { changed: 0, worst: 0, peak: 0.0 }
+    assert weight_edit([brush], 4, 2, input, source, [], [], rows, links, graph, [], [],
+        mut result, mut out, mut report) == 1
+    assert result == [0u32, 1, 3, 4, 5] && report.changed == 1 && report.worst == 1
+    assert out[0].bone == 0 && out[1].bone == 0 && out[2].bone == 2 && out[3].bone == 2 && out[4].bone == 3
+    assert out[1].weight == 0.5 && out[2].weight == 0.5
+    for bad in [[1u64, 1, 3, 4, 4], [0, 2, 1, 4, 4], [0, 1, 9, 4, 4], [0, 1, 3, 4, 3]] {
+        report.remaining = 1
+        assert weight_edit([brush], 4, 2, input, source, [], [], rows, links, bad, [], [],
+            mut result, mut out, mut report) == 0
+    }
+    for mode in 0u32..4 {
+        let tool = WeightBrush { mode, bone: 0, amount: 1.0 }
+        let edge_count = if mode == 3 { graph.len() } else { 0u64 }
+        report.remaining = 1
+        assert weight_edit([tool], 4, 2, input, source, [], [], [frozen, frozen], links, graph[..edge_count], [], [],
+            mut result, mut out, mut report) == 0
+    }
+}

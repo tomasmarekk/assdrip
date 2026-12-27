@@ -1,0 +1,282 @@
+namespace ad_core
+
+// A plan view of the frame traces the strap in all three principal planes.
+// A tilted hat instead keeps the lowest surface in each cell. The border is
+// empty on both grids so the flood from cell zero marks the entire outside.
+@derive(Copy)
+priv struct HeadOpening {
+    pub center: Position
+    pub span: Position
+    pub score: f64
+}
+
+@derive(Copy)
+priv struct HeadScan {
+    pub low: Position
+    pub extent: f64
+    pub height: f64
+    pub axis: u32
+}
+
+priv fn head_plane(p: Position, axis: u32) -> Position {
+    if axis == 0 { point3(p.z, p.x, p.y) }
+    else if axis == 2 { point3(p.y, p.z, p.x) }
+    else { p }
+}
+
+// Trace all three edges. An almost vertical crown panel can have no
+// interior projected pixels, yet still form a wall of the opening.
+priv fn head_trace(t: [Position; 3], n: u64, roof: bool, mut cells: [f64]) {
+    for e in 0..3u64 {
+        let a = t[e]
+        let d = sub3(t[(e + 1) % 3], a)
+        let steps = d.x.abs().max(d.z.abs()).ceil().max(1.0).to_u64()
+        for k in 0..steps {
+            let p = add3(a, scale3(d, k.to_f64() / steps.to_f64()))
+            if roof {
+                let id = p.x.round().to_u64() + n * p.z.round().to_u64()
+                cells[id] = cells[id].min(p.y)
+            } else {
+                cells[p.x.max(0.0).to_u64() + 1 + n * (p.z.max(0.0).to_u64() + 1)] = 0.0
+            }
+        }
+    }
+    if !roof { return }
+    let a = t[0]
+    let (lo, hi) = bounds3(t)
+    let u = sub3(t[1], a)
+    let v = sub3(t[2], a)
+    let det = u.x * v.z - u.z * v.x
+    if det.abs() < 1e-8 { return }
+    for z in lo.z.ceil().to_u64()..(hi.z.to_u64() + 1) {
+        let dz = z.to_f64() - a.z
+        for x in lo.x.ceil().to_u64()..(hi.x.to_u64() + 1) {
+            let dx = x.to_f64() - a.x
+            let s = (dx * v.z - dz * v.x) / det
+            let r = (u.x * dz - u.z * dx) / det
+            if s >= 0.0 && r >= 0.0 && s + r <= 1.0 {
+                let k = x + n * z
+                cells[k] = cells[k].min(a.y + u.y * s + v.y * r)
+            }
+        }
+    }
+}
+
+priv fn head_regions(
+    cells: [f64], scan: HeadScan, n: u64, origin: Position, step: f64, mut best: HeadOpening,
+) {
+    let roof = scan.axis == 3
+    let extent = scan.extent
+    let levels = [0.04f64, 0.10, 0.16, 0.22, 0.28, 0.34, 0.40, 0.46, 0.52, 0.58, 0.64]
+    let stack: Vec<u64> = []
+    let visited = Vec.filled<bool>(cells.len(), false)
+    let one = point3(1.0, 1.0, 1.0)
+    for level in levels {
+        let y = if roof { level * scan.height / step } else { 0.0 }
+        let ceiling = y + 0.08 * extent / step
+        for i in 0..cells.len() { visited[i] = cells[i] <= y }
+        for start in 0..cells.len() {
+            if visited[start] { continue }
+            let lo = scale3(one, n.to_f64())
+            let hi = scale3(lo, -1.0)
+            let area: u64 = 0
+            let cover: u64 = 0
+            visited[start] = true
+            stack.push(start)
+            while stack.len() > 0 {
+                let k = stack.pop() ?? start
+                let p = point3((k % n).to_f64(), y, (k / n).to_f64())
+                lo = low3(lo, p)
+                hi = high3(hi, p)
+                area += 1
+                if cells[k].is_finite() && cells[k] > ceiling { cover += 1 }
+                let left = if k > 0 { k - 1 } else { cells.len() }
+                let above = if k >= n { k - n } else { cells.len() }
+                for j in [left, k + 1, above, k + n] {
+                    if j < cells.len() && !visited[j] {
+                        visited[j] = true
+                        stack.push(j)
+                    }
+                }
+            }
+            if start == 0 { continue }
+            let span = scale3(add3(sub3(hi, lo), one), step)
+            let short = span.x.min(span.z)
+            let long = span.x.max(span.z)
+            let size = area.to_f64() * step * step
+            if roof {
+                if area < 350 || cover * 2 < area { continue }
+                let fill = size / (long * short)
+                if short < 0.22 * extent || short < 0.58 * long || fill < 0.61 { continue }
+                let score = short / extent + 0.3 * fill - 0.35 * level
+                if score > best.score {
+                    let center = add3(origin, scale3(scale3(add3(lo, hi), step), 0.5))
+                    best = HeadOpening { center, span, score }
+                }
+            } else if area > 324 && area.to_f64() > best.score && short >= extent * 0.27 &&
+                long <= extent * 0.92 && size >= 0.56 * span.z * span.x {
+                let mid = scale3(scale3(sub3(add3(lo, hi), one), 0.5), step)
+                let inverse = 2 - scan.axis
+                best = HeadOpening { center: add3(origin, head_plane(mid, inverse)),
+                    span: head_plane(span, inverse), score: area.to_f64() }
+            }
+        }
+        if !roof { break }
+    }
+}
+
+/// Accumulate at most 4096 faces between cancellation checks. A visor
+/// projects axis 0, 1 or 2. Axis 3 scans the preselected crown rotation.
+priv fn head_scan(
+    points: [Position], faces: [Triangle], turn: [Position], scan: HeadScan,
+    finish: u32, mut cells: [f64], mut best: [HeadOpening],
+) -> u32 {
+    let roof = scan.axis == 3
+    let n: u64 = if roof { 96 } else { 72 }
+    if scan.axis > 3 || faces.len() > 4096 || cells.len() != n * n || best.len() != 1 ||
+        turn.len() != 3 || finish > 1 || !finite3(scan.low) || !scan.extent.is_finite() ||
+        scan.extent < 1e-8 || !scan.height.is_finite() || scan.height < 0.0 { return 0 }
+    let step = scan.extent / (if roof { 91.0 } else { 68.0 })
+    let origin = if roof { sub3(scan.low, point3(2.0 * step, 0.0, 2.0 * step)) } else { scan.low }
+    let basis = [turn[0], turn[1], turn[2]]
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        for k in 0..3u64 {
+            let p = if roof { columns3(basis, tri[k]) } else { tri[k] }
+            let q = head_plane(divide3(sub3(p, origin), step), scan.axis)
+            if !finite3(q) || q.x < 0.0 || q.z < 0.0 || q.x > n.to_f64() - 2.0 ||
+                q.z > n.to_f64() - 2.0 { return 0 }
+            tri[k] = q
+        }
+        head_trace(tri, n, roof, mut cells)
+    }
+    if finish == 1 { head_regions(cells, scan, n, origin, step, mut best[0]) }
+    1
+}
+
+// Visors visit the three principal planes. Hats start upright, then
+// visit the other five cardinal directions and finally sixteen tilts.
+// An explicitly supplied rotation tests just that opening.
+priv const CROWN_START: u32 = 3
+priv const CROWN_FIXED: u32 = std.u32.MAX
+
+@repr(C)
+pub struct HeadSurvey {
+    pub turn: [Position; 3]
+    pub center: Position
+    pub span: Position
+    pub score: f64
+    pub low: Position
+    pub high: Position
+    pub first: u64
+    pub view: u32
+    pub up: u32
+}
+
+priv fn crown_rotation(view: u32) -> [Position; 3] {
+    if view <= CROWN_START { return [head_axis(0), head_axis(1), head_axis(2)] }
+    let directions = [
+        [0i32,-1,0], [1,0,0], [-1,0,0], [0,0,1], [0,0,-1],
+        [0,2,1], [0,2,-1], [1,2,0], [-1,2,0],
+        [0,1,1], [0,1,-1], [1,1,0], [-1,1,0],
+        [1,0,1], [1,0,-1], [-1,0,1], [-1,0,-1],
+        [0,-1,1], [0,-1,-1], [1,-1,0], [-1,-1,0],
+    ]
+    let d = directions[(view - CROWN_START - 1).to_u64()]
+    let up = unit3(point3(d[0].to_f64(), d[1].to_f64(), d[2].to_f64())) ?? head_axis(1)
+    let matrix = joint_matrix(bevel_turn(up, head_axis(1)))
+    [joint_column(matrix, 0), joint_column(matrix, 4), joint_column(matrix, 8)]
+}
+
+priv fn crown_more(view: u32, best: f64, faces: u64) -> bool {
+    if view == CROWN_START { return best < 0.7 }
+    if view == CROWN_START + 5 { return best == 0.0 && faces <= 65536 }
+    view < CROWN_START + 21
+}
+
+// One page per cancellation boundary. Keep only the best opening and
+// reuse the same raster across views. A final visor page can resolve
+// the frame directly against the original, unpartitioned topology.
+// 0 invalid, 1 finished, 2 frame ready, 3 another page, 4 cancelled.
+@export("ad_head_scan")
+pub fn head_survey(
+    points: [Position], faces: [Triangle], body: [Position], cancelled: u32,
+    mut survey: HeadSurvey, mut cells: [f64], mut frame: [HeadFrame],
+) -> u32 {
+    let view = survey.view
+    let roof = view >= CROWN_START
+    let fixed = view == CROWN_FIXED
+    let first = survey.first
+    if (!fixed && view > CROWN_START + 21) || survey.up > 2 || cancelled > 1 ||
+        first >= faces.len() || first % 4096 != 0 || !survey.score.is_finite() || survey.score < 0.0 ||
+        frame.len() > 1 || (roof && frame.len() > 0) || (frame.len() == 0 && body.len() != 0) ||
+        cells.len() != (if roof { 9216 } else { 5184 }) {
+        return 0
+    }
+    let turn = if fixed { survey.turn } else { crown_rotation(view) }
+    if first == 0 {
+        if roof {
+            let lo = head_splat(std.f64.INFINITY)
+            let hi = head_splat(std.f64.NEG_INFINITY)
+            for p in points {
+                let q = columns3(turn, p)
+                lo = low3(lo, q)
+                hi = high3(hi, q)
+            }
+            survey.low = lo
+            survey.high = hi
+        } else if view == 0 {
+            let (lo, hi) = dress_bounds(points)
+            survey.low = lo
+            survey.high = hi
+        }
+    }
+    let span = sub3(survey.high, survey.low)
+    let extent = if roof { span.x.max(span.z) } else { head_extent(span) }
+    if !roof && extent < 1e-8 { return 1 }
+    let skip = roof && (extent < 1e-5 || span.x.min(span.z) < extent * 0.42 ||
+        span.y < 0.15 * extent || span.y > extent * 2.0)
+    if !skip {
+        if cancelled != 0 { return 4 }
+        if first == 0 {
+            for c in mut cells { c = std.f64.INFINITY }
+        }
+        let axis = if roof { CROWN_START } else { view }
+        let scan = HeadScan { low: survey.low, extent, height: if roof { span.y } else { 0.0 }, axis }
+        let end = if faces.len() - first > 4096 { first + 4096 } else { faces.len() }
+        let result = [HeadOpening { center: survey.center, span: survey.span, score: survey.score }]
+        if head_scan(points, faces[first..end], turn, scan, if end == faces.len() { 1 } else { 0 },
+            mut cells, mut result) != 1 { return 0 }
+        if end < faces.len() {
+            survey.first = end
+            return 3
+        }
+        let hole = result[0]
+        if hole.score > survey.score {
+            if !finite3(hole.center) || !finite3(hole.span) || !hole.score.is_finite() { return 0 }
+            survey.center = hole.center
+            survey.span = hole.span
+            survey.score = hole.score
+            if roof { survey.turn = turn } else { survey.up = view }
+        }
+    }
+    if view < 2 || (roof && crown_more(view, survey.score, faces.len())) {
+        survey.first = 0
+        survey.view += 1
+        return 3
+    }
+    if frame.len() == 0 { return 1 }
+    // Resolve the wearer only after the last view. Supplied dimensions
+    // are used directly for an unplaced frame without a reference body.
+    if body.len() != 0 {
+        let (low, high) = dress_bounds(body)
+        let (temples, eye) = visor_temples(body, high.y, high.y - low.y)
+        let size = sub3(temples.hi, temples.lo)
+        let pivot = scale3(add3(temples.lo, temples.hi), 0.5)
+        frame[0].width = size.x
+        frame[0].depth = size.z
+        frame[0].pivot = pivot
+        frame[0].dest = point3(pivot.x, eye, temples.hi.z)
+    }
+    provide { DressMath } { head_frame(points, faces, survey, mut frame[0]) }
+}

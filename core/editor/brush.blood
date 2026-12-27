@@ -1,0 +1,449 @@
+namespace ad_core
+
+// The patch contains only the active panel. Store sorted, unique neighbours
+// in one reusable table. Unlike full mesh topology, brush averaging keeps a
+// self-edge from a face collapsed by sculpt seam welding.
+priv fn brush_edges(faces: [Triangle], leaders: [u64], mut offsets: [u64], mut links: [u64]) -> u64 {
+    let omitted = false
+    collect_edges(faces, leaders, mut offsets, mut links, false, mut omitted)
+}
+
+// An inspection may retain the valid triangles of a damaged panel. Count
+// and scatter the same complete triangles, including collapsed self edges.
+// An omitted face invalidates stamping, never the independent adjacency.
+priv fn collect_edges(
+    faces: [Triangle], leaders: [u64], mut offsets: [u64], mut links: [u64],
+    inspection: bool, mut omitted: bool,
+) -> u64 {
+    omitted = false
+    if offsets.len() == 0 || offsets.len() > 5_000_001 ||
+        faces.len() > 5_000_000 || links.len() != 6 * faces.len() { return 0 }
+    let n = offsets.len() - 1
+    if leaders.len() != 0 && leaders.len() != n { return 0 }
+    for o in mut offsets { o = 0 }
+    for f in faces {
+        let a = welded_vertex(f.a, leaders)
+        let b = welded_vertex(f.b, leaders)
+        let c = welded_vertex(f.c, leaders)
+        if a >= n || b >= n || c >= n {
+            if !inspection || leaders.len() != 0 { return 0 }
+            omitted = true
+            continue
+        }
+        offsets[a] += 2
+        offsets[b] += 2
+        offsets[c] += 2
+    }
+    let total: u64 = 0
+    for i in 0..n {
+        total += offsets[i]
+        offsets[i] = total
+    }
+    offsets[n] = total
+    for f in faces {
+        let a = welded_vertex(f.a, leaders)
+        let b = welded_vertex(f.b, leaders)
+        let c = welded_vertex(f.c, leaders)
+        if omitted && (a >= n || b >= n || c >= n) { continue }
+        add_pair(mut offsets, mut links, a, b, c)
+        add_pair(mut offsets, mut links, b, c, a)
+        add_pair(mut offsets, mut links, c, a, b)
+    }
+    let written: u64 = 0
+    for i in 0..n {
+        let start = offsets[i]
+        let end = offsets[i + 1]
+        offsets[i] = written
+        std.slice.sort_unstable_by(mut links[start..end]) { a, b => a.cmp(b) }
+        for j in start..end {
+            if j == start || links[j] != links[j - 1] {
+                links[written] = links[j]
+                written += 1
+            }
+        }
+    }
+    offsets[n] = written
+    written + 1
+}
+
+// Nonnegative finite distances sort by their bits. Break ties by vertex ID.
+@derive(Copy, Eq, Ord)
+priv struct BrushVisit {
+    bits: u64
+    vertex: u64
+}
+
+priv fn brush_squared(a: Position, b: Position) -> f64 {
+    let v = sub3(a, b)
+    dot3(v, v)
+}
+
+priv fn brush_graph(n: u64, offsets: [u64], links: [u64]) -> bool {
+    n <= 5_000_000 && offsets.len() == n + 1 && offsets[0] == 0 &&
+        offsets[n] == links.len() && links.len() <= 30_000_000
+}
+
+// Multi-source Dijkstra restricted to the open radius. Initialize best to
+// +infinity before first use. Reset only the written rows between dabs.
+priv fn brush_reach(
+    points: [Position], offsets: [u64], links: [u64], face: Triangle, center: Position,
+    radius: f64, mut best: [f64], mut order: [u32],
+) -> u64 {
+    let n = points.len()
+    if !brush_graph(n, offsets, links) || best.len() != n || order.len() != n { return 0 }
+    if radius <= 0.0 || !radius.is_finite() { return 1 }
+    let queue = std.BinaryHeap.new<std.Reverse<BrushVisit>>()
+    for v in [face.a, face.b, face.c] {
+        let i = v.to_u64()
+        if i >= n { return 0 }
+        let d = brush_squared(points[i], center).sqrt()
+        if d < radius && d < best[i] {
+            best[i] = d
+            queue.push(std.Reverse.new(BrushVisit { bits: d.to_bits(), vertex: i }))
+        }
+    }
+    let written: u64 = 0
+    loop {
+        let .Some(item) = queue.pop() else { break }
+        let visit = item.into_inner()
+        let i = visit.vertex
+        let d = std.f64.from_bits(visit.bits)
+        if best[i] != d { continue }
+        if written >= n { return 0 }
+        order[written] = i.to_u32()
+        written += 1
+        let start = offsets[i]
+        let end = offsets[i + 1]
+        if start > end || end > links.len() { return 0 }
+        for k in start..end {
+            let j = links[k]
+            if j >= n { return 0 }
+            if d >= best[j] { continue }
+            let next = d + brush_squared(points[i], points[j]).sqrt()
+            if next < radius && next < best[j] {
+                best[j] = next
+                queue.push(std.Reverse.new(BrushVisit { bits: next.to_bits(), vertex: j }))
+            }
+        }
+    }
+    for k in 0..written {
+        let i = order[k].to_u64()
+        let t = best[i] / radius
+        best[i] = (1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t)
+    }
+    written + 1
+}
+
+// Keep protected rows for the overlay. Only editable rows displace geometry.
+@repr(C) @derive(Copy)
+pub struct BrushSample {
+    pub vertex: u32
+    pub reflected: u8
+    pub frozen: u8 = 0
+    pub falloff: f64
+}
+
+@repr(C)
+pub struct BrushArea {
+    pub radius: f64
+    pub plane: [f32; 4]
+    pub hits: [BrushContact; 2]
+    pub active: [u8; 2]
+    pub mirror: u8 = 0
+    pub tool: u8 = 0
+    pub gesture: u8 = 0
+    pub paused: u8 = 0
+    pub amount: Position = Position { x: 0.0, y: 0.0, z: 0.0 }
+    pub matrix: [f32; 16] = [0.0; 16]
+    pub mid: [f32; 2] = [0.0; 2]
+    pub size: [f32; 2] = [0.0; 2]
+    pub cursor: [f32; 2] = [0.0; 2]
+    pub start: [f32; 2] = [0.0; 2]
+    pub amount_mm: f64 = 0.0
+    pub strength: f64 = 0.0
+}
+
+// Once Dijkstra has finished, the sign stores the direction of a drag,
+// including at zero falloff. Only a strictly stronger dab can replace an
+// earlier one. This uses the same workspace as a single public footprint.
+priv fn brush_keep(
+    sample: BrushSample, mut best: [f64], mut order: [u32], count: u64,
+) -> u64 {
+    let i = sample.vertex.to_u64()
+    let used = count
+    if best[i] == std.f64.INFINITY {
+        order[used] = sample.vertex
+        used += 1
+    }
+    if sample.falloff >= best[i].abs() || best[i] == std.f64.INFINITY {
+        best[i] = if sample.reflected != 0 { -sample.falloff } else { sample.falloff }
+    }
+    used
+}
+
+/// Gather the primary and mirrored dab of one frame into the previous
+/// stroke. Return the number of sorted vertex IDs plus one, zero on error.
+/// A failed frame invalidates its scratch space, never the accepted shape.
+priv fn brush_footprint(
+    points: [Position], offsets: [u64], links: [u64], faces: [Triangle], area: BrushArea,
+    prior: [BrushSample], mut best: [f64], mut order: [u32],
+) -> u64 {
+    let n = points.len()
+    if prior.len() > n || !area.radius.is_finite() ||
+        (area.active[0] | area.active[1]) != 1 { return 0 }
+    let hits = area.hits
+    let active = area.active
+    if area.active == [1, 0] && area.mirror != 0 && area.paused == 0 && brush_effect(area) != BRUSH_PAINT {
+        let other = area.hits[0]
+        if finite3(other.point) && finite3(other.normal) &&
+            brush_reflected(points, faces, area.radius.min(0.03), mut other) == 2 &&
+            finite3(other.point) && finite3(other.normal) {
+            hits[1] = other
+            active[1] = 1
+        }
+    }
+    let first = Vec.new<BrushSample>()
+    let count = 0u64
+    for j in 0..2u64 {
+        if active[j] == 0 { continue }
+        let hit = hits[j]
+        if hit.face >= faces.len() || !finite3(hit.point) { return 0 }
+        let status = brush_reach(points, offsets, links, faces[hit.face], hit.point,
+            area.radius, mut best, mut order)
+        if status == 0 { return 0 }
+        for k in 0..status - 1 {
+            let id = order[k]
+            let i = id.to_u64()
+            let w = best[i]
+            if !in_section(points[i], area.plane) {
+                best[i] = std.f64.INFINITY
+            } else if j == 0 && active[1] == 1 {
+                first.push(BrushSample { vertex: id, reflected: 0, falloff: w })
+                best[i] = std.f64.INFINITY
+            } else {
+                if j == 1 { best[i] = -w }
+                order[count] = id
+                count += 1
+            }
+        }
+    }
+    // Merge in reverse time order, so an exact tie goes to the first dab.
+    for sample in first {
+        count = brush_keep(sample, mut best, mut order, count)
+    }
+    let next = 0u64
+    for sample in prior {
+        let i = sample.vertex.to_u64()
+        if i < next || i >= n || (sample.reflected | sample.frozen) > 1 ||
+            !(sample.falloff >= 0.0 && sample.falloff <= 1.0 + 4.0 * std.f64.EPSILON) { return 0 }
+        next = i + 1
+        count = brush_keep(sample, mut best, mut order, count)
+    }
+    std.slice.sort_unstable(mut order[..count])
+    count + 1
+}
+
+priv fn brush_edge(a: u64, b: u64) -> u64 {
+    if a < b { (a << 32) | b } else { (b << 32) | a }
+}
+
+// A fifth of the shortest incident altitude limits how far a skinny
+// triangle's corners can travel. A border or non-manifold edge pins both
+// endpoints. Count edges from the supplied relaxation faces independently
+// of the averaging stencil, which has already discarded multiplicities.
+priv fn brush_limits(points: [Position], faces: [Triangle], leaders: [u64], mut limits: [f64]) -> bool {
+    let edges = Vec.filled<u64>(3 * faces.len(), 0)
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let a = welded_vertex(f.a, leaders)
+        let b = welded_vertex(f.b, leaders)
+        let c = welded_vertex(f.c, leaders)
+        if a >= points.len() || b >= points.len() || c >= points.len() { return false }
+        let ab = brush_squared(points[a], points[b])
+        let bc = brush_squared(points[b], points[c])
+        let ca = brush_squared(points[c], points[a])
+        let longest = ab.max(bc).max(ca)
+        let cross = face_cross(points[a], points[b], points[c])
+        let step = if longest > 0.0 { 0.2 * dot3(cross, cross).sqrt() / longest.sqrt() } else { 0.0 }
+        limits[a] = limits[a].min(step)
+        limits[b] = limits[b].min(step)
+        limits[c] = limits[c].min(step)
+        edges[3 * i] = brush_edge(a, b)
+        edges[3 * i + 1] = brush_edge(b, c)
+        edges[3 * i + 2] = brush_edge(c, a)
+    }
+    std.slice.sort_unstable_by(mut edges[..]) { a, b => a.cmp(b) }
+    let i: u64 = 0
+    while i < edges.len() {
+        let key = edges[i]
+        let start = i
+        while i < edges.len() && edges[i] == key { i += 1 }
+        if i - start != 2 {
+            limits[key >> 32] = 0.0
+            limits[key & 0xffffffff] = 0.0
+        }
+    }
+    true
+}
+
+priv fn brush_divide(p: Position, d: f64) -> Position {
+    point3(p.x / d, p.y / d, p.z / d)
+}
+
+priv fn brush_tangent(shift: Position, normal: Position, limit: f64) -> Position {
+    let tangent = sub3(shift, scale3(normal, dot3(shift, normal)))
+    let squared = dot3(tangent, tangent)
+    if squared > limit * limit { scale3(brush_divide(tangent, squared.sqrt()), limit) }
+    else { tangent }
+}
+
+// Sparse mirrored stamps from the editor and dense Studio strokes must
+// sample the same pre-stroke positions, including repeated seam indices.
+priv fn brush_point(
+    points: [Position], normal: Position, offsets: [u64], links: [u64],
+    limits: [f64], sample: BrushSample, tool: u32, amount: Position,
+) -> Option<Position> {
+    let i = sample.vertex.to_u64()
+    let delta = amount
+    let factor = sample.falloff
+    if tool == 0 {
+        if sample.reflected == 1 { delta.x = -delta.x }
+    } else if tool == 1 {
+        delta = scale3(normal, amount.x)
+    } else {
+        let start = offsets[i]
+        let end = offsets[i + 1]
+        if start > end || end > links.len() { return .None }
+        let zero = point3(0.0, 0.0, 0.0)
+        if start == end || (tool == 3 && (limits[i] == 0.0 || normal == zero)) { return .Some(points[i]) }
+        let sum = zero
+        for k in start..end {
+            let j = links[k]
+            if j >= points.len() { return .None }
+            sum = add3(sum, points[j])
+        }
+        let shift = sub3(brush_divide(sum, (end - start).to_f64()), points[i])
+        if tool == 2 {
+            delta = scale3(shift, amount.x)
+        } else {
+            delta = brush_tangent(shift, normal, limits[i])
+            factor = (amount.x * factor).clamp(0.0, 1.0)
+        }
+    }
+    .Some(add3(points[i], scale3(delta, factor)))
+}
+
+// A Move gesture always uses the depth of the original contact. Keep
+// screen arithmetic in f32 until the projection back into metric space.
+priv fn brush_drag(area: BrushArea) -> Option<Position> {
+    let point = area.amount
+    let clip = handle_clip(area.matrix, [point.x.to_f32(), point.y.to_f32(), point.z.to_f32()])
+    let depth = clip[2] / clip[3]
+    let wide = [0.0f64; 16]
+    for i in 0..16u64 { wide[i] = area.matrix[i].to_f64() }
+    let .Some(inv) = inverse_pose(wide) else { return .None }
+    let view = PickView {
+        matrix: area.matrix, mid: area.mid, size: area.size, cursor: area.cursor,
+        plane: area.plane, radius: area.radius, mode: 0,
+    }
+    let end = unproject(inv, view, view.cursor[0], depth)
+    view.cursor = area.start
+    .Some(sub3(end, unproject(inv, view, area.start[0], depth)))
+}
+
+priv const BRUSH_MARK: u8 = 4
+priv const BRUSH_PAINT: u8 = 5
+priv const BRUSH_START: u8 = 6
+priv const BRUSH_DRAG: u8 = 7
+
+// A Move gesture samples only at press. All other tools keep sampling
+// on each frame. Tool IDs agree with stroke_finish, including protection.
+priv fn brush_effect(area: BrushArea) -> u8 {
+    if area.tool < BRUSH_START { return area.tool }
+    match area.gesture {
+        0 | 1 => area.tool,
+        2 | 3 => 1,
+        4 => 2,
+        5 | 6 => BRUSH_MARK,
+        7 => BRUSH_PAINT,
+        _ => std.u8.MAX,
+    }
+}
+
+/// Resolve one editor frame. Moving keeps the first dab and only updates
+/// the drag vector. Fresh marks use the same signed distances for overlay
+/// and displacement. A standalone stamp can also replay existing samples.
+/// Return 1 when prior marks are unchanged, 2 + count for refreshed marks,
+/// or zero on rejection. No changes survive an aborted frame.
+@export("ad_brush_frame")
+pub fn brush_frame(
+    points: [Position], normals: [Position], offsets: [u64], links: [u64], faces: [Triangle],
+    area: BrushArea, prior: [BrushSample], frozen: [u8],
+    mut best: [f64], mut order: [u32], mut output: [Position],
+) -> u64 {
+    let n = points.len()
+    let effect = brush_effect(area)
+    let live = area.gesture != 0
+    if live && (area.tool < BRUSH_START || output.len() != n) { return 0 }
+    let active = area.active[0] | area.active[1]
+    if area.tool > BRUSH_DRAG || effect > BRUSH_DRAG || (active | area.mirror | area.paused) > 1 ||
+        !brush_graph(n, offsets, links) ||
+        faces.len() > 5_000_000 || prior.len() > n ||
+        (frozen.len() != 0 && frozen.len() != n) { return 0 }
+    let refresh = active != 0 && effect != BRUSH_DRAG
+    let count = prior.len()
+    let result = 1u64
+    if refresh {
+        let status = brush_footprint(points, offsets, links, faces, area, prior, mut best, mut order)
+        if status == 0 { return 0 }
+        count = status - 1
+        result = status + 1
+    }
+    if effect == BRUSH_MARK || effect == BRUSH_PAINT {
+        // Painting and protection never overwrite the currently shown pose.
+        return if live || output.len() == 0 { result } else { 0u64 }
+    }
+    // Only a signed offset needs the normal field during a live stroke.
+    // Preserve the full contract for the precomputed stamp API.
+    let skip_normals = live && effect != 1 && normals.len() == 0
+    if (!skip_normals && normals.len() != n) || output.len() != n { return 0 }
+    // A direct preview borrows the displayed pose. Rebuild even an empty
+    // dab from the immutable press frame before applying this displacement.
+    if live { for i in 0..n { output[i] = points[i] } }
+    if count == 0 { return result }
+    let tool = effect.to_u32()
+    let amount = area.amount
+    if live && effect == 1 {
+        let mm = if area.gesture == 2 { area.amount_mm } else { -area.amount_mm }
+        amount = point3(mm * 0.001, 0.0, 0.0)
+    } else if live && effect == 2 {
+        amount = point3(area.strength, 0.0, 0.0)
+    } else if effect >= BRUSH_START {
+        let .Some(delta) = brush_drag(area) else { return 0 }
+        amount = delta
+        tool = 0
+    }
+    let limits = Vec.filled<f64>(if tool == 3 { n } else { 0 }, std.f64.INFINITY)
+    if tool == 3 && !brush_limits(points, faces, [], mut limits) { return 0 }
+    let next = 0u64
+    for at in 0..count {
+        let sample = if refresh {
+            let id = order[at]
+            let i = id.to_u64()
+            let signed = best[i]
+            BrushSample {
+                vertex: id, reflected: (signed.to_bits() >> 63).to_u8(),
+                falloff: signed.abs(), frozen: if frozen.len() == 0 { 0u8 } else { frozen[i] },
+            }
+        } else { prior[at] }
+        let i = sample.vertex.to_u64()
+        if i < next || i >= n || (sample.reflected | sample.frozen) > 1 { return 0 }
+        next = i + 1
+        if sample.frozen == 1 { continue }
+        let normal = if skip_normals { panel_zero() } else { normals[i] }
+        let .Some(p) = brush_point(points, normal, offsets, links, limits,
+            sample, tool, amount) else { return 0 }
+        output[i] = p
+    }
+    result
+}

@@ -1,0 +1,296 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct DressOutline {
+    pub flare: f64
+    pub flared: u32
+    pub limbs: u32
+    pub movement: u32 = 0
+    pub separable: u32 = 0
+}
+
+@repr(C)
+pub struct DressBinding {
+    pub body: DressBody
+    pub rig: DressRig
+    pub flare: f64
+    pub limbs: u32
+    pub bones: u32
+}
+
+@derive(Copy)
+priv struct DressMix {
+    torso: f64
+    pelvis: f64
+    left: f64
+    right: f64
+    direct: f64
+}
+
+@derive(Copy)
+priv struct DressHit {
+    face: u64
+    bary: Position
+    distance: f64
+}
+
+priv fn dress_band(y: f64, side: u32) -> u32 {
+    let band = std.num.min(y.to_u32(), 2u32)
+    1u32 << (band + side * 3)
+}
+
+priv fn flared_layer(points: [Position]) -> bool {
+    let (lo, hi) = dress_bounds(points)
+    let height = hi.y - lo.y
+    let a = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let b = scale3(a, -1.0)
+    for p in points {
+        if p.y > lo.y + height * 0.55 {
+            a = low3(a, p)
+            b = high3(b, p)
+        }
+    }
+    height > 0.0 && finite3(a) && hi.x - lo.x > 1.55 * (b.x - a.x) &&
+        hi.z - lo.z > 1.3 * (b.z - a.z) && b.x - a.x < height * 0.75
+}
+
+/// With no body, classify only the width and depth of the source silhouette.
+/// Otherwise require bilateral coverage in three bands before attaching to
+/// the limbs. One-sided trains and isolated ties must not drive the hem.
+priv fn dress_outline(points: [Position], body: DressBody, mut out: DressOutline) -> u32 {
+    out = DressOutline { flare: 0.0, flared: 0, limbs: 0 }
+    if body.height == 0.0 {
+        if flared_layer(points) { out.flared = 1 }
+        return 1
+    }
+    if !valid_dress(body) { return 0 }
+    let count = 0u64
+    let left = 0u64
+    let right = 0u64
+    let arms = 0u32
+    let legs = 0u32
+    let split = true
+    for p in points {
+        if !finite3(p) { return 0 }
+        if p.y < body.origin.y + 0.44 * body.height {
+            count += 1
+            if p.x < body.origin.x - 0.175 * body.height { left += 1 }
+            if p.x > body.origin.x + 0.175 * body.height { right += 1 }
+        }
+        let q = divide3(sub3(p, body.origin), body.height)
+        let side = if q.x > 0.0 { 1u32 } else { 0 }
+        let x = q.x.abs()
+        if q.y >= 0.60 && q.y < 0.72 && x >= 0.17 && x < 0.27 && q.z.abs() < 0.09 {
+            arms = arms | dress_band((q.y - 0.60) / 0.04, side)
+        }
+        if q.y >= 0.09 && q.y < 0.24 {
+            if x <= 0.008 { split = false }
+            if x < 0.125 { legs = legs | dress_band((q.y - 0.09) / 0.05, side) }
+        }
+    }
+    if arms == 63 { out.limbs = 1 }
+    if split && legs == 63 { out.limbs += 2 }
+    let fraction = std.num.min(left, right).to_f64() / std.num.max(count, 1u64).to_f64()
+    out.flare = dress_ease((fraction - 0.02) / 0.06)
+    1
+}
+
+// Wide trains travel mostly with the pelvis. Retain the support of the
+// nearest knee at the front and reduce the pull on overlapping flounces.
+priv fn hem_support(x: f64, y: f64, z: f64) -> (f64, f64) {
+    let radius = (x.abs() - 0.055).hypot(z - 0.02)
+    let flare = dress_ease((0.46 - y) / 0.19) * dress_ease((radius - 0.015) / 0.23)
+    let front = dress_ease((z - 0.045) / 0.06) * dress_ease((0.47 - y) / 0.105)
+    let flounce = dress_ease((z - 0.083) / 0.04) * dress_ease((y - 0.337) / 0.09)
+    let influence = (0.82 - 0.64 * flare - 0.38 * flounce).max(0.18)
+    let share = (0.5 + 0.5 * x / (0.067 - 0.031 * front)).clamp(0.0, 1.0)
+    (influence, share)
+}
+
+priv fn limb_blend(flags: u32, x: f64, y: f64) -> f64 {
+    if (flags & 2) != 0 && y < 0.36 { return dress_ease((0.36 - y) / 0.10) }
+    if (flags & 1) != 0 {
+        return dress_ease((y - 0.52) / 0.055) * dress_ease((x.abs() - 0.092) / 0.045)
+    }
+    0.0
+}
+
+/// Positive torso and direct amounts identify the two compact query streams.
+priv fn dress_queries(bind: DressBinding, points: [Position], mut output: [DressMix]) -> u32 {
+    if !valid_dress(bind.body) || points.len() != output.len() || bind.limbs > 3 ||
+        !(bind.flare >= 0.0 && bind.flare <= 1.0) ||
+        !(bind.rig.side == 0.0 || bind.rig.side.abs() == 1.0) { return 0 }
+    let height = bind.body.height
+    for i in 0..points.len() {
+        let p = sub3(points[i], bind.body.origin)
+        if !finite3(p) { return 0 }
+        let y = p.y / height
+        let mix = dress_ease((y - 0.44) / 0.12)
+        let skirt = 1.0 - mix
+        let a = 0.0f64
+        let b = 0.0f64
+        if bind.rig.side != 0.0 {
+            let x = bind.rig.side * p.x
+            let share = (0.5 + 0.5 * (x / (height * 0.067))).clamp(0.0, 1.0)
+            let pull = 0.82f64
+            if bind.flare > 0.0 && skirt > 0.0 {
+                let (amount, local) = hem_support(x / height, y, p.z / height)
+                pull += bind.flare * (amount - pull)
+                share += bind.flare * (local - share)
+            }
+            let support = skirt * pull
+            a = support * share
+            b = support * (1.0 - share)
+            skirt -= support
+        }
+        output[i] = DressMix {
+            torso: mix, pelvis: skirt, left: a, right: b,
+            direct: limb_blend(bind.limbs, p.x / height, y),
+        }
+    }
+    1
+}
+
+/// Merge torso, support and direct terms in that order. Reduce the complete
+/// binary64 mixture once, exactly as for manually authored skin weights.
+priv fn dress_weights(
+    bind: DressBinding, mixes: [DressMix], torso: [DressHit], direct: [DressHit],
+    faces: [Triangle], offsets: [u32], skin: [Influence], mut output: [Influence], mut ends: [u32],
+) -> u32 {
+    if !valid_dress(bind.body) || ends.len() != mixes.len() || bind.rig.limit == 0 || bind.rig.limit > 8 ||
+        bind.rig.pelvis >= bind.bones || (bind.rig.side != 0.0 && (bind.rig.left >= bind.bones ||
+        bind.rig.right >= bind.bones)) { return 0 }
+    let terms: Vec<Weight> = []
+    let full: Vec<Weight> = []
+    let t = 0u64
+    let d = 0u64
+    let written = 0u64
+    let capacity = output.len()
+    for i in 0..mixes.len() {
+        let m = mixes[i]
+        terms.clear()
+        if m.torso > 0.0 {
+            if t >= torso.len() || !sparse_sample(torso[t].face, torso[t].bary, faces, offsets, skin, mut terms) { return 0 }
+            t += 1
+            for w in mut terms { w.value *= m.torso }
+        }
+        sparse_add(mut terms, bind.rig.left, m.left)
+        sparse_add(mut terms, bind.rig.right, m.right)
+        sparse_add(mut terms, bind.rig.pelvis, m.pelvis)
+        if m.direct > 0.0 {
+            if d >= direct.len() || !direct[d].distance.is_finite() || direct[d].distance < 0.0 { return 0 }
+            let amount = m.direct * ((0.07 - direct[d].distance / bind.body.height) / 0.03).clamp(0.0, 1.0)
+            if amount > 0.0 {
+                for w in mut terms { w.value *= 1.0 - amount }
+                if !sparse_sample(direct[d].face, direct[d].bary, faces, offsets, skin, mut full) { return 0 }
+                for w in full { sparse_add(mut terms, w.bone, w.value * amount) }
+            }
+            d += 1
+        }
+        if terms.len() > 0 && terms[terms.len() - 1].bone >= bind.bones { return 0 }
+        let (n, _) = budget(mut terms, [], bind.rig.limit.to_u64(), false, mut output[written..capacity])
+        written += n
+        if n == 0 || written > 0xffffffff { return 0 }
+        ends[i] = written.to_u32()
+    }
+    if t == torso.len() && d == direct.len() { 1 } else { 0 }
+}
+
+// Both trees borrow the same body. Unsigned queries ignore winding and
+// boundary bits, so one face flag table serves both traversals.
+priv fn dress_surface(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    samples: [Position], mixes: [DressMix], direct: bool, mut out: [DressHit],
+) -> Option<u64> {
+    let hits = [
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+    ]
+    let probes = [panel_zero(); 16]
+    let used = 0u64
+    let n = 0u64
+    for i in 0..samples.len() {
+        let amount = if direct { mixes[i].direct } else { mixes[i].torso }
+        if amount > 0.0 {
+            probes[n] = samples[i]
+            n += 1
+        }
+        if n == 0 || (n < hits.len() && i + 1 < samples.len()) { continue }
+        if query_surface(points, faces, flags, order, nodes, probes[..n], 0, mut hits[..n]) != 1 {
+            return .None
+        }
+        for h in hits[..n] {
+            if h.face > 0xffffffff || h.ambiguous > 1 || !finite3(h.normal) ||
+                !finite3(h.point) || !finite3(h.bary) { return .None }
+            out[used] = DressHit { face: h.face, bary: h.bary, distance: h.distance }
+            used += 1
+        }
+        n = 0
+    }
+    .Some(used)
+}
+
+/// One cancellable panel batch. Finish torso queries before any direct
+/// projections, keeping both compact streams in original sample order.
+@export("ad_dress_bind")
+pub fn dress_bind(
+    bind: DressBinding, samples: [Position], points: [Position], faces: [Triangle],
+    flags: [u8], order: [u64], nodes: [BvhNode], full_order: [u64], full_nodes: [BvhNode],
+    offsets: [u32], skin: [Influence], mut output: [Influence], mut ends: [u32],
+) -> u32 {
+    let n = samples.len()
+    if n > 512 || ends.len() != n { return 0 }
+    let mixes = [DressMix { torso: 0.0, pelvis: 0.0, left: 0.0, right: 0.0, direct: 0.0 }; 512]
+    if dress_queries(bind, samples, mut mixes[..n]) != 1 { return 0 }
+    let empty = DressHit { face: 0, bary: panel_zero(), distance: 0.0 }
+    let torso = [empty; 512]
+    let direct = [empty; 512]
+    let .Some(t) = dress_surface(points, faces, flags, order, nodes, samples, mixes[..n],
+        false, mut torso[..n]) else { return 0 }
+    let d = 0u64
+    if bind.limbs != 0 {
+        let .Some(count) = dress_surface(points, faces, flags, full_order, full_nodes,
+            samples, mixes[..n], true, mut direct[..n]) else { return 0 }
+        d = count
+    }
+    dress_weights(bind, mixes[..n], torso[..t], direct[..d], faces, offsets, skin,
+        mut output, mut ends)
+}
+
+priv fn moving_vertices(movement: [u8]) -> u32 {
+    // Each low seven-bit value plus 0x7f fits in one byte. Its high
+    // bit or the original sign bit marks exactly the nonzero lanes.
+    let low = 0x7f7f7f7f7f7f7f7fu64
+    let count = 0u64
+    let blocks = movement.len() / 8
+    for i in 0..blocks {
+        let v = std.bytes.load_u64_le(movement, i * 8)
+        let marked = ((v & low) + low) | v
+        count += (marked & 0x8080808080808080u64).popcount()
+    }
+    for b in movement[blocks * 8..] {
+        if b != 0 { count += 1 }
+    }
+    count.to_u32()
+}
+
+/// The outline and editing controls describe one layer in its current
+/// pose. A fitted layer passes an empty silhouette. Movement is indexed
+/// by original point IDs and can have a different length.
+@export("ad_layer_surface")
+pub fn layer_surface(
+    points: [Position], body: DressBody, movement: [u8], name: [u8],
+    placed: u32, mut out: DressOutline,
+) -> u32 {
+    if placed > 1 || movement.len() > 0xffffffff || points.len() > 0xffffffff { return 0 }
+    if dress_outline(points, body, mut out) != 1 { return 0 }
+    out.movement = moving_vertices(movement)
+    // A logical source can start with a dot. Bare suffixes are recognized
+    // by the managed decoder, but never offer separation in the editor.
+    if placed == 0 && (storage_suffix(name) is 4 | 7) {
+        out.separable = 1
+    }
+    1
+}

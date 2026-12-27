@@ -1,0 +1,626 @@
+namespace ad_core
+
+// Reject stale work before inspecting the requested brush. Only accepted
+// replacements reach the host undo transaction. Distances arrive in
+// millimetres except for the move vector.
+@repr(C)
+pub struct StrokeInput {
+    pub delta: Position
+    pub radius: f64
+    pub amount: f64
+    pub weight: f64
+    pub bone: u64
+    pub bones: u64
+    pub hits: u64
+    pub through: u32
+    pub island: u32
+    pub requested: u64 = 0
+    pub current: u64 = 0
+    pub preview: u8 = 0
+    pub animated: u8 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct StrokePath {
+    pub radius: f64
+    pub gain: f64
+    pub reach: u32
+    pub weld: u32
+    pub delta: Position
+    pub command: u32
+    pub edges: u8 = 1
+    pub weighted: u8 = 0
+    pub verdict: u8 = 0
+    pub stale: u8 = 0
+}
+
+@derive(Copy)
+priv struct StrokeDab {
+    face: u64
+    bary: Position
+}
+
+@repr(C) @derive(Copy)
+pub struct StrokeHit {
+    pub vertices: [u32; 3]
+    pub bary: Position
+}
+
+@derive(Copy)
+priv struct StrokeKey {
+    priv vertices: [u32; 3]
+    priv face: u64
+}
+
+priv fn stroke_order(a: [u32; 3], b: [u32; 3]) -> Ordering {
+    a[0].cmp(b[0]).then(a[1].cmp(b[1])).then(a[2].cmp(b[2]))
+}
+
+priv fn stroke_index(keys: [StrokeKey], vertices: [u32; 3]) -> u64 {
+    let lo = 0u64
+    let hi = keys.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if stroke_order(keys[mid].vertices, vertices) is .Less { lo = mid + 1 }
+        else { hi = mid }
+    }
+    lo
+}
+
+// Only index the ordered triples requested by this stroke (at most 1024).
+// The first-vertex filter can skip impossible matches, never decide identity.
+// Duplicates read the last source face, independently of slot. Keep missing
+// faces as sentinels until their turn in stroke_samples.
+priv fn stroke_dabs(faces: [Triangle], hits: [StrokeHit]) -> Vec<StrokeDab> {
+    let keys = Vec.with_capacity<StrokeKey>(hits.len())
+    let wanted = [0u64; 64]
+    for hit in hits {
+        let a = hit.vertices[0].to_u64()
+        wanted[(a >> 6) & 63] |= 1u64 << (a & 63)
+        keys.push(StrokeKey { vertices: hit.vertices, face: faces.len() })
+    }
+    keys.sort_unstable_by { a, b => stroke_order(a.vertices, b.vertices) }
+    for i in 0..faces.len() {
+        let f = faces[i]
+        let a = f.a.to_u64()
+        if (wanted[(a >> 6) & 63] & (1u64 << (a & 63))) == 0 { continue }
+        let vertices = [f.a, f.b, f.c]
+        let index = stroke_index(keys, vertices)
+        if index < keys.len() && keys[index].vertices == vertices { keys[index].face = i }
+    }
+    let dabs = Vec.with_capacity<StrokeDab>(hits.len())
+    for hit in hits {
+        let index = stroke_index(keys, hit.vertices)
+        dabs.push(StrokeDab { face: keys[index].face, bary: hit.bary })
+    }
+    dabs
+}
+
+priv const STROKE_SURFACE: u32 = 0
+priv const STROKE_THROUGH: u32 = 1
+priv const STROKE_ISLAND: u32 = 2
+priv const STROKE_HEM: u32 = 3
+priv const STROKE_CORD: u32 = 4
+priv const STROKE_PAIR: u32 = 5
+
+// Through-cloth falloff uses Euclidean distance. Only weight blending,
+// smoothing and relaxation subsequently read neighbours. Offsets still
+// need panel normals, computed directly from the welded triangles.
+priv fn stroke_needs_edges(path: StrokePath) -> bool {
+    path.reach != STROKE_THROUGH || path.command == 12 ||
+        path.command == 15 || path.command == 16
+}
+
+// Errors 1..4 retain the original validation order. Commands 5..17 name
+// host transactions. In particular rigidFrozen has no contact to project.
+priv fn stroke_command(tool: str, a: StrokeInput, mut path: StrokePath) -> u32 {
+    let frozen = tool == "rigidFrozen"
+    if !(a.radius >= 1.0 && a.radius <= 250.0) ||
+        !(a.amount >= 0.1 && a.amount <= 25.0) || !(a.weight >= 0.0 && a.weight <= 1.0) ||
+        a.hits > 1024 || (a.hits == 0) != frozen || (frozen && a.through == 1) ||
+        (tool == "rigid" && a.island == 0) ||
+        (a.island == 1 && (a.through == 1 || a.hits != 1)) ||
+        !finite3(a.delta) || dot3(a.delta, a.delta).sqrt() > 0.5 { return 1 }
+    path = StrokePath {
+        radius: a.radius * 0.001, gain: a.weight, reach: STROKE_SURFACE, weld: 0,
+        delta: a.delta, command: 5, weighted: if a.bones == 0 { 0u8 } else { 1u8 },
+    }
+    if frozen { return 5 }
+    path.reach = match tool {
+        "pair" | "fixPair" => STROKE_PAIR,
+        "cord" | "fixCord" => STROKE_CORD,
+        "hem" | "fixHem" => STROKE_HEM,
+        _ => if a.island != 0 { STROKE_ISLAND } else if a.through != 0 { STROKE_THROUGH }
+             else { STROKE_SURFACE },
+    }
+    if path.reach >= STROKE_HEM {
+        let needed = if path.reach == STROKE_PAIR { 2u64 } else { 1 }
+        if a.hits != needed || a.bones == 0 { return 2 }
+    }
+    let code = match tool {
+        "rigid" => 6u32,
+        "freeze" => 7,
+        "thaw" => 8,
+        "target" => 9,
+        "add" => 10,
+        "subtract" => 11,
+        "blend" => 12,
+        "move" => 13,
+        "inflate" => { path.gain = a.amount * 0.001; 14 },
+        "deflate" => { path.gain = -a.amount * 0.001; 14 },
+        "smooth" => 15,
+        "relax" => 16,
+        "pin" | "fixCord" | "fixHem" | "fixPair" => { path.gain = 0.0; 17 },
+        "loosen" | "cord" | "hem" | "pair" => 17,
+        _ => 3,
+    }
+    if code >= 9 && code <= 12 && a.bone >= a.bones { return 4 }
+    if (code >= 6 && code <= 8) || (code >= 13 && code <= 16) { path.weld = 1 }
+    path.command = code
+    if !stroke_needs_edges(path) { path.edges = 0 }
+    code
+}
+
+// A stale stroke is rejected before the host prepares seams, a graph, or
+// any replacement geometry. The label is meaningful only on a user error.
+priv fn plan_studio_stroke(name: [u8], args: StrokeInput, mut path: StrokePath, mut note: [u8]) -> u32 {
+    let code = stroke_plan(name, args, mut path)
+    let message = match code {
+        18 => "The garment changed. Start a new stroke.",
+        1 => "Invalid brush size or displacement.",
+        2 => "Select the anchors on a weighted garment again.",
+        3 => "Choose a brush.",
+        4 => "Transfer weights and select a bone first.",
+        _ => return code,
+    }
+    if write_label(mut note, message) { code } else { 0 }
+}
+
+priv fn stroke_plan(name: [u8], args: StrokeInput, mut path: StrokePath) -> u32 {
+    if (args.preview | args.animated) > 1 { return 0 }
+    if args.preview == 1 || args.animated == 1 || args.requested != args.current { return 18 }
+    if (args.island | args.through) > 1 { return 0 }
+    if name.len() > 11 { return stroke_command("", args, mut path) }
+    try {
+        stroke_command(std.text.from_utf8_slice(name)?, args, mut path)
+    } catch {
+        std.Malformed { .. } => 0,
+    }
+}
+
+// Use a queue bounded by the point count, even on non-manifold panels.
+priv fn stroke_island(
+    seed: u64, offsets: [u64], links: [u64], mut weights: [f64], mut order: [u32],
+) -> bool {
+    weights[seed] = 1.0
+    order[0] = seed.to_u32()
+    let count = 1u64
+    let at = 0u64
+    while at < count {
+        let i = order[at].to_u64()
+        at += 1
+        let .Some(row) = fabric_row(offsets, links, i) else { return false }
+        for j in row {
+            if j >= weights.len() { return false }
+            if weights[j] >= 0.0 { continue }
+            weights[j] = 1.0
+            order[count] = j.to_u32()
+            count += 1
+        }
+    }
+    true
+}
+
+priv fn stroke_through(
+    points: [Position], leaders: [u64], center: Position, radius: f64, mut weights: [f64],
+) {
+    for i in 0..points.len() {
+        if leaders.len() != 0 && leaders[i] != i { continue }
+        let gap = sub3(points[i], center)
+        let d = gap.x * gap.x + gap.y * gap.y + gap.z * gap.z
+        if d >= radius * radius { continue }
+        let t = d.sqrt() / radius
+        weights[i] = weights[i].max((1.0 - t) * (1.0 - t) * (1.0 + 2.0 * t))
+    }
+}
+
+priv fn stroke_bary(v: f64) -> bool {
+    v >= -1e-6 && v <= 1.000001
+}
+
+priv fn stroke_face(f: Triangle, leaders: [u64]) -> Option<Triangle> {
+    if leaders.len() == 0 { return .Some(f) }
+    let a = leaders[f.a.to_u64()]
+    let b = leaders[f.b.to_u64()]
+    let c = leaders[f.c.to_u64()]
+    if a >= leaders.len() || b >= leaders.len() || c >= leaders.len() { return .None }
+    .Some(Triangle { a: a.to_u32(), b: b.to_u32(), c: c.to_u32(), slot: f.slot })
+}
+
+/// One transaction samples all dabs in request order. Keep the first
+/// validation failure even when a later hit references a missing face.
+/// Negative weights distinguish untouched points from an explicit pin.
+/// 0 invalid, 1 complete, 2 missing, 3 barycentrics, 4 wide, 5 short,
+/// 6 locked strap, 7 overlapping selections.
+/// A private movement map is applied after all hits have succeeded.
+/// A painted result returns the number of changed points plus eight.
+priv fn stroke_samples(
+    points: [Position], faces: [Triangle], leaders: [u64], offsets: [u64], links: [u64],
+    dabs: [StrokeDab], path: StrokePath, mut movement: [u8], frozen: [u8], mut weights: [f64],
+) -> u64 {
+    let n = points.len()
+    let anchor = path.reach >= STROKE_HEM
+    let paired = path.reach == STROKE_PAIR
+    if offsets.len() == 0 {
+        // Validate every source corner, including faces outside the stroke.
+        // Never trust the caller's edge flag to bypass a required graph.
+        if stroke_needs_edges(path) || links.len() != 0 ||
+            n > 5_000_000 || faces.len() > 5_000_000 { return 0 }
+        for f in faces {
+            if f.a.to_u64() >= n || f.b.to_u64() >= n || f.c.to_u64() >= n { return 0 }
+        }
+    } else if !brush_graph(n, offsets, links) { return 0 }
+    if weights.len() != n || dabs.len() == 0 || dabs.len() > 1024 ||
+        path.reach > STROKE_PAIR || path.weld > 1 || !(path.radius > 0.0 && path.radius.is_finite()) ||
+        leaders.len() != (if path.weld == 1 { n } else { 0u64 }) ||
+        ((anchor || path.reach == STROKE_ISLAND) && dabs.len() != (if paired { 2u64 } else { 1 })) ||
+        (anchor && (path.weld != 0 || frozen.len() != n)) { return 0 }
+    for w in mut weights { w = -1.0 }
+    let queue = Vec.filled(if path.reach == STROKE_THROUGH { 0u64 } else { n }, 0u32)
+    let best = Vec.filled(if anchor || path.reach == STROKE_SURFACE { n } else { 0u64 }, std.f64.INFINITY)
+    for dab in dabs {
+        if dab.face >= faces.len() { return 2 }
+        let w = dab.bary
+        if !stroke_bary(w.x) || !stroke_bary(w.y) || !stroke_bary(w.z) ||
+            (w.x + w.y + w.z - 1.0).abs() > 1e-5 { return 3 }
+        let .Some(t) = load_triangle(points, faces, dab.face) else { return 0 }
+        let .Some(face) = stroke_face(faces[dab.face], leaders) else { return 0 }
+        let center = add3(add3(scale3(t[0], w.x), scale3(t[1], w.y)), scale3(t[2], w.z))
+        if path.reach == STROKE_ISLAND {
+            if !stroke_island(face.a.to_u64(), offsets, links, mut weights, mut queue) { return 0 }
+            continue
+        }
+        if !finite3(center) { return 0 }
+        if path.reach == STROKE_THROUGH {
+            stroke_through(points, leaders, center, path.radius, mut weights)
+            continue
+        }
+        let count = 0u64
+        if anchor {
+            let repin = path.gain > 0.0 && movement.len() != 0
+            let end = if repin { n } else { 0u64 }
+            if repin && movement.len() != n { return 0 }
+            let cord = if path.reach == STROKE_HEM { 0u32 } else { 1u32 }
+            let result = fabric_anchor(points, offsets, links, face, center.y, cord,
+                movement[..end], frozen[..end], mut best, mut queue)
+            if result == 0 { return 0 }
+            if result == 1 { return 4 }
+            if result == 2 { return 5 }
+            count = result - 3
+            if paired {
+                let movable = for id in queue[..count] {
+                    let i = id.to_u64()
+                    if best[i] > 0.0 && frozen[i] == 0 { break true }
+                } else { false }
+                if !movable { return 6 }
+            }
+        } else {
+            let result = brush_reach(points, offsets, links, face, center,
+                path.radius, mut best, mut queue)
+            if result == 0 { return 0 }
+            count = result - 1
+        }
+        for id in queue[..count] {
+            let i = id.to_u64()
+            if anchor && weights[i] >= 0.0 { return 7 }
+            weights[i] = weights[i].max(best[i])
+            best[i] = std.f64.INFINITY
+        }
+    }
+    if movement.len() == 0 { return 1 }
+    if path.weld != 0 { return 0 }
+    let painted = fabric_paint(weights, path.gain, if anchor { 1u32 } else { 0u32 }, frozen, mut movement)
+    if painted == 0 { 0u64 } else { painted + 7 }
+}
+
+// The dense falloff field already has one slot per source vertex. Read it
+// directly. Only offset and relaxation need normals, which can live in the
+// output buffer until each point is visited. Never read a moved neighbour.
+priv fn studio_sculpt(
+    points: [Position], faces: [Triangle], leaders: [u64], offsets: [u64], links: [u64],
+    path: StrokePath, mut frozen: [u8], weights: [f64], mut output: [Position],
+) -> bool {
+    let n = points.len()
+    if output.len() != n || (frozen.len() != 0 && frozen.len() != n) || faces.len() > 5_000_000 ||
+        !finite3(path.delta) || !path.gain.is_finite() { return false }
+    // A single frozen seam copy protects its entire group. This scratch
+    // table is borrowed only for this call and never replaces the document.
+    for i in 0..frozen.len() {
+        if frozen[i] != 0 { frozen[leaders[i]] = 1 }
+    }
+    let tool = path.command - 13
+    // A relaxation with no editable roots is a no-op. Avoid constructing
+    // and sorting the edge table, and preserve even signed zeros at a cut.
+    if tool == 3 {
+        let editable = for i in 0..n {
+            if leaders[i] == i && weights[i] >= 0.0 && (frozen.len() == 0 || frozen[i] == 0) {
+                break true
+            }
+        } else { false }
+        if !editable {
+            for i in 0..n { output[i] = points[i] }
+            return true
+        }
+    }
+    let amount = if tool == 0 { path.delta } else { point3(path.gain, 0.0, 0.0) }
+    if (tool == 1 || tool == 3) && vertex_normals(points, faces, leaders, false, mut output) != 1 { return false }
+    let limits = Vec.filled<f64>(if tool == 3 { n } else { 0 }, std.f64.INFINITY)
+    if tool == 3 && !brush_limits(points, faces, leaders, mut limits) { return false }
+    for i in 0..n {
+        let root = leaders[i]
+        if root != i {
+            output[i] = output[root]
+        } else if weights[i] < 0.0 || (frozen.len() != 0 && frozen[i] != 0) {
+            output[i] = points[i]
+        } else {
+            let sample = BrushSample { vertex: i.to_u32(), reflected: 0, falloff: weights[i] }
+            let .Some(p) = brush_point(points, output[i], offsets, links, limits,
+                sample, tool, amount) else { return false }
+            if !finite3(p) { return false }
+            output[i] = p
+        }
+    }
+    true
+}
+
+priv const STROKE_ACCEPT: u8 = 1
+priv const STROKE_EMPTY: u8 = 2
+priv const STROKE_STILL: u8 = 3
+priv const STROKE_BORDER: u8 = 4
+priv const STROKE_INVERTED: u8 = 5
+priv const STROKE_UNWEIGHTED: u8 = 6
+priv const STROKE_UNCHANGED: u8 = 7
+priv const STROKE_CLEARED: u8 = 8
+
+// The host lends initialized storage. Build welded groups from the same
+// immutable panel as the dab lookup. A compact graph already carries the
+// roots that were prepared before its link buffer was reduced.
+@export("ad_stroke_apply")
+pub fn studio_patch(
+    points: [Position], faces: [Triangle], mut leaders: [u64], hits: [StrokeHit],
+    mut offsets: [u64], mut links: [u64], mut path: StrokePath,
+    prior: [u8], mut movement: [u8], mut frozen: [u8], mut weights: [f64], mut output: [Position], mut note: [u8],
+) -> u64 {
+    path.verdict = 0
+    // A direct gesture retains just the graph for later pointer frames.
+    // Large panels use the same path to release duplicate edges early.
+    let n = points.len()
+    if path.command == 0 {
+        if n != 0 || hits.len() != 0 || prior.len() != 0 || movement.len() != 0 ||
+            frozen.len() != 0 || weights.len() != 0 || output.len() != 0 { return 0 }
+        // A diagnostic graph may omit invalid faces. It cannot inherit
+        // welded roots or provide an editable patch after an omission.
+        if path.edges > 1 || (path.edges == 1 && leaders.len() != 0) { return 0 }
+        let omitted = false
+        let rows = collect_edges(faces, leaders, mut offsets, mut links, path.edges == 1, mut omitted)
+        path.verdict = layer_flag(omitted)
+        return rows
+    }
+    if n > 5_000_000 || faces.len() > 5_000_000 || path.weld > 1 ||
+        leaders.len() != (if path.weld != 0 { n } else { 0u64 }) ||
+        path.command < 6 || path.command > 17 || path.edges > 2 || path.stale > 1 ||
+        (path.edges != 0) != stroke_needs_edges(path) { return 0 }
+    if path.command == 17 {
+        if movement.len() != n || path.stale != 0 { return 0 }
+        for i in 0..n { movement[i] = if i < prior.len() { prior[i] } else { 0u8 } }
+    }
+    let used = 0u64
+    if path.edges == 1 {
+        if offsets.len() != n + 1 || links.len() != 6 * faces.len() { return 0 }
+        // Reuse both empty tables before writing adjacency. Through strokes
+        // without a graph and large panels supply roots computed separately.
+        if path.weld != 0 &&
+            panel_seams(points, faces, mut offsets[..n], mut leaders, mut links) != 1 { return 0 }
+        let count = brush_edges(faces, leaders, mut offsets, mut links)
+        if count == 0 { return 0 }
+        used = count - 1
+    } else if path.edges == 2 {
+        // A large patch was compacted before the caller allocated its
+        // working set. Validate the borrowed rows before sampling.
+        if links.len() > 6 * faces.len() ||
+            !brush_graph(points.len(), offsets, links) { return 0 }
+        for i in 0..points.len() {
+            if offsets[i] > offsets[i + 1] { return 0 }
+        }
+        for v in links { if v >= points.len() { return 0 } }
+        for f in faces {
+            if f.a.to_u64() >= points.len() || f.b.to_u64() >= points.len() ||
+                f.c.to_u64() >= points.len() { return 0 }
+        }
+        used = links.len()
+    } else if offsets.len() != 0 || links.len() != 0 { return 0 }
+    let code = stroke_apply(points, faces, leaders, hits, offsets, links[..used], mut path,
+        mut movement, mut frozen, mut weights, mut output, mut note)
+    let message = match code {
+        2 => "The surface changed. Start a new stroke.",
+        3 => "Invalid surface point.",
+        4 => "This selection reaches a wide panel. Choose a lower point on the strap or use Loosen.",
+        5 => "Choose a point at least 12 mm above the free end.",
+        6 => "One strap is locked. Choose a different pair.",
+        7 => "The selections overlap. Choose separate straps.",
+        _ => return code,
+    }
+    if write_label(mut note, message) { code } else { 0 }
+}
+
+/// Resolve the whole stroke before the editor opens an undo transaction.
+/// Hit lookup always uses source IDs, even when the brush follows seams.
+/// The status has exactly the same ordering as stroke_samples.
+priv fn stroke_apply(
+    points: [Position], faces: [Triangle], leaders: [u64], hits: [StrokeHit],
+    offsets: [u64], links: [u64], mut path: StrokePath,
+    mut movement: [u8], mut frozen: [u8], mut weights: [f64], mut output: [Position], mut note: [u8],
+) -> u64 {
+    path.verdict = 0
+    let sculpt = path.command >= 13 && path.command <= 16
+    let weld = sculpt || path.command <= 8
+    if path.command < 6 || path.command > 17 || (path.weld == 1) != weld || path.weighted > 1 ||
+        hits.len() == 0 || hits.len() > 1024 || faces.len() > 5_000_000 ||
+        leaders.len() != (if weld { points.len() } else { 0u64 }) ||
+        (!sculpt && output.len() != 0) ||
+        movement.len() != (if path.command == 17 { points.len() } else { 0u64 }) { return 0 }
+    for i in 0..leaders.len() {
+        let root = leaders[i]
+        if root > i || leaders[root] != root { return 0 }
+    }
+    let dabs = stroke_dabs(faces, hits)
+    let status = stroke_samples(points, faces, leaders, offsets, links, dabs, path,
+        mut movement, frozen, mut weights)
+    if status != 1 && status < 8 { return status }
+    if sculpt {
+        if !studio_sculpt(points, faces, leaders, offsets, links, path,
+            mut frozen, weights, mut output) { return 0 }
+    } else if path.command == 7 || path.command == 8 {
+        for i in 0..leaders.len() { weights[i] = weights[leaders[i]] }
+    }
+    // A hit can land between all vertices. Preserve this distinction even
+    // when an unweighted panel also has no movement map to update.
+    let touched = status > 8 || for w in weights { if w >= 0.0 { break true } } else { false }
+    // A hit on frozen points is a valid paint request with no changes.
+    // Mask its targets only after reach and topology have been verified.
+    // Keep every donor in the graph even when its own weight cannot change.
+    if path.command >= 9 && path.command <= 12 && frozen.len() != 0 {
+        if frozen.len() != weights.len() { return 0 }
+        for i in 0..frozen.len() {
+            if frozen[i] > 1 { return 0 }
+            if frozen[i] == 1 { weights[i] = -1.0 }
+        }
+    }
+    if !touched {
+        path.verdict = STROKE_EMPTY
+    } else if sculpt {
+        path.verdict = shape_verdict(points, output, faces, path.command == 16, false)
+        if path.verdict == 0 { return 0 }
+    } else if path.command == 17 && path.weighted == 0 {
+        path.verdict = STROKE_UNWEIGHTED
+    } else if status == 8 {
+        path.verdict = STROKE_UNCHANGED
+    } else if status > 8 {
+        // A frozen point outside this dab may still retain movement.
+        path.verdict = for v in movement {
+            if v != 0 { break STROKE_ACCEPT }
+        } else { STROKE_CLEARED }
+    } else {
+        path.verdict = STROKE_ACCEPT
+    }
+    let message = match path.verdict {
+        STROKE_EMPTY => "No points in reach. Increase the brush radius or choose Connected part.",
+        STROKE_UNWEIGHTED => "Transfer weights before painting movement.",
+        STROKE_UNCHANGED => "No change to the movement map.",
+        _ => if sculpt { shape_note(path.verdict, path.weighted != 0, false) }
+            else if path.command == 17 && path.reach >= STROKE_HEM && status > 8 {
+                let count = status - 8
+                "Fabric movement updated on $count points."
+            } else { "" },
+    }
+    if write_label(mut note, message) { status } else { 0 }
+}
+
+priv fn stroke_winding(before: [Position], after: [Position], faces: [Triangle]) -> u32 {
+    if before.len() != after.len() { return 0 }
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= before.len() || b >= before.len() || c >= before.len() { return 0 }
+        let n = face_cross(before[a], before[b], before[c])
+        if dot3(n, n) > 1e-28 && dot3(n, face_cross(after[a], after[b], after[c])) <= 0.0 { return 2 }
+    }
+    1
+}
+
+// A change of shape is the same operation in Studio and the direct editor.
+// The inverse-skinned result must be checked even when it rounds back to the
+// source. In that case the displayed edit still needs a replay.
+priv fn shape_verdict(
+    before: [Position], after: [Position], faces: [Triangle], relax: bool, reference: bool,
+) -> u8 {
+    if !reference && before.eq(after) {
+        return if relax { STROKE_BORDER } else { STROKE_STILL }
+    }
+    match stroke_winding(before, after, faces) {
+        1 => STROKE_ACCEPT,
+        2 => STROKE_INVERTED,
+        _ => 0,
+    }
+}
+
+priv fn shape_note(verdict: u8, weighted: bool, reference: bool) -> str {
+    match verdict {
+        STROKE_STILL => "No displacement",
+        STROKE_BORDER => "No interior points moved. Brush farther from the edge or increase Strength.",
+        STROKE_INVERTED => if reference {
+            "Stroke would invert a triangle in Reference. Reduce the displacement."
+        } else { "Stroke would invert a triangle. Reduce the displacement." },
+        _ => if reference { "Updated the reference shape. Scan motion again." }
+            else if weighted { "Shape changed. Recheck weights and motion." }
+            else { "Shape updated." },
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct StrokeFinish {
+    pub hits: u64
+    pub tool: u8
+    pub animated: u8
+    pub paused: u8
+    pub profile: u8
+    pub matched: u8
+    pub frame: u8
+    pub weighted: u8
+    pub reference: u8
+}
+
+priv fn same_panel(a: [Triangle], b: [Triangle]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let f = a[i]
+        let g = b[i]
+        if f.a != g.a || f.b != g.b || f.c != g.c || f.slot != g.slot { return false }
+    }
+    true
+}
+
+priv fn release_note(code: u32, message: str, mut note: [u8]) -> u32 {
+    if write_label(mut note, message) { code } else { 0 }
+}
+
+/// Select one operation for the entire drag. Paint and protection use the
+/// selected vertices directly. An animated sculpture first needs a valid
+/// displayed pose, then an independently valid inverse-skinned shape.
+@export("ad_stroke_finish")
+pub fn stroke_finish(
+    q: StrokeFinish, before: [Position], after: [Position], faces: [Triangle],
+    draft: [Triangle], mut note: [u8],
+) -> u32 {
+    if q.tool > 7 || (q.animated | q.paused | q.profile | q.matched | q.frame | q.weighted | q.reference) > 1 {
+        return 0
+    }
+    if q.hits == 0 { return release_note(1, "No vertices in range. Increase the radius.", mut note) }
+    if q.tool == 7 { return release_note(3, "", mut note) }
+    if q.tool == 5 { return release_note(4, "", mut note) }
+    if q.tool == 6 { return release_note(5, "", mut note) }
+    let rest = q.reference != 0
+    let verdict = shape_verdict(before, after, faces, false, rest)
+    if verdict == 0 { return 0 }
+    let message = shape_note(verdict, q.weighted != 0, rest)
+    if verdict == STROKE_STILL { return release_note(1, message, mut note) }
+    if verdict == STROKE_INVERTED { return release_note(2, message, mut note) }
+    if q.animated == 0 || rest { return release_note(6, message, mut note) }
+    if q.profile == 0 { return release_note(2, "Missing body", mut note) }
+    if q.paused == 0 || q.matched == 0 || !same_panel(faces, draft) {
+        return release_note(2, "Changed body, topology or pose. Start a new stroke.", mut note)
+    }
+    if q.frame == 0 { return release_note(2, "Missing frame", mut note) }
+    release_note(7, "", mut note)
+}

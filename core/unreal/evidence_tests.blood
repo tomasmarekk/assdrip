@@ -1,0 +1,137 @@
+namespace ad_core
+
+test "result requires the full package, asset name and prefix for each kind" {
+    let data = "uestagedfixednot_runnot_run"
+    let fields = [0u32, 2, 8, 13, 20, 27]
+    assert job_result("/G/", "WI/G/WI_A.WI_A", [0, 2, 14], data, fields, [1], 0, 0, []) == 1
+    assert job_result("/X/", "WI/G/WI_A.WI_A", [0, 2, 14], data, fields, [1], 0, 0, []) == 4
+    assert job_result("/G/", "WI/G/WI_A.WI_a", [0, 2, 14], data, fields, [1], 0, 0, []) == 4
+    assert job_result("/G/", "WI/G/OA_A.OA_A", [0, 2, 14], data, fields, [1], 0, 0, []) == 4
+    assert job_result("/G/", "SK/G/SKM_A.SKM_A", [0, 2, 16], data, fields, [1], 0, 0, []) == 1
+    assert job_result("/G/", "SK/G/SK_A.SK_A", [0, 2, 14], data, fields, [1], 0, 0, []) == 4
+    assert job_result("/G/", "MAT/G/W.W", [0, 3, 9], data, fields, [1], 0, 0, []) == 1
+    assert job_result("/G/", "WI/G/WI_A.WI_A", [0, 2, 15], data, fields, [1], 0, 0, []) == 0
+    assert job_result("/G/", "WI/G/WI_A.WI_A", [0, 15, 14], data, fields, [1], 0, 0, []) == 0
+    assert job_result("/G/", "WI/G/WI_A.WI_A", [0, 14], data, fields, [1], 0, 0, []) == 0
+}
+
+test "result preserves first offending asset index including cross-kind duplicates" {
+    let data = "uestagedfixednot_runnot_run"
+    let fields = [0u32, 2, 8, 13, 20, 27]
+    let duplicate = "WI/G/WI_A.WI_AT/G/wi_a.wi_aOA/G/CA_A.CA_A"
+    assert job_result("/G/", duplicate, [0, 2, 14, 15, 27, 29, 41], data, fields, [1], 0, 0, []) == 5
+    let bad = "CA/G/CA_A.CA_AWI/G/CA_A.CA_A"
+    assert job_result("/G/", bad, [0, 2, 14, 16, 28], data, fields, [1], 0, 0, []) == 5
+}
+
+test "synthetic jobs cannot publish and must explicitly report their diagnostic" {
+    let absent = [0u32, 9, 15, 20, 27, 34]
+    assert job_result("/G/", [], [0], "syntheticstagedfixednot_runnot_run", absent, [1], 0, 0, []) == 2
+    assert job_result("/G/", [], [0], "syntheticfailedfixednot_runnot_run", absent, [1], 0, 0, []) == 2
+    let fields = [0u32, 9, 15, 20, 27, 34, 46, 51]
+    let valid = "syntheticfailedfixednot_runnot_runAD_SYNTHETICerror"
+    assert job_result("/G/", [], [0], valid, fields, [1], 0, 0, []) == 1
+    assert job_result("/G/", "WI/G/WI_A.WI_A", [0, 2, 14], valid, fields, [1], 0, 0, []) == 2
+    assert job_result("/G/", "WI/G/OA_A.OA_A", [0, 2, 14], valid, fields, [1], 0, 0, []) == 4
+    let unrelated = "syntheticfailedfixednot_runnot_runAD_SYNTHETICwarningAD_OTHERerror"
+    assert job_result("/G/", [], [0], unrelated,
+        [0, 9, 15, 20, 27, 34, 46, 53, 61, 66], [1], 0, 0, []) == 2
+}
+
+test "verification demands every applicable check and the exact parametric source count" {
+    let result = "ueverifiedparametricpasspass"
+    let fields = [0u32, 2, 10, 20, 24, 28]
+    assert job_result("/G/", [], [0], result, fields, [1], 0, 0, []) == 3
+    assert job_result("/G/", [], [0], "ueverifiedfixedpasspass", [0, 2, 10, 15, 19, 23], [1], 0, 0, []) == 1
+    let assets = "CA/G/CA_A.CA_A"
+    for mask in 0..16u32 {
+        let data = if (mask & 2) == 0 {
+            if (mask & 8) == 0 { "ueverifiedparametricfailfail" } else { "ueverifiedparametricfailpass" }
+        } else {
+            if (mask & 8) == 0 { "ueverifiedparametricpassfail" } else { result }
+        }
+        let valid = (mask & 3) != 1 && (mask & 12) != 4
+        let levels = if (mask & 4) == 0 { 1u64 } else { 2u64 }
+        assert job_result("/G/", assets, [0, 2, 14], data, fields, [levels], mask & 1, 0, []) ==
+            if valid { 1 } else { 3 }
+    }
+    let missing = "ueverifiedfixedpassnot_applicable"
+    let fixed = [0u32, 2, 10, 15, 19, 33]
+    assert job_result("/G/", [], [0], missing, fixed, [1, 1, 2], 0, 0, []) == 3
+    assert job_result("/G/", [], [0], missing, fixed, [1, 1, 1], 0, 0, []) == 1
+    assert job_result("/G/", [], [0], "uestagedparametricfailfail", [0, 2, 8, 18, 22, 26], [3], 1, 0, []) == 1
+}
+
+test "malformed report fields and claims cannot bypass verification" {
+    let data = "ueverifiedfixedpasspass"
+    let fields = [0u32, 2, 10, 15, 19, 23]
+    assert job_result("/G/", [], [], data, fields, [1], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], data, [], [1], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], data, [0, 2, 10, 5, 19, 23], [1], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], data, [0, 2, 10, 15, 19, 22], [1], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], data, fields, [1], 2, 0, []) == 0
+    assert job_result("/G/", [], [0], data, fields, [1u64; 9], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], "ueverifieDfixedpasspass", fields, [1], 0, 0, []) == 0
+    assert job_result("/G/", [], [0], "zzverifiedfixedpasspass", fields, [1], 0, 0, []) == 0
+}
+
+test "Studio admits only the staged WI for this exact package and source count" {
+    let data = "uestagedfixednot_runnot_run"
+    let fields = [0u32, 2, 8, 13, 20, 27]
+    let assets = "WI/G/WI_A.WI_AWI/G/WI_B.WI_B"
+    let table = [0u32, 2, 14, 16, 28]
+    assert job_result("/G/", assets, table, data, fields, [1], 0, 1, "/G/WI_B") == 259
+    assert job_result("/G/", assets, table, data, fields, [1], 0, 1, "/G/WI_A") == 259
+    assert job_result("/G/", assets, table, data, fields, [1], 0, 2, "/G/WI_A") == 1
+    assert job_result("/G/", assets, table, data, fields, [], 0, 0, "/G/WI_A") == 1
+    assert job_result("/G/", assets, table, data, fields, [1], 0, 1, "/G/WI_A.WI_A") == 1
+    assert job_result("/G/", assets, table, data, fields, [1], 0, 1, "/G/WI_a") == 1
+    assert job_result("/G/", "T/G/WI_A.WI_A", [0, 1, 13], data, fields, [1], 0, 1, "/G/WI_A") == 1
+    assert job_result("/G/", assets, table, "uefailedfixednot_runnot_run", fields, [1], 0, 1, "/G/WI_A") == 1
+    assert job_result("/G/", assets, table, "ueverifiedfixedpasspass", [0, 2, 10, 15, 19, 23], [1], 0, 1, "/G/WI_A") == 1
+    let bad = "WI/G/WI_A.WI_AWI/G/WI_B.WI_X"
+    assert job_result("/G/", bad, table, data, fields, [1], 0, 1, "/G/WI_A") == 5
+    let dup = "WI/G/WI_A.WI_AWI/G/WI_A.WI_A"
+    assert job_result("/G/", dup, table, data, fields, [1], 0, 1, "/G/WI_A") == 5
+}
+
+test "receipt decisions bind the exact project, build, slug and mask claims" {
+    let data = "uestagedfixednot_runnot_runVestB_0123456789abcdef"
+    let path = "/Game/AssDrip/Builds/Vest/B_0123456789abcdef/WI_Test"
+    let assets = "WI/Game/AssDrip/Builds/Vest/B_0123456789abcdef/WI_Test.WI_Test"
+    let fields = [0u32, 2, 8, 13, 20, 27, 31, 49]
+    let facts = [1u8; 11]
+    let offsets = [0u32, 2, assets.len().to_u32()]
+    assert review_result(facts, assets, offsets, data, fields, [1], 1, path) == 259
+    let stale = "uestagedfixednot_runnot_runvestB_0123456789abcdef"
+    assert review_result(facts, assets, offsets, stale, fields, [1], 1, path) == 4
+    let moved = "uestagedfixednot_runnot_runVestB_0123456789abcdee"
+    assert review_result(facts, assets, offsets, moved, fields, [1], 1, path) == 4
+    for i in 0..10u64 {
+        facts[i] = 0
+        assert review_result(facts, assets, offsets, stale, fields, [1], 1, path) == 260 + i.to_u32()
+        facts[i] = 1
+    }
+    assert review_result(facts[..10], assets, offsets, data, fields, [1], 1, path) == 0
+    facts[3] = 2
+    assert review_result(facts, assets, offsets, data, fields, [1], 1, path) == 0
+    facts[3] = 1
+    facts[10] = 2
+    assert review_result(facts, assets, offsets, data, fields, [1], 1, path) == 0
+    facts[10] = 0
+    for i in 5..8u64 {
+        let saved = fields[i]
+        fields[i] = u32.MAX
+        assert review_result(facts, assets, offsets, data, fields, [1], 1, path) == 0
+        fields[i] = saved
+    }
+}
+
+test "the longest allowed slug fits the complete Unreal build root" {
+    let data = "uestagedfixednot_runnot_runABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcdB_0123456789abcdef"
+    let fields = [0u32, 2, 8, 13, 20, 27, 67, 85]
+    let assets = "WI/Game/AssDrip/Builds/ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789abcd/B_0123456789abcdef/WI_A.WI_A"
+    assert review_result([1u8; 11], assets, [0,2,assets.len().to_u32()], data, fields, [1], 0, []) == 1
+    fields[5] -= 1
+    assert review_result([1u8; 11], [], [0], data, fields, [1], 0, []) == 0
+}

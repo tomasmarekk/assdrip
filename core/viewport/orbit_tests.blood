@@ -1,0 +1,76 @@
+namespace ad_core
+
+test "axis keys compose in display order and an active gizmo consumes the gesture" {
+    let v = OrbitInput { front: 1, side: 1, top: 1, flip: 1, toggle: 1, keyboard: 1 }
+    assert move_camera(mut v)
+    assert v.angles == [3.141592653589793f32, -1.5707963267948966f32] && v.ortho == 1
+    v.top = 0
+    v.gizmo = 1
+    v.middle = 1
+    v.primary = 1
+    v.delta = [1.0, 2.0]
+    v.over = 1
+    v.factor = 3.0
+    assert move_camera(mut v)
+    assert v.angles == [3.141592653589793f32, -1.5707963267948966f32] && v.ortho == 1
+    assert v.pan == [0.0f32, 0.0] && v.zoom == 1.0
+    v.gizmo = 0
+    v.keyboard = 0
+    assert move_camera(mut v) && v.ortho == 1 && v.pan == [1.0f32, 2.0] && v.zoom == 3.0
+}
+
+test "viewport orbit waits for a free pointer and preserves the sign of a flipped axis" {
+    let v = [OrbitInput { front: 1, flip: 1, keyboard: 1, primary: 1,
+        tools: OrbitTools { ready: 1, visible: 1, brush: 1 } }]
+    let out: [f32; 0] = []
+    assert orbit_update([], [], [], mut out, mut v) == 1
+    assert v[0].angles[1].to_bits() == 0x80000000u32
+    v[0].keyboard = 0
+    v[0].delta = [20.0, 400.0]
+    v[0].tools.posing = 1
+    v[0].tools.clip = 1
+    assert orbit_update([], [], [], mut out, mut v) == 1
+    assert v[0].angles[1].to_bits() == 0x80000000u32
+    v[0].tools.playing = 1
+    v[0].tools.placing = 1
+    assert orbit_update([], [], [], mut out, mut v) == 1 && v[0].angles[1] == 0.0
+    v[0].alt = 1
+    assert orbit_update([], [], [], mut out, mut v) == 1 && v[0].angles[1] == 1.57
+}
+
+test "rejected frame keeps the entire orbit and the preceding box" {
+    let v = [OrbitInput { toggle: 1, keyboard: 1, primary: 1, delta: [10.0, -3.0] }]
+    let box = [0.25f32; 4]
+    assert orbit_update([], [], [], mut box, mut v) == 0
+    assert v[0].ortho == 0 && v[0].angles == [0.0f32, 0.0] && box[0] == 0.25
+    assert orbit_update([point3(1.0, 2.0, 3.0)], [], [], mut box, mut v) == 1
+    assert v[0].ortho == 1 && box[0] == 1.0 && box[1] == 2.0 && box[2] == 3.0
+}
+
+test "orbit rejects invalid tool bytes, unrepresentable deltas and malformed command shapes atomically" {
+    let v = [OrbitInput { front: 1, toggle: 1, keyboard: 1, primary: 1, over: 1 }]
+    let out: [f32; 0] = []
+    v[0].tools.placing = 2
+    assert orbit_update([], [], [], mut out, mut v) == 0
+    v[0].tools.placing = 0
+    v[0].primary = 255
+    assert orbit_update([], [], [], mut out, mut v) == 0
+    v[0].primary = 1
+    v[0].delta[1] = std.f32.NAN
+    assert orbit_update([], [], [], mut out, mut v) == 0
+    v[0].delta[1] = 1.0
+    v[0].factor = std.f32.NAN
+    assert orbit_update([], [], [], mut out, mut v) == 0
+    v[0].factor = -1.0
+    assert orbit_update([], [], [], mut out, mut v) == 0
+    v[0].factor = 1.0
+    assert orbit_update([point3(0.0, 0.0, 0.0)], [], [], mut out, mut v) == 0
+    assert orbit_update([], [], [], mut out, mut v[..0]) == 0
+    let pair = [v[0]; 2]
+    assert orbit_update([], [], [], mut out, mut pair) == 0
+    assert v[0].ortho == 0 && v[0].angles == [0.0f32, 0.0] && v[0].zoom == 1.0
+    v[0].factor = std.f32.INFINITY
+    assert orbit_update([], [], [], mut out, mut v) == 1 && v[0].zoom == 25.0
+    v[0].factor = 0.0
+    assert orbit_update([], [], [], mut out, mut v) == 1 && v[0].zoom == 0.1
+}

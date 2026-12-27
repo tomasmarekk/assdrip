@@ -1,0 +1,266 @@
+namespace ad_core
+
+// The wardrobe and the editor still own their meshes. An ordered pass only
+// needs the eight small settings stored with each garment, from skin out.
+@repr(C) @derive(Copy)
+pub struct StackLayer {
+    pub enabled: u8
+    pub thickness: u8
+    pub push: u8
+    pub tuck: u8
+    pub strength: u8
+    pub collar: u8
+    pub outward: u8
+    pub inward: u8
+}
+
+priv fn reverse_pressure(tail: [StackLayer]) -> bool {
+    for l in tail {
+        if l.enabled != 0 && (l.tuck != 0 || l.collar != 0) { return true }
+    }
+    false
+}
+
+priv fn valid_layer(l: StackLayer) -> bool {
+    l.enabled <= 1 && l.push <= 1 && l.tuck <= 1 && l.collar <= 1 &&
+        l.thickness <= 12 && l.strength <= 100 && l.inward <= 100 && l.outward <= 100
+}
+
+// Source identity and locks belong to the editor. Stop reuse at the
+// first settings change, then inspect both tails for reverse pressure.
+priv fn stack_prefix(old: [StackLayer], layers: [StackLayer], same: u64) -> u64 {
+    let n = 0u64
+    while n < same && same_layer(old[n], layers[n]) { n += 1 }
+    if n == 0 || reverse_pressure(old[n..]) || reverse_pressure(layers[n..]) { return 0 }
+    n
+}
+
+/// Retain a contiguous prefix within 64 MiB. Only changed meshes need
+/// positions. Every lock entry costs an estimated 32 bytes. Check counts
+/// before multiplication so oversized inputs fail the budget safely.
+priv fn stack_cache(layers: [StackLayer], costs: [StackStep]) -> u64 {
+    if layers.len() != costs.len() { return 1 }
+    let budget = 64u64 * 1024 * 1024
+    for i in 0..layers.len() {
+        let c = costs[i]
+        if c.moved > budget / 24 || c.locked > (budget - c.moved * 24) / 32 {
+            return i * 2 + (if reverse_pressure(layers[i..]) { 1u64 } else { 0u64 })
+        }
+        budget -= c.moved * 24 + c.locked * 32
+    }
+    layers.len() * 2
+}
+
+@repr(C) @derive(Copy)
+pub struct StackStep {
+    pub power: f64 = 0.0
+    pub tuck: u8 = 0
+    pub stand: u8 = 0
+    pub band: u8 = 0
+    pub keep: u8 = 0
+    // One plus the nearest lower obstacle, zero at the end of the chain.
+    pub previous: u32 = 0
+    pub moved: u64 = 0
+    pub locked: u64 = 0
+    // A row of pair work shares the layer allocation with the plan. It
+    // remains valid until the caller requests the next row.
+    pub inner: u64 = 0
+    pub gap: f64 = 0.0
+    pub pull: f64 = 0.0
+    pub fold: f64 = -1.0
+}
+
+priv fn layer_flag(value: bool) -> u8 { if value { 1 } else { 0 } }
+
+/// Traverse the garments once from outside in. Only build an obstacle
+/// if a later uncached layer may actually push against it.
+priv fn stack_order(
+    layers: [StackLayer], old: [StackLayer], same: u64, neck: bool, mut steps: [StackStep],
+) -> u64 {
+    if layers.len() > 0xffffffff || layers.len() != steps.len() ||
+        same > layers.len() || same > old.len() { return 0 }
+    let prefix = stack_prefix(old, layers, same)
+    let active = 0u64
+    let pressure = false
+    for j in 0..layers.len() {
+        let i = layers.len() - 1 - j
+        let l = layers[i]
+        if !valid_layer(l) { return 0 }
+        let live = l.enabled == 1
+        let collar = live && neck && l.collar == 1
+        let fresh = live && i >= prefix
+        let power = if fresh { l.outward.to_f64() / 100.0 } else { 0.0f64 }
+        steps[i] = StackStep {
+            power,
+            tuck: layer_flag(fresh && i > 0 && l.tuck == 1),
+            stand: layer_flag(prefix == 0 && i > 0 && collar && l.push == 1),
+            band: layer_flag(collar),
+            keep: layer_flag(live && l.push == 1 && pressure),
+        }
+        pressure = pressure || power > 0.0
+        if live { active += 1 }
+    }
+    // Preparation can overwrite the pair fields, but never these links.
+    // Forward pressure then walks only active obstacles, not every piece.
+    let previous = 0u32
+    for i in 0..steps.len() {
+        steps[i].previous = previous
+        if steps[i].keep == 1 { previous = (i + 1).to_u32() }
+    }
+    // Zero rejects the request. Otherwise return twice the reusable
+    // length plus 1 for an idle stack or 2 for an active solver.
+    prefix * 2 + (if active < 2 || prefix == layers.len() { 1u64 } else { 2u64 })
+}
+
+// Tucks proceed inwards, then bands proceed outwards. A band has at
+// least 4 mm of room. Layer zero has no predecessor and ends the list.
+@repr(C) @derive(Copy)
+pub struct StackPass {
+    pub outer: u64 = 0
+    pub band: f64 = 0.0
+}
+
+priv fn stack_next(layers: [StackLayer], steps: [StackStep], previous: StackPass) -> StackPass {
+    if previous.band == 0.0 {
+        let i = previous.outer
+        while i > 1 {
+            i -= 1
+            if steps[i].tuck == 1 { return StackPass { outer: i } }
+        }
+    }
+    let start = if previous.band == 0.0 { 1u64 } else { previous.outer + 1 }
+    for i in start..steps.len() {
+        if steps[i].stand == 1 {
+            return StackPass { outer: i, band: 0.004 + layers[i].thickness.to_f64() * 0.001 }
+        }
+    }
+    StackPass {}
+}
+
+priv fn stack_gap(a: StackLayer, b: StackLayer) -> f64 {
+    (a.thickness.to_f64() + b.thickness.to_f64()) * 0.0005
+}
+
+// Only the selected inner meshes receive pressure. An empty row is still
+// a real pass: the outer surface has to be built and checked for errors.
+priv fn stack_prepare(layers: [StackLayer], mut steps: [StackStep], mut pass: StackPass) -> u64 {
+    if pass.outer == 0 || pass.outer >= layers.len() { return 0 }
+    let top = layers[pass.outer]
+    let tuck = pass.band == 0.0
+    if tuck {
+        if steps[pass.outer].tuck != 1 { return 0 }
+    } else if steps[pass.outer].stand != 1 || pass.band != 0.004 + top.thickness.to_f64() * 0.001 { return 0 }
+    let count = 0u64
+    for i in 0..pass.outer {
+        let base = layers[i]
+        if base.enabled != 1 { continue }
+        if tuck {
+            if base.inward == 0 { continue }
+        } else if base.collar != 0 || base.outward == 0 { continue }
+        steps[count].inner = i
+        steps[count].gap = stack_gap(base, top)
+        if tuck {
+            steps[count].pull = -base.inward.to_f64() * top.strength.to_f64() / 10000.0
+        }
+        count += 1
+    }
+    pass = stack_next(layers, steps, pass)
+    count + 1
+}
+
+// Forward rows stay indexed by obstacle. A folded collar between two
+// layers needs room for both faces. Track that fold while walking inwards.
+priv fn stack_pairs(layers: [StackLayer], outer: u64, mut steps: [StackStep]) -> u64 {
+    if outer >= layers.len() || steps.len() != layers.len() { return 0 }
+    let top = layers[outer]
+    let folded = false
+    let previous = steps[outer].previous.to_u64()
+    if previous > outer { return 0 }
+    while previous > 0 {
+        previous -= 1
+        let i = previous
+        let base = layers[i]
+        if base.enabled != 1 || base.push != 1 {
+            // Skip a whole inactive run. Dense rows stay contiguous.
+            previous = steps[i].previous.to_u64()
+            if previous > i { return 0 }
+            continue
+        }
+        let gap = stack_gap(base, top)
+        steps[i].gap = gap
+        steps[i].fold = if folded { gap + base.thickness.to_f64() * 0.001 } else { -1.0f64 }
+        if steps[outer].band == 0 && steps[i].band == 1 { folded = true }
+    }
+    outer + 1
+}
+
+// One immutable stack feeds the initial plan, preparation, indexed rows
+// and cache publication. No separate triangular table or work queue.
+@export("ad_stack_order")
+pub fn stack_plan(
+    phase: u8, layers: [StackLayer], old: [StackLayer], index: u64, neck: u8,
+    mut steps: [StackStep], mut pass: StackPass,
+) -> u64 {
+    if steps.len() != layers.len() || neck > 1 { return 0 }
+    if phase == 0 {
+        let code = stack_order(layers, old, index, neck == 1, mut steps)
+        pass = StackPass {}
+        if code != 0 && code & 1 == 0 {
+            pass = stack_next(layers, steps, StackPass { outer: layers.len() })
+        }
+        return code
+    }
+    if old.len() != 0 { return 0 }
+    if phase == 1 {
+        if pass.outer == 0 { return stack_pairs(layers, index, mut steps) }
+        if pass.outer != index { return 0 }
+        return stack_prepare(layers, mut steps, mut pass)
+    }
+    if phase != 2 || index != 0 { return 0 }
+    let code = stack_cache(layers, steps)
+    // An uncached fold or tuck exerts pressure on every lower layer. A
+    // retained prefix would be unusable even on the next identical input.
+    if code & 1 != 0 { return 1 }
+    1 + (code >> 1)
+}
+
+// The setup editor passes packed binary32 triples after a JSON header.
+// Conversion to the simulation's metres preserves both signed zeroes.
+@export("ad_stack_points")
+pub fn stack_points(data: [u8], mut points: [Position]) -> u32 {
+    if data.len() == 0 || data.len() > 24000000 || data.len() % 12 != 0 ||
+        points.len() != data.len() / 12 { return 0 }
+    for i in 0..points.len() {
+        let p = point3(scalar(data, i * 12).to_f64(), scalar(data, i * 12 + 4).to_f64(),
+            scalar(data, i * 12 + 8).to_f64())
+        if !finite3(p) || p.x.abs().max(p.y.abs()).max(p.z.abs()) > 1e6 { return 0 }
+        points[i] = p
+    }
+    1
+}
+
+/// Studio uses raw positions for a placement preview and count-prefixed
+/// offsets for a layer. Both payloads use little-endian binary32 triples.
+/// Only publish the private output after the whole mesh succeeds.
+@export("ad_preview_points")
+pub fn preview_points(kind: u8, original: [Position], solved: [Position], mut out: [u8]) -> u32 {
+    if kind > 1 || solved.len() > 0xffffffff { return 0 }
+    let start = if kind == 1 { 4u64 } else { 0u64 }
+    if out.len() != start + solved.len() * 12 { return 0 }
+    if kind == 1 {
+        if original.len() != solved.len() { return 0 }
+        std.bytes.store_u32_le_slice(mut out, 0, solved.len().to_u32())
+    } else if original.len() != 0 { return 0 }
+    for i in 0..solved.len() {
+        let d = if kind == 1 { sub3(solved[i], original[i]) } else { solved[i] }
+        let x = d.x.to_f32()
+        let y = d.y.to_f32()
+        let z = d.z.to_f32()
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() { return 0 }
+        let pos = start + 12 * i
+        put_float(mut out, pos, x)
+        put_float(mut out, pos + 4, y)
+        put_float(mut out, pos + 8, z)
+    }
+    1
+}

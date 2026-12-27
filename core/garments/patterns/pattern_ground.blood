@@ -1,0 +1,336 @@
+namespace ad_core
+
+// Only use a ground origin when horizontal centering and the original scale
+// agree. A raised hem may retain its distance from the exporter's ground.
+@export("ad_ground_frame")
+pub fn ground_frame(
+    lo: Position, hi: Position, points: [Position], short: u32,
+    mut axis: PatternBasis, mut level: f64,
+) -> u32 {
+    if !finite3(lo) || !finite3(hi) || short > 1 { return 0 }
+    let size = sub3(hi, lo)
+    let center = scale3(add3(lo, hi), 0.5)
+    let x = point3(1.0, 0.0, 0.0)
+    let y = point3(0.0, 1.0, 0.0)
+    let z = point3(0.0, 0.0, 1.0)
+    if short == 0 {
+        if size.y > 1e-8 && size.x / size.y >= 0.16 && size.x / size.y < 0.84 &&
+            size.z < size.y * 0.60 && center.x.abs() < size.x * 0.12 && center.z.abs() < size.y * 0.18 {
+            axis = PatternBasis { x, y: point3(0.0, -1.0, 0.0), z: point3(0.0, 0.0, -1.0) }
+            if hi.y.abs() < size.y * 0.075 { level = 0.0; return 1 }
+            if -hi.y / size.y >= 0.48 && -hi.y / size.y < 0.9 {
+                level = hi.y / lo.y
+                return 1
+            }
+        }
+        if size.x > 1e-8 && size.y / size.x >= 0.6 && size.y / size.x < 1.1 &&
+            size.z < size.x * 0.4 && center.y.abs() < size.y * 0.08 && center.z.abs() < size.x * 0.16 &&
+            lo.x / size.x >= 0.48 && lo.x / size.x < 0.9 {
+            axis = PatternBasis { x: y, y: scale3(x, -1.0), z }
+            level = lo.x / hi.x
+            return 1
+        }
+        return 2
+    }
+    if lo.y > 0.0 && size.y > size.x.max(size.z) {
+        axis = PatternBasis { x, y, z }
+    } else if hi.z < 0.0 && size.z > size.x.max(size.y) {
+        if size.y > size.x {
+            axis = PatternBasis { x: z, y: scale3(x, -1.0), z: scale3(y, -1.0) }
+        } else {
+            axis = PatternBasis { x, y: z, z: scale3(y, -1.0) }
+        }
+    } else { return 2 }
+    let d = pattern_rotate(axis, size)
+    let h = d.y.abs()
+    let mid = pattern_rotate(axis, center)
+    if h < 1e-8 || mid.y / h - 0.5 < 0.9 || mid.y / h - 0.5 >= 1.35 ||
+        d.x.abs() / h < 0.42 || d.x.abs() / h >= 0.82 || d.z.abs() / h < 0.24 ||
+        d.z.abs() / h >= 0.58 || mid.x.abs() > 0.05 * h || mid.z.abs() > 0.09 * h { return 2 }
+    let floor = mid.y - 0.5 * h
+    let rows = [empty_band(); 3]
+    let heights = [0.13f64, 0.56, 0.78]
+    for p in points {
+        let q = divide3(pattern_rotate(axis, p), h)
+        for i in 0..3u64 {
+            if (q.y - floor / h - heights[i]).abs() < 0.055 { include_point(mut rows[i], q) }
+        }
+    }
+    for row in rows {
+        if row.lo.x > -0.12 || row.lo.z > -0.05 || row.hi.x < 0.12 || row.hi.z < 0.05 { return 2 }
+    }
+    let width = rows[0].hi.x - rows[0].lo.x
+    if width < 1.22 * (rows[1].hi.x - rows[1].lo.x) ||
+        width < 1.13 * (rows[2].hi.x - rows[2].lo.x) { return 2 }
+    level = floor + h
+    1
+}
+
+/// Keep one scale from neckline to flounce. The source top is relative
+/// to the original ground, even when the mesh starts high above it.
+@export("ad_ground_project")
+pub fn ground_project(
+    axis: PatternBasis, top: f64, floor: f64, head: f64, points: [Position], mut output: [Position],
+) -> u32 {
+    if output.len() != points.len() || !top.is_finite() || top <= 0.0 { return 0 }
+    let height = head - floor
+    let scale = 0.855 * height / top
+    if !scale.is_finite() || height <= 0.0 { return 0 }
+    let offset = point3(0.0, floor, 0.009 * height)
+    for i in 0..points.len() {
+        let p = add3(offset, scale3(pattern_rotate(axis, points[i]), scale))
+        if !finite3(p) { return 0 }
+        output[i] = p
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct GroundHand {
+    pub center: Position
+    pub direction: Position
+}
+
+@repr(C)
+pub struct GroundScan {
+    pub left: GroundHand
+    pub right: GroundHand
+    pub ankles: f64
+    pub crown: u32
+    pub brim: u32
+    pub paired: u32
+    pub gloves: u32
+    pub boots: u32
+    pub detached: u32
+}
+
+priv fn ground_hand(points: [Position], side: f64, band: PatternBand) -> Option<GroundHand> {
+    let .Some(c) = band_center(band) else { return .None }
+    let size = sub3(band.hi, band.lo)
+    if band.lo.y < -0.49 || band.hi.y > -0.18 || size.x < 0.08 || size.x >= 0.17 ||
+        size.z < 0.045 || size.z >= 0.145 || c.x.abs() < 0.24 || c.x.abs() >= 0.42 ||
+        size.y < 0.07 || size.y >= 0.18 { return .None }
+    let wrists = empty_band()
+    let tips = empty_band()
+    for p in points {
+        if p.x * side <= 0.22 { continue }
+        if (p.x - c.x) * side < -0.032 { include_point(mut wrists, p) }
+        if (p.x - c.x) * side > 0.036 { include_point(mut tips, p) }
+    }
+    let .Some(wrist) = band_center(wrists) else { return .None }
+    let .Some(tip) = band_center(tips) else { return .None }
+    let .Some(direction) = unit3(sub3(tip, wrist)) else { return .None }
+    .Some(GroundHand { center: c, direction })
+}
+
+// One shared scan for head and foot coverage, isolated gloves, and actual
+// ankle height. A crossing component prevents a false gap between bands.
+priv fn ground_scan(points: [Position], ids: [u64], ends: [u64], mut scan: GroundScan) -> u32 {
+    let cap = empty_band()
+    let neck = empty_band()
+    let torso = empty_band()
+    let foot = empty_band()
+    let ankle = empty_band()
+    let boots = [empty_band(); 2]
+    let hands = [empty_band(); 2]
+    let short = false
+    let apex = false
+    let gap = true
+    let paired = true
+    let gloves = true
+    let low = false
+    for p in points {
+        if !finite3(p) { return 0 }
+        let x = p.x.abs()
+        let side = if p.x > 0.0 { 1u64 } else { 0 }
+        if p.y > -0.08 { include_point(mut cap, p) }
+        if p.y >= -0.14 && p.y < -0.09 { include_point(mut neck, p) }
+        if p.y >= -0.28 && p.y < -0.09 { include_point(mut torso, p) }
+        if p.y >= -0.14 && p.y < -0.10 { short = true }
+        if p.y > -0.045 && x < 0.014 { apex = true }
+        if p.y < -0.95 { include_point(mut foot, p) }
+        if p.y < -0.845 && p.y > -0.905 { include_point(mut ankle, p) }
+        if p.y < -0.9 { low = true }
+        if p.y >= -0.86 && p.y < -0.81 { gap = false }
+        if p.y < -0.86 {
+            if x < 0.021 || x > 0.18 { paired = false }
+            include_point(mut boots[side], p)
+        }
+        if x >= 0.18 && x < 0.22 { gloves = false }
+        if x > 0.22 { include_point(mut hands[side], p) }
+    }
+    let width = cap.hi.x - cap.lo.x
+    let crown = width >= 0.07 && width < 0.20 && torso.hi.x - torso.lo.x > 0.30 &&
+        cap.lo.x > -0.15 && cap.hi.x < 0.15 && neck.hi.x - neck.lo.x < 0.24 && apex
+    for boot in boots {
+        let d = sub3(boot.hi, boot.lo)
+        if !(boot.lo.y < -0.97 && d.z >= 0.1 && d.z < 0.24 && d.x >= 0.035 && d.x < 0.13) {
+            paired = false
+        }
+    }
+    let depth = foot.hi.z - foot.lo.z
+    let solid = depth > 0.115 && depth > (ankle.hi.z - ankle.lo.z) * 1.48 &&
+        ankle.lo.x < -0.01 && ankle.hi.x > 0.01
+    let cut = if short { -0.094f64 } else { -0.10 }
+    let hat = empty_band()
+    let collar = empty_band()
+    let brim = true
+    for p in points {
+        if short && p.y >= -0.119 && p.y < cut { brim = false }
+        if p.y >= cut { include_point(mut hat, p) }
+        if short {
+            if p.y >= -0.23 && p.y < -0.13 && p.x.abs() < 0.08 { include_point(mut collar, p) }
+        } else if p.y >= -0.18 && p.y < -0.14 { include_point(mut collar, p) }
+    }
+    let size = sub3(hat.hi, hat.lo)
+    brim = brim && size.x >= 0.20 && size.x < 0.42 && size.z >= 0.2 && size.z < 0.45 &&
+        (hat.lo.x + hat.hi.x).abs() < 0.075 && size.y > 0.042 &&
+        collar.hi.x - collar.lo.x < 0.24 && collar.lo.x < -0.02 && collar.hi.x > 0.02
+    let cuffs = [0.0f64, 0.0]
+    let ankles = pattern_norm(sub3(foot.hi, foot.lo)) <= 0.025 && foot.lo.x.abs().max(foot.hi.x.abs()) <= 0.02
+    let from = 0u64
+    for end in ends {
+        if end < from || end > ids.len() { return 0 }
+        let group = ids[from..end]
+        from = end
+        if group.len() == 0 { ankles = false; gloves = false; continue }
+        let .Some(row) = pattern_bounds(points, group) else { return 0 }
+        let a = row.lo
+        let b = row.hi
+        if a.y < cut && b.y >= cut { brim = false }
+        if (a.x < -0.21 && b.x > -0.21) || (a.x < 0.21 && b.x > 0.21) { gloves = false }
+        if a.y < -0.95 && b.y >= -0.95 { ankles = false }
+        if !ankles || a.y < -0.95 || a.y >= -0.8 || b.y < -0.4 { continue }
+        let base = empty_band()
+        for i in group {
+            if points[i].y < -0.8 { include_point(mut base, points[i]) }
+        }
+        let d = sub3(base.hi, base.lo)
+        if base.lo.x * base.hi.x > 0.0 && d.x >= 0.035 && d.x < 0.2 && d.z >= 0.035 && d.z < 0.2 {
+            let at = if base.lo.x > 0.0 { 1u64 } else { 0 }
+            cuffs[at] = cuffs[at].max(-a.y)
+        }
+    }
+    if from != ids.len() { return 0 }
+    scan.ankles = if ankles && cuffs[0] > 0.0 && (cuffs[0] - cuffs[1]).abs() < 0.025 {
+        cuffs[0].max(cuffs[1])
+    } else { 0.0 }
+    scan.crown = if crown { 1 } else { 0 }
+    scan.brim = if brim { 1 } else { 0 }
+    scan.paired = if paired { 1 } else { 0 }
+    scan.boots = if solid { 1 } else { 0 }
+    scan.detached = if low && gap { 1 } else { 0 }
+    scan.gloves = 0
+    if gloves {
+        let .Some(a) = ground_hand(points, -1.0, hands[0]) else { return 1 }
+        let .Some(b) = ground_hand(points, 1.0, hands[1]) else { return 1 }
+        scan.left = a
+        scan.right = b
+        scan.gloves = 1
+    }
+    1
+}
+
+@export("ad_ground_panels")
+pub fn ground_panels(
+    points: [Position], ids: [u64], ends: [u64], narrow: u32, mut fixed: [u8],
+) -> u32 {
+    if fixed.len() != points.len() || narrow > 1 { return 0 }
+    let flared = false
+    for i in 0..points.len() {
+        fixed[i] = 0
+        if narrow == 0 && points[i].y < -0.65 && points[i].x.abs() > 0.25 { flared = true }
+    }
+    let reach = if narrow != 0 { 0.242f64 } else { 0.175 }
+    let low = if narrow != 0 { -0.75f64 } else { -0.5 }
+    let xmin = if narrow != 0 { 0.182f64 } else { 0.126 }
+    let length = if narrow != 0 { 0.35f64 } else { 0.20 }
+    let left = false
+    let right = false
+    let from = 0u64
+    for end in ends {
+        if end < from || end > ids.len() { return 0 }
+        let group = ids[from..end]
+        from = end
+        if group.len() == 0 { continue }
+        let .Some(row) = pattern_bounds(points, group) else { return 0 }
+        let a = row.lo
+        let b = row.hi
+        let mid = (a.x + b.x) * 0.5
+        let size = sub3(b, a)
+        if size.y > length && a.y > low && b.y > -0.22 && mid.abs() > xmin && size.x < 0.20 &&
+            a.x.abs().max(b.x.abs()) > reach {
+            if mid > 0.0 { right = true } else { left = true }
+        }
+        let protect = if flared {
+            a.y < -0.39 || mid.abs() < 0.102 || size.x > 0.15 || size.z > 0.17
+        } else { a.y < low || mid.abs() < xmin || size.x > 0.20 }
+        if protect { for i in group { fixed[i] = 1 } }
+    }
+    if from != ids.len() { return 0 }
+    if left && right { 1 } else { 2 }
+}
+
+// Recompute exact seams for this pose. Neither the cached topology nor
+// the borrowed body index is changed by a translation of the trim.
+@export("ad_ground_trim")
+pub fn trim_islands(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    height: f64, base: f64, ids: [u64], ends: [u64], mut points: [Position], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    let merged: Vec<u64> = Vec.with_capacity(0)
+    let groups: Vec<u64> = Vec.with_capacity(0)
+    let status = stitch_charts(points, ids, ends, mut merged, mut groups, stop)
+    if status < 2 { return if status == 1 { 2u32 } else { 0u32 } }
+    let next = 0u64
+    let count = if status == 2 { ends.len() } else { groups.len() }
+    while next < count {
+        if stopped(stop) { return 2 }
+        let previous = next
+        let accepted = if status == 2 {
+            ground_trim(skin, faces, flags, order, nodes, height, base, ids, ends, mut points, mut next)
+        } else {
+            ground_trim(skin, faces, flags, order, nodes, height, base, merged, groups, mut points, mut next)
+        }
+        if accepted != 1 || next <= previous || next > count { return 0 }
+    }
+    1
+}
+
+// Translate a whole rigid trim island, including coincident UV charts.
+// A broad panel, garment edge or ambiguous contact remains untouched.
+priv fn ground_trim(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    height: f64, base: f64, ids: [u64], ends: [u64], mut points: [Position], mut next: u64,
+) -> u32 {
+    if !(height > 0.0 && height.is_finite() && base.is_finite()) || next > ends.len() ||
+        (if ends.len() > 0 { ends[ends.len() - 1] } else { 0u64 }) != ids.len() { return 0 }
+    let from = if next == 0 { 0u64 } else { ends[next - 1] }
+    let limit = std.num.min(next + 1024, ends.len())
+    for end in ends[next..limit] {
+        if end < from || end > ids.len() { return 0 }
+        let group = ids[from..end]
+        from = end
+        if group.len() == 0 { continue }
+        let .Some(row) = pattern_bounds(points, group) else { return 0 }
+        let m = scale3(add3(row.lo, row.hi), 0.5)
+        let t = (m.y - base) / height
+        if pattern_norm(sub3(row.hi, row.lo)) > height * 0.034 ||
+            t < 0.52 || t >= 0.77 || m.x.abs() > 0.048 * height { continue }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, m) else { return 0 }
+        let .Some(gap) = opening_gap(hit, m) else { continue }
+        if gap >= -0.004 { continue }
+        let delta = sub3(hit.point, m)
+        let .Some(dir) = unit3(delta) else { continue }
+        let extent = 0.0f64
+        for i in group { extent = extent.max(dot3(sub3(m, points[i]), dir)) }
+        let shift = add3(delta, scale3(dir, extent + 0.006))
+        if pattern_norm(shift) > 0.076 * height { continue }
+        for i in group {
+            points[i] = add3(points[i], shift)
+            if !finite3(points[i]) { return 0 }
+        }
+    }
+    next = limit
+    1
+}

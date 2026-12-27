@@ -1,0 +1,72 @@
+namespace ad_core
+
+// A refit borrows one immutable pair of bodies for the whole transaction.
+// The first transferable layer establishes surface compatibility. A draft
+// or unfinished edit never makes the solver walk either body's faces.
+@repr(C) @derive(Copy)
+pub struct RefitLayer {
+    pub revision: u64
+    pub pending: u8
+    pub surface: u8 = 0
+    pub skeleton: u8
+    pub bones: u32
+}
+
+/// Change the body of an existing wardrobe in layer order. A draft can
+/// move to an unrelated body, but its old solution, mask and weights
+/// cannot. Keep the two shape tests together so a flared source alone
+/// can never select dress transport for a straight fitted silhouette.
+/// 1 resets a draft, 2 transfers by surface, 3 transfers by envelope.
+/// Errors leave the candidate revision untouched.
+priv fn wardrobe_refit(
+    mut layer: RefitLayer, source: [Position], fitted: [Position],
+) -> u32 {
+    if (layer.pending | layer.surface | layer.skeleton) > 1 { return 0 }
+    if layer.pending != 0 { return 4 }
+    if layer.bones != 0 && (layer.surface == 0 || layer.skeleton == 0) { return 5 }
+    if layer.revision == std.u64.MAX { return 6 }
+    layer.revision += 1
+    if layer.bones == 0 { return 1 }
+    if flared_layer(source) && flared_layer(fitted) { 3 } else { 2 }
+}
+
+/// Without a garment the same correspondence test answers the geometry
+/// and library queries. Otherwise process one garment at a time: its
+/// resize can still fail before the next layer is admitted.
+@export("ad_wardrobe_refit")
+pub fn refit_surface(
+    vertices: u64, slots: u32, sets: u32, faces: [Triangle], corners: [SizeCorner],
+    other_vertices: u64, other_slots: u32, other_sets: u32, other_faces: [Triangle], other: [SizeCorner],
+    mut layers: [RefitLayer], source: [Position], fitted: [Position],
+) -> u32 {
+    if layers.len() > 1 || (layers.len() == 0 && (source.len() != 0 || fitted.len() != 0)) { return 0 }
+    if layers.len() == 0 ||
+        (layers[0].pending == 0 && layers[0].bones != 0 && layers[0].surface == 0) {
+        let same = size_surface(vertices, slots, sets, faces, corners,
+            other_vertices, other_slots, other_sets, other_faces, other)
+        if layers.len() == 0 { return same }
+        layers[0].surface = same.to_u8()
+    }
+    wardrobe_refit(mut layers[0], source, fitted)
+}
+
+/// The first collision requests a local shoulder projection. A rejected
+/// projection never replaces the affine candidate. Measure up to three
+/// successive 1% expansions of that candidate around the target body.
+/// On input 0 is the initial fit, 1 the projection and 2..4 the expansions.
+/// On output 1..4 request that trial, 5 accepts and 6 rejects the last one.
+priv fn dress_retry(
+    trial: u32, crossings: u64, center: DressAxis, mut affine: [Position],
+) -> u32 {
+    if trial > 4 { return 0 }
+    if crossings == 0 { return 5 }
+    if trial == 0 { return 1 }
+    if trial == 4 { return 6 }
+    if !center.x.is_finite() || !center.z.is_finite() { return 0 }
+    for p in mut affine {
+        p.x += (p.x - center.x) * 0.01
+        p.z += (p.z - center.z) * 0.01
+        if !finite3(p) { return 0 }
+    }
+    trial + 1
+}

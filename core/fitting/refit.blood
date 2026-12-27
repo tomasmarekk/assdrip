@@ -1,0 +1,104 @@
+namespace ad_core
+
+@repr(C)
+@derive(Copy)
+pub struct Bounds {
+    pub low: Position
+    pub high: Position
+}
+
+// Nodes are in preorder. No non-root child can have index zero, so two
+// zeros denote a leaf. Ranges refer to the unchanged face permutation.
+@repr(C)
+pub struct BvhNode {
+    pub low: Position
+    pub high: Position
+    pub left: u64
+    pub right: u64
+    pub start: u64
+    pub end: u64
+}
+
+/// Stage an entire pose without touching the accepted hierarchy. The empty
+/// tree with no scratch requests just the first collapse for a filtered mesh.
+/// 0 = malformed, 1 = complete, 2 = collapsed (source face in high word),
+/// 3 = cancelled. Scratch is disposable after any failure.
+@export("ad_refit_surface")
+pub fn refit_hierarchy(
+    points: [Position], faces: [Triangle], nodes: [BvhNode], order: [u64],
+    mut boxes: [Bounds], mut output: [Bounds], stop: StopToken,
+) -> u64 needs { Cancellation } {
+    stage_pose(points, faces, nodes, order, mut boxes, mut output) { _ => stopped(stop) }
+}
+
+priv fn stage_pose(
+    points: [Position], faces: [Triangle], nodes: [BvhNode], order: [u64],
+    mut boxes: [Bounds], mut output: [Bounds], cancelled: u64 -> bool,
+) -> u64 {
+    let diagnose = nodes.len() == 0 && order.len() == 0 && boxes.len() == 0 && output.len() == 0
+    if faces.len() > 0xffffffff || (!diagnose && faces.len() != boxes.len()) { return 0 }
+    for p in points {
+        if !finite3(p) { return 0 }
+    }
+    if cancelled(0) { return 3 }
+    for i in 0..faces.len() {
+        if i != 0 && i % 1024 == 0 && cancelled(i) { return 3 }
+        let a = faces[i].a.to_u64()
+        let b = faces[i].b.to_u64()
+        let c = faces[i].c.to_u64()
+        if a >= points.len() || b >= points.len() || c >= points.len() { return 0 }
+        let x = points[a]
+        let y = points[b]
+        let z = points[c]
+        let n = face_cross(x, y, z)
+        if dot3(n, n) < 1e-28 { return (i << 32) | 2 }
+        if !diagnose {
+            boxes[i] = Bounds { low: low3(low3(x, y), z), high: high3(high3(x, y), z) }
+        }
+    }
+    if diagnose { return 1 }
+    if cancelled(faces.len()) { return 3 }
+    let status = refit_nodes(nodes, order, boxes, mut output)
+    if status == 1 && cancelled(faces.len() + nodes.len()) { return 3 }
+    status.to_u64()
+}
+
+priv fn enclose(a: Bounds, b: Bounds) -> Bounds {
+    Bounds { low: low3(a.low, b.low), high: high3(a.high, b.high) }
+}
+
+/// Stage all node boxes separately so an invalid order or runtime failure
+/// cannot modify the previous accepted pose. Children precede their parents
+/// in this reverse pass.
+priv fn refit_nodes(nodes: [BvhNode], order: [u64], faces: [Bounds], mut output: [Bounds]) -> u32 {
+    if nodes.len() == 0 || nodes.len() != output.len() ||
+        nodes[0].start != 0 || nodes[0].end != order.len() {
+        return 0
+    }
+    let i = nodes.len()
+    while i > 0 {
+        i -= 1
+        let start = nodes[i].start
+        let end = nodes[i].end
+        let l = nodes[i].left
+        let r = nodes[i].right
+        if start >= end || end > order.len() { return 0 }
+        if l == 0 && r == 0 {
+            if end - start > 8 || order[start] >= faces.len() { return 0 }
+            let bounds = faces[order[start]]
+            for j in start + 1..end {
+                let id = order[j]
+                if id >= faces.len() { return 0 }
+                bounds = enclose(bounds, faces[id])
+            }
+            output[i] = bounds
+        } else {
+            if l <= i || r <= l || r >= nodes.len() ||
+                nodes[l].start != start || nodes[l].end != nodes[r].start || nodes[r].end != end {
+                return 0
+            }
+            output[i] = enclose(output[l], output[r])
+        }
+    }
+    1
+}

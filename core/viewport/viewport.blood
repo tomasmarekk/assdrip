@@ -1,0 +1,395 @@
+namespace ad_core
+
+/// Fit both displayed meshes or the corners of a selected part. Keep
+/// the camera calculation in metres until the last conversion to DX12.
+priv fn view_frame(
+    points: [Position], extra: [Position], selection: [Triangle], mut frame: [f32],
+) -> u32 {
+    if frame.len() != 4 || (points.len() == 0 && extra.len() == 0) { return 0 }
+    let high = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let box = Bounds { low: high, high: scale3(high, -1.0) }
+    if selection.len() == 0 {
+        if extend_bounds(points, mut box) != 1 || extend_bounds(extra, mut box) != 1 { return 0 }
+    } else {
+        if extra.len() != 0 { return 0 }
+        for i in 0..selection.len() {
+            let .Some(tri) = load_triangle(points, selection, i) else { return 0 }
+            for p in tri {
+                if !finite3(p) { return 0 }
+                box.low = low3(box.low, p)
+                box.high = high3(box.high, p)
+            }
+        }
+    }
+    let mid = scale3(add3(box.low, box.high), 0.5)
+    let d = sub3(box.high, box.low)
+    let span = d.x.max(d.y).max(d.z).max(0.001)
+    let values = [mid.x.to_f32(), mid.y.to_f32(), mid.z.to_f32(), span.to_f32()]
+    for v in values { if !v.is_finite() { return 0 } }
+    for i in 0..4u64 { frame[i] = values[i] }
+    1
+}
+
+// The DX12 preview expands the first UV set per corner while painting and
+// transfer provenance are indexed by the original topological point.
+@repr(C) @derive(Copy)
+pub struct ViewStyle {
+    pub first: u64 = 0
+    pub end: u64 = 0
+    pub body_tint: [f32; 3] = [0.0, 0.0, 0.0]
+    pub cloth_tint: [f32; 3] = [0.0, 0.0, 0.0]
+    pub body_anchor: u8 = 0
+    pub cloth_anchor: u8 = 0
+    pub visible: u8 = 0
+    pub masked: u8 = 0
+    pub edited: u8 = 0
+    pub isolated: u8 = 0
+}
+
+@derive(Copy)
+priv struct ViewLayer {
+    pub kind: u32
+    pub tint: [f32; 3]
+    pub first: u64
+    pub end: u64
+    pub visible: u8 = 0
+    pub edited: u8 = 0
+    pub isolated: u8 = 0
+    pub anchor: u8 = 0
+    pub mask: u8 = 0
+    pub brush: u8 = 0
+    pub paint: u8 = 0
+    pub transfer: u8 = 0
+    pub bone: u32 = 0
+    pub bones: u32 = 0
+}
+
+@repr(C) @derive(Copy)
+pub struct ViewMaterial {
+    pub color: [f32; 3]
+    pub roughness: f32
+    pub metallic: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct ViewAttribute {
+    pub weight: f32
+    pub frozen: f32
+    pub stroke: f32
+}
+
+@repr(C) @derive(Copy)
+pub struct ViewBatch {
+    pub cursor: u32
+    pub end: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct ViewVertex {
+    pub values: [f32; 13]
+}
+
+priv const VIEW_BODY: u32 = 0
+priv const VIEW_PLAIN: u32 = 1
+priv const VIEW_MATERIAL: u32 = 2
+
+// Slot zero is the untextured garment. Opaque material slots precede
+// the body, which can require a second, depth-only pass when translucent.
+@inline(always)
+priv fn view_slot(kind: u32, slot: u32, total: u64) -> u64 {
+    if kind == VIEW_BODY { return total - 1 }
+    if kind == VIEW_PLAIN { return 0 }
+    let index = slot.to_u64() + 1
+    if index < total - 1 { index } else { total }
+}
+
+priv fn view_valid(layer: ViewLayer, n: u64, mask: [u8], slots: u64) -> bool {
+    layer.kind <= VIEW_MATERIAL && slots >= 2 && layer.first <= layer.end && layer.end <= n &&
+        (mask.len() == 0 || (layer.kind == VIEW_BODY && mask.len() <= n)) &&
+        (layer.kind != VIEW_BODY || (layer.first == 0 && layer.end == n))
+}
+
+priv fn view_count(layer: ViewLayer, faces: [Triangle], mask: [u8], mut batches: [ViewBatch]) -> u32 {
+    if !view_valid(layer, faces.len(), mask, batches.len()) { return 0 }
+    for i in layer.first..layer.end {
+        if i < mask.len() && mask[i] != 0 { continue }
+        let slot = view_slot(layer.kind, faces[i].slot, batches.len())
+        if slot >= batches.len() || batches[slot].end > 4294967292 { return 0 }
+        batches[slot].end += 3
+    }
+    1
+}
+
+priv fn view_hidden(layer: ViewLayer, n: u64, mask: [u8]) -> u64 {
+    if layer.mask == 1 { std.num.min(mask.len(), n) } else { 0u64 }
+}
+
+// Both surfaces are planned before the host reserves a vertex buffer.
+// A missing surface has no triangles. Anchor selection overrides the scene
+// toggles (1 hidden, 2 shown) and suppresses the mask for the whole pair.
+priv fn view_layers(
+    mut body: ViewLayer, mut cloth: ViewLayer, tools: OrbitTools, skin: u64, panels: u64,
+) -> u32 {
+    if !valid_tools(tools) ||
+        (body.visible | body.edited | cloth.visible | cloth.edited | cloth.isolated) > 1 ||
+        body.anchor > 2 || cloth.anchor > 2 || ((body.anchor == 0) != (cloth.anchor == 0)) { return 0 }
+
+    body.kind = VIEW_BODY
+    body.first = 0
+    body.end = skin
+    body.brush = 0
+    body.mask = if body.anchor == 0 { body.edited & tools.visible } else { 0u8 }
+    if body.anchor != 0 { body.visible = body.anchor - 1 }
+
+    cloth.kind = if cloth.edited == 1 { VIEW_MATERIAL } else { VIEW_PLAIN }
+    cloth.mask = 0
+    cloth.brush = 0
+    if cloth.isolated == 0 {
+        cloth.first = 0
+        cloth.end = panels
+    }
+    // A selected range is irrelevant when the mesh is absent or hidden.
+    cloth.visible &= if cloth.anchor == 0 { tools.visible } else { cloth.anchor - 1 }
+    if cloth.visible == 1 && cloth.edited == 1 && tools.matching == 0 &&
+        (tools.clip == 0 || tools.posing == 1) {
+        cloth.brush = tools.brush & tools.ready
+    }
+    1
+}
+
+priv fn view_prepare(
+    mut body: ViewLayer, mut cloth: ViewLayer, tools: OrbitTools,
+    skin: [Triangle], panels: [Triangle], mask: [u8], mut batches: [ViewBatch],
+) -> u32 {
+    if batches.len() < 2 || view_layers(mut body, mut cloth, tools, skin.len(), panels.len()) != 1 { return 0 }
+    if body.visible == 1 {
+        let hidden = view_hidden(body, skin.len(), mask)
+        if view_count(body, skin, mask[..hidden], mut batches) != 1 { return 0 }
+    }
+    if cloth.visible == 1 && view_count(cloth, panels, [], mut batches) != 1 { return 0 }
+    let end = 0u64
+    for batch in mut batches {
+        batch.cursor = end.to_u32()
+        end += batch.end.to_u64()
+        if end > 0xffffffff { return 2 }
+        batch.end = end.to_u32()
+    }
+    1
+}
+
+/// Paint is indexed by the original vertex, independently of visible faces.
+/// Missing or malformed rows contribute zero. A repeated bone uses the first
+/// match, just like the editor's single-point inspector.
+priv fn view_weights(
+    bone: u32, offsets: [u32], skin: [Influence], mut brush: [ViewAttribute],
+) -> u32 {
+    if brush.len() > 0xffffffff { return 0 }
+    let rows = if offsets.len() == 0 { 0u64 } else { std.num.min(offsets.len() - 1, brush.len()) }
+    for i in 0..rows {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        brush[i].weight = if end <= skin.len() && start < end {
+            for influence in skin[start..end] {
+                if influence.bone == bone { break influence.weight }
+            } else { 0.0f32 }
+        } else { 0.0f32 }
+    }
+    for i in rows..brush.len() { brush[i].weight = 0.0 }
+    1
+}
+
+// A sorted stream can start before the isolated face range. Advance it by
+// source face ID, never by the post-mask draw index or the material slot.
+@inline(always)
+priv fn view_mark(ids: [u32], mut next: u64, face: u64) -> bool {
+    while next < ids.len() && ids[next].to_u64() < face { next += 1 }
+    next < ids.len() && ids[next].to_u64() == face
+}
+
+priv fn view_emit(
+    layer: ViewLayer, points: [Position], faces: [Triangle], corners: [SizeCorner],
+    body: [u8], hits: [u32], winding: [u32], offsets: [u32], skin: [Influence],
+    mut brush: [ViewAttribute], review: [ViewAttribute],
+    rows: [TransferPoint], materials: [ViewMaterial], mut batches: [ViewBatch], mut out: [ViewVertex],
+) -> u32 {
+    let mask = body[..view_hidden(layer, faces.len(), body)]
+    let transfer = if layer.transfer == 1 && layer.kind != VIEW_BODY {
+        if rows.len() < points.len() { return 0 }
+        rows[..points.len()]
+    } else { rows[..0] }
+    if !view_valid(layer, faces.len(), mask, batches.len()) || corners.len() != 3 * faces.len() ||
+        materials.len() + 2 != batches.len() ||
+        (brush.len() != 0 && brush.len() != points.len()) ||
+        (review.len() != 0 && review.len() != points.len()) ||
+        (transfer.len() != 0 && (layer.kind == VIEW_BODY || review.len() != 0 ||
+            transfer.len() != points.len())) { return 0 }
+    if (layer.paint | layer.mask | layer.transfer) > 1 || (layer.paint == 1 && layer.bones != 0 &&
+        view_weights(layer.bone, offsets, skin, mut brush) != 1) { return 0 }
+    let hit = 0u64
+    let flip = 0u64
+    let garment = layer.kind != VIEW_BODY
+    let plain = ViewMaterial { color: layer.tint, roughness: 0.65, metallic: 0.0 }
+    let neutral = ViewAttribute { weight: -1.0, frozen: 0.0, stroke: 0.0 }
+    for i in layer.first..layer.end {
+        if i < mask.len() && mask[i] != 0 { continue }
+        let face = faces[i]
+        let slot = view_slot(layer.kind, face.slot, batches.len())
+        if slot >= batches.len() { return 0 }
+        let next = batches[slot].cursor.to_u64()
+        if next + 3 > batches[slot].end.to_u64() || next + 3 > out.len() { return 0 }
+        batches[slot].cursor += 3
+        let mat = if layer.kind == VIEW_MATERIAL { materials[slot - 1] } else { plain }
+        let crossed = garment && view_mark(hits, mut hit, i)
+        let reversed = garment && view_mark(winding, mut flip, i)
+        let inspect = garment && !crossed && !reversed
+        let ids = [face.a, face.b, face.c]
+        for j in 0..3u64 {
+            let id = ids[j].to_u64()
+            if id >= points.len() { return 0 }
+            let p = points[id]
+            // The editor already owns a provenance row for every source
+            // point. Read it only for visible corners without a finding.
+            let a = if inspect && transfer.len() != 0 {
+                let row = transfer[id]
+                ViewAttribute { weight: -3.0, frozen: row.indirect.to_f32(), stroke: row.warning.to_f32() }
+            } else if inspect && review.len() != 0 { review[id] }
+            else if brush.len() != 0 { brush[id] }
+            else { neutral }
+            let stroke = if reversed { -2.0f32 } else if crossed { -1.0 } else { a.stroke }
+            out[next + j] = ViewVertex { values: [
+                p.x.to_f32(), p.y.to_f32(), p.z.to_f32(),
+                mat.color[0], mat.color[1], mat.color[2],
+                corners[3 * i + j].uv[0], corners[3 * i + j].uv[1],
+                mat.roughness, mat.metallic, a.weight, a.frozen, stroke,
+            ] }
+        }
+    }
+    1
+}
+
+@repr(C)
+pub struct ViewUpload {
+    pub style: ViewStyle
+    pub tools: OrbitTools
+    pub present: u8
+    pub transfer: u8 = 0
+    pub paint: u8 = 0
+    pub bone: u32 = 0
+    pub bones: u32 = 0
+    pub step: u32 = 0
+}
+
+// Build the two-layer upload as a single transaction. Resume only after
+// the exact vertex buffer (3) or sparse brush input (4) becomes available.
+// A hidden layer has no data requirements. Validate the body before
+// requesting marks. The caller publishes neither layer until both finish.
+@export("ad_view_upload")
+pub fn view_upload(
+    request: ViewUpload, base: [Position], triangles: [Triangle], uv: [SizeCorner], mask: [u8],
+    points: [Position], faces: [Triangle], corners: [SizeCorner],
+    hits: [u32], winding: [u32], offsets: [u32], skin: [Influence],
+    mut brush: [ViewAttribute], review: [ViewAttribute], rows: [TransferPoint],
+    materials: [ViewMaterial], mut batches: [ViewBatch], mut out: [ViewVertex],
+) -> u32 {
+    if batches.len() < 2 || batches.len() - 2 != materials.len() || (request.transfer | request.paint) > 1 { return 0 }
+    let style = request.style
+    let step = request.step
+    let body = ViewLayer { kind: VIEW_BODY, tint: style.body_tint, first: 0, end: 0,
+        anchor: style.body_anchor, visible: style.visible, edited: style.masked }
+    let cloth = ViewLayer { kind: VIEW_PLAIN, tint: style.cloth_tint, first: style.first, end: style.end,
+        anchor: style.cloth_anchor, visible: request.present, edited: style.edited,
+        isolated: style.isolated, transfer: request.transfer }
+    if step == 0 {
+        if out.len() != 0 || brush.len() != 0 || request.paint != 0 { return 0 }
+        let status = view_prepare(mut body, mut cloth, request.tools, triangles, faces, mask, mut batches)
+        if status != 1 { return status }
+        return 3
+    }
+    if out.len() != batches[batches.len() - 1].end.to_u64() ||
+        view_layers(mut body, mut cloth, request.tools, triangles.len(), faces.len()) != 1 { return 0 }
+    if step == 3 {
+        if brush.len() != 0 || request.paint != 0 { return 0 }
+        if body.visible == 1 && view_emit(body, base, triangles, uv, mask, [], [], [], [],
+            mut brush, [], [], materials, mut batches, mut out) != 1 { return 0 }
+        if cloth.visible == 0 { return 1 }
+        if cloth.brush == 1 { return 4 }
+    } else if step != 4 || cloth.visible != 1 || cloth.brush != 1 || brush.len() != points.len() ||
+        batches[batches.len() - 1].cursor != batches[batches.len() - 1].end {
+        return 0
+    }
+    if request.paint == 1 {
+        cloth.paint = 1
+        cloth.bone = request.bone
+        cloth.bones = request.bones
+    }
+    view_emit(cloth, points, faces, corners, [], hits, winding, offsets, skin,
+        mut brush, review, rows, materials, mut batches, mut out)
+}
+
+// egui draws the slider at the post-button cursor before applying the
+// clock. A drag replaces that tick, using the same pre-frame snapshot.
+@repr(C) @derive(Copy)
+pub struct Playback {
+    pub index: u64 = 0
+    pub cursor: u64 = 0
+    pub progress: f64 = 0.0
+    pub speed: f64 = 1.0
+    pub playing: u8 = 0
+    pub looping: u8 = 0
+    pub posing: u8 = 0
+    pub previous: u8 = 0
+    pub toggle: u8 = 0
+    pub next: u8 = 0
+    pub repaint: u8 = 0
+    pub seek: u8 = 0
+}
+
+@export("ad_view_play")
+pub fn view_play(
+    mut p: Playback, frames: u64, rate_num: u32, rate_den: u32, dt: f32, scrub: u64,
+) -> u32 {
+    // At least one matrix per frame. With the capped step and 2x speed
+    // even the highest u32 sample rate adds fewer than 2^30 frames.
+    if p.index >= frames || frames > (std.u64.MAX / 2) || rate_num == 0 || rate_den == 0 ||
+        (p.playing | p.looping | p.posing | p.previous | p.toggle | p.next) > 1 ||
+        !(p.progress >= 0.0 && p.progress < 1.0 && p.speed > 0.0 && p.speed <= 2.0) ||
+        dt < 0.0 || (scrub != std.u64.MAX && scrub >= frames) { return 0 }
+    let i = p.index
+    if p.previous == 1 {
+        if i > 0 { i -= 1 }
+        p.playing = 0
+    }
+    if p.toggle == 1 {
+        p.playing ^= 1
+        if p.playing == 1 && i == frames - 1 { i = 0 }
+        p.progress = 0.0
+    }
+    if p.next == 1 {
+        i = std.num.min(i + 1, frames - 1)
+        p.playing = 0
+    }
+    p.cursor = i
+    if scrub < frames {
+        i = scrub
+        p.playing = 0
+    }
+    p.repaint = p.playing
+    if p.playing == 1 {
+        let step = if dt < 0.1f32 { dt } else { 0.1f32 }
+        p.progress += step.to_f64() * p.speed * rate_num.to_f64() / rate_den.to_f64()
+        let whole = p.progress.floor()
+        i += whole.to_u64()
+        p.progress -= whole
+        if i >= frames {
+            if p.looping == 1 {
+                i = i % frames
+            } else {
+                i = frames - 1
+                p.playing = 0
+            }
+        }
+    }
+    p.seek = if i != p.index { 1u8 } else { p.playing & p.posing }
+    p.index = i
+    1
+}

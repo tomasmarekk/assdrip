@@ -1,0 +1,161 @@
+namespace ad_core
+
+// In a full outfit a long skirt can overlap both unworn sleeves in a
+// side view. Identify complete, disconnected panels before rotating them.
+@repr(C)
+pub struct LooseFit {
+    pub turn: PatternBasis
+    pub center: Position
+    pub pivot: Position
+    pub scale: f64
+}
+
+@repr(C)
+pub struct LooseSleeve {
+    pub start: Position
+    pub delta: Position
+    pub root: Position
+    pub elbow: Position
+    pub wrist: Position
+    pub rotation: PatternBasis
+    pub scale: f64
+}
+
+priv fn loose_aligned(p: Position, fit: LooseFit) -> Position {
+    pattern_rotate(fit.turn, sub3(p, fit.center))
+}
+
+priv fn loose_frame(
+    points: [Position], ids: [u64], bounds: PatternBand, joints: [Position], fit: LooseFit, height: f64,
+) -> Option<(LooseSleeve, Position)> {
+    let ends = empty_band()
+    let starts = empty_band()
+    for id in ids {
+        let p = mirrored(loose_aligned(points[id], fit))
+        if p.y < bounds.lo.y + 0.048 { include_point(mut ends, p) }
+        if p.y > bounds.hi.y - 0.09 { include_point(mut starts, p) }
+    }
+    let .Some(end) = band_center(ends) else { return .None }
+    let .Some(start) = band_center(starts) else { return .None }
+    let cuff = sub3(end, point3(0.0, 0.040, 0.0))
+    let delta = sub3(cuff, start)
+    let length = pattern_norm(delta)
+    if length < 0.28 || delta.x.abs() > 0.26 { return .None }
+    let .Some(axis) = unit3(delta) else { return .None }
+    let span = sub3(joints[2], joints[0])
+    let .Some(rotation) = pattern_rotation(axis, span) else { return .None }
+    let scale = (pattern_norm(span) / length).clamp(height * 0.40, height * 0.66)
+    .Some((LooseSleeve {
+        start, delta, root: joints[0], elbow: joints[1], wrist: joints[2], rotation, scale,
+    }, cuff))
+}
+
+priv fn loose_panels(
+    points: [Position], ids: [u64], ends: [u64],
+    mut panels: [PatternBand; 2], mut starts: [u64; 2], mut stops: [u64; 2],
+) -> u32 {
+    let start = 0u64
+    let duplicate = false
+    for end in ends {
+        if end < start || end > ids.len() { return 0 }
+        if start == end { continue }
+        let .Some(panel) = pattern_bounds(points, ids[start..end]) else { return 0 }
+        let mid = scale3(add3(panel.lo, panel.hi), 0.5)
+        let size = sub3(panel.hi, panel.lo)
+        if panel.hi.y > -0.19 && panel.lo.y < -0.56 && panel.lo.y > -0.86 &&
+            mid.x.abs() > 0.125 && size.x.max(size.z) < 0.36 {
+            let i = if mid.x > 0.0 { 1u64 } else { 0 }
+            if stops[i] > 0 { duplicate = true }
+            starts[i] = start
+            stops[i] = end
+            panels[i] = panel
+        }
+        start = end
+    }
+    if start != ids.len() { return 0 }
+    if duplicate || stops[0] == 0 || stops[1] == 0 { return 2 }
+    1
+}
+
+@export("ad_loose_plan")
+pub fn loose_plan(
+    points: [Position], ids: [u64], ends: [u64], joints: [Position], height: f64, high: f64,
+    mut fit: LooseFit, mut arms: [LooseSleeve], mut labels: [u8],
+    mut output: [Position], mut page: PatternPage,
+) -> u32 {
+    let n = points.len()
+    let width = 1024u64
+    if !pattern_window(page, n, width) || labels.len() != n || output.len() != page.end { return 0 }
+    if page.end != 0 {
+        let status = loose_map(fit, arms, labels[page.next..page.end], points[page.next..page.end],
+            mut output[page.next..page.end])
+        return pattern_progress(mut page, n, width, status)
+    }
+    if labels.len() != points.len() || arms.len() != 2 || joints.len() != 6 ||
+        !(height >= 0.0) || !height.is_finite() || !high.is_finite() { return 0 }
+    let panels = [empty_band(); 2]
+    let starts = [0u64; 2]
+    let stops = [0u64; 2]
+    let status = loose_panels(points, ids, ends, mut panels, mut starts, mut stops)
+    if status != 1 { return status }
+    let .Some(right) = band_center(panels[0]) else { return 2 }
+    let .Some(left) = band_center(panels[1]) else { return 2 }
+    fit.turn = provide { DressMath } { sleeve_turn(sub3(left, right)) }
+    fit.center = scale3(add3(right, left), 0.5)
+    fit.center.y = 0.0
+    fit.pivot = point3(0.0, height * high, -0.01)
+    let cuffs = [panel_zero(); 2]
+    for i in 0..2u64 {
+        let .Some((arm, cuff)) = loose_frame(points, ids[starts[i]..stops[i]], panels[i],
+            joints[3 * i..(3 * i + 3)], fit, height) else { return 2 }
+        cuffs[i] = cuff
+        arms[i] = arm
+    }
+    fit.scale = (arms[0].scale + arms[1].scale) * 0.5
+    // Small trim stays with the corresponding cuff, even on a separate island.
+    let start = 0u64
+    for end in ends {
+        if start == end { continue }
+        let band = empty_band()
+        for id in ids[start..end] { include_point(mut band, loose_aligned(points[id], fit)) }
+        let mid = scale3(add3(band.lo, band.hi), 0.5)
+        let size = sub3(band.hi, band.lo)
+        let label = 0u8
+        for i in 0..2u64 {
+            let sign = if i == 0 { -1.0f64 } else { 1.0 }
+            if start == starts[i] || (mid.x * sign > 0.0 &&
+                pattern_norm(sub3(mirrored(mid), cuffs[i])) < 0.11 &&
+                size.x.max(size.y).max(size.z) < 0.20) { label = (i + 1).to_u8() }
+        }
+        for id in ids[start..end] { labels[id] = label }
+        start = end
+    }
+    pattern_progress(mut page, n, width, 1)
+}
+
+priv fn loose_map(
+    fit: LooseFit, arms: [LooseSleeve], labels: [u8], points: [Position], mut output: [Position],
+) -> u32 {
+    if arms.len() != 2 || labels.len() != points.len() || output.len() != points.len() { return 0 }
+    for i in 0..points.len() {
+        let p = loose_aligned(points[i], fit)
+        let core = add3(fit.pivot, scale3(p, fit.scale))
+        let label = labels[i].to_u64()
+        if label > 2 { return 0 }
+        if label > 0 {
+            let arm = arms[label - 1]
+            let diff = sub3(mirrored(p), arm.start)
+            let u = dot3(diff, arm.delta) / dot3(arm.delta, arm.delta)
+            let bend = (4.0 * u * (1.0 - u)).clamp(0.0, 1.0)
+            let offset = sub3(arm.elbow, pattern_mix(arm.root, arm.wrist, 0.5))
+            let axis = add3(pattern_mix(arm.root, arm.wrist, u), scale3(offset, bend * bend))
+            let radial = sub3(diff, scale3(arm.delta, u))
+            let dst = add3(axis, scale3(pattern_rotate(arm.rotation, radial), arm.scale))
+            if label == 1 { dst.x = -dst.x }
+            core = pattern_mix(core, dst, pattern_ramp(-0.02, 0.27, u))
+        }
+        if !finite3(core) { return 0 }
+        output[i] = core
+    }
+    1
+}

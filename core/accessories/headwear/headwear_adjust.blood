@@ -1,0 +1,232 @@
+namespace ad_core
+
+// The host supplies the exact crossing list after each completed proposal.
+// Each stage compares against the best fitted shape. Scales, offsets and
+// visor rotations start from a fixed copy. Ear clearances are cumulative.
+@repr(C)
+pub struct HeadSearch {
+    pub stage: u64
+    pub trial: u64
+    pub cursor: u64
+    pub best: u64
+    pub height: f64
+    pub shift: Position
+    pub accepted: Position
+    pub delta: Position
+    pub pivot: Position
+    pub offsets: [Position; 5]
+}
+
+priv const HEAD_PROJECT: u64 = 1
+priv const HEAD_SCALE: u64 = 2
+priv const HEAD_OFFSET: u64 = 3
+priv const HEAD_VISOR: u64 = 4
+priv const HEAD_SHELL: u64 = 5
+priv const HEAD_EAR: u64 = 6
+
+priv const HEAD_DONE: u32 = 1
+priv const HEAD_SCORE: u32 = 2
+priv const HEAD_CONFORM: u32 = 3
+priv const HEAD_CONTINUE: u32 = 4
+
+priv fn head_bridge(points: [Position]) -> Position {
+    let (a, b) = dress_bounds(points)
+    let mid = scale3(add3(a, b), 0.5)
+    point3(mid.x, mid.y, b.z)
+}
+
+priv fn head_snapshot(source: [Position], mut target: [Position]) {
+    for i in 0..source.len() { target[i] = source[i] }
+}
+
+// At most 32 crossed faces per call. Continue with the same delta to retain
+// the sequential projection order across cancellation checks.
+priv fn head_project(
+    skin: [Position], body: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    faces: [Triangle], crossed: [u32], visor: bool, points: [Position],
+    mut candidate: [Position], mut fit: HeadSearch,
+) -> u32 {
+    if fit.cursor == 0 && fit.trial > 0 && crossed.len() < fit.best {
+        fit.best = crossed.len()
+        fit.accepted = fit.shift
+    }
+    if fit.best == 0 || fit.trial == 5 { return HEAD_DONE }
+    if crossed.len() == 0 || fit.cursor >= crossed.len() { return 0 }
+    let h = fit.height
+    let extent = if visor { point3(0.008, 0.038, 0.07) } else { point3(0.035, 0.17, 0.19) }
+    let limit = scale3(extent, h)
+    let low = scale3(limit, -1.0)
+    let stride = (crossed.len() + 191) / 192
+    let last = std.num.min(fit.cursor + 32 * stride, crossed.len())
+    let delta = fit.delta
+    let prior = fit.shift
+    while fit.cursor < last {
+        let id = crossed[fit.cursor].to_u64()
+        let .Some(t) = load_triangle(candidate, faces, id) else { return 0 }
+        let center = divide3(add3(add3(t[0], t[1]), t[2]), 3.0)
+        for p in [t[0], t[1], t[2], center] {
+            let .Some(hit) = opening_hit(skin, body, flags, order, nodes, p) else { return 0 }
+            let d = dot3(sub3(add3(p, delta), hit.point), hit.normal)
+            if d < 0.0015 && hit.ambiguous == 0 {
+                let step = scale3(hit.normal, (0.0015 - d).min(h * 0.06))
+                delta = add3(delta, scale3(step, 0.82))
+                delta = sub3(low3(high3(add3(prior, delta), low), limit), prior)
+            }
+        }
+        fit.cursor += stride
+    }
+    if fit.cursor < crossed.len() {
+        fit.delta = delta
+        return HEAD_CONTINUE
+    }
+    let cap = h * 0.098
+    let sq = dot3(delta, delta)
+    if sq > cap * cap { delta = scale3(divide3(delta, sq.sqrt()), cap) }
+    fit.shift = add3(prior, delta)
+    if panel_sq(sub3(prior, fit.shift)).sqrt() < 0.00015 { return HEAD_DONE }
+    for i in 0..points.len() { candidate[i] = add3(points[i], fit.shift) }
+    fit.cursor = 0
+    fit.delta = panel_zero()
+    fit.trial += 1
+    HEAD_SCORE
+}
+
+priv fn head_scale(
+    src: [Position], pivot: Position, h: f64, visor: bool, i: u64, mut output: [Position],
+) {
+    let scale = [1.04f64, 1.08, 1.12, 1.15][i]
+    let lift = [0.0f64, 0.015, 0.03, 0.04][i]
+    let axis = if visor { head_axis(2) } else { head_axis(1) }
+    let shift = scale3(axis, lift * h)
+    for k in 0..src.len() {
+        output[k] = add3(add3(pivot, scale3(sub3(src[k], pivot), scale)), shift)
+    }
+}
+
+priv fn head_rotate(
+    src: [Position], bridge: Position, h: f64, i: u64, mut output: [Position],
+) needs { DressMath } {
+    let angle = [0.0f64, 0.0, 0.0, 0.12, -0.12, 0.16, -0.16][i]
+    let lift = [0.022f64, 0.0, 0.044, 0.0, 0.0, -0.02, 0.02][i]
+    let depth = [0.0f64, -0.022, -0.022, 0.0, 0.0, 0.036, 0.036][i]
+    let (s, c) = (DressMath.sin(angle), DressMath.cos(angle))
+    let rotation = [head_axis(0), point3(0.0, c, s), point3(0.0, -s, c)]
+    let dest = add3(bridge, scale3(point3(0.0, lift, depth), h))
+    for k in 0..src.len() { output[k] = add3(dest, columns3(rotation, sub3(src[k], bridge))) }
+}
+
+// Start from the centered shell so neither ear is favored by the slide.
+priv fn head_shell(
+    points: [Position], head: Position, neck: Position, h: f64, shift: Position, mut out: [Position],
+) {
+    for i in 0..points.len() {
+        let src = points[i]
+        let centered = sub3(src, shift)
+        let q = divide3(sub3(centered, head), h)
+        let side = ease_curve((q.x.abs() - 0.12) / 0.21)
+        let ear = 1.0 - ease_curve((q.y - 0.21) / 0.39)
+        let chin = ease_curve((head.y + 0.07 * h - src.y) / (head.y - neck.y).max(0.05))
+        centered.x += q.x.signum() * h * 0.065 * ear * side
+        centered.y -= h * 0.11 * chin * ease_curve(q.z / 0.4)
+        out[i] = centered
+    }
+}
+
+priv fn head_ear(points: [Position], head: Position, h: f64, i: u64, mut out: [Position]) {
+    let distance = [0.018f64, 0.038, 0.060][i]
+    for k in 0..points.len() {
+        let q = divide3(sub3(points[k], head), h)
+        let band = ease_curve((q.x.abs() - 0.31) / 0.12) *
+            ease_curve((0.55 - (q.y - 0.18).abs()) / 0.28) * ease_curve((0.63 - q.z.abs()) / 0.32)
+        out[k] = add3(points[k], scale3(head_axis(0), q.x.signum() * h * distance * band))
+    }
+}
+
+/// One bounded projection batch or a complete candidate pose. The caller
+/// evaluates crossings and runs contour/strain only for the deep shell.
+@export("ad_head_adjust")
+pub fn head_adjust(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Triangle], crossed: [u32], joints: [Position], glasses: u32,
+    mut points: [Position], mut candidate: [Position], mut saved: [Position], mut fit: HeadSearch,
+) -> u32 {
+    if points.len() != candidate.len() || points.len() != saved.len() || glasses > 1 ||
+        joints.len() == 0 || joints.len() > 2 || !finite3(joints[0]) || skin.len() == 0 ||
+        fit.stage > HEAD_EAR || fit.trial > 7 || crossed.len() > cloth.len() { return 0 }
+    let head = joints[0]
+    let visor = glasses != 0
+    if fit.stage == 0 {
+        if crossed.len() == 0 { return HEAD_DONE }
+        let (_, top) = dress_bounds(skin)
+        fit.height = top.y - head.y
+        if !(fit.height >= 0.04 && fit.height < 0.40) { return HEAD_DONE }
+        fit.best = crossed.len()
+        fit.stage = HEAD_PROJECT
+    }
+    let h = fit.height
+    if !(h >= 0.04 && h < 0.40) { return 0 }
+    if fit.stage == HEAD_PROJECT {
+        if fit.trial > 5 { return 0 }
+        let status = head_project(skin, faces, flags, order, nodes, cloth, crossed, visor, points,
+            mut candidate, mut fit)
+        if status != HEAD_DONE { return status }
+        for p in mut points { p = add3(p, fit.accepted) }
+        if fit.best == 0 { return HEAD_DONE }
+        fit.stage = HEAD_SCALE
+        fit.trial = 0
+        fit.pivot = if visor { head_bridge(points) } else { head }
+        head_snapshot(points, mut saved)
+    } else if fit.trial > 0 {
+        // The first strictly better pose wins ties. A rejected deep-shell
+        // fit ends the search before any lateral ear clearance is applied.
+        if crossed.len() < fit.best {
+            head_snapshot(candidate, mut points)
+            fit.best = crossed.len()
+            if fit.best == 0 { return HEAD_DONE }
+        } else if fit.stage == HEAD_SHELL { return HEAD_DONE }
+    }
+    if fit.stage == HEAD_SCALE {
+        if fit.trial < 4 {
+            head_scale(saved, fit.pivot, h, visor, fit.trial, mut candidate)
+            fit.trial += 1
+            return HEAD_SCORE
+        }
+        head_snapshot(points, mut saved)
+        if head_offsets(skin, saved, head, h, glasses, mut fit.offsets) != 1 { return 0 }
+        fit.stage = HEAD_OFFSET
+        fit.trial = 0
+    }
+    if fit.stage == HEAD_OFFSET {
+        if fit.trial < 5 {
+            let shift = fit.offsets[fit.trial]
+            for i in 0..saved.len() { candidate[i] = add3(saved[i], shift) }
+            fit.trial += 1
+            return HEAD_SCORE
+        }
+        fit.trial = 0
+        if visor {
+            fit.stage = HEAD_VISOR
+            fit.pivot = head_bridge(points)
+            head_snapshot(points, mut saved)
+        } else {
+            let (lo, hi) = dress_bounds(points)
+            if !(hi.y - lo.y > h && lo.y < head.y + h * 0.2) { return HEAD_DONE }
+            let neck = if joints.len() == 2 { joints[1] }
+                else { sub3(head, scale3(scale3(head_axis(1), h), 0.65)) }
+            head_shell(points, head, neck, h, fit.accepted, mut candidate)
+            fit.stage = HEAD_SHELL
+            fit.trial = 1
+            return HEAD_CONFORM
+        }
+    }
+    if fit.stage == HEAD_VISOR {
+        if fit.trial >= 7 { return HEAD_DONE }
+        provide { DressMath } { head_rotate(saved, fit.pivot, h, fit.trial, mut candidate) }
+    } else {
+        if fit.stage == HEAD_SHELL { fit.stage = HEAD_EAR; fit.trial = 0 }
+        if fit.trial >= 3 { return HEAD_DONE }
+        head_ear(points, head, h, fit.trial, mut candidate)
+    }
+    fit.trial += 1
+    HEAD_SCORE
+}

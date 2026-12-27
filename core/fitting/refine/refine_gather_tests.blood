@@ -1,0 +1,85 @@
+namespace ad_core
+
+priv fn patch_walk(charged: u64) -> PatchWalk {
+    PatchWalk {
+        key: 0, next: 0, pending: 0, side: 0, ring_base: 7, body_first: 0,
+        cloth_first: 0, body: 0, cloth: 0, bytes: charged,
+    }
+}
+
+test "patch gather resumes both trees and charges even the shared faces" {
+    let a = point3(0.0,0.0,0.0)
+    let b = point3(1.0,0.0,0.0)
+    let c = point3(0.0,1.0,0.0)
+    let d = point3(1.0,2.0,0.0)
+    let points = [a,b,c,d]
+    let faces = [tri(0,1,2),tri(0,1,3)]
+    let nodes = [
+        BvhNode { low: a, high: d, start: 0, end: 2, left: 1, right: 2 },
+        BvhNode { low: a, high: d, start: 0, end: 1, left: 0, right: 0 },
+        BvhNode { low: a, high: d, start: 1, end: 2, left: 0, right: 0 },
+    ]
+    let stack = [0u64;64]
+    let vertices = [patch_test_vertex()]
+    let rings = [PatchRing { a: 0,b: 0,c: 0,body_first: 0,body_end: 0,cloth_first: 0,cloth_end: 0 }]
+    let shapes = [point3(0.0,0.0,0.0);24]
+    let panels = [9u32;24]
+    let tracks = [patch_test_track(d)]
+    let areas = [a]
+    let empty: [PatchTrack;0] = []
+    let none: [Position;0] = []
+    let charge = 4 * (72u64 + 12)
+    for mode in [0u64,1u64] {
+        let walk = patch_walk(PATCH_BUDGET-charge)
+        let finished = false
+        let body_paused = false
+        let cloth_paused = false
+        for _ in 0..10u64 {
+            let start = walk.next
+            let bind = [b,a,c,d]
+            let weights = [Influence { bone: 0, weight: if mode == 0 { 1.0 } else { 0.5 } },
+                Influence { bone: 0, weight: 0.5 }]
+            let status = patch_frame([0,1+mode.to_u32()],weights[..1+mode],joint_identity(),
+                [0],[0,2],[0,1],0.005,points,faces,[0,1],nodes,points,faces,[0,0],[0,1],nodes,
+                mut walk,mut stack,mut vertices,mut rings,mut shapes,mut panels,
+                bind[..4*mode],mut tracks[..mode],mut areas[..mode])
+            assert status == 1 || status == 2
+            if walk.pending != 0 && walk.side == 1 { body_paused = true }
+            if walk.pending != 0 && walk.side == 2 { cloth_paused = true }
+            if walk.next > start {
+                let ring = rings[0]
+                assert ring.body_first == 2 * start && ring.body_end == 2 * start + 2
+                assert ring.cloth_first == start && ring.cloth_end == 1
+                assert ring.c == 2 + start
+                if mode != 0 { assert areas[0] == point3(0.0,0.0,1.0+start.to_f64()) }
+                areas[0] = a
+            }
+            if status == 1 {
+                finished = true
+                break
+            }
+        }
+        assert finished && body_paused && cloth_paused
+        assert walk.next == 2 && walk.bytes == PATCH_BUDGET
+        assert walk.body == 4 && walk.cloth == 1 && panels[..3].eq([0,1,3])
+        assert vertices[0].first == 7 && vertices[0].end == 9
+        assert vertices[0].x == point3(1.0,0.0,0.0)
+        if mode == 0 { continue }
+        assert tracks[0].count == 2 && tracks[0].origin == a
+        assert tracks[0].bones[0] == b && tracks[0].bones[1] == b
+    }
+    let over = patch_walk(PATCH_BUDGET-71)
+    assert patch_frame([0,1],[Influence { bone: 0, weight: 1.0 }],joint_identity(),
+        [0],[0,2],[0,1],0.005,points,faces,[0,1],nodes,points,faces,[0,0],[0,1],nodes,
+        mut over,mut stack,mut vertices,mut rings,mut shapes,mut panels,[],mut empty,mut none) == 3
+    let short = patch_walk(0)
+    assert patch_frame([0,1],[Influence { bone: 0, weight: 1.0 }],joint_identity(),
+        [0],[0,2],[0,1],0.005,points,faces,[0,1],nodes,points,faces,[0,0],[0,1],nodes,
+        mut short,mut stack,mut vertices,mut rings,mut shapes[..23],mut panels,[],mut empty,mut none) == 0
+    assert patch_frame([0,1],[Influence { bone: 0, weight: 1.0 }],joint_identity(),
+        [0],[0,2],[0,1],0.005,points,faces,[0,1],nodes,points,faces,[0,0],[0,1],nodes,
+        mut short,mut stack,mut vertices,mut rings,mut shapes,mut panels,points,mut empty,mut areas) == 0
+    assert patch_frame([0,1],[Influence { bone: 0, weight: 1.0 }],joint_identity(),
+        [0],[0,2],[0,1],0.005,points,faces,[0,1],nodes,points,faces,[0,0],[0,1],nodes,
+        mut short,mut stack,mut vertices,mut rings,mut shapes,mut panels,points,mut tracks,mut none) == 0
+}

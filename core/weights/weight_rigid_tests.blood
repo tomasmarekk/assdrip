@@ -1,0 +1,62 @@
+namespace ad_core
+
+test "rigid stroke expands seams and preserves untouched rows when compacting" {
+    let a = Influence { bone: 1, weight: 0.125 }
+    let b = Influence { bone: 2, weight: 0.875 }
+    let c = Influence { bone: 0, weight: 1.0 }
+    let skin = [a, b, a, b, c, a, b, a, b]
+    let offsets = [0u32, 2, 4, 5, 7, 9]
+    let locks = [Lock { vertex: 4, bone: 2, weight: 0.875 },
+        Lock { vertex: 0, bone: 0, weight: 1.0 }]
+    let movement = [1u8, 2, 3, 4, 5]
+    let leaders = [0u64, 1, 2, 0, 4]
+    assert weight_rigid(3, 0, 1, mut offsets, mut skin, mut locks, [2], mut movement,
+        mut leaders, [1.0, -1.0, 0.0, -1.0, -1.0]) == 11
+    assert leaders[..3] == [0u64, 2, 3]
+    assert offsets == [0u32, 1, 3, 4, 5, 7]
+    let expected = [c, a, b, c, c, a, b]
+    for i in 0..7u64 {
+        assert skin[i].bone == expected[i].bone && skin[i].weight == expected[i].weight
+    }
+    assert movement == [0u8, 2, 0, 0, 5]
+    assert weight_rigid(3, 0, 1, mut offsets, mut skin[..7], mut locks, [0, 2, 3], mut movement,
+        mut leaders[..0], []) == 1
+}
+
+test "rigid frozen selection may include every point and replace existing weights" {
+    let skin = [Influence { bone: 0, weight: 1.0 }; 3]
+    let offsets = [0u32, 1, 2, 3]
+    let locks = [Lock { vertex: 0, bone: 0, weight: 0.5 }]
+    let movement = [0u8, 255, 0]
+    let leaders = [0u64, 1, 2]
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks[..0], [1], mut movement,
+        mut leaders[..0], []) == 9
+    assert movement == [0u8; 3]
+    assert weight_rigid(2, 1, 1, mut offsets, mut skin, mut locks[..0], [0, 1, 2], mut movement,
+        mut leaders[..0], []) == 11
+    for item in skin { assert item.bone == 1 && item.weight == 1.0 }
+}
+
+test "rigid selection validates the whole lock table then reports first vertex conflict" {
+    let skin = [Influence { bone: 1, weight: 1.0 }; 3]
+    let offsets = [0u32, 1, 2, 3]
+    let locks = [Lock { vertex: 1, bone: 0, weight: 0.5 }; 2]
+    let movement = [0u8]
+    let leaders = [0u64, 1, 2]
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks, [], mut movement,
+        mut leaders[..0], []) == 2
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks, [], mut movement,
+        mut leaders, [1.0f64; 3]) == 3
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks, [0], mut movement,
+        mut leaders, [1.0, 1.0, -1.0]) == 4
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks[..1], [0], mut movement,
+        mut leaders, [1.0, 1.0, -1.0]) == 6
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks[..1], [1], mut movement,
+        mut leaders, [1.0, 1.0, -1.0]) == 5
+    leaders[0] = 9
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks[..0], [], mut movement,
+        mut leaders, [1.0, -1.0, -1.0]) == 0
+    offsets[1] = 0
+    assert weight_rigid(2, 0, 1, mut offsets, mut skin, mut locks[..0], [2], mut movement,
+        mut leaders[..0], []) == 0
+}

@@ -1,0 +1,257 @@
+namespace ad_core
+
+// Corner indices are local to the polygon. Adjacent corners may have
+// different UVs or normals even if their vertex IDs are equal.
+@derive(Copy)
+priv struct ObjPoint {
+    priv x: f64
+    priv y: f64
+    priv prev: u64
+    priv next: u64
+}
+
+priv fn turn(a: ObjPoint, b: ObjPoint, c: ObjPoint) -> f64 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+priv fn crossing(a: ObjPoint, b: ObjPoint, c: ObjPoint, d: ObjPoint) -> bool {
+    a.x.min(b.x) <= c.x.max(d.x) && c.x.min(d.x) <= a.x.max(b.x) &&
+        a.y.min(b.y) <= c.y.max(d.y) && c.y.min(d.y) <= a.y.max(b.y) &&
+        turn(a, b, c) * turn(a, b, d) <= 0.0 &&
+        turn(c, d, a) * turn(c, d, b) <= 0.0
+}
+
+priv fn is_ear(q: [ObjPoint], i: u64, sign: f64) -> bool {
+    let a = q[i].prev
+    let c = q[i].next
+    if !(turn(q[a], q[i], q[c]) * sign > 0.0) { return false }
+    let j = q[c].next
+    while j != a {
+        if turn(q[a], q[i], q[j]) * sign >= 0.0 &&
+            turn(q[i], q[c], q[j]) * sign >= 0.0 &&
+            turn(q[c], q[a], q[j]) * sign >= 0.0 {
+            return false
+        }
+        j = q[j].next
+    }
+    true
+}
+
+priv fn ears(mut q: [ObjPoint], sign: f64, mut out: [u32]) -> u32 {
+    // Restart at the first surviving source corner for deterministic diagonals.
+    let first: u64 = 0
+    for tri in 0..q.len() - 3 {
+        let i = first
+        while !is_ear(q, i, sign) {
+            i = q[i].next
+            if i == first { return 5 }
+        }
+        let a = q[i].prev
+        let c = q[i].next
+        out[tri * 3] = a.to_u32()
+        out[tri * 3 + 1] = i.to_u32()
+        out[tri * 3 + 2] = c.to_u32()
+        q[a].next = c
+        q[c].prev = a
+        if first == i { first = c }
+    }
+    let last = (q.len() - 3) * 3
+    out[last] = first.to_u32()
+    out[last + 1] = q[first].next.to_u32()
+    out[last + 2] = q[first].prev.to_u32()
+    1
+}
+
+/// Ear clipping for OBJ faces with four or more corners. Positions are XYZ
+/// triples. Each input corner holds a vertex, UV and normal index. Success
+/// writes n-2 triangles as local corner indices in the original winding.
+priv fn obj_polygon(
+    positions: [Position], corners: [u32], mut out: [u32], mut q: Vec<ObjPoint>,
+) -> u32 {
+    let n = corners.len() / 3
+    if corners.len() % 3 != 0 || n < 4 || n > 1024 || out.len() != (n - 2) * 3 {
+        return 0
+    }
+    let origin = corners[0].to_u64()
+    if origin >= positions.len() { return 0 }
+    let normal: [f64; 3] = [0.0, 0.0, 0.0]
+    let prev: [f64; 3] = [0.0, 0.0, 0.0]
+    for i in 1..n {
+        let p = corners[3 * i].to_u64()
+        if p >= positions.len() { return 0 }
+        let d = sub3(positions[p], positions[origin])
+        normal[0] += prev[1] * d.z - prev[2] * d.y
+        normal[1] += prev[2] * d.x - prev[0] * d.z
+        normal[2] += prev[0] * d.y - prev[1] * d.x
+        prev = [d.x, d.y, d.z]
+    }
+    let length = (normal[0] * normal[0] + normal[1] * normal[1] + normal[2] * normal[2]).sqrt()
+    if !(length > 0.0) || !length.is_finite() { return 2 }
+    let reciprocal = 1.0 / length
+    if !reciprocal.is_finite() { return 2 }
+    let axis: u64 = 0
+    for i in 0..3u64 {
+        normal[i] *= reciprocal
+        if normal[i].abs() >= normal[axis].abs() { axis = i }
+    }
+    let u = (axis + 1) % 3
+    let v = (axis + 2) % 3
+    let sign: f64 = if normal[axis] < 0.0 { -1.0 } else { 1.0 }
+    q.clear()
+    for i in 0..n {
+        let p = corners[3 * i].to_u64()
+        let d = sub3(positions[p], positions[origin])
+        let distance = normal[0] * d.x + normal[1] * d.y + normal[2] * d.z
+        if !(distance.abs() < 1e-6) { return 3 }
+        q.push(ObjPoint {
+            x: component3(d, u.to_u32()),
+            y: component3(d, v.to_u32()),
+            prev: (i + n - 1) % n,
+            next: (i + 1) % n,
+        })
+    }
+    for i in 0..n {
+        let j = q[i].next
+        for k in i + 1..n {
+            let l = q[k].next
+            if j != k && i != l && crossing(q[i], q[j], q[k], q[l]) { return 4 }
+        }
+    }
+    ears(mut q, sign, mut out)
+}
+
+@repr(C) @derive(Copy)
+pub struct ObjSpan {
+    pub polygon: u32
+    pub corner: u32
+    pub slot: u32
+    pub written: u32
+    pub missing_uv: u32
+    pub base: u32
+    pub part: u32
+    pub label: u32
+    pub marked: u32
+}
+
+// Only the first UV set is present in OBJ. Tangents are generated after
+// building the mesh and smoothing across named groups.
+priv fn obj_attributes(ids: [u32], uv: [f32], normals: [f32]) -> SizeCorner {
+    let c = SizeCorner { frame: [0.0f32; 7], uv: [0.0f32; 8] }
+    c.frame[6] = 1.0
+    if ids[1] != OBJ_MISSING {
+        let t = ids[1].to_u64() * 2
+        c.uv[0] = uv[t]
+        c.uv[1] = 1.0f32 - uv[t + 1]
+    }
+    if ids[2] != OBJ_MISSING {
+        let k = ids[2].to_u64() * 3
+        for j in 0..3u64 { c.frame[j] = normals[k + j] }
+    }
+    c
+}
+
+/// Assemble a contiguous run, then normalize its complete prefix even on
+/// failure. A bad triangle precedes any error in a later polygon, directive
+/// or material library in this same parser batch.
+@export("ad_obj_faces")
+pub fn obj_faces(
+    positions: [Position], uv: [f32], normals: [f32], rows: [ObjRecord], indices: [u32],
+    mut span: ObjSpan, mut faces: [Triangle], mut corners: [SizeCorner], mut source: [Provenance],
+    mut marks: [u32],
+) -> u32 {
+    span.written = 0
+    span.missing_uv = 0
+    span.marked = 0
+    let smoothing = span.label != OBJ_MISSING
+    if span.part > span.base || span.base.to_u64() + faces.len() > 250_000 ||
+        (smoothing && marks.len() != 3 * corners.len()) || (!smoothing && marks.len() != 0) { return 0 }
+    let status = obj_assemble(positions, uv, normals, rows, indices, mut span, mut faces,
+        mut corners, mut source)
+    let n = span.written.to_u64()
+    // Only missing and explicitly zero normals belong to a smoothing
+    // group. Preserve that distinction before generating face normals.
+    if smoothing {
+        for j in 0..3 * n {
+            let frame = corners[j].frame
+            if frame[0] == 0.0 && frame[1] == 0.0 && frame[2] == 0.0 {
+                let mark = span.marked.to_u64() * 3
+                marks[mark] = 3 * span.base + j.to_u32()
+                marks[mark + 1] = span.label
+                marks[mark + 2] = span.part
+                span.marked += 1
+            }
+        }
+    }
+    if n > 0 {
+        let checked = basis_triangles(positions, faces[..n], mut corners[..3 * n], 0)
+        if checked == 0 { return 10 }
+        if checked >= 2 {
+            span.written = (checked - 2).to_u32()
+            span.polygon = source[checked - 2].polygon
+            return 9
+        }
+    }
+    status
+}
+
+priv fn obj_assemble(
+    positions: [Position], uv: [f32], normals: [f32], rows: [ObjRecord], indices: [u32],
+    mut span: ObjSpan, mut faces: [Triangle], mut corners: [SizeCorner], mut source: [Provenance],
+) -> u32 {
+    if rows.len() == 0 || rows.len() > 256 || indices.len() > 6144 || indices.len() % 3 != 0 ||
+        uv.len() % 2 != 0 || normals.len() % 3 != 0 ||
+        faces.len() > 2048 || source.len() != faces.len() || corners.len() != faces.len() * 3 ||
+        span.slot >= 32 || span.polygon.to_u64() + rows.len() > 0xffffffff { return 0 }
+    let next = rows[0].start
+    let order = Vec.new<u32>()
+    let work = Vec.new<ObjPoint>()
+    for r in rows {
+        if r.kind != OBJ_FACE || r.error != 0 || r.start != next || r.end < next ||
+            r.end > indices.len() / 3 { return 0 }
+        let count = r.end - next
+        if count < 3 || count > 1024 { return 6 }
+        if span.corner.to_u64() + count > 0xffffffff { return 0 }
+        let ids = indices[next * 3..r.end * 3]
+        for j in 0..count {
+            let at = j * 3
+            if ids[at].to_u64() >= positions.len() { return 8 }
+            let t = ids[at + 1]
+            let n = ids[at + 2]
+            if t == OBJ_MISSING { span.missing_uv = 1 }
+            else if t.to_u64() >= uv.len() / 2 { return 8 }
+            if n != OBJ_MISSING && n.to_u64() >= normals.len() / 3 { return 8 }
+        }
+        let size = (count - 2) * 3
+        if count > 3 {
+            if order.len() < size {
+                order.reserve(size - order.len())
+                while order.len() < size { order.push(0) }
+            }
+            let code = obj_polygon(positions, ids, mut order[..size], mut work)
+            if code != 1 { return code }
+        }
+        for tri in 0..(count - 2) {
+            let index = span.written.to_u64()
+            if index >= faces.len() { return 7 }
+            let vertices = [0u32; 3]
+            let origin = [0u32; 3]
+            for k in 0..3u64 {
+                let local = if count == 3 { k.to_u32() } else { order[3 * tri + k] }
+                if local.to_u64() >= count { return 0 }
+                let offset = 3 * local.to_u64()
+                vertices[k] = ids[offset]
+                origin[k] = span.corner + local
+                corners[3 * index + k] = obj_attributes(ids[offset..offset + 3], uv, normals)
+            }
+            faces[index] = Triangle {
+                a: vertices[0], b: vertices[1], c: vertices[2], slot: span.slot,
+            }
+            source[index] = Provenance { polygon: span.polygon, corners: origin }
+            span.written += 1
+        }
+        span.corner += count.to_u32()
+        span.polygon += 1
+        next = r.end
+    }
+    1
+}

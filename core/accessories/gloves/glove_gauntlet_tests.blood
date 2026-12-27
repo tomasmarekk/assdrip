@@ -1,0 +1,102 @@
+namespace ad_core
+
+priv fn example_gauntlet() -> GauntletPlan {
+    GauntletPlan {
+        root: panel_zero(),
+        hand: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        length: 1.0, centre: panel_zero(), scale: 0.0,
+        frame: PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) },
+        rotation: [0.0; 4], tips: panel_zero(), arch: 0.0, active: 0, mid: panel_zero(), size: panel_zero(),
+    }
+}
+
+@tag("native")
+test "glove gauntlet requires a round open cuff opposite a lateral thumb" {
+    let points: Vec<Position> = []
+    for i in 0..16u64 {
+        let angle = i.to_f64() * DRESS_TAU / 16.0
+        let up = provide { DressMath } { foot_pitch(angle)[1] }
+        points.push(point3(0.10 * up.y, 0.94, 0.10 * up.z))
+    }
+    points.push(point3(-0.12, 0.0, 0.04))
+    points.push(point3(0.12, 0.13, -0.04))
+    points.push(point3(-0.12, 0.23, 0.0))
+    points.push(point3(0.12, 0.25, 0.0))
+    let g = example_gauntlet()
+    let centered = provide { DressMath } { gauntlet_profile(points, mut g) }
+    assert centered is .None
+    points.push(point3(0.21, 0.26, 0.03))
+    let valid = provide { DressMath } { gauntlet_profile(points, mut g) }
+    let .Some(tip) = valid else { assert false; return }
+    assert dot3(g.frame.x, cross3(g.frame.y, g.frame.z)) > 0.0 && g.centre.y > tip.y
+    let sparse = provide { DressMath } { gauntlet_profile(points[8..points.len()], mut g) }
+    assert sparse is .None
+    for _ in 0..8u64 { points.push(point3(0.0, 0.94, 0.0)) }
+    let closed = provide { DressMath } { gauntlet_profile(points, mut g) }
+    assert closed is .None
+}
+
+test "glove gauntlet identity preserves a rigid cuff and rejects a missing plan" {
+    let g = example_gauntlet()
+    let p = [point3(0.1, 0.9, 0.0)]
+    let a = p
+    let b = [panel_zero()]
+    assert !gauntlet_apply(g, mut a, mut b)
+    g.scale = 1.0
+    g.rotation[3] = 1.0
+    g.active = 1
+    assert gauntlet_apply(g, mut a, mut b)
+    assert p[0] == a[0] && p[0] == b[0]
+}
+
+@tag("native")
+test "gauntlet probe pages reject malformed cursors, lengths and points" {
+    let source = [panel_zero(); 64]
+    source[63] = point3(0.3, 1.0, 0.22)
+    let g = example_gauntlet()
+    let joints = [panel_zero(); 10]
+    let rigid = [head_axis(0); 64]
+    let seated = [head_axis(2); 64]
+    assert fit_gauntlet(source, source, [], mut g, mut rigid[..0], mut seated[..0]) == 3
+    assert g.stage == 1 && g.next == 0
+    assert fit_gauntlet(source, source[..63], joints, mut g, mut rigid, mut seated) == 0
+    assert fit_gauntlet(source, source, joints, mut g, mut rigid[..63], mut seated) == 0
+    assert fit_gauntlet(source, source, joints[..9], mut g, mut rigid, mut seated) == 0
+    g.stage = 3
+    assert fit_gauntlet(source, source, joints, mut g, mut rigid, mut seated[..63]) == 0
+    g.stage = 1
+    g.next = 64
+    assert fit_gauntlet(source, source, joints, mut g, mut rigid, mut seated) == 0
+    assert rigid[0] == head_axis(0) && seated[0] == head_axis(2)
+    g.next = 0
+    source[7].y = std.f64.INFINITY
+    assert fit_gauntlet(source, source, joints, mut g, mut rigid, mut seated) == 0
+}
+
+@tag("native")
+test "a gauntlet with two plausible wrists cannot publish either placement" {
+    let source = [point3(0.0, 0.5, 0.0); 64]
+    for i in 0..16u64 {
+        let angle = i.to_f64() * DRESS_TAU / 16.0
+        let up = provide { DressMath } { foot_pitch(angle)[1] }
+        source[i] = point3(0.07 * up.y, 0.94, 0.07 * up.z)
+        source[16 + i] = point3(0.07 * up.y, 0.06, 0.07 * up.z)
+    }
+    source[32] = point3(-0.12, 0.0, 0.0)
+    source[33] = point3(0.12, 0.0, 0.0)
+    source[34] = point3(-0.12, 1.0, 0.0)
+    source[35] = point3(0.12, 1.0, 0.0)
+    source[36] = point3(0.21, 0.23, 0.0)
+    source[37] = point3(0.21, 0.77, 0.0)
+    source[38] = point3(0.0, 0.5, 0.1)
+    source[39] = point3(0.0, 0.5, -0.1)
+    let current = [point3(0.0, -1.0, 0.0); 64]
+    let g = example_gauntlet()
+    let joints = [head_axis(1); 10]
+    let rigid = [panel_zero(); 64]
+    let seated = [panel_zero(); 64]
+    assert fit_gauntlet(source, current, [], mut g, mut rigid[..0], mut seated[..0]) == 3
+    assert fit_gauntlet(source, current, joints, mut g, mut rigid, mut seated[..0]) == 3
+    assert g.stage == 3 && g.active == 1
+    assert fit_gauntlet(source, current, joints, mut g, mut rigid, mut seated) == 1
+}

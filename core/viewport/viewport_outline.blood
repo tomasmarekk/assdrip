@@ -1,0 +1,131 @@
+namespace ad_core
+
+// Project both editor overlays after the view changes. Source face ranges
+// refer to the unexpanded garment, not its material-sorted vertex stream.
+@repr(C)
+pub struct OutlineView {
+    pub matrix: [f32; 16]
+    pub mid: [f32; 2]
+    pub size: [f32; 2]
+    pub plane: [f32; 4]
+    pub first: u64
+    pub end: u64
+    pub mode: u32
+    pub finding: [u32; 3]
+    pub review: [u32; 2]
+}
+
+@repr(C) @derive(Copy)
+pub struct OutlinePath {
+    pub xy: [HandlePoint; 6]
+    pub count: u32
+}
+
+@repr(C)
+pub struct OutlineDrawing {
+    pub dots: [HandlePoint; 2048]
+    pub paths: [OutlinePath; 4]
+    pub count: u32
+}
+
+priv const OUTLINE_NONE: u32 = 0xffffffff
+priv const OUTLINE_STRETCH: u32 = 1
+priv const OUTLINE_CONTACT: u32 = 2
+
+priv fn outline_visible(view: OutlineView, id: u32) -> bool {
+    id != OUTLINE_NONE && view.first <= id.to_u64() && id.to_u64() < view.end
+}
+
+priv fn outline_float(p: Position) -> [f32; 3] {
+    [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+}
+
+priv fn outline_side(view: OutlineView, p: [f32; 3]) -> f32 {
+    let n = view.plane
+    (n[0] * p[0] + n[1] * p[1]) + (n[2] * p[2] + n[3])
+}
+
+priv fn outline_lerp(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
+    let s = 1.0f32 - t
+    [a[0] * s + b[0] * t, a[1] * s + b[1] * t, a[2] * s + b[2] * t]
+}
+
+// A scan can show clipped segments. Keep the two endpoint interpolations
+// in the original direction so the section boundary rounds identically.
+priv fn outline_edge(view: OutlineView, from: Position, to: Position, mut path: OutlinePath) {
+    let a = outline_float(from)
+    let b = outline_float(to)
+    let da = outline_side(view, a)
+    let db = outline_side(view, b)
+    if da < 0.0 && db < 0.0 { return }
+    if da < 0.0 { a = outline_lerp(a, b, da / (da - db)) }
+    if db < 0.0 { b = outline_lerp(b, a, db / (db - da)) }
+    let p = handle_clip(view.matrix, a)
+    let q = handle_clip(view.matrix, b)
+    if p[3] > 0.0 && q[3] > 0.0 {
+        let i = path.count.to_u64()
+        path.xy[i] = clip_pixel(view.mid, view.size, p)
+        path.xy[i + 1] = clip_pixel(view.mid, view.size, q)
+        path.count += 2
+    }
+}
+
+priv fn outline_face(view: OutlineView, points: [Position], faces: [Triangle], face: u32,
+                     closed: bool, mut path: OutlinePath) -> bool {
+    let .Some(tri) = load_triangle(points, faces, face.to_u64()) else { return false }
+    if closed {
+        // A mesh review draws a single closed path or nothing.
+        for i in 0..3u64 {
+            let p = outline_float(tri[i])
+            let q = handle_clip(view.matrix, p)
+            if outline_side(view, p) < 0.0 || q[3] <= 0.0 { return true }
+            path.xy[i] = clip_pixel(view.mid, view.size, q)
+        }
+        path.count = 3
+    } else {
+        for i in 0..3u64 { outline_edge(view, tri[i], tri[(i + 1) % 3], mut path) }
+    }
+    true
+}
+
+@export("ad_view_outline")
+pub fn view_outline(view: OutlineView, points: [Position], faces: [Triangle], hits: [u32],
+                    body: [Position], skin: [Triangle], mut out: OutlineDrawing) -> u32 {
+    if view.mode > OUTLINE_CONTACT || view.first > view.end || view.end > faces.len() { return 0 }
+    out.count = 0
+    for i in 0..4u64 { out.paths[i].count = 0 }
+    // Sample before isolation. Do not fill gaps with other faces from the part.
+    let step = (hits.len() + 2047) / 2048
+    let index = 0u64
+    while index < hits.len() {
+        let id = hits[index]
+        index += step
+        if id.to_u64() >= faces.len() { return 0 }
+        if !outline_visible(view, id) { continue }
+        let .Some(tri) = load_triangle(points, faces, id.to_u64()) else { return 0 }
+        let sum = add3(add3(tri[0], tri[1]), tri[2])
+        let p = outline_float(point3(sum.x / 3.0, sum.y / 3.0, sum.z / 3.0))
+        if outline_side(view, p) < 0.0 { continue }
+        let q = handle_clip(view.matrix, p)
+        if q[3] > 0.0 && q[2] >= 0.0 && q[2] < q[3] {
+            out.dots[out.count.to_u64()] = clip_pixel(view.mid, view.size, q)
+            out.count += 1
+        }
+    }
+    for i in 0..2u64 {
+        let id = view.finding[i]
+        if i == 1 && view.mode == OUTLINE_CONTACT {
+            if id != OUTLINE_NONE && !outline_face(view, body, skin, id, false, mut out.paths[i]) { return 0 }
+        } else if (i == 0 || view.mode != OUTLINE_STRETCH) && outline_visible(view, id) {
+            if view.mode == OUTLINE_STRETCH {
+                let a = view.finding[1].to_u64()
+                let b = view.finding[2].to_u64()
+                if a >= points.len() || b >= points.len() { return 0 }
+                outline_edge(view, points[a], points[b], mut out.paths[i])
+            } else if !outline_face(view, points, faces, id, false, mut out.paths[i]) { return 0 }
+        }
+        let face = view.review[i]
+        if outline_visible(view, face) && !outline_face(view, points, faces, face, true, mut out.paths[2 + i]) { return 0 }
+    }
+    1
+}

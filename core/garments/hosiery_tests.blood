@@ -1,0 +1,86 @@
+namespace ad_core
+
+priv fn hosiery_start() -> HosieryScan {
+    HosieryScan { low: 0.226, high: 0.57, bottom: 0.0, top: 1.0, hem: std.f64.INFINITY,
+        seen: 0, next: 0, pass: 0, found: 0 }
+}
+
+test "stockings need a central gap throughout both lower legs across batches" {
+    let lo = point3(-0.2, 0.0, -0.1)
+    let hi = point3(0.2, 1.0, 0.1)
+    let up = PatternBasis { x: point3(1.0, 0.0, 0.0), y: point3(0.0, 1.0, 0.0),
+        z: point3(0.0, 0.0, 1.0) }
+    let points = [panel_zero(); 10]
+    for i in 0..5u64 {
+        points[i] = point3(-0.08, 0.01 + i.to_f64() * 0.1, 0.0)
+        points[5 + i] = mirrored(points[i])
+    }
+    let scan = hosiery_start()
+    let parent = [0u64;1]
+    let row = [HosieryBounds { low: dress_axis(0.0,0.0), high: dress_axis(0.0,0.0) };1]
+    let tags = [0u8;1]
+    let full = Vec.filled(4097, points[0])
+    for i in 0..9u64 { full[i] = points[i] }
+    full[4096] = points[9]
+    assert hosiery_parts(full, lo, hi, up, [], [], mut scan, mut parent, mut row, mut tags) == 4
+    assert scan.next == 4096 && scan.seen != 1023 && scan.pass == 0
+    assert hosiery_parts(full, lo, hi, up, [], [], mut scan, mut parent, mut row, mut tags) == 3
+    assert scan.next == 0 && scan.seen == 1023 && scan.pass == 1
+    assert hosiery_parts(full, lo, hi, up, [], [], mut scan, mut parent, mut row, mut tags) == 0
+    scan = hosiery_start()
+    points[2].x = 0.0
+    assert hosiery_parts(points, lo, hi, up, [], [], mut scan, mut parent, mut row, mut tags) == 2
+}
+
+test "a split leg crosses UV islands but never a waistband" {
+    let p = [
+        dress_axis(-0.12, 0.0), dress_axis(-0.08, 0.30), dress_axis(-0.05, 0.0),
+        dress_axis(-0.08, 0.30), dress_axis(-0.04, 0.70), dress_axis(-0.13, 0.68),
+        dress_axis(0.05, 0.0), dress_axis(0.12, 0.71), dress_axis(0.12, 0.0),
+        dress_axis(-0.18, 0.60), dress_axis(0.18, 1.0), dress_axis(0.18, 0.60),
+    ]
+    let seam = [0u64, 1, 2, 1, 4, 5, 6, 7, 8, 9, 10, 11]
+    let faces = [
+        Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 },
+        Triangle { a: 6, b: 7, c: 8, slot: 0 }, Triangle { a: 9, b: 10, c: 11, slot: 0 },
+    ]
+    let parent = [0u64, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    let bands = [HosieryBounds { low: dress_axis(1.0, 1.0), high: dress_axis(-1.0, -1.0) }; 12]
+    let parts = [0u8; 12]
+    let points = [panel_zero();12]
+    for i in 0..12u64 { points[i] = point3(p[i].x, p[i].z, 0.0) }
+    let lo = point3(-0.2, 0.0, -0.1)
+    let hi = point3(0.2, 1.0, 0.1)
+    let up = PatternBasis { x: point3(1.0, 0.0, 0.0), y: point3(0.0, 1.0, 0.0),
+        z: point3(0.0, 0.0, 1.0) }
+    let scan = hosiery_start()
+    scan.pass = 1
+    for _ in 0..2 {
+        assert hosiery_parts(points, lo, hi, up, faces, seam, mut scan, mut parent, mut bands, mut parts) == 4
+    }
+    assert hosiery_parts(points, lo, hi, up, faces, seam, mut scan, mut parent, mut bands, mut parts) == 1
+    for i in 0..9u64 { assert parts[i] == 1 }
+    for i in 9..12u64 { assert parts[i] == 0 }
+    assert scan.found == 7 && scan.low == 0.045
+    assert scan.hem == 0.045 + (0.57 - 0.045) * 0.60
+    scan.pass = 1
+    seam[7] = 12
+    assert hosiery_parts(points, lo, hi, up, faces, seam, mut scan, mut parent, mut bands, mut parts) == 0
+}
+
+test "the stocking takes body weights while a skirt keeps its longer row" {
+    let body = [point3(-1.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 2.0, 0.0)]
+    let face = Triangle { a: 0, b: 1, c: 2, slot: 0 }
+    let nodes = [BvhNode { low: body[0], high: point3(1.0, 2.0, 0.0), left: 0, right: 0, start: 0, end: 1 }]
+    let weights = [Influence { bone: 1, weight: 1.0 }; 3]
+    let cloth = [Influence { bone: 0, weight: 0.75 }, Influence { bone: 2, weight: 0.25 }]
+    let p = [point3(0.0, 0.6, 0.09); 2]
+    let out = [weights[0]; 3]
+    let ends = [0u32; 2]
+    assert hosiery_bind(body, [face], [0], [0], nodes, [0, 1, 2, 3], weights,
+        p, [0, 1], [0, 2, 2], cloth, 1, mut out, mut ends) == 1
+    assert ends[0] == 2 && ends[1] == 3 && out[2].bone == 1 && out[2].weight == 1.0
+    assert out[0].bone == 0 && out[1].bone == 2 && out[1].weight == 0.25
+    assert hosiery_bind(body, [face], [0], [0], nodes, [0, 1, 2, 3], weights,
+        p, [0, 1], [0, 2, 2], cloth, 1, mut out[..2], mut ends) == 0
+}

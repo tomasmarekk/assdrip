@@ -1,0 +1,165 @@
+namespace ad_core
+
+priv fn drag_test_frame() -> HandleDrag {
+    HandleDrag {
+        inverse: [
+            0.5, 0.0, 0.0, 0.0,
+            0.0, 2.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            1.2, 0.3, 0.4, 1.0,
+        ],
+        parent: [0.0, 0.0, 0.0, 1.0],
+        axes: [head_axis(0), head_axis(1), head_axis(2)],
+        center: point3(0.0, 0.1, 0.0),
+        anchor: point3(0.0, 0.2, 0.0),
+        part: 0, original: drag_test_placement(),
+    }
+}
+
+priv fn drag_test_placement() -> Placement {
+    Placement { mm: panel_zero(), angles: panel_zero(), scale: 1.0, factors: point3(2.0, 0.5, 1.0) }
+}
+
+@tag("native")
+test "gizmo drag moves on a panel axis with translation excluded from the inverse" {
+    let drag = drag_test_frame()
+    drag.part = 1
+    let edit = drag_test_placement()
+    let amount = 0.0f64
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_MOVE, 0.02, mut edit, mut amount) }) == 1
+    assert amount == 0.02 && edit.mm.x == 10.0 && edit.mm.y == 0.0 && edit.mm.z == 0.0
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_MOVE, -0.0, mut edit, mut amount) }) == 2 && edit.mm.x == 10.0
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_MOVE, std.f64.INFINITY, mut edit, mut amount) }) == 0
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), 4, 0.2, mut edit, mut amount) }) == 0
+}
+
+@tag("native")
+test "gizmo drag scale reports the multiplier even at layout bounds" {
+    let drag = drag_test_frame()
+    let edit = drag_test_placement()
+    let amount = 0.0f64
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_SCALE, 0.0, mut edit, mut amount) }) == 2 && amount == 1.0
+    edit.scale = 20.0
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_SCALE, 12.0, mut edit, mut amount) }) == 1
+    assert edit.scale == 10000.0 && amount > 8103.0 && amount < 8104.0
+    assert edit.mm.y == -999900.0
+    edit.scale = 0.001
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_SCALE, -12.0, mut edit, mut amount) }) == 1
+    assert edit.scale == 0.00001 && amount > 0.00012 && amount < 0.00013
+}
+
+@tag("native")
+test "gizmo drag rotates around the garment anchor and preserves the panel offset" {
+    let drag = drag_test_frame()
+    let edit = drag_test_placement()
+    let amount = 0.0f64
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_ROTATE, 1.5707963267948966, mut edit, mut amount) }) == 1
+    assert (edit.angles.x - 90.0).abs() < 1e-10
+    assert (edit.mm.y - 100.0).abs() < 1e-10 && (edit.mm.z + 100.0).abs() < 1e-10
+    let prior = edit.mm
+    drag.part = 1
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_ROTATE, -1.5707963267948966, mut edit, mut amount) }) == 1
+    assert edit.mm.y == prior.y && edit.mm.z == prior.z && edit.angles.x.abs() < 1e-10
+}
+
+@tag("native")
+test "a scale drag preserves the sign of the original zero anchor offset" {
+    let drag = drag_test_frame()
+    drag.center = point3(-0.0, 0.0, -0.0)
+    drag.anchor = point3(-0.0, -0.0, -0.0)
+    let edit = panel(1.0, 0.0, 0, 0).edit
+    let amount = 0.0f64
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_SCALE, 0.01, mut edit, mut amount) }) == 1
+    assert edit.mm.x.to_bits() == 0x8000000000000000
+}
+
+@tag("native")
+test "selected pivot uses the source panel and composes rotations without parent scale" {
+    let world = drag_test_placement()
+    world.mm = point3(500.0, 0.0, 0.0)
+    world.angles.z = 90.0
+    let edit = panel(2.0, 0.5, 0, 1).edit
+    edit.angles.y = 90.0
+    let frame = drag_test_frame()
+    let points = [panel_zero(), point3(2.0, 0.0, 0.0), point3(0.0, 2.0, 0.0), head_splat(200.0)]
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 0 }]
+    assert (provide { DressMath } { gizmo_target(world, [edit], points, faces, mut frame) }) == 1
+    assert frame.part == 1 && frame.center.x.abs() < 1e-12 && (frame.center.y - 3.0).abs() < 1e-12
+    assert (frame.axes[2].y - 1.0).abs() < 1e-12 && (frame.axes[0].z + 1.0).abs() < 1e-12
+    assert (frame.anchor.x - 1.5).abs() < 1e-12 && (frame.anchor.y - 1.0).abs() < 1e-12
+}
+
+@tag("native")
+test "garment anchor is in source space while the displayed centre follows all placed points" {
+    let world = drag_test_placement()
+    world.mm = point3(500.0, 0.0, 0.0)
+    let frame = drag_test_frame()
+    let points = [point3(-1.0, 0.0, 0.0), point3(4.0, 3.0, 0.0)]
+    assert (provide { DressMath } { gizmo_target(world, [], points, [], mut frame) }) == 1
+    assert frame.center == point3(1.5, 1.5, 0.0)
+    assert frame.anchor == point3(0.5, 3.0, 0.0) && frame.part == 0
+}
+
+@tag("native")
+test "a rejected frame preserves the last anchor" {
+    let frame = drag_test_frame()
+    let world = drag_test_placement()
+    let points = [head_axis(0), head_axis(1), head_axis(2)]
+    let faces = [Triangle { a: 0, b: 1, c: 3, slot: 0 }]
+    assert (provide { DressMath } { gizmo_target(world, [], [], [], mut frame) }) == 0
+    assert (provide { DressMath } { gizmo_target(world, [], points, faces, mut frame) }) == 0
+    assert (provide { DressMath } { gizmo_target(world, [drag_test_placement()], points, [], mut frame) }) == 0
+    assert (provide { DressMath } { gizmo_target(world, [drag_test_placement()], points, faces, mut frame) }) == 0
+    faces[0].c = 2
+    assert (provide { DressMath } { gizmo_target(world, [drag_test_placement(), drag_test_placement()], points, faces, mut frame) }) == 0
+    points[0].z = std.f64.NAN
+    assert (provide { DressMath } { gizmo_target(world, [drag_test_placement()], points, faces, mut frame) }) == 0
+    assert (provide { DressMath } { gizmo_target(world, [], points, [], mut frame) }) == 0
+    world.factors.z = 0.0
+    assert (provide { DressMath } { gizmo_target(world, [], points[1..], [], mut frame) }) == 0
+    assert frame.anchor == point3(0.0, 0.2, 0.0)
+}
+
+@tag("native")
+test "world translation preserves the inverse identity cofactor signs" {
+    let drag = drag_test_frame()
+    let edit = drag_test_placement()
+    edit.mm = head_splat(-0.0)
+    let amount = 0.0f64
+    assert (provide { DressMath } { gizmo_drag(drag, head_axis(0), HANDLE_MOVE, -0.5, mut edit, mut amount) }) == 1
+    assert edit.mm.x == -500.0 && edit.mm.y.to_bits() == 0 && edit.mm.z.to_bits() == 0
+}
+
+test "finite bounds survive an overflowing sum while invalid vertices fail" {
+    let a = point3(1e308, 1e308, -1e308)
+    let b = point3(1e308, -1e308, 1e308)
+    let c = point3(-1e308, 1e308, 1e308)
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let points = [a, b, c]
+    let box = Bounds { low: panel_zero(), high: panel_zero() }
+    assert retention_bounds(points, mut box) == 1
+    assert box.low.x == -1e308 && box.high.y == 1e308
+    let .Some(mid) = panel_center(points, faces) else { assert false
+        return }
+    assert mid == panel_zero()
+    points[1].y = std.f64.NEG_INFINITY
+    assert panel_center(points, faces) is .None
+    assert retention_bounds(points, mut box) == 0
+}
+
+@tag("native")
+test "the exact matrix edit moves ten millimetres under a rotated nonuniform parent" {
+    let world = identity_placement()
+    world.angles.z = 90.0
+    world.factors = point3(2.0, 0.7, 1.0)
+    let target = drag_test_frame()
+    let corners = [panel_zero(), head_axis(0), head_axis(1)]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    assert (provide { DressMath } { gizmo_target(world, [identity_placement()], corners, faces, mut target) }) == 1
+    let edit = target.original.clone()
+    let amount = 0.0f64
+    let moved = provide { DressMath } {
+        gizmo_drag(target, target.axes[0], HANDLE_MOVE, 0.020, mut edit, mut amount)
+    }
+    assert moved == 1 && (edit.mm.x - 10.0).abs() < 1e-8
+}

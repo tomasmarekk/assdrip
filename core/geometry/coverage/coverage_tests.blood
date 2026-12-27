@@ -1,0 +1,113 @@
+namespace ad_core
+
+priv fn coverage_leaf(z: f64, first: u64) -> BvhNode {
+    BvhNode {
+        low: point3(-2.0, -2.0, z), high: point3(2.0, 2.0, z),
+        left: 0, right: 0, start: first, end: first + 1,
+    }
+}
+
+test "coverage accepts both segment endpoints, both windings, and no distant sheet" {
+    let zero = point3(0.0, 0.0, 0.0)
+    let up = point3(0.0, 0.0, 1.0)
+    let f = [tri(0, 1, 2)]
+    for z in [0.0f64, 0.035, -0.001, 0.035001] {
+        let p = [point3(-1.0, -1.0, z), point3(1.0, -1.0, z), point3(0.0, 1.0, z)]
+        let nodes = [coverage_leaf(z, 0)]
+        let expected: u8 = if z >= 0.0 && z <= 0.035 { 2 } else { 1 }
+        assert coverage_ray(zero, up, p, f, [0], nodes) == expected
+        assert coverage_ray(zero, up, p, [tri(2, 1, 0)], [0], nodes) == expected
+        assert coverage_ray(zero, zero, p, f, [0], nodes) == 1
+        assert coverage_ray(point3(1.0, 1.0, 0.0), up, p, f, [0], nodes) == 1
+    }
+}
+
+test "coverage walks a filtered tree, caches shared vertices and validates the visited leaves" {
+    let a = point3(-0.2, -0.2, 0.0)
+    let b = point3(0.2, -0.2, 0.0)
+    let c = point3(0.0, 0.2, 0.0)
+    let p = [a, b, c]
+    let up = point3(0.0, 0.0, 1.0)
+    let ns = [up, up, up]
+    let f = [tri(0, 1, 2)]
+    let cloth = [
+        point3(-1.0, -1.0, 0.01), point3(1.0, -1.0, 0.01), point3(0.0, 1.0, 0.01),
+        point3(-1.0, -1.0, 0.10), point3(1.0, -1.0, 0.10), point3(0.0, 1.0, 0.10),
+    ]
+    let panels = [tri(0, 1, 2), tri(3, 4, 5), tri(0, 0, 0)]
+    let root = BvhNode {
+        low: cloth[0], high: point3(1.0, 1.0, 0.1), left: 1, right: 2, start: 0, end: 2,
+    }
+    let nodes = [root, coverage_leaf(0.10, 0), coverage_leaf(0.01, 1)]
+    let cache = [0u8, 0, 0]
+    let keep = [1u8]
+    assert coverage_narrow(p, ns, f, cloth, panels, [1, 0], nodes, mut cache, mut keep) == 1
+    assert keep[0] == 1 && cache[..].eq([2, 2, 2])
+    // All corners are already covered. The reverse centre ray is exposed.
+    assert coverage_narrow(p, ns, [tri(2, 1, 0)], cloth, panels, [1, 0], nodes, mut cache, mut keep) == 1
+    assert keep[0] == 0
+    keep[0] = 1
+    assert coverage_narrow(p, ns, f, cloth, panels, [1, 5], nodes, mut cache, mut keep) == 0
+    assert coverage_narrow(p, ns, f, cloth, panels, [1], nodes, mut cache, mut keep) == 0
+    assert coverage_narrow(p, ns, f, cloth, panels, [1, 0], nodes, mut cache[..2], mut keep) == 0
+    nodes[0].left = 0
+    assert coverage_narrow(p, ns, f, cloth, panels, [1, 0], nodes, mut cache, mut keep) == 0
+}
+
+test "pose normals span pages, hits stay cached and malformed cursors are rejected" {
+    let p = [point3(-0.2, -0.2, 0.0), point3(0.2, -0.2, 0.0), point3(0.0, 0.2, 0.0)]
+    let cloth = [point3(-1.0, -1.0, 0.01), point3(1.0, -1.0, 0.01), point3(0.0, 1.0, 0.01)]
+    let f = [tri(0, 1, 2)]
+    let nodes = [coverage_leaf(0.01, 0)]
+    let body = Vec.filled<Triangle>(1025, f[0])
+    body[1024] = tri(2, 1, 0)
+    let ns = [point3(0.0, 0.0, 0.0); 3]
+    let cache = [0u8; 3]
+    let keep = Vec.filled<u8>(1025, 1)
+    let state = SurfacePass { stage: 0, next: 0, total: 0 }
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 2
+    assert ns[0].z == 1.0 && state.stage == 1 && state.next == 0 && cache[0] == 0
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 2
+    assert state.next == 1024 && cache[..].eq([2, 2, 2]) && keep[1023] == 1 && keep[1024] == 1
+    state.next = 512
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 0
+    state.next = 1024
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 1
+    assert state.next == 1025 && keep[1023] == 1 && keep[1024] == 0
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 0
+    state = SurfacePass { stage: 0, next: 0, total: 0 }
+    assert coverage_pose(cloth, f, [], [0], nodes, p, f, mut ns, mut cache,
+        mut keep[..1], mut state) == 0
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, f, mut ns[..2], mut cache,
+        mut keep[..1], mut state) == 0
+    body[1024].c = 3
+    assert coverage_pose(cloth, f, [0], [0], nodes, p, body, mut ns, mut cache,
+        mut keep, mut state) == 0
+}
+
+test "coverage erodes exactly one ring and rejects malformed masks" {
+    let f = [tri(0, 1, 2), tri(2, 3, 4), tri(4, 5, 6), tri(6, 7, 8)]
+    let keep = [0u8, 1, 1, 1]
+    assert coverage_ring(f, 9, mut keep) == 1
+    assert keep[..].eq([0, 0, 1, 1])
+    assert coverage_ring(f, 8, mut keep) == 0
+    assert coverage_ring(f, 9, mut keep[..3]) == 0
+    keep[0] = 2
+    assert coverage_ring(f, 9, mut keep) == 0
+}
+
+test "coverage samples a seam with bounded spacing, including both endpoints" {
+    let p = [point3(0.0, 0.0, 0.0), point3(0.006, 0.0, 0.0), point3(1.0, 0.0, 0.0)]
+    let q = Vec.filled<Position>(70, p[2])
+    let edges = [CoverageEdge { a: 0, b: 0 }, CoverageEdge { a: 0, b: 1 }, CoverageEdge { a: 0, b: 2 }]
+    assert coverage_queries(p, edges, mut q) == 71
+    assert q[0] == p[0] && q[1] == p[0] && q[2] == p[0] && q[3].x == 0.003 && q[4] == p[1]
+    assert q[5] == p[0] && q[37].x == 0.5 && q[69] == p[2]
+    assert coverage_queries(p, edges, mut q[..69]) == 0
+    assert coverage_queries(p[..2], edges, mut q) == 0
+}

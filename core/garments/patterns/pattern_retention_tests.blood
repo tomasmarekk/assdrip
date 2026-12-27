@@ -1,0 +1,61 @@
+namespace ad_core
+
+test "retention vest requires adjacent openings on both sides and an empty core" {
+    let high = point3(0.20, 0.16, 0.30)
+    let box = Bounds { low: scale3(high, -1.0), high }
+    let edges = VestEdges { opening: [[1.0; 12]; 2], neck: [0.5; 2] }
+    let axis = PatternBasis { x: panel_zero(), y: panel_zero(), z: panel_zero() }
+    // A single armhole is inconclusive. The second side completes a pair
+    // and a lower neckline at the back reverses both horizontal signs.
+    let side = [
+        point3(0.2, 0.00, -0.275), point3(0.2, 0.06, -0.175), point3(0.2, 0.06, -0.125),
+        point3(0.2, 0.00, 0.075), point3(0.2, 0.00, 0.125), point3(0.2, 0.00, 0.175),
+    ]
+    assert retention_vest(box, side, mut edges, mut axis) == 2
+    for p in mut side { p.x = -p.x }
+    assert retention_vest(box, side, mut edges, mut axis) == 1
+    assert axis.x.x == 1.0 && axis.y.z == 1.0 && axis.z.y == -1.0
+    assert retention_vest(box, [point3(0.0, 0.16, -0.2)], mut edges, mut axis) == 1
+    assert axis.x.x == -1.0 && axis.y.z == -1.0
+    assert retention_vest(box, [point3(-0.2, 0.0, -0.125)], mut edges, mut axis) == 2
+    assert retention_vest(box, [panel_zero()], mut edges, mut axis) == 3
+    assert retention_vest(Bounds { low: high, high: panel_zero() }, side, mut edges, mut axis) == 0
+}
+
+test "retention cuff evidence accumulates across both sides and expires if a tip rises" {
+    let up = PatternBasis { x: head_axis(0), y: head_axis(1), z: head_axis(2) }
+    let points = [
+        point3(0.0, -0.42, 0.12), point3(0.0, 0.07, -0.12),
+        point3(-0.29, -0.1, 0.0), point3(-0.29, 0.06, 0.0),
+        point3(-0.47, -0.18, 0.0), point3(-0.5, -0.3, 0.0),
+        point3(0.29, -0.1, 0.0), point3(0.29, 0.06, 0.0),
+        point3(0.47, -0.18, 0.0), point3(0.5, -0.3, 0.0),
+    ]
+    let box = Bounds { low: points[0], high: points[0] }
+    assert retention_bounds(points[..6], mut box) == 1
+    assert retention_bounds(points[6..], mut box) == 1
+    assert box.low.x == -0.5 && box.high.z == 0.12
+    let bands = CuffExtents { low: [std.f64.INFINITY; 4], high: [-std.f64.INFINITY; 4] }
+    assert retention_cuffs(box, up, points[..6], mut bands) == 2
+    assert retention_cuffs(box, up, points[6..], mut bands) == 1
+    assert retention_cuffs(box, up, [point3(0.415, 0.04, 0.0)], mut bands) == 1
+    assert retention_cuffs(box, up, [point3(0.416, 0.04, 0.0)], mut bands) == 2
+    assert retention_bounds([head_splat(std.f64.INFINITY)], mut box) == 0
+}
+
+test "retention chest keeps narrow ties behind the torso in both fit modes" {
+    let unit = DressBody { origin: panel_zero(), height: 1.0 }
+    let trunk = [PatternOval { mid: dress_axis(0.0, 0.015), radius: dress_axis(0.085, 0.055) }; 121]
+    let box = Bounds { low: point3(-0.35, 0.0, -0.29), high: point3(0.35, 1.0, 0.29) }
+    let points = [point3(-0.02, 0.0, -0.26), point3(0.02, 0.0, -0.28), point3(0.0, 1.0, 0.29)]
+    let out = [panel_zero(); 3]
+    for close in [0u32, 1] {
+        let range = SkirtRange { source: unit, body: unit, low: 0.62, high: 0.88 }
+        assert retention_chest(range, box, trunk, close, points, mut out) == 1
+        assert out[0].z < -0.04 && out[1].z < -0.04 && out[2].z > 0.07
+        assert out[0].x < out[1].x && out[1].x - out[0].x < 0.012
+        assert out[0].y == 0.62 && out[2].y == 0.88
+        assert retention_chest(range, box, trunk[..120], close, points, mut out) == 0
+        assert retention_chest(range, box, trunk, close, points, mut out[..2]) == 0
+    }
+}

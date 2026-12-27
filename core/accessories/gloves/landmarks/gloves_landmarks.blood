@@ -1,0 +1,277 @@
+namespace ad_core
+
+// Start power iteration on the largest diagonal entry. Strict comparisons
+// keep X, then Y, then Z in the event of a tie.
+priv fn glove_axis(points: [Position], mut axis: Position) -> u32 {
+    if points.len() == 0 { return 0 }
+    let z = point3(0.0, 0.0, 0.0)
+    let sum = z
+    for p in points { sum = add3(sum, p) }
+    let n = points.len().to_f64()
+    let mean = point3(sum.x / n, sum.y / n, sum.z / n)
+    let x = z
+    let y = z
+    let v = z
+    for p in points {
+        let q = sub3(p, mean)
+        x = add3(x, scale3(q, q.x))
+        y = add3(y, scale3(q, q.y))
+        v = add3(v, scale3(q, q.z))
+    }
+    let start = point3(1.0, 0.0, 0.0)
+    if y.y > x.x { start = point3(0.0, 1.0, 0.0) }
+    if v.z > x.x.max(y.y) { start = point3(0.0, 0.0, 1.0) }
+    for _ in 0..10 {
+        let q = add3(add3(scale3(x, start.x), scale3(y, start.y)), scale3(v, start.z))
+        let .Some(dir) = unit3(q) else { return 0 }
+        start = dir
+    }
+    axis = start
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveFinger {
+    pub base: Position
+    pub tip: Position
+    pub height: f64
+}
+
+priv fn glove_candidate(
+    points: [Position], ids: [u64], along: Position, cut: f64, span: f64,
+) -> Option<GloveFinger> {
+    let lo = std.f64.INFINITY
+    let hi = -std.f64.INFINITY
+    let sum = point3(0.0, 0.0, 0.0)
+    for i in ids {
+        let p = points[i]
+        let d = dot3(p, along)
+        lo = lo.min(d)
+        hi = hi.max(d)
+        sum = add3(sum, p)
+    }
+    let height = (hi - lo) / span
+    if height < 0.05 || lo > cut + 0.045 * span { return .None }
+    let n = ids.len().to_f64()
+    let mean = point3(sum.x / n, sum.y / n, sum.z / n)
+    let a = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let b = scale3(a, -1.0)
+    let c = a
+    let d = b
+    for i in ids {
+        let p = points[i]
+        let radial = cross3(sub3(p, mean), along)
+        if dot3(radial, radial) > 0.18 * 0.18 { return .None }
+        let h = dot3(p, along)
+        if h < lo + 0.04 * span {
+            a = low3(a, p)
+            b = high3(b, p)
+        }
+        if h > hi - 0.03 * span {
+            c = low3(c, p)
+            d = high3(d, p)
+        }
+    }
+    .Some(GloveFinger { base: scale3(add3(a, b), 0.5), tip: scale3(add3(c, d), 0.5), height })
+}
+
+/// Walk connected components above the cut in source adjacency order.
+/// Retain the four tallest candidates stably, including equal heights.
+/// Return 1 for an incomplete row, 2 for four candidates or 0 on error.
+priv fn glove_candidates(
+    points: [Position], offsets: [u64], links: [u64], along: Position, cut: f64, span: f64,
+    mut fingers: [GloveFinger],
+) -> u32 {
+    let n = points.len()
+    if n > 5_000_000 || offsets.len() != n + 1 || offsets[0] != 0 || offsets[n] != links.len() ||
+        fingers.len() != 4 || !(span > 0.0 && span.is_finite()) || !finite3(along) ||
+        !cut.is_finite() { return 0 }
+    let seen = Vec.filled<u8>(n, 0)
+    for i in 0..n {
+        if dot3(points[i], along) <= cut { seen[i] = 1 }
+    }
+    // Reuse a single queue for every island in this cut. Reserve at
+    // most 8 KiB up front, allowing larger connected panels to grow.
+    let ids: Vec<u64> = Vec.with_capacity(std.num.min(n, 1024))
+    let count: u64 = 0
+    for i in 0..n {
+        if seen[i] != 0 { continue }
+        seen[i] = 1
+        ids.clear()
+        ids.push(i)
+        let at: u64 = 0
+        while at < ids.len() {
+            let v = ids[at]
+            at += 1
+            if offsets[v] > offsets[v + 1] || offsets[v + 1] > links.len() { return 0 }
+            for k in offsets[v]..offsets[v + 1] {
+                let j = links[k]
+                if j >= n { return 0 }
+                if seen[j] == 0 {
+                    seen[j] = 1
+                    ids.push(j)
+                }
+            }
+        }
+        if ids.len() < 6 { continue }
+        let .Some(f) = glove_candidate(points, ids, along, cut, span) else { continue }
+        let pos = count
+        while pos > 0 && fingers[pos - 1].height < f.height {
+            if pos < 4 { fingers[pos] = fingers[pos - 1] }
+            pos -= 1
+        }
+        if pos < 4 { fingers[pos] = f }
+        count = std.num.min(count + 1, 4)
+    }
+    if count == 4 { 2 } else { 1 }
+}
+
+// A spread scan may consist entirely of disconnected UV islands. Identify
+// four finger tubes by their cross-sections and require a shorter thumb.
+priv fn glove_spread(points: [Position], mut result: [Position]) -> u32 {
+    if points.len() == 0 || points.len() > 48000 || result.len() != 5 { return 0 }
+    let low = points[0].x
+    let high = low
+    for p in points {
+        if !finite3(p) { return 0 }
+        low = low.min(p.x)
+        high = high.max(p.x)
+    }
+    let a = point3(std.f64.INFINITY, std.f64.INFINITY, std.f64.INFINITY)
+    let b = scale3(a, -1.0)
+    let c = a
+    let d = b
+    for p in points {
+        if p.x > high - 0.032 {
+            a = low3(a, p)
+            b = high3(b, p)
+        }
+        if p.x < low + 0.032 {
+            c = low3(c, p)
+            d = high3(d, p)
+        }
+    }
+    let thumb = scale3(add3(a, b), 0.5)
+    let pinky = scale3(add3(c, d), 0.5)
+    if thumb.y < -0.22 || thumb.y >= 0.02 || thumb.y < pinky.y + 0.046 { return 1 }
+    let slice: Vec<Position> = []
+    let status: u32 = 1
+    for i in 0..15u64 {
+        let cut = -0.19f64 - i.to_f64() * 0.006
+        slice.clear()
+        for p in points {
+            if (p.y - cut).abs() < 0.007 { slice.push(p) }
+        }
+        if slice.len() < 52 { continue }
+        slice.sort_by { x, y => x.x.cmp(y.x) }
+        let fingers = [pinky; 4]
+        let count: u64 = 0
+        let start: u64 = 0
+        for end in 1..slice.len() + 1 {
+            if end == slice.len() || slice[end].x - slice[end - 1].x > 0.009 {
+                if end - start > 12 && slice[end - 1].x - slice[start].x > 0.04 {
+                    if count == 4 {
+                        count += 1
+                        break
+                    }
+                    let lo = slice[start]
+                    let hi = lo
+                    for k in start + 1..end {
+                        lo = low3(lo, slice[k])
+                        hi = high3(hi, slice[k])
+                    }
+                    fingers[count] = scale3(add3(lo, hi), 0.5)
+                    count += 1
+                }
+                start = end
+            }
+        }
+        if count != 4 || fingers[3].x >= thumb.x - 0.13 || fingers[0].x - pinky.x >= 0.12 { continue }
+        let valid = true
+        for k in 1..4u64 {
+            let gap = fingers[k].x - fingers[k - 1].x
+            if gap < 0.10 || gap >= 0.22 { valid = false }
+        }
+        if valid {
+            for j in 0..4u64 { result[j] = fingers[j] }
+            result[4] = thumb
+            status = 2
+            if cut < -0.23 { break }
+        }
+    }
+    status
+}
+
+@repr(C) @derive(Copy)
+pub struct GloveAnchor {
+    pub point: Position
+    pub shift: Position
+}
+
+priv fn glove_ease(x: f64) -> f64 {
+    let t = x.clamp(0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+priv fn finger_room(p: Position, depth: f64) -> Position {
+    let ease = glove_ease((-p.y - 0.50) / 0.40)
+    point3(p.x * 0.025 * ease, -0.018 * glove_ease((-p.y - 0.60) / 0.50), depth * 0.12 * ease)
+}
+
+priv fn glove_shift(q: Position, anchors: [GloveAnchor], spread: u32) -> Position needs { DressMath } {
+    let shift = point3(0.0, 0.0, 0.0)
+    let sum = 0.0f64
+    let z = 0.0f64
+    for a in anchors {
+        let v = sub3(q, a.point)
+        let exponent = if spread == 0 { -dot3(v, v) / 0.04 }
+            else { -(v.x * v.x + v.y * v.y + v.z * v.z * 0.4) / (0.145 * 0.145) }
+        // A one-ULP difference can select a different pressure correction
+        // during subsequent contact passes. Match Windows f64::exp.
+        let w = DressMath.exp(exponent)
+        shift = add3(shift, scale3(a.shift, w))
+        sum += w
+        z += w * a.point.z
+    }
+    let norm = sum.max(if spread == 0 { 0.022 } else { 0.003 })
+    shift = point3(shift.x / norm, shift.y / norm, shift.z / norm)
+    if spread == 0 {
+        let fitted = add3(q, shift)
+        fitted.z *= 1.3
+        fitted
+    } else {
+        let cuff = glove_ease((q.y + 0.42) / 0.62)
+        shift = add3(shift, scale3(point3(q.x * 0.20, -0.065, q.z * 0.20), cuff))
+        let depth = q.z - z / norm
+        shift.z += depth * 0.20 * glove_ease((0.2 - q.y) / 0.42)
+        add3(shift, finger_room(q, depth))
+    }
+}
+
+@repr(C) @derive(Copy)
+pub struct GlovePair {
+    pub a: u64
+    pub b: u64
+}
+
+/// One ordered projection of the residual lattice. The rigid turn has
+/// already been removed, so a pure rotation does not consume any slack.
+priv fn glove_balance(links: [GlovePair], limit: f64, mut offsets: [Position]) -> u32 {
+    if !(limit > 0.0 && limit.is_finite()) { return 0 }
+    let largest = 0.0f64
+    for pair in links {
+        let i = pair.a
+        let j = pair.b
+        if i >= offsets.len() || j >= offsets.len() { return 0 }
+        let delta = sub3(offsets[i], offsets[j])
+        let squared = dot3(delta, delta)
+        if squared > limit * limit {
+            largest = largest.max(squared)
+            let correction = scale3(delta, 0.5 - 0.5 * limit / squared.sqrt())
+            offsets[i] = sub3(offsets[i], correction)
+            offsets[j] = add3(offsets[j], correction)
+        }
+    }
+    let stop = limit * 1.001
+    if largest <= stop * stop { 1 } else { 2 }
+}

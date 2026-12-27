@@ -1,0 +1,235 @@
+namespace ad_core
+
+priv fn leaves(a: u64, b: u64, c: u64, d: u64) -> [u64; 4] {
+    [a, b, c, d]
+}
+
+// Push the fixture leaves in reverse order onto the real traversal stack.
+// The tests check both the candidate count and ordered, classified results.
+priv fn leaf_batch(
+    points: [Position], faces: [Triangle], order: [u64], spans: [[u64; 4]],
+    budget: u64, mut hits: [SelfHit],
+) -> u64 {
+    let nodes: Vec<BvhNode> = []
+    let stack: Vec<NodePair> = []
+    for i in 0..spans.len() {
+        let span = spans[spans.len() - 1 - i]
+        stack.push(NodePair { garment: nodes.len(), body: nodes.len() + 1 })
+        nodes.push(test_node(span[0], span[1], 0, 0))
+        nodes.push(test_node(span[2], span[3], 0, 0))
+    }
+    let scan = PairTraversal { pending: spans.len() }
+    let pairs = Vec.filled(spans.len(), NodePair { garment: 0, body: 0 })
+    let n = pair_ranges(nodes, 0, mut scan, mut stack, mut pairs)
+    if n == 0 { return 0 }
+    let count = classify_leaves(points, faces, order, nodes, pairs[..n - 1], budget, mut scan, mut hits)
+    if count == 0 { return 0 }
+    (scan.tested << 32) | count
+}
+
+priv fn unused_hit() -> SelfHit {
+    SelfHit { first: 9, second: 9, coplanar: 9 }
+}
+
+priv fn crossing_points() -> [Position; 6] {
+    [
+        point3(0.0, 0.0, 0.0), point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0),
+        point3(0.25, 0.0, -1.0), point3(0.25, 0.0, 1.0), point3(0.0, 1.0, 1.0),
+    ]
+}
+
+test "self intersections preserve leaf order, sorted IDs and classification" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(3, 4, 5), tri(2, 1, 0)]
+    let leaf = [leaves(0, 3, 0, 3)]
+    let hits = [unused_hit(), unused_hit(), unused_hit()]
+    let stats = leaf_batch(points, faces, [2, 0, 1], leaf, 3, mut hits)
+    assert stats == (3u64 << 32) + 4
+    assert hits[0].first == 0 && hits[0].second == 2 && hits[0].coplanar == 1
+    assert hits[1].first == 0 && hits[1].second == 1 && hits[1].coplanar == 0
+    assert hits[2].first == 1 && hits[2].second == 2 && hits[2].coplanar == 0
+    let split = [leaves(0, 1, 1, 3), leaves(1, 3, 1, 3)]
+    assert leaf_batch(points, faces, [2, 0, 1], split, 3, mut hits) == stats
+    assert hits[0].first == 0 && hits[0].second == 2 && hits[0].coplanar == 1
+    assert hits[1].first == 1 && hits[1].second == 2 && hits[1].coplanar == 0
+    assert hits[2].first == 0 && hits[2].second == 1 && hits[2].coplanar == 0
+}
+
+test "self intersections stop before classifying a pair over budget" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(3, 4, 5), tri(2, 1, 0)]
+    let leaf = [leaves(0, 3, 0, 3)]
+    let hits = [unused_hit(), unused_hit(), unused_hit()]
+    assert leaf_batch(points, faces, [0, 1, 2], leaf, 0, mut hits) == (1u64 << 32) + 1
+    assert hits[0].first == 9
+    assert leaf_batch(points, faces, [0, 1, 2], leaf, 1, mut hits) == (2u64 << 32) + 2
+    assert hits[0].first == 0 && hits[0].second == 1
+    assert hits[1].first == 9
+}
+
+test "self intersections distinguish an opening from an adjacent folded triangle" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(1, 0, 3)]
+    let leaf = [leaves(0, 1, 1, 2)]
+    let hits = [unused_hit()]
+    points[3] = point3(0.25, -0.5, 0.0)
+    assert leaf_batch(points, faces, [0, 1], leaf, 1, mut hits) == (1u64 << 32) + 1
+    points[3].y = 0.5
+    assert leaf_batch(points, faces, [0, 1], leaf, 1, mut hits) == (1u64 << 32) + 2
+    assert hits[0].coplanar == 1
+}
+
+test "self intersections distinguish near-coplanar overlap and disjoint boxes" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let leaf = [leaves(0, 1, 1, 2)]
+    let hits = [unused_hit()]
+    for i in 0..3u64 { points[3 + i] = add3(points[i], point3(0.0, 0.0, 1e-8)) }
+    assert leaf_batch(points, faces, [0, 1], leaf, 1, mut hits) == (1u64 << 32) + 2
+    assert hits[0].coplanar == 1
+    for i in 3..6u64 { points[i].z = 1.01e-8 }
+    assert leaf_batch(points, faces, [0, 1], leaf, 0, mut hits) == 1
+}
+
+test "self intersections reject invalid leaf spans, indices and capacities" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(3, 4, 5)]
+    let order: [u64; 2] = [0, 1]
+    let leaf = [leaves(0, 1, 1, 2)]
+    let hits = [unused_hit()]
+    for span in [leaves(0, 0, 1, 2), leaves(1, 0, 1, 2), leaves(0, 1, 1, 3)] {
+        assert leaf_batch(points, faces, order, [span], 1, mut hits) == 0
+    }
+    assert leaf_batch(points, faces, [9, 1], leaf, 1, mut hits) == 0
+    assert leaf_batch(points, faces, [0, 9], leaf, 1, mut hits) == 0
+    assert leaf_batch(points[..5], faces, order, leaf, 1, mut hits) == 0
+    assert leaf_batch(points, faces, order, leaf, 1, mut hits[..0]) == 0
+    let many = Vec.filled(33, leaf[0])
+    assert leaf_batch(points, faces, order, many, 1, mut hits) == 0
+}
+
+
+test "self intersections resume from a split subtree and keep the hit before the limit" {
+    let points = crossing_points()
+    let faces = [tri(0, 1, 2), tri(3, 4, 5), tri(2, 1, 0)]
+    let nodes = [test_node(0,3,1,2), test_node(0,1,0,0), test_node(1,3,0,0)]
+    let root = NodePair { garment: 0, body: 0 }
+    let stack = [root; 3]
+    let pairs = [root]
+    let hits = [unused_hit(); 3]
+    let scan = PairTraversal {}
+    let order: [u64; 3] = [2,0,1]
+    assert self_intersections(points, faces, [], order, nodes, 2, 0, mut scan,
+        mut stack, mut pairs, mut hits[..0]) == 2
+    assert scan.pending == 2 && scan.tested == 0 && pairs[0].garment == 2 && pairs[0].body == 2
+    let child = [pairs[0]]
+    let part = PairTraversal {}
+    assert self_intersections(points, faces, [], order, nodes, 0, 3, mut part,
+        mut child, mut pairs, mut hits) == 2
+    assert part.pending == 0 && part.tested == 1
+    assert hits[0].first == 0 && hits[0].second == 1 && hits[0].coplanar == 0
+
+    stack[0] = root
+    scan = PairTraversal {}
+    assert self_intersections(points, faces, [], order, nodes, 0, 2, mut scan,
+        mut stack, mut pairs, mut hits) == 2
+    assert scan.pending == 2 && scan.tested == 1
+    assert self_intersections(points, faces, [], order, nodes, 0, 2, mut scan,
+        mut stack, mut pairs, mut hits) == 2
+    assert scan.pending == 1 && scan.tested == 3
+    assert hits[0].first == 0 && hits[0].second == 2 && hits[0].coplanar == 1
+    assert hits[1].first == 9
+    assert self_intersections(points, faces, [], order, nodes, 0, 2, mut scan,
+        mut stack, mut pairs, mut hits) == 0
+}
+
+test "self intersections reject corrupt branch indices and oversized result pages" {
+    let points = crossing_points()
+    let faces = [tri(0,1,2), tri(3,4,5)]
+    let nodes = [test_node(0,2,1,3), test_node(0,1,0,0), test_node(1,2,0,0)]
+    let root = NodePair { garment: 0, body: 0 }
+    let stack = [root; 3]
+    let pairs = [root; 33]
+    let hits = [unused_hit()]
+    let scan = PairTraversal {}
+    assert self_intersections(points, faces, [], [0,1], nodes, 0, 1, mut scan,
+        mut stack, mut pairs[..1], mut hits) == 0
+    nodes[0].right = 2
+    assert self_intersections(points, faces, [], [0,1], nodes, 0, 1, mut scan,
+        mut stack, mut pairs, mut hits) == 0
+    assert self_intersections(points, faces, [0], [0,1], nodes, 0, 1, mut scan,
+        mut stack, mut pairs[..1], mut hits) == 0
+    assert hits[0].first == 9 && scan.tested == 0
+}
+
+test "self intersections stop after an empty page and publish a hit before a budget error" {
+    let points = crossing_points()
+    let faces = [tri(0,1,2),tri(3,4,5)]
+    let nodes = [test_node(0,1,0,0),test_node(1,2,0,0)]
+    let pair = NodePair { garment: 0, body: 1 }
+    let empty = NodePair { garment: 0, body: 0 }
+    let stack = [empty; 34]
+    stack[0] = pair
+    stack[1] = pair
+    let pairs = [empty; 32]
+    let hits = [unused_hit(); 2]
+    let scan = PairTraversal { pending: 34 }
+    let complete = intersection_range(points,faces,[],[0,1],nodes,0,1,
+        mut scan,mut stack,mut pairs,mut hits) { _ => false }
+    assert complete == 3 && scan.tested == 2 && scan.pending == 0
+    assert hits[0].first == 0 && hits[0].second == 1 && hits[1].first == 9
+
+    // Distinct coplanar faces share only an edge. Their bounds overlap,
+    // but no result may be published before the next cancellation poll.
+    let square = [point3(0.0,0.0,0.0), point3(1.0,0.0,0.0),
+        point3(0.0,1.0,0.0), point3(1.0,1.0,0.0)]
+    let flat = [tri(0,1,2),tri(1,3,2)]
+    let at = [pair; 2]
+    let part = PairTraversal { pending: 2 }
+    hits[0] = unused_hit()
+    let status = intersection_range(square,flat,[],[0,1],nodes,0,2,
+        mut part,mut at,mut pairs[..1],mut hits) { tested => tested == 1 }
+    assert status == 1 && part.pending == 1 && part.tested == 1 && hits[0].first == 9
+}
+
+priv fn plan_overlaps(
+    nodes: [BvhNode], workers: u64, mut walk: SelfWalk, mut jobs: [NodePair], cancelled: u64 -> bool,
+) -> u64 {
+    let hits: [SelfHit; 0] = []
+    intersection_range([], [tri(0,1,2); 8], [], [], nodes, workers, 0, mut walk.state,
+        mut walk.stack, mut jobs, mut hits, cancelled)
+}
+
+test "parallel self intersections plan all jobs and stop between pages" {
+    // Eight coincident leaves produce 36 jobs, crossing a range page.
+    let nodes = [
+        test_node(0,8,1,2), test_node(0,4,3,4), test_node(4,8,5,6),
+        test_node(0,2,7,8), test_node(2,4,9,10), test_node(4,6,11,12), test_node(6,8,13,14),
+        test_node(0,1,0,0), test_node(1,2,0,0), test_node(2,3,0,0), test_node(3,4,0,0),
+        test_node(4,5,0,0), test_node(5,6,0,0), test_node(6,7,0,0), test_node(7,8,0,0),
+    ]
+    let root = NodePair { garment: 0, body: 0 }
+    let jobs = [root; 36]
+    let walk = SelfWalk { state: PairTraversal {}, stack: [root; 128] }
+    let status = plan_overlaps(nodes, 2, mut walk, mut jobs) { written => written == 32 }
+    assert status == 1 && walk.state.pending != 0 && jobs[32].garment == 0
+    assert jobs[0].garment == 14 && jobs[0].body == 14
+    walk = SelfWalk { state: PairTraversal {}, stack: [root; 128] }
+    let short = plan_overlaps(nodes, 2, mut walk, mut jobs[..35]) { _ => false }
+    assert short == 37 && walk.state.pending != 0
+    let tail = plan_overlaps(nodes, 2, mut walk, mut jobs[35..]) { _ => false }
+    assert tail == 3 && walk.state.pending == 0 && jobs[35].garment == 7
+    walk = SelfWalk { state: PairTraversal {}, stack: [root; 128] }
+    let invalid = plan_overlaps(nodes, 9, mut walk, mut jobs) { _ => false }
+    assert invalid == 0
+    let count = plan_overlaps(nodes, 8, mut walk, mut jobs) { _ => false }
+    assert count == 38 && walk.state.pending == 0 && walk.state.tested == 0
+    assert jobs[35].garment == 7 && jobs[35].body == 7
+    let seen = [false; 64]
+    for pair in jobs {
+        assert pair.garment >= 7 && pair.garment <= pair.body && pair.body < 15
+        let key = (pair.garment - 7) * 8 + (pair.body - 7)
+        assert !seen[key]
+        seen[key] = true
+    }
+}

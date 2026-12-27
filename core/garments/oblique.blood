@@ -1,0 +1,405 @@
+namespace ad_core
+
+// The cuff edge is often oblique to a horizontal cut. Measure its angle
+// from the outer tips of the original mesh, then level the two sleeves
+// without touching the chest, textures or vertex identities.
+@repr(C)
+pub struct SleevePitch {
+    pub center: f64
+    pub floor: f64
+    pub height: f64
+    pub width: f64
+    pub pivot: [DressAxis; 2]
+    pub angle: [f64; 2]
+}
+
+@export("ad_sleeve_pitch")
+pub fn sleeve_pitch(points: [Position], mut pitch: SleevePitch) -> u32 {
+    if points.len() == 0 { return 1 }
+    let band = empty_band()
+    for p in points {
+        if !finite3(p) { return 0 }
+        include_point(mut band, p)
+    }
+    let h = band.hi.y - band.lo.y
+    if h < 1e-8 { return 1 }
+    let width = (band.hi.x - band.lo.x) / (2.0 * h)
+    if !width.is_finite() || !h.is_finite() { return 0 }
+    if width < 0.4 { return 1 }
+    pitch.center = (band.hi.x + band.lo.x) * 0.5
+    pitch.floor = band.lo.y
+    pitch.width = width
+    pitch.height = h
+    let tips = [dress_axis(0.0, 0.0); 2]
+    let counts = [0u64; 2]
+    for v in points {
+        let x = v.x - pitch.center
+        if x.abs() <= width * h * 0.91 { continue }
+        let side = if x < 0.0 { 0u64 } else { 1u64 }
+        tips[side].x += x.abs() / h
+        tips[side].z += (v.y - pitch.floor) / h
+        counts[side] += 1
+    }
+    for i in 0..2u64 {
+        if counts[i] == 0 { return 0 }
+        let x = tips[i].x / counts[i].to_f64()
+        let y = tips[i].z / counts[i].to_f64()
+        let shoulder = dress_axis(width * 0.34, (y + 0.4 * width).clamp(0.79, 0.86))
+        let angle = provide { DressMath } { DressMath.atan2(x - shoulder.x, -(y - shoulder.z)) }
+        if !angle.is_finite() { return 0 }
+        pitch.pivot[i] = shoulder
+        pitch.angle[i] = (angle - 0.407).clamp(0.0, 1.15)
+    }
+    2
+}
+
+@export("ad_sleeve_level")
+pub fn sleeve_level(pitch: SleevePitch, mut points: [Position]) -> u32 {
+    if !(pitch.height >= 1e-8 && pitch.width >= 0.4) { return 0 }
+    for i in 0..2u64 {
+        let sign = if i == 0 { -1.0f64 } else { 1.0f64 }
+        let pivot = pitch.pivot[i]
+        for p in mut points {
+            let x = sign * (p.x - pitch.center) / pitch.height
+            let blend = pattern_ramp(0.415, 0.69, x / pitch.width)
+            if blend <= 0.0 { continue }
+            let y = (p.y - pitch.floor) / pitch.height
+            let t = -blend * pitch.angle[i]
+            let (s, c) = provide { DressMath } { (DressMath.sin(t), DressMath.cos(t)) }
+            let u = (x - pivot.x) * c - (y - pivot.z) * s + pivot.x
+            let v = (x - pivot.x) * s + (y - pivot.z) * c + pivot.z
+            p.x = pitch.center + sign * (u + blend * pitch.angle[i] * pitch.width * 0.29) * pitch.height
+            p.y = pitch.floor + v * pitch.height
+            if !finite3(p) { return 0 }
+        }
+    }
+    1
+}
+
+// The pose is expressed in a mirrored half-space. Distinguish an unusable
+// arm (1) from a malformed request (0) so a trap cannot change the fit.
+@repr(C)
+pub struct ObliqueArm {
+    pub source: Position
+    pub target: Position
+    pub frame: PatternBasis
+    pub limb: PatternBasis
+    pub span: f64
+    pub reach: f64
+}
+
+priv fn oblique_frame(axis: Position) -> Option<PatternBasis> {
+    let .Some(z) = unit3(cross3(axis, point3(-1.0, 0.0, 0.0))) else { return .None }
+    .Some(PatternBasis { x: cross3(axis, z), y: axis, z })
+}
+
+priv fn oblique_point(rows: [PatternOval], end: f64, pit: f64, t: f64) -> Position {
+    let y = end + (pit - end) * t
+    let oval = pattern_oval(rows, y)
+    point3(oval.mid.x, y, oval.mid.z)
+}
+
+priv fn oblique_pose(
+    target: Position, wrist: Position, end: f64, pit: f64, cuff: f64,
+    rows: [PatternOval], mut arm: ObliqueArm,
+) -> u32 {
+    if rows.len() != 121 || !finite3(target) || !finite3(wrist) ||
+        !end.is_finite() || !pit.is_finite() || !cuff.is_finite() { return 0 }
+    if cuff > 0.64 || wrist.x <= target.x || wrist.y >= target.y { return 1 }
+    let delta = sub3(wrist, target)
+    let reach = pattern_norm(delta)
+    if reach < 0.03 { return 1 }
+    let .Some(limb) = oblique_frame(divide3(delta, reach)) else { return 1 }
+    let a = oblique_point(rows, end, pit, 0.15)
+    let b = oblique_point(rows, end, pit, 0.58)
+    let .Some(axis) = unit3(sub3(a, b)) else { return 1 }
+    if axis.y > -0.3 { return 1 }
+    let .Some(frame) = oblique_frame(axis) else { return 1 }
+    let source = oblique_point(rows, end, pit, 0.52)
+    if !finite3(source) { return 0 }
+    arm = ObliqueArm { source, target, frame, limb, span: 0.0, reach }
+    2
+}
+
+priv fn oblique_project(
+    space: DressBody, sign: f64, pit: f64, boundary: [f64], mut arm: ObliqueArm,
+    points: [Position], mut output: [Position],
+) -> u32 {
+    if points.len() != output.len() || boundary.len() != 121 || sign.abs() != 1.0 ||
+        !finite3(space.origin) || !(space.height >= 1e-8 && space.height.is_finite()) { return 0 }
+    for i in 0..points.len() {
+        let q = sub3(points[i], space.origin)
+        q.x *= sign
+        q = divide3(q, space.height)
+        if !finite3(q) { return 0 }
+        if q.x <= 0.0 || grade_share(pit, boundary, q) <= 0.65 {
+            // No x coordinate outside the sleeve can participate in a cut.
+            output[i] = point3(std.f64.INFINITY, 0.0, 0.0)
+            continue
+        }
+        let v = sub3(q, arm.source)
+        let local = point3(dot3(arm.frame.x, v), dot3(arm.frame.y, v), dot3(arm.frame.z, v))
+        if !finite3(local) { return 0 }
+        output[i] = local
+        arm.span = arm.span.max(local.y)
+    }
+    1
+}
+
+// Two arrays of x/z endpoints bound the changing cross section. Only the
+// last batch supplies the output table, so gap filling runs exactly once.
+priv fn oblique_rows(
+    span: f64, points: [Position], faces: [Triangle], mut cuts: [DressAxis], mut rows: [PatternOval],
+) -> u32 {
+    if !span.is_finite() || cuts.len() != 242 || (rows.len() != 0 && rows.len() != 121) { return 0 }
+    if span < 0.035 { return 1 }
+    let n = 120.0 / span
+    for face in faces {
+        let ids = [face.a.to_u64(), face.b.to_u64(), face.c.to_u64()]
+        for i in 0..3u64 {
+            let ia = ids[i]
+            let ib = ids[(i + 1) % 3]
+            if ia >= points.len() || ib >= points.len() { return 0 }
+            let a = points[ia]
+            let b = points[ib]
+            if a.x == std.f64.INFINITY || b.x == std.f64.INFINITY { continue }
+            if !finite3(a) || !finite3(b) { return 0 }
+            if a.y > b.y {
+                let swap = a
+                a = b
+                b = swap
+            }
+            if b.y - a.y < 1e-8 || b.y < 0.0 { continue }
+            let first = (n * a.y).ceil().clamp(0.0, 121.0).to_u64()
+            let last = (n * b.y).floor().min(120.0).to_u64()
+            if first > last { continue }
+            for k in first..last + 1 {
+                let v = pattern_mix(a, b, (k.to_f64() / n - a.y) / (b.y - a.y))
+                cuts[k].x = cuts[k].x.min(v.x)
+                cuts[k].z = cuts[k].z.min(v.z)
+                cuts[121 + k].x = cuts[121 + k].x.max(v.x)
+                cuts[121 + k].z = cuts[121 + k].z.max(v.z)
+            }
+        }
+    }
+    if rows.len() == 0 { return 2 }
+    for k in 0..121u64 {
+        rows[k] = measured_oval(SectionBounds { low: cuts[k], high: cuts[121 + k] })
+    }
+    if soften_table(mut rows) { 2 } else { 1 }
+}
+
+/// Consume all projected vertices before examining topology, even when
+/// there are no triangles. Only the last face page may finish the table.
+priv fn oblique_trace(
+    space: DressBody, sign: f64, pit: f64, boundary: [f64], points: [Position],
+    faces: [Triangle], mut arm: ObliqueArm, mut local: [Position], mut cuts: [DressAxis],
+    mut rows: [PatternOval], mut next: u64,
+) -> u32 {
+    let n = points.len()
+    if next < n {
+        let end = std.num.min(next + 8192, n)
+        if next % 8192 != 0 || local.len() != end || rows.len() != 0 { return 0 }
+        if oblique_project(space, sign, pit, boundary, mut arm, points[next..end],
+            mut local[next..end]) != 1 { return 0 }
+        if end == n && faces.len() == 0 { return 2 }
+        next = end
+        return 3
+    }
+    let first = next - n
+    if local.len() != n || cuts.len() != 242 || rows.len() != 121 ||
+        first >= faces.len() || first % 512 != 0 { return 0 }
+    if first == 0 {
+        for i in 0..121u64 {
+            cuts[i] = dress_axis(std.f64.INFINITY, std.f64.INFINITY)
+            cuts[121 + i] = dress_axis(-std.f64.INFINITY, -std.f64.INFINITY)
+        }
+    }
+    let end = std.num.min(first + 512, faces.len())
+    let finish = end == faces.len()
+    let count = if finish { 121u64 } else { 0 }
+    let status = oblique_rows(arm.span, local, faces[first..end], mut cuts, mut rows[..count])
+    if status != 2 { return if status == 1 { 2 } else { 0 } }
+    next = n + end
+    if finish { 1 } else { 3 }
+}
+
+@repr(C)
+pub struct UpperArm {
+    pub shoulder: Position
+    pub target: Position
+    pub map: PatternBasis
+    pub seam: f64
+}
+
+/// Rotate the upper sleeve around the cap instead of stretching a fold into
+/// a ridge. The selected horizontal row is still in source garment space.
+/// 0 malformed input, 1 unusable cap or pose, 2 complete shoulder map.
+priv fn oblique_upper(
+    row: [DressAxis], sign: f64, seam: f64, height: f64, radius: f64,
+    source: Position, joint: Position, target: Position, mut out: UpperArm,
+) -> u32 {
+    if sign.abs() != 1.0 || !seam.is_finite() || !height.is_finite() ||
+        !(radius > 0.0 && radius.is_finite()) || !finite3(source) ||
+        !finite3(joint) || !finite3(target) { return 0 }
+    let dst = sub3(joint, target)
+    if dst.y >= -0.035 || dst.x <= 0.0 { return 1 }
+    let box = section_bounds()
+    for p in row {
+        let x = sign * p.x
+        if x >= 0.0 && x >= seam {
+            // Ordered comparisons retain the last equal extremum, including signed zero.
+            box.low.x = if box.low.x < x { box.low.x } else { x }
+            box.low.z = if box.low.z < p.z { box.low.z } else { p.z }
+            box.high.x = if box.high.x > x { box.high.x } else { x }
+            box.high.z = if box.high.z > p.z { box.high.z } else { p.z }
+        }
+    }
+    let section = measured_oval(box)
+    if section.radius.x == 0.0 { return 1 }
+    let shoulder = point3(section.mid.x, height, section.mid.z)
+    let axis = sub3(source, shoulder)
+    if axis.y >= -0.08 || axis.x.abs() > -axis.y { return 1 }
+    let .Some(direction) = unit3(axis) else { return 1 }
+    let .Some(span) = unit3(dst) else { return 1 }
+    let .Some(from) = oblique_frame(direction) else { return 1 }
+    let .Some(to) = oblique_frame(span) else { return 1 }
+    let radial = (0.036 / radius).clamp(0.25, 0.62)
+    let scale = pattern_norm(dst) / pattern_norm(axis)
+    // Keep both products in the same order as frame * scale * inverse frame.
+    let scaled = PatternBasis {
+        x: pattern_rotate(to, point3(radial, 0.0, 0.0)),
+        y: pattern_rotate(to, point3(0.0, scale, 0.0)),
+        z: pattern_rotate(to, point3(0.0, 0.0, radial)),
+    }
+    let map = PatternBasis {
+        x: pattern_rotate(scaled, point3(from.x.x, from.y.x, from.z.x)),
+        y: pattern_rotate(scaled, point3(from.x.y, from.y.y, from.z.y)),
+        z: pattern_rotate(scaled, point3(from.x.z, from.y.z, from.z.z)),
+    }
+    out = UpperArm { shoulder, target, map, seam }
+    2
+}
+
+// The highest row beyond the seam chooses the cap. A row is ordered by
+// x, so the first or last sample alone decides if it crosses that seam.
+priv fn oblique_cap(
+    points: [DressAxis], offsets: [u64], rows: [PatternOval], boundary: [f64],
+    sign: f64, pit: f64, lower: ObliqueArm, target: Position, mut out: UpperArm,
+) -> u32 {
+    if pit > 0.75 { return 1 }
+    if !(pit >= 0.0) { return 0 }
+    let seam = boundary[(pit * 120.0).round().to_u64()]
+    for i in 0..121u64 {
+        let cap = 120 - i
+        if offsets[cap] == offsets[cap + 1] { continue }
+        let edge = if sign > 0.0 { offsets[cap + 1] - 1 } else { offsets[cap] }
+        let x = sign * points[edge].x
+        if !(x >= 0.0 && x > seam) { continue }
+        let radius = pattern_oval(rows,pit - 0.04).radius.x
+        let y = cap.to_f64() / 120.0 - radius * 1.15
+        if !y.is_finite() { return 0 }
+        let k = (y * 120.0).round().clamp(1.0,119.0).to_u64()
+        return oblique_upper(points[offsets[k]..offsets[k + 1]],sign,seam,y,radius,
+            lower.source,lower.target,target,mut out)
+    }
+    1
+}
+
+/// Shoulder rotation requires a matched pair. Check the right side first
+/// even if the left pivot is missing. Both elbows stay usable independently.
+priv fn oblique_shoulders(
+    points: [DressAxis], offsets: [u64], tables: [PatternOval], boundary: [f64],
+    targets: [Position], mut arms: [GradeArm],
+) -> u32 {
+    if !section_layout(offsets,points.len()) || tables.len() != 605 ||
+        boundary.len() != 242 || arms.len() != 2 || targets.len() > 2 { return 0 }
+    if arms[0].lower.span <= 0.0 || arms[1].lower.span <= 0.0 || targets.len() == 0 { return 1 }
+    let right = arms[0].upper
+    let a = oblique_cap(points,offsets,tables[363..484],boundary[0..121],-1.0,
+        arms[0].pit,arms[0].lower,targets[0],mut right)
+    if a != 2 { return a }
+    if targets.len() < 2 { return 1 }
+    let left = arms[1].upper
+    let b = oblique_cap(points,offsets,tables[484..],boundary[121..],1.0,
+        arms[1].pit,arms[1].lower,targets[1],mut left)
+    if b != 2 { return b }
+    arms[0].upper = right
+    arms[1].upper = left
+    2
+}
+
+// Both independent cuffs use the same raw rig snapshot. Shoulder pivots
+// are consumed in order and cannot be published one at a time.
+@repr(C)
+pub struct ObliqueScan {
+    pub source: DressBody
+    pub body: DressBody
+    pub cuff: f64
+    pub joints: [Position; 6]
+    pub present: [u8; 6]
+    pub side: u8
+    pub tracing: u8
+}
+
+priv fn sleeve_target(scan: ObliqueScan, i: u64) -> Position {
+    let v = sub3(scan.joints[i], scan.body.origin)
+    if i < 3 { v.x = -v.x }
+    divide3(v, scan.body.height)
+}
+
+// On each side only a plausible bend may request scratch. A rejected
+// candidate never alters a limb. After the last page, continue with the
+// other side even if this one had no usable cuts.
+@export("ad_oblique_trace")
+pub fn trace_sleeves(
+    mut scan: ObliqueScan, cancelled: u8, points: [Position], faces: [Triangle],
+    sections: [DressAxis], offsets: [u64], tables: [PatternOval], boundary: [f64],
+    mut arms: [GradeArm], mut pose: ObliqueArm, mut local: [Position],
+    mut cuts: [DressAxis], mut rows: [PatternOval], mut next: u64,
+) -> u32 {
+    if scan.side > 2 || scan.tracing > 1 || cancelled > 1 || arms.len() != 2 ||
+        tables.len() != 605 || boundary.len() != 242 || cuts.len() != 242 { return 0 }
+    if scan.tracing == 0 {
+        if next != 0 || local.len() != 0 || rows.len() != 0 { return 0 }
+        for v in scan.present { if v > 1 { return 0 } }
+        while scan.side < 2 {
+            let i = scan.side.to_u64()
+            let elbow = 3 * i + 1
+            if scan.present[elbow] == 1 && scan.present[elbow + 1] == 1 {
+                if cancelled == 1 { return 5 }
+                let base = (3 + i) * 121
+                let status = oblique_pose(sleeve_target(scan, elbow), sleeve_target(scan, elbow + 1),
+                    arms[i].end, arms[i].pit, scan.cuff, tables[base..base + 121], mut pose)
+                if status == 0 { return 0 }
+                if status == 2 && (points.len() != 0 || faces.len() != 0) {
+                    scan.tracing = 1
+                    return 4
+                }
+            }
+            scan.side += 1
+        }
+        let targets = [panel_zero(); 2]
+        let n = 0u64
+        while n < 2 && scan.present[3 * n] == 1 {
+            targets[n] = sleeve_target(scan, 3 * n)
+            n += 1
+        }
+        return oblique_shoulders(sections, offsets, tables, boundary, targets[..n], mut arms)
+    }
+    if scan.side >= 2 || cancelled != 0 { return 0 }
+    let i = scan.side.to_u64()
+    let sign = if i == 0 { -1.0f64 } else { 1.0f64 }
+    let result = oblique_trace(scan.source, sign, arms[i].pit, boundary[121 * i..121 * (i + 1)],
+        points, faces, mut pose, mut local, mut cuts, mut rows, mut next)
+    if result == 1 {
+        let old = arms[i].lower
+        arms[i].lower = pose
+        pose = old
+    }
+    if result == 1 || result == 2 {
+        scan.side += 1
+        scan.tracing = 0
+    }
+    result
+}

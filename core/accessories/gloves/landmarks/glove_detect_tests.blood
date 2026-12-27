@@ -1,0 +1,112 @@
+namespace ad_core
+
+// The original cut is between two automatic search levels. Test it
+// directly, before chirality rejects this intentionally flat glove.
+test "glove short thumb orders the fingers and fused tips fall back" {
+    let points = [panel_zero(); 40]
+    let starts = [-0.39f64, -0.46, -0.50, -0.47, -0.27]
+    let ids = [0u64; 40]
+    let offsets = [0u64; 41]
+    let links: Vec<u64> = []
+    let order = [0u32; 40]
+    let seen = [0u8; 40]
+    let groups = [[0u64; 2]; 5]
+    for finger in 0..5u64 {
+        let start = starts[finger]
+        for j in 0..8u64 {
+            let i = finger * 8 + j
+            ids[i] = i
+            points[i] = point3(finger.to_f64() * 0.12, start + (-0.2 - start) * j.to_f64() / 7.0, 0.0)
+            if j > 0 { links.push(i - 1) }
+            if j < 7 { links.push(i + 1) }
+            offsets[i + 1] = links.len()
+        }
+    }
+    assert digit_islands(points, offsets, links, ids, -0.19, 1, mut seen, mut order, mut groups) == 2
+    assert order[groups[0][0]] == 32
+    let adjacent: Vec<u64> = []
+    let fused = [0u64; 41]
+    for i in 0..40u64 {
+        for j in links[offsets[i]..offsets[i + 1]] { adjacent.push(j) }
+        if i == 0 { adjacent.push(8) }
+        if i == 8 { adjacent.push(0) }
+        fused[i + 1] = adjacent.len()
+    }
+    assert digit_islands(points, fused, adjacent, ids, -0.19, 2, mut seen, mut order, mut groups) == 1
+}
+
+test "glove detection rejects invalid links and fills the last stack slot safely" {
+    let ids = [0u64, 1, 2, 3, 4, 5]
+    let local = [point3(0.0, -0.3, 0.0); 6]
+    let offsets = [0u64, 5, 5, 5, 5, 5, 5]
+    let seen = [0u8; 6]
+    let order = [0u32; 6]
+    let groups = [[0u64; 2]; 5]
+    assert digit_islands(local, offsets, ids[1..], ids, -0.2, 1, mut seen, mut order, mut groups) == 1
+    assert order[0] == 0 && order[1] == 5 && order[5] == 1
+    assert digit_islands(local, offsets, ids[2..], ids, -0.2, 2, mut seen, mut order, mut groups) == 0
+    assert digit_islands(local, offsets, [1u64, 2, 6, 4, 5], ids, -0.2, 3, mut seen, mut order, mut groups) == 0
+    assert digit_islands(local, offsets, ids[1..], [6u64], -0.2, 4, mut seen, mut order, mut groups) == 0
+}
+
+test "glove graph interleaves hands without merging repeated corners or seam links" {
+    let points = [panel_zero(), head_axis(0), panel_zero(), head_axis(1), panel_zero()]
+    let ids = [0u64, 1, 0, 3, 2]
+    let sides = [1u8, 0, 1, 0, 1]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 2, b: 2, c: 4, slot: 0 }]
+    let offsets = [0u64; 6]
+    let links = [0u64; 16]
+    let box = Bounds { low: panel_zero(), high: panel_zero() }
+    let g = DigitGraph { bounds: [box; 2] }
+    for step in 0..6u64 {
+        assert g.stage == step
+        let status = digit_graph(points, faces, sides, mut ids, mut offsets, mut links, mut g)
+        assert status == (if step < 5 { 2u32 } else { 1u32 })
+    }
+    assert g.total == 16 && g.split == 3
+    assert g.bounds[0].high == panel_zero() && g.bounds[1].high == point3(1.0, 1.0, 0.0)
+    assert ids == [0u64, 2, 4, 1, 3]
+    assert offsets == [0u64, 3, 5, 13, 13, 16]
+    assert links == [2u64, 1, 2, 2, 0, 0, 4, 0, 1, 2, 4, 4, 2, 2, 2, 2]
+}
+
+test "glove graph rejects stale row cursors and seams across hands" {
+    let points = [panel_zero(); 3]
+    let ids = [0u64, 1, 0]
+    let sides = [1u8, 1, 0]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let offsets = [0u64; 4]
+    let links = [0u64; 6]
+    let box = Bounds { low: panel_zero(), high: panel_zero() }
+    let g = DigitGraph { bounds: [box; 2] }
+    assert digit_graph(points, faces, sides, mut ids, mut offsets, mut links, mut g) == 0
+    g = DigitGraph { bounds: [box; 2], stage: 3, total: 6 }
+    assert digit_graph(points, faces, sides, mut ids, mut offsets, mut links, mut g) == 0
+    offsets[2] = 7
+    assert digit_graph(points, faces, sides, mut ids, mut offsets, mut links, mut g) == 0
+    g = DigitGraph { bounds: [box; 2], stage: 4, total: 6, next: 4 }
+    assert digit_graph(points, faces, sides, mut ids, mut offsets, mut links, mut g) == 0
+}
+
+test "glove axis ties prefer Y then X and reversing preserves winding" {
+    let size = point3(0.5, 1.0, 0.5)
+    assert columns3(digit_orientation(size, false), size) == size
+    assert columns3(digit_orientation(size, true), size) == point3(0.5, -1.0, -0.5)
+    let upright = point3(0.5, 0.5, 1.0)
+    assert columns3(digit_orientation(upright, false), upright) == point3(0.5, 1.0, 0.5)
+    assert columns3(digit_orientation(point3(1.0, 0.2, 0.5), false), size) == point3(0.5, 0.5, 1.0)
+}
+
+test "finger stack covers just one side while retaining global indices" {
+    let offsets = [0u64, 0, 0, 2, 2]
+    let links = [1u64, 3]
+    let ids = [2u64, 3]
+    let local = [panel_zero(), panel_zero(), point3(0.0, -0.5, 0.0), point3(0.0, -0.4, 0.0)]
+    let seen = [0u8; 4]
+    let order = [0u32; 2]
+    let groups = [[0u64; 2]; 5]
+    assert digit_islands(local, offsets, links, ids, -0.2, 1, mut seen, mut order, mut groups) == 1
+    assert order == [2u32, 3] && seen == [0u8, 0, 1, 1]
+    local[1] = local[2]
+    assert digit_islands(local, offsets, links, ids, -0.2, 2, mut seen, mut order, mut groups) == 0
+}

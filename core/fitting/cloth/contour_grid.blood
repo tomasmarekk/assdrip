@@ -1,0 +1,205 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct ContourGrid {
+    pub used: u64
+    pub rows: u64
+}
+
+// Saturate the floor as a signed 32-bit coordinate before adding the
+// upper corner. The 2^31 bias preserves that extra value and keeps the
+// 33 meaningful bits in the low end of each exact index word.
+priv fn contour_base(x: f64) -> u64 {
+    (x.clamp(-2147483648.0, 2147483647.0) + 2147483648.0).to_u64()
+}
+
+// Exact indices preserve a positive upper corner beyond the signed i32
+// range. Decode on demand for each parallel sample, before scaling.
+priv fn lattice_position(site: ExactSite, pitch: f64) -> Option<Position> {
+    let k = site.key
+    for v in k { if v > 4294967296 { return .None } }
+    .Some(scale3(sub3(point3(k[0].to_f64(), k[1].to_f64(), k[2].to_f64()),
+        head_splat(2147483648.0)), pitch))
+}
+
+priv fn grid_capacity(n: u64) -> bool {
+    n > 0 && (n & (n - 1)) == 0
+}
+
+// The spread-glove pass assigns the same eight IDs without materializing
+// weights. With an exactly full slice every key must already exist.
+@inline(always)
+priv fn contour_corners(
+    base: [u64; 3], mut sites: [ExactSite], mut buckets: [u32],
+    mut ids: [u64; 8], mut used: u64,
+) -> bool {
+    for k in 0..8u64 {
+        let key = [base[0] + (k & 1), base[1] + ((k >> 1) & 1), base[2] + (k >> 2)]
+        let .Some(id) = exact_insert(key, mut sites, mut buckets, used) else { return false }
+        if id == used { used += 1 }
+        ids[k] = id
+    }
+    true
+}
+
+// Resolve the same eight corners for stored stencils and for immediate
+// sampling. A first key of all ones is outside the 33-bit lattice.
+@inline(always)
+priv fn contour_fraction(
+    p: Position, pitch: f64, mut sites: [ExactSite], mut buckets: [u32],
+    mut last: [u64; 3], mut ids: [u64; 8], mut used: u64,
+) -> Option<Position> {
+    let q = divide_field(p, pitch)
+    if !finite3(q) { return .None }
+    let lo = point3(q.x.floor(), q.y.floor(), q.z.floor())
+    let base = [contour_base(lo.x), contour_base(lo.y), contour_base(lo.z)]
+    if last != base {
+        last = base
+        if !contour_corners(base, mut sites, mut buckets, mut ids, mut used) { return .None }
+    }
+    .Some(sub3(q, lo))
+}
+
+/// Append one batch to a shared index. Mutate only private scratch until
+/// the whole lattice succeeds. The next batch may relocate both arrays.
+@export("ad_contour_cells")
+pub fn contour_cells(
+    points: [Position], first: u64, pitch: f64, locked: [u8], floor: f64, height: f64,
+    mut sites: [ExactSite], mut buckets: [u32], mut samples: [ContourSample],
+    mut weights: [f64], mut grid: ContourGrid,
+) -> u32 {
+    // A row always identifies its original garment vertex, even when
+    // short locks and the torso band compact a later page.
+    if first > 0xffffffffffffffffu64 - points.len() ||
+        points.len() != samples.len() || !(pitch > 0.0) || !pitch.is_finite() ||
+        height < 0.0 || !height.is_finite() || !floor.is_finite() ||
+        !grid_capacity(buckets.len()) || sites.len() > 0xffffffff ||
+        grid.used > sites.len() || points.len() > (sites.len() - grid.used) / 8 { return 0 }
+    let count = 0u64
+    let used = grid.used
+    let last = [0xffffffffffffffffu64; 3]
+    let ids = [0u64; 8]
+    for i in 0..points.len() {
+        if first + i < locked.len() && locked[first + i] != 0 { continue }
+        let p = points[i]
+        let strength = 1.0
+        if height > 0.0 {
+            let t = (p.y - floor) / height
+            if !(t >= 0.52 && t < 0.89) { continue }
+            strength = ease_curve((t - 0.52) / 0.067)
+        }
+        let .Some(fraction) = contour_fraction(p, pitch, mut sites, mut buckets, mut last,
+            mut ids, mut used) else { return 0 }
+        samples[count].index = first + i
+        samples[count].strength = strength
+        for k in 0..8u64 {
+            samples[count].nodes[k] = LatticeNode { id: ids[k], weight: layer_weight(fraction, k) }
+        }
+        count += 1
+    }
+    if weights.len() != 0 {
+        if weights.len() < used { return 0 }
+        for i in grid.used..used { weights[i] = 0.0 }
+        if contour_mass(samples[..count], mut weights[..used]) != 1 { return 0 }
+    }
+    grid.rows = count
+    grid.used = used
+    1
+}
+
+/// Walk positive axes in site order and sort at most three destination IDs
+/// per source. This yields the original lexicographic Gauss-Seidel order
+/// without sorting the entire graph. Return one plus the number of links.
+@export("ad_contour_links")
+pub fn contour_links(
+    sites: [ExactSite], buckets: [u32], stop: StopToken, mut pairs: [u64],
+) -> u64 needs { Cancellation } {
+    if sites.len() > pairs.len() / 6 { return 0 }
+    let written = 0u64
+    let first = 0u64
+    while first < sites.len() {
+        if stopped(stop) { return 0 }
+        let count = std.num.min(sites.len() - first, 1024u64)
+        let result = contour_pairs(sites, buckets, first, count, mut pairs[2*written..])
+        if result == 0 || result > 3*count + 1 { return 0 }
+        written += result - 1
+        first += count
+    }
+    written + 1
+}
+
+priv fn contour_pairs(
+    sites: [ExactSite], buckets: [u32], first: u64, count: u64, mut pairs: [u64],
+) -> u64 {
+    if !grid_capacity(buckets.len()) || sites.len() > 0xffffffff || first > sites.len() ||
+        count > sites.len() - first || count > pairs.len() / 6 { return 0 }
+    let written = 0u64
+    for i in first..first + count {
+        let p = sites[i].key
+        for v in p {
+            if v > 4294967296 { return 0 }
+        }
+        let begin = written
+        for axis in 0..3u64 {
+            if p[axis] == 4294967296 { continue }
+            let key = p
+            key[axis] += 1
+            let .Some(id) = exact_lookup(key, sites, buckets) else { return 0 }
+            if id == sites.len() { continue }
+            let at = written
+            while at > begin && pairs[at - 1] > id {
+                pairs[at] = i
+                pairs[at + 1] = pairs[at - 1]
+                at -= 2
+            }
+            pairs[at] = i
+            pairs[at + 1] = id
+            written += 2
+        }
+    }
+    written / 2 + 1
+}
+
+priv fn contour_mass(samples: [ContourSample], mut weights: [f64]) -> u32 {
+    for s in samples {
+        for node in s.nodes {
+            if node.id >= weights.len() { return 0 }
+            weights[node.id] += node.weight
+        }
+    }
+    1
+}
+
+// Below the virtual cut each eligible edge joins at the smaller root.
+// Preserve the original representative of every welded seam, including
+// coincident points on opposite sides of the plane.
+priv fn contour_panels(
+    points: [Position], faces: [Triangle], depth: f64, finish: u8, mut parent: [u64],
+) -> u32 {
+    let n = parent.len()
+    if points.len() != n || finish > 1 { return 0 }
+    // Every pair of a triangle's corners forms an edge. All corners below
+    // the cut therefore belong to one set. Resolve each corner only once.
+    for f in faces {
+        let root = n
+        for raw in [f.a, f.b, f.c] {
+            let i = raw.to_u64()
+            if i >= n { return 0 }
+            if points[i].y > -depth { continue }
+            let node = parent[i]
+            if node >= n { return 0 }
+            if node != i && parent[node] != node {
+                node = opening_root(mut parent, i)
+                if node == n { return 0 }
+            }
+            if node < root {
+                if root < n { parent[root] = node }
+                root = node
+            } else {
+                parent[node] = root
+            }
+        }
+    }
+    if finish == 1 { return opening_islands([], 1, mut parent) }
+    1
+}

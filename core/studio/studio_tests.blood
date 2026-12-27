@@ -1,0 +1,450 @@
+namespace ad_core
+
+test "paint session gates the same piece and always rejects a nested gesture" {
+    let layer = StudioTransaction { count: 1, shown: 1 }
+    let flags = [1u8]
+    for name in ["Brush", "Fabric", "Gravity", "SetFabricResponse", "History", "EndBrush"] {
+        assert studio_admission(name, "", 0.0, 0, 0, 0) == 1
+        let property = name is "Gravity" | "SetFabricResponse"
+        for session in 0..3u8 {
+            // Each submission owns a new request. An accepted property
+            // replaces its input marker with a no-op or a change.
+            layer.session = session
+            layer.update = layer_flag(property)
+            let status = studio_dispatch(name, "", "Coat", [], mut layer, mut flags)
+            if session == 2 {
+                assert status == 10 && layer.effect == 0 && layer.dirty == 0
+                assert layer.update == layer_flag(property)
+            } else if name == "EndBrush" && session == 0 {
+                assert status == 30
+            } else {
+                assert status == 1
+                // A no-op never opens a history entry or dirties the document.
+                if property { assert layer.update == 3 && layer.dirty == 0 && layer.effect == 8 }
+            }
+        }
+    }
+    for name in ["BeginBrush", "Detail", "SetMaterials", "Tailor", "Place", "Solve"] {
+        layer.session = 1
+        assert studio_dispatch(name, "", "Coat", [], mut layer, mut flags) == 10
+    }
+    layer.session = 2
+    assert studio_dispatch("Open", "", "Coat", [], mut layer, mut flags) == 266
+    layer.session = 0
+    assert studio_dispatch("OpenCopy", "", "Coat", [], mut layer, mut flags) == 769
+    layer.session = 1
+    assert studio_dispatch("OpenCopy", "", "Coat", [], mut layer, mut flags) == 266
+    layer.session = 0
+    assert studio_dispatch("Other", "", "Coat", [], mut layer, mut flags) == 0
+    layer.session = 0
+    let stage = [1u8; 64]
+    let notice = [2u8; 112]
+    layer.loading = 7
+    layer.dirty = 1
+    layer.effect = 8
+    assert plan_studio_action([255u8], "", "Coat", [], mut layer, mut flags, mut stage, mut notice) == 0
+    assert layer.loading == 0 && layer.dirty == 0 && layer.effect == 0
+    assert stage[0] == 1 && notice[0] == 2
+}
+
+test "solver bounds and clip availability precede live editor mutation" {
+    let layer = StudioTransaction { count: 1, shown: 1 }
+    let flags = [1u8]
+    let names = ["fit", "conform", "dress", "dressPlaced", "transfer", "adaptWeights", "refine", "smooth"]
+    for i in 0..names.len() {
+        for passes in 0..18u8 {
+            let code = if passes == 0 || passes > 16 { 11u32 } else { i.to_u32() + 2 }
+            for d in [1.0f64, 300.0] {
+                layer.session = 0
+                layer.distance = d
+                layer.passes = passes
+                layer.clip = 1
+                assert studio_dispatch("Solve", names[i], "Coat", [], mut layer, mut flags) == code
+                let bare = if code == 7 || code == 8 { 13u32 } else { code }
+                layer.session = 0
+                layer.distance = d
+                layer.passes = passes
+                layer.clip = 0
+                assert studio_dispatch("Solve", names[i], "Coat", [], mut layer, mut flags) == bare
+            }
+        }
+        for d in [0.99999f64, 300.00001] {
+            layer.session = 0
+            layer.distance = d
+            layer.passes = 8
+            layer.clip = 1
+            assert studio_dispatch("Solve", names[i], "Coat", [], mut layer, mut flags) == 11
+        }
+    }
+    layer.session = 0
+    layer.distance = 1.0
+    layer.passes = 8
+    layer.clip = 1
+    assert studio_dispatch("Solve", "fit ", "Coat", [], mut layer, mut flags) == 12
+    layer.session = 0
+    layer.distance = 1.0
+    layer.passes = 8
+    layer.clip = 1
+    assert studio_dispatch("Solve", [255u8], "Coat", [], mut layer, mut flags) == 12
+}
+
+test "a saved preview never offsets the last drag or reuses stale clearance" {
+    for origin in 0..2u8 {
+        for old in 0..4u8 {
+            for gap in 0..2u8 {
+                for n in [500000u64, 500001] {
+                    let change = preview_plan(n, -1e-9, 1, 0, 0, origin, old, gap)
+                    let same = preview_plan(n, 0.0, 1, 0, 0, origin, old, gap)
+                    let reuse = old > 0 && gap == 1
+                    assert change.source == if reuse { 2u8 } else { 3u8 }
+                    let retained = old == 2 || (old == 3 && gap == 1)
+                    assert (change.basis == 1) == retained
+                    assert (change.basis == 2) == (!reuse && n <= 500000 && old != 2)
+                    assert (change.placing != 0) == (origin == 0)
+                    assert (change.placing == 4) == (origin == 0 && n <= 500000 && !(old == 3 && gap == 1))
+                    assert change.placing != 3
+                    assert (same.placing == 3) == (origin == 0 && n <= 500000 && !retained)
+                    assert (same.placing == 2) == (origin == 0 && retained)
+                    assert (same.placing == 1) == (origin == 0 && n > 500000 && !retained)
+                    assert same.basis == layer_flag(retained)
+                    let manual = preview_plan(n, 0.0, 0, 1, 0, origin, old, gap)
+                    assert manual.source == 1 && manual.basis == 0 && manual.placing == 0
+                }
+            }
+        }
+    }
+    assert preview_plan(12, 0.0, 0, 0, 0, 1, 0, 0).source == 6
+    assert preview_plan(12, 0.0, 0, 3, 1, 1, 0, 0).source == 7
+    assert preview_plan(12, 0.0, 1, 3, 0, 1, 0, 0).source == 0
+}
+
+test "registered cuts retain only the source transform of manual placement" {
+    for cut in 0..4u8 {
+        for locked in 0..2u8 {
+            for raw in 0..2u8 {
+                let ready = tailor_plan(8, 8, 1.0, 0.0, 0, cut, 0, 1, locked, 0, raw, 1)
+                if cut == 0 {
+                    assert ready == if raw == 1 { 2u32 } else { 21u32 }
+                } else if locked == 1 {
+                    assert ready == 3
+                } else {
+                    assert (ready & 16 != 0) == (cut == 1)
+                    assert (ready & 32 != 0) == (cut == 3 && raw == 0)
+                    assert (ready & 15 == 7) == (raw == 1)
+                    assert (ready & 15 == 8) == (cut == 2 && raw == 0)
+                }
+                assert tailor_plan(9, 8, 1.0, 0.0, 0, cut, 0, 1, locked, 0, raw, 1) == 1
+            }
+        }
+    }
+    for hem in [0.02f64, 0.46] {
+        assert tailor_plan(2, 2, 300.0, hem, 1, 0, 0, 1, 0, 1, 0, 0) == 6
+    }
+    for hem in [0.0199f64, 0.46001] {
+        assert tailor_plan(2, 2, 300.0, hem, 1, 0, 0, 1, 0, 1, 0, 0) == 4
+    }
+}
+
+test "placement admission uses the checked gap and preserves the order of diagnostics" {
+    let stage = [1u8; 48]
+    let q = PlacementQuery {
+        edit: PlacementEdit { proposed: identity_placement(), gap: 0.0, target: 0 },
+        document: Document { settings: edit_example() },
+        gate: GapRequest {
+            kind: 2, gap: 0.0, current: 8, requested: 8, visible: 1,
+            solved: 1, explicit: 1, millimeters: 4.0,
+        },
+        count: 500000, accepted_mm: 3.0, base_gap: 0.004, previous: 2,
+    }
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert q.gate.gap == 0.004
+    assert q.plan == preview_plan(500000, 0.001, 1, 0, 0, 0, 2, 1)
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [1.0f32,0.0,0.0,1.0,0.5], []) == 1
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [0.0f32], []) == 3
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [1.0f32,0.0,0.0,1.0,1.01], []) == 3
+    q.document.parts = std.u64.MAX
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 3
+    q.document.parts = 0
+    assert q.plan == PreviewRoute {} && q.delta == 0.0
+    q.base_gap = 0.003
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert q.plan == preview_plan(500000, 0.001, 1, 0, 0, 0, 2, 0)
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 3
+    assert review_layout(mut q, mut stage, [placement(0.0)], [], [], [], [], []) == 3
+    q.document.smoothing = 101
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 3
+    q.document.smoothing = 100
+    q.gate.requested = 7
+    q.gate.millimeters = 31.0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 3
+    q.gate.kind = 3
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 4
+    q.gate.requested = 8
+    q.gate.millimeters = 30.0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert q.gate.gap == 0.03 && q.plan == PreviewRoute {}
+    q.gate.millimeters = 3.0
+    assert review_layout(mut q, mut stage, [identity_placement()], [], [], [], [], []) == 5
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    q.gate.millimeters = 30.0
+    q.document.settings.detail = 0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 5
+    q.gate.kind = 1
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 0
+    q.document.parts = 1
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 0
+    q.document.parts = 0
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 0
+    q.gate.kind = 2
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 3
+    q.document.settings = edit_example()
+    q.gate.explicit = 0
+    q.base_gap = 0.01
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert q.plan == preview_plan(500000, 0.0, 1, 0, 0, 0, 2, 0)
+}
+
+test "surface reuse requires a completed presentation command" {
+    let layer = StudioTransaction { count: 2, shown: 1, outfits: 1 }
+    let flags = [1u8, 1]
+    assert studio_dispatch("Wear", "", "", [0, 1], mut layer, mut flags) == 1025
+    layer.session = 1
+    assert studio_dispatch("Wear", "", "", [0, 1], mut layer, mut flags) == 10
+    for name in ["Show", "Solo", "Rename", "Reorder", "MoveLayer",
+        "SaveOutfit", "ForgetOutfit", "SaveToLibrary", "CheckOutfit", "Scan", "ReviewMask"] {
+        layer.session = 0
+        assert studio_dispatch(name, "", "Coat", [], mut layer, mut flags) == 1025
+        layer.session = 1
+        assert studio_dispatch(name, "", "Coat", [], mut layer, mut flags) == 10
+    }
+    for name in ["Place", "Brush", "History", "Fabric", "Switch", "Open", "Capture",
+        "New", "Start", "ImportProject", "TransferMissing", "Reconnect", "TryOn", "Remove"] {
+        layer.session = 0
+        assert studio_dispatch(name, "", "Coat", [], mut layer, mut flags) & 1024 == 0
+    }
+}
+
+test "layer separation needs a GLB or glTF suffix at the original placement" {
+    let body = DressBody { origin: point3(0.0, 0.0, 0.0), height: 0.0 }
+    let out = DressOutline { flare: 0.0, flared: 0, limbs: 0 }
+    for source in [".glb", ".obj.glb", "sukně.GlB", "a.b/C.gLtF", "piece.gltf"] {
+        assert layer_surface([], body, [0,1,255], source, 0, mut out) == 1
+        assert out.separable == 1 && out.movement == 2 && out.flared == 0
+        assert layer_surface([], body, [], source, 1, mut out) == 1
+        assert out.separable == 0 && out.movement == 0
+    }
+    for source in ["glb", "gltf", "piece.glb.", "a.glb/model", "x.obj", "", " .fbx"] {
+        assert layer_surface([], body, [], source, 0, mut out) == 1
+        assert out.separable == 0
+    }
+    assert layer_surface([], body, [], "x.glb", 2, mut out) == 0
+}
+
+test "surface movement uses all source bytes independently of the visible outline" {
+    let absent: [Position; 0] = []
+    let skirt = [point3(-1.0, 0.0, -0.5), point3(1.0, 0.0, 0.5),
+        point3(-0.2, 1.0, -0.1), point3(0.2, 1.0, 0.1)]
+    let painted = [0u8, 1, 255, 0, 128]
+    let body = DressBody { origin: point3(0.0, 0.0, 0.0), height: 0.0 }
+    let out = DressOutline { flare: 0.0, flared: 0, limbs: 0 }
+    assert layer_surface(absent, body, painted, "", 0, mut out) == 1
+    assert out.movement == 3 && out.flared == 0
+    assert layer_surface(skirt, body, painted, "", 0, mut out) == 1
+    assert out.movement == 3 && out.flared == 1
+    assert layer_surface(skirt[..2], body, painted[..0], "", 0, mut out) == 1
+    assert out.movement == 0 && out.flared == 0
+    assert layer_surface(skirt, body, painted[..0], "", 0, mut out) == 1
+    assert out.movement == 0 && out.flared == 1
+}
+
+test "nonzero movement counts unaligned lanes and short tails without carry" {
+    let body = DressBody { origin: point3(0.0, 0.0, 0.0), height: 0.0 }
+    let out = DressOutline { flare: 0.0, flared: 0, limbs: 0 }
+    for value in 0..256u64 {
+        let map = [0u8; 20]
+        for j in 1..map.len() {
+            map[j] = value.to_u8()
+            let expected = if value == 0 { 0u32 } else { j.to_u32() }
+            assert layer_surface([], body, map[1..], "", 0, mut out) == 1
+            assert out.movement == expected && out.flared == 0
+            assert layer_surface([], body, map[1..j + 1], "", 0, mut out) == 1
+            assert out.movement == expected && out.flared == 0
+        }
+    }
+}
+
+test "only current visible placements survive encoding and lost bases cannot be refreshed" {
+    for facts in 0..16 {
+        let current = facts & 1 == 0 && facts & 2 != 0 && facts & 4 != 0
+        for hit in 1..3u8 {
+            assert placement_completion(hit, 0, facts) == (if current { 5u8 } else { 0u8 })
+            assert placement_completion(hit, 2, facts) == 0
+        }
+        for publish in 1..5u8 {
+            let expected = if !current { 0u8 }
+                else if publish == 4 && facts & 8 == 0 { 2u8 }
+                else { publish }
+            assert placement_completion(0, publish, facts) == expected
+        }
+        assert placement_completion(0, 0, facts) == 0
+        assert placement_completion(0, 5, facts) == 0
+    }
+}
+
+test "preview and commit use the same style for every Studio cut" {
+    let expected = [0u8, 1, 1, 3, 3, 3, 3, 2]
+    for i in 0..expected.len() {
+        let style = placement_style(i.to_u8())
+        assert style == expected[i]
+        let commit = tailor_plan(2, 2, 75.0, 0.0, 0, style, 0, 1, 0, 0, 0, 1)
+        assert (commit & 16 != 0) == (style == 1 || style == 0)
+        assert (commit & 32 != 0) == (style == 3)
+        assert (commit & 15 == 8) == (style == 2)
+    }
+    assert placement_style(8) == 255 && placement_style(255) == 255
+}
+
+test "tailoring checks new layout, clearance errors and the uncut dress route" {
+    let stage = [1u8; 48]
+    let q = PlacementQuery {
+        edit: PlacementEdit { proposed: identity_placement(), gap: 0.0, target: 0 },
+        document: Document { settings: edit_example() },
+        gate: GapRequest { kind: 0, gap: 0.002, current: 2, requested: 1, explicit: 1, millimeters: 31.0 },
+        distance: 45.0, dress: 1, accepted_mm: 2.0,
+    }
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 11
+    assert q.gate.gap == 0.002
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [1.1f32], []) == 11
+    q.gate.millimeters = 5.0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert q.gate.gap == 0.005
+    q.gate.requested = 2
+    assert review_layout(mut q, mut stage, [], [], [], [], [], []) == 1
+    assert review_layout(mut q, mut stage, [placement(0.0)], [], [], [], [], []) == 1
+    assert review_layout(mut q, mut stage, [placement(1.0)], [2,1], [], [], [], []) == 1
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [1.1f32], []) == 1
+    q.document.settings.detail = 0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    q.document.settings = edit_example()
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 26
+    assert q.gate.gap == 0.005
+    q.gate.frozen = 1
+    q.has_hem = 1
+    q.hem = 0.05
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 4
+    q.gate.frozen = 0
+    q.has_hem = 0
+    q.dress = 0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 21
+    q.gate.solved = 1
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+}
+
+test "placement selects only the matching preview for the checked clearance" {
+    let stage = [1u8; 48]
+    for mode in [0u8, 2, 3] {
+        for mask in 0u8..32 {
+            let origin = mask & 1 == 1
+            let q = PlacementQuery {
+                edit: PlacementEdit { proposed: identity_placement(), gap: 0.0, target: 0 },
+                document: Document { settings: edit_example() },
+                gate: GapRequest {
+                    kind: mode, gap: 0.0, current: 8, requested: 8, visible: 1,
+                    solved: layer_flag(mode == 3), explicit: 1, millimeters: 4.0,
+                },
+                distance: 300.0, count: 10, accepted_mm: 3.0,
+                previous: (mask >> 1) & 1, has_fit: (mask >> 2) & 1,
+                base_gap: if mask & 8 == 0 { 0.003f64 } else { 0.004 },
+                fitted_gap: if mask & 16 == 0 { 0.003f64 } else { 0.004 },
+            }
+            let transforms = [if origin { identity_placement() } else { placement(1.0) }]
+            let status = if mode == 0 { 21u32 } else { 1u32 }
+            assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == status
+            let hit = if origin && mask & 10 == 10 { 1u8 }
+                else if !origin && mask & 20 == 20 { 2u8 } else { 0u8 }
+            assert q.hit == hit
+            let expected = if mode == 2 { "" } else if mode == 3 { "Preparing the adjustment" }
+                else if hit == 0 { "Fitting fabric and binding to the skeleton" }
+                else { "Checking the fit and binding to the skeleton" }
+            assert stage[..expected.len()].eq(expected) && stage[expected.len()] == 0
+            let registered = mask & 10 == 10
+            assert q.plan.publish == (if mode == 2 && hit == 0 && registered { 4u8 } else { 0u8 })
+            if mode == 0 {
+                q.gate.requested = 7
+                assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == 1
+                assert q.hit == 0
+                assert stage[..expected.len()].eq(expected) && stage[expected.len()] == 0
+                q.place_only = 1
+                assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == 1
+                let only = "Checking placement without weights"
+                assert q.hit == 0 && stage[..only.len()].eq(only) && stage[only.len()] == 0
+                q.gate.millimeters = 31.0
+                assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == 11
+                assert stage[0] == 0
+            }
+            q.has_fit = 2
+            assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == 0
+        }
+    }
+}
+
+test "only a complete preview miss may replace the origin, the drag or both" {
+    let stage = [1u8; 48]
+    for old in 0u8..4 {
+        for mask in 0u8..16 {
+            let origin = mask & 1 != 0
+            let manual = mask & 2 != 0
+            let fitted = mask & 4 != 0
+            let same = mask & 8 != 0
+            let q = PlacementQuery {
+                edit: PlacementEdit { proposed: identity_placement(), gap: 0.0, target: 0 },
+                document: Document { settings: edit_example() },
+                gate: GapRequest {
+                    kind: 2, gap: 0.0, current: 1, requested: 1, visible: 1,
+                    solved: layer_flag(!manual), explicit: 1, millimeters: 4.0,
+                },
+                count: 100, accepted_mm: 3.0, cut: layer_flag(manual),
+                previous: old, has_fit: layer_flag(fitted),
+                base_gap: if same { 0.004f64 } else { 0.003 },
+                fitted_gap: 0.004, plan: PreviewRoute { publish: 255 },
+            }
+            let transforms = [if origin { identity_placement() } else { placement(1.0) }]
+            assert review_layout(mut q, mut stage, transforms, [], [], [], [], []) == 1
+            let base = old != 0 && same
+            let hit = if origin { base } else { fitted }
+            let publish = if hit { 0u8 } else if origin { 1u8 } else if manual { 2u8 }
+                else if base { 4u8 } else { 3u8 }
+            assert q.plan.publish == publish
+            assert (q.hit != 0) == hit
+        }
+    }
+}
+
+test "only a reconstruction from accepted points shifts the clearance" {
+    let stage = [1u8; 48]
+    for old in 0u8..4 {
+        for same in 0u8..2 {
+            for gap in [4.0f64,4.0000005,4.000002,3.999998] {
+                let q = PlacementQuery {
+                    edit: PlacementEdit { proposed: identity_placement(), gap: 0.0, target: 0 },
+                    document: Document { settings: edit_example() },
+                    gate: GapRequest {
+                        kind: 2, gap: 0.0, current: 8, requested: 8, visible: 1,
+                        solved: 1, explicit: 1, millimeters: gap,
+                    },
+                    count: 500000, accepted_mm: 4.0, previous: old,
+                    base_gap: if same == 1 { gap / 1000.0 } else { 0.016f64 },
+                }
+                assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+                let delta = q.gate.gap - 0.004
+                let reuse = old > 0 && same == 1
+                assert q.delta == if reuse || delta.abs() < 1e-9 { 0.0f64 } else { delta }
+                assert q.plan.source == if reuse { 2u8 } else { 3u8 }
+                q.has_fit = 1
+                q.fitted_gap = q.gate.gap
+                assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+                assert q.hit == 2 && q.delta == 0.0 && q.plan == PreviewRoute {}
+            }
+        }
+    }
+}

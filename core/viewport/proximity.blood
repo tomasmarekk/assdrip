@@ -1,0 +1,235 @@
+namespace ad_core
+
+// The WebView uses a signed half-millimetre texture. Keep construction in
+// binary64 and use binary32 for stored samples and distance comparisons.
+@repr(C) @derive(Copy)
+pub struct DistanceGrid {
+    pub origin: Position
+    pub pitch: f64
+    pub size: [u32; 3]
+}
+
+@repr(C) @derive(Copy)
+pub struct DistanceVoxel {
+    pub point: [f32; 3]
+    pub normal: [f32; 3]
+    pub distance2: f32
+}
+
+priv fn valid_grid(grid: DistanceGrid, count: u64) -> bool {
+    if !finite3(grid.origin) || !grid.pitch.is_finite() || !(grid.pitch > 0.0) { return false }
+    let n = 1u64
+    for d in grid.size {
+        if d == 0 || d > 512 { return false }
+        n *= d.to_u64()
+    }
+    n == count && n <= 1800000
+}
+
+@inline(always)
+priv fn voxel_position(g: DistanceGrid, x: u64, y: u64, z: u64) -> Position {
+    add3(g.origin, scale3(point3(x.to_f64(), y.to_f64(), z.to_f64()), g.pitch))
+}
+
+@inline(always)
+priv fn voxel_xyz(p: Position) -> [f32; 3] {
+    [p.x.to_f32(), p.y.to_f32(), p.z.to_f32()]
+}
+
+@inline(always)
+priv fn offer_voxel(p: [f32; 3], q: [f32; 3], normal: [f32; 3], mut dst: DistanceVoxel) {
+    let x = p[0] - q[0]
+    let y = p[1] - q[1]
+    let z = p[2] - q[2]
+    let d = x * x + y * y + z * z
+    if d < dst.distance2 { dst = DistanceVoxel { point: q, normal, distance2: d } }
+}
+
+priv fn preview_normal(corner: SizeCorner) -> Position {
+    point3(corner.frame[0].to_f64(), corner.frame[1].to_f64(), corner.frame[2].to_f64())
+}
+
+/// Return the remaining sample budget plus two. One indicates that the
+/// proposed neighbourhood exceeds the remaining budget, zero invalid input.
+priv fn distance_seed(
+    g: DistanceGrid, points: [Position], faces: [Triangle], corners: [SizeCorner],
+    budget: u64, mut data: [DistanceVoxel],
+) -> u64 {
+    if !valid_grid(g, data.len()) || budget > 30000000 || faces.len() > 256 ||
+        corners.len() != 3 * faces.len() { return 0 }
+    let remaining = budget
+    let row = g.size[0].to_u64()
+    let plane = row * g.size[1].to_u64()
+    for i in 0..faces.len() {
+        let .Some(tri) = load_triangle(points, faces, i) else { return 0 }
+        let cross = face_cross(tri[0], tri[1], tri[2])
+        if panel_sq(cross) < 1e-28 { continue }
+        let normal = if reverse_normal(cross, corners, i) { scale3(cross, -1.0) } else { cross }
+        let .Some(unit) = unit3(normal) else { return 0 }
+        let low = divide3(sub3(low3(low3(tri[0], tri[1]), tri[2]), g.origin), g.pitch)
+        let high = divide3(sub3(high3(high3(tri[0], tri[1]), tri[2]), g.origin), g.pitch)
+        if !finite3(low) || !finite3(high) { return 0 }
+        let first = [0u64; 3]
+        let end = [0u64; 3]
+        let work = 1u64
+        for axis in 0..3u64 {
+            let max_index = (g.size[axis] - 1).to_f64()
+            let a = (component3(low, axis.to_u32()) - 1.0).ceil()
+            let b = (component3(high, axis.to_u32()) + 1.0).floor()
+            if a > max_index || b < 0.0 { return 0 }
+            first[axis] = a.max(0.0).to_u64()
+            end[axis] = b.min(max_index).to_u64() + 1
+            work *= end[axis] - first[axis]
+        }
+        if work > remaining { return 1 }
+        remaining -= work
+        let n = voxel_xyz(unit)
+        for z in first[2]..end[2] {
+            for y in first[1]..end[1] {
+                for x in first[0]..end[0] {
+                    let p = voxel_position(g,x,y,z)
+                    let q = columns3(tri, closest_bary(tri, p))
+                    offer_voxel(voxel_xyz(p), voxel_xyz(q), n, mut data[x + y * row + z * plane])
+                }
+            }
+        }
+    }
+    remaining + 2
+}
+
+/// Propagate nearest *points* along the three axes in order. Sweeping one
+/// depth slice per call keeps cancellation responsive even for a large mesh.
+priv fn distance_sweep(g: DistanceGrid, slice: u64, reverse: u32, mut data: [DistanceVoxel]) -> u32 {
+    if !valid_grid(g, data.len()) || slice >= g.size[2].to_u64() || reverse > 1 { return 0 }
+    let width = g.size[0].to_u64()
+    let height = g.size[1].to_u64()
+    let strides = [1u64, width, width * height]
+    let z = if reverse == 0 { slice } else { g.size[2].to_u64() - 1 - slice }
+    for j in 0..height {
+        let y = if reverse == 0 { j } else { height - 1 - j }
+        for i in 0..width {
+            let x = if reverse == 0 { i } else { width - 1 - i }
+            let at = x + width * (y + height * z)
+            let p = voxel_xyz(voxel_position(g,x,y,z))
+            let offsets = [i,j,slice]
+            let best = data[at]
+            for k in 0..3u64 {
+                if offsets[k] == 0 { continue }
+                let index = if reverse == 0 { at - strides[k] } else { at + strides[k] }
+                let v = data[index]
+                if v.distance2 < 0.075f32 * 0.075f32 { offer_voxel(p, v.point, v.normal, mut best) }
+            }
+            data[at] = best
+        }
+    }
+    1
+}
+
+priv fn voxel_byte(p: [f32; 3], v: DistanceVoxel) -> u8 {
+    if !v.distance2.is_finite() { return 255 }
+    let projection = (p[0] - v.point[0]) * v.normal[0] + (p[1] - v.point[1]) * v.normal[1] +
+        (p[2] - v.point[2]) * v.normal[2]
+    let distance = v.distance2.sqrt()
+    let mm = if (projection.to_bits() >> 31) != 0 { -distance * 1000.0 } else { distance * 1000.0 }
+    (128.0f32 + 2.0f32 * mm).round().max(0.0).min(255.0).to_u8()
+}
+
+priv fn distance_encode(g: DistanceGrid, data: [DistanceVoxel], mut out: [u8]) -> u32 {
+    if !valid_grid(g,data.len()) || out.len() != data.len() + 28 { return 0 }
+    let origin = voxel_xyz(g.origin)
+    for k in 0..3u64 {
+        put_float(mut out, 4 * k, origin[k])
+        std.bytes.store_u32_le_slice(mut out, 16 + 4 * k, g.size[k])
+    }
+    put_float(mut out, 12, g.pitch.to_f32())
+    let i = 0u64
+    for z in 0..g.size[2].to_u64() {
+        for y in 0..g.size[1].to_u64() {
+            for x in 0..g.size[0].to_u64() {
+                out[i + 28] = voxel_byte(voxel_xyz(voxel_position(g,x,y,z)), data[i])
+                i += 1
+            }
+        }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct DistanceWork {
+    pub grid: DistanceGrid
+    pub remaining: u64
+    pub cursor: u64
+}
+
+// Choose the finest pitch that satisfies both the preview budget and
+// the binary32 transfer header. Keep the span calculation in metres.
+priv fn distance_grid(points: [Position]) -> Option<DistanceGrid> {
+    let (lo, hi) = dress_bounds(points)
+    let span = sub3(hi, lo)
+    let longest = span.x.max(span.y).max(span.z)
+    if !finite3(span) || span.x.min(span.y).min(span.z) < 0.0 || longest < 0.01 { return .None }
+    let origin = sub3(lo, point3(0.08, 0.08, 0.08))
+    for value in voxel_xyz(origin) {
+        if !value.is_finite() { return .None }
+    }
+    let pitch = (longest / 224.0).max(0.007)
+    while pitch.to_f32().is_finite() {
+        let size = [0u32; 3]
+        let n = 1u64
+        for axis in 0..3u64 {
+            let cells = ((component3(span, axis.to_u32()) + 0.16) / pitch).ceil()
+            if cells > 511.0 { return .None }
+            size[axis] = cells.to_u32() + 1
+            n *= size[axis].to_u64()
+        }
+        if n <= 1800000 { return .Some(DistanceGrid { origin, pitch, size }) }
+        pitch *= 1.1
+    }
+    .None
+}
+
+/// One resumable texture. Cursor zero plans the allocation, then one
+/// face batch or one depth slice is visited before returning to the host.
+/// A pending result identifies the next operation (2 seed, 3 sweep,
+/// 4 encode). A result of 1 publishes the packet. No pointers survive.
+@export("ad_distance_texture")
+pub fn distance_texture(
+    points: [Position], faces: [Triangle], corners: [SizeCorner],
+    mut state: DistanceWork, mut data: [DistanceVoxel], mut out: [u8],
+) -> u32 {
+    if state.cursor == 0 {
+        if data.len() != 0 || out.len() != 0 { return 0 }
+        let .Some(grid) = distance_grid(points) else { return 0 }
+        state.grid = grid
+        state.remaining = 30000000
+    }
+    if corners.len() % 3 != 0 || corners.len() / 3 != faces.len() { return 5 }
+    let batches = (faces.len() + 255) / 256
+    let depth = state.grid.size[2].to_u64()
+    let turn = batches + depth * 2
+    let cursor = state.cursor
+    if cursor > 0 {
+        let at = cursor - 1
+        if at == turn {
+            if distance_encode(state.grid, data, mut out) != 1 { return 0 }
+            state.cursor += 1
+            return 1
+        }
+        if at > turn || out.len() != 0 { return 0 }
+        if at < batches {
+            let first = at * 256
+            let end = std.num.min(first + 256, faces.len())
+            let code = distance_seed(state.grid, points, faces[first..end], corners[3 * first..3 * end],
+                state.remaining, mut data)
+            if code == 0 { return 0 }
+            if code == 1 { return 6 }
+            state.remaining = code - 2
+        } else {
+            if depth == 0 { return 0 }
+            let z = at - batches
+            if distance_sweep(state.grid, z % depth, (z / depth).to_u32(), mut data) != 1 { return 0 }
+        }
+    }
+    state.cursor = cursor + 1
+    if cursor < batches { 2 } else if cursor < turn { 3 } else { 4 }
+}

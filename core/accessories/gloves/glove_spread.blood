@@ -1,0 +1,247 @@
+namespace ad_core
+
+// Source IDs stay in mesh order even when the hands are interleaved.
+// Keep the full side only as IDs. Probe rotations reuse the same sample.
+@repr(C)
+pub struct SpreadCloud {
+    pub low: Position
+    pub high: Position
+    pub center: Position
+    pub span: f64
+    pub axis: PatternBasis
+    pub count: u64
+    pub attempt: u64 = 0
+}
+
+priv fn spread_relative(s: SpreadCloud, p: Position) -> Position {
+    divide3(pattern_rotate(s.axis, sub3(p, s.center)), s.span)
+}
+
+/// Gather one hand in batches of 8192. At the end, 1 means unmatched
+/// and 2 means ready for a rotation. Subsequent calls sample at most
+/// 48000 vertices in the original integer stride order.
+priv fn spread_source(
+    points: [Position], sides: [u8], left: u32, first: u64,
+    mut ids: [u32], mut s: SpreadCloud, mut sample: [Position],
+) -> u32 {
+    let n = points.len()
+    if left > 1 || n > 0xffffffff || first > n || sides.len() != n || ids.len() != n ||
+        s.count > first { return 0 }
+    if first < n {
+        if sample.len() != 0 { return 0 }
+        if first == 0 {
+            s.low = head_splat(std.f64.INFINITY)
+            s.high = head_splat(std.f64.NEG_INFINITY)
+        }
+        let end = std.num.min(first + 8192, n)
+        for i in first..end {
+            if sides[i] > 1 { return 0 }
+            if sides[i].to_u32() != left { continue }
+            let p = points[i]
+            if !finite3(p) { return 0 }
+            s.low = low3(s.low, p)
+            s.high = high3(s.high, p)
+            ids[s.count] = i.to_u32()
+            s.count += 1
+        }
+        if end != n { return 2 }
+        if s.count < 2500 { return 1 }
+        s.center = scale3(add3(s.low, s.high), 0.5)
+        let size = sub3(s.high, s.low)
+        s.span = size.x.max(size.y).max(size.z)
+        if !finite3(s.center) || !s.span.is_finite() { return 0 }
+        if s.span < 1e-8 || size.x.min(size.y).min(size.z) / s.span < 0.13 { return 1 }
+        return 2
+    }
+    if s.attempt >= 4 || s.count == 0 || !(s.span >= 1e-8 && s.span.is_finite()) { return 0 }
+    let stride = (s.count + 47999) / 48000
+    if sample.len() != (s.count + stride - 1) / stride { return 0 }
+    // Try both signs about the cuff before reversing the long axis.
+    let turn = digit_orientation(sub3(s.high, s.low), s.attempt >= 2)
+    if s.attempt % 2 == 1 {
+        turn = foot_compose([point3(-1.0, 0.0, 0.0), head_axis(1), point3(0.0, 0.0, -1.0)], turn)
+    }
+    s.axis = PatternBasis { x: turn[0], y: turn[1], z: turn[2] }
+    s.attempt += 1
+    for i in 0..sample.len() {
+        let id = ids[i * stride].to_u64()
+        if id >= n { return 0 }
+        let p = spread_relative(s, points[id])
+        if !finite3(p) { return 0 }
+        sample[i] = p
+    }
+    2
+}
+
+// Keep one side as source IDs. Only the normalized sample is materialized,
+// once for all four cuff rotations. The side, frame and anchors are usable
+// by the placement lattice only on a complete match (2).
+priv fn register_cloud(
+    points: [Position], sides: [u8], left: u32, mut ids: [u32], mut s: SpreadCloud,
+    joints: [Position], body: [Position], mut fit: SpreadFit, cancelled: u64 -> bool,
+) -> u32 needs { DressMath } {
+    let n = points.len()
+    fit.count = 0
+    if n > 0xffffffff || sides.len() != n || ids.len() != n || left > 1 ||
+        s.count != 0 || s.attempt != 0 || (joints.len() != 0 && joints.len() != 15) { return 0 }
+    if n < 2500 { return 1 }
+    let first = 0u64
+    let sample: Vec<Position> = []
+    while first < n {
+        if cancelled(first) { return 3 }
+        let status = spread_source(points, sides, left, first, mut ids, mut s, mut sample)
+        if status != 2 { return status }
+        first += 8192
+    }
+    if s.count < 2500 || s.count > n { return 0 }
+    let stride = (s.count + 47999) / 48000
+    sample = Vec.filled((s.count + stride - 1) / stride, panel_zero())
+    let row = [panel_zero(); 5]
+    loop {
+        if cancelled(n) { return 3 }
+        if s.attempt == 4 { return 1 }
+        if spread_source(points, sides, left, n, mut ids, mut s, mut sample) != 2 { return 0 }
+        if cancelled(n + 1) { return 3 }
+        // An incomplete rig still requires a valid source scan.
+        if joints.len() == 0 {
+            if glove_spread(sample, mut row) == 0 { return 0 }
+            continue
+        }
+        let status = register_spread(sample, mut row, joints, body, 1, mut fit, cancelled)
+        if status != 1 { return status }
+    }
+}
+
+@export("ad_spread_source")
+pub fn match_spread_cloud(
+    points: [Position], sides: [u8], left: u32, mut ids: [u32], mut s: SpreadCloud,
+    joints: [Position], body: [Position], mut fit: SpreadFit, stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    register_cloud(points, sides, left, mut ids, mut s, joints, body, mut fit, { _ => stopped(stop) })
+}
+
+/// Without a turn, interpolate a registration or spread displacement directly.
+/// With one turn, solve a spread lattice given by keys or explicit positions.
+/// Each page is one cancellation interval. Status 1 finishes the field, 2
+/// requests the next page. Only a complete field is safe to sample.
+priv fn glove_field(
+    points: [Position], anchors: [GloveAnchor], spread: u32,
+    sites: [ExactSite], step: f64, turn: [PatternBasis], links: [GlovePair],
+    page: u64, mut offsets: [Position],
+) -> u32 needs { DressMath } {
+    let n = offsets.len()
+    let lattice = turn.len() != 0
+    if spread > 1 || (anchors.len() > 64 && (!lattice || n != 0)) { return 0 }
+    if (if sites.len() == 0 { points.len() != n }
+        else { sites.len() != n || points.len() != 0 }) { return 0 }
+    let first = 0u64
+    let end = n
+    if lattice {
+        if turn.len() != 1 || spread != 1 || !(step > 0.0 && step.is_finite()) { return 0 }
+        let pages = if n == 0 { 0u64 } else { (n - 1) / 1024 + 1 }
+        if page >= pages {
+            // A 0.25 slope per axis keeps the combined gradient below 0.45.
+            let pass = page - pages
+            if pass >= 128 { return 0 }
+            let status = glove_balance(links, step * 0.25, mut offsets)
+            return if pass == 127 && status == 2 { 1 } else { status }
+        }
+        first = page * 1024
+        end = first + std.num.min(n - first, 1024)
+    } else if page != 0 || sites.len() != 0 || links.len() != 0 { return 0 }
+    for i in first..end {
+        let p = panel_zero()
+        if sites.len() == 0 {
+            p = points[i]
+        } else {
+            let .Some(position) = lattice_position(sites[i], step) else { return 0 }
+            p = position
+        }
+        let shift = glove_shift(p, anchors, spread)
+        // Direct measurements need the exact shift. Even an identity turn
+        // would lose low bits in the addition and subtraction below.
+        offsets[i] = if lattice { sub3(add3(shift, p), pattern_rotate(turn[0], p)) } else { shift }
+        if !finite3(offsets[i]) { return 0 }
+    }
+    if lattice { 2 } else { 1 }
+}
+
+// Populate the entire field before relaxing any links. Direct anchor
+// blending has no lattice and no cooperative cancellation boundary.
+priv fn solve_spread_field(
+    points: [Position], anchors: [GloveAnchor], spread: u32,
+    sites: [ExactSite], step: f64, turn: [PatternBasis], links: [GlovePair],
+    mut offsets: [Position], cancelled: u64 -> bool,
+) -> u32 needs { DressMath } {
+    if turn.len() == 0 {
+        return glove_field(points, anchors, spread, sites, step, turn, links, 0, mut offsets)
+    }
+    let pages = (offsets.len() + 1023) / 1024
+    for page in 0u64..(pages + 128) {
+        if cancelled(page) { return 3 }
+        let code = glove_field(points, anchors, spread, sites, step, turn, links, page, mut offsets)
+        if code == 2 { continue }
+        if code != 1 || page < pages { return 0 }
+        return if cancelled(page + 1) { 3u32 } else { 1u32 }
+    }
+    0
+}
+
+@export("ad_glove_field")
+pub fn solve_glove_field(
+    points: [Position], anchors: [GloveAnchor], spread: u32,
+    sites: [ExactSite], step: f64, turn: [PatternBasis], links: [GlovePair],
+    mut offsets: [Position], stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    solve_spread_field(points, anchors, spread, sites, step, turn, links,
+        mut offsets, { _ => stopped(stop) })
+}
+
+/// Build the index without emitting stencils. Once the field is solved
+/// the caller lends exactly the populated prefix, so a missing key fails
+/// instead of growing the index underneath the field.
+@export("ad_spread_grid")
+pub fn spread_grid(
+    points: [Position], ids: [u32], source: SpreadCloud, pose: SpreadFit, step: f64,
+    mut sites: [ExactSite], mut buckets: [u32], start: u64, field: [Position],
+    mut rigid: [Position], mut placed: [Position],
+) -> u64 {
+    let sample = field.len() != 0
+    if ids.len() > 1024 || !(step > 0.0 && step.is_finite()) ||
+        !(source.span >= 1e-8 && source.span.is_finite()) ||
+        !(pose.scale > 0.0 && pose.scale.is_finite()) || !(pose.length > 0.0 && pose.length.is_finite()) ||
+        !grid_capacity(buckets.len()) || sites.len() > 0xffffffff || start > sites.len() { return 0 }
+    if sample {
+        if field.len() != start || sites.len() != start || rigid.len() != points.len() ||
+            placed.len() != points.len() { return 0 }
+    } else if rigid.len() != 0 || placed.len() != 0 || ids.len() > (sites.len() - start) / 8 { return 0 }
+    let used = start
+    let previous = [0xffffffffffffffffu64; 3]
+    let corners = [0u64; 8]
+    for id in ids {
+        let i = id.to_u64()
+        if i >= points.len() { return 0 }
+        let q = scale3(sub3(spread_relative(source, points[i]), pose.pivot), pose.scale)
+        let grid = divide_field(q, step)
+        if !finite3(grid) { return 0 }
+        let lo = point3(grid.x.floor(), grid.y.floor(), grid.z.floor())
+        let base = [contour_base(lo.x), contour_base(lo.y), contour_base(lo.z)]
+        if previous != base {
+            if !contour_corners(base, mut sites, mut buckets, mut corners, mut used) { return 0 }
+            previous = base
+        }
+        if !sample { continue }
+        let fraction = sub3(grid, lo)
+        let shift = panel_zero()
+        for k in 0..8u64 {
+            shift = add3(shift, scale3(field[corners[k]], layer_weight(fraction, k)))
+        }
+        let turned = pattern_rotate(pose.turn, q)
+        let a = add3(pose.root, scale3(pattern_rotate(pose.frame, turned), pose.length))
+        let b = add3(pose.root, scale3(pattern_rotate(pose.frame, add3(turned, shift)), pose.length))
+        if !finite3(a) || !finite3(b) { return 0 }
+        rigid[i] = a
+        placed[i] = b
+    }
+    used + 1
+}

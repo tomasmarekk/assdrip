@@ -1,0 +1,22 @@
+namespace ad_core
+
+/// A fixed section starts with a graph or with the four measured digits.
+/// The automatic search yields before each viable cut. An island inspection
+/// uses the same search to determine thumb depth in the wrist frame.
+@export("ad_glove_scan")
+pub fn glove_scan(
+    points: [Position], offsets: [u64], links: [u64], axis: Position, operation: u32, mut s: GloveScan,
+) -> u32 {
+    if operation == 0 {
+        if offsets.len() == 0 && points.len() == 0 && links.len() == 0 {
+            return glove_row_score(axis, mut s.best)
+        }
+        return glove_cut(points, offsets, links, axis, s.lo, s.span, mut s.best)
+    }
+    if operation == 1 {
+        if s.total == 0 { return glove_begin(points, axis, mut s) }
+        return glove_next_row(points, offsets, links, axis, mut s)
+    }
+    if operation == 2 { return island_palm(points, offsets, links, axis, mut s.depth) }
+    0
+}

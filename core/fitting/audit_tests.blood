@@ -1,0 +1,252 @@
+namespace ad_core
+
+fn audit_selection(mode: u64) -> AuditSelection {
+    AuditSelection { mode, retained: 0, stored: 0, take: 0, written: 0 }
+}
+
+test "Studio stores a bounded prefix but exhausts the original clip limit at the same frame" {
+    let studio = audit_selection(2)
+    let editor = audit_selection(1)
+    for i in 0..257u64 {
+        assert audit_select(mut studio, 257) && audit_select(mut editor, 257)
+        assert studio.retained == editor.retained && editor.take == 257
+        assert studio.take == (if i < 256 { 256u64 } else { 0u64 })
+    }
+    let left = AUDIT_LIMIT - studio.retained
+    assert audit_select(mut studio, left) && audit_select(mut editor, left)
+    assert studio.stored == 65536 && editor.stored == AUDIT_LIMIT
+    assert audit_select(mut studio, 1) && audit_select(mut editor, 1)
+    assert studio.retained == AUDIT_LIMIT + 1 && editor.retained == AUDIT_LIMIT + 1
+    assert audit_select(mut studio, 0) && studio.retained == AUDIT_LIMIT + 1
+    assert audit_select(mut editor, std.u64.MAX) && editor.take == 0
+    studio.stored += 1
+    assert !audit_select(mut studio, 1)
+    studio = audit_selection(3)
+    assert audit_select(mut studio, 70000) && studio.take == 0 && studio.retained == 0
+    studio = audit_selection(4)
+    assert !audit_select(mut studio, 1)
+}
+
+priv fn audit_example() -> AuditFrame {
+    AuditFrame {
+        depth: 0.0, minimum: 0.5, percent: 0.0, stretch: 1.0,
+        crossings: 0, touches: 0, folds: 0,
+    }
+}
+
+priv fn audit_bar() -> AuditBar {
+    AuditBar { depth: 0.0, pairs: 0.0, marks: 0, partial: 0, focus: 0 }
+}
+
+priv fn audit_rows(n: u64) -> Vec<AuditEntry> {
+    let rows: Vec<AuditEntry> = []
+    for _ in 0..n { rows.push(AuditEntry { frame: audit_example(), end: 0xffffffff, bar: audit_bar() }) }
+    rows
+}
+
+test "adjustment rules distinguish local correction, placement and edited straps" {
+    let before = audit_example()
+    let after = before
+    let a = [point3(-0.0, 0.0, 0.0)]
+    let b = [point3(0.0, 0.0, 0.0)]
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 0 }]
+    let crossing = [0u32, 1]
+    let mask = [0u8, 0, 0, 1]
+    assert audit_adjust(before, after, 1, 0, a, b, faces, crossing[..0], mask) == 3
+    after.depth = 0.1
+    b[0].x = 0.01
+    assert audit_adjust(before, after, 1, 0, a, b, faces, crossing[..0], mask) == 2
+    after.folds = 1
+    assert audit_adjust(before, after, 1, 0, a, b, faces, crossing[..0], mask) == 1
+    assert audit_adjust(before, after, 2, 0, a, b, faces, crossing[..0], mask) == 2
+    assert audit_adjust(before, after, 2, 1, a, b, faces, crossing[..0], mask) == 4
+    after.depth = 0.10000000000000002
+    assert audit_adjust(before, after, 2, 0, a, b, faces, crossing[..0], mask) == 1
+    after.depth = 1e-6
+    after.crossings = 1
+    assert audit_adjust(before, after, 2, 0, a, b, faces, crossing[..1], mask) == 1
+    before.crossings = 1
+    assert audit_adjust(before, after, 2, 0, a, b, faces, crossing[..1], mask) == 4
+    assert audit_adjust(before, after, 3, 0, a, b, faces, crossing[..1], mask) == 2
+    assert audit_adjust(before, after, 3, 0, a, b, faces, crossing, mask) == 0
+    assert audit_adjust(before, after, 3, 0, a, b, faces, crossing[..1], mask[..2]) == 0
+    mask[1] = 1
+    assert audit_adjust(before, after, 3, 0, a, b, faces, crossing[..1], mask) == 1
+}
+test "audit ranks severity consistently with signed zero and keeps the first peak" {
+    let a = [audit_example(); 6]
+    a[0].depth = -0.0
+    a[0].stretch = 2.0
+    a[1].crossings = 2
+    a[2] = a[1]
+    a[2].touches = 4
+    a[3] = a[2]
+    a[3].percent = 0.5
+    a[4] = a[3]
+    a[4].minimum = -1.0
+    a[4].folds = 12
+    a[5] = a[4]
+    a[5].stretch = 2.0
+    let rows = audit_rows(6)
+    for i in 0..a.len() { rows[i].frame = a[i] }
+    for i in 0..3u64 { rows[i].end = (i * 2).to_u32() }
+    let peaks = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    for i in 1..5u64 { assert worse_frame(a[i], a[i - 1]) }
+    assert signed_rank(-0.0) < signed_rank(0.0)
+    assert audit_clip(mut rows, 1, 4, 0, [], mut peaks) == 1
+    assert peaks.worst == 4 && peaks.stretch == 0 && peaks.fold == 4
+    assert rows[0].bar.focus == 0 && rows[0].bar.partial == 0
+    assert rows[2].bar.marks == 2 && rows[2].bar.pairs == 10.0 && rows[2].bar.partial == 0
+    assert rows[3].bar.focus == 1 && rows[3].bar.marks == 0 && rows[3].bar.partial == 1
+}
+
+test "a long clip exhausts the IPC budget without losing the primary finding" {
+    let rows = audit_rows(258)
+    let peaks = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    for i in 0..rows.len() {
+        rows[i].end = ((i + 1) * 257).to_u32()
+        rows[i].frame.crossings = 257
+    }
+    rows[257].frame.depth = 8.0
+    assert audit_clip(mut rows, 1, 258 * 257, 0, [], mut peaks) == 1
+    assert rows[257].end == 258 * 257
+    assert audit_clip(mut rows, 2, 65536, 0, [], mut peaks) == 1
+    assert rows[254].end == 65280 && rows[255].end == 65536 && rows[257].end == 65536
+    assert peaks.worst == 257
+    assert rows[255].bar.marks == 256 && rows[255].bar.partial == 1
+    assert rows[256].bar.marks == 0 && rows[256].bar.partial == 1
+    assert rows[257].bar.focus == 1 && rows[257].bar.depth == 32.0
+}
+
+test "clip maps the last full and first omitted crossing frame to the chosen view" {
+    let rows = audit_rows(5)
+    let peaks = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    rows[0].end = 257
+    rows[0].frame.crossings = 300
+    rows[1].end = 257
+    rows[2].end = AUDIT_LIMIT.to_u32()
+    rows[2].frame.crossings = AUDIT_LIMIT - 257
+    rows[3].frame.crossings = 1
+    rows[3].frame.depth = 8.0
+    assert audit_clip(mut rows, 1, AUDIT_LIMIT, 0, [], mut peaks) == 1
+    assert rows[2].end.to_u64() == AUDIT_LIMIT && rows[3].end == 0xffffffff && rows[4].end == 0xffffffff
+    assert audit_clip(mut rows, 2, 512, 0, [], mut peaks) == 1
+    assert rows[0].end == 256 && rows[1].end == 256 && rows[2].end == 512
+    assert rows[3].end == 512 && rows[4].end == 512 && peaks.worst == 3
+    assert rows[3].bar.partial == 1 && rows[4].bar.partial == 0
+}
+
+test "clip refuses the wrong physical buffer length, view and reopened ranges" {
+    let rows = audit_rows(2)
+    let peaks = AuditPeaks { worst: 9, stretch: 0, fold: 0, total: 0 }
+    rows[1].frame.crossings = 2
+    assert audit_clip(mut rows, 0, 0, 0, [], mut peaks) == 0
+    assert audit_clip(mut rows, 4, 0, 0, [], mut peaks) == 0
+    assert audit_clip(mut rows, 3, 1, 0, [], mut peaks) == 0
+    assert peaks.worst == 9
+    assert audit_clip(mut rows, 3, 0, 0, [], mut peaks) == 1
+    assert rows[1].end == 0xffffffff && rows[1].bar.partial == 1 && peaks.worst == 1
+    rows[1].end = 257
+    rows[1].frame.crossings = 257
+    assert audit_clip(mut rows, 3, 0, 0, [], mut peaks) == 0
+    assert audit_clip(mut rows, 2, 256, 0, [], mut peaks) == 0
+    for stored in [255u64, 257] {
+        rows[0].end = 0
+        rows[1].end = 257
+        assert audit_clip(mut rows, 2, stored, 0, [], mut peaks) == 0
+    }
+}
+
+test "audit refuses broken ranges even when they lie beyond the IPC budget" {
+    let rows = audit_rows(2)
+    let peaks = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    rows[1].end = 4
+    assert audit_clip(mut rows, 1, 4, 0, [], mut peaks) == 0
+    rows[0].end = 6
+    assert audit_clip(mut rows, 1, 6, 0, [], mut peaks) == 0
+    rows[0].end = 2
+    assert audit_clip(mut rows, 1, 5, 0, [], mut peaks) == 0
+    assert audit_clip(mut rows, 1, 3, 0, [], mut peaks) == 0
+    assert audit_clip(mut rows[..1], 1, 4, 0, [], mut peaks) == 0
+    rows[1].end = 8388609
+    assert audit_clip(mut rows, 1, 8388609, 0, [], mut peaks) == 0
+}
+
+test "clip comparison sums even unretained frames and refuses signed overflow" {
+    let rows = audit_rows(2)
+    let peaks = AuditPeaks { worst: 0, stretch: 0, fold: 0, total: 0 }
+    rows[0].frame.crossings = 0x7ffffffffffffffe
+    rows[1].frame.crossings = 1
+    assert audit_clip(mut rows, 1, 0, 0, [], mut peaks) == 1
+    assert peaks.total == 0x7fffffffffffffff
+    rows[1].frame.crossings = 2
+    assert audit_clip(mut rows, 1, 0, 0, [], mut peaks) == 0
+    assert peaks.total == 0x7fffffffffffffff
+    let old = [AuditPeaks { worst: 0, stretch: 0, fold: 0, total: peaks.total }]
+    rows[0].frame.crossings = 0
+    rows[1].frame.crossings = 0
+    rows[1].frame.depth = 1.25
+    assert audit_clip(mut rows, 1, 0, 9, old, mut peaks) == 1
+    assert peaks.revision == 9 && peaks.previous == 0 && peaks.depth_delta == 1.25
+    assert peaks.pair_delta == -9223372036854775807i64
+    assert audit_clip(mut rows, 1, 0, 0, old, mut peaks) == 1
+    assert peaks.previous == peaks.revision && peaks.depth_delta == 0.0 && peaks.pair_delta == 0
+    old[0].total += 1
+    assert audit_clip(mut rows, 1, 0, 7, old, mut peaks) == 0
+}
+
+test "audit walks one sorted frame and wraps or restarts stale selections" {
+    let ids = [2u32, 5, 6, 8, 12, 31]
+    for n in 1..7u64 {
+        for id in 0..34u32 {
+            let expected = ids[0]
+            for i in 0..n {
+                if ids[i] == id { expected = ids[(i + 1) % n] }
+            }
+            assert next_crossing(ids[..n], id) == expected
+        }
+        assert next_crossing(ids[..n], 0xffffffff) == ids[0]
+    }
+}
+
+test "audit camera targets stay private until all required vertices are valid" {
+    let points = [point3(0.0, 0.0, 6.0), point3(3.0, 0.0, 0.0), point3(0.0, 9.0, 0.0)]
+    let faces = [Triangle { a: 2, b: 0, c: 1, slot: 1 }; 3]
+    let hit = AuditFocus { center: points[0], vertex: 0, face: 0 }
+    assert audit_aim(points, faces, [], AIM_POINT, 1, 0, 0, mut hit) == 1
+    assert hit.center == points[1] && hit.vertex == 1
+    assert audit_aim(points, faces, [], AIM_EDGE, 2, 1, 1, mut hit) == 1
+    assert hit.center == point3(1.5, 4.5, 0.0) && hit.vertex == 2
+    assert audit_aim(points, faces, [], AIM_EDGE, 2, 1, 0, mut hit) == 1
+    assert hit.center == points[2]
+    assert audit_aim(points, faces, [], AIM_FACE, 2, 0, 0, mut hit) == 1
+    assert hit.center == points[2] && hit.vertex == 2 && hit.face == 2
+    assert audit_aim(points, faces, [0u32, 2], AIM_NEXT, 0, 0, 1, mut hit) == 1
+    assert hit.center == point3(1.0, 3.0, 2.0) && hit.vertex == 2 && hit.face == 2
+    faces[0].c = 3
+    assert audit_aim(points, faces, [], AIM_FACE, 0, 0, 1, mut hit) == 0
+    assert audit_aim(points, faces, [], AIM_NEXT, 2, 0, 1, mut hit) == 0
+    assert audit_aim(points, faces, [3u32], AIM_NEXT, 2, 0, 1, mut hit) == 0
+    assert audit_aim(points, faces, [], AIM_EDGE, 1, 3, 1, mut hit) == 0
+    assert audit_aim(points, faces, [], AIM_POINT, 3, 0, 0, mut hit) == 0
+    assert audit_aim(points, faces, [], 5, 0, 0, 0, mut hit) == 0
+    assert audit_aim(points, faces, [], AIM_FACE, 0, 0, 2, mut hit) == 0
+    assert hit.center == point3(1.0, 3.0, 2.0) && hit.vertex == 2 && hit.face == 2
+}
+
+test "audit visits separate primary, detail, reference and successor state" {
+    let p = [point3(0.0, 0.0, 6.0), point3(3.0, 0.0, 0.0), point3(0.0, 9.0, 0.0)]
+    let faces = [tri(2, 0, 1); 3]
+    let out = AuditFocus { center: p[0], vertex: 0, face: 0 }
+    assert audit_focus(p, faces, [], 0, 3, 2, 1, 0xffffffff, mut out) == 4
+    assert audit_focus(p, faces, [], 0, 3, 2, 1, 0, mut out) == 1
+    assert out.center == p[0] && out.span == 0.28
+    assert audit_focus(p, faces, [], 1, 3, 2, 1, 0, mut out) == 2
+    assert out.center == p[2] && out.span == 0.28
+    assert audit_focus(p, faces, [], 2, 3, 2, 1, 0, mut out) == 2
+    assert out.center == point3(1.5, 4.5, 0.0) && out.span == 0.18
+    assert audit_focus(p, faces, [0, 2], 3, 2, 0, 0, 0, mut out) == 3 && out.face == 0
+    assert audit_focus(p, faces, [0, 2], 3, 1, 0, 0, 0, mut out) == 3 && out.face == 2
+    assert audit_focus(p, faces, [], 3, 1, 0, 0, 0, mut out) == 0
+    assert audit_focus(p, faces, [], 2, 0, 0, 0, 0, mut out) == 0
+}

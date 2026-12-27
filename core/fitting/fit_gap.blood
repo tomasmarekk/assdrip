@@ -1,0 +1,42 @@
+namespace ad_core
+
+// The accepted gap is in metres. Only the optional UI input uses mm.
+// 0 checks the numeric value alone, 1 guards the solver, 2 checks a drag
+// preview and 3 validates an explicit adjustment of an accepted garment.
+@repr(C) @derive(Copy)
+pub struct GapRequest {
+    pub current: u64 = 0
+    pub requested: u64 = 0
+    pub gap: f64
+    pub millimeters: f64 = 0.0
+    pub kind: u8
+    pub explicit: u8 = 0
+    pub solved: u8 = 0
+    pub visible: u8 = 0
+    pub frozen: u8 = 0
+    pub valid: u8 = 0
+    pub recut: u8 = 0
+    pub origin: u8 = 0
+}
+
+/// Return only a decision on failure. Clearances never accumulate over
+/// repeated pointer events. Preserve the editor's ordering of diagnostics.
+priv fn fit_gap(mut r: GapRequest) -> u32 {
+    if r.kind > 3 || (r.explicit | r.solved | r.visible | r.frozen | r.valid |
+        r.recut | r.origin) > 1 { return 0 }
+    let stale = r.current != r.requested || r.visible == 0 || r.valid == 0
+    if r.kind == 1 && (r.solved == 0 || r.frozen == 1) { return 2 }
+    if r.kind == 2 && (stale || (r.solved == 1 && (r.recut | r.frozen) != 0)) { return 3 }
+    let gap = r.gap
+    if r.explicit == 1 {
+        if !(r.millimeters >= 1.0 && r.millimeters <= 30.0) { return 4 }
+        gap = r.millimeters / 1000.0
+    }
+    if r.kind == 3 {
+        if stale || r.solved == 0 || (r.origin == 1 && gap == r.gap) { return 5 }
+        if r.frozen == 1 { return 6 }
+    }
+    if !gap.is_finite() { return 0 }
+    r.gap = gap
+    1
+}

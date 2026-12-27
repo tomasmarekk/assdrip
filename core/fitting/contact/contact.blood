@@ -1,0 +1,424 @@
+namespace ad_core
+
+// State shared by the vertex samples, the ordered BVH walk and the final
+// face pass. Distances stay in metres except for the reported depth.
+@repr(C)
+pub struct ContactScan {
+    pub minimum_sq: f64
+    pub depth_mm: f64
+    pub unknown: u64
+    pub deepest: u64
+    pub deepest_body: u64
+    pub visited: u64
+    pub tested: u64
+    pub pending: u64
+    pub crossings: u64
+    pub touches: u64
+    pub nearby: u64
+    pub kind: u64
+    pub garment: u64
+    pub body: u64
+    pub vertex: u64
+    pub total_area: f64
+    pub affected_area: f64
+    pub faces: u64
+    pub stretch: f64
+    pub stretch_face: u64
+    pub stretch_a: u64
+    pub stretch_b: u64
+    pub minimum_mm: f64
+    pub percent: f64
+    pub cloth_pairs: u64
+    pub cloth_first: u32
+    pub cloth_second: u32
+    pub sampled: u64
+    pub distinct: u64
+    pub selection: AuditSelection
+    pub summarized: u64 = 0
+}
+
+@repr(C)
+@derive(Copy)
+pub struct NodePair {
+    pub garment: u64
+    pub body: u64
+}
+
+priv const NEARBY_PAIR: u64 = 1
+priv const TOUCH_PAIR: u64 = 2
+priv const CROSSING_PAIR: u64 = 3
+priv const INSIDE_SAMPLE: u64 = 4
+
+/// Signed samples contribute only near a reliably oriented body surface.
+/// Unknown contacts affect the unsigned minimum but never move the cloth.
+priv fn contact_vertices(
+    points: [Position], hits: [SurfaceHit], start: u64, gap: f64,
+    mut under: [u8], mut offsets: [Position], mut scan: ContactScan,
+) -> u32 {
+    let n = points.len()
+    if hits.len() != n || under.len() != n || (offsets.len() != 0 && offsets.len() != n) ||
+        start > 0xffffffff || n > 0xffffffff - start || !(gap >= 0.0 && gap <= 1.0) { return 0 }
+    for i in 0..n {
+        let hit = hits[i]
+        if hit.face > 0xffffffffu64 || hit.ambiguous > 1 || !finite3(hit.point) ||
+            !finite3(hit.normal) || !finite3(hit.bary) || !hit.distance.is_finite() { return 0 }
+        under[i] = 0
+        if offsets.len() != 0 { offsets[i] = point3(0.0, 0.0, 0.0) }
+        let sq = hit.distance * hit.distance
+        if sq < scan.minimum_sq { scan.minimum_sq = sq }
+        let d = dot3(hit.normal, sub3(points[i], hit.point))
+        if hit.ambiguous != 0 || !(d >= -0.025) ||
+            (hit.distance > TOUCH && d.abs() < hit.distance * 0.5) {
+            scan.unknown += 1
+            continue
+        }
+        if offsets.len() != 0 && d < gap { offsets[i] = scale3(hit.normal, gap - d) }
+        if d < -TOUCH {
+            under[i] = 1
+            let depth = -d * 1000.0
+            if depth > scan.depth_mm {
+                scan.depth_mm = depth
+                scan.deepest = start + i
+                scan.deepest_body = hit.face
+            }
+        }
+    }
+    1
+}
+
+priv fn clamp_segment(k: f64) -> f64 {
+    if k < 0.0 { 0.0 } else if k > 1.0 { 1.0 } else { k }
+}
+
+priv fn segment_gap_sq(p: Position, q: Position, a: Position, b: Position) -> f64 {
+    let u = sub3(q, p)
+    let v = sub3(b, a)
+    let w = sub3(p, a)
+    let uu = dot3(u, u)
+    let uv = dot3(u, v)
+    let vv = dot3(v, v)
+    let uw = dot3(u, w)
+    let vw = dot3(v, w)
+    let normal = cross3(u, v)
+    let det = dot3(normal, normal)
+    let s = if det > 1e-24 * uu * vv { clamp_segment((uv * vw - vv * uw) / det) } else { 0.0 }
+    let t = (uv * s + vw) / vv
+    if t < 0.0 { s = clamp_segment(-uw / uu) }
+    else if t > 1.0 { s = clamp_segment((uv - uw) / uu) }
+    let sep = sub3(add3(w, scale3(u, s)), scale3(v, clamp_segment(t)))
+    dot3(sep, sep)
+}
+
+priv fn point_gap_sq(p: Position, t: [Position; 3]) -> f64 {
+    let distance = sub3(p, columns3(t, closest_bary(t, p)))
+    dot3(distance, distance)
+}
+
+// A transverse crossing takes precedence. Otherwise a closest feature is
+// either a vertex projected on a triangle or the closest points of two edges.
+priv fn contact_pair(a: [Position; 3], b: [Position; 3]) -> (u64, f64) {
+    let .Some(na) = unit3(face_cross(a[0], a[1], a[2])) else { return (0, 0.0) }
+    let .Some(nb) = unit3(face_cross(b[0], b[1], b[2])) else { return (0, 0.0) }
+    if classify(a, b, na, nb) == 1 { return (CROSSING_PAIR, 0.0) }
+    let best = std.f64.INFINITY
+    for i in 0..3u64 {
+        let x = point_gap_sq(a[i], b)
+        let y = point_gap_sq(b[i], a)
+        if x < best { best = x }
+        if y < best { best = y }
+        if best <= TOUCH * TOUCH { return (TOUCH_PAIR, 0.0) }
+        for j in 0..3u64 {
+            let distance = segment_gap_sq(a[i], a[(i + 1) % 3], b[j], b[(j + 1) % 3])
+            if distance < best { best = distance }
+            if best <= TOUCH * TOUCH { return (TOUCH_PAIR, 0.0) }
+        }
+    }
+    (NEARBY_PAIR, best)
+}
+
+priv fn contact_focus(
+    a: [Position; 3], b: [Position; 3], face: Triangle, i: u64, j: u64, kind: u64,
+    mut scan: ContactScan,
+) {
+    let ids = [face.a, face.b, face.c]
+    let best = std.f64.INFINITY
+    let vertex = ids[0]
+    for k in 0..3u64 {
+        let d = point_gap_sq(a[k], b)
+        if d < best {
+            vertex = ids[k]
+            best = d
+        }
+    }
+    scan.kind = kind
+    scan.garment = i
+    scan.body = j
+    scan.vertex = vertex.to_u64()
+}
+
+/// A traversal suspends only when another leaf could overflow the lent
+/// output. Ordered clips need no IDs until their exact result is reserved
+/// after folds. Between calls the stack and counters live in host scratch.
+@export("ad_contact_scan")
+pub fn measure_contacts(
+    cloth: [Position], cf: [Triangle], co: [u64], cn: [BvhNode], cb: [Bounds],
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8],
+    wearer_order: [u64], wearer_nodes: [BvhNode], bb: [Bounds], rest: [Position],
+    gap: f64, alert: f64, limit: u64, mut stack: [NodePair], mut flags: [u8],
+    mut crossed: [u32], mut under: [u8], mut offsets: [Position], mut scan: ContactScan,
+    stop: StopToken,
+) -> u32 needs { Cancellation } {
+    if scan.summarized != 0 { return 0 }
+    if scan.visited == 0 {
+        if scan.pending != 0 || scan.sampled != 0 || scan.tested != 0 ||
+            scan.distinct != 0 || stack.len() == 0 { return 0 }
+        stack[0] = NodePair { garment: 0, body: 0 }
+        scan.pending = 1
+    }
+    measure_stage(cloth, cf, co, cn, cb, wearer, wearer_faces, wearer_flags, wearer_order,
+        wearer_nodes, bb, rest, gap, alert, limit, mut stack, mut flags, mut crossed,
+        mut under, mut offsets, mut scan) { _ => stopped(stop) }
+}
+
+priv fn measure_stage(
+    cloth: [Position], cf: [Triangle], co: [u64], cn: [BvhNode], cb: [Bounds],
+    wearer: [Position], wearer_faces: [Triangle], wearer_flags: [u8],
+    wearer_order: [u64], wearer_nodes: [BvhNode], bb: [Bounds], rest: [Position],
+    gap: f64, alert: f64, limit: u64, mut stack: [NodePair], mut flags: [u8],
+    mut crossed: [u32], mut under: [u8], mut offsets: [Position], mut scan: ContactScan,
+    cancelled: u64 -> bool,
+) -> u32 {
+    if rest.len() != cloth.len() || flags.len() != cf.len() || !(alert > 0.0) ||
+        cloth.len() > 0xffffffff || scan.sampled > cloth.len() || cf.len() > 0xffffffff ||
+        limit > 0xffffffff || scan.visited > 4 * limit || scan.tested > limit { return 0 }
+    if scan.pending != 0 {
+        if scan.summarized != 0 || scan.distinct > cf.len() { return 0 }
+        let base = scan.distinct
+        while scan.pending != 0 {
+            if cancelled(scan.sampled + scan.visited) { return 2 }
+            let first = if scan.selection.mode == 0 { scan.distinct - base } else { 0u64 }
+            if first > crossed.len() { return 0 }
+            if scan.selection.mode == 0 && crossed.len() - first < std.num.min(8u64, cf.len() - scan.distinct) {
+                return if first == 0 { 0u32 } else { 4u32 }
+            }
+            let count = contact_scan(cloth, cf, co, cn, cb, wearer, wearer_faces, wearer_order,
+                wearer_nodes, bb, wearer_flags, gap, limit, mut stack, mut flags,
+                mut crossed[first..], mut under, mut offsets, mut scan)
+            if count == 0 { return 0 }
+            if scan.visited > 4 * limit || scan.tested > limit { return 3 }
+        }
+        return 1
+    }
+    if scan.sampled != cloth.len() || scan.visited == 0 || scan.summarized >= cf.len() ||
+        scan.selection.take != crossed.len() { return 0 }
+    while scan.summarized < cf.len() {
+        let first = scan.summarized
+        if cancelled(first) { return 2 }
+        let end = std.num.min(first + 1024, cf.len())
+        if contact_summary(rest, cloth, cf[first..end], mut under, first, alert,
+            mut flags[first..end], mut scan, mut crossed) != 1 { return 0 }
+        scan.summarized = end
+    }
+    1
+}
+
+/// Establish the unsigned minimum and initial depth before pruning any
+/// triangle pairs. Each yield covers 256 points or at most 512 node pairs.
+/// The pending root stays on the stack throughout the vertex phase.
+pub fn contact_scan(
+    cloth: [Position], cf: [Triangle], co: [u64], cn: [BvhNode], cb: [Bounds],
+    body: [Position], bf: [Triangle], bo: [u64], bn: [BvhNode], bb: [Bounds], orientation: [u8],
+    gap: f64, limit: u64, mut stack: [NodePair], mut flags: [u8],
+    mut crossed: [u32], mut under: [u8], mut offsets: [Position], mut scan: ContactScan,
+) -> u32 {
+    let start = scan.sampled
+    let n = cloth.len()
+    if start > n || n > 0xffffffff || scan.pending == 0 || scan.pending > stack.len() ||
+        orientation.len() != bf.len() || under.len() != n || scan.unknown > start ||
+        (offsets.len() != 0 && offsets.len() != n) { return 0 }
+    if start == n {
+        return contact_pairs(cloth, cf, co, cn, cb, body, bf, bo, bn, bb, gap, limit,
+            mut stack, mut flags, mut crossed, mut scan)
+    }
+    if scan.pending != 1 || scan.visited != 0 || scan.tested != 0 { return 0 }
+    let count = std.num.min(256u64, n - start)
+    let end = start + count
+    // Consume each hit in place instead of retaining a 24 KiB copy of the
+    // whole batch. The caller only needs signs, extrema and optional offsets.
+    for i in start..end {
+        let .Some(hit) = opening_hit(body, bf, orientation, bo, bn, cloth[i]) else { return 0 }
+        let first = if offsets.len() == 0 { 0u64 } else { i }
+        let last = if offsets.len() == 0 { 0u64 } else { i + 1 }
+        if contact_vertices(cloth[i..i+1], [hit], i, gap, mut under[i..i+1],
+            mut offsets[first..last], mut scan) != 1 { return 0 }
+    }
+    scan.sampled = end
+    1
+}
+
+/// Traverse up to 512 node pairs between cancellation checks even on a
+/// dense overlap. Child order and the tightening minimum are both observable
+/// through the first crossing, the selected vertex and the pair budget.
+/// Return one plus the number of new crossing faces. Only traversal-order
+/// callers need their IDs now. All other views use the final face pass.
+priv fn contact_pairs(
+    cloth: [Position], cf: [Triangle], co: [u64], cn: [BvhNode], cb: [Bounds],
+    body: [Position], bf: [Triangle], bo: [u64], bn: [BvhNode], bb: [Bounds],
+    gap: f64, limit: u64, mut stack: [NodePair], mut flags: [u8],
+    mut crossed: [u32], mut scan: ContactScan,
+) -> u32 {
+    if cf.len() > 0xffffffff || bf.len() > 0xffffffff || cf.len() != cb.len() ||
+        bf.len() != bb.len() || flags.len() != cf.len() || stack.len() == 0 ||
+        scan.pending > stack.len() || limit > 0xffffffff || !(gap >= 0.0 && gap <= 1.0) {
+        return 0
+    }
+    let cutoff = if gap < TOUCH { TOUCH } else { gap }
+    let gap_sq = cutoff * cutoff
+    let written = 0u64
+    for _ in 0..512u64 {
+        if scan.pending == 0 { break }
+        // Do not pop the next node until all eight possible face IDs fit.
+        if scan.selection.mode == 0 && written != 0 &&
+            crossed.len() - written < std.num.min(8u64, cf.len() - scan.distinct) { break }
+        scan.pending -= 1
+        let ia = stack[scan.pending].garment
+        let ib = stack[scan.pending].body
+        if ia >= cn.len() || ib >= bn.len() { return 0 }
+        scan.visited += 1
+        if scan.visited > 4 * limit { break }
+        let threshold = if scan.minimum_sq > gap_sq { scan.minimum_sq } else { gap_sq }
+        if bounds_gap_sq((cn[ia].low, cn[ia].high), (bn[ib].low, bn[ib].high)) > threshold {
+            continue
+        }
+        let a0 = cn[ia].start
+        let a1 = cn[ia].end
+        let b0 = bn[ib].start
+        let b1 = bn[ib].end
+        if a0 >= a1 || b0 >= b1 || a1 > co.len() || b1 > bo.len() { return 0 }
+        if cn[ia].left != 0 || bn[ib].left != 0 {
+            if scan.pending + 2 > stack.len() { return 0 }
+            if cn[ia].left != 0 && (a1 - a0 >= b1 - b0 || bn[ib].left == 0) {
+                if cn[ia].left <= ia || cn[ia].right <= ia { return 0 }
+                stack[scan.pending] = NodePair { garment: cn[ia].left, body: ib }
+                stack[scan.pending + 1] = NodePair { garment: cn[ia].right, body: ib }
+            } else {
+                if bn[ib].left <= ib || bn[ib].right <= ib { return 0 }
+                stack[scan.pending] = NodePair { garment: ia, body: bn[ib].left }
+                stack[scan.pending + 1] = NodePair { garment: ia, body: bn[ib].right }
+            }
+            scan.pending += 2
+            continue
+        }
+        if a1 - a0 > 8 || b1 - b0 > 8 { return 0 }
+        for x in a0..a1 {
+            let i = co[x]
+            if i >= cb.len() { return 0 }
+            for y in b0..b1 {
+                let j = bo[y]
+                if j >= bb.len() { return 0 }
+                let bound = if scan.minimum_sq > gap_sq { scan.minimum_sq } else { gap_sq }
+                if bounds_gap_sq((cb[i].low, cb[i].high), (bb[j].low, bb[j].high)) > bound {
+                    continue
+                }
+                scan.tested += 1
+                if scan.tested > limit { return written.to_u32() + 1 }
+                let .Some(a) = load_triangle(cloth, cf, i) else { return 0 }
+                let .Some(b) = load_triangle(body, bf, j) else { return 0 }
+                let pair = contact_pair(a, b)
+                let kind = pair.0
+                if kind == 0 { return 0 }
+                let closer = pair.1 < scan.minimum_sq
+                if closer { scan.minimum_sq = pair.1 }
+                if pair.1 > gap_sq { continue }
+                if flags[i] == 0 { flags[i] = 1 }
+                if kind == CROSSING_PAIR {
+                    scan.crossings += 1
+                    if flags[i] != 2 {
+                        if scan.distinct >= cf.len() { return 0 }
+                        if scan.selection.mode == 0 {
+                            if written >= crossed.len() { return 0 }
+                            crossed[written] = i.to_u32()
+                        }
+                        scan.distinct += 1
+                        written += 1
+                        flags[i] = 2
+                    }
+                } else if kind == TOUCH_PAIR {
+                    scan.touches += 1
+                } else {
+                    scan.nearby += 1
+                }
+                if scan.kind == 0 || (scan.kind == NEARBY_PAIR && (kind != NEARBY_PAIR || closer)) ||
+                    (scan.kind == TOUCH_PAIR && kind == CROSSING_PAIR) {
+                    contact_focus(a, b, cf[i], i, j, kind, mut scan)
+                }
+            }
+        }
+    }
+    // Decide the exact ordered output size once, after all distinct
+    // crossings are known. The host keeps this frame private until its
+    // folds, stretch and area are also complete.
+    if scan.pending == 0 && scan.visited <= 4 * limit &&
+        !audit_select(mut scan.selection, scan.distinct) { return 0 }
+    written.to_u32() + 1
+}
+
+/// The flags buffer is reused for stretched-edge masks once the affected
+/// area of the corresponding face is counted.
+pub fn contact_summary(
+    rest: [Position], posed: [Position], faces: [Triangle], mut under: [u8],
+    first: u64, alert: f64, mut flags: [u8], mut scan: ContactScan,
+    mut ordered: [u32],
+) -> u32 {
+    if rest.len() != posed.len() || under.len() != rest.len() || faces.len() != flags.len() ||
+        first > 0xffffffff || faces.len() > 0xffffffff - first || !(alert > 0.0) { return 0 }
+    if scan.selection.written > scan.selection.take || scan.selection.take > ordered.len() ||
+        scan.selection.take > scan.distinct || scan.selection.mode > 3 { return 0 }
+    for i in 0..faces.len() {
+        let .Some(t) = load_triangle(posed, faces, i) else { return 0 }
+        let .Some(r) = load_triangle(rest, faces, i) else { return 0 }
+        let area = face_cross(t[0], t[1], t[2])
+        let size = dot3(area, area).sqrt()
+        scan.total_area += size
+        let ids = [faces[i].a.to_u64(), faces[i].b.to_u64(), faces[i].c.to_u64()]
+        let marks = under[ids[0]] | under[ids[1]] | under[ids[2]]
+        if flags[i] != 0 || (marks & 1) != 0 {
+            scan.affected_area += size
+            scan.faces += 1
+        }
+        // A face can cross several body triangles. The BVH flags have
+        // already deduplicated it. Emit in face order before repurposing
+        // the flag for stretch, without sorting the clip a second time.
+        if flags[i] == 2 && scan.selection.written < scan.selection.take {
+            ordered[scan.selection.written] = (first + i).to_u32()
+            scan.selection.written += 1
+        }
+        flags[i] = 0
+        for k in 0..3u64 {
+            let j = (k + 1) % 3
+            if scan.depth_mm > 0.0 && scan.kind != INSIDE_SAMPLE && scan.deepest == ids[k] {
+                scan.kind = INSIDE_SAMPLE
+                scan.garment = first + i
+                scan.body = scan.deepest_body
+                scan.vertex = scan.deepest
+            }
+            let e = sub3(t[k], t[j])
+            let original = sub3(r[k], r[j])
+            let ratio = dot3(e, e).sqrt() / dot3(original, original).sqrt()
+            if ratio > alert {
+                flags[i] |= (1u64 << k).to_u8()
+                under[ids[k]] |= 4
+                under[ids[j]] |= 4
+            }
+            if ratio > scan.stretch {
+                scan.stretch = ratio
+                scan.stretch_face = first + i
+                scan.stretch_a = ids[k]
+                scan.stretch_b = ids[j]
+            }
+        }
+    }
+    scan.minimum_mm = scan.minimum_sq.sqrt() * 1000.0
+    scan.percent = 100.0 * scan.affected_area / scan.total_area
+    1
+}

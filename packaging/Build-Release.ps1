@@ -8,10 +8,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Get-Item -LiteralPath $Executable
-$metadata = & cargo metadata --manifest-path "$root/Cargo.toml" --format-version 1 --no-deps --locked | ConvertFrom-Json
+$metadata = & cargo metadata --manifest-path "$root/native/rust/Cargo.toml" --format-version 1 --no-deps --locked | ConvertFrom-Json
 if ($LASTEXITCODE) { throw 'Cannot read desktop version.' }
 $version = ($metadata.packages | Where-Object name -eq 'assdrip').version
-$config = Get-Content -Raw -LiteralPath "$root/apps/assdrip/tauri.conf.json" | ConvertFrom-Json
+$config = Get-Content -Raw -LiteralPath "$root/native/rust/apps/assdrip/tauri.conf.json" | ConvertFrom-Json
 if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or $version -cne $config.version -or
     $version -cne $exe.VersionInfo.ProductVersion -or $exe.VersionInfo.ProductName -cne 'AssDrip') {
     throw 'Cargo, Tauri and the release executable must agree on the AssDrip version.'
@@ -20,23 +20,7 @@ $label = "AssDrip-$version-win64"
 $out = Join-Path "$root/target/releases" ([guid]::NewGuid().ToString('N').Substring(0,12))
 $stage = Join-Path $out $label
 New-Item -ItemType Directory -Path $stage | Out-Null
-$files = [ordered]@{
-    'assdrip.exe' = $exe.FullName
-    'LICENSE' = "$root/LICENSE"
-    'GettingStarted.md' = "$PSScriptRoot/GettingStarted.md"
-}
-$ui = "$root/apps/assdrip/ui"
-foreach ($font in 'Geist','IBM-Plex-Mono','Inter') {
-    $files["licenses/$font.txt"] = "$ui/vendor/ui/fonts/$font-LICENSE.txt"
-}
-foreach ($package in 'lucide-react','react','react-dom','react-aria-components','three') {
-    $files["licenses/$package.txt"] = "$ui/node_modules/$package/LICENSE"
-}
-foreach ($key in $files.Keys) {
-    $dest = Join-Path $stage $key
-    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $dest))
-    Copy-Item -LiteralPath $files[$key] -Destination $dest
-}
+$files = & "$PSScriptRoot/Copy-DesktopFiles.ps1" -Executable $exe.FullName -Destination $stage
 $pin = Get-Content -Raw "$PSScriptRoot/prebuilt/manifest.json" | ConvertFrom-Json
 $archive = "$PSScriptRoot/prebuilt/AssDripEditor-win64.zip"
 if ($pin.source_tree -cne (& "$PSScriptRoot/Get-PluginTree.ps1")) {
@@ -52,9 +36,10 @@ if (@(Get-ChildItem -LiteralPath $plugin -File -Recurse -Force).Count -ne $list.
 if ($SigningCertificate) {
     # Sign staged copies first so the bundle hashes cover the signed bytes.
     & "$PSScriptRoot/Sign-Windows.ps1" -Thumbprint $SigningCertificate -Path @(
-        "$stage/assdrip.exe", "$plugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll"
+        "$stage/assdrip.exe", "$stage/ad_core.dll", "$plugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll"
     )
     $files['assdrip.exe'] = "$stage/assdrip.exe"
+    $files['ad_core.dll'] = "$stage/ad_core.dll"
 }
 & "$PSScriptRoot/Complete-Bundle.ps1" -Release $stage -BuiltPlugin $plugin `
     -EngineVersion $pin.engine -Changelist $pin.changelist -BuildId $pin.build_id

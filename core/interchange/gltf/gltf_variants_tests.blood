@@ -1,0 +1,175 @@
+namespace ad_core
+
+test "gltf variants split the same instance twice and never merge independent materials" {
+    let first = [0u64; 6]
+    assert gltf_variants([0, 0, 1, 0, 1, 1], mut first) == 1
+    assert first[..].eq([0, 0, 2, 0, 2, 2])
+    assert gltf_variants([0, 1, 1, 1, 0, 1, 1, 1, 0, 0, 0, 1], mut first) == 1
+    assert first[..].eq([0, 1, 2, 1, 4, 2])
+    assert gltf_variants([1u8; 6], mut first) == 1
+    assert first[..].eq([0, 1, 2, 1, 4, 2])
+}
+
+test "gltf variants require complete binary rows and canonical earlier leaders" {
+    let first = [0u64; 3]
+    assert gltf_variants([], mut first) == 0
+    assert gltf_variants([1], mut first[..0]) == 0
+    assert gltf_variants([1, 0], mut first) == 0
+    assert gltf_variants([0, 0, 2], mut first) == 0
+    first[2] = 1
+    assert gltf_variants([0, 0, 0], mut first) == 0
+    first[2] = 99999
+    assert gltf_variants([0, 0, 0], mut first) == 0
+}
+
+test "gltf variants agree with the first matching mask for every small two-primitive mesh" {
+    for bits in 0..4096u64 {
+        let mask = [0u8; 12]
+        for j in 0..12u64 { mask[j] = ((bits >> j) & 1).to_u8() }
+        let first = [0u64; 4]
+        assert gltf_variants(mask[..8], mut first) == 1
+        assert gltf_variants(mask[8..], mut first) == 1
+        for i in 0..4u64 {
+            for j in 0..(i + 1) {
+                if mask[2 * i] == mask[2 * j] && mask[2 * i + 1] == mask[2 * j + 1] &&
+                    mask[8 + i] == mask[8 + j] {
+                    assert first[i] == j
+                    break
+                }
+            }
+        }
+    }
+}
+
+// The full five-instance fixture exceeds the interpreter's 64 MiB limit.
+// Keep its exact page boundaries in both native runs. Exercise the same
+// end-of-primitive decision with a compact input on all engines.
+test "gltf repair compares final transformed masks before choosing leaders" {
+    let frames = [0.0f64; 64]
+    for i in 0..4u64 {
+        for j in 0..4u64 { frames[i * 16 + j * 5] = 1.0 }
+    }
+    frames[28] = 1e30
+    frames[60] = 1e30
+    let points: [f32; 9] = [0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0]
+    let mask = [99u8; 4]
+    let first = [0u64; 4]
+    let stats = GltfSurface { area: 0.0, valid: 0, zero: 0, tiny: 0 }
+    let preview = stats
+    assert gltf_measure(frames, points, [0,1,2], 0, mut stats, mut mask, mut first) == 4
+    assert first[..].eq([0,1,0,1]) && mask[..].eq([0,1,0,1])
+    assert stats.area == 2.0 && stats.zero == 2 && stats.valid == 1
+    assert gltf_measure(frames, points, [0,1,2], 0, mut preview, mut mask[..0], mut first[..0]) == 4
+    assert preview.area == stats.area && preview.zero == stats.zero && preview.valid == stats.valid
+    let summary = copy_plan()
+    summary.faces = 6
+    summary.zero = 1
+    let row = [GltfPart { indices: 0, area: 0.0, instances: 0 }]
+    // Inspection counts every instance without creating any variant.
+    assert gltf_decide(mut summary, false, GLTF_PREVIEW, mut mask) == GLTF_MEASURE
+    assert summary.variants == 0
+    assert measure_instances(frames, points, [0,1,2], mut summary, mut row[..0], mut first) { _ => false } == 0
+    assert measure_instances(frames, points, [0,1,2], mut summary, mut row[..0], mut first[..0]) { _ => false } == 1
+    assert summary.zero == 3 && summary.tiny == 0
+    // A requested repair uses the same scan for classification and counts.
+    assert gltf_decide(mut summary, false, GLTF_COPY, mut mask) == GLTF_MEASURE
+    assert summary.variants == 1
+    first = [0u64; 4]
+    assert measure_instances(frames, points, [0,1,2], mut summary, mut row[..0], mut first) { _ => false } == 1
+    assert first[..].eq([0,1,0,1]) && summary.zero == 5
+    assert measure_instances(frames, points, [0,1,2], mut summary, mut row, mut first) { _ => false } == 1
+    assert row[0].area == 2.0 && row[0].indices == 3 && row[0].instances == 4 && summary.zero == 5
+}
+
+@tag("native")
+test "gltf repair publishes instance leaders only after all pages of one primitive" {
+    let world: [f64; 16] = [
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 1.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 0.0,
+        0.0, 0.0, 0.0, 1.0,
+    ]
+    let frames = [0.0f64; 80]
+    for i in 0..frames.len() { frames[i] = world[i % 16] }
+    frames[16 + 12] = 1e30
+    frames[48 + 12] = 1e30
+    let points: [f32; 9] = [0.0,0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0]
+    let faces = 32768u64
+    let ids = Vec.filled<u32>(3 * faces, 0)
+    for i in 0..ids.len() { ids[i] = (i % 3).to_u32() }
+    let first = [0u64, 0, 2, 0, 0]
+    let mask = Vec.filled<u8>(5 * faces, 99)
+    let stats = GltfSurface { area: 0.0, valid: 0, zero: 0, tiny: 0 }
+    let preview = stats
+    assert gltf_measure(frames, points, ids, 0, mut stats, mut mask, mut first) == 2
+    assert mask[0] == 0 && mask[faces] == 1 && mask[2 * faces] == 99
+    assert stats.zero == faces && stats.area == faces.to_f64()
+    assert gltf_measure(frames, points, ids, 2, mut stats, mut mask, mut first) == 4
+    assert first[..].eq([0, 0, 2, 0, 0]) && mask[4 * faces] == 99
+    assert gltf_measure(frames, points, ids, 4, mut stats, mut mask, mut first) == 5
+    assert first[..].eq([0, 1, 2, 1, 0])
+    assert stats.area == (3 * faces).to_f64() && stats.zero == 2 * faces && stats.valid == faces
+    for start in [0u64, 2, 4] {
+        assert gltf_measure(frames, points, ids, start, mut preview, mut mask[..0], mut first[..0]) ==
+            std.num.min(start + 2, 5)
+    }
+    assert preview.area == stats.area && preview.zero == stats.zero && preview.valid == stats.valid
+    let report = copy_plan()
+    report.faces = 5 * faces
+    report.variants = 1
+    for target in [0u64, 2, 4, 6] {
+        let polls = 0u64
+        let groups = [0u64, 0, 2, 0, 0]
+        let row = [GltfPart { indices: 99, area: 17.0, instances: 0 }]
+        let status = measure_instances(frames, points, ids, mut report, mut row, mut groups) { at =>
+            assert at == polls * 2
+            polls += 1
+            at == target
+        }
+        if target < 6 {
+            assert status == 2 && polls == target / 2 + 1
+            assert groups[..].eq([0,0,2,0,0])
+            assert row[0].indices == 99 && row[0].area == 17.0 && row[0].instances == 0
+        } else {
+            assert status == 1 && polls == 3 && groups[..].eq([0,1,2,1,0])
+            assert row[0].indices.to_u64() == ids.len() && row[0].area == stats.area && row[0].instances == 5
+        }
+    }
+}
+
+test "gltf repair rejects malformed pages and leaders without reading outside a view" {
+    let frames = [0.0f64; 32]
+    let points = [0.0f32; 3]
+    let ids = [0u32; 3]
+    let mask = [0u8; 2]
+    let first = [0u64; 2]
+    let stats = GltfSurface { area: 0.0, valid: 0, zero: 0, tiny: 0 }
+    assert gltf_measure(frames, points, ids, 0, mut stats, mut mask[..1], mut first) == 0
+    assert gltf_measure(frames, points, ids, 0, mut stats, mut mask, mut first[..1]) == 0
+    assert gltf_measure(frames, points, ids, 0, mut stats, mut mask, mut first[..0]) == 0
+    assert gltf_measure(frames, points, ids, 1, mut stats, mut mask, mut first) == 0
+    assert gltf_measure(frames, points, ids, 2, mut stats, mut mask, mut first) == 0
+    assert gltf_measure(frames, points, [], 0, mut stats, mut mask, mut first) == 0
+    assert gltf_measure([], points, ids, 0, mut stats, mut mask, mut first) == 0
+    assert gltf_measure(frames, points, [0,0,1], 0, mut stats, mut mask, mut first) == 0
+    assert stats.zero == 0 && stats.tiny == 0 && stats.valid == 0
+    first[1] = 99
+    assert gltf_measure(frames, points, ids, 0, mut stats, mut mask, mut first) == 0
+}
+
+// This array exceeds the VM's single-buffer materialization limit.
+@tag("native")
+test "gltf repair bounds expanded face count before processing a page" {
+    let frames = [0.0f64; 32]
+    let points = [0.0f32; 3]
+    let stats = GltfSurface { area: 0.0, valid: 0, zero: 0, tiny: 0 }
+    let mask = [0u8; 2]
+    let first = [0u64; 2]
+    let huge = Vec.filled<u32>(3000003, 0)
+    assert gltf_measure(frames, points, huge, 0, mut stats, mut mask[..0], mut first[..0]) == 0
+    assert stats.zero == 0 && stats.tiny == 0 && stats.valid == 0 && stats.area == 0.0
+    let plan = copy_plan()
+    plan.variants = 1
+    let empty: Vec<GltfPart> = []
+    assert measure_instances(frames, points, huge, mut plan, mut empty, mut first) { _ => true } == 3
+}

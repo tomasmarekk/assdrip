@@ -1,0 +1,79 @@
+namespace ad_core
+
+test "FBX cluster rows keep point order and empty bones at both ends" {
+    let joints = [example_joint(), example_joint(), example_joint(), example_joint()]
+    let offsets = [0u32, 2, 3, 5]
+    let a = Influence { bone: 1, weight: 0.25 }
+    let b = Influence { bone: 2, weight: 0.75 }
+    let influences = [a, b, Influence { bone: 2, weight: 1.0 }, a, b]
+    let cursors = [0u32; 4]
+    let weights = [FbxWeight { point: 999, weight: 0.0 }; 5]
+    let pass = ClusterPass { cursor: 0, scatter: 0 }
+    assert fbx_clusters(offsets, influences, mut joints, mut cursors, mut weights, mut pass) == 2
+    assert joints[0].end == 0 && joints[1].end == 2 && joints[2].end == 5 && joints[3].end == 5
+    assert fbx_clusters(offsets, influences, mut joints, mut cursors, mut weights, mut pass) == 1
+    for i in 0..5 {
+        assert weights[i].point == [0u32, 2, 0, 1, 2][i]
+        assert weights[i].weight == [0.25f32, 0.25, 0.75, 1.0, 0.75][i]
+    }
+}
+
+test "FBX clusters reject invalid offsets, missing bones and overlapping writes" {
+    let joints = [example_joint()]
+    let a = Influence { bone: 0, weight: 1.0 }
+    let b = Influence { bone: 1, weight: 1.0 }
+    let cursors = [0u32]
+    let weights = [FbxWeight { point: 999, weight: 0.0 }; 2]
+    let pass = ClusterPass { cursor: 0, scatter: 0 }
+    assert fbx_clusters([0,1,2], [b, a], mut joints, mut cursors, mut weights, mut pass) == 3
+    assert fbx_clusters([0,1,2], [a, a], mut joints, mut cursors, mut weights, mut pass) == 2
+    assert fbx_clusters([0,3,2], [a, a], mut joints, mut cursors, mut weights, mut pass) == 0
+    cursors[0] = 2
+    assert fbx_clusters([0,1,2], [a, a], mut joints, mut cursors, mut weights, mut pass) == 0
+    assert weights[0].point == 999 && weights[1].point == 999
+}
+
+@tag("native")
+test "FBX preparation uses original inverse binds and defers weight allocation" {
+    let joints = [example_joint(), example_joint()]
+    joints[0].inverse[13] = -1.0
+    joints[0].bind[13] = 1.0
+    joints[1].parent = 0
+    joints[1].bind[13] = 3.0
+    joints[1].bind[14] = -0.5
+    joints[1].bind[0] = -1.0
+    let names: [u8; 4] = ['a', 0, 'b', 0]
+    let cursors = [1u32, 1]
+    let weights = [FbxWeight { point: 999, weight: 0.0 }]
+    let pass = ClusterPass { cursor: 0, scatter: 0 }
+    let skin = [Influence { bone: 1, weight: 1.0 }]
+    assert fbx_skin(names, [0,1], skin, mut joints, mut cursors, mut weights[..0], mut pass) == 2
+    assert joints[0].inverse[14] == -100.0 && joints[1].bind[14] == 300.0
+    assert joints[1].position[2] == 200.0 && joints[1].position[1] == 50.0
+    assert joints[1].scale[0] == -1.0 && joints[1].degrees[1] == 0.0
+    assert fbx_skin(names, [0,1], skin, mut joints, mut cursors, mut weights[..0], mut pass) == 0
+    assert fbx_skin(names, [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 1
+    assert joints[1].position[2] == 200.0 && weights[0].point == 0
+}
+
+@tag("native")
+test "FBX preparation checks each name and parent before indexing and rejects shear" {
+    let joints = [example_joint()]
+    let names: [u8; 3] = ['a', 0, 0]
+    let cursors = [0xffffffffu32]
+    let weights = [FbxWeight { point: 999, weight: 0.0 }]
+    let pass = ClusterPass { cursor: 0, scatter: 0 }
+    let skin = [Influence { bone: 9, weight: 1.0 }]
+    assert fbx_skin(names, [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 0
+    cursors[0] = 2
+    assert fbx_skin(names, [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 4
+    cursors[0] = 1
+    joints[0].parent = 1
+    assert fbx_skin(names[..2], [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 0
+    joints[0].parent = 0xffffffff
+    joints[0].bind[4] = 0.2
+    assert fbx_skin(names[..2], [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 4
+    joints[0].bind[4] = 0.0
+    assert fbx_skin(names[..2], [0,1], skin, mut joints, mut cursors, mut weights, mut pass) == 3
+    assert weights[0].point == 999
+}

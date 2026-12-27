@@ -1,0 +1,171 @@
+namespace ad_core
+
+priv fn pending_sleeves(kind: u32) -> HangingGuide {
+    HangingGuide {
+        tips: [panel_zero(); 4], waist: 0.0, tail: 0.0, collar: 0.0,
+        yaw: 0.0, channels: 0, kind: kind, chest: no_section(), padded: no_section(),
+    }
+}
+
+test "hanging separate mirrored sleeves and align landmarks" {
+    let row: Vec<DressAxis> = []
+    for x in [-0.31f64, -0.26, -0.18, -0.16, 0.0, 0.16, 0.18, 0.26, 0.31] {
+        row.push(dress_axis(x, 0.0))
+    }
+    for sign in [-1.0f64, 1.0] {
+        let (center, width, _) = section_gap(row, sign, 0.17, 0.27)
+        assert (center - 0.22).abs() < 1e-9 && (width - 0.08).abs() < 1e-9
+    }
+}
+
+test "hanging channels bridge missing sections and extend both ends" {
+    let guide = pending_sleeves(1)
+    let bands = [panel_zero(); 242]
+    let cuts = [0.0f64; 242]
+    for i in 8..82u64 {
+        if i >= 29 && i <= 31 { continue }
+        let x = if i < 29 { 0.34f64 } else { 0.30f64 }
+        let row = [
+            dress_axis(-0.42, 0.08), dress_axis(-0.36, 0.0), dress_axis(-x, -0.08),
+            dress_axis(-0.20, 0.0), dress_axis(0.20, 0.0),
+            dress_axis(x, -0.08), dress_axis(0.36, 0.0), dress_axis(0.42, 0.08),
+        ]
+        assert hanging_row(row, i, mut guide, mut cuts, mut bands) == 1
+    }
+    let collar = [dress_axis(0.17, 0.0)]
+    assert hanging_row(collar, 113, mut guide, mut cuts, mut bands) == 1
+    assert guide.kind == 1 && guide.channels == 3 && guide.waist == 0.0
+    for side in [0u64, 121] {
+        assert cuts[side] == 0.25
+        assert (cuts[side + 90] - 0.26).abs() < 1e-14
+        assert (cuts[side + 120] - 0.27).abs() < 1e-14
+    }
+    assert hanging_row(collar, 121, mut guide, mut cuts, mut bands) == 0
+}
+
+test "hanging padded lining groups panels and rejects an invalid label" {
+    let guide = pending_sleeves(2)
+    guide.padded.mid.z = 0.025
+    let cuts = [0.0f64; 242]
+    let arms = [0u8; 9]
+    let points = [
+        point3(-0.29, -0.65, -0.05), point3(-0.39, -0.57, 0.05),
+        point3(-0.29, -0.92, -0.05), point3(-0.39, -0.85, 0.05),
+        point3(0.29, -0.65, -0.05), point3(0.39, -0.57, 0.05),
+        point3(0.29, -0.92, -0.05), point3(0.39, -0.85, 0.05),
+        point3(0.19, -0.65, 0.0),
+    ]
+    let panels = [0u64, 0, 0, 0, 4, 4, 4, 4, 8]
+    assert hanging_padded(points, panels, mut guide, mut cuts, mut arms) == 1
+    assert guide.kind == 1 && arms[0] == 1 && arms[7] == 1 && arms[8] == 0
+    assert guide.chest.mid.z == 0.025
+    assert (cuts[120] - 0.261).abs() < 1e-14 && cuts[120] == cuts[121]
+    panels[1] = 9
+    assert hanging_padded(points, panels, mut guide, mut cuts, mut arms) == 0
+}
+
+test "hanging rim ties use the last seam root and skip repeated edges" {
+    let points = [
+        point3(-0.39, -0.42, -0.06), point3(-0.27, -0.42, 0.06),
+        point3(-0.41, -0.42, -0.06), point3(-0.29, -0.42, 0.06),
+        point3(0.28, -0.42, -0.06), point3(0.40, -0.42, 0.06),
+        point3(-0.29, -0.42, 0.06),
+    ]
+    let seam = [0u64, 1, 2, 3, 4, 5, 3]
+    let edges = [brush_edge(1, 2), brush_edge(0, 1), brush_edge(1, 2), brush_edge(2, 3), brush_edge(4, 5)]
+    let tips = [panel_zero(); 2]
+    let d = [0.0f64; 7]
+    let faces: Vec<Triangle> = []
+    let used = edges.len()
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 1
+    assert used == 4 && edges[0] == 1 && edges[1] == brush_edge(1, 2) && edges[3] == brush_edge(4, 5)
+    assert (tips[0].x - 0.35).abs() < 1e-14 && (tips[1].x - 0.34).abs() < 1e-14
+    assert d[1] == 0.20 && d[2] == 0.0 && d[6] == 0.0
+    used = 3
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 2
+    edges[0] = brush_edge(4, 7)
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 0
+    seam[6] = 7
+    used = 0
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 0
+}
+
+test "hanging hem yields before its first sweep and refuses stale progress" {
+    let points = [
+        point3(-0.39, -0.42, -0.06), point3(-0.27, -0.42, 0.06), point3(-0.39, -0.42, 0.06),
+        point3(0.27, -0.42, -0.06), point3(0.39, -0.42, 0.06), point3(0.39, -0.42, -0.06),
+    ]
+    let seam = [0u64, 1, 2, 3, 4, 5]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 3, b: 4, c: 5, slot: 0 }]
+    let edges = [0u64; 6]
+    let tips = [panel_zero(); 2]
+    let d = [0.2f64; 6]
+    let state = HangingHem { cursor: 0, used: 0, sweep: 0 }
+    assert hanging_hem(points, seam, faces, mut edges, mut state, mut tips, mut d) == 3
+    assert state.cursor == 2 && state.sweep == 1 && state.used == 6
+    assert d[0] == 0.0 && d[5] == 0.0
+    assert hanging_hem(points, seam, faces[..1], mut edges, mut state, mut tips, mut d) == 0
+    assert hanging_hem(points, seam, faces, mut edges[..5], mut state, mut tips, mut d) == 0
+    assert hanging_hem(points, seam, faces, mut edges, mut state, mut tips, mut d) == 1
+    assert d[0] == 1.0 && d[5] == 1.0
+}
+
+test "hanging edges collapse a split corner before counting incident faces" {
+    let points = [panel_zero(); 3]
+    let seam = [0u64, 1, 0]
+    let faces = [Triangle { a: 2, b: 1, c: 0, slot: 0 }]
+    let edges = [0u64; 3]
+    let tips = [panel_zero(); 2]
+    let d = [0.0f64; 3]
+    let used = 0u64
+    assert hanging_rims(points, seam, faces, mut edges[..2], mut used, mut tips, mut d) == 0
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 2
+    assert used == 1 && edges[0] == 1
+    used = 0
+    faces[0].c = 3
+    assert hanging_rims(points, seam, faces, mut edges, mut used, mut tips, mut d) == 0
+}
+
+@tag("native")
+test "hanging cap yaw can be applied only once" {
+    let guide = pending_sleeves(0)
+    guide.waist = 0.20
+    let cuts = [0.0f64; 242]
+    let arms: Vec<u8> = []
+    let panels: Vec<u64> = []
+    let points = [
+        point3(-0.40, -0.30, -0.12), point3(-0.40, -0.20, -0.02),
+        point3(0.40, -0.30, 0.12), point3(0.40, -0.20, 0.02),
+    ]
+    let turn = provide { DressMath } { hanging_style(points, panels, 1, mut guide, mut cuts, mut arms) }
+    assert turn == 3 && guide.yaw > 0.17 && guide.yaw < 0.18
+    let blocked = provide { DressMath } { hanging_style(points, panels, 0, mut guide, mut cuts, mut arms) }
+    assert blocked == 2
+}
+
+test "a short sleeve samples its chest separately from the tail, waist and collar" {
+    let guide = pending_sleeves(0)
+    let cuts = [0.0f64; 242]
+    let offsets = [0u64; 122]
+    let rows = [dress_axis(-1.0, 0.0); 121]
+    for i in 0..121u64 { offsets[i + 1] = i + 1 }
+    rows[18].x = -0.22
+    rows[41].x = 0.25
+    rows[49].x = -0.30
+    rows[113].x = 0.17
+    assert hanging_rows(rows, offsets, mut guide, mut cuts) == 1
+    assert guide.tail == 0.22 && guide.waist == 0.30 && guide.collar == 0.17
+    assert guide.chest.radius.x == 0.0
+    assert hanging_rows(rows, offsets[..121], mut guide, mut cuts) == 0
+    assert hanging_rows(rows, offsets, mut guide, mut cuts[..240]) == 0
+}
+
+test "hanging chest uses exclusive sleeve and radius limits" {
+    let row = [dress_axis(-0.16, -0.5), dress_axis(-0.10, -0.125),
+               dress_axis(0.10, 0.25), dress_axis(0.16, 0.5)]
+    let chest = hanging_chest(row)
+    assert chest.mid.z == 0.0625 && chest.radius.x == 0.10
+    row[1].x = -0.002
+    row[2].x = 0.002
+    assert hanging_chest(row).radius.x == 0.0
+}

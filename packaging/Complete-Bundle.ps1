@@ -34,6 +34,7 @@ function Assert-WindowsBinary([string]$Path, [bool]$IsDll) {
     } finally { $stream.Dispose() }
 }
 Assert-WindowsBinary $exe.FullName $false
+Assert-WindowsBinary "$release/ad_core.dll" $true
 Assert-WindowsBinary "$BuiltPlugin/Binaries/Win64/UnrealEditor-AssDripEditor.dll" $true
 $list = Get-Content -LiteralPath "$PSScriptRoot\plugin-files.txt"
 foreach ($relative in $list) {
@@ -42,16 +43,11 @@ foreach ($relative in $list) {
     Copy-Item -LiteralPath "$BuiltPlugin\$relative" -Destination $dest
 }
 $files = [ordered]@{}
-$keys = @('assdrip.exe', 'GettingStarted.md') + @($list | ForEach-Object { "AssDripEditor/$_" })
+$keys = @('assdrip.exe', 'ad_core.dll', 'GettingStarted.md') + @($list | ForEach-Object { "AssDripEditor/$_" })
 foreach ($key in $keys) {
     $file = Get-Item -LiteralPath (Join-Path $release $key)
-    $payload = [Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($file.FullName))
-    foreach ($homePath in @($HOME, $HOME.Replace('\','/'), $HOME.Replace('\','\\'))) {
-        $wide = [Text.Encoding]::Latin1.GetString([Text.Encoding]::Unicode.GetBytes($homePath))
-        if ($payload.Contains($homePath,[StringComparison]::OrdinalIgnoreCase) -or
-            $payload.Contains($wide,[StringComparison]::OrdinalIgnoreCase)) {
-            throw "Local build path found in $key. Check compiler path mapping."
-        }
+    if (& "$PSScriptRoot/Test-EmbeddedPath.ps1" -Payload ([IO.File]::ReadAllBytes($file.FullName)) -Directory $HOME) {
+        throw "Local build path found in $key. Check compiler path mapping."
     }
     $files[$key] = @{sha256=(Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant(); bytes=$file.Length}
 }

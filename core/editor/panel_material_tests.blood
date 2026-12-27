@@ -1,0 +1,133 @@
+namespace ad_core
+
+priv fn blank_material() -> PanelPlan {
+    let depth = PanelDepth { count: 0, peak: 0.0, energy: 0.0 }
+    PanelPlan {
+        best: 1, hits: 0, support: 0, pass: 0, protect: 0, round: 0,
+        done: 0, measured: 0, original: depth,
+        face: 0, scales: [0.0, 0.0], pitch: 0.0,
+    }
+}
+
+test "finger registration rejects stretched webs independent of units" {
+    for factor in [0.001f64, 1.0, 1000.0] {
+        let edges = [factor; 200]
+        edges[0] = 3.0 * factor
+        let first = panel_scale(mut edges)
+        assert first == factor && plausible_registration(edges, first)
+        edges[0] = 3.0 * factor
+        edges[1] = 3.0 * factor
+        // Reset the rest because median selection may permute the first spike.
+        for i in 2..200u64 { edges[i] = factor }
+        let second = panel_scale(mut edges)
+        assert !plausible_registration(edges, second)
+        for i in 0..200u64 { edges[i] = factor }
+        edges[0] = 2.0 * factor
+        edges[1] = 2.0 * factor
+        assert plausible_registration(edges, factor)
+    }
+}
+
+test "panel scales use the upper median on each side and skip tiny edges" {
+    let v = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let tiny = point3(1e-10, 0.0, 0.0)
+    let source = [v, x, tiny, v, x, x, v, x, x]
+    let fit = [v, x, v, v, scale3(x, 100.0), scale3(x, 100.0), v, scale3(x, 5.0), scale3(x, 5.0)]
+    let faces = [
+        Triangle {a: 0, b: 1, c: 2, slot: 0},
+        Triangle {a: 3, b: 4, c: 5, slot: 0},
+        Triangle {a: 6, b: 7, c: 8, slot: 0},
+    ]
+    let sides = [0u8, 0, 0, 1, 1, 1, 0, 0, 0]
+    let ratios = [0.0f64; 9]
+    let s = PanelMaterial { support: 0 }
+    assert panel_material(source, fit, faces, sides, 1, mut ratios, mut s) == 2
+    assert s.face == 3 && s.left == 2 && s.right == 4
+    assert panel_material(source, fit, faces, sides, 1, mut ratios, mut s) == 1
+    assert s.scales[0] == 5.0 && s.scales[1] == 100.0
+    s = PanelMaterial { support: 0 }
+    assert panel_material(source, fit, faces, [], 0, mut ratios, mut s) == 2
+    assert panel_material(source, fit, faces, [], 0, mut ratios, mut s) == 1
+    assert s.scales[0] == 5.0 && s.scales[1] == 0.0
+    s = PanelMaterial { support: 0 }
+    sides[7] = 1
+    assert panel_material(source, fit, faces, sides, 0, mut ratios, mut s) == 3
+}
+
+test "registration rejects a hand with no usable edges but accepts a missing hand" {
+    let v = panel_zero()
+    let x = point3(1.0, 0.0, 0.0)
+    let source = [v, x, x, v]
+    let faces = [Triangle {a: 0, b: 1, c: 2, slot: 0}]
+    let sides = [1u8, 1, 1, 0]
+    let ratios = [0.0f64; 3]
+    let s = PanelMaterial { support: 0 }
+    assert panel_material(source, source, faces, sides, 1, mut ratios, mut s) == 2
+    assert panel_material(source, source, faces, sides, 1, mut ratios, mut s) == 3
+    s = PanelMaterial { support: 0 }
+    sides[3] = 1
+    assert panel_material(source, source, faces, sides, 1, mut ratios, mut s) == 2
+    assert panel_material(source, source, faces, sides, 1, mut ratios, mut s) == 1
+    assert s.scales[0] == 0.0 && s.scales[1] == 1.0
+}
+
+test "panel material rejects malformed lengths, indices and cursors before indexing" {
+    let source = [panel_zero(); 3]
+    let faces = [Triangle {a: 0, b: 1, c: 3, slot: 0}]
+    let ratios = [0.0f64; 3]
+    let sides = [0u8, 1, 0]
+    let s = PanelMaterial { support: 0 }
+    assert panel_material(source, source, faces, [], 0, mut ratios, mut s) == 0
+    assert panel_material(source, source, faces, sides, 1, mut ratios, mut s) == 0
+    faces[0].c = 2
+    assert panel_material(source, source, faces, sides[..2], 0, mut ratios, mut s) == 0
+    assert panel_material(source, source, faces, [], 1, mut ratios, mut s) == 0
+    assert panel_material(source, source, faces, sides, 0, mut ratios[..2], mut s) == 0
+    sides[2] = 2
+    assert panel_material(source, source, faces, sides, 0, mut ratios, mut s) == 0
+    s.face = 1
+    s.left = 3
+    s.right = 1
+    assert panel_material(source, source, faces, [], 0, mut ratios, mut s) == 0
+}
+
+test "a smaller hit list cannot conceal a larger damaged area" {
+    let v = panel_zero()
+    let base = [v, point3(1.0, 0.0, 0.0), point3(0.0, 1.0, 0.0), point3(0.0, 0.4, 0.0)]
+    let faces = [Triangle {a: 0, b: 1, c: 2, slot: 0}, Triangle {a: 0, b: 1, c: 3, slot: 0}]
+    let scan = PanelScan { cursor: 0, base_low: 0.0, trial_low: 0.0 }
+    assert check_panel(base, base, faces, [1, 1], [0], 0, 0.006, mut scan) == 2
+    assert check_panel(base, base, faces, [1], [2], 0, 0.006, mut scan) == 0
+    assert check_panel(base, base, faces, [0], [1], 0, 0.006, mut scan) == 3
+    assert check_panel(base, base, faces, [0], [1], 0, 0.006, mut scan) == 1
+    scan.cursor = 7
+    assert check_panel(base, base, faces, [], [], 0, 0.006, mut scan) == 0
+}
+
+test "panel selection preserves the exact upper rank and stretched-edge count" {
+    let values = [0.0f64; 513]
+    for n in [2u64, 127, 128, 129, 256, 511, 512, 513] {
+        for mode in 0..6u64 {
+            for i in 0..n {
+                values[i] = match mode {
+                    0 => i.to_f64()
+                    1 => (n - i).to_f64()
+                    2 => (i % 3).to_f64()
+                    3 => (i * 173 % 929).to_f64()
+                    4 => if i < n / 2 { 1.0f64 } else { 5.0 }
+                    _ => 1.0
+                }
+            }
+            let expected = ordered_sample(values[..n], n / 2)
+            let accepted = plausible_registration(values[..n], expected)
+            let before = 0.0f64
+            for v in values[..n] { before += v }
+            let selected = panel_scale(mut values[..n])
+            let after = 0.0f64
+            for v in values[..n] { after += v }
+            assert selected == expected && before == after
+            assert plausible_registration(values[..n], selected) == accepted
+        }
+    }
+}

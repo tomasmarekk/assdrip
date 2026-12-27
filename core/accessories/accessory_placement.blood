@@ -1,0 +1,783 @@
+namespace ad_core
+
+// The joint selection is a rig lookup. Geometry uses the same frame on both
+// feet, with the ankle and toe positions selecting the side of the body.
+priv const FIT_SHOE: u32 = 1
+priv const FIT_BELT: u32 = 2
+priv const FIT_HOOD: u32 = 3
+priv const FIT_GLASSES: u32 = 4
+priv const FIT_HAT: u32 = 5
+priv const FIT_TIE: u32 = 6
+priv const FIT_HAND: u32 = 7
+
+// Measured brims can sit at a shallow pitch. Keep the desktop's UCRT
+// rounding before composing the rotation with later contact corrections.
+priv extern service BrimMath {
+    fn atan(x: f64) -> f64 = "atan"
+}
+
+// Return quarter turns plus one. The highest band is more reliable than
+// the centre of mass when a shoe has densely tessellated laces.
+priv fn accessory_forward(points: [Position], kind: u32, mid: Position, size: Position) -> u32 {
+    accessory_heading(points, kind, mid, size, .None)
+}
+
+// A tilted crown is measured in its level frame, about the origin. Read
+// the same transformed samples as the bounds pass without storing a mesh.
+priv fn accessory_heading(
+    points: [Position], kind: u32, center: Position, size: Position, level: Option<[Position; 3]>,
+) -> u32 {
+    let mid = if level is .Some(_) { panel_zero() } else { center }
+    if kind < FIT_SHOE || kind > FIT_TIE || !finite3(mid) || !finite3(size) { return 0 }
+    if kind == FIT_BELT || kind == FIT_HOOD {
+        return if kind == FIT_BELT && size.z > size.x { 2 } else { 1 }
+    }
+    let d = panel_zero()
+    let top = empty_band()
+    for source in points {
+        let p = match level {
+            .Some(turn) => columns3(turn, sub3(source, center)),
+            .None => source,
+        }
+        if !finite3(p) { return 0 }
+        let q = sub3(p, mid)
+        if kind == FIT_GLASSES || (kind == FIT_TIE && q.y < 0.0) ||
+            (kind == FIT_HAT && q.y < -size.y * 0.36) {
+            d = add3(d, q)
+        } else if kind == FIT_SHOE && q.y > size.y * 0.06 {
+            d = sub3(d, q)
+        }
+        if p.y > mid.y + size.y * 0.27 { include_point(mut top, p) }
+    }
+    if finite3(top.lo) {
+        let crown = sub3(scale3(add3(top.lo, top.hi), 0.5), mid)
+        let wide = size.x.max(size.z)
+        if kind == FIT_SHOE && finite3(crown) && crown.x.abs().max(crown.z.abs()) > wide * 0.08 {
+            d = scale3(crown, -1.0)
+        } else if kind == FIT_HAT && size.y < 0.7 * wide && wide > 1.18 * size.x.min(size.z) &&
+            (crown.z.abs() > 0.07 * size.z || crown.x.abs() > 0.07 * size.x) {
+            d = crown
+        }
+    }
+    let along = if kind == FIT_GLASSES || kind == FIT_TIE { d.x.abs() > d.z.abs() } else { size.x > size.z }
+    if along { return if d.x > 0.0 { 4 } else { 2 } }
+    if d.z > 0.0 { 1 } else { 3 }
+}
+
+// Wire order follows Studio's Kind, including the two explicit hands.
+priv const PROP_PAIR: u8 = 2
+priv const PROP_GLOVES: u8 = 3
+priv const PROP_GLOVE_RIGHT: u8 = 5
+priv const PROP_BELT: u8 = 6
+priv const PROP_HOOD: u8 = 7
+priv const PROP_PACK: u8 = 8
+priv const PROP_GLASSES: u8 = 9
+priv const PROP_HAT: u8 = 10
+priv const PROP_TIE: u8 = 11
+
+@repr(C)
+pub struct AccessoryPlan {
+    pub basis: [Position; 3] = [panel_zero(); 3]
+    pub shape: u32 = 0
+    pub kind: u8 = 0
+    pub turns: u8 = 0
+    pub keep: u8 = 0
+    pub under: u8 = 0
+    pub mount: u8 = 0     // default, fixed, fixed with contact correction
+    pub layout: u8 = 0    // simple, hood assembly, pack, shoes, hands, articulated hands
+    pub contact: u8 = 0   // none, clearance, drape, settle, glove shell, hand refinement
+    pub transfer: u8 = 0  // joint, sleeves, automatic islands, registered
+    pub head: u8 = 0
+    pub separate: u8 = 0
+    pub collar: u8 = 0
+    pub outward: u8 = 0
+    pub evidence: u8 = 0
+    pub direction: u8 = 0
+    pub shaft: u8 = 0
+    pub invalid_mount: u8 = 0
+    pub peer: u8 = 0   // none, left shoe, right shoe
+    pub shell: u8 = 0  // hood, open face mask
+    pub shell_only: u8 = 0
+    pub badge: [u8; 12] = [0; 12]
+    pub hands: u8 = 0   // none, pair, entire left, entire right
+    pub radius: f64 = 0.0
+    pub limit: u64 = 0
+}
+
+priv fn accessory_route(kind: u8, turns: u8, keep: u8, under: u8, mount: u8) -> AccessoryPlan {
+    let p = AccessoryPlan { kind, turns, keep, under, mount }
+    let automatic = keep == 0 && turns == 0
+    let hands = kind >= PROP_GLOVES && kind <= PROP_GLOVE_RIGHT
+    let head = kind == PROP_HAT || kind == PROP_GLASSES
+    let shoe = kind <= PROP_PAIR
+    if shoe { p.shape = FIT_SHOE }
+    if kind < PROP_PAIR { p.peer = 2 - kind }
+    if kind == PROP_PAIR {
+        p.layout = 3
+        if keep == 0 { p.separate = 1 }
+    } else if hands {
+        p.layout = if automatic { 5u8 } else { 4u8 }
+        p.hands = kind - PROP_GLOVES + 1
+    } else if kind == PROP_BELT {
+        p.shape = FIT_BELT
+        p.transfer = 3
+    } else if kind == PROP_HOOD {
+        p.shape = FIT_HOOD
+        if automatic { p.layout = 1 }
+        p.transfer = if automatic { 2u8 } else { 3u8 }
+    } else if kind == PROP_PACK {
+        p.layout = 2
+        p.outward = 100
+    } else if head {
+        p.shape = if kind == PROP_HAT { FIT_HAT } else { FIT_GLASSES }
+        if automatic { p.head = 1 }
+    } else if kind == PROP_TIE {
+        p.shape = FIT_TIE
+        p.transfer = 1
+        p.collar = under
+        p.outward = 100
+    }
+    if mount != 0 && !head && kind != PROP_PACK { p.invalid_mount = 1 }
+    if keep == 0 {
+        if mount == 2 || (mount == 0 && !head && !hands) {
+            p.contact = if automatic && kind == PROP_HOOD { 2u8 }
+                else if automatic && shoe { 3u8 }
+                else { 1u8 }
+        } else if hands {
+            p.contact = if automatic { 4u8 } else { 5u8 }
+        }
+    }
+    p
+}
+
+priv fn accessory_turns(request: u8, auto: u8) -> u8 {
+    if request < 4 { (request + auto) % 4 } else { request - 4 }
+}
+
+// The route is available before splitting a pair or assembling a hood.
+// Evaluate direction only when the actual component has been selected.
+// This preserves early rig errors and the band solver's short circuit.
+@export("ad_accessory_plan")
+pub fn accessory_plan(
+    mut plan: AccessoryPlan, points: [Position], mid: Position, size: Position,
+    result: AccessoryResult, mut text: [u8],
+) -> u32 {
+    provide { DressMath, FootMath } {
+        measure_attachment(mut plan, points, mid, size, result, mut text)
+    }
+}
+
+priv fn measure_attachment(
+    mut plan: AccessoryPlan, points: [Position], mid: Position, size: Position,
+    result: AccessoryResult, mut text: [u8],
+) -> u32 needs { DressMath, FootMath } {
+    if text.len() != 0 { return report_attachment(plan, points, result, mut text) }
+    if plan.kind > PROP_TIE || plan.mount > 2 || (plan.keep | plan.under) > 1 { return 0 }
+    let p = accessory_route(plan.kind, plan.turns, plan.keep, plan.under, plan.mount)
+    // Sleeves and aligned surfaces use the same search radius. Only the
+    // automatic hood may extend unsupported islands. Zero stays invalid in
+    // the transfer solver, where its error competes with topology errors.
+    if p.transfer != 0 {
+        p.radius = 0.085
+        p.limit = if plan.limit < 8 { plan.limit } else { 8 }
+    }
+    if !write_label(mut p.badge, accessory_label(plan.kind)) { return 0 }
+    if plan.shell_only > 1 || (plan.shell_only == 1 && p.layout != 1) { return 0 }
+    if p.layout == 1 && (points.len() != 0 || plan.shell_only == 1) {
+        let hood = hood_orient(points, mid, size, plan.shell_only.to_u32(), mut p.basis)
+        if hood == 0 { return 6 }
+        p.shell_only = plan.shell_only
+        p.shell = hood.to_u8()
+    } else if points.len() != 0 {
+        if p.kind == PROP_PACK { return 3 }
+        if p.kind >= PROP_PAIR && p.kind <= PROP_GLOVE_RIGHT { return 4 }
+        let auto = accessory_forward(points, p.shape, mid, size)
+        if auto == 0 { return 0 }
+        if p.turns > 7 { return 2 }
+        if p.keep == 0 && p.turns < 4 && p.shape == FIT_SHOE {
+            let evidence = foot_heading(points, mut p.basis)
+            if evidence == 0 { return 5 }
+            p.evidence = evidence.to_u8()
+            if evidence == 3 && p.turns == 0 { p.shaft = 1 }
+            p.direction = p.turns
+        } else {
+            p.direction = accessory_turns(p.turns, auto.to_u8() - 1)
+        }
+        // Resolve the complete basis before the placement edit. A tilted
+        // brim may need a second heading after leveling, while a shoe's
+        // manual quarter-turn composes with the measured sole.
+        let turn = foot_yaw(p.direction.to_f64() * 1.5707963267948966)
+        if p.evidence != 0 {
+            // The measured frame is also the public heading. Multiplying
+            // by the identity would erase signed zeros in the sole axes.
+            if p.direction != 0 { p.basis = foot_compose(turn, p.basis) }
+        } else if p.head != 0 {
+            let frame = PatternBasis { x: turn[0], y: turn[1], z: turn[2] }
+            let status = orient_frame(points, mid, size, if p.kind == PROP_HAT { 1u32 } else { 0u32 }, mut frame)
+            if status == -2.0 { return 0 }
+            if status != 1.0 { return 7 }
+            p.basis = [frame.x, frame.y, frame.z]
+        } else {
+            p.basis = turn
+        }
+    }
+    plan = p
+    1
+}
+
+// Author the visible result only once contact for both shoes is known.
+// The rigid path appends the chosen (unbounded) joint name on the host.
+@repr(C) @derive(Copy)
+pub struct AccessoryResult {
+    pub crossings: u64 = 0
+    pub mirrored: u8 = 0
+    pub articulated: u8 = 0
+    pub shell: u8 = 0
+    pub opposite: u8 = 0
+    pub rigid: u8 = 0
+}
+
+priv fn accessory_label(kind: u8) -> str {
+    match kind {
+        0 => "Left", 1 => "Right", 2 => "Both shoes", 3 => "Both gloves",
+        4 => "Left glove", 5 => "Right glove", 6 => "Belt", 7 => "Hood",
+        8 => "Backpack", 9 => "Glasses", 10 => "Head", 11 => "Chest",
+        _ => "",
+    }
+}
+
+priv fn accessory_notice(plan: AccessoryPlan, result: AccessoryResult) -> str {
+    let count = result.crossings
+    if result.opposite == 1 {
+        let side = if plan.kind == 4 { "Right" } else { "Left" }
+        let tip = "Thumb looks reversed. Try $side under Hand placement."
+        return if count == 0 { tip } else {
+            "Partial fit · $count faces cross the body. $tip\nCheck the thumb and cuff in the reference pose before export."
+        }
+    }
+    let label = accessory_label(plan.kind)
+    let detail = if result.rigid == 1 { "" }
+        else if result.mirrored == 1 { "Both shoes attached. Each foot has its own layer." }
+        else if result.articulated == 1 && plan.kind == PROP_GLOVES {
+            "Both gloves follow the fingers. Check the thumbs and cuffs in motion."
+        } else if result.articulated == 1 {
+            "$label follows the fingers. Check the thumb and cuff in motion."
+        } else if result.shell == 1 {
+            "Glove follows the wrist with approximate finger bends. Check the fit in motion."
+        } else if plan.layout >= 4 {
+            "Glove bound to the hand. Individual fingers were not matched."
+        } else { "$label attached. Check the fit in motion." }
+    if count == 0 { detail } else {
+        "Partial fit · $count faces cross the body in the reference pose. Adjust placement before export.\n$detail"
+    }
+}
+
+priv fn report_attachment(plan: AccessoryPlan, points: [Position], result: AccessoryResult, mut text: [u8]) -> u32 {
+    if points.len() != 0 || plan.kind > PROP_TIE || plan.mount > 2 || (plan.keep | plan.under |
+        result.mirrored | result.articulated | result.shell | result.opposite | result.rigid) > 1 { return 0 }
+    let route = accessory_route(plan.kind, plan.turns, plan.keep, plan.under, plan.mount)
+    if (result.mirrored == 1 && route.peer == 0) || (result.articulated & result.shell) != 0 { return 0 }
+    if !write_label(mut text, accessory_notice(route, result)) { return 0 }
+    1
+}
+
+@repr(C)
+pub struct AccessoryPose {
+    pub turn: [Position; 3]
+    pub center: Position
+    pub joint: Position
+    pub anchor: Position
+    pub height: f64
+    pub top: f64
+    pub waist: f64
+    pub kind: u32
+    pub keep: u8
+    pub turns: u8
+    pub shaft: u8
+    pub collar: u8
+}
+
+priv fn fit_shoe(
+    pose: AccessoryPose, body: [Position], lo: Position, size: Position, mut points: [Position],
+) -> u32 needs { DressMath } {
+    let joint = pose.joint
+    let axis = sub3(pose.anchor, joint)
+    let rotation = foot_yaw(DressMath.atan2(axis.x, axis.z))
+    let reverse = foot_transpose(rotation)
+    let foot = empty_band()
+    for p in body {
+        if p.x.to_bits() >> 63 == joint.x.to_bits() >> 63 && p.y < joint.y + pose.height * 0.009 {
+            include_point(mut foot, columns3(reverse, sub3(p, joint)))
+        }
+    }
+    let span = sub3(foot.hi, foot.lo)
+    if !finite3(span) || span.z < 0.01 { return 2 }
+    let length = span.z * 1.165
+    let width = size.x
+    // A tall shaft may be offset from the toe. Centre only the forefoot.
+    if pose.shaft != 0 && size.y > 1.9 * size.z {
+        let toe = empty_band()
+        for p in points {
+            if p.y - lo.y < 0.32 * size.z { include_point(mut toe, p) }
+        }
+        if toe.hi.x - toe.lo.x > 0.18 * size.z {
+            width = toe.hi.x - toe.lo.x
+            for p in mut points { p.x -= 0.5 * (toe.lo.x + toe.hi.x) }
+        }
+    }
+    let scale = head_splat(1.0)
+    if pose.keep == 0 {
+        if pose.turns == 0 && size.x.min(size.y).min(size.z) >= 0.9999 * head_extent(size) {
+            scale = point3((span.x * 1.25).max(0.45 * length) / size.x, 0.81 * length / size.y, length / size.z)
+        } else {
+            scale = head_splat(length / size.z)
+            scale.x = (span.x * 1.17 / width).max(scale.z)
+        }
+    }
+    let offset = point3(
+        (foot.lo.x + foot.hi.x) * 0.35,
+        foot.lo.y - lo.y * scale.y - span.z * 0.082,
+        foot.lo.z - lo.z * scale.z - span.z * 0.033,
+    )
+    for v in mut points {
+        let q = point3(v.x * scale.x, v.y * scale.y, v.z * scale.z)
+        v = add3(joint, columns3(rotation, add3(q, offset)))
+    }
+    1
+}
+
+priv fn fit_uniform(origin: Position, scale: f64, mut points: [Position]) {
+    for p in mut points { p = add3(origin, scale3(p, scale)) }
+}
+
+priv fn fit_wrap(
+    pose: AccessoryPose, body: [Position], hi: Position, size: Position, mask: bool, mut points: [Position],
+) -> u32 {
+    let hood = pose.kind == FIT_HOOD
+    let band = empty_band()
+    for p in body {
+        let inside = if hood {
+            p.y >= pose.joint.y - pose.height * 0.02
+        } else {
+            (p.y - pose.joint.y).abs() <= pose.height * 0.016 &&
+                (p.x - pose.joint.x).abs() <= pose.height * 0.13
+        }
+        if inside { include_point(mut band, p) }
+    }
+    let a = band.lo
+    let b = band.hi
+    if !finite3(a) || !finite3(sub3(b, a)) { return 3 }
+    if mask {
+        let scale = (b.x - a.x + 0.006) / size.x
+        let origin = point3(
+            (a.x + b.x) * 0.5,
+            pose.top - pose.height * 0.062 - size.y * scale * 0.18,
+            b.z + 0.010 - size.z * scale * 0.34,
+        )
+        fit_uniform(origin, scale, mut points)
+        return 1
+    }
+    // A wide cape below the crown must not set the hood's scale.
+    let crown = empty_band()
+    for p in points {
+        if !hood || p.y >= hi.y - size.y * 0.42 { include_point(mut crown, p) }
+    }
+    let span = high3(sub3(crown.hi, crown.lo), scale3(size, 0.45))
+    let fit = ((b.x - a.x + 0.016) / span.x).max((b.z - a.z + 0.016) / span.z)
+    let cap = pose.height * (if hood { 0.36f64 } else { 0.30f64 }) / head_extent(size)
+    let scale = if pose.keep != 0 { 1.0f64 } else { fit.min(cap) }
+    let dst = sub3(scale3(add3(a, b), 0.5), scale3(scale3(add3(crown.lo, crown.hi), 0.5), scale))
+    dst.y = if hood { pose.top + 0.017 - hi.y * scale } else { pose.joint.y }
+    fit_uniform(dst, scale, mut points)
+    1
+}
+
+priv fn fit_open_glasses(
+    pose: AccessoryPose, temples: PatternBand, eye: f64, hi: Position, size: Position,
+    mut points: [Position],
+) needs { DressMath } {
+    let a = temples.lo
+    let b = temples.hi
+    let scale = if pose.keep != 0 { 1.0f64 } else { (b.x - a.x) * 0.875 / size.x }
+    let pivot = point3(0.0, 0.0, hi.z - size.z * 0.035)
+    let tilt = foot_pitch(0.08)
+    let dst = point3((a.x + b.x) * 0.5, eye, b.z + pose.height * 0.0025)
+    for p in mut points {
+        let local = sub3(p, pivot)
+        if pose.keep == 0 && size.z > 0.18 * size.x {
+            let bend = dress_ease((-local.z / size.z - 0.07) / 0.82)
+            local.y += size.z * 0.187 * bend
+            local.x *= 1.0 + 0.065 * bend
+        }
+        p = add3(dst, scale3(columns3(tilt, local), scale))
+    }
+}
+
+priv fn fit_hat(
+    pose: AccessoryPose, body: [Position], lo: Position, hi: Position, size: Position, mut points: [Position],
+) needs { DressMath, BrimMath } {
+    let brim = pose.joint.y + (pose.top - pose.joint.y) * 0.532
+    let head = empty_band()
+    for p in body {
+        if p.y >= brim - pose.height * 0.011 { include_point(mut head, p) }
+    }
+    let crown = empty_band()
+    for p in points {
+        if p.y > lo.y + size.y * 0.46 { include_point(mut crown, p) }
+    }
+    let width = high3(sub3(crown.hi, crown.lo), scale3(size, 0.38))
+    let scale = 1.0f64
+    if pose.keep == 0 {
+        scale = ((head.hi.x - head.lo.x) / width.x).max((head.hi.z - head.lo.z) / width.z) * 1.035
+    }
+    let dst = scale3(add3(head.lo, head.hi), 0.5)
+    dst.y = brim - (lo.y + size.y * 0.20) * scale
+    if size.z > size.x * 1.18 && size.y < size.z * 0.7 {
+        if pose.keep == 0 { scale *= 1.11 }
+        dst.y = brim - (lo.y + size.y * 0.165) * scale
+        dst.z += size.z * scale * 0.062
+    } else if size.y > size.x.max(size.z) * 0.84 {
+        let outer = empty_band()
+        for p in points {
+            if p.x.abs() > size.x * 0.42 { include_point(mut outer, p) }
+        }
+        // Exclude tall ornaments when estimating the pitch of a narrow brim.
+        if outer.hi.y - outer.lo.y < size.y * 0.62 && hi.y - outer.hi.y > size.y * 0.35 {
+            if pose.keep == 0 { scale = ((head.hi.x - head.lo.x) * 1.95 / size.x).min(scale * 2.0) }
+            let center = scale3(add3(outer.lo, outer.hi), 0.5)
+            let zz = 0.0f64
+            let yz = 0.0f64
+            for p in points {
+                if p.x.abs() <= size.x * 0.42 { continue }
+                let r = sub3(p, center)
+                zz += r.z * r.z
+                yz += r.y * r.z
+            }
+            let angle = BrimMath.atan(yz / zz.max(1e-10))
+            let level = foot_pitch(angle.clamp(-0.65, 0.65) * 0.82)
+            for p in mut points { p = columns3(level, sub3(p, center)) }
+            dst.y = brim + pose.height * 0.029
+        } else {
+            if pose.keep == 0 { scale *= 1.24 }
+            dst.y = pose.top + pose.height * 0.024 - hi.y * scale
+            dst.z -= pose.height * 0.007
+        }
+    }
+    fit_uniform(dst, scale, mut points)
+}
+
+// Raise a low knot independently of the loop and taper the tails under
+// the collar. An already seated knot still needs the two side corrections.
+priv fn fit_knot(neck: Position, height: f64, mut points: [Position]) {
+    let knot = std.f64.NEG_INFINITY
+    for p in points {
+        let q = divide3(sub3(p, neck), height)
+        if q.x.abs() < 0.008 && q.z > 0.02 { knot = knot.max(q.y) }
+    }
+    if !knot.is_finite() { return }
+    let lift = (0.006 - knot).clamp(0.0, 0.024)
+    for p in mut points {
+        let q = divide3(sub3(p, neck), height)
+        let front = dress_ease((q.z - 0.006) / 0.035)
+        let rise = dress_ease((q.y + 0.145) / 0.085)
+        let side = dress_ease((q.x.abs() - 0.010) / 0.018)
+        p.y += height * lift * front * rise * (1.0 - 0.48 * side)
+        let turn = dress_ease((q.y + 0.036) / 0.028)
+        p.z -= height * (0.009 + 0.008 * turn) * front * side * rise
+        p.y -= height * 0.006 * turn * side * front
+    }
+}
+
+priv fn fit_tie(
+    pose: AccessoryPose, body: [Position], lo: Position, hi: Position, size: Position, mut points: [Position],
+) -> u32 {
+    let neck = pose.anchor
+    let height = pose.height
+    let waist = pose.waist - height * 0.032
+    let crown = neck.y + 0.016 * height
+    let span = crown - waist
+    if span == 0.0 || !span.is_finite() { return 0 }
+    let scale = if pose.keep != 0 { 1.0f64 } else { span / size.y }
+    let front = [std.f64.NEG_INFINITY; 81]
+    for v in body {
+        let t = (v.y - waist) / span
+        if (v.x - neck.x).abs() > height * 0.026 || !(t >= -0.02 && t < 1.02) { continue }
+        // A sparse row may contain only back vertices. Use a five-row window.
+        if v.z > pose.joint.z - height * 0.006 {
+            let i = (80.0 * t).round().clamp(0.0, 80.0).to_u64()
+            let start = if i < 2 { 0u64 } else { i - 2 }
+            for j in start..std.num.min(i + 3, 81u64) { front[j] = front[j].max(v.z) }
+        }
+    }
+    for i in 0..81u64 {
+        if !front[i].is_finite() {
+            front[i] = if i > 0 { front[i - 1] } else { pose.joint.z + height * 0.066 }
+        }
+    }
+    for _ in 0..4u64 {
+        let left = front[0]
+        for i in 1..80u64 {
+            let mid = front[i]
+            front[i] = (left + mid * 2.0 + front[i + 1]) * 0.25
+            left = mid
+        }
+    }
+    let lower = empty_band()
+    for v in points { if v.y < 0.0 { include_point(mut lower, v) } }
+    let mid = (lower.lo.x + lower.hi.x) * 0.5
+    let band = if pose.keep != 0 { 1.0f64 } else { (0.073 * height / size.x).max(scale) }
+    for v in mut points {
+        let t = (v.y - lo.y) / size.y
+        let y = crown + (v.y - hi.y) * scale
+        let k = (80.0 * (y - waist) / span).clamp(0.0, 80.0)
+        if !k.is_finite() { return 0 }
+        let i = std.num.min(k.to_u64(), 79u64)
+        let z = front[i] + (front[i + 1] - front[i]) * (k - i.to_f64())
+        let mix = dress_ease((t - 0.741) / 0.157)
+        let x = neck.x + (v.x - mid) * (scale + (band - scale) * mix)
+        let tail = z + 0.022 + (v.z - hi.z) * scale * 0.56
+        let wrap = neck.z + v.z * band + 0.010
+        if v.z > 0.0 && x.abs() < height * 0.024 { wrap = wrap.max(z + 0.006) }
+        v = point3(x, y, tail + (wrap - tail) * mix)
+        if pose.keep == 0 {
+            let rear = mix * dress_ease((neck.z + height * 0.041 - v.z) / (height * 0.042))
+            v.x += (neck.x - v.x) * (0.355 * rear)
+            v.z += (neck.z - v.z) * (0.415 * rear)
+            v.y -= height * 0.013 * rear
+        }
+    }
+    if pose.collar != 0 && pose.keep == 0 { fit_knot(neck, height, mut points) }
+    1
+}
+
+/// Transform a private candidate in source order. A tie already placed by
+/// the band solver requests only the knot correction with collar mode 2.
+/// Status 2, 3 or 4 reports missing foot, waist or temples respectively.
+// If finger placement cannot be recovered, align the cuff to the
+// measured hand frame. Compose both rotations before moving a point.
+priv fn fit_hand(pose: AccessoryPose, mut points: [Position]) -> u32 needs { DressMath } {
+    let band = empty_band()
+    for p in points { include_point(mut band, p) }
+    let size = sub3(band.hi, band.lo)
+    if size.y < 1e-8 { return 5 }
+    if pose.turns > 7 { return 6 }
+    let mid = scale3(add3(band.lo, band.hi), 0.5)
+    mid.y = band.hi.y - size.y * 0.24
+    let auto = if size.z > size.x { 1u8 } else { 0u8 }
+    let turns = accessory_turns(pose.turns, auto)
+    let basis = foot_compose(pose.turn, foot_yaw(turns.to_f64() * 1.5707963267948966))
+    let scale = if pose.keep == 1 { 1.0f64 } else { pose.height * 1.60 / size.y }
+    for p in mut points {
+        p = add3(pose.joint, scale3(columns3(basis, sub3(p, mid)), scale))
+        if !finite3(p) { return 5 }
+    }
+    1
+}
+
+// A duplicate is made from the original draft with the complement of the
+// source winding edits. A reflected X coordinate reverses orientation once.
+// Return the written face count plus one. Both buffers are private until
+// the reimport, binding and collision checks have all succeeded.
+priv fn mirror_shoe(
+    origin: Position, target: Position, mut points: [Position],
+    prior: [u32], mut reverse: [u32],
+) -> u32 {
+    if !finite3(origin) || !finite3(target) || points.len() == 0 || points.len() > 5_000_000 ||
+        reverse.len() > 5_000_000 || prior.len() > reverse.len() { return 0 }
+    let skip = 0u64
+    for i in 0..reverse.len() {
+        if skip < prior.len() && prior[skip].to_u64() == i {
+            skip += 1
+        } else {
+            reverse[i - skip] = i.to_u32()
+        }
+    }
+    if skip != prior.len() { return 0 }
+    for p in mut points {
+        let q = sub3(p, origin)
+        p = add3(target, point3(-q.x, q.y, q.z))
+        if !finite3(p) { return 0 }
+    }
+    (reverse.len() - skip + 1).to_u32()
+}
+
+@export("ad_accessory_place")
+pub fn accessory_place(
+    pose: AccessoryPose, body: [Position], mut points: [Position], prior: [u32], mut reverse: [u32],
+) -> u32 {
+    provide { DressMath, BrimMath } {
+        apply_attachment(pose, body, mut points, prior, mut reverse)
+    }
+}
+
+priv fn apply_attachment(
+    pose: AccessoryPose, body: [Position], mut points: [Position], prior: [u32], mut reverse: [u32],
+) -> u32 needs { DressMath, BrimMath } {
+    if pose.kind == 8 {
+        if body.len() != 0 || reverse.len() == 0 { return 0 }
+        return mirror_shoe(pose.joint, pose.anchor, mut points, prior, mut reverse)
+    }
+    if prior.len() != 0 || reverse.len() != 0 { return 0 }
+    if pose.kind == FIT_HAND {
+        if points.len() == 0 || points.len() > 5000000 || body.len() != 0 ||
+            !finite3(pose.joint) || !pose.height.is_finite() || pose.keep > 1 { return 5 }
+        return fit_hand(pose, mut points)
+    }
+    if points.len() == 0 || points.len() > 5000000 || body.len() > 5000000 ||
+        !finite3(pose.anchor) || !finite3(pose.center) || !finite3(pose.joint) ||
+        !pose.height.is_finite() || pose.height < 0.1 || !pose.top.is_finite() ||
+        !pose.waist.is_finite() || pose.keep > 1 || pose.turns > 7 || pose.shaft > 1 ||
+        pose.collar > 2 || pose.kind < FIT_SHOE || pose.kind > FIT_TIE { return 0 }
+    if pose.collar == 2 {
+        if pose.kind != FIT_TIE || body.len() != 0 { return 0 }
+        fit_knot(pose.anchor, pose.height, mut points)
+    } else {
+        if body.len() == 0 { return 0 }
+        for p in body { if !finite3(p) { return 0 } }
+        let band = empty_band()
+        for v in mut points {
+            v = columns3(pose.turn, sub3(v, pose.center))
+            if !finite3(v) { return 0 }
+            include_point(mut band, v)
+        }
+        if pose.kind == FIT_SHOE {
+            let offset = scale3(add3(band.lo, band.hi), 0.5)
+            for p in mut points { p = sub3(p, offset) }
+            band.lo = sub3(band.lo, offset)
+            band.hi = sub3(band.hi, offset)
+        }
+        let size = high3(sub3(band.hi, band.lo), head_splat(1e-6))
+        if !finite3(size) { return 0 }
+        let status = if pose.kind == FIT_SHOE {
+            fit_shoe(pose, body, band.lo, size, mut points)
+        } else if pose.kind == FIT_BELT || pose.kind == FIT_HOOD {
+            let shell = if pose.kind == FIT_HOOD && pose.keep == 0 && pose.turns == 0 {
+                let axes = [panel_zero(); 3]
+                hood_orient(points, panel_zero(), size, 1, mut axes)
+            } else { 1u32 }
+            if shell == 0 { return 0 }
+            fit_wrap(pose, body, band.hi, size, shell == 2, mut points)
+        } else if pose.kind == FIT_GLASSES {
+            let (temples, eye) = visor_temples(body, pose.top, pose.height)
+            let a = temples.lo
+            let b = temples.hi
+            if !finite3(a) || b.x - a.x < 0.02 { return 4 }
+            let pivot = [panel_zero(); 1]
+            let strap = if pose.keep == 0 && pose.turns == 0 {
+                strap_fit(points, size, a, b, eye, mut pivot)
+            } else { 0.0f64 }
+            if strap < 0.0 { return 0 }
+            if strap > 0.0 {
+                fit_uniform(pivot[0], strap, mut points)
+            } else {
+                fit_open_glasses(pose, temples, eye, band.hi, size, mut points)
+            }
+            1u32
+        } else if pose.kind == FIT_TIE {
+            fit_tie(pose, body, band.lo, band.hi, size, mut points)
+        } else {
+            fit_hat(pose, body, band.lo, band.hi, size, mut points)
+            1u32
+        }
+        if status != 1 { return status }
+    }
+    for p in points { if !finite3(p) { return 0 } }
+    1
+}
+
+
+priv fn missing_landmark(name: str, mut issue: [u8]) -> u32 {
+    if !write_label(mut issue, "This rig has no $name joint. Choose manual fitting.") { return 0 }
+    13
+}
+
+// Only the primary bone is required before dimensions and orientation.
+// A recognized collar may finish without a lower spine landmark, whereas
+// an ordinary tie needs both. Ignore a missing waist on the successful path.
+priv fn try_band(
+    kind: u8, under: u8, lo: Position, hi: Position, height: f64, rig: AccessoryRig,
+    body: [Position], mut points: [Position], mut issue: [u8], stop: StopToken,
+) -> u32 needs { Cancellation, DressMath } {
+    let tie = if kind == PROP_TIE { 1u32 } else { 0u32 }
+    let zero = panel_zero()
+    let frame = BandFrame {
+        turn: PatternBasis { x: zero, y: zero, z: zero }, origin: zero,
+        width: 0.0, depth: 0.0, seat: zero, fit: zero,
+    }
+    let scan = measure_band(points, lo, hi, tie, mut frame, { _ => stopped(stop) })
+    if scan == 2 { return 2 }
+    if scan != 1 { return if scan == 3 { 12 } else { 14 } }
+    let anchor = if tie == 1 { rig.spine[4] } else { rig.root }
+    if anchor.id == ACCESSORY_ABSENT { return missing_landmark("neck_01", mut issue) }
+    let fit = project_band(body, anchor.position, height, tie, mut frame, mut points, { _ => stopped(stop) })
+    if fit == 2 { return 2 }
+    if fit != 1 { return if fit == 3 { 12 } else { 14 } }
+    if tie == 1 && under == 1 {
+        fit_knot(anchor.position, height, mut points)
+        for p in points { if !finite3(p) { return 0 } }
+        if stopped(stop) { return 12 }
+    }
+    1
+}
+
+// Align one actual piece after any side partition or hood assembly. Retain
+// plan statuses 0..7, then distinguish attachment, temple, cancellation,
+// missing landmark and invalid band failures. Never expose a partial piece.
+@export("ad_accessory_align")
+pub fn align_accessory(
+    mut plan: AccessoryPlan, names: [u8], ends: [u32], origins: [Position],
+    body: [Position], mut points: [Position], mut pack: PackFrame, mut issue: [u8], stop: StopToken,
+) -> u32 needs { Cancellation, DressMath, FootMath, BrimMath } {
+    if plan.kind != PROP_PACK && stopped(stop) { return 12 }
+    let kind = plan.kind
+    if kind > PROP_TIE || plan.mount != 0 || (plan.keep | plan.under) > 1 ||
+        plan.shell_only != 0 || !attachment_table(names, ends, origins) { return 0 }
+    if kind == PROP_PACK {
+        return measure_harness(plan, names, ends, origins, body, mut points, mut pack, mut issue, stop)
+    }
+    if kind >= PROP_PAIR && kind <= PROP_GLOVE_RIGHT { return 4 }
+    let rig = absent_attachment()
+    let missing = resolve_attachment(kind, names, ends, origins, mut rig)
+    if rig.root.id == ACCESSORY_ABSENT { return missing_landmark(missing, mut issue) }
+    if points.len() == 0 || points.len() > 5_000_000 || body.len() > 5_000_000 { return 0 }
+    let (lo, hi) = foot_bounds(points)
+    let (base, top) = foot_bounds(body)
+    let height = top.y - base.y
+    let size = sub3(hi, lo)
+    if height < 0.1 || size.x.max(size.y).max(size.z) < 1e-8 { return 0 }
+    if (kind == PROP_TIE || kind == PROP_BELT) && plan.keep == 0 && plan.turns == 0 {
+        let status = try_band(kind, plan.under, lo, hi, height, rig, body, mut points, mut issue, stop)
+        if status != 2 { return status }
+    }
+    let center = scale3(add3(hi, lo), 0.5)
+    let status = measure_attachment(mut plan, points, center, size, AccessoryResult {}, mut issue[..0])
+    if status != 1 { return status }
+    let determinant = dot3(plan.basis[2], cross3(plan.basis[0], plan.basis[1]))
+    if plan.evidence != 0 && !((determinant - 1.0).abs() <= 1e-8) { return 5 }
+    if plan.shell != 0 && determinant != 1.0 { return 6 }
+    if missing.len() != 0 { return missing_landmark(missing, mut issue) }
+    if kind == PROP_TIE {
+        if rig.spine[4].id == ACCESSORY_ABSENT { return missing_landmark("neck_01", mut issue) }
+        if rig.spine[1].id == ACCESSORY_ABSENT { return missing_landmark("spine_03", mut issue) }
+    }
+    if stopped(stop) { return 12 }
+    let pose = AccessoryPose {
+        turn: plan.basis, center, joint: rig.root.position,
+        anchor: if kind == PROP_TIE { rig.spine[4].position } else { rig.ball.position },
+        height, top: top.y, waist: rig.spine[1].position.y, kind: plan.shape,
+        keep: plan.keep, turns: plan.turns, shaft: plan.shaft, collar: plan.under,
+    }
+    let unused = [0u32]
+    let placed = apply_attachment(pose, body, mut points, [], mut unused[..0])
+    if placed == 2 { return 8 }
+    if placed == 3 { return 9 }
+    if placed == 4 { return 10 }
+    if placed != 1 { return 0 }
+    if stopped(stop) { return 12 }
+    if plan.shaft == 1 && rig.calf.id != ACCESSORY_ABSENT && rig.thigh.id != ACCESSORY_ABSENT {
+        let leg = [rig.root.position, rig.calf.position, rig.thigh.position]
+        let code = seat_shaft(mut points, leg, stop)
+        if code != 1 { return if code == 2 { 12 } else { 5 } }
+    }
+    1
+}

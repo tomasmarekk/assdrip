@@ -1,0 +1,163 @@
+namespace ad_core
+
+// Each stencil keeps the order of its eight corners. Concatenating the
+// three weighted stencils of a panel preserves repeated lattice nodes.
+priv struct GlovePanel {
+    priv weights: [LatticeNode; 24]
+    priv normal: Position
+    priv target: f64
+}
+
+priv struct GloveForce {
+    priv weights: [LatticeNode; 8]
+    priv normal: Position
+    priv target: f64
+}
+
+@derive(Copy)
+priv struct GloveLimit {
+    priv radius: f64
+    priv gradient: f64
+}
+
+// A contact scales the scalar amount first. A panel moves in one common
+// direction before distributing its displacement among the corners.
+priv fn glove_push(
+    weights: [LatticeNode], normal: Position, target: f64, radius: f64, mut field: [Position],
+) -> bool {
+    let .Some(delta) = lattice_value(weights, field) else { return false }
+    let distance = target - dot3(normal, delta)
+    if !distance.is_finite() { return false }
+    let need = distance.clamp(0.0, 0.004)
+    let shift = scale3(normal, need)
+    for node in weights {
+        let d = if weights.len() == 8 {
+            scale3(normal, need * node.weight)
+        } else {
+            scale3(shift, node.weight)
+        }
+        field[node.id] = pattern_clamp(add3(field[node.id], d), radius)
+    }
+    true
+}
+
+// The solver owns the field and checks cancellation before each
+// ordered pass. Empty contact arrays perform relaxation alone.
+priv fn glove_project(
+    panels: [GlovePanel], pressure: [GloveForce], limits: [GloveLimit], links: [u64],
+    radius: f64, gradient: f64, mut field: [Position],
+) -> u32 {
+    if links.len() % 2 != 0 || (limits.len() != 0 && limits.len() != field.len()) ||
+        !radius.is_finite() || radius < 0.0 || !gradient.is_finite() || gradient < 0.0 { return 0 }
+    for i in 0..panels.len() {
+        if !glove_push(panels[i].weights, panels[i].normal, panels[i].target, radius, mut field) {
+            return 0
+        }
+    }
+    for i in 0..pressure.len() {
+        if !glove_push(pressure[i].weights, pressure[i].normal, pressure[i].target, radius, mut field) {
+            return 0
+        }
+    }
+    for i in 0..limits.len() {
+        let limit = limits[i]
+        if !limit.radius.is_finite() || limit.radius < 0.0 ||
+            !limit.gradient.is_finite() || limit.gradient < 0.0 { return 0 }
+        field[i] = pattern_clamp(field[i], limit.radius)
+    }
+    for i in 0..links.len() / 2 {
+        let a = links[2 * i]
+        let b = links[2 * i + 1]
+        if a >= field.len() || b >= field.len() { return 0 }
+        let d = sub3(field[b], field[a])
+        let slope = if limits.len() == 0 { gradient } else {
+            limits[a].gradient.min(limits[b].gradient)
+        }
+        let correction = scale3(sub3(d, pattern_clamp(d, 0.006 * slope)), 0.5)
+        field[a] = add3(field[a], correction)
+        field[b] = sub3(field[b], correction)
+    }
+    for p in field { if !finite3(p) { return 0 } }
+    1
+}
+
+// Reserve the strain already used by the first lift. The derivative
+// along an edge can combine all three axis gradients of the lattice.
+@inline(always)
+priv fn glove_slopes(
+    seated: [Position], current: [Position], faces: [Triangle], mut slopes: [f64],
+) -> u32 {
+    let n = current.len()
+    if seated.len() != n || slopes.len() != n { return 0 }
+    for f in faces {
+        let ids = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        for i in 0..3u64 {
+            let a = ids[i]
+            let b = ids[(i + 1) % 3]
+            if a >= n || b >= n { return 0 }
+            let old = sub3(current[b], current[a])
+            let rest = sub3(seated[b], seated[a])
+            if !finite3(old) || !finite3(rest) { return 0 }
+            if panel_sq(old) <= 1e-20 { continue }
+            let room = (0.6 * panel_norm(rest) - panel_norm(sub3(old, rest))).max(0.0)
+            let slope = room / (3.0f64.sqrt() * panel_norm(old))
+            if !slope.is_finite() { return 0 }
+            slopes[a] = slopes[a].min(slope)
+            slopes[b] = slopes[b].min(slope)
+        }
+    }
+    1
+}
+
+priv fn glove_move(rest: Position, p: Position, movement: Position) -> Position {
+    add3(rest, pattern_clamp(sub3(add3(p, movement), rest), 0.012))
+}
+
+// The trial edge must satisfy both its original and lifted budgets. For
+// a small excess, reduce only the last displacement by a common factor.
+// A larger excess requires local motion and another complete pass.
+priv fn glove_release(
+    seated: [Position], current: [Position], faces: [Triangle], seams: [u64],
+    pass: u32, mut trial: [Position], mut gain: f64,
+) -> u32 {
+    let n = current.len()
+    if seated.len() != n || trial.len() != n || seams.len() != n || pass > 3 ||
+        !(gain >= 0.0 && gain <= 1.0) { return 0 }
+    let status: u32 = 1
+    for f in faces {
+        let id = [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()]
+        for i in 0..3u64 {
+            if id[i] >= n || seams[id[i]] >= n { return 0 }
+            id[i] = seams[id[i]]
+        }
+        for i in 0..3u64 {
+            let a = id[i]
+            let b = id[(i + 1) % 3]
+            if a == b { continue }
+            let old = sub3(current[b], current[a])
+            let rest = sub3(seated[b], seated[a])
+            let edge = sub3(trial[b], trial[a])
+            for k in 0..2u64 {
+                let axis = if k == 0 { rest } else { old }
+                let cap = if k == 0 { 0.6 } else { 0.26 }
+                let offset = sub3(edge, axis)
+                let delta = panel_sq(offset)
+                let limit = panel_sq(axis) * cap * cap
+                if !delta.is_finite() || !limit.is_finite() { return 0 }
+                if delta <= limit { continue }
+                if pass == 3 || delta <= 1.21 * limit {
+                    let start = if k == 0 { panel_norm(sub3(old, rest)) } else { 0.0 }
+                    let t = (limit.sqrt() - start) / (delta.sqrt() - start)
+                    gain = gain.min(t.clamp(0.0, 1.0))
+                } else {
+                    status = 2
+                    let d = scale3(offset, 0.5 - 0.5 * (limit / delta).sqrt())
+                    trial[a] = glove_move(seated[a], trial[a], d)
+                    trial[b] = glove_move(seated[b], trial[b], scale3(d, -1.0))
+                    break
+                }
+            }
+        }
+    }
+    status
+}

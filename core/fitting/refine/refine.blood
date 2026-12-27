@@ -1,0 +1,711 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct MotionContact {
+    pub gradient: Position
+    pub deficit: f64
+}
+
+@repr(C)
+pub struct RefineScore {
+    pub crossings: u64
+    pub affected: u64
+    pub cloth_pairs: u64
+    pub unknown: u64
+    pub depth: f64
+    pub stretch: f64
+    pub bind_crossings: u64
+    pub bind_depth: f64
+    pub peak_sample: u64
+}
+
+// The bind sample is zero. Captured clips hold at most 36,000 poses,
+// so a one-based u16 holds every first cut and leaves zero for no cut.
+// Check the encoding limit for direct callers before any narrowing.
+priv const REFINE_LAST: u64 = 65535
+
+priv fn add_report(mut score: RefineScore, next: RefineScore, worker: bool) -> bool {
+    if next.peak_sample > REFINE_LAST || !next.depth.is_finite() || !next.stretch.is_finite() ||
+        next.unknown > 0xffffffffffffffff - score.unknown { return false }
+    if !worker && next.peak_sample == 0 {
+        score.unknown += next.unknown
+        score.bind_crossings = next.crossings
+        score.bind_depth = next.depth
+        return true
+    }
+    let affected = if worker { next.affected }
+        else if next.crossings > 0 || next.depth > 0.0 { 1u64 } else { 0u64 }
+    if affected > 0xffffffffffffffff - score.affected ||
+        next.crossings > 0xffffffffffffffff - score.crossings ||
+        next.cloth_pairs > 0xffffffffffffffff - score.cloth_pairs { return false }
+    score.unknown += next.unknown
+    score.crossings += next.crossings
+    score.cloth_pairs += next.cloth_pairs
+    score.affected += affected
+    score.stretch = score.stretch.max(next.stretch)
+    if next.depth > score.depth {
+        score.depth = next.depth
+        score.peak_sample = next.peak_sample
+    }
+    true
+}
+
+/// Samples arrive in clip order. The first crossing of a face is retained
+/// independently of the deepest pose. Bind crossings stay in their own list.
+priv fn refine_score(
+    mut score: RefineScore, next: RefineScore, crossings: [u32], mut first: [u16],
+) -> u32 {
+    if !add_report(mut score, next, false) { return 0 }
+    if next.peak_sample > 0 {
+        for face in crossings {
+            let i = face.to_u64()
+            if i >= first.len() { return 0 }
+            if first[i] == 0 { first[i] = next.peak_sample.to_u16() }
+        }
+    }
+    1
+}
+
+priv fn refine_improves(now: RefineScore, old: RefineScore) -> bool {
+    now.unknown <= old.unknown && now.crossings <= old.crossings &&
+        now.affected <= old.affected && now.cloth_pairs <= old.cloth_pairs &&
+        now.depth <= old.depth + 1e-6 && now.bind_crossings <= old.bind_crossings &&
+        now.bind_depth <= old.bind_depth + 1e-6 && now.stretch <= old.stretch.max(1.05) * 1.05 &&
+        (now.crossings < old.crossings || now.depth + 0.001 < old.depth)
+}
+
+priv const REFINE_FINAL: u32 = 0
+priv const REFINE_LOCAL: u32 = 1
+priv const REFINE_SMOOTH: u32 = 2
+priv const REFINE_WEIGHTS: u32 = 3
+
+/// Check the most recent accepted pass and the original garment. Local
+/// patches may be reduced once. A rejected smooth pass can protect its
+/// regressed vertices before the host tries again with a stricter mask.
+priv fn refine_decision(now: RefineScore, prior: RefineScore, initial: RefineScore, kind: u32) -> u32 {
+    if kind > REFINE_WEIGHTS { return 0 }
+    if kind == REFINE_LOCAL && now.depth > prior.depth + 1e-6 && now.crossings < prior.crossings {
+        return 3
+    }
+    if refine_improves(now, prior) && refine_improves(now, initial) &&
+        (kind != REFINE_WEIGHTS || now.stretch <= prior.stretch + 1e-6) { return 2 }
+    if kind == REFINE_SMOOTH { 4 } else { 1 }
+}
+
+@repr(C)
+pub struct RefinePlan {
+    pub gap: f64
+    pub phase: u32
+    pub steps: u16
+    pub retried: u8
+    pub contacts: u8
+    pub initial: RefineScore
+    pub accepted: RefineScore
+}
+
+priv const REFINE_START: u32 = 0
+priv const REFINE_PATCH: u32 = 1
+priv const REFINE_RELAX: u32 = 2
+priv const REFINE_SLIDE: u32 = 3
+priv const REFINE_DONE: u32 = 4
+priv const REFINE_REWEIGHT: u32 = 5
+priv const REFINE_SMALLER: u32 = 6
+priv const REFINE_COMPARE: u32 = 7
+
+/// Advance on a complete clip review. The previous and candidate buffers
+/// are both empty if no local edit survived the fold and clearance guards.
+/// Only a smaller local correction can edit an uncommitted candidate.
+priv fn refine_review(
+    mut plan: RefinePlan, now: RefineScore, prior: RefineScore, initial: RefineScore,
+    previous: [Position], peak: [f64], mut candidate: [Position],
+) -> u32 {
+    if previous.len() != candidate.len() || plan.retried > 1 || plan.contacts > 1 { return 0 }
+    let eligible = plan.contacts == 1 && now.bind_crossings == 0
+    if plan.phase == REFINE_START {
+        if plan.steps != 0 || plan.retried != 0 || candidate.len() != 0 { return 0 }
+        plan.phase = if now.affected == 0 { REFINE_DONE }
+            else if eligible { REFINE_PATCH } else { REFINE_RELAX }
+        return 5
+    }
+    if plan.phase == REFINE_REWEIGHT || plan.phase == REFINE_COMPARE {
+        if plan.steps != 0 || plan.retried != 0 || candidate.len() != 0 { return 0 }
+        let kind = if plan.phase == REFINE_REWEIGHT { REFINE_WEIGHTS } else { REFINE_FINAL }
+        plan.phase = REFINE_DONE
+        return refine_decision(now, prior, initial, kind)
+    }
+    if candidate.len() != 0 && peak.len() != candidate.len() { return 0 }
+    if plan.phase == REFINE_PATCH || plan.phase == REFINE_SMALLER {
+        if plan.steps >= 2 || plan.retried != 0 { return 0 }
+        let kind = if plan.phase == REFINE_SMALLER { REFINE_FINAL } else { REFINE_LOCAL }
+        let decision = if previous.len() == 0 { 1u32 } else { refine_decision(now, prior, initial, kind) }
+        if decision == 3 {
+            let retry = refine_reduce(previous, peak, plan.gap, prior.depth, mut candidate)
+            if retry == 0 { return 0 }
+            if retry == 2 {
+                plan.phase = REFINE_SMALLER
+                return 3
+            }
+        }
+        if decision == 2 {
+            plan.steps += 1
+            plan.phase = if plan.steps < 2 && eligible { REFINE_PATCH } else { REFINE_DONE }
+            return 2
+        }
+        // Never mix accepted local edits and smoothed passes.
+        plan.phase = if plan.steps == 0 { REFINE_RELAX } else { REFINE_DONE }
+        return 1
+    }
+    if plan.steps >= 4 ||
+        plan.phase != (if plan.steps == 3 { REFINE_SLIDE } else { REFINE_RELAX }) { return 0 }
+    if candidate.len() == 0 {
+        plan.phase = REFINE_DONE
+        return REFINE_BLOCKED
+    }
+    let kind = if plan.retried == 1 { REFINE_FINAL } else { REFINE_SMOOTH }
+    let decision = refine_decision(now, prior, initial, kind)
+    if decision == 4 {
+        // One protection request for the entire smoothing sequence. If
+        // the protected set does not grow the host has no new work.
+        plan.retried = 1
+        return 4
+    }
+    if decision == 2 { plan.steps += 1 }
+    plan.phase = if decision != 2 || plan.steps == 4 { REFINE_DONE }
+        else if plan.steps == 3 { REFINE_SLIDE } else { REFINE_RELAX }
+    decision
+}
+
+/// Keep every bind crossing for manual repair. On a retry, include the
+/// one-ring of vertices above the prior depth. Test the original deficit,
+/// never the growing mask, so newly marked neighbors cannot spread further.
+priv fn refine_preserve(
+    faces: [Triangle], crossings: [u32], peak: [f64], gap: f64, depth_mm: f64, mut fixed: [u8],
+) -> u32 {
+    if peak.len() != 0 && peak.len() != fixed.len() { return 0 }
+    let changed = false
+    for id in crossings {
+        if id.to_u64() >= faces.len() { return 0 }
+        let f = faces[id.to_u64()]
+        for i in [f.a.to_u64(), f.b.to_u64(), f.c.to_u64()] {
+            if i >= fixed.len() { return 0 }
+            if fixed[i] == 0 { changed = true }
+            fixed[i] = 1
+        }
+    }
+    if peak.len() != 0 {
+        if !gap.is_finite() || !depth_mm.is_finite() { return 0 }
+        let bound = gap + depth_mm * 0.001 + 1e-8
+        // Isolated points also count, even if they have no incident faces.
+        for i in 0..peak.len() {
+            if peak[i] > bound && fixed[i] == 0 {
+                fixed[i] = 1
+                changed = true
+            }
+        }
+        for f in faces {
+            let a = f.a.to_u64()
+            let b = f.b.to_u64()
+            let c = f.c.to_u64()
+            if a >= peak.len() || b >= peak.len() || c >= peak.len() { return 0 }
+            if peak[a] > bound || peak[b] > bound || peak[c] > bound {
+                if fixed[a] == 0 || fixed[b] == 0 || fixed[c] == 0 { changed = true }
+                fixed[a] = 1
+                fixed[b] = 1
+                fixed[c] = 1
+            }
+        }
+    }
+    if changed { 2 } else { 1 }
+}
+
+priv const REFINE_WEIGHT_START: u32 = 8
+priv const REFINE_LOCKS: u32 = 6
+priv const REFINE_BLOCKED: u32 = 7
+
+// A clean review needs no copy of the complete protection mask. Request
+// scratch only when a bind face needs protection or a failed smooth trial
+// could be retried. That request leaves both plan and candidate unchanged.
+// Weight adaptation uses bind protection but never starts a shape edit.
+@export("ad_refine_decision")
+pub fn refine_pass(
+    mut plan: RefinePlan, now: RefineScore,
+    previous: [Position], peak: [f64], mut candidate: [Position],
+    faces: [Triangle], crossings: [u32], mut fixed: [u8],
+) -> u32 {
+    let next = plan.clone()
+    let weights = plan.phase == REFINE_WEIGHT_START
+    let outcome = if weights {
+        if plan.steps != 0 || plan.retried != 0 || plan.contacts > 1 ||
+            previous.len() != 0 || candidate.len() != 0 { return 0 }
+        next.phase = if plan.contacts == 0 { REFINE_DONE } else { REFINE_REWEIGHT }
+        5u32
+    } else {
+        refine_review(mut next, now, plan.accepted, plan.initial, previous, peak, mut candidate)
+    }
+    if outcome == 0 { return 0 }
+    let retry = outcome == 4
+    let bind = outcome == 5 && next.phase != REFINE_DONE && crossings.len() != 0
+    if bind || retry {
+        if fixed.len() == 0 { return REFINE_LOCKS }
+        let deficits = if retry { peak } else { peak[..0] }
+        let protected = refine_preserve(faces, crossings, deficits, next.gap, plan.accepted.depth, mut fixed)
+        if protected == 0 { return 0 }
+        // A second trial with an unchanged mask would repeat the same pass.
+        if retry && protected == 1 { next.phase = REFINE_DONE }
+    }
+    // Only the first scan establishes the baseline. A rejected or reduced
+    // proposal must never become the comparison point for the next trial.
+    if outcome == 5 { next.initial = now.clone() }
+    if outcome == 5 || outcome == 2 { next.accepted = now.clone() }
+    plan = next
+    outcome
+}
+
+@export("ad_refine_merge")
+pub fn refine_merge(
+    sample: u32, crossings: [u32],
+    score: RefineScore, first: [u16], peak: [f64], offsets: [Position], contacts: [MotionContact],
+    mut total: RefineScore, mut full_first: [u16], mut full_peak: [f64],
+    mut full_offsets: [Position], mut full_contacts: [MotionContact],
+) -> u32 {
+    // A single frame contributes sparse hits. Workers supply a dense table
+    // of first hits and peak vectors, already reduced in clip order.
+    if sample == 1 {
+        if first.len() != 0 || peak.len() != 0 || offsets.len() != 0 || contacts.len() != 0 { return 0 }
+        return refine_score(mut total, score, crossings, mut full_first)
+    }
+    if sample != 0 || crossings.len() != 0 { return 0 }
+    let n = peak.len()
+    if offsets.len() != n || contacts.len() != n || full_peak.len() != n ||
+        full_offsets.len() != n || full_contacts.len() != n ||
+        (first.len() != 0 && first.len() != full_first.len()) { return 0 }
+    if !add_report(mut total, score, true) { return 0 }
+    // Workers are merged in submission order, even if they finish out of
+    // order. Empty groups can transfer their storage without a copy.
+    for i in 0..first.len() {
+        if first[i] != 0 && full_first[i] == 0 { full_first[i] = first[i] }
+    }
+    for i in 0..n {
+        if peak[i] > full_peak[i] {
+            full_peak[i] = peak[i]
+            full_offsets[i] = offsets[i]
+            full_contacts[i] = contacts[i]
+        }
+    }
+    1
+}
+
+/// Keep the worst request per vertex, with a five millimetre step limit.
+/// Return one plus the active count so zero always signals an invalid batch.
+priv fn refine_scan(
+    requested: [Position], fixed: [u8], mut deficit: [f64], mut after: [Position], mut active: [u64],
+) -> u64 {
+    let n = requested.len()
+    if fixed.len() != n || deficit.len() != n || after.len() != n || active.len() < n { return 0 }
+    let count = 0u64
+    for i in 0..n {
+        if fixed[i] != 0 { continue }
+        let d = requested[i]
+        let distance = dot3(d, d).sqrt()
+        if !distance.is_finite() { return 0 }
+        if distance > deficit[i] {
+            after[i] = add3(after[i], panel_clamp(d, 0.0, 0.005))
+            deficit[i] = distance
+            active[count] = i
+            count += 1
+        }
+    }
+    count + 1
+}
+
+// For y = Ax + b, a bind edit d opens a posed gap by (A^T n).dot(d).
+// Accumulate the separate transformed normals in skin order, preserving
+// rounding compared to the Jacobian used for the local search.
+priv fn bind_gradient(
+    offsets: [u32], skin: [Influence], palette: [f64], vertex: u64, n: Position,
+) -> Option<Position> {
+    if vertex >= offsets.len() || vertex + 1 >= offsets.len() { return .None }
+    let first = offsets[vertex].to_u64()
+    let last = offsets[vertex + 1].to_u64()
+    if first > last || last > skin.len() { return .None }
+    let sum = point3(0.0, 0.0, 0.0)
+    for j in first..last {
+        let k = skin[j].bone.to_u64() * 16
+        if k + 16 > palette.len() { return .None }
+        let g = point3(
+            n.x * palette[k] + n.y * palette[k + 1] + n.z * palette[k + 2],
+            n.x * palette[k + 4] + n.y * palette[k + 5] + n.z * palette[k + 6],
+            n.x * palette[k + 8] + n.y * palette[k + 9] + n.z * palette[k + 10],
+        )
+        sum = add3(sum, scale3(g, skin[j].weight.to_f64()))
+    }
+    if !finite3(sum) { return .None }
+    .Some(sum)
+}
+
+/// Replace the normal in each constraint in place, retaining its original
+/// vertex and penetration depth. The palette applies only to this frame.
+priv fn refine_planes(
+    offsets: [u32], skin: [Influence], palette: [f64], mut planes: [MotionPlane],
+) -> u32 {
+    for row in mut planes {
+        let .Some(g) = bind_gradient(offsets, skin, palette, row.index, row.normal) else { return 0 }
+        row.normal = g
+    }
+    1
+}
+
+/// An empty palette denotes the bind sample. Preserve its measured deficit
+/// separately, without inventing motion constraints.
+priv fn refine_records(
+    offsets: [u32], skin: [Influence], palette: [f64], ids: [u64], requested: [Position],
+    rest: [Position], original: [Position], mut edits: [Position], mut contacts: [MotionContact],
+) -> u32 {
+    let n = rest.len()
+    if requested.len() != n || original.len() != n || edits.len() != n || contacts.len() != n { return 0 }
+    for i in ids {
+        if i >= n { return 0 }
+        let d = sub3(rest[i], original[i])
+        if !finite3(d) { return 0 }
+        edits[i] = panel_clamp(d, 0.0, 0.005)
+        if palette.len() != 0 {
+            let r = requested[i]
+            let len = dot3(r, r).sqrt()
+            if !len.is_finite() { return 0 }
+            let nrm = point3(0.0,0.0,0.0)
+            if len > 0.0 && (1.0 / len).is_finite() { nrm = scale3(r, 1.0 / len) }
+            let .Some(g) = bind_gradient(offsets, skin, palette, i, nrm) else { return 0 }
+            contacts[i] = MotionContact { gradient: g, deficit: len }
+        }
+    }
+    1
+}
+
+/// Refine a full frame against the original skin. Scratch stays local to
+/// one page, even for a five-million-point scan. Retain the absolute IDs
+/// of singular rows but keep scanning for higher-priority hard failures.
+@export("ad_refine_contacts")
+pub fn refine_contacts(
+    original: [Position], before: [Position], offsets: [u32], skin: [Influence], palette: [f64],
+    requested: [Position], fixed: [u8], mut deficit: [f64], mut edits: [Position],
+    mut contacts: [MotionContact], mut singular: [u64], stop: StopToken,
+) -> u64 needs { Cancellation, DressMath } {
+    record_frame(original, before, offsets, skin, palette, requested, fixed, mut deficit,
+        mut edits, mut contacts, mut singular, { x => joint_cosines(x) }, { _ => stopped(stop) })
+}
+
+priv fn record_frame(
+    original: [Position], before: [Position], offsets: [u32], skin: [Influence], palette: [f64],
+    requested: [Position], fixed: [u8], mut deficit: [f64], mut edits: [Position],
+    mut contacts: [MotionContact], mut singular: [u64],
+    cosines: f64 -> (f64, f64), cancelled: u64 -> bool,
+) -> u64 {
+    let n = original.len()
+    if n > 0xffffffff || singular.len() != (n + 63) / 64 || before.len() != n ||
+        requested.len() != n || fixed.len() != n || deficit.len() != n ||
+        edits.len() != n || contacts.len() != n { return 0 }
+    let marks = [0u8; 256]
+    let start = 0u64
+    while start < n {
+        if cancelled(start) { return 3 }
+        let end = std.num.min(start + 256, n)
+        for j in start / 64..(end + 63) / 64 { singular[j] = 0 }
+        let page = offsets[std.num.min(start, offsets.len())..]
+        let code = record_contacts(original[start..end], before[start..end], page, skin, palette,
+            requested[start..end], fixed[start..end], mut deficit[start..end],
+            mut edits[start..end], mut contacts[start..end], mut marks[..end - start],
+            cosines)
+        if code == 0 || code == 2 { return code.to_u64() }
+        if code != 1 { return start + code.to_u64() + 1 }
+        for i in start..end {
+            if marks[i - start] != 0 { singular[i / 64] |= 1u64 << (i % 64) }
+        }
+        start = end
+    }
+    1
+}
+
+priv fn record_contacts(
+    original: [Position], before: [Position], offsets: [u32], skin: [Influence], palette: [f64],
+    requested: [Position], fixed: [u8], mut deficit: [f64], mut edits: [Position],
+    mut contacts: [MotionContact], mut singular: [u8], cosines: f64 -> (f64, f64),
+) -> u32 {
+    let n = original.len()
+    if n > 256 || before.len() != n || requested.len() != n || singular.len() != n ||
+        edits.len() != n || contacts.len() != n || palette.len() % 16 != 0 { return 0 }
+    let zero = point3(0.0, 0.0, 0.0)
+    let after = [zero; 256]
+    let active = [0u64; 256]
+    for i in 0..n {
+        singular[i] = 0
+        after[i] = before[i]
+    }
+    let count = refine_scan(requested, fixed, mut deficit, mut after[..n], mut active)
+    if count <= 1 { return count.to_u32() }
+    let ids = active[..count - 1]
+    if palette.len() == 0 {
+        return refine_records(offsets, skin, palette, ids, requested, after[..n],
+            original, mut edits, mut contacts)
+    }
+    let rest = [zero; 256]
+    let residual = [0.0f64; 256]
+    let status = invert_blend(original, before, after[..n], palette, offsets, skin,
+        mut rest[..n], mut residual[..n], cosines)
+    if status == 0 { return 2 }
+    if status != 1 { return status + 1 }
+    let failed = false
+    for i in ids {
+        if residual[i] < 0.0 {
+            singular[i] = 1
+            failed = true
+        }
+    }
+    if failed { return 1 }
+    refine_records(offsets, skin, palette, ids, requested, rest[..n],
+        original, mut edits, mut contacts)
+}
+
+// A limb can push cloth toward the torso. Recover the remaining gap along
+// the tangent without reducing reference clearance.
+priv fn contact_slide(c: MotionContact, delta: Position, normal: Position, needed: f64) -> Position {
+    let lift = (needed - dot3(delta, normal)).max(0.0)
+    let edit = add3(delta, scale3(normal, lift))
+    let alignment = dot3(c.gradient, normal)
+    if alignment < 0.0 {
+        let tangent = sub3(c.gradient, scale3(normal, alignment))
+        let left = c.deficit - dot3(c.gradient, edit)
+        let sq = dot3(tangent, tangent)
+        if left > 0.0 && sq > 1e-6 {
+            edit = add3(edit, panel_clamp(scale3(tangent, left / sq), 0.0, 0.0025))
+        }
+    }
+    panel_clamp(edit, 0.0, 0.005)
+}
+
+priv fn refine_offsets(
+    fixed: [u8], contacts: [MotionContact], gap: f64, slide: u32, score: RefineScore, mut offsets: [Position],
+) -> u32 {
+    if offsets.len() != fixed.len() || offsets.len() != contacts.len() || slide > 1 ||
+        !gap.is_finite() { return 0 }
+    if score.crossings == 0 && score.depth == 0.0 { return 1 }
+    let status = 1u32
+    for i in 0..fixed.len() {
+        if fixed[i] != 0 || (slide == 1 && contacts[i].deficit <= gap) {
+            offsets[i] = point3(0.0,0.0,0.0)
+        } else if dot3(offsets[i], offsets[i]) >= 1e-14 {
+            status = 2
+        }
+    }
+    status
+}
+
+/// Keep the smoothed proposal near the reference. On a constrained slide,
+/// recheck the new nearest triangle after each of at most three steps.
+priv fn refine_project(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    current: [Position], offsets: [Position], contacts: [MotionContact], fixed: [u8],
+    target: f64, slide: u32, mut candidate: [Position],
+) -> u32 {
+    let n = current.len()
+    if offsets.len() != n || contacts.len() != n || fixed.len() != n || slide > 1 ||
+        candidate.len() != n || !target.is_finite() { return 0 }
+    let z = point3(0.0,0.0,0.0)
+    let empty = MotionContact { gradient: z, deficit: 0.0 }
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for i in 0..n {
+        if fixed[i] != 0 || (slide == 1 && offsets[i] == z) { continue }
+        let start = current[i]
+        if query_surface(points, faces, flags, order, nodes, [start], 1, mut hit) != 1 { return 0 }
+        let .Some(gap) = opening_gap(hit[0], start) else {
+            candidate[i] = start
+            continue
+        }
+        if gap < -0.025 {
+            candidate[i] = start
+            continue
+        }
+        if gap >= target + 0.006 { continue }
+        let normal = hit[0].normal
+        if slide == 0 {
+            let d = contact_slide(empty, sub3(candidate[i], start), normal, target - gap)
+            candidate[i] = add3(start, d)
+        } else {
+            if dot3(contacts[i].gradient, normal) >= 0.0 { continue }
+            candidate[i] = add3(start, contact_slide(contacts[i], offsets[i], normal, target - gap))
+            for _ in 0..3 {
+                let p = candidate[i]
+                if query_surface(points, faces, flags, order, nodes, [p], 1, mut hit) != 1 { return 0 }
+                let .Some(d) = opening_gap(hit[0], p) else { break }
+                let missing = target.min(gap) - d
+                if missing <= 0.0 { break }
+                let correction = add3(sub3(p, start), scale3(hit[0].normal, missing + 1e-6))
+                candidate[i] = add3(start, panel_clamp(correction, 0.0, 0.005))
+            }
+        }
+        if !finite3(candidate[i]) { return 0 }
+    }
+    1
+}
+
+/// Infinity marks a grazing, ambiguous or deeply buried point. Such points
+/// may not move at all. The other points must preserve their prior clearance
+/// up to the requested gap, even if the nearest body face changes.
+priv fn refine_guard(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    current: [Position], candidate: [Position], gap: f64, initialize: u32,
+    mut bounds: [f64], mut rejected: [u8],
+) -> u32 {
+    if current.len() != candidate.len() || current.len() != bounds.len() ||
+        current.len() != rejected.len() || initialize > 1 || !gap.is_finite() { return 0 }
+    let z = point3(0.0,0.0,0.0)
+    let hit = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for i in 0..current.len() {
+        let start = current[i]
+        if initialize == 1 {
+            if query_surface(points, faces, flags, order, nodes, [start], 1, mut hit) != 1 { return 0 }
+            bounds[i] = std.f64.INFINITY
+            if opening_gap(hit[0], start) is .Some(d) {
+                if d >= -0.025 { bounds[i] = d.min(gap) }
+            }
+        }
+        rejected[i] = 0
+        let p = candidate[i]
+        if p == start { continue }
+        rejected[i] = 1
+        if !bounds[i].is_finite() { continue }
+        if query_surface(points, faces, flags, order, nodes, [p], 1, mut hit) != 1 { return 0 }
+        if opening_gap(hit[0], p) is .Some(d) {
+            if d + 1e-8 >= bounds[i] { rejected[i] = 0 }
+        }
+    }
+    1
+}
+
+priv fn refine_fold(
+    faces: [Triangle], base: [Position], current: [Position], candidate: [Position], mut rejected: [u8],
+) -> u32 {
+    if base.len() != current.len() || base.len() != candidate.len() ||
+        base.len() != rejected.len() { return 0 }
+    for f in faces {
+        let a = f.a.to_u64()
+        let b = f.b.to_u64()
+        let c = f.c.to_u64()
+        if a >= base.len() || b >= base.len() || c >= base.len() { return 0 }
+        let area = face_cross(candidate[a], candidate[b], candidate[c])
+        let first = face_cross(base[a], base[b], base[c])
+        let prior = face_cross(current[a], current[b], current[c])
+        if dot3(area, first) < 0.05 * dot3(first, first) || dot3(area, prior) < 0.05 * dot3(prior, prior) {
+            rejected[a] = 1
+            rejected[b] = 1
+            rejected[c] = 1
+        }
+    }
+    1
+}
+
+priv fn refine_revert(current: [Position], rejected: [u8], pass: u64, mut candidate: [Position]) -> u32 {
+    if current.len() != candidate.len() || current.len() != rejected.len() { return 0 }
+    for i in 0..current.len() {
+        if rejected[i] == 0 { continue }
+        candidate[i] = if pass < 7 {
+            add3(scale3(current[i], 0.5), scale3(candidate[i], 0.5))
+        } else { current[i] }
+    }
+    1
+}
+
+@repr(C) @derive(Copy)
+pub struct BacktrackCursor {
+    pub at: u64
+    pub pass: u64
+}
+
+/// Visit points, then faces, yielding after each batch for cancellation.
+/// 1 continues the walk, 2 requests the host's self-pair test. Resuming
+/// after 2 means the host marked a new crossing in the same rejection mask.
+/// 3 restores the prior shape after exhausting the backtracking budget.
+@export("ad_refine_backtrack")
+pub fn refine_backtrack(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    base: [Position], cloth: [Triangle], current: [Position], gap: f64,
+    mut candidate: [Position], mut bounds: [f64], mut rejected: [u8], mut cursor: BacktrackCursor,
+) -> u32 {
+    let n = current.len()
+    if base.len() != n || candidate.len() != n || bounds.len() != n || rejected.len() != n ||
+        cursor.pass > 64 || cursor.at > n + cloth.len() { return 0 }
+    if n == 0 { return if cloth.len() == 0 { 2 } else { 0 } }
+    if cursor.at == n + cloth.len() {
+        if cursor.pass == 64 {
+            for i in 0..n { candidate[i] = current[i] }
+            return 3
+        }
+        if refine_revert(current,rejected,cursor.pass,mut candidate) != 1 { return 0 }
+        cursor.pass += 1
+        cursor.at = 0
+    }
+    if cursor.at < n {
+        let start = cursor.at
+        let end = std.num.min(start + 1024, n)
+        if refine_guard(points,faces,flags,order,nodes,current[start..end],candidate[start..end],
+                gap,if cursor.pass == 0 { 1 } else { 0 },mut bounds[start..end],mut rejected[start..end]) != 1 {
+            return 0
+        }
+        cursor.at = end
+    } else {
+        let start = cursor.at - n
+        let end = std.num.min(start + 16384, cloth.len())
+        if refine_fold(cloth[start..end], base, current, candidate, mut rejected) != 1 { return 0 }
+        cursor.at = n + end
+    }
+    if cursor.at == n + cloth.len() && std.bytes.find_byte(rejected, 0, n, 1) == n { 2 } else { 1 }
+}
+
+priv fn refine_reduce(
+    previous: [Position], peak: [f64], gap: f64, depth_mm: f64, mut candidate: [Position],
+) -> u32 {
+    if previous.len() != candidate.len() || peak.len() != previous.len() ||
+        !gap.is_finite() || !depth_mm.is_finite() { return 0 }
+    let bound = gap + depth_mm * 0.001 + 1e-9
+    let changed = false
+    let kept = false
+    for i in 0..peak.len() {
+        if candidate[i] == previous[i] { continue }
+        if peak[i] > bound {
+            candidate[i] = previous[i]
+            changed = true
+        } else { kept = true }
+    }
+    if changed && kept { 2 } else { 1 }
+}
+
+/// A projection prepares one set of offsets, yields to the native sparse
+/// solver if needed, then advances over the reference in cancellable pages.
+/// Start at zero and pass the returned one-based cursor back in order.
+@export("ad_refine_project")
+pub fn refine_projection(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    plan: RefinePlan, current: [Position], contacts: [MotionContact], fixed: [u8],
+    mut offsets: [Position], mut candidate: [Position], mut at: u64,
+) -> u32 {
+    let n = current.len()
+    if plan.steps >= 4 || plan.phase != (if plan.steps == 3 { REFINE_SLIDE } else { REFINE_RELAX }) ||
+        n != fixed.len() || n != contacts.len() || n != offsets.len() { return 0 }
+    let slide = if plan.phase == REFINE_SLIDE { 1u32 } else { 0u32 }
+    if at == 0 {
+        if candidate.len() != 0 { return 0 }
+        let status = refine_offsets(fixed, contacts, plan.gap, slide, plan.accepted, mut offsets)
+        if status != 2 { return status }
+        at = 1
+        return 2 + slide
+    }
+    if at > n || candidate.len() != n { return 0 }
+    let start = at - 1
+    let end = if n - start > 256 { start + 256 } else { n }
+    if refine_project(points, faces, flags, order, nodes, current[start..end], offsets[start..end],
+        contacts[start..end], fixed[start..end], plan.gap, slide, mut candidate[start..end]) != 1 {
+        return 0
+    }
+    if end == n { return 5 }
+    at = end + 1
+    4
+}

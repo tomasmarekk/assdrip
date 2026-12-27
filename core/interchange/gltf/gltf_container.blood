@@ -1,0 +1,78 @@
+namespace ad_core
+
+priv const GLB_MAGIC: u32 = 0x46546c67
+priv const GLB_JSON: u32 = 0x4e4f534a
+priv const GLB_BIN: u32 = 0x004e4942
+
+/// Select the input slices for the JSON document and optional BIN buffer.
+/// Zero BIN offset means absent, distinct from a present empty buffer.
+/// Preserve the reader's error order and its treatment of trailing bytes:
+/// the total length bounds the minimum input, then each chunk is checked
+/// against the actual slice. Nothing after the optional BIN is consumed.
+@export("ad_gltf_container")
+pub fn gltf_container(data: [u8], mut ranges: [u64]) -> u32 {
+    if ranges.len() != 4 { return 0 }
+    let size = data.len()
+    let json = 0u64
+    let end = size
+    let bin = 0u64
+    let limit = 0u64
+    if size >= 4 && std.bytes.load_u32_le(data, 0) == GLB_MAGIC {
+        if size < 12 { return 2 }
+        let declared = std.bytes.load_u32_le(data, 8).to_u64()
+        if declared < 12 || declared > size { return 3 }
+        if std.bytes.load_u32_le(data, 4) != 2 { return 4 }
+        if size < 20 { return 2 }
+        let first = std.bytes.load_u32_le(data, 16)
+        if first == GLB_BIN { return 5 }
+        if first != GLB_JSON { return 6 }
+        json = 20
+        end = json + std.bytes.load_u32_le(data, 12).to_u64()
+        if end > size { return 7 }
+        if end < size {
+            if size - end < 8 { return 2 }
+            let second = std.bytes.load_u32_le(data, end + 4)
+            if second == GLB_JSON { return 8 }
+            if second != GLB_BIN { return 6 }
+            bin = end + 8
+            limit = bin + std.bytes.load_u32_le(data, end).to_u64()
+            if limit > size { return 9 }
+        }
+    }
+    ranges[0] = json
+    ranges[1] = end
+    ranges[2] = bin
+    ranges[3] = limit
+    1
+}
+
+// Preserve the working-copy limit, including its conservative allowance
+// for the three headers and both alignments. BIN is always present.
+priv fn glb_size(text: u64, binary: u64) -> u64 {
+    let budget = 536870912u64 - 36
+    if text > budget || binary > budget - text { return 0 }
+    28 + ((text + 3) & ~3u64) + ((binary + 3) & ~3u64)
+}
+
+/// An empty destination queries the exact allocation. The second call
+/// writes into the final shared input before it becomes visible to readers.
+@export("ad_gltf_write")
+pub fn gltf_write(json: [u8], bin: [u8], mut dest: [u8]) -> u64 {
+    let size = glb_size(json.len(), bin.len())
+    if size == 0 || dest.len() == 0 { return size }
+    if dest.len() != size { return 0 }
+    let header = 20 + ((json.len() + 3) & ~3u64)
+    let offset = header + 8
+    std.bytes.store_u32_le_slice(mut dest, 0, GLB_MAGIC)
+    std.bytes.store_u32_le_slice(mut dest, 4, 2)
+    std.bytes.store_u32_le_slice(mut dest, 8, size.to_u32())
+    std.bytes.store_u32_le_slice(mut dest, 12, (header - 20).to_u32())
+    std.bytes.store_u32_le_slice(mut dest, 16, GLB_JSON)
+    let _ = std.slice.copy_bytes(mut dest[20..20 + json.len()], json)
+    for i in 20 + json.len()..header { dest[i] = 0x20 }
+    std.bytes.store_u32_le_slice(mut dest, header, (size - offset).to_u32())
+    std.bytes.store_u32_le_slice(mut dest, header + 4, GLB_BIN)
+    let _ = std.slice.copy_bytes(mut dest[offset..offset + bin.len()], bin)
+    for i in offset + bin.len()..size { dest[i] = 0 }
+    size
+}

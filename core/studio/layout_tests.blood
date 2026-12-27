@@ -1,0 +1,210 @@
+namespace ad_core
+
+priv fn panel(scale: f64, dx: f64, first: u64, end: u64) -> PanelTransform {
+    PanelTransform {
+        edit: Placement {
+            mm: point3(dx * 1000.0, 0.0, 0.0), angles: panel_zero(), scale,
+            factors: point3(1.0, 1.0, 1.0),
+        }, first, end,
+    }
+}
+
+test "panel writes use the original bounds even when another panel moved the seam" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(2.0, 0.0, 0.0)
+    let c = point3(2.0, 2.0, 0.0)
+    let d = point3(0.0, 2.0, 0.0)
+    let points = [a, b, c, d]
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 0, b: 2, c: 3, slot: 0 }]
+    let out = [a; 4]
+    let unit = [head_axis(0), head_axis(1), head_axis(2)]
+    let double = [scale3(unit[0], 2.0), scale3(unit[1], 2.0), scale3(unit[2], 2.0)]
+    assert place_panel(panel(2.0, 2.0, 0, 1), double, points, faces, mut out)
+    assert place_panel(panel(1.0, -1.0, 1, 2), unit, points, faces, mut out)
+    assert out[0] == point3(-1.0, 0.0, 0.0) && out[2] == point3(1.0, 2.0, 0.0)
+    assert out[1] == point3(5.0, -1.0, 0.0) && out[3] == point3(-1.0, 2.0, 0.0)
+    assert !place_panel(panel(1.0, 0.0, 0, 3), unit, points, faces, mut out)
+}
+
+@tag("native")
+test "shared vertices use original coordinates and the last edited panel" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(2.0, 0.0, 0.0)
+    let c = point3(2.0, 2.0, 0.0)
+    let d = point3(0.0, 2.0, 0.0)
+    let triangles = [Triangle { a: 0, b: 1, c: 2, slot: 0 }, Triangle { a: 0, b: 2, c: 3, slot: 0 }]
+    let transforms = [panel(1.0, 1.0, 0, 0), panel(2.0, 2.0, 0, 1), panel(1.0, -1.0, 1, 2)]
+    let output = [a, b, c, d]
+    assert place_panels([a, b, c, d], triangles, transforms[0].edit, transforms[1..], mut output) == 1
+    assert output[0] == a && output[2] == c && output[3] == d
+    assert output[1] == point3(6.0, -1.0, 0.0)
+    // An untouched panel cannot reset a seam moved by an earlier panel.
+    // Empty and reversed ranges were skipped before consulting face data.
+    let edits = [transforms[1], panel(1.0, 0.0, 0, 99), panel(1.0, 10.0, 9, 8)]
+    output = [a, b, c, d]
+    assert place_panels([a, b, c, d], triangles, transforms[0].edit, edits, mut output) == 1
+    assert output[1] == point3(6.0, -1.0, 0.0) && output[3] == point3(1.0, 2.0, 0.0)
+    assert place_panels([a, b, c], triangles, transforms[0].edit, edits, mut output) == 0
+    output = [a, b, c, d]
+    assert place_panels([a, b, c, d], triangles, panel(2.0, 1.0, 0, 0).edit, [], mut output) == 1
+    assert output[3] == point3(1.0, 4.0, 0.0)
+    let owned = [a, b, c, d]
+    assert place_panels([], [], panel(2.0, 1.0, 0, 0).edit, [], mut owned) == 1
+    for i in 0..4u64 { assert owned[i] == output[i] }
+    owned[0].x = std.f64.INFINITY
+    assert place_panels([], [], panel(2.0, 1.0, 0, 0).edit, [], mut owned) == 0
+    assert place_panels([a, b, c, d], triangles, panel(1.0, 0.0, 0, 0).edit, [panel(1.0, 1.0, 0, 3)], mut output) == 0
+}
+
+priv fn placement(scale: f64) -> Placement {
+    Placement {
+        mm: point3(0.0, 0.0, 0.0), angles: point3(90.0, 0.0, 360.0),
+        scale, factors: point3(1.0, 0.01, 100.0),
+    }
+}
+
+test "document limits are inclusive except for translation and rotation magnitudes" {
+    let doc = Document { settings: edit_example() }
+    assert valid_document(doc, [placement(0.00001)], [], [], [], [], 0.0, 1)
+    doc.retention = 100
+    doc.smoothing = 100
+    assert valid_document(doc, [placement(10000.0)], [1, 2], [point3(-180.0, 0.0, 180.0)], [], [], 100.0, 1)
+    assert !valid_document(doc, [placement(0.0)], [], [], [], [], 0.0, 1)
+    assert !valid_document(doc, [placement(1.0)], [1, 1], [], [], [], 0.0, 1)
+    assert !valid_document(doc, [placement(1.0)], [], [point3(0.0, 180.1, 0.0)], [], [], 0.0, 1)
+    let huge = placement(1.0)
+    huge.mm.x = 1e9
+    assert !valid_document(doc, [huge], [], [], [], [], 0.0, 1)
+}
+
+test "placement edits preserve a fitted gap and require explicit reset in Studio" {
+    let stage = [1u8; 48]
+    let q = PlacementQuery {
+        edit: PlacementEdit { proposed: placement(1.0), target: 1, gap: 4.0 },
+        gate: GapRequest { kind: 0, gap: 0.0, solved: 1 }, accepted_mm: 3.0, mode: 1,
+        document: Document { parts: 1, settings: edit_example(), retention: 50, smoothing: 50 },
+    }
+    assert review_layout(mut q, mut stage, [placement(1.1), placement(1.0)], [], [], [], [], []) == 2
+    assert review_layout(mut q, mut stage, [placement(1.0), placement(1.1)], [], [], [], [], []) == 3
+    assert review_layout(mut q, mut stage, [placement(1.0), placement(0.0)], [], [], [], [], []) == 3
+    assert review_layout(mut q, mut stage, [placement(0.0), placement(1.0)], [], [], [], [], []) == 0
+    q.edit.proposed = placement(1.1)
+    assert review_layout(mut q, mut stage, [placement(1.0), placement(1.0)], [], [], [], [], []) == 3
+    q.edit.proposed = placement(1.0)
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 0
+    q.edit.gap = 3.0
+    assert review_layout(mut q, mut stage, [placement(1.1), placement(1.0)], [], [], [], [], []) == 1
+    q.mode = 2
+    assert review_layout(mut q, mut stage, [placement(1.1), placement(1.0)], [], [], [], [], []) == 3
+    q.mode = 3
+    assert review_layout(mut q, mut stage, [placement(1.0), placement(1.0)], [], [], [], [], []) == 0
+    q.edit.target = 0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 0
+    q.document.parts = 0
+    q.document.retention = 101
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 0
+    q.document.retention = 100
+    q.edit.proposed = placement(0.0)
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 0
+    q.edit.proposed = placement(1.0)
+    assert review_layout(mut q, mut stage, [placement(0.0)], [], [], [], [], []) == 5
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 5
+    q.mode = 4
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 4
+    q.gate.solved = 0
+    assert review_layout(mut q, mut stage, [placement(1.0)], [], [], [], [], []) == 1
+    assert review_layout(mut q, mut stage, [placement(1.1)], [], [], [], [], []) == 4
+}
+
+@tag("native")
+test "panel placement rotates scaled points around their unmodified bounds" {
+    let a = point3(0.0, 0.0, 0.0)
+    let b = point3(2.0, 0.0, 0.0)
+    let c = point3(0.0, 2.0, 0.0)
+    let triangles = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let part = panel(1.0, 0.25, 0, 1)
+    part.edit.angles.z = 90.0
+    part.edit.factors.x = 2.0
+    let out = [a, b, c]
+    assert place_panels([a, b, c], triangles, panel(1.0, 0.0, 0, 0).edit, [part], mut out) == 1
+    assert sub3(out[0], point3(2.25, -1.0, 0.0)).x.abs() < 1e-14
+    assert (out[0].y + 1.0).abs() < 1e-14 && (out[1].y - 3.0).abs() < 1e-14
+    assert (out[2].x - 0.25).abs() < 1e-14
+}
+
+@tag("native")
+test "layout rounds radians before halving and canonicalizes a negative zero shift" {
+    let edit = panel(1.0, -0.0, 0, 0).edit
+    let out = [point3(-0.0, -0.0, -1.0)]
+    assert place_panels([], [], edit, [], mut out) == 1
+    assert out[0].x.to_bits() == 0
+    // 1e-310 degrees about X, converted by the original Windows editor.
+    edit.angles.x = std.f64.from_bits(0x12688b70e62b)
+    out[0] = point3(0.0, 2.0, -0.0)
+    assert place_panels([], [], edit, [], mut out) == 1
+    assert out[0].z.to_bits() == 0xa47fb41c70
+    // Doubling a quaternion coefficient after multiplication would erase
+    // the smallest negative subnormal in this mixed rotation.
+    edit.angles.y = 30.0
+    out[0] = point3(0.0, 1.0, 0.0)
+    assert place_panels([], [], edit, [], mut out) == 1
+    assert out[0].x.to_bits() == 0x8000000000000001
+    assert out[0].z.to_bits() == 0x523fda0e37
+}
+
+test "coverage checks revision before the complete document including empty and unchanged masks" {
+    let stage = [1u8; 48]
+    let q = PlacementQuery {
+        gate: GapRequest { kind: 0, gap: 0.0, visible: 1, current: 8, requested: 7 },
+        edit: PlacementEdit { proposed: placement(1.0), target: 0, gap: 3.0 },
+        accepted_mm: 3.0, mode: 5, document: Document { settings: edit_example() },
+    }
+    let p = [placement(1.0)]
+    let old = [MaskRun { row: 1, first: 3, end: 4 }]
+    let bad = [MaskRun { row: 0, first: 2, end: 2 }]
+    assert review_layout(mut q, mut stage, p, [], [], bad, [], old) == 1
+    q.gate.requested = 8
+    q.pending = 1
+    assert review_layout(mut q, mut stage, p, [], [], old, [], old) == 1
+    q.pending = 0
+    assert review_layout(mut q, mut stage, p, [], [], bad, [], old) == 2
+    assert review_layout(mut q, mut stage, p, [2,2], [], old, [], old) == 2
+    assert review_layout(mut q, mut stage, p, [], [], old, [], old) == 3
+    assert review_layout(mut q, mut stage, p, [], [], [], [], old) == 4
+    assert review_layout(mut q, mut stage, p, [], [], old, [], []) == 4
+    assert review_layout(mut q, mut stage, p, [], [], [], [], []) == 3
+    q.mode = 0
+    assert review_layout(mut q, mut stage, p, [], [], [], [], old) == 0
+    assert review_layout(mut q, mut stage, p, [], [], [], [], []) == 1
+    q.edit.target = 1
+    assert review_layout(mut q, mut stage, p, [], [], [], [], []) == 0
+    q.mode = 1
+    assert review_layout(mut q, mut stage, p, [], [], [], [], []) == 0
+    q.mode = 6
+    assert review_layout(mut q, mut stage, p, [], [], [], [], old) == 0
+    q.mode = 7
+    assert review_layout(mut q, mut stage, p, [], [], [], [], []) == 0
+}
+test "body visibility checks the document before requesting a capture" {
+    let q = PlacementQuery {
+        gate: GapRequest { kind: 0, gap: 0.0, visible: 1, current: 8, requested: 7 },
+        edit: PlacementEdit { proposed: placement(1.0), target: 0, gap: 3.0 },
+        accepted_mm: 3.0, mode: 5, document: Document { settings: edit_example() },
+    }
+    let p = [placement(1.0)]
+    let old = [MaskRun { row: 1, first: 3, end: 4 }]
+    let invalid = [MaskRun { row: 1, first: 3, end: 3 }]
+    let label = [0u8; 96]
+    assert plan_layout(mut q, mut label, p, [], [], invalid, [], old, [], [], [], []) == 0
+    assert std.bytes.eq(label[..38], "Layer changed. Reopen body visibility.")
+    q.gate.requested = 8
+    assert plan_layout(mut q, mut label, p, [], [], invalid, [], old, [], [], [], []) == 0
+    assert std.bytes.eq(label[..18], "Invalid body mask.")
+    assert plan_layout(mut q, mut label, p, [], [], old, [], old, [], [], [], []) == 0
+    assert std.bytes.eq(label[..14], "Choose a body.")
+    assert plan_layout(mut q, mut label, p, [], [], [], [], old, [], [], [], []) == 4
+    assert label[0] == 0
+    assert plan_layout(mut q, mut label, p, [], [], [], [], [], [], [], [], []) == 3
+    assert plan_layout(mut q, mut label, p, [], [], [], [], old, [], "ue", [], []) == 0
+    assert plan_layout(mut q, mut label[..95], p, [], [], [], [], [], [], [], [], []) == 0
+}

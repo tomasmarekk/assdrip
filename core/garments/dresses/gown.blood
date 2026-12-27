@@ -1,0 +1,104 @@
+namespace ad_core
+
+// The registration may be tried against the authored axes and then again
+// with an elevated channel brought upright. Keep the two hem settings
+// independent, even when the channel has a long train below it.
+@repr(C)
+pub struct GownSource {
+    pub lo: Position
+    pub hi: Position
+    pub axis: [Position; 3]
+    pub low: f64
+    pub upright: f64
+    pub high: f64
+    pub cuff: f64
+    pub cursor: u64
+    pub sections: u32
+    pub rotated: u32
+}
+
+priv fn gown_hem(floor: f64, top: f64) -> f64 {
+    if floor.abs() < 0.17 * (top - floor) {
+        (0.879 * floor / top).clamp(0.052, 0.17)
+    } else { 0.226 }
+}
+
+priv fn gown_up(lo: Position, hi: Position) -> f64 {
+    let size = sub3(hi, lo)
+    if size.z <= 2.0 * size.x.max(size.y) { return 0.0 }
+    if lo.z >= 0.0 && lo.z <= 0.25 * size.z { return 1.0 }
+    if -hi.z >= 0.0 && -hi.z <= 0.25 * size.z { return -1.0 }
+    0.0
+}
+
+// The first pass finds the extents. Only a plausible vertical axis needs
+// the second pass. Require all four quadrants at three of five elevations:
+// a ribbon trailing along the ground must not turn a whole bodice.
+@export("ad_gown_source")
+pub fn gown_source(points: [Position], mut fit: GownSource) -> u32 {
+    let n = points.len()
+    if fit.cursor > 2 * n { return 0 }
+    if fit.cursor == 0 {
+        fit.low = 0.226
+        fit.high = 0.879
+        fit.cuff = 0.58
+        fit.rotated = 0
+        fit.sections = 0
+        if n == 0 { return 1 }
+        fit.lo = points[0]
+        fit.hi = points[0]
+    }
+    if fit.cursor < n {
+        let end = std.num.min(fit.cursor + 8192, n)
+        for p in points[fit.cursor..end] {
+            if !finite3(p) { return 0 }
+            fit.lo = low3(fit.lo, p)
+            fit.hi = high3(fit.hi, p)
+        }
+        fit.cursor = end
+        if end < n { return 2 }
+        fit.low = gown_hem(fit.lo.y, fit.hi.y)
+    }
+    let sign = gown_up(fit.lo, fit.hi)
+    if sign == 0.0 { return 1 }
+    let depth = fit.hi.z - fit.lo.z
+    let start = fit.cursor - n
+    let end = std.num.min(start + 8192, n)
+    for p in points[start..end] {
+        if p.x.abs().min(p.y.abs()) <= 0.01 * depth { continue }
+        let section = std.num.min(((p.z - fit.lo.z) / depth * 5.0).to_u32(), 4u32)
+        let side = if p.x > 0.0 { 1u32 } else { 0u32 }
+        let face = if p.y > 0.0 { 2u32 } else { 0u32 }
+        fit.sections |= 1u32 << (4 * section + side + face)
+    }
+    fit.cursor = n + end
+    if end < n { return 2 }
+    let complete = 0u32
+    for i in 0..5 {
+        if ((fit.sections >> (4 * i.to_u32())) & 15) == 15 { complete += 1 }
+    }
+    if complete >= 3 {
+        fit.rotated = 1
+        fit.axis = [head_axis(0), scale3(head_axis(2), -sign), scale3(head_axis(1), sign)]
+        fit.upright = if sign > 0.0 { gown_hem(fit.lo.z, fit.hi.z) }
+            else { gown_hem(-fit.hi.z, -fit.lo.z) }
+    }
+    1
+}
+
+// Clearing every intersection by moving behind the trunk is not a fit.
+// Keep three bits on each side so split batches can complete each other.
+@export("ad_gown_cover")
+pub fn gown_cover(body: DressBody, points: [Position], mut bands: u32) -> u32 {
+    if !valid_dress(body) || bands > 63 { return 0 }
+    for p in points {
+        let q = divide3(sub3(p, body.origin), body.height)
+        if q.y >= 0.58 && q.y < 0.69 && q.x.abs() < 0.05 && q.z.abs() > 0.02 {
+            let at = std.num.min(((q.y - 0.58) * 3.0 / 0.11).to_u32(), 2u32)
+            let side = if q.z > 0.0 { 3u32 } else { 0u32 }
+            bands |= 1u32 << (side + at)
+        }
+    }
+    let both = bands & (bands >> 3)
+    if both != 0 && (both & (both - 1)) != 0 { 1 } else { 2 }
+}

@@ -1,0 +1,95 @@
+namespace ad_core
+
+// Ease is defined relative to each wearer's shoulder pivot, including the
+// side of the chest. The second displacement affects only the rear fold.
+priv fn armhole_ease(point: Position, shoulder: Position, height: f64) -> Position {
+    let q = divide3(sub3(point, shoulder), height)
+    let u = (q.x - shoulder.x.signum() * 0.007) / 0.055
+    let v = (q.y + 0.066) / 0.092
+    let w = (q.z + 0.007) / 0.078
+    let k = (1.0 - u * u - v * v - w * w).max(0.0)
+    let ease = point3(0.0, -0.019, 0.004 * (2.8 * w).max(-1.0).min(1.0))
+    add3(point, scale3(ease, height * (k * k)))
+}
+
+priv fn rear_fold(point: Position, shoulder: Position, height: f64) -> Position {
+    let q = divide3(sub3(point, shoulder), height)
+    let zone = point3(
+        (q.x - shoulder.x.signum() * 0.007) / 0.042,
+        (q.y + 0.072) / 0.069,
+        (q.z + 0.010) / 0.056,
+    )
+    let envelope = ease_curve(1.6 * (1.0 - panel_sq(zone)))
+    let rear = ease_curve((0.019 - q.z) / 0.025)
+    scale3(point3(0.0, -0.0045, -0.005), height * rear * envelope)
+}
+
+/// Adjust the margin around a pair of articulated joints. Two shoulder
+/// pivots use the full body height, two knees plus a hip use the local
+/// thigh length and need the surface index. A degenerate span is a no-op
+/// even if cancellation has been requested, before inspecting any point.
+/// Return 1 on success, 2 to skip all remaining pages, 3 on cancellation.
+@export("ad_contour_allowance")
+pub fn contour_allowance(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    joints: [Position], height: f64, gap: f64, cancelled: u8, mut points: [Position],
+) -> u32 {
+    if cancelled > 1 { return 0 }
+    if joints.len() == 2 {
+        if points.len() > 1024 || skin.len() != 0 || faces.len() != 0 ||
+            flags.len() != 0 || order.len() != 0 || nodes.len() != 0 { return 0 }
+        if height <= 0.0 || (joints[0].x - joints[1].x).abs() < 0.12 * height { return 2 }
+        if cancelled == 1 { return 3 }
+        return shape_arm(joints[0], joints[1], height, gap, mut points)
+    }
+    if joints.len() != 3 || points.len() > 512 || gap != 0.0 || height != 0.0 { return 0 }
+    let span = (joints[2].y - joints[0].y).abs()
+    if span < 0.01 { return 2 }
+    if cancelled == 1 { return 3 }
+    shape_knee(skin, faces, flags, order, nodes, joints[0], joints[1], span, mut points)
+}
+
+priv fn shape_arm(a: Position, b: Position, height: f64, gap: f64, mut points: [Position]) -> u32 {
+    if !finite3(a) || !finite3(b) || !height.is_finite() || !gap.is_finite() { return 0 }
+    let center = point3(0.5 * (a.x + b.x), 0.0, 0.0)
+    let amount = (gap / 0.016).max(0.2).min(1.0)
+    for p in mut points {
+        let arm = if (p.x - a.x).abs() < (p.x - b.x).abs() { a } else { b }
+        let local = sub3(p, center)
+        let pivot = sub3(arm, center)
+        let eased = add3(center, armhole_ease(local, pivot, height))
+        let fold = rear_fold(local, pivot, height)
+        p = add3(panel_mix(p, eased, amount), fold)
+        if !finite3(p) { return 0 }
+    }
+    1
+}
+
+/// A long edge can intersect a bent knee despite clear endpoints. Only
+/// query the body inside the affected band. Reserve more room at the front.
+priv fn shape_knee(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    left: Position, right: Position, span: f64, mut points: [Position],
+) -> u32 {
+    if !finite3(left) || !finite3(right) || !span.is_finite() { return 0 }
+    let z = panel_zero()
+    let hits = [SurfaceHit { point: z, normal: z, bary: z, face: 0, distance: 0.0, ambiguous: 1 }]
+    for p in mut points {
+        let knee = if panel_sq(sub3(p, left)) < panel_sq(sub3(p, right)) { left } else { right }
+        let dy = (p.y - knee.y - 0.09 * span) / (0.35 * span)
+        if dy.abs() >= 1.0 { continue }
+        if query_surface(skin, faces, flags, order, nodes, [p], 1, mut hits) != 1 { return 0 }
+        let hit = hits[0]
+        let delta = sub3(p, hit.point)
+        if dot3(hit.normal, delta) <= 0.0 { continue }
+        let taper = ease_curve((span * 0.12 - hit.distance) / (span * 0.06))
+        let front = ((hit.normal.z + 0.1) * 1.6).max(0.0).min(1.0)
+        let k = 1.0 - dy * dy
+        let extra = span * 0.024 * (k * k) * (0.35 + 0.65 * front) * taper
+        let direction = hit.normal
+        if unit3(delta) is .Some(d) { direction = d }
+        p = add3(p, scale3(direction, extra))
+        if !finite3(p) { return 0 }
+    }
+    1
+}

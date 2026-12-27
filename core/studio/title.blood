@@ -1,0 +1,15 @@
+namespace ad_core
+
+// The host supplies trimmed UTF-8. Match Rust char::is_control exactly:
+// C0, DEL and C1. A continuation byte by itself is not a control code.
+priv fn valid_title(text: [u8]) -> bool {
+    if text.len() == 0 || text.len() > 128 { return false }
+    for i in 0..text.len() {
+        let c = text[i]
+        if c < 32 || c == 127 { return false }
+        if c == 194 && i + 1 < text.len() && text[i + 1] >= 128 && text[i + 1] <= 159 {
+            return false
+        }
+    }
+    true
+}

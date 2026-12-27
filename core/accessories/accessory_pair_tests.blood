@@ -1,0 +1,140 @@
+namespace ad_core
+
+test "one flat thumb cannot establish a pair" {
+    let a = IslandHand { extent: 1.0, centre: panel_zero(), thumb: 0.11 }
+    let b = IslandHand { extent: 1.0, centre: point3(0.42, 0.0, 0.0), thumb: -0.001 }
+    assert island_left(a, b) is .None
+    assert island_left(b, a) is .None
+    b.thumb = -0.11
+    let .Some(left) = island_left(a, b) else { assert false; return }
+    assert left
+}
+
+test "island links retain self edges and insertion order across source seams" {
+    let edges = [0u64; 12]
+    let offsets = [0u64; 5]
+    island_links([tri(0, 2, 1), tri(1, 3, 0)], [0u64, 1, 0, 3], mut offsets, mut edges)
+    assert offsets == [0u64, 6, 10, 10, 12]
+    assert edges == [0u64, 0, 1, 1, 3, 1, 0, 0, 3, 0, 1, 0]
+}
+
+test "axis order requires a real gap and substantial disconnected geometry" {
+    let p = [point3(-1.0, 0.0, 0.0), point3(-2.0, 1.0, 0.0), point3(-1.0, 0.0, 0.5),
+             point3(1.0, 0.0, 0.0), point3(2.0, 1.0, 0.0), point3(1.0, 0.0, 0.5)]
+    let f = [tri(0, 1, 2), tri(3, 4, 5)]
+    let .Some(pair) = pair_axis(p, f) else { assert false; return }
+    assert pair.0 == 0 && pair.1 == 0.0
+    f[1].c = 2
+    assert pair_axis(p, f) is .None
+    f[1].c = 5
+    p[3].x = 0.02
+    assert pair_axis(p, f) is .None
+}
+
+@tag("native")
+test "named partitions check capacities ranges and every original point" {
+    let points = [panel_zero(), head_axis(0), head_axis(1), head_axis(2),
+                  panel_zero(), head_axis(0), head_axis(1), head_axis(2)]
+    let faces = [tri(0, 1, 2), tri(1, 2, 3), tri(4, 5, 6), tri(5, 6, 7)]
+    let axis: Vec<Position> = []
+    let mid: Vec<f64> = []
+    let ranges = [PairPart { start: 0, end: 2, name_end: 10 }, PairPart { start: 2, end: 4, name_end: 21 }]
+    let labels = [99u8; 8]
+    assert provide { DressMath, FootMath } { accessory_pair(points, faces, ranges, "Glove.LeftGLOVE_Right", 5, mut labels, mut axis, mut mid) } == 2
+    assert labels == [2u8, 2, 2, 2, 1, 1, 1, 1]
+    assert provide { DressMath, FootMath } { accessory_pair(points, faces, ranges, "Glove.LeftGLOVE_Right", 5, mut labels[..7], mut axis, mut mid) } == 0
+    assert provide { DressMath, FootMath } { accessory_pair(points[..7], faces, ranges, "Glove.LeftGLOVE_Right", 5, mut labels[..7], mut axis, mut mid) } == 0
+    assert provide { DressMath, FootMath } { accessory_pair(points, faces, ranges, "Glove.LeftGLOVE_Right", 7, mut labels, mut axis, mut mid) } == 0
+    ranges[0].end = 3
+    assert provide { DressMath, FootMath } { accessory_pair(points, faces, ranges, "Glove.LeftGLOVE_Right", 5, mut labels, mut axis, mut mid) } == 1
+    ranges[0].end = 2
+    faces[3].c = 0
+    assert provide { DressMath, FootMath } { accessory_pair(points, faces, ranges, "Glove.LeftGLOVE_Right", 5, mut labels, mut axis, mut mid) } == 1
+}
+
+@tag("native")
+test "a repeated sequence never assigns an unused source vertex" {
+    let p = [panel_zero(); 17]
+    let faces = [tri(0, 0, 0); 16]
+    for i in 0..16u64 {
+        p[i] = point3((i % 2).to_f64() * 0.4, ((i / 2) % 2).to_f64() * 0.6, ((i / 4) % 2).to_f64())
+        let j = i.to_u32()
+        faces[i] = tri(j, j ^ 1, j ^ 2)
+    }
+    let axis: Vec<Position> = []
+    let mid: Vec<f64> = []
+    let ranges = [PairPart { start: 0, end: 8, name_end: 0 }, PairPart { start: 8, end: 16, name_end: 0 }]
+    let labels = [0u8; 17]
+    assert provide { DressMath, FootMath } { accessory_pair(p, faces, ranges, [], 3, mut labels, mut axis, mut mid) } == 1
+    assert provide { DressMath, FootMath } { accessory_pair(p[..16], faces, ranges, [], 3, mut labels[..16], mut axis, mut mid) } == 2
+    for i in 0..8u64 { assert labels[i] == 2 && labels[i + 8] == 1 }
+    assert provide { DressMath, FootMath } { accessory_pair(p[..16], faces, ranges, [], 4, mut labels[..16], mut axis, mut mid) } == 2
+    assert labels[0] != labels[8]
+}
+
+test "glove names use whole ASCII tokens even around Unicode separators" {
+    for name in ["Glove_Right", "gloves.001.RIGHT", "00žGLOVE-Right", "GlOvE_right.right"] {
+        assert glove_name(name) == 1
+    }
+    for name in ["left glove", "Gloves.Left", "Ľ_GLOVE_LEFT", "LeFt/left/Glove"] {
+        assert glove_name(name) == 2
+    }
+    for name in ["", "glove2 left", "left2 gloves", "bright_glove", "Glove.Left+Right", "left"] {
+        assert glove_name(name) == 0
+    }
+}
+
+@tag("native")
+test "source labels win over a clear gap and malformed part offsets are rejected" {
+    let a = point3(-5.0, 0.0, 0.0)
+    let b = point3(5.0, 0.0, 0.0)
+    let p = [a, add3(a, head_axis(0)), add3(a, head_axis(1)), add3(a, head_axis(2)),
+             b, add3(b, head_axis(0)), add3(b, head_axis(1)), add3(b, head_axis(2))]
+    let f = [tri(0, 1, 2), tri(1, 2, 3), tri(4, 5, 6), tri(5, 6, 7)]
+    let r = [PairPart { start: 0, end: 2, name_end: 10 }, PairPart { start: 2, end: 4, name_end: 21 }]
+    let labels = [99u8; 8]
+    let axis: Vec<Position> = []
+    let mid: Vec<f64> = []
+    let names = "Glove.LeftGLOVE_Right"
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 9, mut labels, mut axis, mut mid) } == 2
+    assert labels == [2u8, 2, 2, 2, 1, 1, 1, 1]
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 8, mut labels[..0], mut axis, mut mid) } == 2
+    let pending = [DraftLayer { source: 1, linked: 1 }]
+    assert draft_features(p, f, r, names, 8, mut labels[..0], mut axis, mut mid, mut pending) == 1
+    assert pending[0].pair == 1 && pending[0].adopt_body == 1 && pending[0].adopt_motion == 1
+    assert draft_features(p, f, r, names, 8, mut labels, mut axis, mut mid, mut pending) == 0
+    assert draft_features(p, f, r, names, 8, mut labels[..0], mut axis, mut mid, mut pending[..0]) == 0
+    assert draft_features(p, f, r, names, 9, mut labels, mut axis, mut mid, mut pending) == 0
+    pending[0] = DraftLayer { source: 1, body: 1 }
+    assert draft_features(p, f, r, names, 8, mut labels[..0], mut axis, mut mid, mut pending) == 7
+    assert pending[0].pair == 0 && pending[0].adopt_motion == 0
+    r[1].name_end = 22
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 9, mut labels, mut axis, mut mid) } == 0
+    r[1].name_end = 8
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 9, mut labels, mut axis, mut mid) } == 0
+    r[1].name_end = 21
+    r[0].end = 3
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 9, mut labels, mut axis, mut mid) } == 3
+    assert labels == [1u8, 1, 1, 1, 2, 2, 2, 2]
+    assert provide { DressMath, FootMath } { accessory_pair(p, f, r, names, 11, mut labels, mut axis, mut mid) } == 1
+}
+
+test "an incoming layer shares the first character and animation independently" {
+    for bits in 0..32u64 {
+        let row = DraftLayer {
+            body: (bits & 1).to_u8(), source: ((bits >> 1) & 1).to_u8(),
+            same: ((bits >> 2) & 1).to_u8(), motion: ((bits >> 3) & 1).to_u8(),
+            linked: (bits >> 4).to_u8(),
+        }
+        let status = admit_layer(mut row)
+        if bits & 7 == 3 {
+            assert status == 7 && row.adopt_body == 0 && row.adopt_motion == 0
+        } else {
+            assert status == 1
+            assert (row.adopt_body == 1) == (bits & 3 == 2)
+            assert (row.adopt_motion == 1) == (bits & 24 == 16)
+        }
+    }
+    let row = DraftLayer { same: 2 }
+    assert admit_layer(mut row) == 0
+}

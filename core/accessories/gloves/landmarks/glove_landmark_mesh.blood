@@ -1,0 +1,325 @@
+namespace ad_core
+
+// The caller owns the buffers and checks cancellation after each page.
+// Before CSR construction, offsets stores one packed voxel and a one-based
+// predecessor per sample. During compaction, ids becomes a row stamp table.
+@repr(C)
+pub struct LandmarkGraph {
+    pub low: Position
+    pub high: Position
+    pub axis: Position
+    pub origin: Position
+    pub phase: u64
+    pub cursor: u64
+    pub read: u64
+    pub write: u64
+    pub count: u64
+    pub active: u64
+    pub scan: GloveScan
+}
+
+priv const LANDMARK_BUCKETS: u64 = 46 * 46 * 46
+
+priv fn landmark_voxel(p: Position) -> Position {
+    point3((p.x * 180.0).round(), (p.y * 180.0).round(), (p.z * 180.0).round())
+}
+
+priv fn landmark_bounds(
+    points: [Position], sides: [u8], side: u8, mut fit: GloveRegistration, mut g: LandmarkGraph,
+) -> u32 {
+    if g.cursor == 0 {
+        g.low = head_splat(std.f64.INFINITY)
+        g.high = head_splat(std.f64.NEG_INFINITY)
+        g.active = 0
+    }
+    let inverse = foot_transpose([fit.frame.x, fit.frame.y, fit.frame.z])
+    let end = std.num.min(points.len(), g.cursor + 4096)
+    for i in g.cursor..end {
+        if sides[i] > 1 { return 0 }
+        if sides[i] != side { continue }
+        let raw = columns3(inverse, sub3(points[i], fit.root))
+        if !finite3(raw) { return 0 }
+        g.low = low3(g.low, raw)
+        g.high = high3(g.high, raw)
+        g.active += 1
+    }
+    g.cursor = end
+    let extent = sub3(g.high, g.low)
+    fit.span = extent.x.max(extent.y).max(extent.z)
+    // A missing or collapsed side has no proposal, even on cancellation.
+    if end < points.len() { return if fit.span < 1e-8 { 4 } else { 3 } }
+    if g.active == 0 || fit.span < 1e-8 { return 1 }
+    fit.middle = scale3(add3(g.low, g.high), 0.5)
+    if !fit.span.is_finite() || !finite3(fit.middle) { return 0 }
+    g.axis = if extent.x == fit.span { point3(1.0, 0.0, 0.0) }
+        else if extent.y == fit.span { point3(0.0, 1.0, 0.0) }
+        else { point3(0.0, 0.0, 1.0) }
+    g.origin = landmark_voxel(divide3(sub3(g.low, fit.middle), fit.span))
+    g.phase = 1
+    g.cursor = 0
+    g.count = 0
+    3
+}
+
+// A cell spans four rounded coordinates on each axis. Even on hostile
+// meshes each chain contains at most 64 distinct keys. Subtract the
+// rounded minimum only after quantization to preserve half-way ties.
+priv fn landmark_samples(
+    points: [Position], sides: [u8], side: u8, fit: GloveRegistration, mut g: LandmarkGraph,
+    mut buckets: [u32], mut samples: [Position], mut ids: [u32], mut offsets: [u64],
+) -> u32 {
+    if buckets.len() != LANDMARK_BUCKETS || !fit.span.is_finite() || fit.span < 1e-8 { return 0 }
+    let inverse = foot_transpose([fit.frame.x, fit.frame.y, fit.frame.z])
+    let end = std.num.min(points.len(), g.cursor + 4096)
+    for i in g.cursor..end {
+        ids[i] = 0
+        if sides[i] != side { continue }
+        let raw = columns3(inverse, sub3(points[i], fit.root))
+        let q = divide3(sub3(raw, fit.middle), fit.span)
+        let v = sub3(landmark_voxel(q), g.origin)
+        if !(v.x >= 0.0 && v.x < 184.0 && v.y >= 0.0 && v.y < 184.0 &&
+             v.z >= 0.0 && v.z < 184.0) { return 0 }
+        let x = v.x.to_u64()
+        let y = v.y.to_u64()
+        let z = v.z.to_u64()
+        let key = x | (y << 8) | (z << 16)
+        let slot = (x >> 2) + 46 * ((y >> 2) + 46 * (z >> 2))
+        let top = buckets[slot].to_u64()
+        let at = top
+        let steps = 0u64
+        while at != 0 {
+            if at > g.count || steps == 64 { return 0 }
+            let entry = offsets[at - 1]
+            if (entry >> 32) == key { break }
+            let prev = entry & 0xffffffff
+            if prev >= at { return 0 }
+            at = prev
+            steps += 1
+        }
+        if at == 0 {
+            if g.count >= samples.len() || steps == 64 { return 0 }
+            offsets[g.count] = (key << 32) | top
+            samples[g.count] = q
+            g.count += 1
+            buckets[slot] = g.count.to_u32()
+            at = g.count
+        }
+        ids[i] = (at - 1).to_u32()
+    }
+    g.cursor = end
+    if end < points.len() { return 3 }
+    g.phase = 2
+    g.cursor = 0
+    3
+}
+
+priv fn landmark_neighbors(
+    faces: [Triangle], sides: [u8], side: u8, ids: [u32], mut offsets: [u64],
+    mut links: [u64], mut g: LandmarkGraph,
+) -> u32 {
+    if g.cursor > faces.len() { return 0 }
+    let end = std.num.min(faces.len(), g.cursor + 4096)
+    let scatter = g.phase == 4
+    for i in g.cursor..end {
+        let f = faces[if scatter { faces.len() - 1 - i } else { i }]
+        let x = f.a.to_u64()
+        let y = f.b.to_u64()
+        let z = f.c.to_u64()
+        if x >= sides.len() || y >= sides.len() || z >= sides.len() { return 0 }
+        // The first corner selects the hand. A mixed-side face uses
+        // sample zero for the other hand, as in the original detector.
+        if sides[x] != side { continue }
+        let a = ids[x].to_u64()
+        let b = ids[y].to_u64()
+        let c = ids[z].to_u64()
+        if a >= g.count || b >= g.count || c >= g.count { return 0 }
+        // Most triangles on a dense scan collapse inside one voxel.
+        // Never allocate or revisit the resulting self-edges.
+        if a == b && b == c { continue }
+        if a == b || b == c || c == a {
+            let other = if b == a { c } else { b }
+            if scatter {
+                let x_end = offsets[a]
+                let y_end = offsets[other]
+                if x_end == 0 || y_end == 0 || x_end > links.len() || y_end > links.len() { return 0 }
+                offsets[a] = x_end - 1
+                offsets[other] = y_end - 1
+                links[x_end - 1] = other
+                links[y_end - 1] = a
+            } else {
+                if offsets[a] > 6 * faces.len() || offsets[other] > 6 * faces.len() { return 0 }
+                offsets[a] += 1
+                offsets[other] += 1
+            }
+            continue
+        }
+        if !scatter {
+            for j in [a, b, c] {
+                if offsets[j] > 6 * faces.len() { return 0 }
+                offsets[j] += 2
+            }
+        } else {
+            // Reserve two consecutive neighbors per corner. Reverse
+            // fill gives the original (a,b), (b,c), (c,a) edge order.
+            for row in [[c, b, a], [b, a, c], [a, b, c]] {
+                let j = row[0]
+                let next = offsets[j]
+                if next < 2 || next > links.len() { return 0 }
+                offsets[j] = next - 2
+                links[next - 2] = row[1]
+                links[next - 1] = row[2]
+            }
+        }
+    }
+    g.cursor = end
+    if end < faces.len() { return 3 }
+    g.cursor = 0
+    g.phase += 1
+    g.read = 0
+    g.write = 0
+    3
+}
+
+// Deduplicate in first-occurrence order in linear time. Bound visits
+// even when nearly every triangle shares a single central vertex.
+priv fn landmark_compact(
+    mut marks: [u32], mut offsets: [u64], mut links: [u64], mut g: LandmarkGraph,
+) -> u32 {
+    if g.cursor > g.count || g.write > g.read || g.read > links.len() { return 0 }
+    for _ in 0..32768u64 {
+        if g.cursor == g.count { return if g.read == links.len() { 2 } else { 0 } }
+        let end = offsets[g.cursor + 1]
+        if end < g.read || end > links.len() { return 0 }
+        if g.read == end {
+            g.cursor += 1
+            offsets[g.cursor] = g.write
+            continue
+        }
+        let v = links[g.read]
+        g.read += 1
+        if v >= g.count { return 0 }
+        let stamp = (g.cursor + 1).to_u32()
+        if v != g.cursor && marks[v] != stamp {
+            marks[v] = stamp
+            links[g.write] = v
+            g.write += 1
+        }
+    }
+    3
+}
+
+/// One resumable hand graph. Return 0 for invalid data, 1 for a
+/// collapsed side, 2 for a graph ready for its first cut, 3 to resume,
+/// 4 to continue measuring a collapsed extent, 5 for an invalid direction.
+priv fn landmark_build(
+    points: [Position], sides: [u8], faces: [Triangle], left: u32,
+    mut fit: GloveRegistration, mut g: LandmarkGraph, mut buckets: [u32],
+    mut samples: [Position], mut ids: [u32], mut offsets: [u64], mut links: [u64],
+) -> u32 {
+    if points.len() > INCOMING.to_u64() || faces.len() > INCOMING.to_u64() ||
+        points.len() != sides.len() || left > 1 || g.active > points.len() { return 0 }
+    let side = left.to_u8()
+    if g.phase == 0 {
+        if g.cursor > points.len() || g.active > g.cursor { return 0 }
+        return landmark_bounds(points, sides, side, mut fit, mut g)
+    }
+    if ids.len() != points.len() || g.count > samples.len() || samples.len() > points.len() ||
+        offsets.len() != samples.len() + 1 { return 0 }
+    if g.phase == 1 {
+        if g.cursor > points.len() { return 0 }
+        return landmark_samples(points, sides, side, fit, mut g, mut buckets, mut samples,
+                                mut ids, mut offsets)
+    }
+    if g.count != samples.len() { return 0 }
+    if g.phase == 2 || g.phase == 4 {
+        return landmark_neighbors(faces, sides, side, ids, mut offsets, mut links, mut g)
+    }
+    if g.phase == 3 {
+        if g.cursor > g.count || g.write > 6 * faces.len() { return 0 }
+        let end = std.num.min(g.count, g.cursor + 4096)
+        for i in g.cursor..end {
+            if offsets[i] > 6 * faces.len() - g.write { return 0 }
+            g.write += offsets[i]
+            offsets[i] = g.write
+        }
+        g.cursor = end
+        if end == g.count {
+            offsets[g.count] = g.write
+            g.phase = 4
+            g.cursor = 0
+        }
+        return 3
+    }
+    if g.phase == 5 {
+        let status = landmark_compact(mut ids, mut offsets, mut links, mut g)
+        if status != 2 { return status }
+        // The first cancellation point after compaction is before the first
+        // non-empty section. Prepare it while the sample graph is still here.
+        return match glove_begin(samples, g.axis, mut g.scan) {
+            1 => 1,
+            3 => 5,
+            4 => 2,
+            _ => 0,
+        }
+    }
+    0
+}
+
+// A cut may advance past an entire degenerate axis. Yield only before
+// viable cuts. Once the final row is known the host can drop the CSR and
+// look up the twelve bones, with no intervening cancellation checkpoint.
+priv fn landmark_cut(
+    samples: [Position], offsets: [u64], links: [u64], mut g: LandmarkGraph,
+) -> u32 {
+    if g.cursor != samples.len() || g.count != samples.len() || offsets.len() != g.count + 1 ||
+        links.len() != g.write || g.scan.step >= g.scan.total || g.scan.total > 40 { return 0 }
+    let status = glove_next_row(samples, offsets, links, g.axis, mut g.scan)
+    if status == 4 { return 3 }
+    if status == 3 { return 5 }
+    if status != 2 { return status }
+    g.phase = 7
+    4
+}
+
+/// Build and register one hand. Return 1 for no match, 2 when both
+/// surfaces are ready, 3 to check cancellation, 4 to resume immediately.
+/// Invalid input, direction and interpolation use 0, 5 and 6 respectively.
+@export("ad_landmark_graph")
+pub fn landmark_graph(
+    mut points: [Position], mut rigid: [Position], sides: [u8], faces: [Triangle], left: u32,
+    body: [Position], joints: [Position], mut fit: GloveRegistration, mut g: LandmarkGraph,
+    mut buckets: [u32], mut samples: [Position], mut ids: [u32], mut offsets: [u64], mut links: [u64],
+) -> u32 {
+    if rigid.len() != points.len() { return 0 }
+    if g.phase < 6 {
+        let status = landmark_build(points, sides, faces, left, mut fit, mut g,
+            mut buckets, mut samples, mut ids, mut offsets, mut links)
+        if status != 2 { return status }
+        g.phase = 6
+        return 3
+    }
+    if left > 1 || sides.len() != points.len() || points.len() > INCOMING.to_u64() ||
+        g.count > points.len() { return 0 }
+    if g.phase == 6 { return landmark_cut(samples, offsets, links, mut g) }
+    if g.phase == 7 {
+        if g.count != samples.len() || g.cursor != g.count || g.scan.step != g.scan.total ||
+            (g.scan.total != 20 && g.scan.total != 40) || !(g.scan.best.score > 0.0) { return 0 }
+        // A missing chain is a normal rejection, never grounds to skip
+        // earlier graph errors or the cancellation points of the search.
+        if joints.len() == 0 { return 1 }
+        let status = glove_register(samples, g.scan.best, body, joints, mut fit)
+        if status != 2 { return status }
+        g.phase = 8
+        g.cursor = 0
+        return 3
+    }
+    if g.phase != 8 || g.cursor >= points.len() { return 0 }
+    let end = std.num.min(points.len(), g.cursor + 256)
+    let ready = provide { DressMath } {
+        glove_orient(fit, sides[g.cursor..end], left.to_u8(),
+            mut points[g.cursor..end], mut rigid[g.cursor..end])
+    }
+    if ready != 1 { return 6 }
+    g.cursor = end
+    if end == points.len() { 2 } else { 3 }
+}

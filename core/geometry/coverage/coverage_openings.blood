@@ -1,0 +1,170 @@
+namespace ad_core
+
+// Group fixed triangles by the lower welded endpoint of each edge.
+// Movement is attached to the original vertex, never to its seam root.
+// Reuse the surface CSR scatter, storing the other endpoint instead of
+// the face corner. Neither winding nor zero area changes multiplicity.
+priv fn coverage_edges(
+    faces: [Triangle], roots: [u64], movement: [u8], mut ends: [u32],
+    mut links: [u32], mut state: SurfacePass, mut fixed: [u8],
+) -> u32 {
+    if fixed.len() != faces.len() || faces.len() > 0xffffffffu64 / 3 || links.len() != 3 * faces.len() ||
+        roots.len() > 0xffffffff || ends.len() != roots.len() + 1 ||
+        (movement.len() != 0 && movement.len() != roots.len()) ||
+        state.stage > 2 || state.total > links.len() { return 0 }
+    let prefix = state.stage == 1
+    let limit = if prefix { ends.len() } else { faces.len() }
+    if state.next > limit { return 0 }
+    let end = std.num.min(limit, state.next + 1024)
+    for i in state.next..end {
+        if prefix {
+            state.total += ends[i].to_u64()
+            if state.total > links.len() { return 0 }
+            ends[i] = state.total.to_u32()
+            continue
+        }
+        let f = faces[i]
+        let x = f.a.to_u64()
+        let y = f.b.to_u64()
+        let z = f.c.to_u64()
+        if x >= roots.len() || y >= roots.len() || z >= roots.len() { return 0 }
+        // Keep the BVH selection identical to the set used to count edges.
+        if state.stage == 0 {
+            let moving = movement.len() != 0 && (movement[x] | movement[y] | movement[z]) != 0
+            fixed[i] = if moving { 0u8 } else { 1u8 }
+        }
+        if fixed[i] == 0 { continue }
+        let a = roots[x]
+        let b = roots[y]
+        let c = roots[z]
+        if a > x || b > y || c > z { return 0 }
+        if state.stage == 0 {
+            for low in [std.num.min(a,b), std.num.min(b,c), std.num.min(c,a)] {
+                if ends[low].to_u64() >= links.len() { return 0 }
+                ends[low] += 1
+            }
+        } else {
+            if !surface_edge(a.to_u32(), b.to_u32(), std.num.max(a,b), mut ends, mut links) ||
+                !surface_edge(b.to_u32(), c.to_u32(), std.num.max(b,c), mut ends, mut links) ||
+                !surface_edge(c.to_u32(), a.to_u32(), std.num.max(c,a), mut ends, mut links) { return 0 }
+        }
+    }
+    state.next = end
+    if end == limit {
+        state.stage += 1
+        state.total = 0
+        state.next = 0
+    }
+    if state.stage == 3 { 1 } else { 2 }
+}
+
+// Count once per row, saturating at three. The second pass clears each
+// counter on first use and emits a single edge unless exactly two faces
+// shared it. A large fan may span calls in either pass.
+priv fn coverage_boundary(
+    ends: [u32], links: [u32], mut counts: [u8], mut state: SurfacePass,
+    mut edges: [CoverageEdge],
+) -> u64 {
+    if ends.len() != counts.len() + 1 || state.next > counts.len() ||
+        (state.stage != 3 && state.stage != 4) || edges.len() == 0 { return 0 }
+    let budget = 8192u64
+    let used = 0u64
+    while state.next < counts.len() && budget > 0 && used < edges.len() {
+        let start = ends[state.next].to_u64()
+        let end = ends[state.next + 1].to_u64()
+        if state.total < start || state.total > end || end > links.len() { return 0 }
+        let limit = std.num.min(end, state.total + budget)
+        let counting = state.stage == 3
+        while state.total < limit && used < edges.len() {
+            let high = links[state.total].to_u64()
+            if high < state.next || high >= counts.len() { return 0 }
+            let n = counts[high]
+            if n > 3 { return 0 }
+            if counting {
+                if n < 3 { counts[high] += 1 }
+            } else {
+                if n == 1 || n == 3 {
+                    edges[used] = CoverageEdge { a: state.next, b: high }
+                    used += 1
+                }
+                counts[high] = 0
+            }
+            state.total += 1
+            budget -= 1
+        }
+        if state.total == end {
+            if counting && start < end {
+                state.stage = 4
+                state.total = start
+            } else {
+                state.stage = 3
+                state.next += 1
+            }
+            if budget > 0 { budget -= 1 }
+        }
+    }
+    used + 1
+}
+
+// At most 15 edges times 65 samples per cancellation point. Each hit
+// only clears a bit in the caller's private proposal, so edge order does
+// not affect the resulting mask. Keep the welded endpoint order for t.
+priv fn coverage_protect(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], ends: [u32], links: [u32], mut counts: [u8], mut state: SurfacePass,
+    mut keep: [u8],
+) -> u32 {
+    if keep.len() != faces.len() || counts.len() != cloth.len() { return 0 }
+    let edges = [CoverageEdge { a: 0, b: 0 }; 15]
+    let n = coverage_boundary(ends, links, mut counts, mut state, mut edges)
+    if n == 0 { return 0 }
+    if n > 1 {
+        let queries = [panel_zero(); 975]
+        let count = coverage_queries(cloth, edges[..n - 1], mut queries)
+        if count == 0 { return 0 }
+        let hits = [
+            drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+            drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+            drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+            drape_hit(), drape_hit(), drape_hit(), drape_hit(),
+        ]
+        let start = 0u64
+        while start < count - 1 {
+            let end = std.num.min(count - 1, start + hits.len())
+            if query_surface(points, faces, flags, order, nodes, queries[start..end], 0,
+                mut hits[..end - start]) != 1 { return 0 }
+            for h in hits[..end - start] {
+                if h.face >= keep.len() || h.ambiguous > 1 || !finite3(h.point) ||
+                    !finite3(h.normal) || !finite3(h.bary) || !h.distance.is_finite() { return 0 }
+                if h.distance <= SKIN_REACH { keep[h.face] = 0 }
+            }
+            start = end
+        }
+    }
+    if state.next == cloth.len() { 1 } else { 2 }
+}
+/// Use the same fixed faces for weld multiplicities and for every later
+/// occlusion query. Neither mask is published if either pass is interrupted.
+@export("ad_coverage_openings")
+pub fn protect_openings(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], surface: [Triangle], roots: [u64], movement: [u8], stop: StopToken,
+    mut ends: [u32], mut links: [u32], mut counts: [u8], mut fixed: [u8], mut keep: [u8],
+) -> u32 needs { Cancellation } {
+    if roots.len() != cloth.len() || counts.len() != cloth.len() || keep.len() != faces.len() {
+        return 0
+    }
+    let state = SurfacePass { stage: 0, next: 0, total: 0 }
+    loop {
+        if stopped(stop) { return 4 }
+        let status = coverage_edges(surface, roots, movement, mut ends, mut links, mut state, mut fixed)
+        if status == 1 { break }
+        if status != 2 { return 0 }
+    }
+    loop {
+        if stopped(stop) { return 4 }
+        let status = coverage_protect(points, faces, flags, order, nodes, cloth,
+            ends, links, mut counts, mut state, mut keep)
+        if status != 2 { return status }
+    }
+}

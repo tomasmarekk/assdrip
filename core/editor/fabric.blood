@@ -1,0 +1,169 @@
+namespace ad_core
+
+priv fn sleeve_joint(name: [u8]) -> bool {
+    for stem in ["upperarm_", "lowerarm_", "hand_", "wrist_"] {
+        if name.len() >= stem.len() && ascii_extension(name[..stem.len()], stem) { return true }
+    }
+    false
+}
+
+// A disconnected cuff can be as low as the hem. Label the rig in its
+// original order. Only an earlier parent can pass its label to a child.
+// The borrowed parent table becomes the sleeve flags and the frozen mask
+// becomes the result, so no additional panel-sized scratch is needed.
+@export("ad_fabric_preset")
+pub fn fabric_preset(
+    points: [Position], offsets: [u32], skin: [Influence], names: [u8], ends: [u32],
+    mut parents: [u32], mut mask: [u8],
+) -> u32 {
+    let n = points.len()
+    if n > 5_000_000 || offsets.len() != n + 1 || mask.len() != n ||
+        offsets[0] != 0 || offsets[n].to_u64() != skin.len() ||
+        ends.len() != parents.len() + 1 || !proof_table(names, ends) { return 0 }
+    let low = std.f64.INFINITY
+    let high = -std.f64.INFINITY
+    for p in points {
+        if !p.y.is_finite() { return 0 }
+        low = low.min(p.y)
+        high = high.max(p.y)
+    }
+    if high - low < 0.001 { return 2 }
+    if !(high - low).is_finite() { return 0 }
+    for i in 0..parents.len() {
+        let p = parents[i].to_u64()
+        let arm = (p < i && parents[p] == 1) || sleeve_joint(offset_field(names, ends, i))
+        parents[i] = if arm { 1u32 } else { 0 }
+    }
+    let keep = false
+    let depth = (high - low) * 0.43
+    for i in 0..n {
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if start > end || end > skin.len() { return 0 }
+        let sleeve = 0.0f32
+        for link in skin[start..end] {
+            let b = link.bone.to_u64()
+            if !link.weight.is_finite() { return 0 }
+            if b < parents.len() && parents[b] != 0 { sleeve += link.weight }
+        }
+        let t = (1.0 - (points[i].y - low) / depth).clamp(0.0,1.0)
+        if mask[i] > 1 { return 0 }
+        mask[i] = if mask[i] != 0 || sleeve >= 0.5 {
+            0u8
+        } else {
+            (255.0 * t * t * (3.0 - 2.0 * t)).round().to_u8()
+        }
+        if mask[i] != 0 { keep = true }
+    }
+    // A fully protected panel stores an empty map, as does a manual reset.
+    if keep { 1u32 } else { 3u32 }
+}
+
+// Use the order buffer as a bounded queue. Marking points on insertion
+// prevents duplicate edges in an imported panel from growing the queue.
+priv fn fabric_add(i: u64, mut weights: [f64], mut order: [u32], end: u64) -> u64 {
+    if weights[i] != std.f64.INFINITY { return end }
+    weights[i] = 0.0
+    order[end] = i.to_u32()
+    end + 1
+}
+
+priv fn fabric_row(offsets: [u64], links: [u64], i: u64) -> Option<[u64]> {
+    let start = offsets[i]
+    let end = offsets[i + 1]
+    if start > end || end > links.len() { return .None }
+    .Some(links[start..end])
+}
+
+/// 0 rejects malformed data, 1 means a strap reaches a panel, 2 means
+/// too little free length. Otherwise return the number of selected IDs + 3.
+/// The caller lends a clean +infinity distance buffer from the brush graph.
+priv fn fabric_anchor(
+    points: [Position], offsets: [u64], links: [u64], face: Triangle, height: f64, cord: u32,
+    old: [u8], frozen: [u8], mut weights: [f64], mut order: [u32],
+) -> u64 {
+    let n = points.len()
+    if !brush_graph(n,offsets,links) || weights.len() != n || order.len() != n ||
+        !height.is_finite() || cord > 1 || old.len() != frozen.len() ||
+        (old.len() != 0 && old.len() != n) { return 0 }
+    let edge = height + 0.001
+    let count = 0u64
+    for v in [face.a,face.b,face.c] {
+        let i = v.to_u64()
+        if i >= n { return 0 }
+        if cord == 1 && points[i].y <= edge { count = fabric_add(i,mut weights,mut order,count) }
+    }
+    if cord == 0 {
+        for i in 0..n {
+            if points[i].y <= edge { count = fabric_add(i,mut weights,mut order,count) }
+        }
+    }
+    let cursor = 0u64
+    let low = point3(std.f64.INFINITY,std.f64.INFINITY,std.f64.INFINITY)
+    let high = scale3(low,-1.0)
+    while cursor < count {
+        let i = order[cursor].to_u64()
+        cursor += 1
+        let p = points[i]
+        if !finite3(p) { return 0 }
+        low = point3(low.x.min(p.x),low.y.min(p.y),low.z.min(p.z))
+        high = point3(high.x.max(p.x),high.y.max(p.y),high.z.max(p.z))
+        if cord == 0 { continue }
+        let .Some(row) = fabric_row(offsets,links,i) else { return 0 }
+        for j in row {
+            if j >= n { return 0 }
+            if points[j].y <= edge { count = fabric_add(j,mut weights,mut order,count) }
+        }
+    }
+    let length = height - low.y
+    let width = (high.x - low.x).max(high.z - low.z)
+    if cord == 1 && (width > 0.16 || width > length * 0.85 + 0.012) { return 1 }
+    if length < 0.012 { return 2 }
+    if !length.is_finite() { return 0 }
+    let fixed = 0.004f64.min(length * 0.12)
+    let span = (length - fixed) * if cord == 1 { 0.72 } else { 1.0 }
+    for k in 0..count {
+        let i = order[k].to_u64()
+        weights[i] = ease_curve((height - points[i].y - fixed) / span)
+    }
+    if old.len() == 0 { return count + 3 }
+    // Lowering a pin replaces the previous ramp. Stop at a pinned vertex,
+    // a frozen vertex or the start of another rising ramp.
+    cursor = 0
+    while cursor < count {
+        let i = order[cursor].to_u64()
+        cursor += 1
+        if old[i] == 0 || frozen[i] != 0 { continue }
+        let .Some(row) = fabric_row(offsets,links,i) else { return 0 }
+        for j in row {
+            if j >= n { return 0 }
+            if points[j].y > edge && old[j] > 0 && old[j] <= old[i] && frozen[j] == 0 {
+                count = fabric_add(j,mut weights,mut order,count)
+            }
+        }
+    }
+    count + 3
+}
+
+/// Anchor strokes replace the ramp. Freehand painting blends with the
+/// previous map. Both use a scratch mask until the full gesture succeeds.
+priv fn fabric_paint(
+    weights: [f64], strength: f64, anchor: u32, frozen: [u8], mut mask: [u8],
+) -> u64 {
+    if !(strength >= 0.0 && strength <= 1.0) || anchor > 1 ||
+        weights.len() != mask.len() || frozen.len() != mask.len() { return 0 }
+    let changed = 0u64
+    for i in 0..weights.len() {
+        let t = weights[i]
+        if t == -1.0 || frozen[i] != 0 { continue }
+        if !(t >= 0.0 && t <= 1.0 + 1e-15) { return 0 }
+        let old = mask[i].to_f64()
+        let next = if anchor == 1 { t * strength * 255.0 } else { old + (255.0 * strength - old) * t }
+        let value = next.round().to_u8()
+        if value != mask[i] {
+            mask[i] = value
+            changed += 1
+        }
+    }
+    changed + 1
+}

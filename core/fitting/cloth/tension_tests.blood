@@ -1,0 +1,44 @@
+namespace ad_core
+
+test "signed area recovers a flipped sliver without translating the panel" {
+    let a = point3(-0.02,0.0,0.0)
+    let b = point3(0.02,0.0,0.0)
+    let c = point3(0.0,0.0003,0.0)
+    let flipped = scale3(c,-1.0)
+    let n = face_cross(a,b,c)
+    let .Some(s) = tension_area(n,a,b,flipped) else { assert false; return }
+    assert panel_norm(add3(add3(s[0],s[1]),s[2])) < 1e-10
+    assert face_cross(add3(a,s[0]),add3(b,s[1]),add3(flipped,s[2])).z > 0.0
+    assert tension_area(n,a,b,c) is .None
+}
+
+test "layer tension rejects unknown seams and locks all corners of a flipped face" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let rest = [panel_zero(),point3(0.1,0.0,0.0),point3(0.0,0.1,0.0)]
+    let points = [rest[0],rest[2],rest[1]]
+    let locked = [0u8;3]
+    let gain = [0.5f64]
+    assert tension_score(rest,rest,[0,1,2],faces,points,mut locked,mut gain) == 2
+    assert locked[0] == 1 && locked[1] == 1 && locked[2] == 1
+    assert gain[0] == 0.5
+    assert tension_score(rest,rest,[0,1,3],faces,points,mut locked,mut gain) == 0
+    assert tension_sweep(rest,rest,[0,1,3],faces,locked,0.01,mut points) == 0
+    assert tension_sweep(rest,rest,[0,1,2],faces,locked,0.01,mut points) == 2
+    assert points[1].y == 0.1 && points[2].x == 0.1
+}
+
+test "layer tension preserves frozen points and carries gain between batches" {
+    let faces = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let rest = [panel_zero(),point3(0.01,0.0,0.0),point3(0.0,0.01,0.0)]
+    let start = [rest[0],rest[1],point3(0.0,0.01,0.02)]
+    let points = [start[0],start[1],start[2]]
+    let locked = [1u8,1,0]
+    let gain = [0.0f64]
+    assert tension_sweep(rest,start,[0,1,2],faces,locked,0.01,mut points) == 2
+    assert points[0].z == 0.0 && points[1].z == 0.0 && points[2].z < 0.02 && points[2].z >= 0.018
+    assert tension_score(rest,start,[0,1,2],faces,points,mut locked,mut gain) == 1
+    let previous = gain[0]
+    assert previous > 0.0
+    assert tension_score(rest,start,[0,1,2],faces,points,mut locked,mut gain) == 1
+    assert (gain[0] - 2.0 * previous).abs() < 1e-12
+}

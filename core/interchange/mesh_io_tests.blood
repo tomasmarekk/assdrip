@@ -1,0 +1,230 @@
+namespace ad_core
+
+priv fn blank_layout() -> MeshLayout {
+    MeshLayout { vertices: 0, faces: 0, sets: 0, slots: 0, bones: 0, influences: 0 }
+}
+
+test "ADM1 native storage round trips all UV widths and both skin modes" {
+    for sets in 1..5u64 {
+        for skin in [false, true] {
+            let m = mesh_packet(sets.to_u32(), skin)
+            let info = blank_layout()
+            assert mesh_layout(m, [], [], mut info) == 0
+            assert info.vertices == 3 && info.faces == 2 && info.sets.to_u64() == sets
+            assert info.slots == 2
+            assert info.bones == (if skin { 2u32 } else { 0u32 })
+            assert info.influences == (if skin { 4u32 } else { 0u32 })
+            let p = Vec.filled(72, 0xffu8)
+            let f = Vec.filled(32, 0xffu8)
+            let c = Vec.filled(360, 0xffu8)
+            let o = Vec.filled(16, 0xffu8)
+            let w = Vec.filled(8 * info.influences.to_u64(), 0xffu8)
+            assert mesh_unpack(m, mut p[..], mut f[..], mut c[..], mut o[..], mut w[..]) == 0
+            let h = Vec.filled(32, 0xffu8)
+            assert mesh_output(p, f, c, o, w, info.sets, info.slots, info.bones, mut h[..]) == 0
+            assert h[..].eq(m.view_range(0, 32))
+            let lod = mesh_packet(info.sets, false)
+            let empty = Vec.zeroed_u8(0)
+            assert mesh_lod(h, p, f, c, mut empty[..]) == lod.len()
+            let data = Vec.filled(lod.len(), 0xffu8)
+            assert mesh_lod(h, p, f, c, mut data[..]) == lod.len()
+            assert data[..].eq(lod.view_range(0, lod.len()))
+            assert p[..].eq(m.view_range(32, 104))
+            assert f[..].eq(m.view_range(104, 136))
+            let dst = Vec.filled(361, 0xffu8)
+            let len = pack_corners(c, info.sets, mut dst[..])
+            let width = 28 + 8 * sets
+            assert len == width * 6
+            assert dst[..len].eq(m.view_range(136, 136 + len))
+            assert dst[len] == 0xff
+            for i in 0..6u64 {
+                for j in width..60 {
+                    assert c[60 * i + j] == 0
+                }
+            }
+            assert o[..].eq(m.view_range(136 + len, 152 + len))
+            assert w[..].eq(m.view_range(152 + len, m.len()))
+        }
+    }
+}
+
+test "ADM1 native validation reports the earliest semantic error and leaves header untouched" {
+    let m = mesh_packet(4, true)
+    let p = Vec.zeroed_u8(72)
+    let f = Vec.zeroed_u8(32)
+    let c = Vec.zeroed_u8(360)
+    let o = Vec.zeroed_u8(16)
+    let w = Vec.zeroed_u8(32)
+    let h = Vec.filled(32, 0xbbu8)
+    assert mesh_unpack(m, mut p[..], mut f[..], mut c[..], mut o[..], mut w[..]) == 0
+    std.bytes.store_u64_le_slice(mut p[..], 24, 0x7ff0000000000000)
+    std.bytes.store_u32_le_slice(mut f[..], 16, 3)
+    std.bytes.store_u32_le_slice(mut c[..], 2 * 60 + 28, 0x7fc00000)
+    std.bytes.store_u32_le_slice(mut c[..], 3 * 60 + 24, 0)
+    std.bytes.store_u32_le_slice(mut w[..], 4, 0x7fc00000)
+    assert mesh_output(p, f, c, o, w, 5, 2, 2, mut h[..]) == MESH_LIMIT
+    assert mesh_output(p, f, c, o, w, 4, 2, 0, mut h[..]) == BAD_INFLUENCE_COUNT
+    assert mesh_output(p, f, c[..300], o, w, 4, 2, 2, mut h[..]) == BAD_POSITION
+    std.bytes.store_u64_le_slice(mut p[..], 24, 0)
+    assert mesh_output(p, f, c[..300], o, w, 4, 2, 2, mut h[..]) == BAD_CORNER_COUNT
+    assert mesh_output(p, f, c, o, w, 4, 2, 2, mut h[..]) == invalid_row(BAD_FACE, 1)
+    std.bytes.store_u32_le_slice(mut f[..], 16, 2)
+    assert mesh_output(p, f, c, o, w, 4, 2, 2, mut h[..]) == invalid_row(BAD_UV, 2)
+    std.bytes.store_u32_le_slice(mut c[..], 2 * 60 + 28, 0)
+    assert mesh_output(p, f, c, o, w, 4, 2, 2, mut h[..]) == invalid_row(BAD_TANGENT, 3)
+    std.bytes.store_u32_le_slice(mut c[..], 3 * 60 + 24, 0x3f800000)
+    assert mesh_output(p, f, c, o[..12], w, 4, 2, 2, mut h[..]) == BAD_OFFSETS
+    assert mesh_output(p, f, c, o, w, 4, 2, 2, mut h[..]) == BAD_SKIN
+    std.bytes.store_u32_le_slice(mut w[..], 0, 2)
+    assert mesh_output(p, f, c, o, w, 4, 2, 2, mut h[..]) == BAD_BONE
+    for x in h { assert x == 0xbb }
+}
+
+test "ADM1 rejects mismatched buffers before copying any prefix" {
+    let m = mesh_packet(1, true)
+    let p = Vec.filled(72, 0x5au8)
+    let f = Vec.zeroed_u8(32)
+    let c = Vec.zeroed_u8(360)
+    let o = Vec.zeroed_u8(16)
+    let w = Vec.zeroed_u8(32)
+    assert mesh_unpack(m, mut p[..71], mut f[..], mut c[..], mut o[..], mut w[..]) == BAD_LENGTH
+    assert mesh_unpack(m, mut p[..], mut f[..31], mut c[..], mut o[..], mut w[..]) == BAD_LENGTH
+    assert mesh_unpack(m, mut p[..], mut f[..], mut c[..359], mut o[..], mut w[..]) == BAD_LENGTH
+    assert mesh_unpack(m, mut p[..], mut f[..], mut c[..], mut o[..15], mut w[..]) == BAD_LENGTH
+    assert mesh_unpack(m, mut p[..], mut f[..], mut c[..], mut o[..], mut w[..31]) == BAD_LENGTH
+    assert pack_corners(c, 1, mut p[..]) == 0
+    assert pack_corners(c[..60], 0, mut p[..]) == 0
+    assert pack_corners(c[..60], 5, mut p[..]) == 0
+    assert pack_corners(c[..59], 1, mut p[..]) == 0
+    for x in p { assert x == 0x5a }
+    let layout = blank_layout()
+    m.put_u32_le(136, 0x7fc00000)
+    assert mesh_layout(m, [], [], mut layout) == NONFINITE_F32
+    assert layout.vertices == 0 && layout.influences == 0
+}
+
+test "static ADM1 checks dimensions and exact output before modifying the packet" {
+    let source = mesh_packet(2, true)
+    let p = Vec.zeroed_u8(72)
+    let f = Vec.zeroed_u8(32)
+    let c = Vec.zeroed_u8(360)
+    let o = Vec.zeroed_u8(16)
+    let w = Vec.zeroed_u8(32)
+    assert mesh_unpack(source, mut p[..], mut f[..], mut c[..], mut o[..], mut w[..]) == 0
+    let h = Vec.zeroed_u8(32)
+    copy_records(source.view_range(0, 32), mut h[..])
+    let empty = Vec.zeroed_u8(0)
+    let size = mesh_lod(h, p, f, c, mut empty[..])
+    assert size == mesh_packet(2, false).len()
+    let data = Vec.filled(size + 1, 0x5au8)
+    assert mesh_lod(h, p, f, c, mut data[..]) == 0
+    assert mesh_lod(h, p, f, c, mut data[..size - 1]) == 0
+    assert mesh_lod(h[..31], p, f, c, mut data[..size]) == 0
+    assert mesh_lod(h, p[..71], f, c, mut data[..size]) == 0
+    assert mesh_lod(h, p, f[..31], c, mut data[..size]) == 0
+    assert mesh_lod(h, p, f, c[..359], mut data[..size]) == 0
+    for at in [0u64, 4, 8, 12, 16, 20, 24, 28] {
+        let header = Vec.zeroed_u8(32)
+        copy_records(h, mut header[..])
+        std.bytes.store_u32_le_slice(mut header[..], at, 0xffffffff)
+        assert mesh_lod(header[..32], p, f, c, mut data[..size]) == 0
+        assert mesh_lod(header[..32], p, f, c, mut empty[..]) == 0
+    }
+    for b in data { assert b == 0x5a }
+}
+
+test "ADM1 profile declarations check dimensions before the mask integer" {
+    let m = mesh_packet(2, true)
+    let invalid: u64 = 0xffffffffffffffff
+    let layout = blank_layout()
+    assert mesh_layout(m, [2, 1], [], mut layout) == 0
+    assert mesh_layout(m, [3, 0], [], mut layout) == 22
+    assert mesh_layout(m, [2, 2], [], mut layout) == 22
+    assert mesh_layout(m, [3, invalid], [], mut layout) == 22
+    assert mesh_layout(m, [2, invalid], [], mut layout) == 23
+    assert mesh_layout(m, [2], [], mut layout) == BAD_LENGTH
+    assert mesh_layout(m, [2, 0], [1, 2, 2, 2], mut layout) == BAD_LENGTH
+    let plain = mesh_packet(1, false)
+    assert mesh_layout(plain, [0, 0], [], mut layout) == 22
+}
+
+test "ADM1 LOD checks packet, mode, integer, skin and materials before publishing" {
+    let m = mesh_packet(1, true)
+    let plain = mesh_packet(1, false)
+    let layout = blank_layout()
+    let invalid: u64 = 0xffffffffffffffff
+    assert mesh_layout(m, [], [0, 3, invalid, 1], mut layout) == 24
+    assert mesh_layout(plain, [], [1, 2, invalid, 1], mut layout) == 24
+    assert mesh_layout(m, [], [1, 3, invalid, 1], mut layout) == 23
+    assert mesh_layout(m, [], [1, 3, 2, 2], mut layout) == 25
+    assert mesh_layout(m, [], [1, 2, 1, 1], mut layout) == 25
+    assert mesh_layout(m, [], [1, 2, 2, 1], mut layout) == 26
+    assert mesh_layout(m, [], [1, 2, 2], mut layout) == BAD_LENGTH
+    assert mesh_layout(m, [], [2, 2, 2, 2], mut layout) == BAD_LENGTH
+    assert layout.vertices == 0 && layout.influences == 0
+    assert mesh_layout(plain, [], [0, 2, invalid, 2], mut layout) == 0
+    assert mesh_layout(m, [], [1, 2, 2, 2], mut layout) == 0
+    m.put_u32_le(392, 2)
+    assert mesh_layout(m, [], [1, 2, 1, 2], mut layout) == 0x20000000c
+    m.put_u32_le(360, 0)
+    assert mesh_layout(m, [], [1, 2, 1, 2], mut layout) == BAD_OFFSETS
+    m.put_u32_le(136, 0x7fc00000)
+    assert mesh_layout(m, [2, invalid], [], mut layout) == NONFINITE_F32
+}
+
+test "ADM1 reading binds each transfer to the checked layout and rejects stale storage" {
+    let source = mesh_packet(2, true)
+    let layout = blank_layout()
+    let p = [0x5au8; 72]
+    let f = [0x5au8; 32]
+    let c = [0x5au8; 360]
+    let o = [0x5au8; 16]
+    let w = [0x5au8; 32]
+    let empty: [u8; 0] = []
+    assert mesh_read(source, [2, 1], [], mut layout, mut p[..0], mut f[..0], mut c[..0],
+        mut o[..0], mut w) == BAD_LENGTH
+    assert layout == blank_layout()
+    assert mesh_read(source, [3, 1], [], mut layout, mut p[..0], mut f[..0], mut c[..0],
+        mut o[..0], mut w[..0]) == BAD_BODY_DIMENSIONS
+    assert layout == blank_layout()
+    assert mesh_read(source, [2, 1], [], mut layout, mut p[..0], mut f[..0], mut c[..0],
+        mut o[..0], mut w[..0]) == 0
+    assert layout.faces == 2 && layout.bones == 2 && layout.influences == 4
+    let stale = layout
+    stale.slots += 1
+    assert mesh_read(source, [2, 1], [], mut stale, mut p, mut f, mut c, mut o, mut w) == BAD_LENGTH
+    assert mesh_read(source, [2, 1], [], mut layout, mut p, mut f, mut c, mut o, mut empty) == BAD_LENGTH
+    assert p == [0x5au8; 72] && f == [0x5au8; 32] && c == [0x5au8; 360] &&
+        o == [0x5au8; 16] && w == [0x5au8; 32]
+    assert mesh_read(source, [2, 1], [], mut layout, mut p, mut f, mut c, mut o, mut w) == 0
+    assert std.slice.eq(p, source.view_range(32, 104))
+}
+
+test "ADM1 header sizes the static output once and its geometry is reusable after a failed transfer" {
+    for sets in 1..5u64 {
+        for skin in [false, true] {
+            let source = mesh_packet(sets.to_u32(), skin)
+            let plain = mesh_packet(sets.to_u32(), false)
+            let p = [0u8; 72]
+            let f = [0u8; 32]
+            let c = [0u8; 360]
+            let o = [0u8; 16]
+            let w = Vec.zeroed_u8(if skin { 32u64 } else { 0u64 })
+            let bones = if skin { 2u32 } else { 0u32 }
+            assert mesh_unpack(source, mut p, mut f, mut c, mut o, mut w[..]) == 0
+            let header = MeshHeader { bytes: [0u8; 32], static_size: 0 }
+            let out = Vec.filled(plain.len(), 0x5au8)
+            assert encode_mesh(p, f, c, o, w, sets.to_u32(), 2, bones, mut header, mut out[..0]) == 0
+            assert header.static_size == plain.len() && std.slice.eq(header.bytes, source.view_range(0, 32))
+            let bad = header
+            bad.static_size -= 1
+            assert encode_mesh(p, f, c, o, w, sets.to_u32(), 2, bones, mut bad, mut out[..]) == BAD_LENGTH
+            assert encode_mesh(p, f, c, o[..15], w, sets.to_u32(), 2, bones, mut header, mut out[..]) == BAD_LENGTH
+            assert encode_mesh(p, f, c, o, w, sets.to_u32(), 2, bones, mut header, mut out[..plain.len() - 1]) == BAD_LENGTH
+            for b in out { assert b == 0x5a }
+            assert encode_mesh(p, f, c, o, w, sets.to_u32(), 2, bones, mut header, mut out[..]) == 0
+            assert out[..].eq(plain.view_range(0, plain.len()))
+            assert std.slice.eq(header.bytes, source.view_range(0, 32))
+        }
+    }
+}

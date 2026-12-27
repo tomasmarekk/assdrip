@@ -1,0 +1,217 @@
+namespace ad_core
+
+// The longest dimension of a tall boot is its shaft. Estimate the toe
+// from the offset between sole and shin, then choose the narrowest sole
+// projection to account for a slanted stance.
+priv fn foot_shaft(points: [Position]) -> Option<[Position; 3]> needs { DressMath } {
+    let (a, b) = foot_bounds(points)
+    let size = sub3(b, a)
+    let i: u32 = if size.y > size.x { 1 } else { 0 }
+    if size.z > component3(size, i) { i = 2 }
+    let h = component3(size, i)
+    if h <= 0.0 || h < 1.06 * component3(size, (i + 1) % 3).max(component3(size, (i + 2) % 3)) {
+        return .None
+    }
+    let center = scale3(add3(a, b), 0.5)
+    let infinity = head_splat(std.f64.INFINITY)
+    let negative = head_splat(std.f64.NEG_INFINITY)
+    for sign in [1.0f64, -1.0] {
+        let up = scale3(head_axis(i), sign)
+        let sole: Vec<Position> = []
+        let ankle = infinity
+        let shin = negative
+        for p in points {
+            let y = dot3(sub3(p, center), up) / h + 0.5
+            if y < 0.15 { sole.push(p) }
+            if y >= 0.32 && y < 0.48 {
+                ankle = low3(ankle, p)
+                shin = high3(shin, p)
+            }
+        }
+        if sole.len() == 0 || !finite3(ankle) { continue }
+        let (lo, hi) = foot_bounds(sole)
+        let d = sub3(sub3(add3(lo, hi), ankle), shin)
+        let v = sub3(d, scale3(up, dot3(d, up)))
+        if !finite3(v) || panel_norm(v) < h * 0.09 { continue }
+        let .Some(front) = unit3(v) else { continue }
+        let side = cross3(up, front)
+        let narrow = std.f64.INFINITY
+        let z = front
+        for k in 0..57u64 {
+            let angle = (k.to_f64() - 28.0) * 2.0 * FOOT_RAD
+            let s = DressMath.sin(angle)
+            let c = DressMath.cos(angle)
+            let across = sub3(scale3(side, c), scale3(front, s))
+            let left = std.f64.INFINITY
+            let right = std.f64.NEG_INFINITY
+            for p in sole {
+                let x = dot3(p, across)
+                left = left.min(x)
+                right = right.max(x)
+            }
+            if foot_lower(right - left, narrow) {
+                narrow = right - left
+                z = add3(scale3(front, c), scale3(side, s))
+            }
+        }
+        let basis = foot_transpose([cross3(up, z), up, z])
+        let low = [infinity; 3]
+        let high = [negative; 3]
+        for p in points {
+            let q = sub3(p, center)
+            let y = dot3(q, up) / h + 0.5
+            let band: u64 = if y < 0.15 { 0 }
+                else if y >= 0.32 && y < 0.48 { 1 }
+                else if y > 0.80 { 2 } else { continue }
+            let local = divide3(columns3(basis, q), h)
+            low[band] = low3(low[band], local)
+            high[band] = high3(high[band], local)
+        }
+        let shoe = sub3(high[0], low[0])
+        let calf = sub3(high[1], low[1])
+        let cuff = sub3(high[2], low[2])
+        let length = shoe.z
+        if length >= 0.21 && length < 0.91 &&
+            shoe.x / length >= 0.24 && shoe.x / length < 0.68 &&
+            calf.z / length >= 0.25 && calf.z / length < 0.74 &&
+            calf.x < 1.15 * calf.z && high[0].z - high[1].z > length * 0.24 &&
+            (low[0].z - low[1].z).abs() < length * 0.22 &&
+            cuff.z < length * 0.94 && cuff.x > length * 0.32 && cuff.x < 1.24 * cuff.z {
+            return .Some(basis)
+        }
+    }
+    .None
+}
+
+/// Accumulate the bounds of 17 overlapping rings in source order. The
+/// caller can cancel after every 16384 vertices on both passes.
+priv fn foot_scan(
+    points: [Position], low: f64, height: f64, mut rings: [Position],
+) -> u32 {
+    if points.len() > 16384 || rings.len() != 34 || !low.is_finite() ||
+        !(height >= 0.29 && height <= 1.6) { return 0 }
+    let levels = [0.0f64; 17]
+    for k in 0..17u64 { levels[k] = low + height * k.to_f64() / 16.0 }
+    let radius = height * 0.055
+    for p in points {
+        if !finite3(p) { return 0 }
+        for k in 0..17u64 {
+            if (p.y - levels[k]).abs() <= radius {
+                rings[k] = low3(rings[k], p)
+                rings[k + 17] = high3(rings[k + 17], p)
+            }
+        }
+    }
+    1
+}
+
+priv fn foot_mix(a: Position, b: Position, t: f64) -> Position {
+    add3(scale3(a, 1.0 - t), scale3(b, t))
+}
+
+/// Guide the centre of each ring along the leg. Smoothing the shifts
+/// keeps creases and attached details intact within each ring.
+priv fn foot_seat(
+    mut points: [Position], low: f64, height: f64, leg: [Position], rings: [Position],
+) -> u32 {
+    if points.len() > 16384 || rings.len() != 34 || leg.len() != 3 || !low.is_finite() ||
+        !(height >= 0.29 && height <= 1.6) { return 0 }
+    let ankle = leg[0]
+    let knee = leg[1]
+    let hip = leg[2]
+    if !finite3(ankle) || !finite3(knee) || !finite3(hip) ||
+        knee.y <= ankle.y || hip.y <= knee.y { return 0 }
+    let rise = (knee.y - ankle.y) * 0.25
+    let shift = [panel_zero(); 17]
+    let cuff = knee.y + (hip.y - knee.y) * 0.68
+    let scale = ((cuff - low) / height).clamp(0.65, 1.0)
+    for k in 0..17u64 {
+        let y = low + height * k.to_f64() / 16.0
+        let t = low + (y - low) * scale
+        if t <= ankle.y + 0.4 * rise || !finite3(rings[k]) { continue }
+        let target = if t < knee.y {
+            foot_mix(ankle, knee, (t - ankle.y) / (knee.y - ankle.y))
+        } else {
+            foot_mix(knee, hip, (t - knee.y) / (hip.y - knee.y))
+        }
+        let delta = sub3(target, scale3(add3(rings[k], rings[k + 17]), 0.5))
+        delta.y = 0.0
+        let sq = panel_sq(delta)
+        shift[k] = if sq > 0.15 * 0.15 { scale3(divide3(delta, sq.sqrt()), 0.15) } else { delta }
+    }
+    for _ in 0..3u64 {
+        let old = shift
+        for i in 1..16u64 {
+            shift[i] = add3(scale3(old[i], 0.5), scale3(add3(old[i - 1], old[i + 1]), 0.25))
+        }
+    }
+    for p in mut points {
+        let t = 16.0 * (p.y - low) / height
+        if !t.is_finite() { return 0 }
+        let i = t.clamp(0.0, 15.0).to_u64()
+        p.y = low + (p.y - low) * scale
+        let offset = foot_mix(shift[i], shift[i + 1], t - i.to_f64())
+        p = add3(p, scale3(offset, band_ease((p.y - ankle.y) / rise)))
+        if !finite3(p) { return 0 }
+    }
+    1
+}
+
+@repr(C)
+@derive(Copy)
+pub struct ShaftScan {
+    pub low: f64 = 0.0
+    pub height: f64 = 0.0
+    pub pass: u64 = 0
+    pub next: u64 = 0
+}
+
+// Decide whether the boot reaches the shaft before polling cancellation.
+// The ring scan must finish before any positions can be modified.
+priv fn foot_shaft_fit(mut points: [Position], leg: [Position], mut rings: [Position], mut s: ShaftScan) -> u32 {
+    let n = points.len()
+    if leg.len() != 3 || rings.len() != 34 || s.pass > 2 { return 0 }
+    if s.pass == 0 {
+        if s.next != 0 { return 0 }
+        let (lo, hi) = foot_bounds(points)
+        let height = hi.y - lo.y
+        if !(height >= 0.29 && height <= 1.6) || height < (hi.z - lo.z) * 1.08 ||
+            leg[1].y <= leg[0].y || leg[2].y <= leg[1].y { return 1 }
+        s.low = lo.y
+        s.height = height
+        std.slice.fill(mut rings[..17], head_splat(std.f64.INFINITY))
+        std.slice.fill(mut rings[17..], head_splat(std.f64.NEG_INFINITY))
+        s.pass = 1
+        return 2
+    }
+    if s.next >= n { return 0 }
+    let end = s.next + std.num.min(n - s.next, 16384u64)
+    let ok = if s.pass == 1 {
+        foot_scan(points[s.next..end], s.low, s.height, mut rings)
+    } else {
+        foot_seat(mut points[s.next..end], s.low, s.height, leg, rings)
+    }
+    if ok != 1 { return 0 }
+    s.next = end
+    if end == n {
+        if s.pass == 2 { return 1 }
+        s.pass = 2
+        s.next = 0
+    }
+    2
+}
+
+// Short shoes and incomplete leg spans exit before the first poll.
+@export("ad_foot_seat")
+pub fn seat_shaft(mut points: [Position], leg: [Position], stop: StopToken) -> u32 needs { Cancellation } {
+    let rings = [panel_zero(); 34]
+    let scan = ShaftScan {}
+    loop {
+        let pass = scan.pass
+        let first = scan.next
+        let status = foot_shaft_fit(mut points, leg, mut rings, mut scan)
+        if status != 2 { return status }
+        if scan.pass > 2 || scan.pass < pass || (scan.pass == pass && scan.next <= first) { return 0 }
+        if stopped(stop) { return 2 }
+    }
+}

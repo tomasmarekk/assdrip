@@ -1,6 +1,8 @@
 # AssDrip for Windows
 
-Use Windows 11 x64 with DirectX 12 and WebView2. Choose one download.
+Use Windows 11 x64 with DirectX 12, WebView2 and the latest [Microsoft Visual C++ v14 Redistributable (x64)](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist). Both downloads require this runtime. If Setup stops at the runtime check or Windows reports a missing `VCRUNTIME140.dll` or `VCRUNTIME140_1.dll`, run [Microsoft’s x64 installer](https://aka.ms/vc14/vc_redist.x64.exe). Choose **Install** or **Repair**, then try again. Avoid downloading individual DLLs.
+
+Choose one AssDrip download.
 
 - **Portable ZIP** – Extract the entire folder and run `assdrip.exe`. Keep the plugin and other files beside it.
 - **Setup EXE** – Run the wizard, then open **AssDrip** from Start. Setup installs for the current Windows user. Close AssDrip before updating. To remove an installation, open **Settings > Apps > Installed apps**. Remove the older MSI edition there before installing the EXE edition.

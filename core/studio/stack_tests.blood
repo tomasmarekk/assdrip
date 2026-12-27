@@ -1,0 +1,246 @@
+namespace ad_core
+
+priv fn ordinary_layer() -> StackLayer {
+    StackLayer {
+        enabled: 1, thickness: 3, push: 1, tuck: 0, strength: 100,
+        collar: 0, outward: 100, inward: 100,
+    }
+}
+
+priv fn empty_step() -> StackStep {
+    StackStep { power: 0.0, tuck: 0, stand: 0, band: 0, keep: 0 }
+}
+
+test "a detached reverse operation invalidates the unchanged lower layers" {
+    let a = [ordinary_layer(); 3]
+    let b = [ordinary_layer(); 3]
+    assert stack_prefix(a, b, 2) == 2
+    b[2].tuck = 1
+    assert stack_prefix(a, b, 2) == 0
+    assert stack_prefix(b, a[..2], 2) == 0
+    assert stack_prefix(b, b, 3) == 3
+    let full = StackStep { moved: 0, locked: 2097152 }
+    let zero = StackStep { moved: 0, locked: 0 }
+    let one = StackStep { moved: 1, locked: 0 }
+    assert stack_cache(b, [full, zero, zero]) == 6
+    assert stack_cache(b, [full, zero, one]) == 5
+    b[2].enabled = 0
+    assert stack_prefix(a, b, 2) == 2
+    assert stack_cache(b, [full, zero, one]) == 4
+    b[2].enabled = 1
+    b[2].tuck = 0
+    b[2].collar = 1
+    assert stack_prefix(b, a[..2], 2) == 0
+    assert stack_cache(b, [StackStep { moved: 1, locked: 2097152 }, zero, zero]) == 1
+}
+
+test "the first settings edit bounds reuse despite identical sources and locks" {
+    let old = [ordinary_layer(); 3]
+    let next = old
+    let steps = [empty_step(); 3]
+    next[1].inward = 99
+    assert stack_order(next, old, 3, true, mut steps) == 4
+    assert steps[0].power == 0.0 && steps[1].power == 1.0
+    old[2].collar = 1
+    assert stack_order(next, old, 3, true, mut steps) == 2
+    assert stack_order(next, old[..1], 2, true, mut steps) == 0
+    assert stack_order(next, old, 3, true, mut steps[..2]) == 0
+    let limit = StackStep { moved: 2796200, locked: 2 }
+    let one = StackStep { moved: 1, locked: 0 }
+    assert stack_cache(next[..1], [limit]) == 2
+    assert stack_cache(next[..2], [limit, one]) == 2
+    assert stack_cache(next[..1], [StackStep { moved: std.u64.MAX, locked: 0 }]) == 0
+    assert stack_cache(next[..1], [StackStep { moved: 1, locked: std.u64.MAX }]) == 0
+    assert stack_cache(next, []) == 1
+}
+
+test "fold pressure distinguishes a paper thin collar from an absent collar" {
+    let l = [ordinary_layer(); 4]
+    l[0].thickness = 0
+    l[1].collar = 1
+    l[2].enabled = 0
+    l[3].tuck = 1
+    l[3].thickness = 0
+    l[3].strength = 60
+    let step = [empty_step(); 4]
+    assert stack_order(l, [], 0, true, mut step) == 2
+    assert step[0].keep == 1 && step[1].stand == 1 && step[1].band == 1
+    assert step[2].power == 0.0 && step[2].keep == 0
+    assert step[3].power == 1.0 && step[3].tuck == 1 && step[3].keep == 0
+    let pass = StackPass { outer: 3 }
+    assert stack_prepare(l, mut step, mut pass) == 3
+    assert step[0].inner == 0 && step[0].pull == -0.6
+    assert step[1].inner == 1 && step[1].gap == 0.0015
+    assert pass.outer == 1 && stack_prepare(l, mut step, mut pass) == 2
+    assert step[0].inner == 0 && l[step[0].inner].outward == 100
+    assert pass.outer == 0
+    assert stack_pairs(l, 3, mut step) == 4
+    assert step[0].fold == 0.0 && step[1].fold < 0.0
+    l[1].push = 0
+    assert stack_pairs(l, 3, mut step) == 4 && step[0].fold < 0.0
+    assert stack_pairs(l, 4, mut step) == 0
+}
+
+test "obstacles exist precisely below an uncached yielding layer" {
+    let layers = [ordinary_layer(); 4]
+    let step = [empty_step(); 4]
+    for mask in 0..16u64 {
+        for i in 0..4u64 {
+            layers[i].outward = if mask & (1u64 << i) == 0 { 0u8 } else { 51u8 }
+        }
+        for prefix in 0..5u64 {
+            let code = stack_order(layers, layers, prefix, true, mut step)
+            assert code == prefix * 2 + (if prefix == 4 { 1u64 } else { 2u64 })
+            for i in 0..4u64 {
+                let need = false
+                for j in i + 1..4u64 {
+                    if j >= prefix && layers[j].outward != 0 { need = true }
+                }
+                assert (step[i].keep != 0) == need
+            }
+        }
+    }
+    layers[0].thickness = 13
+    assert stack_order(layers, [], 0, true, mut step) == 0
+    assert stack_order(layers, layers, 5, true, mut step) == 0
+}
+
+test "stack geometry round trips f32 including signed zero and the coordinate limit" {
+    let data = [0u8; 24]
+    put_float(mut data, 0, -0.0f32)
+    put_float(mut data, 4, -1.25f32)
+    put_float(mut data, 8, 1e6f32)
+    put_float(mut data, 20, -1e6f32)
+    let p = [panel_zero(); 2]
+    assert stack_points(data, mut p) == 1 && p[0].y == -1.25
+    let out = [0u8; 28]
+    assert preview_points(1, [panel_zero(); 2], p, mut out) == 1
+    assert word(out, 0) == 2 && std.slice.eq(out[4..], data)
+    assert preview_points(1, p[..1], p, mut out) == 0
+    assert preview_points(1, p, p, mut out[..27]) == 0
+    assert preview_points(0, [], p, mut out[..24]) == 1
+    assert std.slice.eq(out[..24], data)
+    assert preview_points(0, p, p, mut out[..24]) == 0
+    assert preview_points(0, [], p, mut out) == 0
+    assert preview_points(2, [], p, mut out[..24]) == 0
+    assert stack_points(data[..23], mut p) == 0
+    put_float(mut data, 8, 1000001.0f32)
+    assert stack_points(data, mut p) == 0
+    put_float(mut data, 8, std.f32.INFINITY)
+    assert stack_points(data, mut p) == 0
+}
+
+test "a stack plans one contact row and keeps only reusable completed positions" {
+    let layers = [ordinary_layer(); 3]
+    let steps = [empty_step(); 3]
+    let pass = StackPass {}
+    layers[2].tuck = 1
+    assert stack_plan(0, layers, [], 0, 1, mut steps, mut pass) == 2
+    assert steps[2].tuck == 1 && pass.outer == 2
+    assert stack_plan(1, layers, [], 1, 1, mut steps, mut pass) == 0
+    assert stack_plan(1, layers, [], 2, 1, mut steps, mut pass) == 3
+    assert steps[0].gap == 0.003 && steps[1].pull == -1.0
+    assert stack_plan(1, layers, [], 3, 1, mut steps, mut pass) == 0
+    assert stack_plan(1, layers, [], 2, 1, mut steps, mut pass) == 3
+    assert stack_plan(2, layers, [], 0, 1, mut steps, mut pass) == 4
+    steps[0].locked = 2097152
+    steps[2].moved = 1
+    assert stack_plan(2, layers, [], 0, 1, mut steps, mut pass) == 1
+    layers[2].enabled = 0
+    assert stack_plan(2, layers, [], 0, 1, mut steps, mut pass) == 3
+    assert stack_plan(2, layers, [], 0, 1, mut steps[..2], mut pass) == 0
+    assert stack_plan(2, layers, layers, 0, 1, mut steps, mut pass) == 0
+    assert stack_plan(3, layers, [], 0, 1, mut steps, mut pass) == 0
+}
+
+test "the stack schedules both directions before contact rows and clears stale work" {
+    let layers = [ordinary_layer(); 5]
+    let steps = [empty_step(); 5]
+    let pass = StackPass {}
+    for i in 0..layers.len() {
+        layers[i].tuck = 1
+        layers[i].collar = 1
+        layers[i].thickness = i.to_u8()
+    }
+    layers[2].enabled = 0
+    layers[3].push = 0
+    assert stack_plan(0, layers, [], 0, 1, mut steps, mut pass) == 2
+    for outer in [4u64, 3, 1] {
+        assert pass.outer == outer && pass.band == 0.0
+        assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) > 1
+    }
+    assert pass.outer == 1 && pass.band == 0.005
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 1
+    assert pass.outer == 4 && pass.band == 0.008
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 1
+    assert pass.outer == 0
+    assert stack_plan(0, layers, layers, 5, 1, mut steps, mut pass) == 11
+    assert pass.outer == 0
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps[..4], mut pass) == 0
+    assert stack_plan(2, layers, [], 0, 1, mut steps[..4], mut pass) == 0
+    layers[1].thickness = 0
+    layers[4].thickness = 12
+    assert stack_plan(0, layers, [], 0, 1, mut steps, mut pass) == 2
+    for i in 0..3u64 { assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) > 1 }
+    assert pass.band == 0.004
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 1
+    assert pass.band == 0.016
+    pass.band = 0.015
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 0
+    pass.outer = std.u64.MAX
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 0
+}
+
+test "empty reverse masks still visit the outer surface and preserve zero strength tucks" {
+    let layers = [ordinary_layer(); 4]
+    layers[0].inward = 0
+    layers[1].enabled = 0
+    layers[2].outward = 0
+    layers[3].tuck = 1
+    layers[3].strength = 0
+    layers[3].collar = 1
+    let steps = [empty_step(); 4]
+    let pass = StackPass {}
+    assert stack_plan(0, layers, [], 0, 1, mut steps, mut pass) == 2
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 2
+    assert steps[0].inner == 2 && steps[0].pull == 0.0
+    assert pass.outer == 3 && pass.band > 0.0
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 2
+    assert steps[0].inner == 0 && layers[steps[0].inner].outward == 100
+    assert pass.outer == 0
+    layers[2].inward = 0
+    assert stack_plan(0, layers, [], 0, 1, mut steps, mut pass) == 2
+    assert stack_plan(1, layers, [], pass.outer, 1, mut steps, mut pass) == 1
+    assert pass.outer == 3 && pass.band > 0.0
+}
+
+test "stack skips inactive obstacles without skipping a valid fold or corrupting the chain" {
+    let l = [ordinary_layer(); 7]
+    l[1].enabled = 0
+    l[2].push = 0
+    l[2].collar = 1
+    l[3].collar = 1
+    l[4].enabled = 0
+    l[5].push = 0
+    let steps = [empty_step(); 7]
+    let pass = StackPass {}
+    for neck in [0u8, 1] {
+        assert stack_plan(0, l, [], 0, neck, mut steps, mut pass) == 2
+        assert steps[6].previous == 4 && steps[3].previous == 1 && steps[0].previous == 0
+        assert steps[3].band == neck && steps[3].stand == neck
+        assert pass.outer == 3 * neck.to_u64()
+        if pass.outer != 0 {
+            assert stack_plan(1, l, [], 3, 0, mut steps, mut pass) == 2
+            assert steps[0].inner == 0 && pass.outer == 0
+        }
+        assert stack_plan(1, l, [], 6, 0, mut steps, mut pass) == 7
+        assert steps[3].fold < 0.0 && steps[3].gap == 0.003
+        assert (steps[0].fold > 0.0) == (neck != 0)
+        assert steps[1].gap == 0.0 && steps[2].gap == 0.0 && steps[5].gap == 0.0
+    }
+    steps[2].previous = 3
+    assert stack_pairs(l, 6, mut steps) == 0
+    steps[6].previous = 7
+    assert stack_pairs(l, 6, mut steps) == 0
+    assert stack_plan(0, l, [], 0, 2, mut steps, mut pass) == 0
+}

@@ -1,0 +1,512 @@
+namespace ad_core
+
+@derive(Copy)
+pub struct Iteration {
+    pub index: u64
+    pub limit: u64
+    pub ssor: u64
+    pub norm: f64
+    pub previous: f64
+}
+
+priv const INVALID_SYSTEM: u32 = 0
+priv const ADVANCED: u32 = 1
+priv const CONVERGED: u32 = 2
+priv const NO_CONVERGENCE: u32 = 3
+
+/// Assemble one Dirichlet system directly from the garment's CSR graph.
+/// Columns of free neighbours grow from the front. Pairs of (row, fixed
+/// vertex) grow from the back and are reversed once to preserve sum order.
+/// With no global offsets, rows supplies the offsets of an already
+/// packed component in unknown order. Reuse the index only on success.
+pub fn harmonic_matrix(
+    offsets: [u32], neighbours: [u32], unknown: [u64], mut index: [u32],
+    mut rows: [u64], mut edges: [u64], mut diagonal: [f64],
+) -> u32 {
+    let n = unknown.len()
+    let vertices = index.len()
+    if vertices > 0xffffffff || n > vertices || diagonal.len() != n ||
+        rows.len() != n + 1 || edges.len() > neighbours.len() { return 0 }
+    let packed = offsets.len() == 0
+    if packed {
+        if rows[0] != 0 || rows[n] != neighbours.len() { return 0 }
+    } else if offsets.len() != vertices + 1 || offsets[0] != 0 ||
+        offsets[vertices].to_u64() != neighbours.len() { return 0 }
+    for i in 0..n {
+        let v = unknown[i]
+        if v >= vertices || index[v] != 0xffffffff { return 0 }
+        index[v] = i.to_u32()
+    }
+    let write = 0u64
+    let tail = edges.len()
+    let next = 0u64
+    rows[0] = 0
+    for i in 0..n {
+        let v = unknown[i]
+        let start = if packed { next } else { offsets[v].to_u64() }
+        let end = if packed { rows[i + 1] } else { offsets[v + 1].to_u64() }
+        next = end
+        if end < start || end > neighbours.len() || end - start > tail - write { return 0 }
+        diagonal[i] = (end - start).to_f64()
+        for j in start..end {
+            let other = neighbours[j].to_u64()
+            if other >= vertices { return 0 }
+            let column = index[other].to_u64()
+            if column == 0xffffffff {
+                tail -= 1
+                edges[tail] = (i << 32) | other
+            } else {
+                if column >= n || unknown[column] != other { return 0 }
+                edges[write] = column
+                write += 1
+            }
+        }
+        rows[i + 1] = write
+    }
+    if write != tail { return 0 }
+    for i in 0..((edges.len() - tail) / 2) {
+        let k = edges.len() - 1 - i
+        let saved = edges[tail + i]
+        edges[tail + i] = edges[k]
+        edges[k] = saved
+    }
+    for v in unknown { index[v] = 0xffffffff }
+    1
+}
+
+priv fn dot(a: [f64], b: [f64]) -> f64 {
+    let sum: f64 = 0.0
+    for i in 0..a.len() { sum += a[i] * b[i] }
+    sum
+}
+
+priv fn valid_matrix(rows: [u64], cols: [u64], d: [f64]) -> bool {
+    if rows[0] != 0 || rows[d.len()] != cols.len() { return false }
+    for i in 0..d.len() {
+        if rows[i] > rows[i + 1] || !d[i].is_finite() || d[i] < 0.0 { return false }
+    }
+    for col in cols {
+        if col >= d.len() { return false }
+    }
+    true
+}
+
+// Rows with zero diagonal are pinned to zero. Preserve the traversal order
+// of the adjacency lists, including repeated neighbours.
+priv fn multiply(rows: [u64], cols: [u64], d: [f64], x: [f64], mut ax: [f64]) {
+    for i in 0..d.len() {
+        let sum: f64 = 0.0
+        if d[i] > 0.0 {
+            for j in rows[i]..rows[i + 1] { sum += x[cols[j]] }
+            ax[i] = d[i] * x[i] - sum
+        } else {
+            ax[i] = 0.0
+        }
+    }
+}
+
+priv fn precondition(
+    rows: [u64], cols: [u64], d: [f64], r: [f64], mut z: [f64], ssor: bool,
+) {
+    if !ssor {
+        for i in 0..d.len() {
+            z[i] = if d[i] == 0.0 { 0.0 } else { r[i] / d[i] }
+        }
+        return
+    }
+    // Symmetric over-relaxation with weight 1.5. Pinned entries must
+    // already be zero when referenced by the backward sweep.
+    for i in 0..d.len() {
+        let lower: f64 = 0.0
+        for j in rows[i]..rows[i + 1] {
+            let col = cols[j]
+            if col < i { lower += z[col] }
+        }
+        z[i] = if d[i] == 0.0 { 0.0 } else { (r[i] + 1.5 * lower) / d[i] }
+    }
+    for rev in 0..d.len() {
+        let i = d.len() - 1 - rev
+        if d[i] == 0.0 { continue }
+        let upper: f64 = 0.0
+        for j in rows[i]..rows[i + 1] {
+            let col = cols[j]
+            if col > i { upper += z[col] }
+        }
+        z[i] += 1.5 * upper / d[i]
+    }
+}
+
+/// Solve (diagonal - adjacency) x = rhs with an explicit initial guess.
+/// The immutable CSR matrix and RHS stay fixed over the complete solve.
+/// Storage: residual and search direction share the two halves of rp.
+/// After the direction update, z is dead and can hold A*p instead.
+pub fn pcg_step(
+    mut state: Iteration, rows: [u64], cols: [u64], d: [f64], rhs: [f64],
+    mut x: [f64], mut rp: [f64], mut z: [f64],
+) -> u32 {
+    let n = d.len()
+    if rows.len() != n + 1 || rhs.len() != n || x.len() != n ||
+        rp.len() != 2 * n || z.len() != n ||
+        state.index > state.limit || state.ssor > 1 {
+        return INVALID_SYSTEM
+    }
+    if state.index == 0 {
+        if !valid_matrix(rows, cols, d) { return INVALID_SYSTEM }
+        state.norm = dot(rhs, rhs)
+        if !state.norm.is_finite() { return INVALID_SYSTEM }
+        for i in 0..n {
+            if d[i] == 0.0 || state.norm == 0.0 { x[i] = 0.0 }
+        }
+        if state.norm == 0.0 { return CONVERGED }
+        multiply(rows, cols, d, x, mut z)
+        for i in 0..n { rp[i] = rhs[i] - z[i] }
+    }
+    let threshold = 1e-12 * state.norm
+    if dot(rp[..n], rp[..n]) <= threshold {
+        // A recurrence can drift. Require the true residual as well.
+        multiply(rows, cols, d, x, mut z)
+        let squared: f64 = 0.0
+        for i in 0..n {
+            let delta = rhs[i] - z[i]
+            squared += delta * delta
+        }
+        return if squared <= threshold { CONVERGED } else { NO_CONVERGENCE }
+    }
+    if state.index == state.limit { return NO_CONVERGENCE }
+    precondition(rows, cols, d, rp[..n], mut z, state.ssor == 1)
+    let rz = dot(rp[..n], z)
+    let beta = if state.index == 0 { 0.0 } else { rz / state.previous }
+    for i in 0..n {
+        rp[n + i] = if state.index == 0 { z[i] } else { z[i] + beta * rp[n + i] }
+    }
+    multiply(rows, cols, d, rp[n..], mut z)
+    let denominator = dot(rp[n..], z)
+    if denominator <= 0.0 || !denominator.is_finite() { return NO_CONVERGENCE }
+    let alpha = rz / denominator
+    for i in 0..n {
+        x[i] += alpha * rp[n + i]
+        rp[i] -= alpha * z[i]
+    }
+    state.previous = rz
+    state.index += 1
+    ADVANCED
+}
+
+/// Span of a fixed neighbour's remaining weights in ascending bone order.
+/// Multiple edges can refer to the same immutable source row.
+@repr(C) @derive(Copy)
+pub struct BoundaryRow {
+    pub start: u64
+    pub end: u64
+}
+
+priv const NO_BONE: u64 = 0x100000000
+priv const HARMONIC_LIMIT: u64 = 1000
+
+/// Start with a zeroed state. Only ready publishes a solution to the
+/// caller. The current and following bone remain private between steps.
+pub struct HarmonicColumn {
+    pub pcg: Iteration
+    pub ready: u64
+    pub bone: u64
+    pub next: u64
+    // Number of fixed edges still waiting for initialized cursor storage.
+    pub pending: u64
+}
+
+// Merge ordered rows without indexing storage by bone ID. In each column
+// accumulate in original edge order, including repeated neighbours. Absent
+// bones contribute the binary64 sum identity (-0.0).
+priv fn harmonic_column(
+    fixed: [u64], mut cursors: [BoundaryRow], source: [Weight], mut column: HarmonicColumn,
+    mut rhs: [f64],
+) -> bool {
+    if fixed.len() != cursors.len() { return false }
+    let bone = column.next
+    for value in mut rhs { value = -0.0 }
+    let next = NO_BONE
+    for i in 0..fixed.len() {
+        let span = cursors[i]
+        let row = fixed[i] >> 32
+        if row >= rhs.len() || span.start > span.end || span.end > source.len() {
+            return false
+        }
+        if span.start == span.end { continue }
+        let term = source[span.start]
+        let id = term.bone.to_u64()
+        if id < bone { return false }
+        if id == bone {
+            rhs[row] += term.value
+            cursors[i].start += 1
+            if cursors[i].start == span.end { continue }
+            id = source[cursors[i].start].bone.to_u64()
+            if id <= bone { return false }
+        }
+        if id < next { next = id }
+    }
+    column.bone = bone
+    column.next = next
+    true
+}
+
+/// Bind pages of fixed neighbours, then advance at most one PCG iteration.
+/// Poll cancellation before growing the next page or starting another step.
+pub fn harmonic_step(
+    mut column: HarmonicColumn, rows: [u64], edges: [u64], spans: [BoundaryRow],
+    mut cursors: [BoundaryRow], source: [Weight],
+    mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+) -> u32 {
+    let n = x.len()
+    column.ready = NO_BONE
+    if rows.len() != n + 1 || system.len() != 2 * n || rp.len() != 2 * n || z.len() != n ||
+        rows[n] > edges.len() || column.pcg.ssor != 0 ||
+        (column.pcg.limit != HARMONIC_LIMIT && (column.pcg.index != 0 || column.pcg.limit != 0)) {
+        return INVALID_SYSTEM
+    }
+    let count = edges.len() - rows[n]
+    if column.pcg.limit == 0 {
+        if column.pending != 0 { return INVALID_SYSTEM }
+        column.pcg.limit = HARMONIC_LIMIT
+        column.next = NO_BONE
+        column.pending = count
+    }
+    if column.pending > 0 {
+        if column.pcg.index != 0 || column.pending > count ||
+            cursors.len() <= count - column.pending || cursors.len() > count { return INVALID_SYSTEM }
+        // Find the first bone while binding pins, without a second walk.
+        // Repeated pins each need an independent cursor into the same row.
+        let first = column.next
+        for i in count - column.pending..cursors.len() {
+            let vertex = edges[rows[n] + i] & 0xffffffff
+            if vertex >= spans.len() { return INVALID_SYSTEM }
+            let span = spans[vertex]
+            if span.start < span.end && span.end <= source.len() {
+                let id = source[span.start].bone.to_u64()
+                if id < first { first = id }
+            }
+            cursors[i] = span
+        }
+        column.next = first
+        column.pending = count - cursors.len()
+        // The last page replaces the first column's minimum scan. It can
+        // start that column in the same call, still at most one PCG step.
+        if column.pending != 0 { return ADVANCED }
+    }
+    if cursors.len() != count { return INVALID_SYSTEM }
+    let split = rows[n]
+    if column.pcg.index == 0 {
+        if !harmonic_column(edges[split..], mut cursors, source, mut column, mut system[n..]) {
+            return INVALID_SYSTEM
+        }
+        if column.bone == NO_BONE { return CONVERGED }
+        for v in mut x { v = 0.0 }
+    }
+    let status = pcg_step(mut column.pcg, rows, edges[..split], system[..n], system[n..],
+        mut x, mut rp, mut z)
+    if status != CONVERGED { return status }
+    for i in 0..n {
+        if !x[i].is_finite() || x[i] < -1e-6 { return NO_CONVERGENCE }
+        if x[i] <= 1e-10 { x[i] = 0.0 }
+    }
+    column.ready = column.bone
+    column.pcg.index = 0
+    if column.next == NO_BONE { CONVERGED } else { ADVANCED }
+}
+
+// Keep recurrence state local. The host supplies disjoint scratch rows but
+// never has to advance an iteration or interpret the solver's work arrays.
+priv const SOLVE_CANCELLED: u32 = 4
+priv const NEED_CURSORS: u32 = 5
+
+priv fn fresh_iteration(limit: u64, ssor: u64) -> Iteration {
+    Iteration { index: 0, limit, ssor, norm: 0.0, previous: 0.0 }
+}
+
+priv fn solve_system(
+    rows: [u64], cols: [u64], d: [f64], rhs: [f64], mut x: [f64], mut rp: [f64],
+    mut z: [f64], limit: u64, ssor: u64, cancelled: u64 -> bool,
+) -> u32 {
+    let state = fresh_iteration(limit, ssor)
+    loop {
+        if cancelled(state.index) { return SOLVE_CANCELLED }
+        let status = pcg_step(mut state, rows, cols, d, rhs, mut x, mut rp, mut z)
+        if status != ADVANCED { return status }
+    }
+}
+
+@export("ad_pcg_solve")
+pub fn pcg_solve(
+    rows: [u64], cols: [u64], d: [f64], rhs: [f64], mut x: [f64], mut rp: [f64],
+    mut z: [f64], limit: u64, ssor: u64, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    solve_system(rows, cols, d, rhs, mut x, mut rp, mut z, limit, ssor) { _ => stopped(stop) }
+}
+
+/// The initial zero pair requests assembly. Two sentinels request cursor
+/// storage. A completed column carries its bone ID and the next greater ID.
+@repr(C) @derive(Copy)
+pub struct HarmonicBatch {
+    pub ready: u64
+    pub next: u64
+    pub used: u64 = 0
+    pub needed: u64 = 0
+}
+
+priv fn solve_column(
+    mut batch: HarmonicBatch, offsets: [u32], neighbours: [u32], unknown: [u64], mut index: [u32],
+    mut rows: [u64], mut edges: [u64], spans: [BoundaryRow], mut cursors: [BoundaryRow],
+    source: [Weight], mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+    cancelled: u64 -> bool,
+) -> u32 {
+    let n = unknown.len()
+    if x.len() != n || rows.len() != n + 1 || spans.len() != index.len() ||
+        system.len() != 2 * n || rp.len() != 2 * n || z.len() != n { return INVALID_SYSTEM }
+    if batch.next == 0 {
+        if batch.ready != 0 || cursors.len() != 0 ||
+            harmonic_matrix(offsets, neighbours, unknown, mut index, mut rows,
+                mut edges, mut system[..n]) != 1 { return INVALID_SYSTEM }
+        batch.ready = NO_BONE
+        batch.next = NO_BONE
+        if rows[n] < edges.len() {
+            if cancelled(0) { return SOLVE_CANCELLED }
+            return NEED_CURSORS
+        }
+    }
+    if rows[n] > edges.len() || edges.len() - rows[n] != cursors.len() { return INVALID_SYSTEM }
+    let column = HarmonicColumn { pcg: fresh_iteration(0,0), ready: NO_BONE,
+        bone: NO_BONE, next: batch.next, pending: 0 }
+    let bound = 0u64
+    if batch.ready != NO_BONE {
+        if batch.ready >= batch.next || batch.next >= NO_BONE { return INVALID_SYSTEM }
+        column.pcg.limit = HARMONIC_LIMIT
+        bound = cursors.len()
+    } else if batch.next != NO_BONE { return INVALID_SYSTEM }
+    let poll = 0u64
+    loop {
+        if cancelled(poll) { return SOLVE_CANCELLED }
+        poll += 1
+        bound += std.num.min(4096u64, cursors.len() - bound)
+        let status = harmonic_step(mut column, rows, edges, spans, mut cursors[..bound], source,
+            mut system, mut x, mut rp, mut z)
+        if status == INVALID_SYSTEM || status == NO_CONVERGENCE { return status }
+        if status == CONVERGED || column.ready != NO_BONE {
+            batch.ready = column.ready
+            batch.next = column.next
+            return status
+        }
+    }
+}
+
+priv const NEED_TERMS: u32 = 6
+priv const NEED_ROWS: u32 = 7
+
+// Store only non-zero entries. A vertex index fits in the alignment gap
+// between a bone ID and a binary64 weight.
+@repr(C) @derive(Copy)
+pub struct HarmonicTerm {
+    pub row: u32
+    pub bone: u32
+    pub value: f64
+}
+
+// The matrix is dead once all solves have finished. Reuse its row
+// offsets to transpose into vertex order, in one stable scatter pass.
+priv fn harmonic_rows(
+    mut rows: [u64], terms: [HarmonicTerm], mut values: [Weight], cancelled: u64 -> bool,
+) -> u32 {
+    if rows.len() == 0 { return INVALID_SYSTEM }
+    if terms.len() > values.len() { return NEED_ROWS }
+    let n = rows.len() - 1
+    for value in mut rows { value = 0 }
+    for i in 0..terms.len() {
+        if i % 4096 == 0 && cancelled(i) { return SOLVE_CANCELLED }
+        let term = terms[i]
+        let row = term.row.to_u64()
+        if row >= n || !term.value.is_finite() || term.value <= 1e-10 { return INVALID_SYSTEM }
+        if i > 0 {
+            let prev = terms[i - 1]
+            if prev.bone > term.bone || (prev.bone == term.bone && prev.row >= term.row) {
+                return INVALID_SYSTEM
+            }
+        }
+        rows[row + 1] += 1
+    }
+    let prefix = 0u64
+    for i in 1..rows.len() {
+        if (i - 1) % 4096 == 0 && cancelled(i - 1) { return SOLVE_CANCELLED }
+        let count = rows[i]
+        rows[i] = prefix
+        prefix += count
+    }
+    for i in 0..terms.len() {
+        if i % 4096 == 0 && cancelled(i) { return SOLVE_CANCELLED }
+        let term = terms[i]
+        let row = term.row.to_u64() + 1
+        values[rows[row]] = Weight { bone: term.bone, value: term.value }
+        rows[row] += 1
+    }
+    CONVERGED
+}
+
+// Solve all independent bone columns before publishing any row. If a
+// sparse column outgrows the buffer, retain its solution in x and resume
+// with that same column. Neither the matrix nor the solve is repeated.
+priv fn solve_component(
+    mut batch: HarmonicBatch, offsets: [u32], neighbours: [u32], unknown: [u64], mut index: [u32],
+    mut rows: [u64], mut edges: [u64], spans: [BoundaryRow], mut cursors: [BoundaryRow],
+    source: [Weight], mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+    mut terms: [HarmonicTerm], mut values: [Weight], cancelled: u64 -> bool,
+) -> u32 {
+    let n = unknown.len()
+    if batch.used > terms.len() || n > 0xffffffff || x.len() != n || rows.len() != n + 1 ||
+        system.len() != 2 * n || rp.len() != 2 * n || z.len() != n || spans.len() != index.len() {
+        return INVALID_SYSTEM
+    }
+    if batch.needed == 0 && batch.used != 0 {
+        if batch.next != NO_BONE || batch.ready >= NO_BONE { return INVALID_SYSTEM }
+        return harmonic_rows(mut rows, terms[..batch.used], mut values, cancelled)
+    }
+    loop {
+        if batch.needed == 0 {
+            let status = solve_column(mut batch, offsets, neighbours, unknown, mut index, mut rows,
+                mut edges, spans, mut cursors, source, mut system, mut x, mut rp, mut z, cancelled)
+            if status != CONVERGED && status != ADVANCED { return status }
+            if batch.ready == NO_BONE { break }
+        } else if batch.needed <= batch.used || batch.needed > terms.len() ||
+            batch.needed - batch.used > n || batch.ready >= batch.next || batch.next > NO_BONE {
+            return INVALID_SYSTEM
+        }
+        let end = batch.used
+        for i in 0..n {
+            if i % 4096 == 0 && cancelled(i) { return SOLVE_CANCELLED }
+            let value = x[i]
+            if value == 0.0 { continue }
+            if end < terms.len() {
+                terms[end] = HarmonicTerm { row: i.to_u32(), bone: batch.ready.to_u32(), value }
+            }
+            end += 1
+        }
+        if batch.needed != 0 && end != batch.needed { return INVALID_SYSTEM }
+        if end > terms.len() {
+            batch.needed = end
+            return NEED_TERMS
+        }
+        batch.used = end
+        batch.needed = 0
+        if batch.next == NO_BONE { break }
+    }
+    harmonic_rows(mut rows, terms[..batch.used], mut values, cancelled)
+}
+
+/// Yield only when the caller must grow fallible scratch storage.
+/// On success rows and values hold the complete component in CSR order.
+@export("ad_harmonic_solve")
+pub fn harmonic_solve(
+    mut batch: HarmonicBatch, offsets: [u32], neighbours: [u32], unknown: [u64], mut index: [u32],
+    mut rows: [u64], mut edges: [u64], spans: [BoundaryRow], mut cursors: [BoundaryRow],
+    source: [Weight], mut system: [f64], mut x: [f64], mut rp: [f64], mut z: [f64],
+    mut terms: [HarmonicTerm], mut values: [Weight], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    solve_component(mut batch, offsets, neighbours, unknown, mut index, mut rows, mut edges,
+        spans, mut cursors, source, mut system, mut x, mut rp, mut z, mut terms, mut values) { _ => stopped(stop) }
+}

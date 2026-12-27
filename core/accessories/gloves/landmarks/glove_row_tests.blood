@@ -1,0 +1,97 @@
+namespace ad_core
+
+test "glove row orders the pinky before the index and rejects matching cuff strips" {
+    let along = point3(0.0, 1.0, 0.0)
+    let lengths = [0.26f64, 0.30, 0.22, 0.14]
+    let s = empty_glove_scan()
+    for i in 0..4u64 {
+        let p = point3(0.15 - i.to_f64() * 0.1, 0.0, 0.0)
+        s.best.digits[i] = GloveFinger { base: p, tip: add3(p, scale3(along, lengths[i])), height: lengths[i] }
+    }
+    assert glove_scan([], [], [], along, 0, mut s) == 2
+    assert s.best.digits[0].height == 0.14 && s.best.digits[3].height == 0.26
+    assert s.best.across.x > 0.99 && s.best.score > 0.15
+    for i in 0..4u64 { s.best.digits[i].height = 0.2 }
+    assert glove_scan([], [], [], along, 0, mut s) == 1
+    assert glove_scan([], [], [], along, 99, mut s) == 0
+}
+
+test "glove row search separates cancellation boundaries, an invalid graph and absent landmarks" {
+    let y = point3(0.0, 1.0, 0.0)
+    let points = [panel_zero(), y]
+    let scan = empty_glove_scan()
+    let steps = 0u64
+    let status = glove_scan(points, [0, 1, 2], [1, 0], y, 1, mut scan)
+    while status == 4 && steps < 41 {
+        steps += 1
+        status = glove_scan(points, [0, 1, 2], [1, 0], y, 1, mut scan)
+    }
+    assert status == 1 && steps == 40
+    assert glove_scan(points, [0], [], y, 2, mut scan) == 0
+    assert glove_scan(points, [0, 0, 1], [2], y, 2, mut scan) == 0
+    assert glove_scan([point3(std.f64.NAN, 1.0, 0.0)], [0, 0], [], y, 2, mut scan) == 3
+    assert glove_scan([y, y], [0, 0, 0], [], y, 2, mut scan) == 1
+    assert glove_scan([], [0], [], y, 2, mut scan) == 1
+}
+
+test "one exact glove section follows the same candidate and scoring path as an automatic cut" {
+    let axis = head_axis(1)
+    let lengths = [0.26f64, 0.30, 0.22, 0.14]
+    let points: Vec<Position> = []
+    let offsets: Vec<u64> = [0]
+    let links: Vec<u64> = []
+    for i in 0..4u64 {
+        for j in 0..8u64 {
+            let id = points.len()
+            points.push(point3(0.15 - i.to_f64() * 0.1, 0.01 + lengths[i] * j.to_f64() / 7.0, 0.0))
+            if j > 0 { links.push(id - 1) }
+            if j < 7 { links.push(id + 1) }
+            offsets.push(links.len())
+        }
+    }
+    let s = empty_glove_scan()
+    s.span = 1.0
+    assert glove_scan(points, offsets, links, axis, 0, mut s) == 2
+    let auto = empty_glove_scan()
+    auto.lo = -0.84
+    auto.span = 1.0
+    auto.total = 20
+    assert glove_scan(points, offsets, links, axis, 1, mut auto) == 4
+    assert auto.best.score == s.best.score && s.best.score > 0.15
+    assert auto.best.across == s.best.across && s.best.across.x > 0.99
+    s.lo = 0.25
+    assert glove_scan(points, offsets, links, axis, 0, mut s) == 1
+    assert glove_scan(points, [], links, axis, 0, mut s) == 0
+    assert glove_scan(points, offsets, [], axis, 0, mut s) == 0
+    assert glove_scan(points, offsets, links, axis, 9, mut s) == 0
+}
+
+test "glove row signed palm depth follows the thumb and rejects planar symmetry" {
+    let y = point3(0.0, 1.0, 0.0)
+    let lengths = [0.26f64, 0.30, 0.22, 0.14]
+    let points: Vec<Position> = []
+    let offsets: Vec<u64> = [0]
+    let links: Vec<u64> = []
+    for i in 0..4u64 {
+        for j in 0..16u64 {
+            let at = points.len()
+            let p = point3(0.15 - i.to_f64() * 0.1, 0.01 + lengths[i] * j.to_f64() / 15.0, 0.0)
+            points.push(p)
+            if j != 0 { links.push(at - 1) }
+            if j < 15 { links.push(at + 1) }
+            offsets.push(links.len())
+        }
+    }
+    for p in [point3(-0.15, -0.12, 0.0), point3(0.15, -0.12, 0.0), point3(0.0, -0.45, 0.0)] {
+        points.push(p)
+        offsets.push(links.len())
+    }
+    let depth = 1.0f64
+    assert island_palm(points, offsets, links, y, mut depth) == 1
+    assert depth == 1.0
+    points.push(point3(0.255, -0.16, 0.07))
+    offsets.push(links.len())
+    assert island_palm(points, offsets, links, y, mut depth) == 2 && depth < -0.05
+    points[67].z = -0.07
+    assert island_palm(points, offsets, links, y, mut depth) == 2 && depth > 0.05
+}

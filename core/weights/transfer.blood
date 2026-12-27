@@ -1,0 +1,351 @@
+namespace ad_core
+
+// The low byte selects how to resolve unassigned islands. Linked linings
+// always use the selected outer panel, even when the garment is registered.
+// Pinned points disable shoulder spreading and automatic inseam extension,
+// but do not prevent searching a loose island on an automatic fit.
+priv fn transfer_plan(cut: u8, automatic: u8, linked: u8, pinned: u8, distance: f64) -> u32 {
+    if cut > 3 || (automatic | linked | pinned) > 1 { return 0 }
+    if automatic != 0 && (cut == 0 || distance > 0.30) { return 0 }
+    // Ordinary range errors historically follow the body surface check.
+    if !(distance.is_finite() && distance > 0.0) { return 1 }
+    if linked != 0 { return 2 | 0x100 }
+    if cut == 0 { return 3 }
+    let plan = if automatic == 1 { 5u32 } else { 4u32 }
+    let extend = automatic == 1 && pinned == 0
+    if cut == 2 {
+        plan |= 0x200
+        if extend { plan |= 0x100 | 0x800 }
+    } else if cut == 3 {
+        plan |= 0x400
+        if extend { plan |= 0x800 }
+    }
+    plan
+}
+
+// All named landmarks use the first ASCII-insensitive match. Arm skin
+// membership also includes helper bones such as forearm_twist and hand_end.
+priv fn arm_influence(name: [u8]) -> bool {
+    for i in 0..name.len() {
+        let c = std.text.ascii_lower(name[i])
+        if c == 'a' && name.len() - i >= 3 && ascii_extension(name[i..i+3], "arm") { return true }
+        if c == 'h' && name.len() - i >= 4 && ascii_extension(name[i..i+4], "hand") { return true }
+    }
+    false
+}
+
+priv fn landmarks(
+    name: [u8], position: Position, keys: [str], mut joints: [Position], seen: u32,
+) -> u32 {
+    if keys.len() != joints.len() || keys.len() > 32 { return seen }
+    for j in 0..keys.len() {
+        let bit = 1u32 << j.to_u32()
+        if seen & bit == 0 && ascii_extension(name, keys[j]) {
+            joints[j] = position
+            return seen | bit
+        }
+    }
+    seen
+}
+
+// Resolve a registered rig once, before sampling. The ordinary range and
+// invalid inseam failures still follow surface construction. A sleeve cut
+// retains its taper even when no arm/body split exists.
+@export("ad_transfer_plan")
+pub fn plan_weights(
+    cut: u8, automatic: u8, linked: u8, pinned: u8, distance: f64,
+    names: [u8], ends: [u32], rest: [Position], mut arm: [u8],
+    mut seam: Inseam, mut scan: SleeveScan,
+) -> u32 {
+    let plan = transfer_plan(cut, automatic, linked, pinned, distance)
+    scan.ready = 0
+    if plan & 0x600 == 0 { return plan }
+    if rest.len() == 0 && names.len() == 0 && ends.len() == 0 && arm.len() == 0 { return plan & 0x3ff }
+    if ends.len() != rest.len() + 1 || !proof_table(names, ends) { return 0 }
+    let found = 0u32
+    let zero = point3(0.0, 0.0, 0.0)
+    if plan & 0x400 != 0 {
+        let hips = [zero; 4]
+        for i in 0..rest.len() {
+            found = landmarks(offset_field(names, ends, i), rest[i],
+                ["thigh_l", "thigh_r", "calf_l", "calf_r"], mut hips, found)
+            if found == 15 { break }
+        }
+        let status = if found == 15 { motion_inseam(hips, distance, (plan >> 11) & 1, mut seam) } else { 2u32 }
+        if status == 0 { return 1 }
+        if status == 2 { return plan & 0x3ff }
+        return plan
+    }
+    if arm.len() != rest.len() { return 0 }
+    let joints = [zero; 5]
+    let sides = 0u32
+    for i in 0..rest.len() {
+        let name = offset_field(names, ends, i)
+        arm[i] = if arm_influence(name) { 1 } else { 0 }
+        sides |= 1u32 << arm[i].to_u32()
+        found = landmarks(name, rest[i],
+            ["upperarm_l", "upperarm_r", "neck_01", "lowerarm_l", "lowerarm_r"], mut joints, found)
+    }
+    if sides == 3 {
+        scan = SleeveScan {
+            joints, range: distance, present: found,
+            ready: 1, flags: 0, passes: 0, relax: ((plan >> 11) & 1).to_u8()
+        }
+    }
+    plan
+}
+
+// The missing prefix contains only whole unsupported components. The
+// suffix is scratch for a single harmonic solve. It survives a page break
+// in a large component, but is discarded once the solver has consumed it.
+@repr(C)
+pub struct IslandPass {
+    pub phase: u64
+    pub next: u64
+    pub first: u64
+    pub group: u64
+    pub missing: u64
+    pub used: u64
+    pub largest: u64
+    pub begin: u64
+    pub source: u64
+    pub band: f64
+}
+
+priv const ISLAND_END: u64 = 0x80000000
+
+// A projection always starts by freezing its support surface. Explicit
+// linings retain the original 256-vertex page boundaries, including pins.
+priv fn lining_page(mut page: IslandPass, order: [u32], flags: [u8],
+    targets: [u32], mut ids: [u64]) -> u32 {
+    if flags.len() != order.len() || page.group >= targets.len() { return 0 }
+    page.used = 0
+    if targets[page.group] == 0xffffffff {
+        let start = page.next
+        while page.next < order.len() && page.next - start < 4096 {
+            let code = order[page.next]
+            page.next += 1
+            if code >= 0x80000000 {
+                page.group += 1
+                if page.group >= targets.len() || targets[page.group] != 0xffffffff { break }
+            }
+        }
+        return 4
+    }
+    if page.first == 0 {
+        page.first = 1
+        page.source = targets[page.group].to_u64()
+        return 5
+    }
+    if ids.len() < std.num.min(order.len(), 256u64) { return 2 }
+    let start = page.next
+    while page.next < order.len() && page.next - start < 256 {
+        let code = order[page.next].to_u64()
+        let id = code & 0x7fffffff
+        if id >= flags.len() || flags[id] > TRANSFER_PINNED { return 0 }
+        if flags[id] != TRANSFER_PINNED {
+            ids[page.used] = id
+            page.used += 1
+        }
+        page.next += 1
+        if code >= ISLAND_END {
+            page.group += 1
+            page.first = 0
+            break
+        }
+    }
+    if page.used == 0 { return 4 }
+    6
+}
+
+// Patches may cross component boundaries. An automatic extension keeps
+// the same cutoff over every page of one component. Trim requires the
+// entire island in one projection against an immutable support panel.
+priv fn repair_page(mut page: IslandPass, mut ids: [u64]) -> u32 {
+    if page.missing > ids.len() || page.next >= page.missing { return 0 }
+    page.begin = page.next
+    if page.phase == 9 || page.phase == 10 {
+        page.next = std.num.min(page.next + 256, page.missing)
+        page.used = page.next
+        return 7
+    }
+    if page.used == page.next {
+        page.band = 0.0
+        while page.used < page.missing && ids[page.used] < ISLAND_END { page.used += 1 }
+        if page.used == page.missing { return 0 }
+        ids[page.used] &= 0x7fffffff
+        page.used += 1
+    }
+    if page.used > page.missing || page.used <= page.next { return 0 }
+    if page.phase == 11 {
+        page.next = std.num.min(page.next + 512, page.used)
+        return 8
+    }
+    if page.used - page.next > 2048 { return 0 }
+    page.next = page.used
+    6
+}
+
+/// Validate links before the first solve. Phases 2..5 come directly from
+/// transfer_plan. Only an automatic patch may reach extension (6), and
+/// only the subsequent pass may authorize detached trim (7).
+@export("ad_transfer_islands")
+pub fn transfer_islands(
+    mut page: IslandPass, order: [u32], spans: [BoundaryRow], mut ids: [u64],
+    pairs: [u32], mut targets: [u32], flags: [u8],
+) -> u32 {
+    let n = order.len()
+    if page.phase == 0 {
+        if n != 0 || spans.len() != 0 || ids.len() != 0 { return 0 }
+        return motion_linings(pairs, mut targets)
+    }
+    if page.phase < 2 || page.phase > 12 || pairs.len() != 0 || spans.len() != n ||
+        n > ISLAND_END || page.next > n || page.used > ids.len() { return 0 }
+    page.begin = 0
+    if page.phase >= 8 {
+        if page.phase == 8 {
+            if page.next < n { return lining_page(mut page, order, flags, targets, mut ids) }
+            if page.group != targets.len() { return 0 }
+        } else {
+            if page.next < page.missing { return repair_page(mut page, mut ids) }
+            if page.next != page.missing { return 0 }
+        }
+        // Release the frozen BVH before allocating the next solver.
+        let release = page.phase == 8 || page.phase == 12
+        // Every completed recovery is followed by a fresh harmonic pass.
+        page.phase = if page.phase == 10 { 6u64 } else if page.phase == 11 { 7u64 } else { 3u64 }
+        page.next = 0
+        page.first = 0
+        page.group = 0
+        page.missing = 0
+        page.used = 0
+        page.largest = 0
+        if release { return 10 }
+    }
+    if page.first > page.next ||
+        page.group > page.first || page.missing > page.first ||
+        page.missing > page.used || page.used > ids.len() ||
+        (page.phase == 2 && targets.len() > n) { return 0 }
+    if page.next == page.first { page.used = page.missing }
+    if page.used - page.missing > page.next - page.first { return 0 }
+
+    let end = if page.next + 4096 < n { page.next + 4096 } else { n }
+    while page.next < end {
+        let encoded = order[page.next].to_u64()
+        let v = encoded & 0x7fffffff
+        if v >= n { return 0 }
+        let row = spans[v]
+        if row.start > row.end { return 0 }
+        if row.start == row.end {
+            if page.used == ids.len() { return 2 } // grow without repeating earlier vertices
+            ids[page.used] = v
+            page.used += 1
+        }
+        page.next += 1
+        if encoded < ISLAND_END { continue }
+        let size = page.next - page.first
+        let group = page.group
+        page.first = page.next
+        page.group += 1
+        if page.phase == 2 && group >= targets.len() { return 0 }
+        if page.used == page.missing { continue }
+        // Keep solving later partial groups even when an unsupported
+        // component was already found. Solver errors take precedence.
+        if page.used - page.missing < size {
+            page.begin = page.missing
+            return 3
+        }
+        page.missing = page.used
+        if size > page.largest { page.largest = size }
+        if page.phase == 2 && targets[group] == 0xffffffff { page.largest = n + 1 }
+        // Preserve the component boundary for extension and trim only.
+        if page.phase >= 6 { ids[page.used - 1] |= ISLAND_END }
+    }
+    if page.next < n { return 4 } // cancellation checkpoint
+    if page.first != n { return 0 }
+    if page.phase == 2 && page.group != targets.len() { return 0 }
+    page.next = 0
+    page.first = 0
+    page.group = 0
+    page.used = 0
+    if page.phase == 2 && page.largest <= n {
+        // Explicit projection is mandatory even on fully assigned panels.
+        page.phase = 8
+        return 4
+    }
+    if page.missing == 0 { return 1 }
+    if page.phase == 4 || page.phase == 5 || page.phase == 6 {
+        page.phase += 5
+        return 4
+    }
+    if page.phase == 7 {
+        if page.missing < n && page.largest <= 2048 {
+            page.phase = 12
+            page.source = 0xffffffff
+            return 5
+        }
+        for i in 0..page.missing { ids[i] &= 0x7fffffff }
+    }
+    page.used = page.missing
+    9 // report every unsupported vertex in topology order
+}
+
+// Body pages (0, 1) write contiguous hits. Patch pages (2) and island
+// pages (3) borrow those same hits indexed by garment ID. A short write
+// replays only the sparse merge (4), retaining the adjusted probes.
+@export("ad_transfer_samples")
+pub fn transfer_samples(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    offsets: [u32], skin: [Influence], cloth: [Position], normals: [Position],
+    ids: [u64], mut limit: f64, pass: u32, pinned: [u8],
+    seam: [Inseam], mut plans: [SeamPlan], mut queries: [SeamQuery],
+    mut hits: [SurfaceHit], mut trusted: [u8], mut ends: [u64], mut output: [Weight],
+) -> u32 {
+    let n = trusted.len()
+    if pass > 4 || n == 0 || n > 512 || ends.len() != n || ids.len() > hits.len() { return 0 }
+    let locks = pass < 2 || (pass == 4 && pinned.len() != 0)
+    if pinned.len() != (if locks { n } else { 0u64 }) { return 0 }
+    if pass <= 2 {
+        if motion_contacts(points, faces, flags, order, nodes, cloth, normals, ids, limit, pass, mut hits, mut trusted) != 1 {
+            return 0
+        }
+    } else {
+        if cloth.len() != 0 || normals.len() != 0 { return 0 }
+        if pass == 3 {
+            if ids.len() < n || !motion_band(hits, ids, mut limit) { return 0 }
+        } else if ids.len() == 0 {
+            if hits.len() != n { return 0 }
+        } else if ids.len() != n || locks { return 0 }
+    }
+    // Plan directly in the original page. A page outside the seam can
+    // finish here without another pass or a second nearest-point search.
+    if seam.len() != 0 {
+        if pass != 1 || seam.len() != 1 || seam[0].limit != limit ||
+            motion_plan(seam[0], cloth, pinned, trusted, mut plans, mut queries) != 1 { return 0 }
+        if n > 0 && plans[n - 1].end > 0 { return 3 }
+    } else if plans.len() != 0 || queries.len() != 0 { return 0 }
+    let terms: Vec<Weight> = []
+    let written = 0u64
+    for i in 0..n {
+        let id = if ids.len() == 0 { i } else { ids[i] }
+        if id >= hits.len() { return 0 }
+        if pass == 3 {
+            let distance = hits[id].distance
+            if !(distance >= 0.0 && distance.is_finite()) { return 0 }
+            trusted[i] = if hits[id].ambiguous == 0 && distance <= limit { 1 } else { 0 }
+        }
+        let pin = if locks { pinned[i] } else { 0u8 }
+        if pin > 1 || trusted[i] > 1 || hits[id].ambiguous > 1 ||
+            (trusted[i] != 0 && hits[id].ambiguous != 0) { return 0 }
+        if trusted[i] == 1 && pin == 0 {
+            if !sparse_sample(hits[id].face, hits[id].bary, faces, offsets, skin, mut terms) { return 0 }
+            let end = written + terms.len()
+            if end <= output.len() {
+                for j in 0..terms.len() { output[written + j] = terms[j] }
+            }
+            written = end
+        }
+        ends[i] = written
+    }
+    if written > output.len() { 2 } else { 1 }
+}

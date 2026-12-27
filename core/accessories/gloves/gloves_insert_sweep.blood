@@ -1,0 +1,254 @@
+namespace ad_core
+
+@repr(C) @derive(Copy)
+pub struct GloveSweep {
+    pub steps: u64
+    pub travel: f64
+    pub slope: f64
+    pub motion: f64
+    pub contact: f64
+}
+
+priv struct FingerPass {
+    priv sweep: GloveSweep
+    priv wave: GloveWave
+    priv phase: u64
+    priv cursor: u64
+    priv step: u64
+    priv finish: u64
+}
+
+// A contact-only sweep ends after relaxing the panel. A coarse sweep
+// uses the relaxed positions as a fresh seed for a smaller final pass.
+priv fn glove_pass_end(mut s: FingerPass) -> u32 {
+    if s.finish == 1 { return 1 }
+    s.finish = 1
+    s.phase = 0
+    s.cursor = 0
+    s.step = s.sweep.steps
+    5
+}
+
+priv fn glove_wave(sweep: GloveSweep, step: u64, fine: bool) -> GloveWave {
+    let slack = if step < sweep.steps { sweep.motion } else { sweep.contact }
+    GloveWave {
+        head: 0, tail: 0,
+        slack: if fine { 0.00015 } else { slack },
+        slope: if fine { 0.055 } else { sweep.slope },
+        limit: if fine { 0.005 } else { sweep.travel },
+    }
+}
+
+priv fn glove_start(current: [Position], mut push: [Position], mut s: FingerPass) {
+    for i in 0..current.len() { push[i] = current[i] }
+    s.wave = glove_wave(s.sweep, s.step, s.finish == 1)
+}
+
+// One probe per available finger. A shorter track repeats its last
+// sample at the same endpoint as the longest digit.
+priv fn glove_probe_step(
+    tracks: [GloveProbe], ends: [u64], triangles: [GloveTri], trial: [Position],
+    shift: [Position], mut push: [Position], mut s: FingerPass,
+) -> u32 {
+    if ends.len() > 10 || tracks.len() > 1920 || s.cursor > triangles.len() { return 0 }
+    let first = 0u64
+    let probes = [GloveProbe { centre: panel_zero(), radius: 0.0 }; 10]
+    for i in 0..ends.len() {
+        let last = ends[i]
+        if last <= first || last > tracks.len() || last - first > 192 { return 0 }
+        probes[i] = tracks[first + (last - first - 1) * s.step / (s.sweep.steps - 1)]
+        first = last
+    }
+    if first != tracks.len() { return 0 }
+    if s.cursor == 0 { glove_start(shift, mut push, mut s) }
+    let end = std.num.min(s.cursor + 4096, triangles.len())
+    if glove_probes(triangles[s.cursor..end], trial, probes[..ends.len()],
+        shift, s.sweep.travel, mut push) != 1 { return 0 }
+    s.cursor = end
+    if end < triangles.len() { return 2 }
+    s.cursor = 0
+    s.phase = 3
+    3
+}
+
+priv fn glove_vertices(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    seam: [u64], seed: [Position], trial: [Position], mut active: [u8], mut push: [Position],
+    mut s: FingerPass,
+) -> u32 {
+    if s.cursor > trial.len() { return 0 }
+    let end = std.num.min(s.cursor + 128, trial.len())
+    let cutoff = if s.finish == 1 { 0.0f64 } else { 0.0008 }
+    for i in s.cursor..end {
+        if i != seam[i] { continue }
+        if s.step > s.sweep.steps && active[i] == 0 && (s.sweep.steps == 0 || trial[i] == seed[i]) { continue }
+        let .Some(hit) = opening_hit(skin, faces, flags, order, nodes, trial[i]) else { return 6 }
+        let .Some(gap) = opening_gap(hit, trial[i]) else { continue }
+        if gap < cutoff {
+            push[i] = add3(push[i], scale3(hit.normal, (0.0008 - gap).min(s.wave.limit)))
+            active[i] = 1
+        }
+    }
+    s.cursor = end
+    if end == trial.len() { s.phase = 2; s.cursor = 0 }
+    2
+}
+
+priv fn glove_apply_wave(
+    seed: [Position], seam: [u64], shift: [Position], mut trial: [Position], mut s: FingerPass,
+) -> u32 {
+    if s.cursor > trial.len() { return 0 }
+    let end = std.num.min(s.cursor + 4096, trial.len())
+    for i in s.cursor..end {
+        if seam[i] >= shift.len() { return 0 }
+        trial[i] = add3(seed[i], glove_clamp(shift[seam[i]], s.wave.limit))
+        if !finite3(trial[i]) { return 0 }
+    }
+    s.cursor = end
+    if end < trial.len() { return 2 }
+    s.cursor = 0
+    s.step += 1
+    if s.step <= s.sweep.steps { s.phase = 0; return 2 }
+    let passes = if s.sweep.steps == 0 { 6u64 } else { 10 }
+    if s.step >= s.sweep.steps + passes { return glove_pass_end(mut s) }
+    s.phase = 1
+    4
+}
+
+/// Advance one bounded part of the insertion. The host owns the crossing
+/// cache and all scratch buffers. 0 invalid, 1 complete, 2 resume, 3 extend
+/// the pressure field, 4 refresh crossing IDs, 5 relax and capture the seed,
+/// 6 invalid nearest-surface query.
+priv fn glove_insert(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    triangles: [GloveTri], seam: [u64], tracks: [GloveProbe], ends: [u64], hits: [u32],
+    seed: [Position], mut trial: [Position], mut shift: [Position], mut push: [Position],
+    mut active: [u8], mut s: FingerPass,
+) -> u32 {
+    let n = seed.len()
+    let sweep = s.sweep
+    if n > 350_000 || triangles.len() > 250_000 || hits.len() > triangles.len() ||
+        n != trial.len() || n != shift.len() || n != active.len() || n != push.len() || n != seam.len() ||
+        sweep.steps == 1 || sweep.steps > 48 || s.finish > 1 || s.step > sweep.steps + 10 ||
+        !(sweep.travel > 0.0 && sweep.travel.is_finite() && sweep.slope >= 0.0 && sweep.slope.is_finite() &&
+          sweep.contact >= 0.0 && sweep.contact.is_finite() && sweep.motion >= 0.0 && sweep.motion.is_finite()) { return 0 }
+    if s.phase == 0 {
+        if s.step < sweep.steps {
+            return glove_probe_step(tracks, ends, triangles, trial, shift, mut push, mut s)
+        }
+        if s.finish == 1 {
+            if sweep.steps == 0 { return 1 }
+            for i in 0..n { active[i] = 0; shift[i] = panel_zero() }
+        }
+        s.phase = 1
+        return 4
+    }
+    if s.phase == 1 {
+        if hits.len() == 0 { return glove_pass_end(mut s) }
+        if s.cursor == 0 { glove_start(shift, mut push, mut s) }
+        return glove_vertices(skin, faces, flags, order, nodes, seam, seed, trial, mut active, mut push, mut s)
+    }
+    if s.phase == 2 {
+        if s.cursor > hits.len() { return 0 }
+        let end = std.num.min(s.cursor + 128, hits.len())
+        let batch = [GloveTri { a: 0, b: 0, c: 0 }; 128]
+        for i in s.cursor..end {
+            let id = hits[i].to_u64()
+            if id >= triangles.len() { return 0 }
+            batch[i - s.cursor] = triangles[id]
+        }
+        if glove_skin(skin, faces, flags, order, nodes, batch[..end - s.cursor], trial, shift,
+            s.finish.to_u32(), s.wave.limit, mut active, mut push) != 1 { return 0 }
+        s.cursor = end
+        if end < hits.len() { return 2 }
+        s.cursor = 0
+        s.phase = 3
+        return 3
+    }
+    if s.phase == 3 { return glove_apply_wave(seed, seam, shift, mut trial, mut s) }
+    0
+}
+
+// A pressure wave is a complete material projection. Its queue and bounds
+// are reusable for every finger step. 2 means the visit budget was exhausted,
+// 7 means cancellation. Neither case publishes the current projection.
+priv fn glove_pressure_wave(
+    offsets: [u64], links: [GloveLink], push: [Position], mut shift: [Position],
+    mut wave: GloveWave, mut bounds: [GloveEnvelope], mut queue: [u32],
+    cancelled: u64 -> bool,
+) -> u32 {
+    loop {
+        if cancelled(wave.head) { return 7 }
+        let status = glove_extend(offsets, links, push, mut shift, mut wave, mut bounds, mut queue)
+        if status == 3 { return 2 }
+        if status != 2 { return status }
+    }
+}
+
+// Only the continuation needed across a crossing scan or relaxation
+// leaves Blood. A partially propagated wave is never resumable by the host.
+@repr(C) @derive(Copy)
+pub struct GloveInsertion {
+    pub sweep: GloveSweep
+    pub phase: u64
+    pub step: u64
+    pub finish: u64
+}
+
+// Run through projection and application before asking for the next exact
+// set of crossing IDs. A supplied pending wave can also be projected on
+// its own, without a body index or a candidate destination.
+priv fn insert_until_crossing(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    triangles: [GloveTri], seam: [u64], offsets: [u64], links: [GloveLink],
+    tracks: [GloveProbe], ends: [u64], hits: [u32], target: [Position], mut trial: [Position],
+    mut shift: [Position], mut push: [Position], mut active: [u8], mut bounds: [GloveEnvelope],
+    mut queue: [u32], mut pass: GloveInsertion, cancelled: u64 -> bool,
+) -> u32 {
+    if cancelled(0) { return 7 }
+    let n = shift.len()
+    if n > 350_000 || offsets.len() != n + 1 || offsets[0] != 0 || offsets[n] != links.len() ||
+        bounds.len() != n || queue.len() != n || target.len() != n { return 0 }
+    let sweep = pass.sweep
+    let wave = glove_wave(sweep, pass.step, pass.finish == 1)
+    if pass.phase == 3 {
+        // A precomputed target displacement needs only the graph and shift.
+        if trial.len() != 0 || push.len() != 0 || active.len() != 0 || hits.len() != 0 ||
+            pass.step != 0 || pass.finish != 0 || sweep.steps != 0 || triangles.len() != 0 ||
+            seam.len() != 0 || tracks.len() != 0 || ends.len() != 0 { return 0 }
+        return glove_pressure_wave(offsets, links, target, mut shift, mut wave, mut bounds, mut queue, cancelled)
+    }
+    if pass.phase > 1 { return 0 }
+    let s = FingerPass { sweep, wave, phase: pass.phase, cursor: 0, step: pass.step, finish: pass.finish }
+    loop {
+        let status = glove_insert(skin, faces, flags, order, nodes, triangles, seam, tracks, ends,
+            hits, target, mut trial, mut shift, mut push, mut active, mut s)
+        if status == 3 {
+            let code = glove_pressure_wave(offsets, links, push, mut shift, mut s.wave,
+                mut bounds, mut queue, cancelled)
+            if code != 1 { return code }
+        } else if status != 2 {
+            pass.phase = s.phase
+            pass.step = s.step
+            pass.finish = s.finish
+            return status
+        }
+        if cancelled(s.cursor) { return 7 }
+    }
+}
+
+/// 0 rejected, 1 complete, 2 stalled, 4 update crossing cache, 5 relax,
+/// 6 failed nearest query, 7 cancelled.
+@export("ad_glove_insert")
+pub fn insert_glove(
+    skin: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    triangles: [GloveTri], seam: [u64], offsets: [u64], links: [GloveLink],
+    tracks: [GloveProbe], ends: [u64], hits: [u32], target: [Position], mut trial: [Position],
+    mut shift: [Position], mut push: [Position], mut active: [u8], mut bounds: [GloveEnvelope],
+    mut queue: [u32], mut pass: GloveInsertion, stop: StopToken,
+) -> u32 needs { Cancellation } {
+    insert_until_crossing(skin, faces, flags, order, nodes, triangles, seam, offsets, links, tracks,
+        ends, hits, target, mut trial, mut shift, mut push, mut active, mut bounds, mut queue, mut pass) {
+        _ => stopped(stop)
+    }
+}

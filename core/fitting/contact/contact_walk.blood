@@ -1,0 +1,296 @@
+namespace ad_core
+
+// Cached work still counts against the same traversal and triangle limits.
+// The largest supported scan visits 128 million nodes, well below u32::MAX.
+@repr(C) @derive(Copy)
+pub struct FaceWork {
+    pub visited: u32
+    pub tested: u32
+    pub crossed: u32
+}
+
+@repr(C) @derive(Copy)
+pub struct ProbeState {
+    pub next: u64
+    pub pending: u64
+    pub visited: u64
+    pub tested: u64
+    pub node_start: u64
+    pub test_start: u64
+    pub compared: u64 = 0
+}
+
+priv fn walk_branch(nodes: [BvhNode], at: u64) -> bool {
+    let l = nodes[at].left
+    let r = nodes[at].right
+    l > at && r > l && r < nodes.len() && nodes[l].start == nodes[at].start &&
+        nodes[l].end == nodes[r].start && nodes[r].end == nodes[at].end
+}
+
+// All boxes in a leaf qualify if even the farthest corner is in range.
+// The leaf permutation, including its order within the leaf, still matters.
+@inline(always)
+priv fn walk_inside(bounds: (Position, Position), low: Position, high: Position, limit: f64) -> bool {
+    let d = high3(sub3(bounds.0,low),sub3(high,bounds.1))
+    let far = high3(d,point3(0.0,0.0,0.0))
+    dot3(far,far) <= limit
+}
+
+/// Compare each vertex once, even when many panels share it. A failed
+/// subsequent probe invalidates the entire snapshot on the host.
+pub fn probe_changes(cloth: [Position], mut last: [Position], mut changes: [u8]) -> u32 {
+    if cloth.len() != last.len() || cloth.len() != changes.len() { return 0 }
+    for i in 0..cloth.len() {
+        let p = cloth[i]
+        changes[i] = if p == last[i] { 0 } else { 1 }
+        last[i] = p
+    }
+    1
+}
+
+/// Advance the snapshot and the traversal together. Only yield to the
+/// owner for an actual append, a limit or the end of the range. Empty
+/// pages still poll the same cancellation token, even on cached poses.
+@export("ad_probe_faces")
+pub fn collect_probe(
+    points: [Position], faces: [Triangle], flags: [u8], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], mut last: [Position], mut changes: [u8],
+    limit: u64, radius: f64, mut cache: [FaceWork], mut stack: [u64],
+    mut ids: [u32], mut scan: ProbeState, stop: StopToken,
+) -> u64 needs { Cancellation } {
+    if flags.len() != 0 && flags.len() != faces.len() { return 0 }
+    // A radius query is a triangle, not a garment. Preserve invalid-input
+    // priority over cancellation even before the first traversal page.
+    if limit == 0 && (panels.len() != 0 || cloth.len() != 3 || !(radius >= 0.0 && radius <= 1.0) ||
+        !finite3(cloth[0]) || !finite3(cloth[1]) || !finite3(cloth[2])) { return 0 }
+    let triangle = [Triangle { a: 0, b: 1, c: 2, slot: 0 }]
+    let query = if limit == 0 { triangle[..] } else { panels }
+    probe_range(points, faces, order, nodes, cloth, query, mut last, mut changes,
+        limit, radius, mut cache, mut stack, mut ids, mut scan) { _ => stopped(stop) }
+}
+
+// Zero rejects the input. One signals cancellation. The remaining
+// codes hold two plus the count of IDs to append in encounter order.
+priv fn probe_range(
+    points: [Position], faces: [Triangle], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], mut last: [Position], mut changes: [u8],
+    limit: u64, radius: f64, mut cache: [FaceWork], mut stack: [u64],
+    mut ids: [u32], mut scan: ProbeState, cancelled: u64 -> bool,
+) -> u64 {
+    if scan.next >= panels.len() || limit > 0x3fffffff ||
+        (limit != 0 && (scan.visited > 4 * limit || scan.tested > limit)) { return 0 }
+    while scan.next < panels.len() {
+        if cancelled(scan.compared) { return 1 }
+        let compared = scan.compared
+        let first = scan.next
+        let visited = scan.visited
+        let count = probe_step(points, faces, order, nodes, cloth, panels, mut last,
+            mut changes, limit, radius, mut cache, mut stack, mut ids, mut scan)
+        if count == 0 || (scan.compared == compared && scan.next == first &&
+            scan.visited == visited) { return 0 }
+        if count > 1 || (limit != 0 && (scan.visited > 4 * limit || scan.tested > limit)) {
+            return count + 1
+        }
+    }
+    if scan.next == panels.len() { 2 } else { 0 }
+}
+
+/// Refresh a tracked snapshot before the first triangle can use a cached
+/// result. Keep the vertex and triangle cancellation intervals independent.
+pub fn probe_step(
+    points: [Position], faces: [Triangle], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], mut last: [Position], mut changes: [u8],
+    limit: u64, radius: f64, mut cache: [FaceWork], mut stack: [u64],
+    mut ids: [u32], mut scan: ProbeState,
+) -> u64 {
+    let n = last.len()
+    if scan.compared > n || changes.len() != n { return 0 }
+    if n != 0 {
+        if n != cloth.len() || cache.len() != panels.len() || cache.len() == 0 || limit == 0 { return 0 }
+        if scan.compared < n {
+            if scan.next != 0 || scan.pending != 0 || scan.visited != 0 || scan.tested != 0 { return 0 }
+            let start = scan.compared
+            let end = start + std.num.min(2048u64, n - start)
+            if probe_changes(cloth[start..end], mut last[start..end], mut changes[start..end]) != 1 {
+                return 0
+            }
+            scan.compared = end
+            return 1
+        }
+    }
+    probe_faces(points, faces, order, nodes, cloth, panels, changes, limit, radius,
+        mut cache, mut stack, mut ids, mut scan)
+}
+
+/// Visit up to 512 nodes or 1024 cached faces, resuming an incomplete
+/// triangle before starting another. A nonzero budget requests the first
+/// strict crossing per garment face. A zero budget collects all obstacle
+/// boxes within radius of a single query triangle, in original BVH order.
+/// Return one plus the number written. The host checks both budget counters
+/// before resuming the walk or publishing the results.
+pub fn probe_faces(
+    points: [Position], faces: [Triangle], order: [u64], nodes: [BvhNode],
+    cloth: [Position], panels: [Triangle], changes: [u8], limit: u64, radius: f64,
+    mut cache: [FaceWork], mut stack: [u64], mut ids: [u32], mut scan: ProbeState,
+) -> u64 {
+    let nearby = limit == 0
+    if nodes.len() == 0 || nodes[0].start != 0 || nodes[0].end != order.len() ||
+        order.len() == 0 || faces.len() > 0xffffffff || panels.len() > 0xffffffff ||
+        scan.next > panels.len() || stack.len() == 0 || scan.pending > stack.len() ||
+        scan.node_start > scan.visited || scan.test_start > scan.tested ||
+        ids.len() == 0 || limit > 0x3fffffff || !(radius >= 0.0 && radius <= 1.0) ||
+        (nearby && (panels.len() != 1 || ids.len() < 8 || cache.len() != 0)) ||
+        (cache.len() != 0 && cache.len() != panels.len()) ||
+        (changes.len() != 0 && (cache.len() == 0 || changes.len() != cloth.len())) { return 0 }
+    let bound = if nearby { radius * radius } else { TOUCH * TOUCH }
+    let written = 0u64
+    let remaining = 512u64
+    for _ in 0..1024u64 {
+        let i = scan.next
+        if i >= panels.len() || written == ids.len() || remaining == 0 { break }
+        let u = panels[i].a.to_u64()
+        let v = panels[i].b.to_u64()
+        let w = panels[i].c.to_u64()
+        if u >= cloth.len() || v >= cloth.len() || w >= cloth.len() { return 0 }
+        if scan.pending == 0 {
+            if changes.len() != 0 && (changes[u] | changes[v] | changes[w]) == 0 {
+                let old = cache[i]
+                if old.crossed > 1 { return 0 }
+                scan.visited += old.visited.to_u64()
+                scan.tested += old.tested.to_u64()
+                if scan.visited > 4 * limit || scan.tested > limit { break }
+                if old.crossed == 1 {
+                    ids[written] = i.to_u32()
+                    written += 1
+                }
+                scan.next += 1
+                continue
+            }
+            scan.node_start = scan.visited
+            scan.test_start = scan.tested
+            stack[0] = 0
+            scan.pending = 1
+        }
+        let a = [cloth[u],cloth[v],cloth[w]]
+        if !finite3(a[0]) || !finite3(a[1]) || !finite3(a[2]) { return 0 }
+        let bounds = bounds3(a)
+        let crossed = 0u32
+        while scan.pending > 0 {
+            // Finish a leaf in one call. A leaf has at most eight entries.
+            if remaining == 0 || (nearby && ids.len() - written < 8) { return written + 1 }
+            remaining -= 1
+            scan.pending -= 1
+            let at = stack[scan.pending]
+            if at >= nodes.len() { return 0 }
+            scan.visited += 1
+            if !nearby && scan.visited > 4 * limit { return written + 1 }
+            if bounds_gap_sq(bounds,(nodes[at].low,nodes[at].high)) > bound { continue }
+            let start = nodes[at].start
+            let end = nodes[at].end
+            if nodes[at].left != 0 || nodes[at].right != 0 {
+                if !walk_branch(nodes,at) || scan.pending + 2 > stack.len() { return 0 }
+                stack[scan.pending] = nodes[at].left
+                stack[scan.pending + 1] = nodes[at].right
+                scan.pending += 2
+                continue
+            }
+            if !valid_leaf(start,end,order.len()) { return 0 }
+            if nearby && walk_inside(bounds,nodes[at].low,nodes[at].high,bound) {
+                for k in start..end {
+                    let j = order[k]
+                    if j >= faces.len() || faces[j].a.to_u64() >= points.len() ||
+                        faces[j].b.to_u64() >= points.len() || faces[j].c.to_u64() >= points.len() { return 0 }
+                    ids[written] = j.to_u32()
+                    written += 1
+                }
+                continue
+            }
+            for k in start..end {
+                let j = order[k]
+                let .Some(b) = load_triangle(points,faces,j) else { return 0 }
+                if bounds_gap_sq(bounds,bounds3(b)) > bound { continue }
+                if nearby {
+                    ids[written] = j.to_u32()
+                    written += 1
+                    continue
+                }
+                scan.tested += 1
+                if scan.tested > limit { return written + 1 }
+                if transverse(a,b) {
+                    ids[written] = i.to_u32()
+                    written += 1
+                    crossed = 1
+                    scan.pending = 0
+                    break
+                }
+            }
+        }
+        if cache.len() != 0 {
+            cache[i] = FaceWork {
+                visited: (scan.visited - scan.node_start).to_u32(),
+                tested: (scan.tested - scan.test_start).to_u32(), crossed,
+            }
+        }
+        scan.next += 1
+    }
+    written + 1
+}
+
+@repr(C) @derive(Copy)
+pub struct PairTraversal {
+    pub pending: u64 = 1
+    pub tested: u64 = 0
+}
+
+// Partition the same ordered walk either at a worker cut or at the leaves.
+// The (l,l) case visits each unordered pair exactly once.
+priv fn pair_ranges(
+    nodes: [BvhNode], cut: u64, mut scan: PairTraversal, mut stack: [NodePair], mut pairs: [NodePair],
+) -> u64 {
+    if scan.pending == 0 || scan.pending > stack.len() || stack.len() > 128 ||
+        pairs.len() == 0 || pairs.len() > 32 { return 0 }
+    let depth = scan.pending
+    let written = 0u64
+    for _ in 0..512u64 {
+        if depth == 0 || written == pairs.len() { break }
+        depth -= 1
+        let l = stack[depth].garment
+        let r = stack[depth].body
+        if l >= nodes.len() || r >= nodes.len() { return 0 }
+        if bounds_gap_sq((nodes[l].low,nodes[l].high),(nodes[r].low,nodes[r].high)) >
+            TOUCH * TOUCH { continue }
+        if nodes[l].start >= nodes[l].end || nodes[r].start >= nodes[r].end { return 0 }
+        let a = nodes[l].end - nodes[l].start
+        let b = nodes[r].end - nodes[r].start
+        let split_a = nodes[l].left != 0
+        let split_b = nodes[r].left != 0
+        if (!split_a && !split_b) || (a <= cut && b <= cut) {
+            pairs[written] = stack[depth]
+            written += 1
+            continue
+        }
+        if depth + 2 > stack.len() { return 0 }
+        if split_a && (!split_b || a >= b) {
+            if !walk_branch(nodes,l) { return 0 }
+            let i = nodes[l].left
+            let j = nodes[l].right
+            if l == r {
+                if depth + 3 > stack.len() { return 0 }
+                stack[depth] = NodePair { garment: i, body: i }
+                depth += 1
+                stack[depth] = NodePair { garment: i, body: j }
+                stack[depth + 1] = NodePair { garment: j, body: j }
+            } else {
+                stack[depth] = NodePair { garment: i, body: r }
+                stack[depth + 1] = NodePair { garment: j, body: r }
+            }
+        } else {
+            if !walk_branch(nodes,r) { return 0 }
+            stack[depth] = NodePair { garment: l, body: nodes[r].left }
+            stack[depth + 1] = NodePair { garment: l, body: nodes[r].right }
+        }
+        depth += 2
+    }
+    scan.pending = depth
+    written + 1
+}

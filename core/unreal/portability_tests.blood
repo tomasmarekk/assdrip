@@ -1,0 +1,61 @@
+namespace ad_core
+
+test "portability rejects malformed descriptors before looking up any fields" {
+    let targets = [ProofTarget { selected: 0, before: 1.0, after: 2.0, measures: 2 }; 3]
+    let note = [0u8; 128]
+    let fields = [0u32; 35]
+    assert job_portability([], [0], [], fields, 1, [1u8; 7], targets, mut note) == 7
+    assert note[0] == 0 && std.bytes.eq(note[1..20], "Wardrobe references") && note[20] == 0
+    assert job_portability([], [0], [], fields[0..34], 1, [1u8; 7], targets, mut note) == 0
+    assert job_portability([], [0], [], fields, 1, [1u8; 7], targets[0..2], mut note) == 0
+    assert job_portability([], [0, 1, 0], [], fields, 1, [1u8; 7], targets, mut note) == 0
+    assert job_portability([], [0, 0], [], fields, 1, [1u8; 7], targets, mut note) == 0
+    fields[8] = 4
+    assert job_portability([], [0], [], fields, 1, [1u8; 7], targets, mut note) == 0
+    fields[8] = 0
+    targets[2].measures = 0xffffffffffffffff
+    assert job_portability([], [0], [], fields, 1, [1u8; 7], targets, mut note) == 0
+}
+
+test "portability schedules the first target failure after source checks" {
+    let assets = "WIwOAoCAc"
+    let offsets = [0u32, 2, 3, 5, 6, 8, 9]
+    // 2 labels, 5 source fields and 3 targets of 5 fields + 2 pairs.
+    let data = "wohmhmcBbwiJx1y2CcwiJx2y2DdwiJx3y2"
+    let note = [0u8; 128]
+    let fields = [0u32; 35]
+    for i in 0..fields.len() { fields[i] = i.to_u32() }
+    let targets = [ProofTarget { selected: 0, before: 1.0, after: 2.0, measures: 2 }; 3]
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note) == 1
+    assert job_portability(assets, offsets, data, fields, 2, [1u8; 7], targets, mut note) == 7
+    assert note[0] == 0 && std.bytes.eq(note[1..13], "Source count") && note[13] == 0
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note[..127]) == 0
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note) == 1
+    assert note[0] == 11 && note[1] == 0
+    targets[2].before = 2.0
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note) == 7
+    assert note[0] == 8 && std.bytes.eq(note[1..19], "No resize evidence") && note[19] == 0
+    targets[1].selected = 0xffffffffffffffff
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note) == 6
+    assert note[0] == 5 && std.bytes.eq(note[1..26], "Expected unsigned integer") && note[26] == 0
+    targets[0].selected = 1
+    assert job_portability(assets, offsets, data, fields, 1, [1u8; 7], targets, mut note) == 7
+    assert note[0] == 2 && std.bytes.eq(note[1..2], "B") && note[2] == 0
+}
+
+test "portability rejects incomplete identities and truncated source blocks" {
+    let targets = [ProofTarget { selected: 0, before: 1.0, after: 2.0, measures: 2 }; 3]
+    let note = [0u8;128]
+    let facts = [1u8;7]
+    let fields = [0u32;75]
+    for i in 0..fields.len() {
+        let expected = if i >= 35 && i <= 70 && i % 5 == 0 { 7u32 } else { 0u32 }
+        assert job_portability([], [0], [], fields[..i], 1, facts, targets, mut note) == expected
+    }
+    facts[0] = 0
+    assert job_portability([], [0], [], fields[..35], 1, facts, targets, mut note) == 5
+    assert note[0] == 0 && std.bytes.eq(note[1..11], "project_id")
+    facts[6] = 2
+    assert job_portability([], [0], [], fields[..35], 1, facts, targets, mut note) == 0
+    assert job_portability([], [0], [], fields[..35], 1, facts[..6], targets, mut note) == 0
+}

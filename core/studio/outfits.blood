@@ -1,0 +1,413 @@
+namespace ad_core
+
+/// Choose the oldest reader that can restore the complete selection.
+/// Only after staging the layers can the host know whether the local
+/// character preview is available. Supply both versions in one pass.
+priv fn wardrobe_save(
+    defaults: EditSettings, outfits: u8, mut rows: [WardrobeLayer], mut versions: [u8],
+) -> u32 {
+    if outfits > 1 || versions.len() != 2 || rows.len() > 10000 { return 0 }
+    let version = 1u8 + outfits
+    for row in mut rows {
+        if (row.movement | row.finishes) > 1 { return 0 }
+        row.movement = layer_flag(row.painted != 0)
+        let s = row.settings
+        let tuned = s.gravity != defaults.gravity || s.detail != defaults.detail
+        let response = !std.slice.eq(s.fabric, defaults.fabric)
+        let layered = !same_layer(s.layer, defaults.layer)
+        row.layering = if layered { 1 } else { 0 }
+        row.tuning = if tuned { 1 } else { 0 }
+        row.response = if response { 1 } else { 0 }
+        // Tuck strength travels in the layering object. It requires v7
+        // even when gravity and detail still have their default values.
+        let required = if response { 8u8 }
+            else if tuned || s.layer.strength != defaults.layer.strength { 7u8 }
+            else if layered { 6u8 }
+            else if row.finishes == 1 { 5u8 }
+            else if row.movement == 1 { 4u8 }
+            else { 1u8 }
+        version = std.num.max(version, required)
+    }
+    versions[0] = version
+    versions[1] = std.num.max(version, 3)
+    1
+}
+
+priv fn wardrobe_revision(revision: [u8]) -> bool {
+    if revision.len() != 32 { return false }
+    for c in revision {
+        let b = std.text.ascii_lower(c)
+        if !(c >= '0' && c <= '9') && !(b >= 'a' && b <= 'f') { return false }
+    }
+    true
+}
+
+/// Resolve the version before the host opens the revision directory.
+/// A v3 wardrobe embeds its character. From v4 on a preview is optional.
+/// Bits 0 to 6 enable outfits, preview, fabric, finishes, layering, tuning
+/// and fabric response respectively. The high bit distinguishes v1 from
+/// invalid input. Revision IDs retain their original case on disk.
+priv fn wardrobe_features(
+    format: [u8], revision: [u8], count: u64, outfits: u8, preview: u8, portable: u8,
+) -> u32 {
+    let prefix = "assdrip.wardrobe/"
+    if format.len() != prefix.len() + 1 || !std.slice.eq(format[0..prefix.len()], prefix) ||
+        !wardrobe_revision(revision) || count > 10000 || outfits > 1 || preview > 1 || portable > 1 {
+        return 0
+    }
+    let version = format[prefix.len()]
+    if version < '1' || version > '8' || (version == '1' && outfits == 1) ||
+        (version == '3' && preview == 0) || (preview == 1 && (version < '3' || portable == 0)) {
+        return 0
+    }
+    let enabled = (1u32 << (version - '1').to_u32()) - 1
+    128u32 | (enabled & 125) | (preview.to_u32() << 1)
+}
+
+// Saved outfits use strictly increasing layer IDs. The UI owns piece names
+// and meshes. Plans only modify scratch indices until the entire edit passes.
+priv fn ordered_layers(ids: [u64], count: u64) -> bool {
+    if ids.len() < 2 || ids[ids.len() - 1] >= count { return false }
+    for i in 1..ids.len() {
+        if ids[i] <= ids[i - 1] { return false }
+    }
+    true
+}
+
+// Each label stores its original UTF-8 spelling only when lowercasing
+// changes it, followed by its lowercase key. Validate the spelling before
+// comparing keys. Rust supplies Unicode trimming and contextual case mapping.
+@repr(C) @derive(Copy)
+pub struct OutfitEnd {
+    pub label: u64
+    pub layers: u64
+    pub spelling: u8 = 0
+    pub padded: u8 = 0
+    pub standalone: u8 = 0
+}
+
+priv fn outfit_label(labels: [u8], ends: [OutfitEnd], i: u64) -> [u8] {
+    let first = if i == 0 { 0u64 } else { ends[i - 1].label }
+    labels[first + ends[i].spelling.to_u64()..ends[i].label]
+}
+
+priv fn outfit_ids(ids: [u64], ends: [OutfitEnd], i: u64) -> [u64] {
+    let first = if i == 0 { 0u64 } else { ends[i - 1].layers }
+    ids[first..ends[i].layers]
+}
+
+/// Check a full document (base zero) or a single save after an accepted prefix.
+/// 0 rejects malformed buffers, 1 accepts, 2 rejects the layer order, 3 reports
+/// a name collision, 4 a bad title.
+/// 6 + ordinal identifies a previous identical combination.
+priv fn outfit_catalog(
+    count: u64, base: u64, labels: [u8], ids: [u64], ends: [OutfitEnd],
+) -> u64 {
+    if base > ends.len() || (base != 0 && ends.len() - base > 1) { return 0 }
+    // A standalone title (e.g. a name and a library category) is not
+    // associated with layers and need not be unique within its batch.
+    let standalone = ends.len() > 0 && ends[0].standalone == 1
+    if standalone && (count != 0 || base != 0 || ids.len() != 0) { return 0 }
+    let previous = OutfitEnd { label: 0, layers: 0 }
+    let limit = ends.len()
+    let result = 1u64
+    for i in 0..ends.len() {
+        let end = ends[i]
+        if end.label < previous.label || end.label > labels.len() ||
+            end.layers < previous.layers || end.layers > ids.len() ||
+            end.spelling.to_u64() > end.label - previous.label || end.padded > 1 ||
+            end.standalone > 1 || end.standalone != ends[0].standalone ||
+            (standalone && (end.spelling != 0 || end.padded != 0)) {
+            return 0
+        }
+        let split = previous.label + end.spelling.to_u64()
+        if i >= base && i < limit {
+            let last = if end.spelling == 0 { end.label } else { split }
+            if !valid_title(labels[previous.label..last]) {
+                limit = i
+                result = 4
+            } else if end.padded == 1 {
+                limit = i
+                result = 2
+            } else if split == end.label { return 0 }
+        }
+        if !standalone && i >= base && i < limit && !ordered_layers(ids[previous.layers..end.layers], count) {
+            limit = i
+            result = 2
+        }
+        previous = end
+    }
+    if previous.label != labels.len() || previous.layers != ids.len() { return 0 }
+    if standalone || limit <= base || limit < 2 { return result }
+
+    // Saving a single row needs a linear scan and no sorting scratch.
+    if base != 0 {
+        for i in 0..base {
+            if std.slice.eq(outfit_label(labels, ends, i), outfit_label(labels, ends, base)) {
+                return 3
+            }
+            if result == 1 && std.slice.eq(outfit_ids(ids, ends, i), outfit_ids(ids, ends, base)) {
+                result = 6 + i
+            }
+        }
+        return result
+    }
+
+    // On load, sort by each key and then by document order. The first
+    // repeated row in each run is adjacent to its original. Keep only a
+    // strictly earlier error, so a name collision wins over the same layers.
+    let order: Vec<u64> = Vec.with_capacity(limit)
+    for i in 0..limit { order.push(i) }
+    order.sort_unstable_by { a, b =>
+        std.slice.cmp(outfit_label(labels, ends, a), outfit_label(labels, ends, b)).then(a.cmp(b))
+    }
+    for i in 1..order.len() {
+        let a = order[i - 1]
+        let b = order[i]
+        if b < limit && std.slice.eq(outfit_label(labels, ends, a), outfit_label(labels, ends, b)) {
+            limit = b
+            result = 3
+        }
+    }
+    order.sort_unstable_by { a, b =>
+        std.slice.cmp(outfit_ids(ids, ends, a), outfit_ids(ids, ends, b)).then(a.cmp(b))
+    }
+    for i in 1..order.len() {
+        let a = order[i - 1]
+        let b = order[i]
+        if b < limit && std.slice.eq(outfit_ids(ids, ends, a), outfit_ids(ids, ends, b)) {
+            limit = b
+            result = 6 + a
+        }
+    }
+    result
+}
+
+/// Return 1 on acceptance, the full UTF-8 diagnostic length on rejection,
+/// or zero on a malformed request. Never publish a partial message.
+priv fn review_outfits(
+    count: u64, base: u64, labels: [u8], ids: [u64], ends: [OutfitEnd], mut detail: [u8],
+) -> u64 {
+    let code = outfit_catalog(count, base, labels, ids, ends)
+    if code <= 1 { return code }
+    let message: str = match code {
+        2 => "Choose at least two distinct layers in wardrobe order.",
+        3 => "This outfit name is already in use.",
+        4 => "Choose a short, non-empty name.",
+        _ => "These layers are already saved as ",
+    }
+    let length = message.len()
+    if code >= 6 {
+        let i = code - 6
+        let first = if i == 0 { 0u64 } else { ends[i - 1].label }
+        let end = ends[i]
+        let last = if end.spelling == 0 { end.label } else { first + end.spelling.to_u64() }
+        let title = labels[first..last]
+        if title.len() > 128 || detail.len() < length + title.len() + 1 { return 0 }
+        let _ = std.slice.copy_bytes(mut detail[length..length + title.len()], title)
+        length += title.len()
+        detail[length] = '.'
+        length += 1
+    }
+    if detail.len() < length { return 0 }
+    let _ = std.slice.copy_bytes(mut detail[..message.len()], message)
+    length
+}
+
+// A live save uses every visible layer. A stack preview also requires a
+// fit or the current setup draft. Never pass a browser-provided index to
+// the host. Write indices in place, always behind the next unread flag.
+priv fn collect_slots(mut flags: [u64], preview: bool) -> u64 {
+    let used = 0u64
+    for i in 0..flags.len() {
+        let facts = flags[i]
+        if facts > (if preview { 7u64 } else { 1u64 }) { return std.u64.MAX }
+        if (facts & 1) != 0 && (!preview || (facts & 6) != 0) {
+            flags[used] = i
+            used += 1
+        }
+    }
+    used
+}
+
+// The last row of a live save contains the host's visibility flags. Reuse
+// this private tail for the ordered layer indices that the editor will own.
+// A loaded document always supplies explicit memberships.
+@export("ad_outfit_catalog")
+pub fn outfit_selection(
+    count: u64, base: u64, labels: [u8], mut ids: [u64], mut ends: [OutfitEnd],
+    live: u8, mut detail: [u8],
+) -> u64 {
+    if live == 0 { return review_outfits(count, base, labels, ids, ends, mut detail) }
+    if live != 1 || base >= ends.len() || ends.len() - base != 1 ||
+        ends[base].standalone != 0 || ends[base].layers != ids.len() { return 0 }
+    let start = if base == 0 { 0u64 } else { ends[base - 1].layers }
+    if start > ids.len() || ids.len() - start != count { return 0 }
+    let n = collect_slots(mut ids[start..], false)
+    if n > count { return 0 }
+    let used = start + n
+    ends[base].layers = used
+    review_outfits(count, base, labels, ids[..used], ends, mut detail)
+}
+
+// Both solo and wear replace the whole visibility set on scratch storage.
+// Callers check that the indices are strictly ordered and in range.
+priv fn select_layers(chosen: [u64], mut visible: [u8]) -> u32 {
+    for old in visible {
+        if old > 1 { return 0 }
+    }
+    let next = 0u64
+    let changed = false
+    for i in 0..visible.len() {
+        let show = next < chosen.len() && chosen[next] == i
+        let flag = if show { 1u8 } else { 0u8 }
+        if visible[i] != flag { changed = true }
+        visible[i] = flag
+        if show { next += 1 }
+    }
+    if changed { 2 } else { 1 }
+}
+
+priv fn new_layer(id: u64, from: u64, to: u64) -> u64 {
+    if id == from { return to }
+    if from < id && id <= to { return id - 1 }
+    if to <= id && id < from { return id + 1 }
+    id
+}
+
+@repr(C) @derive(Copy, Eq)
+pub struct OutfitRange {
+    pub start: u64
+    pub end: u64
+}
+
+priv fn combination(ids: [u64], row: OutfitRange) -> [u64] {
+    ids[row.start..row.end]
+}
+
+priv fn original_size(ids: [u64], rows: [OutfitRange], index: u64) -> u64 {
+    let end = if index + 1 == rows.len() { ids.len() } else { rows[index + 1].start }
+    end - rows[index].start
+}
+
+// A removal can make two combinations identical. Always prefer the name
+// of the unaffected outfit, even if it appeared later in the wardrobe.
+priv fn deduplicate(ids: [u64], mut rows: [OutfitRange]) {
+    let order: Vec<u64> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        if rows[i].start != rows[i].end { order.push(i) }
+    }
+    order.sort_unstable_by { a, b =>
+        let before = combination(ids, rows[a])
+        let after = combination(ids, rows[b])
+        let sizes = original_size(ids, rows, a).cmp(original_size(ids, rows, b))
+        std.slice.cmp(before, after).then(sizes).then(a.cmp(b))
+    }
+    if order.len() == 0 { return }
+    let keep = order[0]
+    for i in 1..order.len() {
+        let next = order[i]
+        if std.slice.eq(combination(ids, rows[keep]), combination(ids, rows[next])) {
+            rows[next].end = rows[next].start
+        } else {
+            keep = next
+        }
+    }
+}
+
+/// A move preserves all saved combinations. A removal drops the deleted ID
+/// and any resulting singleton. An insertion (from == MAX) shifts original
+/// layer IDs without admitting a reference to the unpublished layer.
+/// An export (from == count) keeps only complete
+/// combinations and requires at least 'to' visible pieces (one for a scoped
+/// export, zero when filtering a loaded document). A preview (to == MAX)
+/// projects the wearable layers without rewriting any stored combination.
+/// A crossing check (to == MAX - 1) admits only fitted layers.
+/// Bit 2 admits a preview draft, bit 3 indicates an unfinished edit.
+/// Return 0 on invalid input, 1 for an empty scoped selection or 2 + size.
+@export("ad_outfit_plan")
+pub fn outfit_plan(
+    count: u64, from: u64, to: u64, mut selection: [u64], mut ids: [u64], mut rows: [OutfitRange],
+) -> u64 {
+    let inserting = from == std.u64.MAX
+    if count > std.u64.MAX - 2 || (!inserting && from > count) { return 0 }
+    let exporting = from == count
+    let removing = from < count && to == count
+    let size = count
+    if exporting {
+        if selection.len() != count { return 0 }
+        if to >= std.u64.MAX - 1 {
+            if rows.len() != 0 || ids.len() != 0 { return 0 }
+            let checking = to != std.u64.MAX
+            let stale = false
+            if checking {
+                for facts in mut selection {
+                    if facts > 11 || (facts & 4) != 0 { return 0 }
+                    if facts == 11 { stale = true }
+                    facts &= 3
+                }
+            }
+            let n = collect_slots(mut selection, true)
+            if n > count { return 0 }
+            // Distinguish an empty selection (1) from a stale one (2).
+            // Preview accepts an empty stack and may include a setup draft.
+            if checking && n == 0 { return 1 }
+            if stale { return 2 }
+            return 2 + n
+        }
+        if to > 1 { return 0 }
+        size = 0
+        for flag in mut selection {
+            if flag > 1 { return 0 }
+            if flag == 1 {
+                flag = size
+                size += 1
+            } else {
+                flag = count
+            }
+        }
+        if size < to { return 1 }
+    } else {
+        if selection.len() != 0 || to > count { return 0 }
+        if inserting {
+            if count == std.u64.MAX - 2 { return 0 }
+            size += 1
+        } else if removing { size -= 1 }
+    }
+    let start = 0u64
+    for row in mut rows {
+        let end = row.end
+        if row.start != start || end < start || end > ids.len() || !ordered_layers(ids[start..end], count) {
+            return 0
+        }
+        let write = start
+        for read in start..end {
+            let id = ids[read]
+            let position = if exporting { selection[id] } else { new_layer(id, from, to) }
+            if !inserting && position == count {
+                if removing { continue }
+                write = start
+                break
+            }
+            ids[write] = position
+            write += 1
+        }
+        row.end = if write - start < 2 { start } else { write }
+        if !removing && !exporting && !inserting {
+            std.slice.sort_unstable(mut ids[start..end])
+        }
+        start = end
+    }
+    if start != ids.len() { return 0 }
+    if removing { deduplicate(ids, mut rows) }
+    if exporting {
+        // Invert the map in place. Each destination is at or before its
+        // source, so no unread entry is lost. Forward swaps pack the selected
+        // pieces in wardrobe order. Reverse swaps restore all identities.
+        for source in 0..count {
+            let dest = selection[source]
+            if dest != count { selection[dest] = source }
+        }
+    }
+    2 + size
+}

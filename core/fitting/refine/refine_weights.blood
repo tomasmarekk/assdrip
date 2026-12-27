@@ -1,0 +1,373 @@
+namespace ad_core
+
+// Keep both sides of split UV edges and all fabric points unchanged. Only
+// rows of two to eight influences can change without altering the palette.
+// This also protects every single-bone island, so reweighting can skip CSR.
+@export("ad_reweight_mask")
+pub fn reweight_mask(
+    parents: [u64], offsets: [u32], count: u64, movement: [u8], mut fixed: [u8],
+) -> u32 {
+    if parents.len() != fixed.len() { return 0 }
+    for flag in mut fixed { flag = 0 }
+    for i in 0..parents.len() {
+        let root = parents[i]
+        if root >= fixed.len() { return 0 }
+        if root != i {
+            fixed[root] = 1
+            fixed[i] = 1
+            continue
+        }
+        if i + 1 >= offsets.len() || (i < movement.len() && movement[i] != 0) {
+            fixed[i] = 1
+            continue
+        }
+        let start = offsets[i].to_u64()
+        let end = offsets[i + 1].to_u64()
+        if end > count || end < start + 2 || end > start + 8 { fixed[i] = 1 }
+    }
+    1
+}
+
+// A small exchange between already present bones preserves the palette
+// and keeps at least a tenth of each donor's prior weight.
+priv fn patch_exchange(mut row: [Influence], a: u64, b: u64, amount: f32) {
+    let moved = amount.min(row[a].weight * 0.9f32)
+    row[a].weight -= moved
+    row[b].weight += moved
+}
+
+priv fn patch_point(row: [Influence], bones: [Position]) -> Position {
+    let point = point3(0.0,0.0,0.0)
+    for i in 0..row.len() {
+        point = add3(point,scale3(bones[i],row[i].weight.to_f64()))
+    }
+    point
+}
+
+// A return value of 1 rejects this exchange. Zero rejects malformed data
+// and aborts the complete transfer. Only 2 publishes a valid cost.
+priv fn patch_weight_cost(
+    q: PatchQuery, vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    posed: [Position], tracks: [PatchTrack], initial: [Position], row: [Influence],
+    limit: PatchCost, mut cost: PatchCost,
+) -> u32 {
+    let v = q.vertex
+    cost = empty_cost()
+    for f in 0..vertices.len()/q.stride {
+        let k = f*q.stride + q.key
+        let first = vertices[k].first
+        let end = vertices[k].end
+        if first > end || end > rings.len() { return 0 }
+        let point = patch_point(row,tracks[k].bones)
+        let d = sub3(point,tracks[k].origin)
+        let sq = dot3(d,d)
+        if !sq.is_finite() { return 0 }
+        if sq > q.reach * q.reach { return 1 }
+        if vertices[k].gap.is_finite() {
+            cost.depth = cost.depth.max(-vertices[k].gap - dot3(d,vertices[k].normal))
+            if cost.depth > limit.depth + 1e-8 { return 1 }
+        }
+        if sq > dot3(cost.edit,cost.edit) { cost.edit = d }
+        let points = posed[f*q.count..(f+1)*q.count]
+        for j in first..end {
+            let r = rings[j]
+            let .Some(tri) = patch_triangle(points,r.a,r.b,r.c,v,point) else { return 0 }
+            if !patch_orientation(initial[j],tri) { return 1 }
+        }
+        if !patch_count(v,point,points,vertices[k],rings,body,cloth,mut cost) { return 0 }
+        if cost.skin > limit.skin || cost.folds > limit.folds { return 1 }
+    }
+    2
+}
+
+/// Visit active vertices in the original order at each decreasing step.
+/// Return 2 for the next vertex, 1 after the last and 0 on invalid input.
+priv fn patch_shift(
+    cursor: u64, ids: [u64], reach: f64, gap: f64, offsets: [u32],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], tracks: [PatchTrack], initial: [Position],
+    base: [Influence], mut row: [Influence],
+) -> u32 {
+    let steps = [0.9f64,0.5,0.25,0.125,0.0625,0.025]
+    let stride = ids.len()
+    if stride == 0 || stride > 384 || cursor >= steps.len()*stride ||
+        offsets.len() == 0 || base.len() != row.len() { return 0 }
+    let key = cursor % stride
+    let vertex = ids[key]
+    let q = PatchQuery {
+        vertex, key, stride, count: offsets.len()-1, reach, step: steps[cursor / stride], gap,
+    }
+    if !patch_shape(q,vertices,posed) || tracks.len() != vertices.len() ||
+        initial.len() != rings.len() { return 0 }
+    let first = offsets[vertex].to_u64()
+    let end = offsets[vertex+1].to_u64()
+    if first > end || end > row.len() { return 0 }
+    let n = end-first
+    for f in 0..vertices.len()/stride {
+        if tracks[f*stride+key].count != n { return 0 }
+    }
+    if n >= 2 && n <= 8 && patch_optimize(q,vertices,rings,body,cloth,mut posed,tracks,
+        initial,base[first..end],mut row[first..end]) != 1 { return 0 }
+    if cursor + 1 == steps.len()*stride { 1 } else { 2 }
+}
+
+// Keep the cancellation boundary even for a rigid row which has no donor.
+priv fn patch_redistribute(
+    ids: [u64], reach: f64, gap: f64, offsets: [u32],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], tracks: [PatchTrack], initial: [Position],
+    base: [Influence], mut row: [Influence], cancelled: u64 -> bool,
+) -> u32 {
+    let cursor = 0u64
+    loop {
+        if cancelled(cursor) { return 2 }
+        let status = patch_shift(cursor, ids, reach, gap, offsets, vertices, rings, body, cloth,
+            mut posed, tracks, initial, base, mut row)
+        if status != 2 { return status }
+        cursor += 1
+    }
+}
+
+/// Apply all six passes to the private skin before releasing the atlas.
+@export("ad_patch_shift")
+pub fn patch_shift_all(
+    ids: [u64], reach: f64, gap: f64, offsets: [u32],
+    vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], tracks: [PatchTrack], initial: [Position],
+    base: [Influence], mut row: [Influence], stop: StopToken,
+) -> u32 needs { Cancellation } {
+    patch_redistribute(ids, reach, gap, offsets, vertices, rings, body, cloth, mut posed, tracks,
+        initial, base, mut row) { _ => stopped(stop) }
+}
+
+// Compare every donor and recipient against the same row. Apply at most
+// one exchange after comparing all poses. Keep weight arithmetic in f32.
+priv fn patch_optimize(
+    q: PatchQuery, vertices: [PatchVertex], rings: [PatchRing], body: [Position], cloth: [u32],
+    mut posed: [Position], tracks: [PatchTrack], initial: [Position],
+    base: [Influence], mut row: [Influence],
+) -> u32 {
+    let n = row.len()
+    let limit = PatchCost { skin: 0xffffffffffffffff, folds: 0xffffffffffffffff,
+        depth: std.f64.INFINITY, edit: point3(0.0,0.0,0.0) }
+    let best = empty_cost()
+    let status = patch_weight_cost(q,vertices,rings,body,cloth,posed,tracks,initial,row,limit,mut best)
+    if status != 2 { return status }
+    if best.skin == 0 && best.depth == 0.0 { return 1 }
+    let trial = [Influence { bone: 0, weight: 0.0 };8]
+    let from = 0u64
+    let to = 0u64
+    let amount = 0.0f32
+    for a in 0..n {
+        if row[a].weight < 0.001f32 { continue }
+        for b in 0..n {
+            if a == b { continue }
+            let speed = 0.0f64
+            for f in 0..vertices.len()/q.stride {
+                let k = f*q.stride + q.key
+                let d = sub3(tracks[k].bones[a],tracks[k].bones[b])
+                speed = speed.max(dot3(d,d).sqrt())
+            }
+            let proposed = (q.step * (q.reach / speed.max(0.055)).min(0.12)).to_f32()
+            for j in 0..n { trial[j] = row[j] }
+            patch_exchange(mut trial,a,b,proposed)
+            let change = 0.0f32
+            for j in 0..n { change += (trial[j].weight - base[j].weight).abs() }
+            if change > 0.251f32 { continue }
+            let cost = empty_cost()
+            let result = patch_weight_cost(q,vertices,rings,body,cloth,posed,tracks,initial,
+                trial[0..n],best,mut cost)
+            if result == 0 { return 0 }
+            if result == 2 && patch_better(cost,best) {
+                best = cost
+                from = a
+                to = b
+                amount = proposed
+            }
+        }
+    }
+    if from != to {
+        patch_exchange(mut row,from,to,amount)
+        for f in 0..vertices.len()/q.stride {
+            let k = f*q.stride + q.key
+            posed[f*q.count+q.vertex] = patch_point(row,tracks[k].bones)
+        }
+    }
+    1
+}
+
+// The complete scan has already checked every source row on every pose.
+// Only the active rows may have changed, and exchanges never change the
+// bone IDs. Blend both versions from the same matrix product.
+priv fn patch_pair(
+    i: u64, points: [Position], palette: [f64], offsets: [u32],
+    base: [Influence], row: [Influence],
+) -> Option<(Position,Position)> {
+    if i >= points.len() { return .None }
+    let first = offsets[i].to_u64()
+    let end = offsets[i+1].to_u64()
+    if first >= end || end > row.len() { return .None }
+    let old = point3(0.0,0.0,0.0)
+    let moved = old
+    for j in first..end {
+        let b = base[j].bone.to_u64() * 16
+        if b + 16 > palette.len() || row[j].bone != base[j].bone { return .None }
+        let p = skin_point(palette[b..b + 16], points[i])
+        old = add3(old,scale3(p,base[j].weight.to_f64()))
+        moved = add3(moved,scale3(p,row[j].weight.to_f64()))
+    }
+    if !finite3(old) || !finite3(moved) { return .None }
+    .Some((old,moved))
+}
+
+@derive(Copy)
+priv struct PatchReplay {
+    priv frame: u64
+    priv attempt: u64
+    priv kept: u64
+}
+
+/// Replay the complete clip over the union of incident faces. A rapid
+/// motion between two search poses can invalidate a previously good
+/// exchange. Roll back all affected rows together and recheck neighbours.
+/// Return 1 after the last pass, 2 to request another pose, 0 on bad data.
+priv fn patch_verify(
+    points: [Position], palette: [f64], offsets: [u32], base: [Influence], mut row: [Influence],
+    active: [u64], faces: [Triangle], incident: [u32], reach: f64, frames: u64,
+    mut rejected: [u8], mut replay: PatchReplay,
+) -> u32 {
+    if points.len() > 150000 || offsets.len() != points.len() + 1 ||
+        rejected.len() != points.len() || base.len() != row.len() ||
+        palette.len() == 0 || palette.len() % 16 != 0 || replay.frame >= frames ||
+        replay.attempt >= 4 || !(reach > 0.0 && reach.is_finite()) || active.len() > 384 {
+        return 0
+    }
+    if replay.frame == 0 {
+        replay.kept = 0
+        for k in 0..active.len() {
+            let v = active[k]
+            if v >= points.len() || (k != 0 && active[k-1] >= v) { return 0 }
+            let start = offsets[v].to_u64()
+            let end = offsets[v+1].to_u64()
+            if start >= end || end > row.len() { return 0 }
+            rejected[v] = 0
+            for j in start..end {
+                if base[j].bone != row[j].bone { return 0 }
+                if base[j].weight != row[j].weight {
+                    replay.kept += 1
+                    break
+                }
+            }
+        }
+        if replay.kept == 0 { return 1 }
+    }
+    let zero = point3(0.0,0.0,0.0)
+    for id in incident {
+        if id.to_u64() >= faces.len() { return 0 }
+        let face = faces[id.to_u64()]
+        let ids = [face.a.to_u64(),face.b.to_u64(),face.c.to_u64()]
+        let old = [zero;3]
+        let moved = [zero;3]
+        for j in 0..3u64 {
+            let v = ids[j]
+            let .Some(pair) = patch_pair(v,points,palette,offsets,base,row) else { return 0 }
+            old[j] = pair.0
+            moved[j] = pair.1
+            let d = sub3(old[j],moved[j])
+            if dot3(d,d).sqrt() > reach { rejected[v] = 1 }
+        }
+        if !patch_preserves(old,moved) {
+            for v in ids { rejected[v] = 1 }
+        }
+    }
+    replay.frame += 1
+    if replay.frame < frames { return 2 }
+    for v in active {
+        if v >= points.len() { return 0 }
+        if rejected[v] == 0 { continue }
+        let start = offsets[v].to_u64()
+        let end = offsets[v+1].to_u64()
+        if start >= end || end > row.len() { return 0 }
+        for j in start..end { row[j] = base[j] }
+    }
+    // Count surviving rows independently. A rejected neighbour may not
+    // have had an exchange of its own.
+    let kept = 0u64
+    for v in active {
+        let start = offsets[v].to_u64()
+        let end = offsets[v+1].to_u64()
+        if start >= end || end > row.len() { return 0 }
+        for j in start..end {
+            if base[j].weight != row[j].weight {
+                kept += 1
+                break
+            }
+        }
+    }
+    if kept == replay.kept || kept == 0 {
+        replay.kept = kept
+        return 1
+    }
+    replay.frame = 0
+    replay.attempt += 1
+    replay.kept = 0
+    if replay.attempt == 4 { 1 } else { 2 }
+}
+
+// Each one-ring refers to its incident faces in source order. Keep the
+// union only once for all frames and rollback attempts.
+priv fn patch_union(mut incident: [u32]) -> u64 {
+    std.slice.sort_unstable(mut incident)
+    let used = 0u64
+    for i in 0..incident.len() {
+        let id = incident[i]
+        if used == 0 || incident[used - 1] != id {
+            incident[used] = id
+            used += 1
+        }
+    }
+    used
+}
+
+priv fn patch_replay(
+    points: [Position], globals: [f64], inverse: [f64], mut palette: [f64],
+    offsets: [u32], base: [Influence], mut row: [Influence], active: [u64],
+    faces: [Triangle], mut incident: [u32], reach: f64, mut rejected: [u8],
+    cancelled: u64 -> bool,
+) -> u32 {
+    let stride = inverse.len()
+    if stride == 0 || stride % 16 != 0 || palette.len() != stride ||
+        globals.len() % stride != 0 || globals.len() == 0 ||
+        faces.len() > 0xffffffff || incident.len() > 3 * faces.len() { return 0 }
+    let frames = globals.len() / stride
+    if frames > REFINE_LAST { return 0 }
+    let count = patch_union(mut incident)
+    let replay = PatchReplay { frame: 0, attempt: 0, kept: 0 }
+    loop {
+        if cancelled(replay.frame) { return 0 }
+        let start = replay.frame * stride
+        let matrices = globals[start..start + stride]
+        for i in 0..stride / 16 {
+            let at = i * 16
+            let m = multiply_pose(matrices[at..at + 16], inverse[at..at + 16])
+            for j in 0..16u64 { palette[at + j] = m[j] }
+        }
+        let status = patch_verify(points, palette, offsets, base, mut row, active, faces,
+            incident[..count], reach, frames, mut rejected, mut replay)
+        if status == 1 { return replay.kept.to_u32() + 1 }
+        if status != 2 || replay.frame >= frames || replay.attempt >= 4 { return 0 }
+    }
+}
+
+/// The atlas is no longer needed during replay. Return one plus the
+/// surviving row count. The caller checks cancellation before publication.
+@export("ad_patch_verify")
+pub fn patch_verify_clip(
+    points: [Position], globals: [f64], inverse: [f64], mut palette: [f64],
+    offsets: [u32], base: [Influence], mut row: [Influence], active: [u64],
+    faces: [Triangle], mut incident: [u32], reach: f64, mut rejected: [u8],
+    stop: StopToken,
+) -> u32 needs { Cancellation } {
+    patch_replay(points, globals, inverse, mut palette, offsets, base, mut row, active,
+        faces, mut incident, reach, mut rejected) { _ => stopped(stop) }
+}
