@@ -11,18 +11,18 @@
   "dependencies": {
     "@assdrip/ui": "file:vendor/ui",
     "@tauri-apps/api": "^2.13.0",
-    "lucide-react": "1.94.0",
+    "lucide-react": "1.96.0",
     "react": "^19.2",
     "react-aria-components": "1.23.0",
     "react-dom": "^19.2",
-    "three": "^0.187.0"
+    "three": "^0.188.0"
   },
   "devDependencies": {
     "@types/react": "^19",
     "@types/react-dom": "^19",
-    "@types/three": "^0.187.0",
+    "@types/three": "^0.188.0",
     "playwright-core": "1.66.1",
     "typescript": "^7.1.2",
-    "vite": "^8.4.4"
+    "vite": "^8.4.6"
   }
 }
